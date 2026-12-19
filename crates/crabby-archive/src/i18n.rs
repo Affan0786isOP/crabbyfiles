@@ -57,6 +57,7 @@ pub fn tr(locale: Locale, key: &str) -> &'static str {
         "test" => ("Test", "Tester", "Prüfen", "Probar"),
         "inspect" => ("Inspect", "Inspecter", "Untersuchen", "Inspeccionar"),
         "convert" => ("Convert", "Convertir", "Konvertieren", "Convertir"),
+        "edit" => ("Edit", "Modifier", "Bearbeiten", "Editar"),
         "convert_all_entries" => (
             "All entries",
             "Toutes les entrées",

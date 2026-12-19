@@ -51,6 +51,12 @@ Type=simple
 #   crabby-shell session-services --status --status-file %t/crabby-session/status.txt
 # A live UI consumer of the seam is still owed; the reader
 # above is the current consumer.
+# The foreground-app identity this loop reads each tick is
+# published by crabby-wm under the separate opt-in unit
+# crabby-foreground-app.service (same directory; packaging
+# enables neither unit). Plan/status surface:
+#   crabby-shell foreground-producer --plan
+#   crabby-shell foreground-producer --status
 RuntimeDirectory=crabby-session
 RuntimeDirectoryMode=0700
 ExecStart=/usr/local/bin/crabby-shell session-services --dry-run --activity-file %t/crabby-session/activity.seam --status-file %t/crabby-session/status.txt

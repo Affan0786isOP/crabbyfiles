@@ -319,8 +319,24 @@ impl RecoveryState {
         if !self.points.is_empty() {
             score += 30;
             reasons.push(format!("{} restore point(s) found", self.points.len()));
-            if let Some(latest) = self.latest_point().and_then(|p| p.created_unix) {
-                let age_days = (now_unix - latest).max(0) / 86_400;
+            // Freshness only from a sane, non-future point: a
+            // future-dated point must not score as brand new.
+            let latest = self
+                .points
+                .iter()
+                .filter_map(|p| p.created_unix)
+                .filter(|t| sane_point_time(*t, now_unix))
+                .max();
+            if self
+                .points
+                .iter()
+                .filter_map(|p| p.created_unix)
+                .any(|t| t > now_unix.saturating_add(86_400))
+            {
+                reasons.push("A restore point is future-dated and does not count as fresh".into());
+            }
+            if let Some(latest) = latest {
+                let age_days = now_unix.saturating_sub(latest).max(0) / 86_400;
                 if age_days <= 7 {
                     score += 25;
                     reasons.push(format!("Latest point is {age_days} day(s) old"));
@@ -481,11 +497,36 @@ pub fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+/// Escape control/ANSI characters for plain-text output: scan
+/// data (labels, root= values, provider details) must not be
+/// able to inject terminal escape sequences or fake lines into
+/// a report a human or agent reads.
+pub fn sanitize_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// A timestamp is sane for a restore point when it is after
+/// 2000-01-01 and not more than a day in the future (clock
+/// skew allowance). Future-dated points are never "fresh".
+pub fn sane_point_time(t: i64, now: i64) -> bool {
+    t >= 946_684_800 && t <= now.saturating_add(86_400)
+}
+
 fn find_in_path(name: &str) -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path) {
             let cand = dir.join(name);
-            if cand.is_file() {
+            if is_executable_file(&cand) {
                 return Some(cand);
             }
         }
@@ -496,11 +537,28 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
         format!("/bin/{name}"),
     ] {
         let p = PathBuf::from(&cand);
-        if p.is_file() {
+        if is_executable_file(&p) {
             return Some(p);
         }
     }
     None
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 pub fn root_fstype_from_mounts(mounts: &str) -> Option<String> {
@@ -567,33 +625,64 @@ pub fn xml_field(xml: &str, tag: &str) -> Option<String> {
 }
 
 pub fn unix_from_ymd_hms(y: i64, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> Option<i64> {
-    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 60 {
+    // Real calendar validation: days-in-month with leap years,
+    // a bounded year range, and checked arithmetic throughout,
+    // so hostile fields (2026-02-30, year 10^18) refuse instead
+    // of rolling over or overflowing.
+    if !(1900..=9999).contains(&y) || !(1..=12).contains(&mo) || h > 23 || mi > 59 || s > 59 {
         return None;
     }
-    let y_adj = if mo <= 2 { y - 1 } else { y };
-    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
-    let yoe = y_adj - era * 400;
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let days_in_month = match mo {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        _ => 28,
+    };
+    if d == 0 || d > days_in_month {
+        return None;
+    }
+    let y_adj = if mo <= 2 { y.checked_sub(1)? } else { y };
+    let era = if y_adj >= 0 {
+        y_adj
+    } else {
+        y_adj.checked_sub(399)?
+    } / 400;
+    let yoe = y_adj.checked_sub(era.checked_mul(400)?)?;
     let mp = ((mo + 9) % 12) as i64;
     let doy = (153 * mp + 2) / 5 + d as i64 - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    Some(days * 86_400 + h as i64 * 3600 + mi as i64 * 60 + s as i64)
+    let days = era
+        .checked_mul(146_097)?
+        .checked_add(doe)?
+        .checked_sub(719_468)?;
+    days.checked_mul(86_400)?
+        .checked_add(h as i64 * 3600 + mi as i64 * 60 + s as i64)
+}
+
+/// Strict unsigned decimal field: digits only (no sign, spaces
+/// or leading `+` that `parse` would otherwise accept).
+fn parse_digits(s: &str) -> Option<i64> {
+    if s.is_empty() || s.len() > 10 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
 }
 
 pub fn parse_timeshift_dir_name(name: &str) -> Option<i64> {
     let (date, time) = name.split_once('_')?;
     let d: Vec<&str> = date.split('-').collect();
     let t: Vec<&str> = time.split('-').collect();
-    if d.len() != 3 || t.len() != 3 {
+    if d.len() != 3 || t.len() != 3 || d[0].len() != 4 {
         return None;
     }
     unix_from_ymd_hms(
-        d[0].parse().ok()?,
-        d[1].parse().ok()?,
-        d[2].parse().ok()?,
-        t[0].parse().ok()?,
-        t[1].parse().ok()?,
-        t[2].parse().ok()?,
+        parse_digits(d[0])?,
+        parse_digits(d[1])? as u32,
+        parse_digits(d[2])? as u32,
+        parse_digits(t[0])? as u32,
+        parse_digits(t[1])? as u32,
+        parse_digits(t[2])? as u32,
     )
 }
 
@@ -601,16 +690,16 @@ pub fn parse_snapper_date(s: &str) -> Option<i64> {
     let (date, time) = s.trim().split_once(' ')?;
     let d: Vec<&str> = date.split('-').collect();
     let t: Vec<&str> = time.split(':').collect();
-    if d.len() != 3 || t.len() != 3 {
+    if d.len() != 3 || t.len() != 3 || d[0].len() != 4 {
         return None;
     }
     unix_from_ymd_hms(
-        d[0].parse().ok()?,
-        d[1].parse().ok()?,
-        d[2].parse().ok()?,
-        t[0].parse().ok()?,
-        t[1].parse().ok()?,
-        t[2].parse().ok()?,
+        parse_digits(d[0])?,
+        parse_digits(d[1])? as u32,
+        parse_digits(d[2])? as u32,
+        parse_digits(t[0])? as u32,
+        parse_digits(t[1])? as u32,
+        parse_digits(t[2])? as u32,
     )
 }
 
@@ -692,11 +781,126 @@ fn snapper_config_names(dir: &Path) -> Vec<String> {
         .map(|rd| {
             rd.take(MAX_STORE_ENTRIES_SCANNED)
                 .filter_map(|e| e.ok())
+                // Regular files only: a directory or symlink in
+                // the configs dir is not a snapper config.
+                .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
                 .take(MAX_SNAPPER_CONFIGS)
                 .map(|e| e.file_name().to_string_lossy().to_string())
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Minimal timeshift.json validity: a JSON object carrying a
+/// backup-device choice. A garbage or empty file is not a
+/// configuration, however it got there.
+pub fn timeshift_config_valid(text: &str) -> bool {
+    let t = text.trim();
+    t.starts_with('{')
+        && t.ends_with('}')
+        && (json_string_field(t, "backup_device_uuid")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+            || json_string_field(t, "backup_device_path")
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false))
+}
+
+/// Build a Timeshift point from a store directory name + its
+/// info.json text. `verified` only when the metadata parses
+/// (JSON object with a known field) and the date is sane; a
+/// bare directory with a date-shaped name is listed honestly
+/// as unverified, never claimed as a proven restore point.
+fn timeshift_point(name: &str, info: &str, now: i64) -> Option<RestorePoint> {
+    let created = parse_timeshift_dir_name(name)?;
+    let comment = json_string_field(info, "comments").unwrap_or_default();
+    let tags_raw = json_string_field(info, "tags").unwrap_or_default();
+    let tags: Vec<String> = tags_raw.split_whitespace().map(str::to_string).collect();
+    let kind = if tags.iter().any(|t| t == "ondemand") {
+        SnapshotKind::Manual
+    } else if tags.is_empty() {
+        SnapshotKind::Unknown
+    } else {
+        SnapshotKind::Scheduled
+    };
+    let info_t = info.trim();
+    let metadata_ok = info_t.starts_with('{')
+        && info_t.ends_with('}')
+        && (json_string_field(info, "comments").is_some()
+            || json_string_field(info, "tags").is_some()
+            || json_string_field(info, "created").is_some());
+    let verified = metadata_ok && sane_point_time(created, now);
+    Some(RestorePoint {
+        id: format!("timeshift:{name}"),
+        provider_id: "timeshift".into(),
+        label: if comment.is_empty() {
+            format!("Timeshift {name}")
+        } else {
+            comment.clone()
+        },
+        created_unix: Some(created),
+        created_label: name.replace('_', " "),
+        kind,
+        size_bytes: None,
+        description: if verified {
+            "Read from the Timeshift snapshot store on disk. Size is not computed (would need a privileged scan).".into()
+        } else {
+            "Directory in the Timeshift store, but its info.json metadata is missing/unparseable or its date is not sane: unverified, not a proven restore point.".into()
+        },
+        verified,
+        tags,
+    })
+}
+
+/// Build a snapper point from a numeric store directory + its
+/// info.xml text. `verified` only when the metadata parses
+/// (snapshot element, known type, sane date).
+fn snapper_point(num: &str, info: &str, now: i64) -> Option<RestorePoint> {
+    if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let date_label = xml_field(info, "date").unwrap_or_default();
+    let desc = xml_field(info, "description").unwrap_or_default();
+    let typ = xml_field(info, "type").unwrap_or_default();
+    let kind = match typ.as_str() {
+        "single" => SnapshotKind::Manual,
+        "pre" | "post" => SnapshotKind::PreUpdate,
+        _ => SnapshotKind::Unknown,
+    };
+    let created = parse_snapper_date(&date_label);
+    let verified = info.contains("<snapshot>")
+        && info.contains("</snapshot>")
+        && matches!(typ.as_str(), "single" | "pre" | "post")
+        && created.map(|t| sane_point_time(t, now)).unwrap_or(false);
+    Some(RestorePoint {
+        id: format!("snapper:{num}"),
+        provider_id: "snapper".into(),
+        label: if desc.is_empty() {
+            format!("Snapper #{num}")
+        } else {
+            desc.clone()
+        },
+        created_unix: created,
+        created_label: if date_label.is_empty() {
+            format!("snapshot {num}")
+        } else {
+            date_label
+        },
+        kind,
+        size_bytes: None,
+        description: if verified {
+            "Read from /.snapshots info.xml. Size is not computed (needs a privileged btrfs scan)."
+                .into()
+        } else {
+            "Directory in /.snapshots, but its info.xml metadata is missing/unparseable or its date is not sane: unverified, not a proven restore point.".into()
+        },
+        verified,
+        tags: if typ.is_empty() {
+            Vec::new()
+        } else {
+            vec![typ]
+        },
+    })
 }
 
 fn detect_timeshift(points: &mut Vec<RestorePoint>) -> Provider {
@@ -721,37 +925,10 @@ fn detect_timeshift(points: &mut Vec<RestorePoint>) -> Provider {
                         .unwrap_or_default()
                         .to_string_lossy()
                         .to_string();
-                    let Some(created) = parse_timeshift_dir_name(&name) else {
-                        continue;
-                    };
                     let info = read_snapshot_info(&dir.join("info.json"));
-                    let comment = json_string_field(&info, "comments").unwrap_or_default();
-                    let tags_raw = json_string_field(&info, "tags").unwrap_or_default();
-                    let tags: Vec<String> =
-                        tags_raw.split_whitespace().map(str::to_string).collect();
-                    let kind = if tags.iter().any(|t| t == "ondemand") {
-                        SnapshotKind::Manual
-                    } else if tags.is_empty() {
-                        SnapshotKind::Unknown
-                    } else {
-                        SnapshotKind::Scheduled
-                    };
-                    points.push(RestorePoint {
-                        id: format!("timeshift:{name}"),
-                        provider_id: "timeshift".into(),
-                        label: if comment.is_empty() {
-                            format!("Timeshift {name}")
-                        } else {
-                            comment.clone()
-                        },
-                        created_unix: Some(created),
-                        created_label: name.replace('_', " "),
-                        kind,
-                        size_bytes: None,
-                        description: "Read from the Timeshift snapshot store on disk. Size is not computed (would need a privileged scan).".into(),
-                        verified: true,
-                        tags,
-                    });
+                    if let Some(point) = timeshift_point(&name, &info, now_unix()) {
+                        points.push(point);
+                    }
                 }
                 break;
             }
@@ -759,12 +936,31 @@ fn detect_timeshift(points: &mut Vec<RestorePoint>) -> Provider {
             Err(_) => {}
         }
     }
-    let config = Path::new("/etc/timeshift/timeshift.json").is_file();
+    let config = timeshift_config_valid(&read_snapshot_info(Path::new(
+        "/etc/timeshift/timeshift.json",
+    )));
+    // Available requires proof: a valid config plus the binary,
+    // or at least one verified point in the readable store. An
+    // empty/garbage store directory alone proves nothing.
+    let verified_points = points
+        .iter()
+        .filter(|pt| pt.provider_id == "timeshift" && pt.verified)
+        .count();
     let (status, detail) = if let Some(store) = &store_found {
-        (
-            ProviderStatus::Available,
-            format!("Snapshot store readable at {}.", store.display()),
-        )
+        if (config && exe.is_some()) || verified_points > 0 {
+            (
+                ProviderStatus::Available,
+                format!("Snapshot store readable at {}.", store.display()),
+            )
+        } else {
+            (
+                ProviderStatus::NotConfigured,
+                format!(
+                    "Snapshot store at {} is readable but holds no verified point and Timeshift is not fully configured (valid config + binary required).",
+                    store.display()
+                ),
+            )
+        }
     } else if denied {
         (
             ProviderStatus::PermissionDenied,
@@ -806,56 +1002,39 @@ fn detect_snapper(points: &mut Vec<RestorePoint>) -> Provider {
                         .unwrap_or_default()
                         .to_string_lossy()
                         .to_string();
-                    if num.parse::<u64>().is_err() {
-                        continue;
-                    }
                     let info = read_snapshot_info(&dir.join("info.xml"));
-                    let date_label = xml_field(&info, "date").unwrap_or_default();
-                    let desc = xml_field(&info, "description").unwrap_or_default();
-                    let typ = xml_field(&info, "type").unwrap_or_default();
-                    let kind = match typ.as_str() {
-                        "single" => SnapshotKind::Manual,
-                        "pre" | "post" => SnapshotKind::PreUpdate,
-                        _ => SnapshotKind::Unknown,
-                    };
-                    points.push(RestorePoint {
-                        id: format!("snapper:{num}"),
-                        provider_id: "snapper".into(),
-                        label: if desc.is_empty() {
-                            format!("Snapper #{num}")
-                        } else {
-                            desc.clone()
-                        },
-                        created_unix: parse_snapper_date(&date_label),
-                        created_label: if date_label.is_empty() {
-                            format!("snapshot {num}")
-                        } else {
-                            date_label
-                        },
-                        kind,
-                        size_bytes: None,
-                        description: "Read from /.snapshots info.xml. Size is not computed (needs a privileged btrfs scan).".into(),
-                        verified: true,
-                        tags: if typ.is_empty() { Vec::new() } else { vec![typ] },
-                    });
+                    if let Some(point) = snapper_point(&num, &info, now_unix()) {
+                        points.push(point);
+                    }
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => denied = true,
             Err(_) => {}
         }
     }
+    let verified_points = points
+        .iter()
+        .filter(|pt| pt.provider_id == "snapper" && pt.verified)
+        .count();
     let (status, detail) = if readable {
-        (
-            ProviderStatus::Available,
-            format!(
-                "/.snapshots is readable{}.",
-                if config_names.is_empty() {
-                    String::new()
-                } else {
-                    format!("; config(s): {}", config_names.join(", "))
-                }
-            ),
-        )
+        if (!config_names.is_empty() && exe.is_some()) || verified_points > 0 {
+            (
+                ProviderStatus::Available,
+                format!(
+                    "/.snapshots is readable{}.",
+                    if config_names.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; config(s): {}", config_names.join(", "))
+                    }
+                ),
+            )
+        } else {
+            (
+                ProviderStatus::NotConfigured,
+                "/.snapshots is readable but holds no verified point and snapper is not fully configured (config + binary required).".into(),
+            )
+        }
     } else if denied {
         (
             ProviderStatus::PermissionDenied,
@@ -942,20 +1121,35 @@ fn derive_backups(providers: &[Provider], points: &[RestorePoint], now: i64) -> 
     providers
         .iter()
         .map(|p| {
+            // Freshness from sane, non-future points only; a
+            // future-dated point is reported, never counted fresh.
             let last = points
                 .iter()
                 .filter(|pt| pt.provider_id == p.id())
                 .filter_map(|pt| pt.created_unix)
+                .filter(|t| sane_point_time(*t, now))
                 .max();
+            let has_future = points
+                .iter()
+                .filter(|pt| pt.provider_id == p.id())
+                .filter_map(|pt| pt.created_unix)
+                .any(|t| t > now.saturating_add(86_400));
             let (state, detail) = match p.status {
                 ProviderStatus::Available => match last {
-                    Some(t) if now - t <= 7 * 86_400 => (
+                    Some(t) if now.saturating_sub(t) <= 7 * 86_400 => (
                         BackupState::Healthy,
                         format!("Latest {} point is within 7 days.", p.name()),
                     ),
                     Some(_) => (
                         BackupState::Stale,
                         format!("Latest {} point is older than 7 days.", p.name()),
+                    ),
+                    None if has_future => (
+                        BackupState::Unknown,
+                        format!(
+                            "{} points are future-dated; freshness cannot be trusted.",
+                            p.name()
+                        ),
                     ),
                     None => (
                         BackupState::NeverRun,
@@ -1160,7 +1354,10 @@ pub fn format_unix_utc(unix: i64) -> String {
 }
 
 pub fn format_age(now: i64, then: i64) -> String {
-    let diff = (now - then).max(0);
+    if then > now {
+        return "in the future".into();
+    }
+    let diff = now.saturating_sub(then).max(0);
     match diff {
         0..=3599 => format!("{} min ago", (diff / 60).max(1)),
         3600..=86_399 => format!("{} h ago", diff / 3600),
@@ -1230,7 +1427,53 @@ pub fn validate_label(label: &str) -> Result<String, String> {
     if label.chars().any(|c| c.is_control()) {
         return Err("Label must not contain control characters.".into());
     }
+    // The label lands in a command preview a user may paste into
+    // an admin shell, so shell metacharacters are refused
+    // outright (previews additionally quote-escape: belt and
+    // braces). A leading '-' would read as a flag.
+    if label.starts_with('-')
+        || label.chars().any(|c| {
+            matches!(
+                c,
+                '\'' | '"'
+                    | '`'
+                    | '$'
+                    | '\\'
+                    | ';'
+                    | '&'
+                    | '|'
+                    | '<'
+                    | '>'
+                    | '('
+                    | ')'
+                    | '{'
+                    | '}'
+                    | '['
+                    | ']'
+                    | '!'
+                    | '#'
+                    | '~'
+                    | '*'
+                    | '?'
+                    | '\n'
+                    | '\r'
+            )
+        })
+    {
+        return Err("Label must not contain shell metacharacters or start with '-'.".into());
+    }
     Ok(label.to_string())
+}
+
+/// POSIX single-quote a string for a command preview:
+/// `a'b` becomes `'a'\''b'`, inert in any POSIX shell.
+pub fn shell_quote_posix(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// PowerShell single-quote a string: embedded quotes double.
+pub fn shell_quote_powershell(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
 }
 
 pub fn plan_create_point(
@@ -1257,7 +1500,7 @@ pub fn plan_create_point(
         passed: provider_ok,
         detail: match provider {
             Some(p) => format!("{}: {}", p.name(), p.status.label()),
-            None => format!("Unknown provider \"{provider_id}\""),
+            None => format!("Unknown provider \"{}\"", sanitize_text(provider_id)),
         },
     });
     checks.push(GateCheck {
@@ -1291,10 +1534,21 @@ pub fn plan_create_point(
         },
     });
     let label = label_ok.unwrap_or_else(|_| label.trim().to_string());
+    // Preview is quoted even for a rejected label, so copying it
+    // can never turn label text into shell syntax.
     let command_preview = match provider_id {
-        "timeshift" => format!("timeshift --create --comments \"{label}\" --tags O"),
-        "snapper" => format!("snapper -c root create --description \"{label}\""),
-        "windows-restore" => format!("Checkpoint-Computer -Description \"{label}\""),
+        "timeshift" => format!(
+            "timeshift --create --comments {} --tags O",
+            shell_quote_posix(&label)
+        ),
+        "snapper" => format!(
+            "snapper -c root create --description {}",
+            shell_quote_posix(&label)
+        ),
+        "windows-restore" => format!(
+            "Checkpoint-Computer -Description {}",
+            shell_quote_powershell(&label)
+        ),
         "time-machine" => "tmutil snapshot".to_string(),
         _ => "(no command: provider not supported)".to_string(),
     };
@@ -1315,14 +1569,20 @@ pub fn plan_create_point(
 
 pub fn gate_restore(state: &RecoveryState, point_id: &str) -> Result<(), String> {
     if state.point(point_id).is_none() {
-        return Err(format!("Unknown restore point \"{point_id}\"."));
+        return Err(format!(
+            "Unknown restore point \"{}\".",
+            sanitize_text(point_id)
+        ));
     }
     Err("Restore is disabled in Crabby Recovery: rolling back replaces system files and needs a privileged, reboot-aware helper that does not exist yet. Use the provider's own restore flow (Timeshift/Snapper/WinRE/macOS Recovery).".into())
 }
 
 pub fn gate_reset(state: &RecoveryState, reset_id: &str) -> Result<(), String> {
     match state.reset_options.iter().find(|r| r.id == reset_id) {
-        None => Err(format!("Unknown reset option \"{reset_id}\".")),
+        None => Err(format!(
+            "Unknown reset option \"{}\".",
+            sanitize_text(reset_id)
+        )),
         Some(r) if !r.enabled => Err(r.gate_reason.clone()),
         Some(_) => Err("Reset is disabled.".into()),
     }
@@ -1597,7 +1857,9 @@ pub fn escape_json(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\u{:04x}", c as u32))
+            }
             c => out.push(c),
         }
     }
@@ -1731,8 +1993,14 @@ pub fn recommendations(state: &RecoveryState, now_unix: i64) -> Vec<String> {
     }
     if state.points.is_empty() {
         out.push("No restore points found: create one before the next system change.".into());
-    } else if let Some(latest) = state.latest_point().and_then(|p| p.created_unix) {
-        let age_days = (now_unix - latest).max(0) / 86_400;
+    } else if let Some(latest) = state
+        .points
+        .iter()
+        .filter_map(|p| p.created_unix)
+        .filter(|t| sane_point_time(*t, now_unix))
+        .max()
+    {
+        let age_days = now_unix.saturating_sub(latest).max(0) / 86_400;
         if age_days > 30 {
             out.push(format!(
                 "Latest restore point is {age_days} days old: create a fresh one."
@@ -1758,7 +2026,11 @@ pub fn recommendations(state: &RecoveryState, now_unix: i64) -> Vec<String> {
     out
 }
 
-fn csv_field(s: &str) -> String {
+fn csv_field(raw: &str) -> String {
+    // Control/ANSI characters are escaped first: a scan-derived
+    // label must not smuggle terminal escapes into an export.
+    let sanitized = sanitize_text(raw);
+    let s = &sanitized;
     // Spreadsheet formula-injection guard: provider/point labels
     // are scan data, so a leading = + - @ (or tab/CR) is quoted
     // with a leading apostrophe before any CSV quoting.
@@ -1982,12 +2254,18 @@ pub fn agent_dispatch(
                 state.point(target).map(point_json)
             };
             match found {
-                Some(data) => respond(audit, true, "ok", format!("Found {target}."), data),
+                Some(data) => respond(
+                    audit,
+                    true,
+                    "ok",
+                    format!("Found {}.", sanitize_text(target)),
+                    data,
+                ),
                 None => respond(
                     audit,
                     false,
                     "not_found",
-                    format!("No recovery object with id \"{target}\"."),
+                    format!("No recovery object with id \"{}\".", sanitize_text(target)),
                     Json::Null,
                 ),
             }
@@ -2199,7 +2477,7 @@ pub fn agent_dispatch(
             audit,
             false,
             "unknown_action",
-            format!("Unknown action \"{other}\". Known: recovery.summary, recovery.list, recovery.get, recovery.health, recovery.export, recovery.plan_retention, recovery.plan_create, recovery.plan_drive, recovery.execute_create, recovery.restore, recovery.reset, recovery.write_drive."),
+            format!("Unknown action \"{}\". Known: recovery.summary, recovery.list, recovery.get, recovery.health, recovery.export, recovery.plan_retention, recovery.plan_create, recovery.plan_drive, recovery.execute_create, recovery.restore, recovery.reset, recovery.write_drive.", sanitize_text(other)),
             Json::Null,
         ),
     }
@@ -2436,6 +2714,28 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
     }
     if a.cmdline_file.is_some() && !a.boot_status {
         return Err("--cmdline-file only applies with --boot-status/--boot-status-json".into());
+    }
+    // --help stands alone and --boot-status takes only
+    // --cmdline-file: GUI/demo flags beside them would be
+    // silently ignored by main's dispatch.
+    if a.help
+        && (a.theme.is_some()
+            || a.section.is_some()
+            || a.dialog.is_some()
+            || a.locale.is_some()
+            || a.demo
+            || a.cmdline_file.is_some())
+    {
+        return Err("--help cannot be combined with other flags (try --help)".into());
+    }
+    if a.boot_status
+        && (a.theme.is_some()
+            || a.section.is_some()
+            || a.dialog.is_some()
+            || a.locale.is_some()
+            || a.demo)
+    {
+        return Err("--boot-status only combines with --cmdline-file (try --help)".into());
     }
     if a.dialog.is_some() && (a.once || a.json || a.export_csv || a.boot_status) {
         return Err("--dialog only applies to the GUI/--render (try --help)".into());
@@ -2746,7 +3046,7 @@ mod tests {
         assert_eq!(super::list_subdirs(&dir).unwrap().len(), 20);
         // Snapper config names are capped too.
         let names = super::snapper_config_names(&dir);
-        assert_eq!(names.len(), 40.min(super::MAX_SNAPPER_CONFIGS));
+        assert_eq!(names.len(), 20, "only regular files count as configs");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2768,6 +3068,77 @@ mod tests {
         assert_eq!(format_age(t + 3600, t), "1 h ago");
         assert_eq!(format_age(t + 2 * 86_400, t), "2 days ago");
         assert_eq!(format_bytes(2_415_919_104), "2.2 GiB");
+        // Calendar validation: Feb 30, non-leap Feb 29, Apr 31.
+        assert_eq!(parse_snapper_date("2026-02-30 09:30:00"), None);
+        assert_eq!(parse_snapper_date("2025-02-29 09:30:00"), None);
+        assert!(parse_snapper_date("2024-02-29 09:30:00").is_some());
+        assert_eq!(parse_snapper_date("2026-04-31 09:30:00"), None);
+        assert_eq!(parse_timeshift_dir_name("2026-02-30_09-30-00"), None);
+        // Hostile years refuse, never overflow-panic.
+        assert_eq!(unix_from_ymd_hms(i64::MAX, 1, 1, 0, 0, 0), None);
+        assert_eq!(unix_from_ymd_hms(i64::MIN, 1, 1, 0, 0, 0), None);
+        assert_eq!(unix_from_ymd_hms(10000, 1, 1, 0, 0, 0), None);
+        // i64 extremes format without panic.
+        let _ = format_unix_utc(i64::MAX);
+        let _ = format_unix_utc(i64::MIN);
+        assert_eq!(format_age(i64::MAX, i64::MIN).contains("days ago"), true);
+        assert_eq!(format_age(i64::MIN, i64::MAX), "in the future");
+        assert_eq!(format_age(t, t + 3600), "in the future");
+    }
+
+    #[test]
+    fn verified_requires_metadata_and_sane_date() {
+        let now = 1_800_000_000;
+        let good = super::timeshift_point(
+            "2026-12-14_09-30-00",
+            "{\"comments\":\"x\",\"tags\":\"ondemand\"}",
+            now,
+        )
+        .unwrap();
+        assert!(good.verified);
+        for info in ["", "garbage", "{}", "{\"unrelated\":\"y\"}"] {
+            let pt = super::timeshift_point("2026-12-14_09-30-00", info, now).unwrap();
+            assert!(!pt.verified, "{info}");
+        }
+        // Future-dated metadata point is not verified/fresh.
+        let future =
+            super::timeshift_point("2099-12-14_09-30-00", "{\"comments\":\"x\"}", now).unwrap();
+        assert!(!future.verified);
+        let xml = "<snapshot><type>pre</type><date>2026-12-14 09:30:00</date><description>u</description></snapshot>";
+        assert!(super::snapper_point("3", xml, now).unwrap().verified);
+        for bad in ["", "garbage", "<snapshot><type>pre</type></snapshot>"] {
+            assert!(
+                !super::snapper_point("3", bad, now).unwrap().verified,
+                "{bad}"
+            );
+        }
+        assert!(super::snapper_point("x", xml, now).is_none());
+        assert!(super::timeshift_config_valid(
+            "{\"backup_device_uuid\":\"abc\"}"
+        ));
+        assert!(!super::timeshift_config_valid("garbage"));
+        assert!(!super::timeshift_config_valid("{}"));
+        assert!(!super::timeshift_config_valid(
+            "{\"backup_device_uuid\":\"\"}"
+        ));
+    }
+
+    #[test]
+    fn future_points_not_fresh() {
+        let now = 1_800_000_000;
+        let mut state = sample_state(now);
+        state.sample_data = false;
+        for pt in &mut state.points {
+            pt.created_unix = Some(now + 365 * 86_400);
+        }
+        state.backups = super::derive_backups(&state.providers, &state.points, now);
+        assert!(state
+            .backups
+            .iter()
+            .all(|b| b.state != BackupState::Healthy));
+        let (score, reasons) = state.readiness(now);
+        assert!(score < 100, "{score} {reasons:?}");
+        assert!(reasons.iter().any(|r| r.contains("future-dated")));
     }
 
     #[test]
@@ -2921,6 +3292,42 @@ mod tests {
         // Omitting the phrase must fail the gate, not skip it.
         assert!(!plan_create_point(&state, "timeshift", "x", true, None).gates_passed());
         assert!(validate_label(&"x".repeat(81)).is_err());
+        // Hostile labels: shell metacharacters refused, and the
+        // preview stays inert even when a plan is built anyway.
+        for hostile in [
+            "x\"; rm -rf /; echo \"",
+            "$(reboot)",
+            "`reboot`",
+            "a'b",
+            "x && reboot",
+            "-rf",
+            "a|b",
+        ] {
+            assert!(validate_label(hostile).is_err(), "{hostile}");
+            let plan = plan_create_point(&state, "timeshift", hostile, true, Some(CREATE_PHRASE));
+            assert!(!plan.gates_passed(), "{hostile}");
+            assert!(
+                plan.command_preview.contains(&shell_quote_posix(hostile)),
+                "{}",
+                plan.command_preview
+            );
+            let plan = plan_create_point(
+                &state,
+                "windows-restore",
+                hostile,
+                true,
+                Some(CREATE_PHRASE),
+            );
+            assert!(
+                plan.command_preview
+                    .contains(&shell_quote_powershell(hostile)),
+                "{}",
+                plan.command_preview
+            );
+        }
+        assert_eq!(shell_quote_posix("a'b"), "'a'\\''b'");
+        assert_eq!(shell_quote_powershell("a'b"), "'a''b'");
+        assert!(validate_label("Before kernel 6.12 update").is_ok());
     }
 
     #[test]
@@ -3104,6 +3511,12 @@ mod tests {
             vec!["--cmdline-file", "/tmp/cmdline"],
             vec!["--once", "--dialog", "create"],
             vec!["--locale"],
+            vec!["--help", "--theme", "dark"],
+            vec!["--help", "--demo"],
+            vec!["--boot-status", "--theme", "dark"],
+            vec!["--boot-status", "--demo"],
+            vec!["--boot-status-json", "--section", "points"],
+            vec!["--boot-status", "--locale", "fr"],
         ] {
             assert!(
                 parse_args(bad.iter().copied().map(String::from)).is_err(),
@@ -3166,7 +3579,8 @@ mod tests {
         // Formula-injection guard + CR quoting on scan-derived text.
         assert_eq!(csv_field("=2+5"), "'=2+5");
         assert_eq!(csv_field("@SUM(A1)"), "'@SUM(A1)");
-        assert_eq!(csv_field("a\rb"), "\"a\rb\"");
+        assert_eq!(csv_field("a\rb"), "a\\rb");
+        assert_eq!(csv_field("a\u{1b}[31mb"), "a\\u{1b}[31mb");
         assert_eq!(csv_field("plain"), "plain");
         let mut req = AgentRequest::new("recovery.plan_retention");
         req.label = "2".into();
@@ -3202,7 +3616,9 @@ mod tests {
                 provider.status.is_usable(),
                 "point claimed for unusable provider"
             );
-            assert!(point.verified);
+            // Points may be listed unverified (metadata absent);
+            // what must never happen is claiming a point for an
+            // unusable provider (asserted above).
         }
         assert!(state.reset_options.iter().all(|r| !r.enabled));
         assert!(!state.sample_data);

@@ -14,7 +14,9 @@
 //! failures become `PermissionDenied` providers with the tool's own
 //! words — never invented restore points.
 
-use crate::{format_unix_utc, unix_from_ymd_hms, RestorePoint, SnapshotKind};
+use crate::{
+    format_unix_utc, now_unix, sane_point_time, unix_from_ymd_hms, RestorePoint, SnapshotKind,
+};
 #[cfg(any(windows, target_os = "macos"))]
 use crate::{Provider, ProviderKind, ProviderStatus};
 
@@ -25,35 +27,84 @@ use crate::{Provider, ProviderKind, ProviderStatus};
 /// the label keeps the reported string.
 pub fn parse_vss_creation_time(s: &str) -> Option<i64> {
     let s = s.trim();
-    // ISO: 2026-12-15 10:00:00
-    if s.len() >= 19 && s.as_bytes().get(4) == Some(&b'-') {
-        let y: i64 = s.get(0..4)?.parse().ok()?;
-        let mo: u32 = s.get(5..7)?.parse().ok()?;
-        let d: u32 = s.get(8..10)?.parse().ok()?;
-        let h: u32 = s.get(11..13)?.parse().ok()?;
-        let mi: u32 = s.get(14..16)?.parse().ok()?;
-        let sec: u32 = s.get(17..19)?.parse().ok()?;
-        return unix_from_ymd_hms(y, mo, d, h, mi, sec);
+    // ISO: 2026-12-15 10:00:00 (exact shape, exact length)
+    if s.len() == 19 && s.as_bytes().get(4) == Some(&b'-') {
+        if s.as_bytes().get(7) != Some(&b'-')
+            || !matches!(s.as_bytes().get(10), Some(b' ') | Some(b'T'))
+            || s.as_bytes().get(13) != Some(&b':')
+            || s.as_bytes().get(16) != Some(&b':')
+        {
+            return None;
+        }
+        let num = |a: usize, b: usize| -> Option<i64> {
+            let f = s.get(a..b)?;
+            if f.bytes().all(|c| c.is_ascii_digit()) {
+                f.parse().ok()
+            } else {
+                None
+            }
+        };
+        return unix_from_ymd_hms(
+            num(0, 4)?,
+            num(5, 7)? as u32,
+            num(8, 10)? as u32,
+            num(11, 13)? as u32,
+            num(14, 16)? as u32,
+            num(17, 19)? as u32,
+        );
     }
-    // M/D/YYYY h:mm:ss AM|PM
-    let mut parts = s.split_whitespace();
-    let date = parts.next()?;
-    let time = parts.next()?;
-    let ampm = parts.next().unwrap_or("");
-    let mut dparts = date.split('/');
-    let mo: u32 = dparts.next()?.parse().ok()?;
-    let d: u32 = dparts.next()?.parse().ok()?;
-    let y: i64 = dparts.next()?.parse().ok()?;
-    let mut tparts = time.split(':');
-    let mut h: u32 = tparts.next()?.parse().ok()?;
-    let mi: u32 = tparts.next()?.parse().ok()?;
-    let sec: u32 = tparts.next().unwrap_or("0").parse().ok()?;
-    if ampm.eq_ignore_ascii_case("PM") && h < 12 {
-        h += 12;
-    } else if ampm.eq_ignore_ascii_case("AM") && h == 12 {
-        h = 0;
+    // M/D/YYYY h:mm:ss AM|PM (extra tokens refuse)
+    let parts: Vec<&str> = s.split_whitespace().collect();
+    if parts.len() != 2 && parts.len() != 3 {
+        return None;
+    }
+    let (date, time) = (parts[0], parts[1]);
+    let ampm = parts.get(2).copied().unwrap_or("");
+    if !ampm.is_empty() && !ampm.eq_ignore_ascii_case("AM") && !ampm.eq_ignore_ascii_case("PM") {
+        return None;
+    }
+    let dparts: Vec<&str> = date.split('/').collect();
+    let tparts: Vec<&str> = time.split(':').collect();
+    if dparts.len() != 3 || tparts.len() != 3 || dparts[2].len() != 4 {
+        return None;
+    }
+    let num = |f: &str| -> Option<i64> {
+        if !f.is_empty() && f.len() <= 4 && f.bytes().all(|c| c.is_ascii_digit()) {
+            f.parse().ok()
+        } else {
+            None
+        }
+    };
+    let mo = num(dparts[0])? as u32;
+    let d = num(dparts[1])? as u32;
+    let y = num(dparts[2])?;
+    let mut h = num(tparts[0])? as u32;
+    let mi = num(tparts[1])? as u32;
+    let sec = num(tparts[2])? as u32;
+    if ampm.is_empty() {
+        if h > 23 {
+            return None;
+        }
+    } else {
+        if !(1..=12).contains(&h) {
+            return None;
+        }
+        if ampm.eq_ignore_ascii_case("PM") && h < 12 {
+            h += 12;
+        } else if ampm.eq_ignore_ascii_case("AM") && h == 12 {
+            h = 0;
+        }
     }
     unix_from_ymd_hms(y, mo, d, h, mi, sec)
+}
+
+fn is_guid(s: &str) -> bool {
+    let groups: Vec<&str> = s.split('-').collect();
+    groups.len() == 5
+        && [8, 4, 4, 4, 12]
+            .iter()
+            .zip(&groups)
+            .all(|(len, g)| g.len() == *len && g.bytes().all(|c| c.is_ascii_hexdigit()))
 }
 
 /// Parse `vssadmin list shadows`:
@@ -83,9 +134,15 @@ pub fn parse_vssadmin_shadows(text: &str) -> Vec<RestorePoint> {
                  shadow_id: &Option<String>,
                  original_volume: &Option<String>,
                  kind: SnapshotKind| {
-        if let Some(id) = shadow_id {
+        // Garbage lines are not points: only a GUID-shaped
+        // Shadow Copy ID counts, and verified additionally
+        // needs a parseable, sane creation time.
+        if let Some(id) = shadow_id.as_ref().filter(|id| is_guid(id)) {
             let created_label = creation.clone().unwrap_or_else(|| "unknown time".into());
             let created_unix = creation.as_deref().and_then(parse_vss_creation_time);
+            let verified = created_unix
+                .map(|t| sane_point_time(t, now_unix()))
+                .unwrap_or(false);
             points.push(RestorePoint {
                 id: format!("windows-restore:{id}"),
                 provider_id: "windows-restore".into(),
@@ -98,7 +155,7 @@ pub fn parse_vssadmin_shadows(text: &str) -> Vec<RestorePoint> {
                 kind,
                 size_bytes: None,
                 description: "Read from vssadmin list shadows. Restore-point descriptions are not exposed by vssadmin; WinRE/System Restore is authoritative for applying.".into(),
-                verified: true,
+                verified,
                 tags: vec!["vss".into()],
             });
         }
@@ -209,6 +266,9 @@ pub fn parse_tmutil_destinationinfo(text: &str) -> TmDestination {
             continue;
         };
         let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
         match key.trim() {
             "Name" if dest.name.is_none() => dest.name = Some(value.to_string()),
             "Mount Point" if dest.mount_point.is_none() => {
@@ -232,6 +292,11 @@ pub fn parse_tmutil_listbackups(text: &str) -> Vec<RestorePoint> {
         if path.is_empty() {
             continue;
         }
+        // Garbage lines are not backups: only absolute paths
+        // whose leaf is a real timestamp count.
+        if !path.starts_with('/') {
+            continue;
+        }
         let leaf = path.rsplit('/').next().unwrap_or(path);
         let stamp = leaf.strip_suffix(".backup").unwrap_or(leaf);
         // YYYY-MM-DD-HHMMSS
@@ -247,21 +312,25 @@ pub fn parse_tmutil_listbackups(text: &str) -> Vec<RestorePoint> {
             let h: u32 = hms[0..2].parse().ok()?;
             let mi: u32 = hms[2..4].parse().ok()?;
             let sec: u32 = hms[4..6].parse().ok()?;
+            if parts.next().is_some() {
+                return None;
+            }
             unix_from_ymd_hms(y, mo, d, h, mi, sec)
         })();
+        let Some(created) = created_unix else {
+            continue;
+        };
+        let verified = sane_point_time(created, now_unix());
         points.push(RestorePoint {
             id: format!("time-machine:{path}"),
             provider_id: "time-machine".into(),
-            label: match created_unix {
-                Some(t) => format!("Time Machine backup {}", format_unix_utc(t)),
-                None => format!("Time Machine backup {leaf}"),
-            },
+            label: format!("Time Machine backup {}", format_unix_utc(created)),
             created_unix,
             created_label: stamp.to_string(),
             kind: SnapshotKind::Scheduled,
             size_bytes: None,
             description: "Read from tmutil listbackups. Restore via macOS Recovery / Migration Assistant; the backup disk is authoritative.".into(),
-            verified: true,
+            verified,
             tags: vec!["time-machine".into()],
         });
     }
@@ -297,7 +366,15 @@ pub fn parse_tmutil_status(text: &str) -> TmStatus {
                         _ => None,
                     }
                 }
-                "Percent" => status.percent = value.parse().ok(),
+                // NaN/inf are not percents; finite values clamp
+                // into 0..=1 instead of rendering 4200%.
+                "Percent" => {
+                    status.percent = value
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|p| p.is_finite())
+                        .map(|p| p.clamp(0.0, 1.0))
+                }
                 _ => {}
             }
         }
@@ -482,6 +559,17 @@ Contents of shadow copy set ID: {22222222-3333-4444-5555-666666666666}
             unix_from_ymd_hms(2026, 12, 15, 12, 0, 0)
         );
         assert!(parse_vssadmin_shadows("No items found that satisfy the query.").is_empty());
+        // Garbage shadow IDs / dates are not verified points.
+        let garbage = "Shadow Copy ID: not-a-guid\nType: ClientAccessible\n";
+        assert!(parse_vssadmin_shadows(garbage).is_empty());
+        let undated = "Shadow Copy ID: {AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}\n";
+        let pts = parse_vssadmin_shadows(undated);
+        assert_eq!(pts.len(), 1);
+        assert!(!pts[0].verified);
+        assert_eq!(parse_vss_creation_time("2/30/2026 10:00:00 AM"), None);
+        assert_eq!(parse_vss_creation_time("12/15/2026 13:00:00 PM"), None);
+        assert_eq!(parse_vss_creation_time("12/15/2026 10:00:00 XM"), None);
+        assert_eq!(parse_vss_creation_time("2026-02-30 10:00:00"), None);
     }
 
     #[test]
@@ -529,5 +617,12 @@ Information:
             parse_tmutil_status("{\n    Running = 0;\n}").running,
             Some(false)
         );
+        // Garbage backup lines skipped; percent clamped/sane.
+        assert!(parse_tmutil_listbackups("garbage\nnot a path\n/Volumes/B/nope\n").is_empty());
+        assert_eq!(parse_tmutil_status("Percent = \"NaN\";").percent, None);
+        assert_eq!(parse_tmutil_status("Percent = \"inf\";").percent, None);
+        assert_eq!(parse_tmutil_status("Percent = \"42\";").percent, Some(1.0));
+        assert_eq!(parse_tmutil_status("Percent = \"-1\";").percent, Some(0.0));
+        assert!(!parse_tmutil_destinationinfo("Name          :\nMount Point   :\n").configured);
     }
 }

@@ -554,6 +554,285 @@ pub fn signature_path(snapshot_dir: &Path) -> PathBuf {
     snapshot_dir.join(SIGNATURE_NAME)
 }
 
+// ---------- signing-key rotation (Swoop-D) ----------
+//
+// GAPS.md owed key rotation: Leap-23/25/26 made it a manual
+// generate + re-sign-all + trust-the-new-key sequence with no
+// guard rails. Rotation here is plan-first like shared-store
+// migration: the plan names every snapshot, its current
+// signing key, and any invalid sidecar, and carries a
+// fingerprint over exactly that state plus the new public
+// key. Execute re-plans under the job lock and refuses a
+// changed fingerprint, so the human confirms the rotation
+// they actually saw. An invalid existing signature blocks
+// rotation outright: re-signing over a tampered manifest
+// would launder it into a trusted signature. The seed never
+// passes through the plan (public key only, agent-safe) and
+// never through the agent facade at all; execute is CLI with
+// a seed file, like signing itself.
+
+/// One snapshot in a rotation plan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RotationRow {
+    pub snapshot_id: String,
+    /// Current signing key id, `None` when unsigned.
+    pub current_key_id: Option<String>,
+    /// Why this snapshot blocks rotation (invalid sidecar),
+    /// when it does.
+    pub problem: Option<String>,
+}
+
+/// Plan-first key rotation for one job: what would be
+/// re-signed, from which keys, to which new key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RotationPlan {
+    pub job_id: String,
+    pub rows: Vec<RotationRow>,
+    /// Distinct current signing key ids, sorted.
+    pub current_key_ids: Vec<String>,
+    pub unsigned: usize,
+    pub new_public_key: [u8; 32],
+    pub new_key_id: String,
+    /// Confirmation fingerprint over job, snapshot ids,
+    /// manifest digests, current key ids, and the new public
+    /// key. Any change to that state changes the fingerprint.
+    pub fingerprint: String,
+    /// Refusal reasons; empty means rotation may execute.
+    pub problems: Vec<String>,
+}
+
+impl RotationPlan {
+    pub fn is_ready(&self) -> bool {
+        self.problems.is_empty()
+    }
+    pub fn summary(&self) -> String {
+        if self.is_ready() {
+            format!(
+                "rotate {}: {} snapshot(s) from key(s) {} ({} unsigned) to new key {}",
+                self.job_id,
+                self.rows.len(),
+                if self.current_key_ids.is_empty() {
+                    "none".to_string()
+                } else {
+                    self.current_key_ids.join(", ")
+                },
+                self.unsigned,
+                self.new_key_id
+            )
+        } else {
+            format!(
+                "cannot rotate {}: {}",
+                self.job_id,
+                self.problems.join("; ")
+            )
+        }
+    }
+    pub fn plan_text(&self) -> String {
+        let mut out = String::new();
+        for row in &self.rows {
+            out.push_str(&format!(
+                "{}: {}{}\n",
+                row.snapshot_id,
+                match &row.current_key_id {
+                    Some(id) => format!("signed by key {id}"),
+                    None => "unsigned".to_string(),
+                },
+                match &row.problem {
+                    Some(p) => format!(" — BLOCKED: {p}"),
+                    None => String::new(),
+                }
+            ));
+        }
+        out.push_str(&format!("{}\n", self.summary()));
+        out.push_str(&format!("new public key: {}\n", hex(&self.new_public_key)));
+        out.push_str(&format!("fingerprint: {}\n", self.fingerprint));
+        out
+    }
+}
+
+/// What a finished rotation did. Every snapshot was re-signed
+/// and then verified trusted under the new key before this
+/// report exists.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RotationReport {
+    pub job_id: String,
+    pub snapshots_resigned: usize,
+    pub previously_unsigned: usize,
+    pub old_key_ids: Vec<String>,
+    pub new_public_key: [u8; 32],
+    pub new_key_id: String,
+}
+
+impl RotationReport {
+    pub fn summary(&self) -> String {
+        format!(
+            "rotated {}: {} snapshot(s) re-signed from key(s) {} to new key {} ({} previously unsigned); trust the new public key {} and retire the old seed",
+            self.job_id,
+            self.snapshots_resigned,
+            if self.old_key_ids.is_empty() {
+                "none".to_string()
+            } else {
+                self.old_key_ids.join(", ")
+            },
+            self.new_key_id,
+            self.previously_unsigned,
+            hex(&self.new_public_key)
+        )
+    }
+}
+
+/// Plan rotating `job`'s manifest signatures to
+/// `new_public_key`. Read-only: verifies every existing
+/// sidecar (valid-but-untrusted is fine — that is the normal
+/// rotation case; invalid blocks), and refuses a no-op
+/// rotation where the new key already signs everything.
+pub fn plan_key_rotation(job: &BackupJob, new_public_key: [u8; 32]) -> RotationPlan {
+    let snaps = list_snapshots(job);
+    let new_key_id = key_id(&new_public_key);
+    let mut rows = Vec::new();
+    let mut current_key_ids: Vec<String> = Vec::new();
+    let mut unsigned = 0usize;
+    let mut problems = Vec::new();
+    let mut fingerprint_lines: Vec<String> = vec![
+        format!("job|{}", job.id),
+        format!("new-key|{}", hex(&new_public_key)),
+    ];
+    if snaps.is_empty() {
+        problems.push(format!("job {:?} has no snapshots to rotate", job.id));
+    }
+    // A snapshot directory whose manifest no longer parses
+    // vanishes from list_snapshots; rotation must not
+    // silently skip it (that is exactly the tamper shape
+    // rotation exists to refuse laundering). Name every
+    // unlisted snapshot directory as a blocker.
+    if let Ok(entries) = fs::read_dir(job.snapshots_dir()) {
+        let listed: std::collections::HashSet<&Path> =
+            snaps.iter().map(|snap| snap.dir.as_path()).collect();
+        let mut unlisted: Vec<String> = entries
+            .flatten()
+            .filter(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                !name.starts_with('.')
+                    && fs::symlink_metadata(entry.path())
+                        .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                        .unwrap_or(false)
+                    && !listed.contains(entry.path().as_path())
+            })
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        unlisted.sort();
+        for name in unlisted {
+            problems.push(format!(
+                "snapshot directory {name} has an unreadable or unparseable manifest; rotation refuses to skip it — investigate before re-signing"
+            ));
+            fingerprint_lines.push(format!("unlisted|{name}"));
+        }
+    }
+    for snap in &snaps {
+        let verdict = verify_manifest_signature(&snap.dir, &[]);
+        let (current_key_id, problem) = match &verdict {
+            SignatureVerdict::Unsigned => {
+                unsigned += 1;
+                (None, None)
+            }
+            SignatureVerdict::Trusted { key_id, .. }
+            | SignatureVerdict::Untrusted { key_id, .. } => (Some(key_id.clone()), None),
+            SignatureVerdict::Invalid(why) => {
+                problems.push(format!(
+                    "snapshot {} has an invalid signature ({why}); rotation would launder it — investigate before re-signing",
+                    snap.id
+                ));
+                (None, Some(why.clone()))
+            }
+        };
+        if let Some(id) = &current_key_id {
+            if !current_key_ids.contains(id) {
+                current_key_ids.push(id.clone());
+            }
+        }
+        let digest = read_manifest_text(&snap.dir)
+            .map(|t| hex(&sha256(t.as_bytes())))
+            .unwrap_or_default();
+        fingerprint_lines.push(format!(
+            "snapshot|{}|{}|{}",
+            snap.id,
+            digest,
+            current_key_id.as_deref().unwrap_or("unsigned")
+        ));
+        rows.push(RotationRow {
+            snapshot_id: snap.id.clone(),
+            current_key_id,
+            problem,
+        });
+    }
+    current_key_ids.sort();
+    if problems.is_empty()
+        && unsigned == 0
+        && current_key_ids.len() == 1
+        && current_key_ids[0] == new_key_id
+    {
+        problems.push(format!(
+            "new key {new_key_id} already signs every snapshot; nothing to rotate"
+        ));
+    }
+    let fingerprint = hex(&sha256(fingerprint_lines.join("\n").as_bytes())[..16]);
+    RotationPlan {
+        job_id: job.id.clone(),
+        rows,
+        current_key_ids,
+        unsigned,
+        new_public_key,
+        new_key_id,
+        fingerprint,
+        problems,
+    }
+}
+
+/// Execute the rotation `expected_fingerprint` confirmed:
+/// re-plan under the job lock, refuse any state change since
+/// planning, re-sign every snapshot with `new_seed`, then
+/// verify every snapshot trusted under the new key. A
+/// failure mid-signing leaves earlier snapshots on the new
+/// key and later ones on the old — the error names the
+/// snapshot, and re-running rotation (fresh plan) finishes
+/// the job; no snapshot is ever left unsigned by rotation.
+pub fn execute_key_rotation(
+    job: &BackupJob,
+    new_seed: &[u8; 32],
+    expected_fingerprint: &str,
+    signed_unix: u64,
+) -> Result<RotationReport> {
+    let _lock = crate::lock::JobLock::acquire_for_job(job, "key-rotation")?;
+    let new_public_key = ed25519_public_key(new_seed);
+    let plan = plan_key_rotation(job, new_public_key);
+    if plan.fingerprint != expected_fingerprint {
+        return invalid(format!(
+            "rotation plan changed since it was reviewed (fingerprint {} != confirmed {}); re-run the plan and confirm the new state",
+            plan.fingerprint, expected_fingerprint
+        ));
+    }
+    if !plan.is_ready() {
+        return invalid(plan.summary());
+    }
+    let sigs = sign_all_manifests(job, new_seed, signed_unix)?;
+    let verify = verify_job_signatures(job, &[new_public_key]);
+    if verify.trusted != sigs.len() || !verify.chain_breaks.is_empty() {
+        return invalid(format!(
+            "rotation re-signed {} snapshot(s) but post-rotation verification failed: {}",
+            sigs.len(),
+            verify.summary()
+        ));
+    }
+    Ok(RotationReport {
+        job_id: job.id.clone(),
+        snapshots_resigned: sigs.len(),
+        previously_unsigned: plan.unsigned,
+        old_key_ids: plan.current_key_ids,
+        new_public_key,
+        new_key_id: plan.new_key_id,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -612,6 +891,69 @@ mod tests {
         assert!(report.chain_breaks.is_empty(), "{:?}", report.chain_breaks);
         assert!(report.ok(true));
         assert!(report.report_text().contains("trusted key"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn key_rotation_plan_execute_and_guards() {
+        let (root, job) = job_with_snapshots("rotate", 2);
+        let old_seed = [7u8; 32];
+        let new_seed = [9u8; 32];
+        sign_all_manifests(&job, &old_seed, 1_700_100_000).unwrap();
+        let new_pub = ed25519_public_key(&new_seed);
+        let plan = plan_key_rotation(&job, new_pub);
+        assert!(plan.is_ready(), "{}", plan.summary());
+        assert_eq!(
+            plan.current_key_ids,
+            vec![key_id(&ed25519_public_key(&old_seed))]
+        );
+        assert_eq!(plan.unsigned, 0);
+        // Wrong fingerprint refuses, nothing re-signed.
+        assert!(execute_key_rotation(&job, &new_seed, "deadbeef", 1_700_200_000).is_err());
+        assert_eq!(
+            verify_job_signatures(&job, &[ed25519_public_key(&old_seed)]).trusted,
+            2
+        );
+        // Confirmed fingerprint rotates; old key no longer
+        // trusted, new key trusted everywhere.
+        let report =
+            execute_key_rotation(&job, &new_seed, &plan.fingerprint, 1_700_200_000).unwrap();
+        assert_eq!(report.snapshots_resigned, 2);
+        assert_eq!(verify_job_signatures(&job, &[new_pub]).trusted, 2);
+        assert_eq!(
+            verify_job_signatures(&job, &[ed25519_public_key(&old_seed)]).untrusted,
+            2
+        );
+        // Rotating to the same key is a refused no-op.
+        let noop = plan_key_rotation(&job, new_pub);
+        assert!(!noop.is_ready());
+        assert!(noop.summary().contains("already signs"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn key_rotation_refuses_invalid_sidecar_and_signs_unsigned() {
+        let (root, job) = job_with_snapshots("rotate-bad", 2);
+        let new_seed = [9u8; 32];
+        let new_pub = ed25519_public_key(&new_seed);
+        // Unsigned snapshots rotate (and get signed).
+        let plan = plan_key_rotation(&job, new_pub);
+        assert!(plan.is_ready() && plan.unsigned == 2);
+        // Tamper one manifest after signing: invalid blocks.
+        sign_all_manifests(&job, &[7u8; 32], 1_700_100_000).unwrap();
+        let snaps = list_snapshots(&job);
+        let manifest = snaps[0].dir.join("manifest.txt");
+        let mut text = fs::read_to_string(&manifest).unwrap();
+        text.push_str("# tampered\n");
+        fs::write(&manifest, text).unwrap();
+        let plan = plan_key_rotation(&job, new_pub);
+        assert!(!plan.is_ready());
+        assert!(
+            plan.summary().contains("unparseable manifest"),
+            "{}",
+            plan.summary()
+        );
+        assert!(execute_key_rotation(&job, &new_seed, &plan.fingerprint, 1_700_200_000).is_err());
         let _ = fs::remove_dir_all(root);
     }
 
