@@ -271,6 +271,26 @@ app, the testing still owed before the app can be called done.
       through the pending-write queue against a real
       account. VM proof: pure planner tests + drag-ghost
       screenshots Light/Dark/Glass.
+- [ ] Mail Leap-25 live proof: real autoconfig and
+      Autodiscover providers (including same-domain and
+      cross-provider redirects, OAuth2-only providers,
+      plaintext/POP3-only results, malformed/oversized
+      documents) from the account dialog; RFC 6186 SRV
+      lookup once a DNS resolver exists; rules manager,
+      operator search, custom saved searches, and save-all
+      attachments on real Windows/macOS incl. high-DPI,
+      screen reader, and es/fr/de native review. VM proof:
+      scripted-transport/unit tests and Light/Dark/Glass
+      screenshots only.
+- [ ] Calendar Leap-25 live proof: CalDAV ACL and
+      Microsoft Graph sharing/delegation enforcement and
+      interop (local grants currently change no server
+      permission), VFREEBUSY exchange with real
+      Google/Apple/Outlook clients, and "this and
+      following" split on real Windows/macOS incl.
+      high-DPI, screen reader, and es/fr/de native review.
+      VM proof: unit/GUI tests and Light/Dark/Glass
+      screenshots only.
 
 ### Calendar (chief)
 

@@ -273,3 +273,23 @@ RFC 9425 quotas fetched by sync. P1 registry catalog pin
 facades remain registered exactly once in full; the
 registry set-equality test still names only the backup
 (9) and store (8) facade verbs owned by other lanes.
+
+## Update: mail autodiscovery + calendar sharing/free-busy (2026-12-19)
+
+Six facade verbs joined the bus (Mail/Calendar Leap-25):
+`mail.autodiscovery_plan` (read, audited, sensitive;
+stateless HTTPS/domain-pinned candidate plan, SRV names
+listed not queried), `mail.parse_discovery_document`
+(read, audited, sensitive; supplied autoconfig/Autodiscover
+document parsed with bounded entity-safe XML, redirects
+named not followed), `calendar.list_shares` (details
+grant, audited, sensitive), `calendar.grant_share` and
+`calendar.revoke_share` (control, always confirm, sensitive, Owner
+refused locally, undo restores the previous/revoked local
+grant; no server ACL claimed), and
+`calendar.export_freebusy` (read, audited, sensitive;
+VFREEBUSY busy spans only). P1 registry catalog pin
+297 -> 303 (measured: +2 Mail, +4 Calendar). Mail and
+Calendar facades remain registered exactly once in full;
+the registry set-equality test still names only other
+lanes' unwired verbs.

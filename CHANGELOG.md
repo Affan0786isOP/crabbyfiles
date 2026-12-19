@@ -7,6 +7,30 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Mail autodiscovery/rules/search/attachments; Calendar sharing/free-busy/split (2026-12-19)
+- **Find settings**: the account dialog discovers IMAP/SMTP
+  settings via Mozilla autoconfig and Microsoft
+  Autodiscover over HTTPS with domain-pinned hosts, bounded
+  XML parsing, ranked secure servers, and named warnings.
+  No password is sent; plaintext and POP3 results are shown
+  as unusable rather than selected. SRV discovery is not
+  queried yet and live-provider proof is still owed.
+- **Rules manager + search depth**: create, edit, reorder,
+  dry-run, and confirm-delete filter rules; operator
+  queries run through the inverted index; up to four custom
+  saved searches persist and keep operator semantics.
+  Save-all attachments reports saved/skipped/failed parts
+  and total size honestly.
+- **Calendar sharing**: persisted local free-busy/viewer/
+  editor-delegate grants with expiry and confirm-revoke,
+  next-7-days VFREEBUSY export with busy spans only, and
+  "this and following" recurrence split from occurrence
+  detail. Local grants do not claim server ACL changes.
+- **Agent bus**: `autodiscovery_plan`,
+  `parse_discovery_document`, `list_shares`, `grant_share`,
+  `revoke_share`, and `export_freebusy`; P1 catalog pin
+  297 -> 303. New chrome strings localized en/es/fr/de.
+
 ### Mail JMAP edit push, quota, vacation, push; Calendar drag (2026-12-18)
 - **JMAP local edits now push**: flag/move/delete edits
   made offline queue persistently and push via

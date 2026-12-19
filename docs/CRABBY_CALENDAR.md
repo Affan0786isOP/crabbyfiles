@@ -116,3 +116,37 @@ editor, which owns series/exception semantics; keyboard
 users keep the editor path. Pure planner in
 `src/views.rs` (`plan_drag`); real-desktop pointer proof
 owed (TESTING_BACKLOG Calendar section).
+
+## Leap-25: sharing/delegation, free-busy, series split (2026-12-19)
+
+- **Sharing dialog**: sidebar Share opens an opaque modal
+  for the selected calendar. Grants are local and persisted
+  in store meta (`crabby-shares 1`, strict bounded format;
+  corrupt records fail load by name rather than silently
+  unsharing). Levels are Free/busy only, Viewer, and Editor
+  (the delegate level), with optional 30/90/365-day expiry.
+  Expired grants are retained and labeled expired. Revoke
+  needs a confirming second click. Owner is not grantable
+  locally because ownership transfer is a server/account
+  operation. The dialog states plainly that no server
+  permission changes: CalDAV ACL / Microsoft Graph sharing
+  enforcement and interop are still owed.
+- **Free/busy**: the sharing dialog previews the next 7
+  days (busy-span count and minutes, titles never included)
+  and exports `crabby-freebusy.ics` to Downloads as a
+  VFREEBUSY document. Nothing is sent.
+- **Recurrence editing**: occurrence detail gains "This and
+  following" for recurring events. First click arms and
+  explains; second click applies the existing atomic series
+  split, persists, and opens the new series in the editor.
+- **Agent facade**: `list_shares` (details grant, audited,
+  sensitive), `grant_share` / `revoke_share` (always
+  confirm, sensitive, Owner refused, previous/revoked grant returned
+  for undo; bus undo restores), and `export_freebusy`
+  (read-gated, audited, sensitive, 366-day cap, busy spans
+  only). Agent-hosted grants live in the facade session;
+  the GUI persists its own grants in store meta.
+- New chrome strings are localized en/es/fr/de; detailed
+  dialog notices remain English. Live CalDAV/Graph sharing,
+  free-busy interop, and real-desktop proof are owed in
+  TESTING_BACKLOG.

@@ -780,6 +780,62 @@ impl AccountSetupForm {
         }
     }
 
+    /// Leap-25: fill the IMAP/SMTP fields from an
+    /// autodiscovery result. Only selectable (TLS, usable
+    /// auth) servers are applied; the password field is
+    /// never touched, nothing is saved or contacted, and
+    /// the notice names the source so the user can check
+    /// the servers before saving. Returns the notice.
+    pub fn apply_discovery(
+        &mut self,
+        result: &crate::autodiscovery::DiscoveryResult,
+    ) -> Result<String, String> {
+        use crate::autodiscovery::DiscoveredKind;
+        let imap = result.best(DiscoveredKind::Imap);
+        let smtp = result.best(DiscoveredKind::Smtp);
+        if imap.is_none() && smtp.is_none() {
+            return Err(format!(
+                "Discovery found no usable IMAP/SMTP server. {}",
+                result.warnings.join(" ")
+            ));
+        }
+        self.protocol = AccountProtocol::ImapSmtp;
+        if let Some(server) = imap {
+            self.imap_host = server.host.clone();
+            self.imap_port = server.port.to_string();
+            self.imap_tls = server.tls;
+            if !server.username.is_empty() {
+                self.imap_username = server.username.clone();
+            }
+        }
+        if let Some(server) = smtp {
+            self.smtp_host = server.host.clone();
+            self.smtp_port = server.port.to_string();
+            self.smtp_tls = server.tls;
+            if !server.username.is_empty() {
+                self.smtp_username = server.username.clone();
+            }
+        }
+        let mut notice = result.summary();
+        let oauth_only = [imap, smtp].into_iter().flatten().any(|server| {
+            !server.auth.is_empty()
+                && server
+                    .auth
+                    .iter()
+                    .all(|a| *a == crate::autodiscovery::DiscoveredAuth::OAuth2)
+        });
+        if oauth_only {
+            notice.push_str(" This provider expects OAuth2 sign-in; a password may be refused.");
+        }
+        if !result.warnings.is_empty() {
+            notice.push(' ');
+            notice.push_str(&result.warnings.join(" "));
+        }
+        self.errors.clear();
+        self.notice = notice.clone();
+        Ok(notice)
+    }
+
     /// Session URL that will be used: the typed value, or the
     /// RFC 8620 well-known derivation from the email domain.
     pub fn resolved_jmap_session_url(&self) -> String {
@@ -3744,5 +3800,34 @@ mod tests {
         assert_eq!(rounds, 1, "first round quiet, second resyncs");
         let _ = imap.logout();
         server.join().unwrap();
+    }
+
+    #[test]
+    fn apply_discovery_fills_servers_and_never_touches_password() {
+        let mut form = AccountSetupForm::default();
+        form.email = "ada@example.com".into();
+        form.password = "keep-me".into();
+        let result = crate::autodiscovery::parse_autoconfig(
+            br#"<?xml version="1.0"?>
+<clientConfig version="1.1"><emailProvider id="example.com">
+<domain>example.com</domain><displayName>Example Mail</displayName>
+<incomingServer type="imap"><hostname>imap.example.com</hostname><port>993</port>
+<socketType>SSL</socketType><authentication>password-cleartext</authentication>
+<username>%EMAILADDRESS%</username></incomingServer>
+<outgoingServer type="smtp"><hostname>smtp.example.com</hostname><port>587</port>
+<socketType>STARTTLS</socketType><authentication>password-cleartext</authentication>
+<username>%EMAILLOCALPART%</username></outgoingServer>
+</emailProvider></clientConfig>"#,
+            "ada@example.com",
+            "https://autoconfig.example.com/mail/config-v1.1.xml",
+        )
+        .unwrap();
+        let notice = form.apply_discovery(&result).unwrap();
+        assert_eq!(form.imap_host, "imap.example.com");
+        assert_eq!(form.imap_port, "993");
+        assert_eq!(form.smtp_host, "smtp.example.com");
+        assert_eq!(form.smtp_username, "ada");
+        assert_eq!(form.password, "keep-me");
+        assert!(notice.contains("nothing was contacted with your password"));
     }
 }

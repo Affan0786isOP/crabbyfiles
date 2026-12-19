@@ -1596,6 +1596,124 @@ impl AgentApi {
         Ok(edits)
     }
 
+    /// Leap-25: the HTTPS host-pinned autodiscovery plan
+    /// for an address (autoconfig + Autodiscover candidates,
+    /// SRV names listed as not queried). Stateless, no
+    /// network, no credentials; audited because the address
+    /// is personal data.
+    pub fn autodiscovery_plan(
+        &mut self,
+        email: &str,
+        now: i64,
+    ) -> Result<crate::autodiscovery::DiscoveryPlan, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "autodiscovery_plan",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        match crate::autodiscovery::plan_discovery(email) {
+            Ok(plan) => {
+                self.log(
+                    now,
+                    "autodiscovery_plan",
+                    format!(
+                        "{} candidates for domain {}",
+                        plan.candidates.len(),
+                        plan.domain
+                    ),
+                    true,
+                    "read-only plan; nothing contacted",
+                );
+                Ok(plan)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "autodiscovery_plan",
+                    format!("refused: {e}"),
+                    false,
+                    "no state changed",
+                );
+                Err(e)
+            }
+        }
+    }
+
+    /// Leap-25: parse a supplied autoconfig or Autodiscover
+    /// document (stateless; the facade has no transport, so
+    /// live discovery stays in the GUI account dialog).
+    /// `source` is "autoconfig" or "autodiscover". A
+    /// redirect document is reported as an error naming the
+    /// redirect, never followed here.
+    pub fn parse_discovery_document(
+        &mut self,
+        source: &str,
+        email: &str,
+        document: &str,
+        now: i64,
+    ) -> Result<crate::autodiscovery::DiscoveryResult, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "parse_discovery_document",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let parsed = match source {
+            "autoconfig" => crate::autodiscovery::parse_autoconfig(
+                document.as_bytes(),
+                email,
+                "supplied document",
+            ),
+            "autodiscover" => match crate::autodiscovery::parse_autodiscover(
+                document.as_bytes(),
+                email,
+                "supplied document",
+            ) {
+                Ok(Ok(result)) => Ok(result),
+                Ok(Err(crate::autodiscovery::AutodiscoverRedirect::Address(addr))) => Err(format!(
+                    "Autodiscover redirectAddr to {addr}; not followed by this facade"
+                )),
+                Ok(Err(crate::autodiscovery::AutodiscoverRedirect::Url(url))) => Err(format!(
+                    "Autodiscover redirectUrl to {url}; not followed by this facade"
+                )),
+                Err(e) => Err(e),
+            },
+            other => Err(format!(
+                "unknown discovery source {other:?}; use autoconfig or autodiscover"
+            )),
+        };
+        match &parsed {
+            Ok(result) => self.log(
+                now,
+                "parse_discovery_document",
+                format!(
+                    "{} server(s) from {}",
+                    result.servers.len(),
+                    result.source.label()
+                ),
+                true,
+                "read-only parse; nothing contacted or saved",
+            ),
+            Err(e) => self.log(
+                now,
+                "parse_discovery_document",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            ),
+        }
+        parsed
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let p = self.permissions;
         let read_reason = if p.can_read {
@@ -1918,6 +2036,20 @@ impl AgentApi {
             info(
                 "pending_jmap_edits",
                 "Queued local flag/move/delete edits on JMAP mail awaiting Email/set push, with last named failure or conflict",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "autodiscovery_plan",
+                "HTTPS host-pinned account autodiscovery plan for an address (autoconfig + Autodiscover candidates; SRV names listed as not queried); no network, no credentials",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "parse_discovery_document",
+                "Parse a supplied Mozilla autoconfig or Microsoft Autodiscover document into ranked IMAP/SMTP servers with named warnings (plaintext/POP3 refused); stateless, redirects named not followed",
                 p.can_read,
                 false,
                 read_reason.clone(),
@@ -3580,5 +3712,50 @@ mod tests {
                 "{name} advertised"
             );
         }
+    }
+
+    #[test]
+    fn leap25_autodiscovery_verbs_are_read_gated_and_stateless() {
+        let now = 1_700_000_100i64;
+        let (mut api, _account, _inbox) = demo_api(AgentPermissions::default());
+        let plan = api.autodiscovery_plan("ada@example.com", now).unwrap();
+        assert_eq!(plan.domain, "example.com");
+        assert_eq!(plan.candidates.len(), 4);
+        assert!(plan
+            .candidates
+            .iter()
+            .all(|c| c.url.starts_with("https://")));
+        let document = r#"<?xml version="1.0"?>
+<clientConfig version="1.1"><emailProvider id="example.com">
+<domain>example.com</domain><displayName>Example Mail</displayName>
+<incomingServer type="imap"><hostname>imap.example.com</hostname><port>993</port>
+<socketType>SSL</socketType><authentication>password-cleartext</authentication>
+<username>%EMAILADDRESS%</username></incomingServer>
+<outgoingServer type="smtp"><hostname>smtp.example.com</hostname><port>587</port>
+<socketType>STARTTLS</socketType><authentication>password-cleartext</authentication>
+<username>%EMAILADDRESS%</username></outgoingServer>
+</emailProvider></clientConfig>"#;
+        let result = api
+            .parse_discovery_document("autoconfig", "ada@example.com", document, now)
+            .unwrap();
+        assert_eq!(
+            result.best(crate::DiscoveredKind::Imap).unwrap().host,
+            "imap.example.com"
+        );
+        assert_eq!(result.best(crate::DiscoveredKind::Smtp).unwrap().port, 587);
+        for name in ["autodiscovery_plan", "parse_discovery_document"] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name),
+                "{name} advertised"
+            );
+        }
+        let (mut denied, _a, _i) = demo_api(AgentPermissions {
+            can_read: false,
+            ..AgentPermissions::default()
+        });
+        assert!(denied.autodiscovery_plan("ada@example.com", now).is_err());
+        assert!(denied
+            .parse_discovery_document("autoconfig", "ada@example.com", document, now)
+            .is_err());
     }
 }

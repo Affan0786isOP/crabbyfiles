@@ -65,6 +65,7 @@ use crate::scheduling::{
     AttendeeAvailability, FbType, HoldBook, SchedulingRequest, SlotCandidate, TentativeHold,
 };
 use crate::series_split::{plan_series_split, split_series, SeriesSplit, SeriesSplitPlan};
+use crate::sharing::{write_freebusy, ShareGrant, ShareList, SharePermission};
 use crate::transition_planner::{
     plan_transitions, transition_events_from_store, TransitionConfig, TransitionPlan,
 };
@@ -306,6 +307,11 @@ pub struct AgentApi {
     /// focus windows) held by the host; the store file does
     /// not persist it yet, so the facade owns it explicitly.
     pub presence: PresenceProfile,
+    /// Leap-25 sharing/delegation grants held by the host
+    /// (the GUI persists them in store meta; this facade
+    /// owns the list explicitly, like `holds`). Local
+    /// grants only - no server ACL is claimed or changed.
+    pub shares: ShareList,
     pub permissions: AgentPermissions,
     next_id: u64,
     audit: Vec<AuditEntry>,
@@ -318,6 +324,7 @@ impl AgentApi {
             holds: HoldBook::new(),
             journal: Vec::new(),
             presence: PresenceProfile::default(),
+            shares: ShareList::new(),
             permissions,
             next_id: 1,
             audit: Vec::new(),
@@ -1589,6 +1596,180 @@ impl AgentApi {
         }
     }
 
+    /// Leap-25: sharing/delegation grants (local model;
+    /// grantee addresses are details-grant data, audited).
+    pub fn list_shares(&mut self, now: i64) -> Result<Vec<ShareGrant>, String> {
+        if !self.permissions.can_read || !self.permissions.can_read_details {
+            let e = "permission denied: share grants need the details grant".to_string();
+            self.log(
+                now,
+                "list_shares",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let grants = self.shares.grants().to_vec();
+        self.log(
+            now,
+            "list_shares",
+            format!("{} share grant(s) listed", grants.len()),
+            true,
+            "read-only",
+        );
+        Ok(grants)
+    }
+
+    /// Leap-25: grant or update a share. Always confirms
+    /// (sharing exposes a calendar; delegation lets another
+    /// person edit). Owner is refused: ownership transfer
+    /// is a server/account operation, not a local grant.
+    /// Returns the previous grant for undo, if any. Local
+    /// only - no server ACL is changed or claimed.
+    pub fn grant_share(
+        &mut self,
+        calendar_id: &str,
+        grantee: &str,
+        permission: SharePermission,
+        expires_at_unix: Option<i64>,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Option<ShareGrant>, String> {
+        self.gate_inner("grant_share", confirmed, now, true)?;
+        let refuse = |api: &mut Self, msg: String| {
+            api.log(
+                now,
+                "grant_share",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            msg
+        };
+        if self.store.calendar(calendar_id).is_none() {
+            return Err(refuse(self, format!("no calendar with id {calendar_id}")));
+        }
+        if permission == SharePermission::Owner {
+            return Err(refuse(
+                self,
+                "owner cannot be granted locally; ownership transfer is a server/account operation"
+                    .into(),
+            ));
+        }
+        let previous = self
+            .shares
+            .grants()
+            .iter()
+            .find(|g| {
+                g.calendar_id == calendar_id && g.grantee.eq_ignore_ascii_case(grantee.trim())
+            })
+            .cloned();
+        if !self
+            .shares
+            .grant(calendar_id, grantee, permission, now, expires_at_unix)
+        {
+            return Err(refuse(
+                self,
+                "grant refused: bad grantee address, past expiry, or grant list full".into(),
+            ));
+        }
+        self.log(
+            now,
+            "grant_share",
+            format!(
+                "{calendar_id} shared with {grantee} as {} (local grant; no server ACL changed)",
+                permission.name()
+            ),
+            true,
+            "revoke the grant, or restore the previous permission",
+        );
+        Ok(previous)
+    }
+
+    /// Leap-25: revoke a share. Always confirms. Returns
+    /// the revoked grant for undo.
+    pub fn revoke_share(
+        &mut self,
+        calendar_id: &str,
+        grantee: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<ShareGrant, String> {
+        self.gate_inner("revoke_share", confirmed, now, true)?;
+        let existing = self
+            .shares
+            .grants()
+            .iter()
+            .find(|g| {
+                g.calendar_id == calendar_id && g.grantee.eq_ignore_ascii_case(grantee.trim())
+            })
+            .cloned();
+        let Some(existing) = existing else {
+            let msg = format!("no share grant for {grantee} on {calendar_id}");
+            self.log(
+                now,
+                "revoke_share",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            return Err(msg);
+        };
+        self.shares.revoke(calendar_id, grantee);
+        self.log(
+            now,
+            "revoke_share",
+            format!("share of {calendar_id} with {grantee} revoked (local grant)"),
+            true,
+            "re-grant the previous permission",
+        );
+        Ok(existing)
+    }
+
+    /// Leap-25: VFREEBUSY document for a window (busy spans
+    /// only, no titles - the free/busy-only sharee view).
+    /// Audited; window capped like `free_busy`.
+    pub fn export_freebusy(
+        &mut self,
+        owner_address: &str,
+        start: DateTime,
+        end: DateTime,
+        dtstamp: DateTime,
+        now: i64,
+    ) -> Result<String, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "export_freebusy",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        if end < start || start.seconds_until(end) > MAX_WINDOW_DAYS * 86_400 {
+            let msg = format!("free/busy window invalid or wider than {MAX_WINDOW_DAYS} days");
+            self.log(
+                now,
+                "export_freebusy",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            return Err(msg);
+        }
+        let doc = write_freebusy(&self.store, owner_address, start, end, dtstamp);
+        self.log(
+            now,
+            "export_freebusy",
+            format!("VFREEBUSY exported ({} bytes, busy spans only)", doc.len()),
+            true,
+            "read-only export",
+        );
+        Ok(doc)
+    }
+
     /// Day brief (presence): location, out-of-office state,
     /// event load, and planned focus for one date. Read-only.
     pub fn presence_day_brief(&mut self, date: Date, now: i64) -> Result<DayBrief, String> {
@@ -1982,6 +2163,34 @@ impl AgentApi {
                 p.can_control,
                 p.require_confirmation,
                 control_reason.clone(),
+            ),
+            info(
+                "list_shares",
+                "List calendar sharing/delegation grants (grantee addresses; details grant, audited; local grants, no server ACL claimed)",
+                p.can_read && p.can_read_details,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "grant_share",
+                "Grant/update a calendar share (freebusy/viewer/editor-delegate; owner refused locally; always confirms; local grant only)",
+                p.can_control,
+                true,
+                control_reason.clone(),
+            ),
+            info(
+                "revoke_share",
+                "Revoke a calendar share grant (always confirms; local grant only)",
+                p.can_control,
+                true,
+                control_reason.clone(),
+            ),
+            info(
+                "export_freebusy",
+                "Export a VFREEBUSY document for a window (busy spans only, no titles; audited)",
+                p.can_read,
+                false,
+                read_reason.clone(),
             ),
             info(
                 "update_event",
@@ -3149,7 +3358,7 @@ mod tests {
         assert!(
             !find("build_itip_message").allowed && find("build_itip_message").requires_confirmation
         );
-        assert_eq!(actions.len(), 38); // +Leap-22 JSCalendar import/export // +Leap-9 scheduling, +Leap-11 conflict, +Leap-12 availability, +Leap-13 transitions, +Leap-14 series split, +presence (4), +Leap-15 preview_availability + iTIP apply/build
+        assert_eq!(actions.len(), 42); // +Leap-25 sharing/free-busy (4); earlier: Leap-22 JSCalendar, Leap-9 scheduling, Leap-11 conflict, Leap-12 availability, Leap-13 transitions, Leap-14 series split, presence (4), Leap-15 preview/iTIP
     }
 
     #[test]
@@ -3905,5 +4114,91 @@ mod tests {
             .unwrap();
         assert_eq!(split.plan.new_count, Some(2));
         assert_eq!(api.store.events.len(), 2);
+    }
+
+    #[test]
+    fn leap25_sharing_and_freebusy_verbs_are_gated() {
+        let now = 1_797_595_200;
+        let mut api = demo_api(AgentPermissions::default());
+        // Details grant required to list grantee addresses.
+        assert!(api.list_shares(now).is_err());
+        // Control + confirmation required to grant/revoke.
+        assert!(api
+            .grant_share(
+                "personal",
+                "maya@example.com",
+                SharePermission::Viewer,
+                None,
+                true,
+                now
+            )
+            .is_err());
+
+        let mut api = demo_api(AgentPermissions {
+            can_read_details: true,
+            can_control: true,
+            ..AgentPermissions::default()
+        });
+        let calendar_id = api.store.calendars[0].id.clone();
+        assert!(api
+            .grant_share(
+                &calendar_id,
+                "maya@example.com",
+                SharePermission::Editor,
+                None,
+                false,
+                now
+            )
+            .is_err());
+        assert!(api
+            .grant_share(
+                &calendar_id,
+                "maya@example.com",
+                SharePermission::Owner,
+                None,
+                true,
+                now
+            )
+            .is_err());
+        let previous = api
+            .grant_share(
+                &calendar_id,
+                "maya@example.com",
+                SharePermission::Editor,
+                None,
+                true,
+                now,
+            )
+            .unwrap();
+        assert!(previous.is_none());
+        assert_eq!(api.list_shares(now).unwrap().len(), 1);
+        let revoked = api
+            .revoke_share(&calendar_id, "maya@example.com", true, now)
+            .unwrap();
+        assert_eq!(revoked.permission, SharePermission::Editor);
+        assert!(api.list_shares(now).unwrap().is_empty());
+
+        let doc = api
+            .export_freebusy(
+                "me@example.com",
+                at(2026, 12, 15, 0, 0),
+                at(2026, 12, 22, 0, 0),
+                at(2026, 12, 15, 0, 0),
+                now,
+            )
+            .unwrap();
+        assert!(doc.contains("BEGIN:VFREEBUSY"));
+        assert!(!doc.contains("SUMMARY"));
+        for name in [
+            "list_shares",
+            "grant_share",
+            "revoke_share",
+            "export_freebusy",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name),
+                "{name} advertised"
+            );
+        }
     }
 }

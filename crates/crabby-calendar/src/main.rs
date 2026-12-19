@@ -149,6 +149,50 @@ impl Text {
         out.push('…');
         out
     }
+    /// Word-wrap to `max` px lines (hard-breaking a word
+    /// longer than a whole line). Leap-25 sharing hint.
+    fn wrap(&self, s: &str, size: f32, max: f32) -> Vec<String> {
+        if max <= 0.0 {
+            return Vec::new();
+        }
+        let mut lines: Vec<String> = Vec::new();
+        let mut line = String::new();
+        for word in s.split_whitespace() {
+            let mut word = word.to_string();
+            while self.width(&word, size) > max {
+                let mut head = String::new();
+                for ch in word.chars() {
+                    if self.width(&head, size) + self.width(&ch.to_string(), size) > max {
+                        break;
+                    }
+                    head.push(ch);
+                }
+                if head.is_empty() {
+                    break;
+                }
+                if !line.is_empty() {
+                    lines.push(std::mem::take(&mut line));
+                }
+                word = word[head.len()..].to_string();
+                lines.push(head);
+            }
+            let cand = if line.is_empty() {
+                word.clone()
+            } else {
+                format!("{line} {word}")
+            };
+            if self.width(&cand, size) <= max {
+                line = cand;
+            } else {
+                lines.push(std::mem::take(&mut line));
+                line = word;
+            }
+        }
+        if !line.is_empty() {
+            lines.push(line);
+        }
+        lines
+    }
 }
 
 // ---------- app state ----------
@@ -761,9 +805,27 @@ struct CalendarForm {
     confirm_delete: bool,
 }
 
+/// Leap-25 sharing/delegation dialog state. Grants are
+/// local (persisted in store meta); the dialog states
+/// plainly that no server permission changes. Editor is
+/// the delegate level; Owner is not grantable locally.
+struct SharingForm {
+    calendar_idx: usize,
+    grantee: String,
+    permission: SharePermission,
+    /// 0 never, 1 = 30 days, 2 = 90 days, 3 = 1 year.
+    expiry_idx: usize,
+    selected_grant: usize,
+    /// Zero-based page of the 4-row grant list.
+    page: usize,
+    confirm_revoke: bool,
+    notice: String,
+}
+
 enum Dialog {
     New(Box<NewEventForm>),
     Calendar(Box<CalendarForm>),
+    Sharing(Box<SharingForm>),
     Detail {
         event_id: String,
         occurrence_start: DateTime,
@@ -909,6 +971,11 @@ struct App {
     drag: Option<EventDrag>,
     /// Geometry of the last drawn timeline (drag input).
     timeline_geom: Option<TimelineGeom>,
+    /// Leap-25 sharing grants (persisted via store meta).
+    shares: ShareList,
+    /// Leap-25 series-split arm: (event id, occurrence)
+    /// awaiting the confirming second click.
+    split_armed: Option<(String, DateTime)>,
 }
 
 impl App {
@@ -1144,6 +1211,170 @@ impl App {
             field: 0,
             editing_id: Some(event.id.clone()),
         })));
+    }
+
+    fn open_sharing(&mut self) {
+        self.dialog = Some(Dialog::Sharing(Box::new(SharingForm {
+            calendar_idx: 0,
+            grantee: String::new(),
+            permission: SharePermission::Viewer,
+            expiry_idx: 0,
+            selected_grant: 0,
+            page: 0,
+            confirm_revoke: false,
+            notice: String::new(),
+        })));
+    }
+
+    fn sharing_grant(&mut self) {
+        let Some(Dialog::Sharing(form)) = &self.dialog else {
+            return;
+        };
+        let Some(cal) = self.store.calendars.get(form.calendar_idx).cloned() else {
+            return;
+        };
+        let grantee = form.grantee.trim().to_string();
+        let permission = form.permission;
+        let now = now_utc().epoch_seconds_as_utc();
+        let expires = match form.expiry_idx {
+            1 => Some(now + 30 * 86_400),
+            2 => Some(now + 90 * 86_400),
+            3 => Some(now + 365 * 86_400),
+            _ => None,
+        };
+        if self
+            .shares
+            .grant(&cal.id, &grantee, permission, now, expires)
+        {
+            self.status = format!(
+                "{} shared with {} as {} (local grant; no server permission changed)",
+                cal.name,
+                grantee,
+                permission.label()
+            );
+            if let Some(Dialog::Sharing(form)) = &mut self.dialog {
+                form.notice = self.status.clone();
+                form.grantee.clear();
+                form.confirm_revoke = false;
+            }
+            self.persist();
+        } else if let Some(Dialog::Sharing(form)) = &mut self.dialog {
+            form.notice =
+                "Grant refused: enter a valid email address (or the grant list is full).".into();
+        }
+    }
+
+    fn sharing_revoke(&mut self) {
+        let Some(Dialog::Sharing(form)) = &self.dialog else {
+            return;
+        };
+        let Some(cal) = self.store.calendars.get(form.calendar_idx).cloned() else {
+            return;
+        };
+        let grants: Vec<ShareGrant> = self
+            .shares
+            .grants_for_calendar(&cal.id)
+            .into_iter()
+            .cloned()
+            .collect();
+        let Some(grant) = grants.get(form.selected_grant).cloned() else {
+            if let Some(Dialog::Sharing(form)) = &mut self.dialog {
+                form.notice = "No grant selected to revoke.".into();
+            }
+            return;
+        };
+        if !form.confirm_revoke {
+            if let Some(Dialog::Sharing(form)) = &mut self.dialog {
+                form.confirm_revoke = true;
+                form.notice = format!(
+                    "Revoke {} access for {}? Click Revoke again to confirm.",
+                    grant.permission.label(),
+                    grant.grantee
+                );
+            }
+            return;
+        }
+        self.shares.revoke(&cal.id, &grant.grantee);
+        self.status = format!("Share with {} revoked", grant.grantee);
+        if let Some(Dialog::Sharing(form)) = &mut self.dialog {
+            form.confirm_revoke = false;
+            form.selected_grant = 0;
+            form.notice = self.status.clone();
+        }
+        self.persist();
+    }
+
+    /// Export a VFREEBUSY .ics for the next 7 days to
+    /// Downloads (busy spans only, no titles). Honest
+    /// status with the path; nothing is sent anywhere.
+    fn sharing_export_freebusy(&mut self) {
+        let start = DateTime::midnight(self.focus);
+        let end = start.add_days(7);
+        let owner = self
+            .meta
+            .caldav
+            .as_ref()
+            .map(|c| c.username.clone())
+            .unwrap_or_default();
+        let doc = write_freebusy(&self.store, &owner, start, end, now_utc());
+        let dir = std::env::var_os("HOME")
+            .map(|home| std::path::PathBuf::from(home).join("Downloads"))
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let path = dir.join("crabby-freebusy.ics");
+        match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, &doc)) {
+            Ok(()) => {
+                self.status = format!(
+                    "Free/busy for the next 7 days written to {} (busy spans only, no titles; nothing sent)",
+                    path.display()
+                );
+            }
+            Err(e) => {
+                self.status = format!("Could not write free/busy file: {e}");
+            }
+        }
+        if let Some(Dialog::Sharing(form)) = &mut self.dialog {
+            form.notice = self.status.clone();
+        }
+    }
+
+    /// Leap-25 recurrence depth: "this and following"
+    /// series split from the detail dialog. First click
+    /// arms with a plain-language warning; second click
+    /// splits (original truncated, new series from this
+    /// occurrence, later exceptions re-homed) and opens
+    /// the new series in the editor.
+    fn split_series_action(&mut self, event_id: &str, occurrence_start: DateTime) {
+        if self.split_armed.as_ref() != Some(&(event_id.to_string(), occurrence_start)) {
+            self.split_armed = Some((event_id.to_string(), occurrence_start));
+            self.status = format!(
+                "Split series at {}? Earlier occurrences keep the old rule; this and following become a new series. Click again to confirm.",
+                occurrence_start.date.pretty()
+            );
+            return;
+        }
+        self.split_armed = None;
+        self.next_id += 1;
+        let new_id = format!("crabby-{}@crabby-calendar", self.next_id);
+        match split_series(
+            &mut self.store,
+            event_id,
+            occurrence_start,
+            &new_id,
+            OccurrenceEdit::default(),
+        ) {
+            Ok(split) => {
+                self.status = format!(
+                    "Series split: {} occurrence(s) kept on the original, new series from {}",
+                    split.plan.occurrences_before,
+                    occurrence_start.date.pretty()
+                );
+                self.persist();
+                self.open_edit_event(&split.plan.new_series_id.clone());
+            }
+            Err(e) => {
+                self.status = format!("Could not split series: {e}");
+            }
+        }
     }
 
     fn open_new_calendar(&mut self) {
@@ -1828,6 +2059,11 @@ impl App {
     /// the in-memory change stands but the user knows it is not on
     /// disk yet.
     fn persist(&mut self) {
+        self.meta.shares = if self.shares.grants().is_empty() {
+            String::new()
+        } else {
+            self.shares.to_text()
+        };
         self.meta.reminder_state = self.reminder_engine.serialize();
         if let Some(caldav) = &mut self.meta.caldav {
             caldav.sync_session = self.caldav_session.serialize();
@@ -2173,6 +2409,7 @@ impl App {
                 true
             }
             "calform:name" => matches!(self.dialog, Some(Dialog::Calendar(_))),
+            "sharing:grantee" => matches!(self.dialog, Some(Dialog::Sharing(_))),
             "caldav:server" => {
                 if let Some(Dialog::CalDav(form)) = &mut self.dialog {
                     form.field = 0;
@@ -2501,6 +2738,12 @@ impl App {
                     self.editing = true;
                 }
             }
+            "sharing:grantee" => {
+                if let Some(Dialog::Sharing(form)) = &mut self.dialog {
+                    form.grantee = text.chars().filter(|c| !c.is_control()).collect();
+                    self.editing = true;
+                }
+            }
             "caldav:server" => {
                 if let Some(Dialog::CalDav(form)) = &mut self.dialog {
                     form.server_url = text.chars().filter(|c| !c.is_control()).collect();
@@ -2691,6 +2934,15 @@ impl App {
     }
 
     fn activate(&mut self, id: &str) {
+        if let Some(rest) = id.strip_prefix("sharing:grant-row:") {
+            if let Ok(index) = rest.parse::<usize>() {
+                if let Some(Dialog::Sharing(form)) = &mut self.dialog {
+                    form.selected_grant = index;
+                    form.confirm_revoke = false;
+                }
+            }
+            return;
+        }
         if let Some(name) = id.strip_prefix("theme:") {
             let kind = match name {
                 "light" => ThemeKind::Light,
@@ -3188,6 +3440,77 @@ impl App {
                     }
                 }
             }
+            "detail:split-following" => {
+                if let Some(Dialog::Detail {
+                    event_id,
+                    occurrence_start,
+                }) = &self.dialog
+                {
+                    let (event_id, start) = (event_id.clone(), *occurrence_start);
+                    self.split_series_action(&event_id, start);
+                    if matches!(self.dialog, Some(Dialog::New(_))) {
+                        self.editing = true;
+                        self.pending_focus = Some("form:title".into());
+                    }
+                }
+            }
+            "sharing-open" if self.dialog.is_none() => {
+                self.open_sharing();
+                self.editing = true;
+                self.pending_focus = Some("sharing:grantee".into());
+            }
+            "sharing:grantee" => self.sync_edit_focus(id),
+            "sharing:calendar" => {
+                let n = self.store.calendars.len().max(1);
+                if let Some(Dialog::Sharing(form)) = &mut self.dialog {
+                    form.calendar_idx = (form.calendar_idx + 1) % n;
+                    form.selected_grant = 0;
+                    form.page = 0;
+                    form.confirm_revoke = false;
+                }
+                self.editing = false;
+            }
+            "sharing:permission" => {
+                if let Some(Dialog::Sharing(form)) = &mut self.dialog {
+                    form.permission = form.permission.next_grantable();
+                }
+                self.editing = false;
+            }
+            "sharing:expiry" => {
+                if let Some(Dialog::Sharing(form)) = &mut self.dialog {
+                    form.expiry_idx = (form.expiry_idx + 1) % 4;
+                }
+                self.editing = false;
+            }
+            "sharing:page-prev" | "sharing:page-next" => {
+                let calendar_id = if let Some(Dialog::Sharing(form)) = &self.dialog {
+                    self.store
+                        .calendars
+                        .get(form.calendar_idx % self.store.calendars.len().max(1))
+                        .map(|c| c.id.clone())
+                } else {
+                    None
+                };
+                let count = calendar_id
+                    .as_deref()
+                    .map(|id| self.shares.grants_for_calendar(id).len())
+                    .unwrap_or(0);
+                let pages = count.div_ceil(4).max(1);
+                if let Some(Dialog::Sharing(form)) = &mut self.dialog {
+                    let delta = if id == "sharing:page-prev" { -1 } else { 1 };
+                    form.page = (form.page as i32 + delta).clamp(0, pages as i32 - 1) as usize;
+                    form.confirm_revoke = false;
+                }
+                self.editing = false;
+            }
+            "sharing:grant" => self.sharing_grant(),
+            "sharing:revoke" => self.sharing_revoke(),
+            "sharing:export-freebusy" => self.sharing_export_freebusy(),
+            "sharing:close" => {
+                if matches!(self.dialog, Some(Dialog::Sharing(_))) {
+                    self.close_dialog();
+                }
+            }
             // ---- calendar management ----
             "calendar-new" if self.dialog.is_none() => {
                 self.open_new_calendar();
@@ -3407,6 +3730,7 @@ fn dialog_rect(w: f32, h: f32, app: &App) -> Rect {
         Some(Dialog::New(_)) => (560.0, 740.0),
         Some(Dialog::CalDav(_)) => (560.0, 584.0),
         Some(Dialog::Calendar(_)) => (480.0, 440.0),
+        Some(Dialog::Sharing(_)) => (640.0, 680.0),
         _ => (520.0, 500.0),
     };
     Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
@@ -3484,6 +3808,11 @@ fn detail_button_rects(
                 locale.detach_edit.to_string(),
             ));
             x += 150.0;
+            out.push((
+                Rect::new(x, y2 - 48.0, 190.0, 38.0),
+                "split-following",
+                locale.split_following.to_string(),
+            ));
         }
         if has_excluded {
             out.push((
@@ -4271,6 +4600,27 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
         11.5,
         faint,
     );
+    // Leap-25 Share button left of add-calendar.
+    {
+        let share_r = Rect::new(sb.right() - 118.0, geom.calendars_y - 28.0, 70.0, 24.0);
+        p.rounded_rect(share_r, 7.0, Color::WHITE.with_alpha(20));
+        p.border(share_r, 7.0, 1.0, Color::WHITE.with_alpha(36));
+        text.draw_center(
+            p,
+            app.locale.share_btn,
+            share_r.center().x,
+            share_r.center().y + 4.5,
+            12.0,
+            fg,
+        );
+        if !modal {
+            app.hits.push_semantic(
+                share_r,
+                "sharing-open",
+                HitMeta::button(app.locale.sharing_title).disabled(blocked),
+            );
+        }
+    }
     // Add-calendar button at the heading's right edge.
     {
         let add_r = Rect::new(sb.right() - 40.0, geom.calendars_y - 28.0, 24.0, 24.0);
@@ -5666,6 +6016,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             Some(Dialog::Detail { .. }) => app.locale.event_details_dialog,
             Some(Dialog::CalDav(_)) => app.locale.caldav_sync_dialog,
             Some(Dialog::Calendar(_)) => app.locale.calendar_dialog,
+            Some(Dialog::Sharing(_)) => app.locale.sharing_dialog,
             None => app.locale.dialog_word,
         })
         .role(ui::Role::Dialog)
@@ -6814,6 +7165,327 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 true,
             );
         }
+
+        Some(Dialog::Sharing(form)) => {
+            text.draw(
+                p,
+                app.locale.sharing_title,
+                r.x() + 28.0,
+                r.y() + 44.0,
+                20.0,
+                t.text,
+            );
+            let mut hy = r.y() + 66.0;
+            for line in text
+                .wrap(app.locale.sharing_hint, 12.5, r.width() - 56.0)
+                .iter()
+                .take(2)
+            {
+                text.draw(p, line, r.x() + 28.0, hy, 12.5, t.text_muted);
+                hy += 18.0;
+            }
+            let x = r.x() + 28.0;
+            let width = r.width() - 56.0;
+            let cal = app
+                .store
+                .calendars
+                .get(form.calendar_idx % app.store.calendars.len().max(1))
+                .cloned();
+            let cal_name = cal.as_ref().map(|c| c.name.clone()).unwrap_or_default();
+            // Calendar cycle + grantee field + permission /
+            // expiry cycles + grant button.
+            let cal_r = Rect::new(x, r.y() + 96.0, width, 38.0);
+            let grantee_r = Rect::new(x, r.y() + 152.0, width, 38.0);
+            let half = (width - 12.0) / 2.0;
+            let perm_r = Rect::new(x, r.y() + 208.0, half, 38.0);
+            let expiry_r = Rect::new(x + half + 12.0, r.y() + 208.0, half, 38.0);
+            let grant_r = Rect::new(x, r.y() + 254.0, 180.0, 36.0);
+            let expiry_label = match form.expiry_idx {
+                1 => "30 days",
+                2 => "90 days",
+                3 => "1 year",
+                _ => "until revoked",
+            };
+            for (rect, id, label, value, is_text) in [
+                (
+                    cal_r,
+                    "sharing:calendar",
+                    app.locale.calendars,
+                    cal_name.clone(),
+                    false,
+                ),
+                (
+                    grantee_r,
+                    "sharing:grantee",
+                    app.locale.grantee_label,
+                    if form.grantee.is_empty() {
+                        "person@example.com".to_string()
+                    } else {
+                        form.grantee.clone()
+                    },
+                    true,
+                ),
+                (
+                    perm_r,
+                    "sharing:permission",
+                    app.locale.permission_label,
+                    form.permission.label().to_string(),
+                    false,
+                ),
+                (
+                    expiry_r,
+                    "sharing:expiry",
+                    app.locale.expiry_label,
+                    expiry_label.to_string(),
+                    false,
+                ),
+            ] {
+                text.draw(p, label, rect.x() + 2.0, rect.y() - 6.0, 11.5, t.text_muted);
+                p.rounded_rect(rect, 9.0, t.dialog_card());
+                p.border(rect, 9.0, 1.0, t.border);
+                text.draw(
+                    p,
+                    &text.fit(&value, 13.5, rect.width() - 36.0),
+                    rect.x() + 14.0,
+                    rect.center().y + 5.0,
+                    13.5,
+                    if is_text && form.grantee.is_empty() {
+                        t.text_faint
+                    } else {
+                        t.text
+                    },
+                );
+                if !is_text {
+                    chevron(p, rect.right() - 18.0, rect.center().y, 1.0, t.text_faint);
+                }
+                let meta = if is_text {
+                    HitMeta::button(format!("{label}: {value}"))
+                        .role(ui::Role::TextField)
+                        .group(app.locale.sharing_title)
+                        .disabled(blocked)
+                } else {
+                    HitMeta::button(format!("{label}: {value}"))
+                        .group(app.locale.sharing_title)
+                        .disabled(blocked)
+                };
+                app.hits.push_semantic(rect, id, meta);
+            }
+            app.hits.push_semantic(
+                grant_r,
+                "sharing:grant",
+                HitMeta::button(app.locale.grant_btn)
+                    .group(app.locale.sharing_title)
+                    .disabled(blocked),
+            );
+            button(app, text, p, grant_r, app.locale.grant_btn, true);
+            text.draw(
+                p,
+                &text.fit(
+                    "Editor is the delegate level. Owner cannot be granted locally.",
+                    12.0,
+                    width - 196.0,
+                ),
+                grant_r.right() + 16.0,
+                grant_r.center().y + 4.5,
+                12.0,
+                t.text_muted,
+            );
+            // Existing grants for this calendar.
+            let grants: Vec<ShareGrant> = cal
+                .as_ref()
+                .map(|c| {
+                    app.shares
+                        .grants_for_calendar(&c.id)
+                        .into_iter()
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            let now = now_utc().epoch_seconds_as_utc();
+            let mut gy = r.y() + 300.0;
+            let pages = grants.len().div_ceil(4).max(1);
+            let page = form.page.min(pages - 1);
+            text.draw(
+                p,
+                &format!(
+                    "GRANTS ON {} ({}) - PAGE {}/{pages}",
+                    cal_name.to_uppercase(),
+                    grants.len(),
+                    page + 1
+                ),
+                x,
+                gy,
+                11.0,
+                BRAND,
+            );
+            gy += 10.0;
+            if grants.is_empty() {
+                text.draw(
+                    p,
+                    "Not shared with anyone yet.",
+                    x,
+                    gy + 16.0,
+                    12.5,
+                    t.text_muted,
+                );
+                gy += 34.0;
+            }
+            for (slot, grant) in grants.iter().skip(page * 4).take(4).enumerate() {
+                let i = page * 4 + slot;
+                let row = Rect::new(x, gy, width, 30.0);
+                let selected = i == form.selected_grant;
+                p.rounded_rect(row, 9.0, if selected { t.control } else { t.dialog_card() });
+                p.border(
+                    row,
+                    9.0,
+                    if selected { 1.6 } else { 1.0 },
+                    if selected { BRAND } else { t.border },
+                );
+                let state = if grant.is_active(now) {
+                    match grant.expires_at_unix {
+                        Some(e) => format!(
+                            "until {}",
+                            DateTime::from_epoch_seconds_utc(e).date.pretty()
+                        ),
+                        None => "until revoked".to_string(),
+                    }
+                } else {
+                    "expired".to_string()
+                };
+                text.draw(
+                    p,
+                    &text.fit(
+                        &format!(
+                            "{} - {} - {}",
+                            grant.grantee,
+                            grant.permission.label(),
+                            state
+                        ),
+                        13.0,
+                        width - 28.0,
+                    ),
+                    row.x() + 14.0,
+                    row.center().y + 4.5,
+                    13.0,
+                    t.text,
+                );
+                app.hits.push_semantic(
+                    row,
+                    format!("sharing:grant-row:{i}"),
+                    HitMeta::button(format!(
+                        "{} {} {}",
+                        grant.grantee,
+                        grant.permission.label(),
+                        state
+                    ))
+                    .group(app.locale.sharing_title)
+                    .disabled(blocked),
+                );
+                gy += 34.0;
+            }
+            // Fixed action row so 0-4 grants never push the
+            // free/busy section into the footer.
+            let revoke_r = Rect::new(x, r.y() + 456.0, 190.0, 36.0);
+            let page_prev_r = Rect::new(x + 202.0, r.y() + 456.0, 110.0, 36.0);
+            let page_next_r = Rect::new(x + 324.0, r.y() + 456.0, 110.0, 36.0);
+            for (rect, id, label) in [
+                (page_prev_r, "sharing:page-prev", "Previous"),
+                (page_next_r, "sharing:page-next", "Next page"),
+            ] {
+                app.hits.push_semantic(
+                    rect,
+                    id,
+                    HitMeta::button(label)
+                        .group(app.locale.sharing_title)
+                        .disabled(blocked || pages <= 1),
+                );
+                button(app, text, p, rect, label, false);
+            }
+            app.hits.push_semantic(
+                revoke_r,
+                "sharing:revoke",
+                HitMeta::button(if form.confirm_revoke {
+                    app.locale.confirm_revoke
+                } else {
+                    app.locale.revoke_btn
+                })
+                .group(app.locale.sharing_title)
+                .disabled(blocked || grants.is_empty()),
+            );
+            button(
+                app,
+                text,
+                p,
+                revoke_r,
+                if form.confirm_revoke {
+                    app.locale.confirm_revoke
+                } else {
+                    app.locale.revoke_btn
+                },
+                false,
+            );
+            // Free/busy preview + export.
+            let fb_y = r.y() + 516.0;
+            text.draw(
+                p,
+                &app.locale.freebusy_heading.to_uppercase(),
+                x,
+                fb_y,
+                11.0,
+                BRAND,
+            );
+            let start = DateTime::midnight(app.focus);
+            let spans = app.store.free_busy(start, start.add_days(7));
+            let busy_minutes: i64 = spans.iter().map(|(a, b)| a.seconds_until(*b) / 60).sum();
+            text.draw(
+                p,
+                &format!(
+                    "{} busy span(s), {} busy minutes in the next 7 days. Titles are never included.",
+                    spans.len(),
+                    busy_minutes
+                ),
+                x,
+                fb_y + 20.0,
+                12.5,
+                t.text_muted,
+            );
+            let export_r = Rect::new(x, fb_y + 30.0, 250.0, 36.0);
+            app.hits.push_semantic(
+                export_r,
+                "sharing:export-freebusy",
+                HitMeta::button(app.locale.export_freebusy_btn)
+                    .group(app.locale.sharing_title)
+                    .disabled(blocked),
+            );
+            button(
+                app,
+                text,
+                p,
+                export_r,
+                app.locale.export_freebusy_btn,
+                false,
+            );
+            if !form.notice.is_empty() {
+                text.draw(
+                    p,
+                    &text.fit(&form.notice, 12.5, width),
+                    x,
+                    export_r.bottom() + 20.0,
+                    12.5,
+                    t.text_muted,
+                );
+            }
+            app.hits.push_semantic(
+                primary,
+                "sharing:close",
+                HitMeta::button(app.locale.close)
+                    .group(app.locale.sharing_title)
+                    .access_key('c')
+                    .disabled(blocked),
+            );
+            button(app, text, p, primary, app.locale.close, true);
+            let _ = cancel;
+        }
         None => {}
     }
 }
@@ -7538,6 +8210,11 @@ fn build_app(args: &Args) -> Result<App, String> {
     } else {
         ReminderEngine::deserialize(&meta.reminder_state).unwrap_or_default()
     };
+    let initial_shares = if meta.shares.is_empty() {
+        ShareList::new()
+    } else {
+        ShareList::from_text(&meta.shares).unwrap_or_default()
+    };
     let caldav_session = meta
         .caldav
         .as_ref()
@@ -7607,6 +8284,8 @@ fn build_app(args: &Args) -> Result<App, String> {
         locale,
         drag: None,
         timeline_geom: None,
+        shares: initial_shares,
+        split_armed: None,
     };
     if let Some(q) = &args.search {
         app.query = q.clone();
@@ -7614,6 +8293,27 @@ fn build_app(args: &Args) -> Result<App, String> {
     match args.dialog.as_deref() {
         Some("new") => app.open_new_event(),
         Some("calendar") => app.open_edit_calendar(0),
+        Some("sharing") => {
+            // Screenshot QA: sharing dialog with demo grants
+            // (render/demo only; nothing is shared anywhere).
+            if let Some(cal) = app.store.calendars.first().cloned() {
+                let now = now_utc().epoch_seconds_as_utc();
+                app.shares.grant(&cal.id, "maya@example.com", SharePermission::Editor, now, None);
+                app.shares.grant(
+                    &cal.id,
+                    "sam@example.com",
+                    SharePermission::FreeBusyOnly,
+                    now,
+                    Some(now + 90 * 86_400),
+                );
+            }
+            app.open_sharing();
+            if let Some(Dialog::Sharing(form)) = &mut app.dialog {
+                form.grantee = "alex@example.com".into();
+                form.permission = SharePermission::Viewer;
+            }
+            app.status = "Screenshot demo: sharing, nothing shared anywhere".into();
+        }
         Some("caldav") => app.open_caldav(),
         Some("reminder") => {
             // Screenshot QA: surface the next upcoming reminder.
@@ -7766,7 +8466,7 @@ fn build_app(args: &Args) -> Result<App, String> {
         }
         Some(other) => {
             return Err(format!(
-                "unknown --dialog {other:?} (want new|detail|edit|repeat|absolute|weekno|byhour|caldav|reminder|calendar)"
+                "unknown --dialog {other:?} (want new|detail|edit|repeat|absolute|weekno|byhour|caldav|reminder|calendar|sharing)"
             ))
         }
         None => {}
@@ -8206,6 +8906,10 @@ fn main() {
                     _ => form.title.push_str(&s),
                 },
                 Some(Dialog::Detail { .. }) => {}
+                Some(Dialog::Sharing(form)) => {
+                    form.grantee
+                        .push_str(&s.chars().filter(|c| !c.is_control()).collect::<String>());
+                }
                 Some(Dialog::Calendar(form)) => {
                     form.name
                         .push_str(&s.chars().filter(|c| !c.is_control()).collect::<String>());
@@ -8275,6 +8979,9 @@ fn main() {
                         }
                     },
                     Some(Dialog::Detail { .. }) => {}
+                    Some(Dialog::Sharing(form)) => {
+                        form.grantee.pop();
+                    }
                     Some(Dialog::Calendar(form)) => {
                         form.name.pop();
                     }
@@ -9424,5 +10131,30 @@ mod a11y_tests {
         let requests = transport.requests.lock().unwrap();
         assert_eq!(requests[1].0, "POST");
         assert!(requests[2].1.contains("/calendarView/delta?"));
+    }
+
+    #[test]
+    fn leap25_sharing_dialog_grant_revoke_and_modal_registry() {
+        let mut app = drawn_app(ViewKind::Month);
+        app.open_sharing();
+        if let Some(Dialog::Sharing(form)) = &mut app.dialog {
+            form.grantee = "maya@example.com".into();
+            form.permission = SharePermission::Editor;
+        }
+        app.sharing_grant();
+        assert_eq!(app.shares.grants().len(), 1);
+        redraw(&mut app);
+        assert_clean_named(&app, "sharing dialog");
+        for (_rect, id, _meta) in app.hits.entries() {
+            assert!(
+                id.starts_with("sharing:") || id == "dialog:bg",
+                "background control leaked into sharing modal: {id}"
+            );
+        }
+        // Revoke is a confirming second click.
+        app.sharing_revoke();
+        assert_eq!(app.shares.grants().len(), 1);
+        app.sharing_revoke();
+        assert!(app.shares.grants().is_empty());
     }
 }

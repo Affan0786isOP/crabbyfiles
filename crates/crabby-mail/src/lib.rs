@@ -78,7 +78,8 @@ pub mod oauth;
 pub mod productivity;
 pub use productivity::{
     snooze_until, PendingSend, RenderedTemplate, ReplyTemplate, SavedSearch, Signature,
-    SnoozePreset, SnoozeQueue, SnoozedMessage, UndoSendQueue, UNDO_SEND_WINDOW_SECS,
+    SnoozePreset, SnoozeQueue, SnoozedMessage, UndoSendQueue, MAX_SAVED_SEARCHES,
+    UNDO_SEND_WINDOW_SECS,
 };
 
 pub mod wiring;
@@ -101,6 +102,13 @@ pub use wiring::{
 };
 
 pub mod agent;
+pub mod autodiscovery;
+pub use autodiscovery::{
+    autodiscover_request_body, discover_account_settings, parse_autoconfig, parse_autodiscover,
+    plan_discovery, AutodiscoverRedirect, DiscoveredAuth, DiscoveredKind, DiscoveredServer,
+    DiscoveryCandidate, DiscoveryPlan, DiscoveryResult, DiscoverySource, MAX_DISCOVERED_SERVERS,
+    MAX_DISCOVERY_BYTES, MAX_DISCOVERY_REDIRECTS,
+};
 pub mod authentication;
 pub use authentication::{
     display_name_mismatch, domains_aligned, evaluate_sender_authentication, organizational_domain,
@@ -1861,6 +1869,9 @@ pub struct MailStore {
     /// `None` in older stores: the GUI falls back to the first
     /// configured account, then the first account.
     pub active_account_id: Option<AccountId>,
+    /// Leap-25 user-saved searches (smart folders beyond
+    /// the builtins). Absent in older stores: none saved.
+    pub saved_searches: Vec<SavedSearch>,
     next_id: u64,
 }
 
@@ -5814,6 +5825,10 @@ impl MailStore {
             ("vacation".into(), Json::Str(self.vacation.serialize())),
             ("quota".into(), Json::Str(self.quota.serialize())),
             (
+                "saved_searches".into(),
+                Json::Str(SavedSearch::list_to_text(&self.saved_searches)),
+            ),
+            (
                 "rules".into(),
                 Json::Arr(
                     self.rules
@@ -6249,6 +6264,12 @@ impl MailStore {
         }
         if let Some(text) = j.get("quota").and_then(Json::as_str) {
             store.quota = crate::quota::QuotaBook::deserialize(text);
+        }
+        if let Some(text) = j.get("saved_searches").and_then(Json::as_str) {
+            // Strict parse; a corrupt record keeps no saved
+            // searches rather than inventing some (the rest
+            // of the mailbox still loads).
+            store.saved_searches = SavedSearch::list_from_text(text).unwrap_or_default();
         }
         for r in j.get("rules").and_then(Json::as_arr).unwrap_or(&[]) {
             store.rules.push(Rule {
@@ -6775,6 +6796,13 @@ pub enum ViewChoice {
     /// VacationResponse; render/demo seeds a cached server
     /// value, nothing contacted).
     Vacation,
+    /// Account dialog after autodiscovery filled the
+    /// servers (Leap-25; render/demo seeds the found
+    /// settings, nothing contacted).
+    Autodiscover,
+    /// Rules manager dialog (Leap-25; render/demo shows
+    /// the demo rules, nothing contacted).
+    Rules,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -6853,9 +6881,11 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     "jmap" => ViewChoice::Jmap,
                     "safety" => ViewChoice::Safety,
                     "vacation" => ViewChoice::Vacation,
+                    "autodiscover" => ViewChoice::Autodiscover,
+                    "rules" => ViewChoice::Rules,
                     _ => {
                         return Err(format!(
-                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation)"
+                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules)"
                     ))
                     }
                 };
@@ -6891,9 +6921,11 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     "jmap" => ViewChoice::Jmap,
                     "safety" => ViewChoice::Safety,
                     "vacation" => ViewChoice::Vacation,
+                    "autodiscover" => ViewChoice::Autodiscover,
+                    "rules" => ViewChoice::Rules,
                     _ => {
                         return Err(format!(
-                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation)"
+                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules)"
                     ))
                     }
                 };
@@ -6908,7 +6940,7 @@ pub const HELP: &str = "\
 Crabby Mail - local-first mail on the Crabby UI engine (P1)
 
 Usage: crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de]
-                   [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation]
+                   [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules]
                    [--render out.png] [--once] [--version]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;

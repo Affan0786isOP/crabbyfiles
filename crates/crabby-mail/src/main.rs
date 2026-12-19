@@ -13,7 +13,7 @@
 //! data, and composed mail is never shown as sent before the
 //! server accepts it. HTML-only mail shows as safe text.
 //!
-//!   crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de] [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation]
+//!   crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de] [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules]
 //!   crabby-mail --render out.png   (headless screenshot, demo data)
 //!   crabby-mail --once             (text summary, then exit)
 
@@ -669,6 +669,208 @@ impl VacationState {
     }
 }
 
+/// Leap-25 rules manager dialog state. The editor covers
+/// the first condition and first action of a rule (the
+/// common case); extra conditions/actions on an existing
+/// rule are preserved untouched and the dialog says so.
+/// Dry run counts matches across the mailbox without
+/// changing anything; delete needs a confirming second
+/// click; reorder changes evaluation order (rules run
+/// top to bottom, stop-processing honoured by the engine).
+struct RulesState {
+    selected: usize,
+    /// Zero-based page of the 8-row rule list.
+    page: usize,
+    /// Editing draft; `editing_id` None = new rule.
+    editing_id: Option<String>,
+    name: String,
+    mode_any: bool,
+    cond_kind: usize,
+    cond_value: String,
+    action_kind: usize,
+    action_target: String,
+    stop: bool,
+    enabled: bool,
+    /// Focused text field: 0 name, 1 condition value,
+    /// 2 action target.
+    field: usize,
+    confirm_delete: bool,
+    notice: String,
+    dry_run: Vec<String>,
+}
+
+const RULE_COND_KINDS: [&str; 11] = [
+    "From contains",
+    "To contains",
+    "Subject contains",
+    "Body contains",
+    "From domain",
+    "Label contains",
+    "Attachment name contains",
+    "Has attachment",
+    "Is unread / flagged (value: flagged)",
+    "Date before (value: Unix seconds)",
+    "Date at/after (value: Unix seconds)",
+];
+const RULE_ACTION_KINDS: [&str; 8] = [
+    "Move to folder (target = folder name)",
+    "Add label (target = label)",
+    "Mark read",
+    "Mark unread",
+    "Flag",
+    "Unflag",
+    "Move to Archive",
+    "Move to Trash",
+];
+
+impl RulesState {
+    fn blank() -> RulesState {
+        RulesState {
+            selected: 0,
+            page: 0,
+            editing_id: None,
+            name: String::new(),
+            mode_any: false,
+            cond_kind: 0,
+            cond_value: String::new(),
+            action_kind: 0,
+            action_target: String::new(),
+            stop: false,
+            enabled: true,
+            field: 0,
+            confirm_delete: false,
+            notice: String::new(),
+            dry_run: Vec::new(),
+        }
+    }
+    fn field_mut(&mut self) -> &mut String {
+        match self.field {
+            0 => &mut self.name,
+            1 => &mut self.cond_value,
+            _ => &mut self.action_target,
+        }
+    }
+    fn load_rule(&mut self, rule: &Rule, folders: &[Folder]) {
+        self.editing_id = Some(rule.id.clone());
+        self.name = rule.name.clone();
+        self.mode_any = rule.mode == MatchMode::Any;
+        self.stop = rule.stop_processing;
+        self.enabled = rule.enabled;
+        self.confirm_delete = false;
+        self.dry_run.clear();
+        if let Some(cond) = rule.conditions.first() {
+            let (kind, value) = match cond {
+                Condition::FromContains(v) => (0, v.clone()),
+                Condition::ToContains(v) => (1, v.clone()),
+                Condition::SubjectContains(v) => (2, v.clone()),
+                Condition::BodyContains(v) => (3, v.clone()),
+                Condition::FromDomain(v) => (4, v.clone()),
+                Condition::LabelContains(v) => (5, v.clone()),
+                Condition::AttachmentNameContains(v) => (6, v.clone()),
+                Condition::HasAttachment => (7, String::new()),
+                Condition::IsFlagged => (8, "flagged".into()),
+                Condition::IsUnread => (8, String::new()),
+                Condition::DateBefore(t) => (9, t.to_string()),
+                Condition::DateAfter(t) => (10, t.to_string()),
+            };
+            self.cond_kind = kind;
+            self.cond_value = value;
+        }
+        if let Some(action) = rule.actions.first() {
+            let (kind, target) = match action {
+                RuleAction::MoveToFolder(id) => (
+                    0,
+                    folders
+                        .iter()
+                        .find(|f| &f.id == id)
+                        .map(|f| f.name.clone())
+                        .unwrap_or_else(|| id.clone()),
+                ),
+                RuleAction::AddLabel(v) => (1, v.clone()),
+                RuleAction::MarkRead => (2, String::new()),
+                RuleAction::MarkUnread => (3, String::new()),
+                RuleAction::Flag => (4, String::new()),
+                RuleAction::Unflag => (5, String::new()),
+                RuleAction::MoveToArchive => (6, String::new()),
+                RuleAction::MoveToTrash => (7, String::new()),
+            };
+            self.action_kind = kind;
+            self.action_target = target;
+        }
+        let extra = rule.conditions.len().saturating_sub(1) + rule.actions.len().saturating_sub(1);
+        self.notice = if extra > 0 {
+            format!(
+                "Editing first condition/action; {extra} extra condition/action(s) are preserved."
+            )
+        } else {
+            String::new()
+        };
+    }
+    fn build_condition(&self) -> Result<Condition, String> {
+        let v = self.cond_value.trim().to_string();
+        let need = |v: String| -> Result<String, String> {
+            if v.is_empty() {
+                Err("Enter a condition value (or pick Has attachment).".into())
+            } else {
+                Ok(v)
+            }
+        };
+        Ok(match self.cond_kind {
+            0 => Condition::FromContains(need(v)?),
+            1 => Condition::ToContains(need(v)?),
+            2 => Condition::SubjectContains(need(v)?),
+            3 => Condition::BodyContains(need(v)?),
+            4 => Condition::FromDomain(need(v)?),
+            5 => Condition::LabelContains(need(v)?),
+            6 => Condition::AttachmentNameContains(need(v)?),
+            7 => Condition::HasAttachment,
+            9 => Condition::DateBefore(
+                v.parse()
+                    .map_err(|_| "Enter the date-before value as Unix seconds.".to_string())?,
+            ),
+            10 => Condition::DateAfter(
+                v.parse()
+                    .map_err(|_| "Enter the date-at/after value as Unix seconds.".to_string())?,
+            ),
+            _ => {
+                if v.eq_ignore_ascii_case("flagged") {
+                    Condition::IsFlagged
+                } else {
+                    Condition::IsUnread
+                }
+            }
+        })
+    }
+    fn build_action(&self, store: &MailStore, account_id: &str) -> Result<RuleAction, String> {
+        let target = self.action_target.trim().to_string();
+        Ok(match self.action_kind {
+            0 => {
+                let folder = store
+                    .folders
+                    .iter()
+                    .filter(|f| f.account_id == account_id)
+                    .find(|f| f.name.eq_ignore_ascii_case(&target))
+                    .ok_or_else(|| {
+                        format!("No folder named {target:?} on this account; create it first or check the name.")
+                    })?;
+                RuleAction::MoveToFolder(folder.id.clone())
+            }
+            1 => {
+                if target.is_empty() {
+                    return Err("Enter a label to add.".into());
+                }
+                RuleAction::AddLabel(target)
+            }
+            2 => RuleAction::MarkRead,
+            3 => RuleAction::MarkUnread,
+            4 => RuleAction::Flag,
+            5 => RuleAction::Unflag,
+            6 => RuleAction::MoveToArchive,
+            _ => RuleAction::MoveToTrash,
+        })
+    }
+}
+
 /// YYYY-MM-DD -> JMAP UTCDate, validated by shape and
 /// calendar range. Blank means no bound.
 fn vacation_date_to_utc(value: &str) -> Result<Option<String>, String> {
@@ -798,6 +1000,12 @@ struct App {
     sync_progress_rx: Option<Receiver<String>>,
     /// Leap-24 cancel flag for JMAP initial-sync paging.
     sync_cancel: Option<Arc<AtomicBool>>,
+    /// Leap-25 background autodiscovery result.
+    discovery_rx: Option<Receiver<Result<DiscoveryResult, String>>>,
+    /// Leap-25 rules manager dialog, when open.
+    rules: Option<RulesState>,
+    /// Saved-search name armed for confirming delete.
+    saved_search_delete_armed: Option<String>,
 }
 
 impl App {
@@ -931,6 +1139,9 @@ impl App {
             vacation_rx: None,
             sync_progress_rx: None,
             sync_cancel: None,
+            discovery_rx: None,
+            rules: None,
+            saved_search_delete_armed: None,
         }
     }
 
@@ -978,6 +1189,434 @@ impl App {
             self.safety_expanded = Some(id);
             self.safety_cache.borrow_mut().take();
             self.status = "Screenshot demo: safety banner, no server contacted".into();
+        }
+    }
+
+    /// Leap-25: run account autodiscovery in the
+    /// background. HTTPS only, host-pinned, no credential
+    /// is sent (see `autodiscovery`); the result fills the
+    /// form fields and the user still reviews and saves.
+    fn start_discovery(&mut self) {
+        let Some(state) = &mut self.setup else { return };
+        if self.discovery_rx.is_some() {
+            return;
+        }
+        let email = state.form.email.trim().to_string();
+        if let Err(e) = plan_discovery(&email) {
+            state.form.errors = vec![e];
+            return;
+        }
+        state.form.errors.clear();
+        state.form.notice =
+            "Finding settings over HTTPS (autoconfig / Autodiscover). Your password is not sent."
+                .into();
+        let (tx, rx) = channel();
+        self.discovery_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = discover_account_settings(&email, &HttpsJmapTransport);
+            let _ = tx.send(result);
+        });
+    }
+
+    fn poll_discovery(&mut self) -> bool {
+        let Some(rx) = &self.discovery_rx else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(result) => {
+                self.discovery_rx = None;
+                if let Some(state) = &mut self.setup {
+                    match result {
+                        Ok(found) => match state.form.apply_discovery(&found) {
+                            Ok(notice) => self.status = notice,
+                            Err(e) => {
+                                state.form.errors = vec![e];
+                            }
+                        },
+                        Err(e) => {
+                            state.form.notice.clear();
+                            state.form.errors = vec![e];
+                        }
+                    }
+                }
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.discovery_rx = None;
+                if let Some(state) = &mut self.setup {
+                    state.form.errors = vec![
+                        "Settings discovery stopped unexpectedly; enter servers manually.".into(),
+                    ];
+                }
+                true
+            }
+        }
+    }
+
+    /// Screenshot-only autodiscovery seed (Leap-25): the
+    /// account dialog with servers a discovery document
+    /// would have filled. Render mode only; no server is
+    /// contacted and the password field stays empty.
+    fn seed_demo_autodiscovery(&mut self) {
+        let mut form = AccountSetupForm::default();
+        form.display_name = "Demo User".into();
+        form.email = "demo@example.com".into();
+        let found = DiscoveryResult {
+            source: DiscoverySource::Autoconfig,
+            source_url: "https://autoconfig.example.com/mail/config-v1.1.xml".into(),
+            provider_id: "example.com".into(),
+            provider_name: "Example Mail".into(),
+            servers: vec![
+                DiscoveredServer {
+                    kind: DiscoveredKind::Imap,
+                    host: "imap.example.com".into(),
+                    port: 993,
+                    tls: TlsMode::ImplicitTls,
+                    auth: vec![DiscoveredAuth::Password],
+                    username: "demo@example.com".into(),
+                },
+                DiscoveredServer {
+                    kind: DiscoveredKind::Smtp,
+                    host: "smtp.example.com".into(),
+                    port: 587,
+                    tls: TlsMode::StartTls,
+                    auth: vec![DiscoveredAuth::Password],
+                    username: "demo@example.com".into(),
+                },
+            ],
+            warnings: vec![
+                "POP3 server pop.example.com:995 offered; Crabby has no POP3 client, so it cannot be used".into(),
+            ],
+        };
+        let _ = form.apply_discovery(&found);
+        self.setup = Some(SetupState {
+            form,
+            field: 1,
+            remember_keychain: false,
+        });
+        self.status = "Screenshot demo: autodiscovery, no server contacted".into();
+    }
+
+    /// Leap-25: save the current search text as a smart
+    /// folder. Name is the query itself (bounded); saving
+    /// the same name replaces it. Cap is honest.
+    fn save_current_search(&mut self) {
+        let query = self.query.trim().to_string();
+        if query.is_empty() {
+            self.status =
+                "Type a search first, then Save search keeps it as a smart folder.".into();
+            return;
+        }
+        let name: String = query.chars().take(48).collect();
+        if let Some(existing) = self
+            .store
+            .saved_searches
+            .iter_mut()
+            .find(|s| s.name.eq_ignore_ascii_case(&name))
+        {
+            existing.query = SearchQuery {
+                text: query.clone(),
+                ..Default::default()
+            };
+            self.status = format!("Saved search \"{name}\" updated");
+        } else if self.store.saved_searches.len() >= MAX_SAVED_SEARCHES {
+            self.status = format!(
+                "Saved-search limit reached ({MAX_SAVED_SEARCHES}); delete one in Smart folders first."
+            );
+            return;
+        } else {
+            self.store.saved_searches.push(SavedSearch::new(
+                &name,
+                SearchQuery {
+                    text: query.clone(),
+                    ..Default::default()
+                },
+            ));
+            self.status = format!("Saved search \"{name}\" - open it from Smart folders");
+        }
+        self.save();
+    }
+
+    fn delete_saved_search(&mut self, name: &str) {
+        if self.saved_search_delete_armed.as_deref() != Some(name) {
+            self.saved_search_delete_armed = Some(name.to_string());
+            self.status = format!("Delete saved search \"{name}\"? Click its x again to confirm.");
+            return;
+        }
+        self.saved_search_delete_armed = None;
+        self.store
+            .saved_searches
+            .retain(|s| !s.name.eq_ignore_ascii_case(name));
+        if self
+            .smart_filter
+            .as_ref()
+            .is_some_and(|f| f.name.eq_ignore_ascii_case(name))
+        {
+            self.smart_filter = None;
+        }
+        self.status = format!("Saved search \"{name}\" deleted");
+        self.save();
+    }
+
+    /// Leap-25 attachment depth: save every stored
+    /// attachment at once. Metadata-only parts are named
+    /// as skipped (fetch them individually), never faked.
+    fn save_all_attachments(&mut self) {
+        let Some(msg) = self.selected_message().cloned() else {
+            return;
+        };
+        let mut saved = 0usize;
+        let mut skipped: Vec<String> = Vec::new();
+        let mut failed: Vec<String> = Vec::new();
+        for att in &msg.attachments {
+            if att.has_data() {
+                match Self::write_attachment_file(&att.filename, &att.data) {
+                    Ok(_) => saved += 1,
+                    Err(e) => failed.push(format!("{}: {e}", att.filename)),
+                }
+            } else {
+                skipped.push(att.filename.clone());
+            }
+        }
+        let total_bytes: u64 = msg.attachments.iter().map(|a| a.size_bytes).sum();
+        self.status = format!(
+            "Saved {saved} of {} attachment(s) ({}) to Downloads{}{}",
+            msg.attachments.len(),
+            Attachment::metadata("", "", total_bytes).size_label(),
+            if skipped.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "; metadata-only skipped (click each to fetch): {}",
+                    skipped.join(", ")
+                )
+            },
+            if failed.is_empty() {
+                String::new()
+            } else {
+                format!("; failed: {}", failed.join("; "))
+            }
+        );
+    }
+
+    /// Leap-25: open the rules manager on the first rule
+    /// (or a blank draft when there are none).
+    fn open_rules(&mut self) {
+        let mut state = RulesState::blank();
+        if let Some(rule) = self.store.rules.first().cloned() {
+            state.load_rule(&rule, &self.store.folders);
+        }
+        self.rules = Some(state);
+        self.smart_open = false;
+    }
+
+    fn rules_select(&mut self, index: usize) {
+        if let Some(rule) = self.store.rules.get(index).cloned() {
+            if let Some(state) = &mut self.rules {
+                state.selected = index;
+                state.page = index / 8;
+                state.load_rule(&rule, &self.store.folders);
+            }
+        }
+    }
+
+    fn rules_new(&mut self) {
+        if let Some(state) = &mut self.rules {
+            let selected = state.selected;
+            let page = state.page;
+            *state = RulesState::blank();
+            state.selected = selected;
+            state.page = page;
+            state.notice =
+                "New rule: name it, pick a condition and an action, dry-run, then save.".into();
+        }
+    }
+
+    fn rules_save(&mut self) {
+        let Some(state) = &self.rules else { return };
+        let name = state.name.trim().to_string();
+        if name.is_empty() {
+            if let Some(state) = &mut self.rules {
+                state.notice = "Give the rule a name before saving.".into();
+            }
+            return;
+        }
+        let condition = match state.build_condition() {
+            Ok(c) => c,
+            Err(e) => {
+                if let Some(state) = &mut self.rules {
+                    state.notice = e;
+                }
+                return;
+            }
+        };
+        let action = match state.build_action(&self.store, &self.account_id.clone()) {
+            Ok(a) => a,
+            Err(e) => {
+                if let Some(state) = &mut self.rules {
+                    state.notice = e;
+                }
+                return;
+            }
+        };
+        let (editing_id, mode_any, stop, enabled) = (
+            state.editing_id.clone(),
+            state.mode_any,
+            state.stop,
+            state.enabled,
+        );
+        let mode = if mode_any {
+            MatchMode::Any
+        } else {
+            MatchMode::All
+        };
+        match editing_id {
+            Some(id) => {
+                if let Some(rule) = self.store.rules.iter_mut().find(|r| r.id == id) {
+                    rule.name = name.clone();
+                    rule.mode = mode;
+                    rule.stop_processing = stop;
+                    rule.enabled = enabled;
+                    if rule.conditions.is_empty() {
+                        rule.conditions.push(condition);
+                    } else {
+                        rule.conditions[0] = condition;
+                    }
+                    if rule.actions.is_empty() {
+                        rule.actions.push(action);
+                    } else {
+                        rule.actions[0] = action;
+                    }
+                }
+                self.status = format!("Rule \"{name}\" saved - applies to new mail and Run rules");
+            }
+            None => {
+                let id = format!("rule-{}-{}", now_unix(), self.store.rules.len() + 1);
+                self.store.rules.push(Rule {
+                    id: id.clone(),
+                    name: name.clone(),
+                    enabled,
+                    mode,
+                    conditions: vec![condition],
+                    actions: vec![action],
+                    stop_processing: stop,
+                });
+                if let Some(state) = &mut self.rules {
+                    state.editing_id = Some(id);
+                    state.selected = self.store.rules.len() - 1;
+                    state.page = state.selected / 8;
+                }
+                self.status =
+                    format!("Rule \"{name}\" created - applies to new mail and Run rules");
+            }
+        }
+        if let Some(state) = &mut self.rules {
+            state.notice =
+                "Saved. Dry run shows what it would match; Run rules applies it to the Inbox."
+                    .into();
+            state.confirm_delete = false;
+        }
+        self.save();
+    }
+
+    fn rules_delete(&mut self) {
+        let Some(state) = &mut self.rules else { return };
+        if !state.confirm_delete {
+            state.confirm_delete = true;
+            state.notice = "Delete this rule? Click Confirm delete to remove it. Mail already filed is not moved back.".into();
+            return;
+        }
+        let Some(id) = state.editing_id.clone() else {
+            state.notice = "Nothing to delete: this draft was never saved.".into();
+            state.confirm_delete = false;
+            return;
+        };
+        let before = self.store.rules.len();
+        self.store.rules.retain(|r| r.id != id);
+        if self.store.rules.len() == before {
+            state.notice = "That rule is already gone.".into();
+            return;
+        }
+        self.status = "Rule deleted".into();
+        self.save();
+        let mut fresh = RulesState::blank();
+        if let Some(rule) = self.store.rules.first().cloned() {
+            fresh.load_rule(&rule, &self.store.folders);
+        }
+        fresh.notice = "Rule deleted.".into();
+        self.rules = Some(fresh);
+    }
+
+    fn rules_page(&mut self, delta: i32) {
+        let pages = self.store.rules.len().div_ceil(8).max(1);
+        if let Some(state) = &mut self.rules {
+            let next = (state.page as i32 + delta).clamp(0, pages as i32 - 1);
+            state.page = next as usize;
+            state.notice = format!("Rules page {} of {pages}.", state.page + 1);
+        }
+    }
+
+    fn rules_move(&mut self, delta: i32) {
+        let Some(state) = &self.rules else { return };
+        let index = state.selected;
+        let target = index as i32 + delta;
+        if target < 0 || target as usize >= self.store.rules.len() {
+            return;
+        }
+        self.store.rules.swap(index, target as usize);
+        if let Some(state) = &mut self.rules {
+            state.selected = target as usize;
+            state.page = state.selected / 8;
+            state.notice = "Order changed: rules run top to bottom.".into();
+        }
+        self.save();
+    }
+
+    /// Dry run the draft rule (as edited, enabled or not)
+    /// across this account's mail: match count + sample
+    /// subjects. Changes nothing.
+    fn rules_dry_run(&mut self) {
+        let Some(state) = &self.rules else { return };
+        let condition = match state.build_condition() {
+            Ok(c) => c,
+            Err(e) => {
+                if let Some(state) = &mut self.rules {
+                    state.notice = e;
+                }
+                return;
+            }
+        };
+        let probe = Rule {
+            id: "dry-run".into(),
+            name: state.name.clone(),
+            enabled: true,
+            mode: if state.mode_any {
+                MatchMode::Any
+            } else {
+                MatchMode::All
+            },
+            conditions: vec![condition],
+            actions: Vec::new(),
+            stop_processing: false,
+        };
+        let account_id = self.account_id.clone();
+        let matches: Vec<&Message> = self
+            .store
+            .messages
+            .iter()
+            .filter(|m| m.account_id == account_id && probe.matches(m))
+            .collect();
+        let mut lines = vec![format!(
+            "Dry run: {} message(s) on this account match the first condition. Nothing was changed.",
+            matches.len()
+        )];
+        for msg in matches.iter().take(4) {
+            lines.push(format!("- {} ({})", msg.subject, msg.from.email));
+        }
+        if let Some(state) = &mut self.rules {
+            state.dry_run = lines;
+            state.notice.clear();
         }
     }
 
@@ -2196,8 +2835,49 @@ impl App {
                 ..SearchQuery::default()
             }),
         };
-        let tokens: Vec<String> = self
-            .query
+        let query = self.query.trim().to_string();
+        // Leap-25 search depth: operator queries
+        // (from:/subject:/has:attachment/before:/-label:/
+        // "phrase"/OR) run through the inverted index and
+        // rank by relevance; plain words keep the substring
+        // behaviour. A malformed operator query falls back
+        // to plain words instead of showing nothing.
+        let operator_query = query.contains(':')
+            || query.contains('"')
+            || query
+                .split_whitespace()
+                .any(|t| t == "OR" || t.starts_with('-'));
+        let ranked: Option<Vec<String>> = if operator_query && !query.is_empty() {
+            let base_ids: std::collections::HashSet<&str> =
+                base.iter().map(|m| m.id.as_str()).collect();
+            let index = SearchIndex::build(&base.iter().map(|m| (*m).clone()).collect::<Vec<_>>());
+            index.search_text(&query, 1000).ok().map(|hits| {
+                hits.into_iter()
+                    .map(|hit| hit.message_id)
+                    .filter(|id| base_ids.contains(id.as_str()))
+                    .collect()
+            })
+        } else {
+            None
+        };
+        if let Some(ids) = ranked {
+            let by_id: std::collections::HashMap<&str, &Message> =
+                base.iter().map(|m| (m.id.as_str(), *m)).collect();
+            return ids
+                .into_iter()
+                .filter(|id| {
+                    by_id.get(id.as_str()).is_some_and(|m| {
+                        !self.store.is_snoozed(&m.id, now)
+                            && match self.filter {
+                                Filter::All => true,
+                                Filter::Unread => m.is_unread(),
+                                Filter::Flagged => m.flags.flagged,
+                            }
+                    })
+                })
+                .collect();
+        }
+        let tokens: Vec<String> = query
             .to_ascii_lowercase()
             .split_whitespace()
             .map(str::to_string)
@@ -3889,7 +4569,7 @@ fn vacation_rects(card: Rect) -> (Rect, [Rect; 4], [Rect; 2]) {
 /// smart folders): (path field, import button, export button).
 fn smart_import_rects(card: Rect) -> (Rect, Rect, Rect) {
     let x = card.x() + 28.0;
-    let y = card.y() + 126.0 + 3.0 * 62.0 + 30.0;
+    let y = card.y() + 126.0 + 7.0 * 44.0 + 24.0;
     (
         Rect::new(x, y, 330.0, 38.0),
         Rect::new(x, y + 48.0, 160.0, 38.0),
@@ -3945,6 +4625,17 @@ fn attachment_rects(app: &App, l: &Layout) -> Vec<Rect> {
             r
         })
         .collect()
+}
+
+/// Leap-25 save-all button above the attachment cards
+/// (only when there is more than one attachment).
+fn save_all_rect(app: &App, l: &Layout) -> Option<Rect> {
+    let msg = app.selected_message()?;
+    if msg.attachments.len() < 2 {
+        return None;
+    }
+    let first = attachment_rects(app, l).into_iter().next()?;
+    Some(Rect::new(first.x(), first.y() - 42.0, 210.0, 34.0))
 }
 
 /// Undo-send banner: (card, undo button, send-now button).
@@ -4027,19 +4718,28 @@ fn compose_chip_rects(card: Rect, count: usize) -> Vec<Rect> {
 
 /// Smart panel geometry shared by draw + click.
 fn smart_card(w: f32, h: f32) -> Rect {
-    Rect::new((w - 760.0) / 2.0, (h - 560.0) / 2.0, 760.0, 560.0)
+    Rect::new((w - 760.0) / 2.0, (h - 640.0) / 2.0, 760.0, 640.0)
 }
-fn smart_folder_rects(card: Rect) -> Vec<Rect> {
-    (0..SavedSearch::builtins().len())
+/// Builtins + user-saved searches (Leap-25).
+fn all_saved_searches(app: &App) -> Vec<SavedSearch> {
+    let mut out = SavedSearch::builtins();
+    out.extend(app.store.saved_searches.iter().cloned());
+    out
+}
+fn smart_folder_rects(card: Rect, count: usize) -> Vec<Rect> {
+    (0..count)
         .map(|i| {
             Rect::new(
                 card.x() + 28.0,
-                card.y() + 126.0 + i as f32 * 62.0,
+                card.y() + 126.0 + i as f32 * 44.0,
                 330.0,
-                54.0,
+                38.0,
             )
         })
         .collect()
+}
+fn smart_save_search_rect(card: Rect) -> Rect {
+    Rect::new(card.right() - 28.0 - 150.0, card.y() + 44.0, 150.0, 32.0)
 }
 fn snooze_rects(card: Rect) -> Vec<Rect> {
     (0..SnoozePreset::all().len())
@@ -4059,11 +4759,12 @@ fn template_rects(card: Rect) -> Vec<Rect> {
         .map(|i| Rect::new(card.x() + 392.0, tpl_y + 8.0 + i as f32 * 30.0, 340.0, 28.0))
         .collect()
 }
-fn smart_footer_rects(card: Rect) -> (Rect, Rect) {
-    // (run rules, wake snoozed)
+fn smart_footer_rects(card: Rect) -> (Rect, Rect, Rect) {
+    // (run rules, manage rules, wake snoozed)
     (
-        Rect::new(card.x() + 28.0, card.bottom() - 64.0, 330.0, 38.0),
-        Rect::new(card.x() + 392.0, card.bottom() - 64.0, 340.0, 38.0),
+        Rect::new(card.x() + 28.0, card.bottom() - 64.0, 220.0, 38.0),
+        Rect::new(card.x() + 260.0, card.bottom() - 64.0, 220.0, 38.0),
+        Rect::new(card.x() + 492.0, card.bottom() - 64.0, 240.0, 38.0),
     )
 }
 
@@ -4411,6 +5112,9 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     }
     if app.vacation.is_some() {
         draw_vacation_dialog(app, text, &mut p, w, h);
+    }
+    if app.rules.is_some() {
+        draw_rules_dialog(app, text, &mut p, w, h);
     }
     // Keyboard focus ring from the shared a11y wiring (only
     // visible for keyboard modality / always-visible setting).
@@ -5595,7 +6299,17 @@ fn draw_reading(app: &App, text: &Text, p: &mut Painter, l: &Layout, _now: i64) 
         14.5,
         content_w,
     );
-    let max_lines = ((l.reading.bottom() - body_top - 84.0) / 21.0)
+    let attachment_reserve = if msg.attachments.is_empty() {
+        84.0
+    } else {
+        28.0 + msg.attachments.len() as f32 * 58.0
+            + if msg.attachments.len() >= 2 {
+                42.0
+            } else {
+                0.0
+            }
+    };
+    let max_lines = ((l.reading.bottom() - body_top - attachment_reserve) / 21.0)
         .floor()
         .max(0.0) as usize;
     let mut ly = body_top + 8.0;
@@ -5607,6 +6321,30 @@ fn draw_reading(app: &App, text: &Text, p: &mut Painter, l: &Layout, _now: i64) 
     }
 
     // Attachments pinned above the pane bottom; click saves.
+    if let Some(rect) = save_all_rect(app, l) {
+        button(
+            text,
+            p,
+            rect,
+            &format!(
+                "{} ({})",
+                app.t("save_all_attachments"),
+                msg.attachments.len()
+            ),
+            suite::Btn::Normal,
+            app.hover,
+            app.theme.kind,
+        );
+        let total: u64 = msg.attachments.iter().map(|a| a.size_bytes).sum();
+        text.draw(
+            p,
+            &format!("Total {}", Attachment::metadata("", "", total).size_label()),
+            rect.right() + 14.0,
+            rect.center().y + 4.5,
+            12.5,
+            t.text_muted,
+        );
+    }
     if !msg.attachments.is_empty() {
         for (att, card) in msg.attachments.iter().zip(attachment_rects(app, l)) {
             p.rounded_rect(card, 10.0, t.control);
@@ -6097,7 +6835,15 @@ fn setup_card(w: f32, h: f32) -> Rect {
 fn setup_rects(
     card: Rect,
     protocol: AccountProtocol,
-) -> ([Rect; 9], [Rect; 2], [Rect; 3], [Rect; 3], [Rect; 2], Rect) {
+) -> (
+    [Rect; 9],
+    [Rect; 2],
+    [Rect; 3],
+    [Rect; 3],
+    [Rect; 2],
+    Rect,
+    Rect,
+) {
     let x = card.x() + 28.0;
     let w = card.width() - 56.0;
     let half = (w - 16.0) / 2.0;
@@ -6170,6 +6916,10 @@ fn setup_rects(
     // JMAP auth-mode cycle button (row between username and
     // the endpoint note).
     let jmap_auth_btn = Rect::new(x, row(310.0), 280.0, 38.0);
+    // Leap-25 autodiscovery: footer middle, between Cancel
+    // and Save. Fills IMAP/SMTP from the provider document;
+    // hidden in JMAP mode (well-known derivation covers it).
+    let discover_btn = Rect::new(x + 116.0, card.bottom() - 58.0, 168.0, 38.0);
     (
         fields,
         tls,
@@ -6177,6 +6927,7 @@ fn setup_rects(
         [oauth_btn, combined_btn, remember_btn],
         protocol_btns,
         jmap_auth_btn,
+        discover_btn,
     )
 }
 
@@ -7139,9 +7890,18 @@ fn draw_smart_panel(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         p,
         "Esc to close",
         card.right() - 28.0,
-        card.y() + 36.0,
+        card.y() + 30.0,
         12.0,
         NAVY_MUTED,
+    );
+    button(
+        text,
+        p,
+        smart_save_search_rect(card),
+        app.t("save_search"),
+        suite::Btn::Normal,
+        app.hover,
+        app.theme.kind,
     );
 
     let lx = card.x() + 28.0;
@@ -7153,7 +7913,10 @@ fn draw_smart_panel(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         11.0,
         BRAND,
     );
-    for (search, row) in SavedSearch::builtins().iter().zip(smart_folder_rects(card)) {
+    for (search, row) in all_saved_searches(app)
+        .iter()
+        .zip(smart_folder_rects(card, all_saved_searches(app).len()))
+    {
         let active = app
             .smart_filter
             .as_ref()
@@ -7177,21 +7940,40 @@ fn draw_smart_panel(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         p.circle(Point::new(row.x() + 24.0, row.center().y), 5.0, BRAND);
         text.draw_bold(
             p,
-            &search.name,
+            &text.fit(&search.name, 13.5, 200.0),
             row.x() + 42.0,
-            row.center().y - 2.0,
-            14.5,
+            row.center().y - 1.0,
+            13.5,
             t.text,
         );
-        let desc = text.fit(&format!("Matches: {}", search.describe()), 12.0, 220.0);
+        let desc = text.fit(&format!("Matches: {}", search.describe()), 11.5, 200.0);
         text.draw(
             p,
             &desc,
             row.x() + 42.0,
-            row.center().y + 17.0,
-            12.0,
+            row.center().y + 14.0,
+            11.5,
             t.text_muted,
         );
+        if app
+            .store
+            .saved_searches
+            .iter()
+            .any(|s| s.name == search.name)
+        {
+            text.draw_center(
+                p,
+                "x",
+                row.right() - 72.0,
+                row.center().y + 5.0,
+                14.0,
+                if app.saved_search_delete_armed.as_deref() == Some(search.name.as_str()) {
+                    t.danger
+                } else {
+                    t.text_faint
+                },
+            );
+        }
         let count = search.count_at(&app.store, now_unix()).to_string();
         let pill = Rect::new(row.right() - 56.0, row.center().y - 14.0, 40.0, 28.0);
         p.rounded_rect(pill, 14.0, NAVY);
@@ -7347,12 +8129,21 @@ fn draw_smart_panel(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         text.draw(p, &tpl.name, rx + 18.0, row.center().y + 4.5, 13.0, t.text);
     }
 
-    let (run_rules, wake) = smart_footer_rects(card);
+    let (run_rules, manage_rules, wake) = smart_footer_rects(card);
     button(
         text,
         p,
         run_rules,
         "Run rules on Inbox now",
+        suite::Btn::Normal,
+        app.hover,
+        app.theme.kind,
+    );
+    button(
+        text,
+        p,
+        manage_rules,
+        app.t("rules_manager"),
         suite::Btn::Normal,
         app.hover,
         app.theme.kind,
@@ -7366,6 +8157,295 @@ fn draw_smart_panel(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         app.hover,
         app.theme.kind,
     );
+}
+
+// ---------- Leap-25 rules manager dialog ----------
+
+fn rules_card(w: f32, h: f32) -> Rect {
+    let cw = 860.0f32.min(w - 48.0);
+    let ch = 660.0f32.min(h - 48.0);
+    Rect::new((w - cw) / 2.0, (h - ch) / 2.0, cw, ch)
+}
+
+/// (rule rows, cycle buttons [mode, condition, action,
+/// stop, enabled], text fields [name, value, target],
+/// footer [new, dry-run, delete, up, down, save, close])
+fn rules_rects(card: Rect, visible: usize) -> (Vec<Rect>, [Rect; 5], [Rect; 3], [Rect; 7]) {
+    let x = card.x() + 28.0;
+    let width = card.width() - 56.0;
+    let list_w = 300.0;
+    let rows = (0..visible.min(8))
+        .map(|i| Rect::new(x, card.y() + 96.0 + i as f32 * 44.0, list_w, 38.0))
+        .collect();
+    let ex = x + list_w + 20.0;
+    let ew = width - list_w - 20.0;
+    let fields = [
+        Rect::new(ex, card.y() + 96.0, ew, 38.0),
+        Rect::new(ex, card.y() + 206.0, ew, 38.0),
+        Rect::new(ex, card.y() + 314.0, ew, 38.0),
+    ];
+    let cycles = [
+        Rect::new(ex, card.y() + 152.0, ew, 36.0),
+        Rect::new(ex, card.y() + 262.0, ew, 36.0),
+        Rect::new(ex, card.y() + 370.0, ew, 36.0),
+        Rect::new(ex, card.y() + 414.0, (ew - 12.0) / 2.0, 36.0),
+        Rect::new(
+            ex + (ew - 12.0) / 2.0 + 12.0,
+            card.y() + 414.0,
+            (ew - 12.0) / 2.0,
+            36.0,
+        ),
+    ];
+    let bw = (width - 6.0 * 10.0) / 7.0;
+    let footer = std::array::from_fn(|i| {
+        Rect::new(x + i as f32 * (bw + 10.0), card.bottom() - 62.0, bw, 38.0)
+    });
+    (rows, cycles, fields, footer)
+}
+
+fn rules_page_rects(card: Rect) -> [Rect; 2] {
+    let x = card.x() + 28.0;
+    [
+        Rect::new(x, card.y() + 452.0, 144.0, 34.0),
+        Rect::new(x + 156.0, card.y() + 452.0, 144.0, 34.0),
+    ]
+}
+
+fn draw_rules_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let t = &app.theme;
+    let Some(state) = &app.rules else { return };
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let card = rules_card(w, h);
+    p.shadow(
+        card,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    p.rounded_rect(card, 16.0, t.dialog_surface());
+    p.border(card, 16.0, 1.0, t.border);
+    crab_mark(p, card.x() + 36.0, card.y() + 36.0, 11.0);
+    text.draw_bold(
+        p,
+        app.t("rules_title"),
+        card.x() + 58.0,
+        card.y() + 42.0,
+        18.0,
+        t.text,
+    );
+    text.draw(
+        p,
+        &text.fit(app.t("rules_hint"), 12.5, card.width() - 56.0),
+        card.x() + 28.0,
+        card.y() + 68.0,
+        12.5,
+        t.text_muted,
+    );
+    text.draw_right(
+        p,
+        &format!("{} rule(s), top runs first", app.store.rules.len()),
+        card.right() - 28.0,
+        card.y() + 42.0,
+        12.5,
+        t.text_muted,
+    );
+    let (rows, cycles, fields, footer) = rules_rects(card, app.store.rules.len());
+    if app.store.rules.is_empty() {
+        text.draw(
+            p,
+            "No rules yet. Name one on the right and save it.",
+            card.x() + 28.0,
+            card.y() + 120.0,
+            13.0,
+            t.text_muted,
+        );
+    }
+    for (slot, row) in rows.iter().enumerate() {
+        let i = state.page * 8 + slot;
+        let Some(rule) = app.store.rules.get(i) else {
+            break;
+        };
+        let selected = i == state.selected && state.editing_id.as_deref() == Some(rule.id.as_str());
+        p.rounded_rect(
+            *row,
+            10.0,
+            if selected { t.control } else { t.dialog_card() },
+        );
+        p.border(
+            *row,
+            10.0,
+            if selected { 1.6 } else { 1.0 },
+            if selected { BRAND } else { t.border },
+        );
+        text.draw_bold(
+            p,
+            &text.fit(&rule.name, 13.5, row.width() - 90.0),
+            row.x() + 14.0,
+            row.y() + 17.0,
+            13.5,
+            t.text,
+        );
+        text.draw(
+            p,
+            &text.fit(
+                &format!(
+                    "{} condition(s), {} action(s){}",
+                    rule.conditions.len(),
+                    rule.actions.len(),
+                    if rule.stop_processing { ", stops" } else { "" }
+                ),
+                11.5,
+                row.width() - 28.0,
+            ),
+            row.x() + 14.0,
+            row.y() + 32.0,
+            11.5,
+            t.text_muted,
+        );
+        text.draw_right(
+            p,
+            if rule.enabled { "On" } else { "Off" },
+            row.right() - 14.0,
+            row.y() + 17.0,
+            12.0,
+            if rule.enabled { BRAND } else { t.text_faint },
+        );
+    }
+    let page_rects = rules_page_rects(card);
+    let pages = app.store.rules.len().div_ceil(8).max(1);
+    button(
+        text,
+        p,
+        page_rects[0],
+        &text.fit(
+            &format!("Previous ({}/{pages})", state.page + 1),
+            12.5,
+            page_rects[0].width() - 12.0,
+        ),
+        suite::Btn::Normal,
+        app.hover,
+        app.theme.kind,
+    );
+    button(
+        text,
+        p,
+        page_rects[1],
+        "Next page",
+        suite::Btn::Normal,
+        app.hover,
+        app.theme.kind,
+    );
+    let cycle_labels = [
+        if state.mode_any {
+            "Match: any condition".to_string()
+        } else {
+            "Match: all conditions".to_string()
+        },
+        format!("When: {}", RULE_COND_KINDS[state.cond_kind]),
+        format!("Then: {}", RULE_ACTION_KINDS[state.action_kind]),
+        if state.stop {
+            "Stop after this rule: On".into()
+        } else {
+            "Stop after this rule: Off".into()
+        },
+        if state.enabled {
+            "Enabled: On".into()
+        } else {
+            "Enabled: Off".into()
+        },
+    ];
+    for (r, label) in cycles.iter().zip(cycle_labels.iter()) {
+        button(
+            text,
+            p,
+            *r,
+            &text.fit(label, 12.5, r.width() - 16.0),
+            suite::Btn::Normal,
+            app.hover,
+            app.theme.kind,
+        );
+    }
+    let labels = ["Rule name", "Condition value", "Action target"];
+    let values = [&state.name, &state.cond_value, &state.action_target];
+    for (i, r) in fields.iter().enumerate() {
+        text.draw(p, labels[i], r.x() + 2.0, r.y() - 8.0, 12.0, t.text_muted);
+        p.rounded_rect(*r, 10.0, t.dialog_card());
+        p.border(
+            *r,
+            10.0,
+            if state.field == i { 1.6 } else { 1.0 },
+            if state.field == i { BRAND } else { t.border },
+        );
+        let shown = if values[i].is_empty() {
+            labels[i].to_string()
+        } else {
+            text.fit(values[i], 13.5, r.width() - 28.0)
+        };
+        text.draw(
+            p,
+            &shown,
+            r.x() + 14.0,
+            r.center().y + 5.0,
+            13.5,
+            if values[i].is_empty() {
+                t.text_faint
+            } else {
+                t.text
+            },
+        );
+    }
+    // Notice + dry-run lines above the footer.
+    let mut ly = card.bottom() - 158.0;
+    if !state.notice.is_empty() {
+        for line in text
+            .wrap(&state.notice, 12.5, card.width() - 56.0)
+            .iter()
+            .take(2)
+        {
+            text.draw(p, line, card.x() + 28.0, ly, 12.5, t.text_muted);
+            ly += 18.0;
+        }
+    }
+    for line in state.dry_run.iter().take(5) {
+        text.draw(
+            p,
+            &text.fit(line, 12.5, card.width() - 56.0),
+            card.x() + 28.0,
+            ly,
+            12.5,
+            t.text,
+        );
+        ly += 18.0;
+    }
+    let footer_labels = [
+        app.t("rules_new").to_string(),
+        app.t("rules_dry_run").to_string(),
+        if state.confirm_delete {
+            app.t("rules_confirm_delete").to_string()
+        } else {
+            app.t("rules_delete").to_string()
+        },
+        "Move up".to_string(),
+        "Move down".to_string(),
+        app.t("rules_save").to_string(),
+        app.t("close").to_string(),
+    ];
+    for (i, r) in footer.iter().enumerate() {
+        button(
+            text,
+            p,
+            *r,
+            &text.fit(&footer_labels[i], 12.5, r.width() - 10.0),
+            if i == 5 {
+                suite::Btn::Accent
+            } else {
+                suite::Btn::Normal
+            },
+            app.hover,
+            app.theme.kind,
+        );
+    }
 }
 
 fn draw_accounts_panel(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
@@ -7810,7 +8890,7 @@ fn draw_setup(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         t.text_muted,
     );
 
-    let (fields, tls_btns, buttons, auth_btns, protocol_btns, jmap_auth_btn) =
+    let (fields, tls_btns, buttons, auth_btns, protocol_btns, jmap_auth_btn, discover_btn) =
         setup_rects(card, form.protocol);
     // Protocol segmented control (Leap-23): the active type
     // is filled; switching clears the other type's config on
@@ -8078,24 +9158,28 @@ fn draw_setup(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             note_y += 19.0;
         }
     } else if !form.notice.is_empty() {
-        text.draw(
-            p,
-            &text.fit(&form.notice, 12.5, card.width() - 56.0),
-            card.x() + 28.0,
-            note_y,
-            12.5,
-            t.text_muted,
-        );
-        note_y += 19.0;
+        for line in text
+            .wrap(&form.notice, 12.5, card.width() - 56.0)
+            .iter()
+            .take(3)
+        {
+            text.draw(p, line, card.x() + 28.0, note_y, 12.5, t.text_muted);
+            note_y += 19.0;
+        }
     }
     let limits = if jmap {
         "Saving as JMAP clears any IMAP/SMTP servers on this account. Sync reads Mailbox/Email and sends via EmailSubmission when the server offers it; otherwise mail stays queued. Credentials are never written to the mailbox file."
     } else {
         "Password or OAuth auth over TLS. Mail + calendar grants one shared sign-in; Calendar mints from the OS keychain (Google CalDAV, Microsoft Graph; Yahoo unsupported). Credentials are never written to the mailbox file."
     };
-    for line in text.wrap(limits, 12.0, card.width() - 56.0).iter().take(2) {
-        text.draw(p, line, card.x() + 28.0, note_y, 12.0, t.text_faint);
-        note_y += 17.0;
+    // The footer starts at card.bottom() - 58; a multi-line
+    // discovery notice/errors use that space instead of the
+    // standing limits text (never overlap the footer).
+    if note_y <= card.bottom() - 92.0 {
+        for line in text.wrap(limits, 12.0, card.width() - 56.0).iter().take(2) {
+            text.draw(p, line, card.x() + 28.0, note_y, 12.0, t.text_faint);
+            note_y += 17.0;
+        }
     }
 
     button(
@@ -8107,6 +9191,21 @@ fn draw_setup(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         app.hover,
         app.theme.kind,
     );
+    if !jmap {
+        button(
+            text,
+            p,
+            discover_btn,
+            if app.discovery_rx.is_some() {
+                app.t("finding_settings")
+            } else {
+                app.t("find_settings")
+            },
+            suite::Btn::Normal,
+            app.hover,
+            app.theme.kind,
+        );
+    }
     button(
         text,
         p,
@@ -8147,11 +9246,90 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
     let btn = |hits: &mut Hits, r: Rect, id: String, label: String| {
         hits.push_semantic(r, id, HitMeta::button(label));
     };
+    if let Some(state) = &app.rules {
+        let card = rules_card(w, h);
+        let (rows, cycles, fields, footer) = rules_rects(card, app.store.rules.len());
+        for (slot, r) in rows.iter().enumerate() {
+            let i = state.page * 8 + slot;
+            if let Some(rule) = app.store.rules.get(i) {
+                btn(
+                    &mut hits,
+                    *r,
+                    format!("rules-row-{i}"),
+                    format!("Rule {}", rule.name),
+                );
+            }
+        }
+        let page_rects = rules_page_rects(card);
+        btn(
+            &mut hits,
+            page_rects[0],
+            "rules-page-prev".into(),
+            "Previous rules page".into(),
+        );
+        btn(
+            &mut hits,
+            page_rects[1],
+            "rules-page-next".into(),
+            "Next rules page".into(),
+        );
+        for (i, label) in ["Rule name", "Condition value", "Action target"]
+            .iter()
+            .enumerate()
+        {
+            hits.push_semantic(
+                fields[i],
+                format!("rules-field-{i}"),
+                HitMeta::button(label.to_string()).role(Role::TextField),
+            );
+        }
+        for (i, label) in [
+            "Match mode",
+            "Condition kind",
+            "Action kind",
+            "Stop after this rule",
+            "Enabled",
+        ]
+        .iter()
+        .enumerate()
+        {
+            btn(
+                &mut hits,
+                cycles[i],
+                format!("rules-cycle-{i}"),
+                label.to_string(),
+            );
+        }
+        for (i, label) in [
+            app.t("rules_new"),
+            app.t("rules_dry_run"),
+            if state.confirm_delete {
+                app.t("rules_confirm_delete")
+            } else {
+                app.t("rules_delete")
+            },
+            "Move up",
+            "Move down",
+            app.t("rules_save"),
+            app.t("close"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            btn(
+                &mut hits,
+                footer[i],
+                format!("rules-btn-{i}"),
+                label.to_string(),
+            );
+        }
+        return hits;
+    }
     if let Some(state) = &app.setup {
         let card = setup_card(w, h);
         let protocol = state.form.protocol;
         let jmap = protocol == AccountProtocol::Jmap;
-        let (fields, tls_btns, buttons, auth_btns, protocol_btns, jmap_auth_btn) =
+        let (fields, tls_btns, buttons, auth_btns, protocol_btns, jmap_auth_btn, discover_btn) =
             setup_rects(card, protocol);
         let labels: Vec<&str> = if jmap {
             vec![
@@ -8224,6 +9402,18 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
                 auth_btns[1],
                 "setup-oauth-combined".into(),
                 "Sign in with OAuth, mail and calendar".into(),
+            );
+        }
+        if !jmap {
+            btn(
+                &mut hits,
+                discover_btn,
+                "setup-discover".into(),
+                format!(
+                    "{}: {}",
+                    app.t("find_settings"),
+                    app.t("find_settings_hint")
+                ),
             );
         }
         btn(
@@ -8508,9 +9698,9 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
     }
     if app.smart_open {
         let card = smart_card(w, h);
-        for (search, r) in SavedSearch::builtins()
+        for (search, r) in all_saved_searches(app)
             .into_iter()
-            .zip(smart_folder_rects(card))
+            .zip(smart_folder_rects(card, all_saved_searches(app).len()))
         {
             btn(
                 &mut hits,
@@ -8553,12 +9743,18 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
             "export-mbox".into(),
             app.t("export_mbox").into(),
         );
-        let (run_rules, wake) = smart_footer_rects(card);
+        let (run_rules, manage_rules, wake) = smart_footer_rects(card);
         btn(
             &mut hits,
             run_rules,
             "run-rules".into(),
             "Run rules on Inbox now".into(),
+        );
+        btn(
+            &mut hits,
+            manage_rules,
+            "manage-rules".into(),
+            app.t("rules_manager").into(),
         );
         btn(
             &mut hits,
@@ -8769,6 +9965,14 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
                 );
             }
         }
+        if let Some(rect) = save_all_rect(app, &l) {
+            btn(
+                &mut hits,
+                rect,
+                "save-all-attachments".into(),
+                app.t("save_all_attachments").into(),
+            );
+        }
         if let Some(msg) = app.selected_message() {
             for (i, (att, r)) in msg
                 .attachments
@@ -8843,11 +10047,67 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     let pt = Point::new(x, y);
     let l = layout(w, h);
 
+    if app.rules.is_some() {
+        let card = rules_card(w, h);
+        let (rows, cycles, fields, footer) = rules_rects(card, app.store.rules.len());
+        let page = app.rules.as_ref().map(|state| state.page).unwrap_or(0);
+        for (slot, r) in rows.iter().enumerate() {
+            if r.contains(pt) {
+                app.rules_select(page * 8 + slot);
+                return;
+            }
+        }
+        let page_rects = rules_page_rects(card);
+        for (i, r) in page_rects.iter().enumerate() {
+            if r.contains(pt) {
+                app.rules_page(if i == 0 { -1 } else { 1 });
+                return;
+            }
+        }
+        for (i, r) in fields.iter().enumerate() {
+            if r.contains(pt) {
+                if let Some(state) = &mut app.rules {
+                    state.field = i;
+                }
+                return;
+            }
+        }
+        for (i, r) in cycles.iter().enumerate() {
+            if r.contains(pt) {
+                if let Some(state) = &mut app.rules {
+                    match i {
+                        0 => state.mode_any = !state.mode_any,
+                        1 => state.cond_kind = (state.cond_kind + 1) % RULE_COND_KINDS.len(),
+                        2 => state.action_kind = (state.action_kind + 1) % RULE_ACTION_KINDS.len(),
+                        3 => state.stop = !state.stop,
+                        _ => state.enabled = !state.enabled,
+                    }
+                    state.confirm_delete = false;
+                }
+                return;
+            }
+        }
+        for (i, r) in footer.iter().enumerate() {
+            if r.contains(pt) {
+                match i {
+                    0 => app.rules_new(),
+                    1 => app.rules_dry_run(),
+                    2 => app.rules_delete(),
+                    3 => app.rules_move(-1),
+                    4 => app.rules_move(1),
+                    5 => app.rules_save(),
+                    _ => app.rules = None,
+                }
+                return;
+            }
+        }
+        return;
+    }
     if app.setup.is_some() {
         let card = setup_card(w, h);
         let protocol = app.setup.as_ref().unwrap().form.protocol;
         let jmap = protocol == AccountProtocol::Jmap;
-        let (fields, tls_btns, buttons, auth_btns, protocol_btns, jmap_auth_btn) =
+        let (fields, tls_btns, buttons, auth_btns, protocol_btns, jmap_auth_btn, discover_btn) =
             setup_rects(card, protocol);
         for (i, r) in protocol_btns.iter().enumerate() {
             if r.contains(pt) {
@@ -8928,6 +10188,10 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             if let Some(state) = &mut app.setup {
                 state.remember_keychain = !state.remember_keychain;
             }
+            return;
+        }
+        if !jmap && discover_btn.contains(pt) {
+            app.start_discovery();
             return;
         }
         if buttons[0].contains(pt) {
@@ -9235,11 +10499,25 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             return;
         }
         app.import_focused = false;
-        for (search, r) in SavedSearch::builtins()
+        if smart_save_search_rect(card).contains(pt) {
+            app.save_current_search();
+            return;
+        }
+        for (search, r) in all_saved_searches(app)
             .into_iter()
-            .zip(smart_folder_rects(card))
+            .zip(smart_folder_rects(card, all_saved_searches(app).len()))
         {
             if r.contains(pt) {
+                let is_custom = app
+                    .store
+                    .saved_searches
+                    .iter()
+                    .any(|s| s.name == search.name);
+                if is_custom && pt.x > r.right() - 88.0 && pt.x < r.right() - 56.0 {
+                    app.delete_saved_search(&search.name.clone());
+                    return;
+                }
+                app.saved_search_delete_armed = None;
                 app.apply_smart_filter(search);
                 return;
             }
@@ -9256,9 +10534,13 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                 return;
             }
         }
-        let (run_rules, wake) = smart_footer_rects(card);
+        let (run_rules, manage_rules, wake) = smart_footer_rects(card);
         if run_rules.contains(pt) {
             app.run_rules_now();
+            return;
+        }
+        if manage_rules.contains(pt) {
+            app.open_rules();
             return;
         }
         if wake.contains(pt) {
@@ -9581,6 +10863,12 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                 }
             }
         }
+        if let Some(rect) = save_all_rect(app, &l) {
+            if rect.contains(pt) {
+                app.save_all_attachments();
+                return;
+            }
+        }
         for (i, r) in attachment_rects(app, &l).iter().enumerate() {
             if r.contains(pt) {
                 app.save_attachment(i);
@@ -9602,7 +10890,12 @@ fn compose_edit(app: &mut App, edit: impl FnOnce(&mut ComposeDraft)) {
 }
 
 fn handle_text(app: &mut App, s: &str) {
-    if app.vacation.is_some() {
+    if app.rules.is_some() {
+        let filtered: String = s.chars().filter(|c| !c.is_control()).collect();
+        if let Some(state) = &mut app.rules {
+            state.field_mut().push_str(&filtered);
+        }
+    } else if app.vacation.is_some() {
         let field = app.vacation.as_ref().unwrap().field;
         let filtered: String = s
             .chars()
@@ -9680,7 +10973,11 @@ fn handle_text(app: &mut App, s: &str) {
 }
 
 fn handle_backspace(app: &mut App) {
-    if app.vacation.is_some() {
+    if app.rules.is_some() {
+        if let Some(state) = &mut app.rules {
+            state.field_mut().pop();
+        }
+    } else if app.vacation.is_some() {
         if let Some(state) = &mut app.vacation {
             state.field_mut().pop();
             state.dirty = true;
@@ -9931,6 +11228,14 @@ fn main() {
         }
         if args.view == ViewChoice::Vacation {
             app.seed_demo_vacation();
+        }
+        if args.view == ViewChoice::Autodiscover {
+            app.seed_demo_autodiscovery();
+        }
+        if args.view == ViewChoice::Rules {
+            app.open_rules();
+            app.rules_dry_run();
+            app.status = "Screenshot demo: rules manager, no server contacted".into();
         }
         if args.view == ViewChoice::Invite {
             // Select the demo calendar invite so the RSVP card
@@ -10214,6 +11519,7 @@ fn main() {
             || app.poll_idle()
             || app.poll_oauth()
             || app.poll_vacation_refresh()
+            || app.poll_discovery()
             || app.poll_productivity()
             || app.is_syncing()
             || !app.pending_sends.is_empty();
@@ -10253,7 +11559,9 @@ fn main() {
                 modifiers,
             }) => match key {
                 Key::Escape => {
-                    if app.vacation.is_some() {
+                    if app.rules.is_some() {
+                        app.rules = None;
+                    } else if app.vacation.is_some() {
                         app.vacation = None;
                     } else if app.handoff_open {
                         app.handoff_open = false;
@@ -10284,7 +11592,9 @@ fn main() {
                 }
                 Key::Backspace => handle_backspace(&mut app),
                 Key::Tab => {
-                    if let Some(state) = &mut app.vacation {
+                    if let Some(state) = &mut app.rules {
+                        state.field = (state.field + 1) % 3;
+                    } else if let Some(state) = &mut app.vacation {
                         state.field = (state.field + 1) % 4;
                     } else if app.keys_open && app.key_manager.form.mode != KeyFormMode::List {
                         app.key_manager.form.next_field();
@@ -10303,7 +11613,9 @@ fn main() {
                     }
                 }
                 Key::Enter => {
-                    if app.vacation.is_some() {
+                    if app.rules.is_some() {
+                        app.rules_save();
+                    } else if app.vacation.is_some() {
                         if app.vacation.as_ref().is_some_and(|v| v.field == 1) {
                             handle_text(&mut app, "\n");
                         } else {
@@ -10595,5 +11907,57 @@ mod tests {
             app.compose.as_ref().unwrap().draft.to,
             vec!["leave@lists.example.com".to_string()]
         );
+    }
+
+    #[test]
+    fn leap25_rules_saved_search_and_modal_a11y() {
+        let mut app = demo_app();
+        app.open_rules();
+        let hits = a11y_hits(&app, 1280.0, 800.0);
+        let ids: Vec<&str> = hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.iter().all(|id| id.starts_with("rules-")), "{ids:?}");
+        assert!(ids.contains(&"rules-page-next"));
+
+        // Date conditions round-trip through the editor rather
+        // than being silently replaced.
+        app.store.rules.push(Rule {
+            id: "old-mail".into(),
+            name: "Old mail".into(),
+            enabled: true,
+            mode: MatchMode::All,
+            conditions: vec![Condition::DateBefore(1_700_000_000)],
+            actions: vec![RuleAction::MoveToArchive],
+            stop_processing: false,
+        });
+        let index = app.store.rules.len() - 1;
+        app.rules_select(index);
+        app.rules_save();
+        assert_eq!(
+            app.store.rules[index].conditions,
+            vec![Condition::DateBefore(1_700_000_000)]
+        );
+        app.rules_dry_run();
+        assert!(app.rules.as_ref().unwrap().dry_run[0].contains("Nothing was changed"));
+
+        // Delete needs the confirming second click.
+        app.rules_delete();
+        assert!(app.store.rules.iter().any(|r| r.id == "old-mail"));
+        app.rules_delete();
+        assert!(!app.store.rules.iter().any(|r| r.id == "old-mail"));
+
+        // Custom saved search keeps operator semantics and
+        // deletes only after confirmation.
+        app.query = "subject:invoice OR subject:receipt".into();
+        app.save_current_search();
+        assert_eq!(app.store.saved_searches.len(), 1);
+        let saved = app.store.saved_searches[0].clone();
+        app.apply_smart_filter(saved);
+        assert!(!app.visible_ids().is_empty());
+        let name = app.store.saved_searches[0].name.clone();
+        app.delete_saved_search(&name);
+        assert_eq!(app.store.saved_searches.len(), 1);
+        app.delete_saved_search(&name);
+        assert!(app.store.saved_searches.is_empty());
+        assert!(app.smart_filter.is_none());
     }
 }

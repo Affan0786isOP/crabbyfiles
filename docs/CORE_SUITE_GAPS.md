@@ -8,6 +8,39 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Closed 2026-12-19 (Mail/Calendar Leap-25, chief)
+
+- Mail account setup, rules, search, attachments: Mozilla
+  autoconfig + Microsoft Autodiscover discovery in the
+  account dialog (HTTPS only, hosts pinned to the mail
+  domain/subdomains, bounded entity-safe XML, no credential
+  ever sent, plaintext/POP3 recorded but never selected,
+  ranked IMAP/SMTP applied to the form with warnings);
+  a rules manager dialog (create/edit/delete with confirm,
+  reorder, enable/stop/match controls, first condition and
+  action edited with extras preserved, date conditions,
+  8-row paging, dry-run match count/samples); operator
+  search (`from:`/`subject:`/phrases/negation/OR) through
+  the inverted index with persisted custom saved searches
+  that retain operator semantics (cap 4, confirm delete);
+  save-all attachments with total size and metadata-only
+  parts skipped by name rather than faked. Calendar:
+  sharing/delegation dialog with persisted local grants
+  (free-busy/viewer/editor-delegate, expiry, confirm
+  revoke, expired grants retained and labeled, Owner not
+  grantable locally), next-7-days VFREEBUSY preview/export
+  (busy spans only), and occurrence-detail "this and
+  following" series split with confirming second click.
+  Six agent verbs (`autodiscovery_plan`,
+  `parse_discovery_document`, `list_shares`, `grant_share`,
+  `revoke_share`, `export_freebusy`; sensitive reads,
+  grant/revoke always-confirm with restore undo; P1 pin
+  297 -> 303). Still open: RFC 6186 SRV lookup (no DNS
+  resolver yet), live autoconfig/Autodiscover provider
+  proof, server ACL/delegation enforcement (CalDAV/Graph),
+  free-busy interop, and real-desktop proof
+  (TESTING_BACKLOG Mail/Calendar sections).
+
 ## Closed 2026-12-18 (Mail/Calendar Leap-24, chief)
 
 - Mail JMAP gaps closed: local flag/move/delete edits push

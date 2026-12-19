@@ -304,7 +304,10 @@ fn every_facade_action_registered_exactly_once() {
     // (vacation_response, queue_vacation_response,
     // pending_jmap_edits; Mail/Calendar chief lane):
     // measured 297.
-    assert_eq!(actual.len(), 297);
+    // +6 Leap-25 facade verbs (mail autodiscovery x2,
+    // calendar sharing/free-busy x4; Mail/Calendar chief
+    // lane): measured 303.
+    assert_eq!(actual.len(), 303);
 }
 
 #[test]

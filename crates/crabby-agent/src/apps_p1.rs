@@ -349,6 +349,10 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "vacation_response"
                 | "queue_vacation_response"
                 | "pending_jmap_edits"
+                // Leap-25 autodiscovery: the address, the
+                // provider hosts and the suggested usernames.
+                | "autodiscovery_plan"
+                | "parse_discovery_document"
         ) | (
             "calendar",
             "get_event"
@@ -385,6 +389,14 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "presence_focus_audit"
                 | "presence_ooo_conflicts"
                 | "presence_next_up"
+                // Leap-25 sharing/free-busy: grantee
+                // addresses and busy spans are personal
+                // schedule metadata; grant/revoke arguments
+                // name the grantee too.
+                | "list_shares"
+                | "grant_share"
+                | "revoke_share"
+                | "export_freebusy"
         ) | (
             "notes",
             "read_note"
@@ -3323,6 +3335,19 @@ impl SemanticApp for MailApp {
                     false,
                     &[("account_id", "string", true)],
                 ),
+                // Leap-25 autodiscovery: stateless plan/parse
+                // (no network, no credentials in the facade);
+                // live discovery is the GUI Find-settings flow.
+                verb("autodiscovery_plan", false, &[("email", "string", true)]),
+                verb(
+                    "parse_discovery_document",
+                    false,
+                    &[
+                        ("source", "string", true),
+                        ("email", "string", true),
+                        ("document", "string", true),
+                    ],
+                ),
                 verb(
                     "create_rsvp_draft",
                     true,
@@ -5367,6 +5392,101 @@ impl SemanticApp for MailApp {
                     ),
                 ]))
             }
+            "autodiscovery_plan" => {
+                let plan = self
+                    .api
+                    .autodiscovery_plan(arg_str(args, "email")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("email", Json::s(&plan.email)),
+                    ("domain", Json::s(&plan.domain)),
+                    (
+                        "candidates",
+                        Json::Arr(
+                            plan.candidates
+                                .iter()
+                                .map(|c| {
+                                    Json::obj(vec![
+                                        ("source", Json::s(c.source.label())),
+                                        ("url", Json::s(&c.url)),
+                                        ("method", Json::s(c.method)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "srv_names_not_queried",
+                        Json::Arr(
+                            plan.srv_names_not_queried
+                                .iter()
+                                .map(Json::s)
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "note",
+                        Json::s(
+                            "HTTPS only, hosts pinned to the domain or its subdomains; no credential is ever sent; SRV records are listed but not queried (no DNS resolver yet)",
+                        ),
+                    ),
+                ]))
+            }
+            "parse_discovery_document" => {
+                let result = self
+                    .api
+                    .parse_discovery_document(
+                        arg_str(args, "source")?,
+                        arg_str(args, "email")?,
+                        arg_str(args, "document")?,
+                        now,
+                    )
+                    .map_err(classify)?;
+                let server = |s: &crabby_mail::autodiscovery::DiscoveredServer| {
+                    Json::obj(vec![
+                        ("kind", Json::s(s.kind.label())),
+                        ("host", Json::s(&s.host)),
+                        ("port", Json::Num(f64::from(s.port))),
+                        ("tls", Json::s(s.tls.as_str())),
+                        (
+                            "auth",
+                            Json::Arr(s.auth.iter().map(|a| Json::s(a.label())).collect()),
+                        ),
+                        ("username", Json::s(&s.username)),
+                        ("selectable", Json::Bool(s.selectable())),
+                        ("summary", Json::s(s.summary())),
+                    ])
+                };
+                ok_read(Json::obj(vec![
+                    ("source", Json::s(result.source.label())),
+                    ("source_url", Json::s(&result.source_url)),
+                    ("provider_id", Json::s(&result.provider_id)),
+                    ("provider_name", Json::s(&result.provider_name)),
+                    (
+                        "servers",
+                        Json::Arr(result.servers.iter().map(server).collect()),
+                    ),
+                    (
+                        "best_imap",
+                        result
+                            .best(crabby_mail::autodiscovery::DiscoveredKind::Imap)
+                            .map(server)
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "best_smtp",
+                        result
+                            .best(crabby_mail::autodiscovery::DiscoveredKind::Smtp)
+                            .map(server)
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "warnings",
+                        Json::Arr(result.warnings.iter().map(Json::s).collect()),
+                    ),
+                    ("summary", Json::s(result.summary())),
+                ]))
+            }
             "schedule_deferral" => {
                 let (kind, preset, clock, policy) = deferral_args(args)?;
                 let target_id = arg_str(args, "target_id")?.to_string();
@@ -5717,6 +5837,23 @@ impl CalendarApp {
     }
 }
 
+fn share_json(grant: &crabby_calendar::ShareGrant) -> Json {
+    Json::obj(vec![
+        ("calendar_id", Json::s(&grant.calendar_id)),
+        ("grantee", Json::s(&grant.grantee)),
+        ("permission", Json::s(grant.permission.name())),
+        ("permission_label", Json::s(grant.permission.label())),
+        ("granted_at_unix", Json::Num(grant.granted_at_unix as f64)),
+        (
+            "expires_at_unix",
+            grant
+                .expires_at_unix
+                .map(|e| Json::Num(e as f64))
+                .unwrap_or(Json::Null),
+        ),
+    ])
+}
+
 fn dt_json(dt: crabby_calendar::DateTime) -> Json {
     Json::obj(vec![
         ("unix", Json::Num(dt.epoch_seconds_as_utc() as f64)),
@@ -6043,6 +6180,36 @@ impl SemanticApp for CalendarApp {
                         ("start_unix", "integer", false),
                         ("end_unix", "integer", false),
                         ("reminder_minutes", "array", false),
+                    ],
+                ),
+                // Leap-25 sharing/delegation + free-busy:
+                // list/export are sensitive reads (grantee
+                // addresses, busy spans); grant/revoke are
+                // confirmation-gated local mutations (no
+                // server ACL changes; undo restores).
+                verb("list_shares", false, &[]),
+                verb(
+                    "grant_share",
+                    true,
+                    &[
+                        ("calendar_id", "string", true),
+                        ("grantee", "string", true),
+                        ("permission", "string", true),
+                        ("expires_at_unix", "integer", false),
+                    ],
+                ),
+                verb(
+                    "revoke_share",
+                    true,
+                    &[("calendar_id", "string", true), ("grantee", "string", true)],
+                ),
+                verb(
+                    "export_freebusy",
+                    false,
+                    &[
+                        ("owner", "string", true),
+                        ("start_unix", "integer", true),
+                        ("end_unix", "integer", true),
                     ],
                 ),
                 // Presence reads: sensitive (location, OOO,
@@ -7343,6 +7510,146 @@ impl SemanticApp for CalendarApp {
                     )
                 }
             }
+            "list_shares" => {
+                let shares = self.api.list_shares(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("count", Json::Num(shares.len() as f64)),
+                    ("grants", Json::Arr(shares.iter().map(share_json).collect())),
+                    (
+                        "note",
+                        Json::s("local grants only; no server ACL is changed by grant/revoke"),
+                    ),
+                ]))
+            }
+            "grant_share" => {
+                let calendar_id = arg_str(args, "calendar_id")?.to_string();
+                let grantee = arg_str(args, "grantee")?.to_string();
+                let permission =
+                    crabby_calendar::SharePermission::parse(arg_str(args, "permission")?)
+                        .ok_or_else(|| BusError::Failed {
+                            reason: "permission must be freebusy, viewer, or editor".into(),
+                        })?;
+                let previous = self
+                    .api
+                    .grant_share(
+                        &calendar_id,
+                        &grantee,
+                        permission,
+                        opt_i64(args, "expires_at_unix"),
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                let current = self
+                    .api
+                    .shares
+                    .grants()
+                    .iter()
+                    .find(|g| {
+                        g.calendar_id == calendar_id
+                            && g.grantee.eq_ignore_ascii_case(grantee.trim())
+                    })
+                    .cloned();
+                ok_undoable(
+                    Json::obj(vec![
+                        (
+                            "grant",
+                            current.as_ref().map(share_json).unwrap_or(Json::Null),
+                        ),
+                        (
+                            "previous",
+                            previous.as_ref().map(share_json).unwrap_or(Json::Null),
+                        ),
+                        (
+                            "note",
+                            Json::s("local grant recorded; no server permission changed"),
+                        ),
+                    ]),
+                    format!("Restore previous share for {grantee}"),
+                    Json::obj(vec![
+                        ("op", Json::s("restore_share")),
+                        ("calendar_id", Json::s(calendar_id)),
+                        ("grantee", Json::s(grantee)),
+                        (
+                            "permission",
+                            previous
+                                .as_ref()
+                                .map(|g| Json::s(g.permission.name()))
+                                .unwrap_or(Json::Null),
+                        ),
+                        (
+                            "expires_at_unix",
+                            previous
+                                .as_ref()
+                                .and_then(|g| g.expires_at_unix)
+                                .map(|e| Json::Num(e as f64))
+                                .unwrap_or(Json::Null),
+                        ),
+                        (
+                            "granted_at_unix",
+                            previous
+                                .as_ref()
+                                .map(|g| Json::Num(g.granted_at_unix as f64))
+                                .unwrap_or(Json::Null),
+                        ),
+                    ]),
+                )
+            }
+            "revoke_share" => {
+                let calendar_id = arg_str(args, "calendar_id")?.to_string();
+                let grantee = arg_str(args, "grantee")?.to_string();
+                let revoked = self
+                    .api
+                    .revoke_share(&calendar_id, &grantee, confirmed, now)
+                    .map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![
+                        ("revoked", share_json(&revoked)),
+                        (
+                            "note",
+                            Json::s("local grant revoked; no server permission changed"),
+                        ),
+                    ]),
+                    format!("Restore share for {grantee}"),
+                    Json::obj(vec![
+                        ("op", Json::s("restore_share")),
+                        ("calendar_id", Json::s(calendar_id)),
+                        ("grantee", Json::s(grantee)),
+                        ("permission", Json::s(revoked.permission.name())),
+                        (
+                            "expires_at_unix",
+                            revoked
+                                .expires_at_unix
+                                .map(|e| Json::Num(e as f64))
+                                .unwrap_or(Json::Null),
+                        ),
+                        ("granted_at_unix", Json::Num(revoked.granted_at_unix as f64)),
+                    ]),
+                )
+            }
+            "export_freebusy" => {
+                let start =
+                    crabby_calendar::DateTime::from_epoch_seconds_utc(arg_i64(args, "start_unix")?);
+                let end =
+                    crabby_calendar::DateTime::from_epoch_seconds_utc(arg_i64(args, "end_unix")?);
+                let document = self
+                    .api
+                    .export_freebusy(
+                        arg_str(args, "owner")?,
+                        start,
+                        end,
+                        crabby_calendar::DateTime::from_epoch_seconds_utc(now),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("ics", Json::s(&document)),
+                    (
+                        "note",
+                        Json::s("VFREEBUSY busy spans only; no event titles"),
+                    ),
+                ]))
+            }
             "presence_day_brief" => {
                 let date = crabby_calendar::DateTime::from_epoch_seconds_utc(
                     opt_i64(args, "date_unix").unwrap_or(now),
@@ -7915,6 +8222,50 @@ impl SemanticApp for CalendarApp {
                     self.api.store.events.push(event);
                 }
                 Ok(Json::obj(vec![("restored", Json::s(id))]))
+            }
+            Some("restore_share") => {
+                let calendar_id = token
+                    .payload
+                    .get("calendar_id")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let grantee = token
+                    .payload
+                    .get("grantee")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                match token.payload.get("permission").and_then(Json::as_str) {
+                    Some(permission) => {
+                        let expires = token
+                            .payload
+                            .get("expires_at_unix")
+                            .and_then(Json::as_f64)
+                            .map(|e| e as i64);
+                        let granted = token
+                            .payload
+                            .get("granted_at_unix")
+                            .and_then(Json::as_f64)
+                            .map(|e| e as i64)
+                            .unwrap_or(now);
+                        let parsed = crabby_calendar::SharePermission::parse(permission)
+                            .ok_or_else(|| BusError::Failed {
+                                reason: format!("bad share permission {permission:?}"),
+                            })?;
+                        self.api
+                            .shares
+                            .grant(&calendar_id, &grantee, parsed, granted, expires);
+                        Ok(Json::obj(vec![
+                            ("restored", Json::s(grantee)),
+                            ("permission", Json::s(permission)),
+                        ]))
+                    }
+                    None => {
+                        let _ = self.api.shares.revoke(&calendar_id, &grantee);
+                        Ok(Json::obj(vec![("revoked", Json::s(grantee))]))
+                    }
+                }
             }
             Some("release_hold") => {
                 let id = token

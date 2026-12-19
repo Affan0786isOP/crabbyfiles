@@ -210,3 +210,60 @@ DSN/MDN: `crates/crabby-mail/src/dsn.rs` parses RFC 3464 delivery-status and RFC
 ARC: `crates/crabby-mail/src/arc.rs` parses RFC 8617 ARC header sets (AAR/AMS/ARC-Seal) and validates chain structure (instance sequencing, complete sets, cv= progression, From signed); trust and sealing planners are advisory only. No cryptographic signature verification, DNS, GUI banner, or real-server proof yet; a structurally valid chain is never treated as authenticated.
 
 JMAP: `crates/crabby-mail/src/jmap.rs` is a bounded RFC 8620/8621 client planning layer (session/capability negotiation with https-only credential-free endpoints, method-call request/response with result references, /get /changes /query /set planners, Email/Mailbox/Thread/Identity parsing with keyword<->flag mapping preserving unknown keywords, EmailSubmission and VacationResponse plans, blob/event-source URL templates, StateChange + sync-round planning, push-subscription and SearchSnippet plans). Transport + GUI account type landed Leap-23 (`src/jmap_sync.rs`): HTTPS-only session discovery (redirects stay HTTPS, downgrade refused by name), Bearer token or Basic app-password auth (OAuth tokens always Bearer; the credential never appears in errors/logs and is never written to the mailbox file), requests pinned to the session's api/upload/download endpoints, Mailbox/get mapping onto local folders (role + custom, remote ids persisted), initial Email/query+get sync paging newest-first past 200 per mailbox (2000-per-mailbox cap, footer progress + cancel, Email state recorded only on complete paging so a cancelled/capped sync resumes next cycle), incremental Email/changes with destroyed-message removal and full resync on cannotCalculateChanges, attachment metadata with on-demand blob download, and send via blob upload + Email/import + EmailSubmission/set filed into Sent when the server offers the submission capability - otherwise refused by name and mail stays queued, never fake-sent; retries reuse the recorded imported draft (or find it in Drafts by Message-ID) and suppress a duplicate when a submission already exists. Account dialog has an IMAP/SMTP | JMAP segmented control (session URL derived from the email domain when blank, auth-mode cycle, endpoint note); switching type clears the other config on save. Leap-24 closed the remaining JMAP surface: local flag/move/delete edits queue persistently (coalesced, offline-safe) and push via Email/set with ifInState state checks - each edit is classified against the server's current object (already-applied, patch, destroy, or named conflict such as another client filing the mail elsewhere or a read-only account), refusals/conflicts stay queued with the reason, and a pending destroy cannot resurrect from the pull; deleted server mailboxes prune locally (pending-edit mail kept visible in Inbox); Quota/get (RFC 9425) feeds the accounts quota strip and the mailbox_quota agent verb (unlimited/non-Email quotas skipped, unknown never shown as ok); the Accounts panel vacation dialog reads/queues VacationResponse (cached vs queued always labeled, queued push state-checked, named refusal without the capability); new mail watches the session eventSourceUrl EventSource (HTTPS-only, StateChange resync) with labeled 5-minute polling fallback. Scripted-transport tests only; real JMAP server proof is owed (TESTING_BACKLOG Mail section).
+
+## Leap-25: autodiscovery, rules manager, search, attachments (2026-12-19)
+
+- **Autodiscovery** (`src/autodiscovery.rs`): account-dialog
+  "Find settings" tries Mozilla autoconfig
+  (`autoconfig.<domain>` then `/.well-known/autoconfig`) and
+  Microsoft Autodiscover POX (`autodiscover.<domain>` then
+  the domain), HTTPS only with hosts pinned to the address
+  domain or a subdomain. Redirects must stay HTTPS and
+  domain-pinned (max 3); one same-domain Autodiscover
+  redirect hop is followed, cross-provider redirects are
+  refused by name. No Authorization header or password is
+  ever sent; the address rides in the autoconfig query /
+  Autodiscover body as those protocols specify. XML is
+  bounded (256 KiB, depth 32, 4096 nodes, 32 servers),
+  DOCTYPE/entity declarations and undefined entities are
+  refused, and plaintext or POP3 servers are recorded with
+  warnings but never selected. Best IMAP (993 implicit TLS
+  preferred) and SMTP (587 STARTTLS preferred) fill the
+  form; OAuth2-only results warn. RFC 6186 SRV names are
+  listed in the plan but not queried (no DNS resolver yet).
+  Agent facade: `autodiscovery_plan` and
+  `parse_discovery_document` are stateless, read-gated,
+  audited, sensitive reads; live discovery stays GUI-only.
+- **Rules manager**: Smart folders -> Manage rules opens an
+  opaque modal to create/edit/delete (confirming second
+  click), reorder, enable/disable, match all/any, and set
+  stop-processing. The editor covers the first condition
+  (from/to/subject/body/domain/label/attachment-name,
+  has-attachment, unread/flagged, date before/at-after as
+  Unix seconds) and first action (move to named folder,
+  label, read/unread, flag/unflag, Archive, Trash); extra
+  conditions/actions are preserved untouched and the dialog
+  says so. The list pages 8 rules at a time. Dry run counts
+  matches on the account and samples subjects, changing
+  nothing.
+- **Search depth**: operator queries (`from:`, `subject:`,
+  quoted phrases, negation, `OR`, `has:attachment`,
+  date clauses supported by the index) run through the
+  inverted index intersected with the current folder/smart
+  base and ranked; plain words keep substring behavior and
+  malformed operator queries fall back to plain words. The
+  index is rebuilt per operator query over the base set
+  (no persistent index claim). Up to four custom saved
+  searches persist in the mailbox JSON (strict versioned
+  text record; corrupt record loads as none), appear in
+  Smart folders, retain operator semantics when reopened,
+  and delete only after a confirming second click.
+- **Save all attachments**: reading pane button for 2+
+  attachments saves every stored-bytes part to Downloads
+  with existing filename sanitization/collision naming,
+  reports total size, and names metadata-only parts as
+  skipped (click each to fetch) and failures by name.
+- New chrome strings are localized en/es/fr/de; detailed
+  dialog notices remain English, consistent with existing
+  partial-catalog practice. Live provider/desktop proof is
+  owed in TESTING_BACKLOG.

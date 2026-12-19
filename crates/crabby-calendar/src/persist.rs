@@ -182,6 +182,11 @@ pub struct StoreMeta {
     /// user has none. Stored as ICS so the store and the wire
     /// format cannot drift.
     pub availability_ics: String,
+    /// Leap-25: serialized sharing grants (`ShareList`
+    /// text format); empty when nothing is shared. Local
+    /// grants decide what this client shows/exports; server
+    /// ACL enforcement is not claimed.
+    pub shares: String,
 }
 
 impl Default for StoreMeta {
@@ -191,6 +196,7 @@ impl Default for StoreMeta {
             reminder_state: String::new(),
             caldav: None,
             availability_ics: String::new(),
+            shares: String::new(),
         }
     }
 }
@@ -256,6 +262,9 @@ pub fn serialize_store_with_meta(store: &CalendarStore, meta: &StoreMeta) -> Str
             "meta-availability\t{}\n",
             escape(&meta.availability_ics)
         ));
+    }
+    if !meta.shares.is_empty() {
+        out.push_str(&format!("meta-shares\t{}\n", escape(&meta.shares)));
     }
     if !meta.reminder_state.is_empty() {
         out.push_str(&format!(
@@ -586,6 +595,14 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
             }
             "meta-availability" if fields.len() == 2 => {
                 meta.availability_ics = unescape(fields[1]).map_err(&at)?;
+            }
+            "meta-shares" if fields.len() == 2 => {
+                let text = unescape(fields[1]).map_err(&at)?;
+                // Strict: a corrupt shares record fails the
+                // load by name instead of silently unsharing.
+                crate::sharing::ShareList::from_text(&text)
+                    .map_err(|e| at(fmt_err(format!("bad shares record: {e}"))))?;
+                meta.shares = text;
             }
             "meta-reminders" if fields.len() == 2 => {
                 meta.reminder_state = unescape(fields[1]).map_err(&at)?;
@@ -1611,6 +1628,7 @@ mod tests {
                 graph_pending_writes: "delete\tgraph:a\ta\tA\n".into(),
             }),
             availability_ics: "BEGIN:VAVAILABILITY\r\nUID:a1\r\nEND:VAVAILABILITY\r\n".into(),
+            shares: "crabby-shares 1\ngrant\tpersonal\tada@example.com\tviewer\t100\t-\n".into(),
         };
         let (back, back_meta) =
             deserialize_store_with_meta(&serialize_store_with_meta(&store, &meta)).unwrap();
