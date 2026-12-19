@@ -157,6 +157,18 @@
 //! analysis of uneven samples, and flow-shop scheduling
 //! (Johnson, NEH, CDS) with PERT project analysis.
 //!
+//! Leap-20 adds `leap20`: relativistic time (Lorentz
+//! factor, twin paradox, 1g rocket flight, Schwarzschild
+//! dilation/redshift, GPS rate budget, flown-clock
+//! estimates), geochronology (Bateman decay chains,
+//! isochron dating with MSWD, K-Ar/Ar-Ar, U-Pb concordia
+//! and discordia), the geologic time scale with polarity
+//! chrons, orbital-mechanics time (Kepler/Barker/hyperbolic
+//! anomalies, Hohmann transfers, synodic phase waits),
+//! Milankovitch Berger insolation, phenology degree-days
+//! and climate indices, and Julian Period chronology with
+//! Assyrian/Amazigh/Kurdish eras and Doomsday weekdays.
+//!
 //! Honest limits: DST is a current-rules engine, not a full
 //! timezone database (see `dst`), alarms ring only while the
 //! app runs, a focus phase that ends while the app is closed
@@ -176,6 +188,7 @@ pub mod leap16;
 pub mod leap17;
 pub mod leap18;
 pub mod leap19;
+pub mod leap20;
 pub mod leap6;
 pub mod leap7;
 pub mod leap8;
@@ -568,4 +581,38 @@ pub use leap19::{
     MAX_TZ_SOURCE_LINES19, MAX_TZ_TRANSITIONS19, MAX_TZ_ZONE_LINES19, MAX_UNIX_MAGNITUDE19,
     MAX_WIRE_BYTES19, PROTO_DURATION_MAX19, PROTO_TIMESTAMP_MAX19, PROTO_TIMESTAMP_MIN19,
     TZ_MAX_YEAR19, TZ_MIN_YEAR19,
+};
+
+pub use leap20::{
+    accumulated_gdd20, add_velocities20, age_from_ratio20, altitude_rate_gain20,
+    annual_mean_insolation20, ar_ar_age_years20, barker_time_secs20, bateman_chain20,
+    beta_from_rapidity20, callippic_position20, chilling_hours20, climatic_precession20,
+    concordia_point20, contracted_length20, cooling_degree_days20, coordinate_time20,
+    daily_insolation20, daughter_parent_ratio20, dew_point_c20, dilated_survival20,
+    dionysian_cycles20, discordance_percent20, discordia_upper_intercept20, distance_factor20,
+    diurnal_range_stats20, doomsday_weekday20, doomsday_weekday_of_date20, doppler_factor20,
+    earth_history_calendar20, earth_history_fraction20, eccentric_anomaly_from_true20,
+    equilibrium_kind20, escape_speed20, flown_clock_ns20, format_age_ma20, freeze_thaw_cycles20,
+    frost_free_season20, gdd_reached_day20, geo_unit_at_ma20, geo_unit_by_name20,
+    geo_units_at_ma20, geometric_day_length_hours20, gps_rate_budget20, gravitational_redshift20,
+    growing_degree_days20, growing_degree_days_sine20, growing_season20, heat_index_f20,
+    heating_degree_days20, hill_radius_m20, hohmann_transfer20, humidex20, hyperbolic_anomaly20,
+    hyperbolic_true_anomaly20, ingrowth_time20, isochron_fit20, julian_period_from_cycles20,
+    julian_period_year20, k_ar_age_years20, k_ar_ratio20, kepler_eccentric_anomaly20,
+    lorentz_gamma20, mean_anomaly20, mean_chron_duration_ma20, mean_motion20,
+    milankovitch_elements20, nearest_period_boundary20, orbital_period_secs20, orbital_radius20,
+    pb207_pb206_age_years20, phase_wait_secs20, polarity_at_ma20,
+    pole_equator_crossover_obliquity20, proper_time20, rapidity20, reversals_between_ma20,
+    roche_limit_m20, rocket_after_proper20, rocket_flip_and_burn20, rocket_to_beta20,
+    schwarzschild_rate20, seasonal_contrast20, solar_declination_deg20, summer_half_insolation20,
+    synodic_period_secs20, time_of_flight_secs20, transient_activity_ratio20, transverse_doppler20,
+    true_anomaly20, true_anomaly_from_eccentric20, twin_paradox20, utah_chill_total20,
+    utah_chill_unit20, vis_viva_speed20, wind_chill_f20, ConcordiaPoint20, DayTemps20,
+    DecaySystem20, Equilibrium20, EraSystem20, GeoRank20, GeoUnit20, GpsRateBudget20,
+    HohmannTransfer20, IsochronFit20, IsochronPoint20, OrbitalElements20, Polarity20,
+    PolarityChron20, RocketFlight20, AU_METRES20, EARTH_MU20, EARTH_RADIUS20, GEOLOGIC_EONS20,
+    GEOLOGIC_EPOCHS20, GEOLOGIC_ERAS20, GEOLOGIC_PERIODS20, JULIAN_PERIOD_YEARS20,
+    JULIAN_YEAR_SECS20, MAX_AGE_MA20, MAX_CHAIN_MEMBERS20, MAX_INSOLATION_SAMPLES20,
+    MAX_ISOCHRON_POINTS20, MAX_KEPLER_ECC20, MAX_TEMP_DAYS20, POLARITY_CHRONS20, SOLAR_CONSTANT20,
+    SPEED_OF_LIGHT20, STANDARD_GRAVITY20, SUN_MU20, U238_U23520,
 };
