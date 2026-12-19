@@ -927,26 +927,36 @@ fn split_number(t: &str) -> Result<(f64, &str), String> {
 }
 
 /// Parse a compound feet/inches quantity: `5 ft 10 in`,
-/// `5 feet 10 inches`, `5'10"`, `5' 10`. Returns metres.
-/// The sign applies to the whole quantity.
-fn parse_feet_inches(t: &str) -> Option<f64> {
-    let (feet, rest) = split_number(t).ok()?;
+/// `5 feet 10 inches`, `5'10"`, `5' 10`. Returns metres, or
+/// `Ok(None)` when the text is not this shape (the generic
+/// path then handles it). A matched quantity whose metre
+/// value overflows the finite range is an error, never
+/// infinity handed back as a parsed value. The sign applies
+/// to the whole quantity.
+fn parse_feet_inches(t: &str) -> Result<Option<f64>, String> {
+    let Ok((feet, rest)) = split_number(t) else {
+        return Ok(None);
+    };
     let rest = rest.trim_start();
-    let after_feet = ["feet", "foot", "ft", "'"].iter().find_map(|mark| {
+    let Some(after_feet) = ["feet", "foot", "ft", "'"].iter().find_map(|mark| {
         let lower = rest.to_lowercase();
         lower.strip_prefix(mark).map(|_| &rest[mark.len()..])
-    })?;
+    }) else {
+        return Ok(None);
+    };
     // The feet marker must not run into another word (`5 ftx`).
     if after_feet.chars().next().is_some_and(|c| c.is_alphabetic()) {
-        return None;
+        return Ok(None);
     }
     let after_feet = after_feet.trim_start();
     if after_feet.is_empty() {
-        return None; // plain feet; the generic path handles it
+        return Ok(None); // plain feet; the generic path handles it
     }
-    let (inches, tail) = split_number(after_feet).ok()?;
+    let Ok((inches, tail)) = split_number(after_feet) else {
+        return Ok(None);
+    };
     if inches < 0.0 {
-        return None;
+        return Ok(None);
     }
     let tail = tail.trim();
     if !(tail.is_empty()
@@ -954,14 +964,19 @@ fn parse_feet_inches(t: &str) -> Option<f64> {
             .iter()
             .any(|mark| tail.eq_ignore_ascii_case(mark)))
     {
-        return None;
+        return Ok(None);
     }
     // A bare trailing number only means inches after `5'`.
     if tail.is_empty() && !rest.starts_with('\'') {
-        return None;
+        return Ok(None);
     }
     let sign = if feet < 0.0 { -1.0 } else { 1.0 };
-    Some(sign * feet_inches_to_metres(feet.abs(), inches))
+    let metres = sign * feet_inches_to_metres(feet.abs(), inches);
+    if metres.is_finite() {
+        Ok(Some(metres))
+    } else {
+        Err("feet/inches quantity overflows the finite range".into())
+    }
 }
 
 /// Parse a typed quantity like `1.5 km`, `72°F`, `5ft`,
@@ -978,7 +993,7 @@ pub fn parse_quantity(text: &str) -> Result<(f64, &'static Category, usize), Str
     if t.is_empty() {
         return Err("enter a quantity like 1.5 km".into());
     }
-    if let Some(metres) = parse_feet_inches(t) {
+    if let Some(metres) = parse_feet_inches(t)? {
         let cat = category("Length").expect("Length category exists");
         let idx = find_unit(cat, "m").expect("metre exists");
         return Ok((metres, cat, idx));
@@ -1040,20 +1055,35 @@ fn find_unit_exact(cat: &Category, want: &str) -> Option<usize> {
 
 /// Compound imperial length: `5 ft 10 in` style result for a
 /// metre value, and the inverse parse for feet/inches input.
-/// Returns (feet, inches) with inches in [0, 12).
+/// Returns the magnitude as (feet, inches) with feet >= 0
+/// and inches in [0, 12) — the caller keeps the sign, so
+/// `feet_inches_to_metres(feet, inches)` times the input's
+/// sign round-trips. Both parts are finite for every input:
+/// NaN gives (0, 0.0), and a magnitude past the `i64` feet
+/// range saturates the feet (with 0 inches, which is below
+/// the input's own f64 resolution at that scale) instead of
+/// producing infinite or out-of-range inches.
 pub fn metres_to_feet_inches(metres: f64) -> (i64, f64) {
-    let total_inches = metres / 0.0254;
-    let sign = if total_inches < 0.0 { -1 } else { 1 };
-    let abs = total_inches.abs();
-    let mut feet = (abs / 12.0).floor() as i64;
-    let mut inches = abs - feet as f64 * 12.0;
-    // Floating-point can land a hair under a whole foot as
-    // exactly 12 inches; carry it so inches stays in [0, 12).
-    if inches >= 12.0 {
-        feet += 1;
-        inches -= 12.0;
+    if metres.is_nan() {
+        return (0, 0.0);
     }
-    (sign * feet, inches)
+    // Feet beyond i64 cannot be represented; saturate before
+    // the division by the inch can overflow to infinity.
+    if metres.abs() >= i64::MAX as f64 * 0.3048 {
+        return (i64::MAX, 0.0);
+    }
+    let total_inches = metres.abs() / 0.0254;
+    let feet = (total_inches / 12.0).floor() as i64;
+    // The remainder is in [0, 12) by construction, unlike
+    // `total - feet * 12`, whose cancellation at large
+    // magnitudes lands outside that range.
+    let inches = total_inches % 12.0;
+    if !(0.0..12.0).contains(&inches) {
+        // Defensive: a remainder a hair under a whole foot
+        // must never surface as 12 inches.
+        return (feet.saturating_add(1), 0.0);
+    }
+    (feet, inches)
 }
 
 pub fn feet_inches_to_metres(feet: f64, inches: f64) -> f64 {
@@ -1183,11 +1213,13 @@ fn group_digits(digits: &str, group: usize, negative: bool) -> String {
 pub fn parse_int(text: &str, base: Base, word: WordSize) -> Result<u64, String> {
     // Separators are grouping only: single spaces/underscores
     // between digits (as format_int emits), never leading,
-    // trailing, doubled, or commas (`F,F` is not FF, `1,2,3`
-    // is not 123).
+    // trailing, doubled, after the sign (`- 5` is not -5), or
+    // commas (`F,F` is not FF, `1,2,3` is not 123).
     let trimmed = text.trim();
     let mut cleaned = String::with_capacity(trimmed.len());
-    let mut prev_sep = true; // leading separator is invalid
+    // A separator is invalid at the start, after another
+    // separator, and immediately after a sign.
+    let mut prev_sep = true;
     for c in trimmed.chars() {
         if matches!(c, ' ' | '_') {
             if prev_sep {
@@ -1195,7 +1227,7 @@ pub fn parse_int(text: &str, base: Base, word: WordSize) -> Result<u64, String> 
             }
             prev_sep = true;
         } else {
-            prev_sep = false;
+            prev_sep = matches!(c, '-' | '+');
             cleaned.push(c);
         }
     }
@@ -1473,21 +1505,70 @@ pub fn parse_compound_unit(text: &str) -> Result<(f64, Dimension), String> {
     if t.is_empty() || t.len() > 128 {
         return Err("unit expression is empty or too long".into());
     }
-    // Normalize middle dots and superscript exponents to ASCII.
+    // Normalize glyphs and superscript exponents to ASCII. A
+    // run of superscript characters is a single exponent
+    // (`m⁻²` is `m^-2`, `m²³` is `m^23`), not one exponent per
+    // character. Whitespace between two factors is
+    // multiplication (`m s` is metre-seconds, never
+    // milliseconds; `kg m/s^2` is a newton), while whitespace
+    // around an explicit operator is just spacing.
+    let superscript = |c: char| match c {
+        '⁰' => Some('0'),
+        '¹' => Some('1'),
+        '²' => Some('2'),
+        '³' => Some('3'),
+        '⁴' => Some('4'),
+        '⁵' => Some('5'),
+        '⁶' => Some('6'),
+        '⁷' => Some('7'),
+        '⁸' => Some('8'),
+        '⁹' => Some('9'),
+        '⁻' => Some('-'),
+        '⁺' => Some('+'),
+        _ => None,
+    };
+    let chars: Vec<char> = t.chars().collect();
     let mut normalized = String::new();
-    let mut chars = t.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '·' | '⋅' => normalized.push('*'),
-            '²' => normalized.push_str("^2"),
-            '³' => normalized.push_str("^3"),
-            '⁻' => {
-                normalized.push_str("^-");
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if superscript(c).is_some() {
+            normalized.push('^');
+            while i < chars.len() {
+                match superscript(chars[i]) {
+                    Some(mapped) => {
+                        normalized.push(mapped);
+                        i += 1;
+                    }
+                    None => break,
+                }
             }
-            '¹' => normalized.push_str("^1"),
-            ' ' | '\t' => {}
+            continue;
+        }
+        if c.is_whitespace() {
+            let prev = chars[..i].iter().rev().find(|ch| !ch.is_whitespace());
+            let next = chars[i..].iter().find(|ch| !ch.is_whitespace());
+            // A factor ends with a symbol, `)`, an exponent
+            // digit, or a superscript; it starts with a symbol
+            // or `(`. Only then is the gap a multiplication.
+            let ends_factor = matches!(prev, Some(p)
+                if p.is_alphanumeric() || *p == ')' || superscript(*p).is_some());
+            let starts_factor = matches!(next, Some(n) if n.is_alphabetic() || *n == '(');
+            if ends_factor && starts_factor {
+                normalized.push('*');
+            }
+            while i < chars.len() && chars[i].is_whitespace() {
+                i += 1;
+            }
+            continue;
+        }
+        match c {
+            '·' | '⋅' | '×' => normalized.push('*'),
+            '÷' => normalized.push('/'),
+            '−' => normalized.push('-'),
             _ => normalized.push(c),
         }
+        i += 1;
     }
     let bytes: Vec<char> = normalized.chars().collect();
     let mut pos = 0usize;
@@ -1586,7 +1667,10 @@ fn parse_compound_factor(
             .parse()
             .map_err(|_| "bad unit exponent".to_string())?;
         let exponent = sign * exponent;
-        if exponent.abs() > 12 {
+        // Matches the dimension-magnitude cap in
+        // `Dimension::scaled`/`combine`, so `m²³` is legal
+        // while absurd exponents still refuse.
+        if exponent.abs() > 24 {
             return Err("unit exponent out of range".into());
         }
         factor = factor.powi(exponent);
