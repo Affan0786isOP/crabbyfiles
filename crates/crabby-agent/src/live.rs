@@ -60,7 +60,7 @@ use crate::apps_p1::{
 };
 use crate::bus::{BusError, Registry};
 use crate::host::{ApprovalDecision, ApprovalRequest, Host, HostError, SessionId};
-use crate::json::Json;
+use crate::json::{read_frame_line, Json};
 
 /// Store locations for the persisted live apps.
 #[derive(Clone, Debug)]
@@ -618,8 +618,9 @@ impl SharedHost {
     ) -> std::io::Result<()> {
         let mut line = String::new();
         loop {
-            line.clear();
-            if input.read_line(&mut line)? == 0 {
+            // Bounded frame read, same as mcp::serve_stdio:
+            // never buffer an endless line whole.
+            if !read_frame_line(&mut input, &mut line)? {
                 return Ok(());
             }
             let trimmed = line.trim();

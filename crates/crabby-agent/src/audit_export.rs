@@ -257,11 +257,14 @@ fn redact_credential_shapes(text: &str) -> String {
     let mut i = 0;
     while i < text.len() {
         let rest = &text[i..];
+        // Byte check, not a str slice: multibyte chars after
+        // the prefix can put byte 20 inside a char, and
+        // slicing there panicked on hostile detail text.
         let aws = (rest.starts_with("AKIA") || rest.starts_with("ASIA"))
             && rest.len() >= 20
-            && rest[4..20]
-                .chars()
-                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+            && rest.as_bytes()[4..20]
+                .iter()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
         if aws {
             out.push_str("[redacted]");
             i += 20;
@@ -716,7 +719,10 @@ pub fn timeline<'a>(
     entries: impl Iterator<Item = &'a AuditEntry> + Clone,
     max_buckets: usize,
 ) -> Vec<TimelineBucket> {
-    let max_buckets = max_buckets.max(1);
+    // Cap the caller's cap: it sizes the bucket vec, so a
+    // huge value must not become a huge allocation. 10k
+    // buckets is far beyond any viewer chart.
+    let max_buckets = max_buckets.clamp(1, 10_000);
     let mut first: Option<i64> = None;
     let mut last: Option<i64> = None;
     for entry in entries.clone() {
@@ -726,24 +732,31 @@ pub fn timeline<'a>(
     let (Some(first), Some(last)) = (first, last) else {
         return Vec::new();
     };
-    let span = (last - first).max(0) as u64;
+    // i128 span/start math: stored timestamps can sit at i64
+    // extremes, where last - first (and start alignment)
+    // overflow i64 — panic in debug, wrap in release.
+    let span = (i128::from(last) - i128::from(first)).max(0) as u128;
     // Width: smallest "nice" width keeping bucket count bounded.
     let width: i64 = [60, 300, 900, 3600, 6 * 3600, 86400, 7 * 86400]
         .into_iter()
-        .find(|w| span / (*w as u64) < max_buckets as u64)
+        .find(|w| span / (*w as u128) < max_buckets as u128)
         .unwrap_or(30 * 86400);
-    let start = first.div_euclid(width) * width;
-    let count = (((last - start) / width) + 1).clamp(1, max_buckets as i64) as usize;
+    let width128 = i128::from(width);
+    let start = i128::from(first).div_euclid(width128) * width128;
+    let count =
+        (((i128::from(last) - start) / width128) + 1).clamp(1, max_buckets as i128) as usize;
     let mut buckets: Vec<TimelineBucket> = (0..count)
         .map(|i| TimelineBucket {
-            start_unix: start + i as i64 * width,
+            start_unix: (start + i as i128 * width128)
+                .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
             total: 0,
             denied: 0,
             failed: 0,
         })
         .collect();
     for entry in entries {
-        let idx = (((entry.unix_time - start) / width).max(0) as usize).min(count - 1);
+        let idx =
+            (((i128::from(entry.unix_time) - start) / width128).max(0) as usize).min(count - 1);
         buckets[idx].total += 1;
         match entry.outcome {
             AuditOutcome::Denied => buckets[idx].denied += 1,
@@ -1050,6 +1063,39 @@ mod tests {
         assert!(!out.contains("p@ss"), "{out}");
         assert!(!out.contains("word#1"), "{out}");
         assert!(out.ends_with("done"), "{out}");
+    }
+
+    #[test]
+    fn credential_shape_scan_survives_multibyte_after_prefix() {
+        // "AKIA" + 3-byte chars: byte 20 falls inside a char,
+        // so slicing rest[4..20] panicked on hostile detail.
+        let input = format!("key AKIA{} end", "€".repeat(6));
+        assert_eq!(redacted(&input), input);
+        let input = format!("key ASIA{} end", "😀".repeat(5));
+        assert_eq!(redacted(&input), input);
+    }
+
+    #[test]
+    fn timeline_survives_extreme_timestamps() {
+        // Stored audit ts values at i64 extremes overflowed
+        // last - first (panic in debug, wrap in release).
+        let mk = |ts: i64| AuditEntry {
+            seq: 1,
+            unix_time: ts,
+            actor: "a".into(),
+            action_id: "x.y".into(),
+            outcome: AuditOutcome::Completed,
+            detail: String::new(),
+            undo_id: None,
+            hash: None,
+        };
+        let entries = [mk(i64::MIN), mk(0), mk(i64::MAX)];
+        let buckets = timeline(entries.iter(), 24);
+        assert!(!buckets.is_empty() && buckets.len() <= 24);
+        assert_eq!(buckets.iter().map(|b| b.total).sum::<usize>(), 3);
+        // A huge caller-supplied cap must not size the vec.
+        let buckets = timeline(entries.iter(), usize::MAX);
+        assert!(buckets.len() <= 10_000);
     }
 
     #[test]
