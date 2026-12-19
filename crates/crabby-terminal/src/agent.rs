@@ -773,6 +773,155 @@ impl AgentApi {
         Ok(summary)
     }
 
+    /// Leap-9 planner (read-gated, audited): resolve one
+    /// alias against caller-supplied ssh_config text and
+    /// return the content-light plan summary plus risk
+    /// codes. Nothing connects; `ProxyCommand` is reported
+    /// as blocked, never planned; identity paths and command
+    /// text never reach the caller or the audit.
+    pub fn plan_ssh_host(
+        &mut self,
+        config_text: &str,
+        alias: &str,
+        now: i64,
+    ) -> Result<String, String> {
+        if self.read_gate().is_err() {
+            self.log(
+                now,
+                "plan_ssh_host",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read terminal state".into());
+        }
+        let report = crate::ssh_config::parse(config_text);
+        let ctx = crate::ssh_config::ResolveContext::default();
+        let plan = crate::ssh_config::plan_connection(&report.config, alias, &ctx)?;
+        self.log(
+            now,
+            "plan_ssh_host",
+            format!(
+                "planned ssh host: {} hop(s), {} risk(s), {} parse error(s), blocked={}",
+                plan.hops.len(),
+                plan.risks.len(),
+                report.errors.len(),
+                plan.blocked.is_some()
+            ),
+            true,
+            "read-only",
+        );
+        let mut summary = crate::ssh_config::summary(&plan);
+        if !report.errors.is_empty() {
+            summary.push_str(&format!("; {} parse error(s)", report.errors.len()));
+        }
+        Ok(summary)
+    }
+
+    /// Leap-9 planner (read-gated, audited): describe a tmux
+    /// layout string (checksum verified) or solve a named
+    /// preset (`even-horizontal`, `tiled`, …) for `panes`
+    /// panes in a `cols`x`rows` area. Geometry only; no pane
+    /// is created.
+    pub fn describe_mux_layout(
+        &mut self,
+        spec: &str,
+        panes: usize,
+        cols: u16,
+        rows: u16,
+        now: i64,
+    ) -> Result<String, String> {
+        if self.read_gate().is_err() {
+            self.log(
+                now,
+                "describe_mux_layout",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read terminal state".into());
+        }
+        let node = match crate::mux_layout::Preset::from_name(spec) {
+            Some(preset) => {
+                if panes == 0 || panes > crate::mux_layout::MAX_PANES {
+                    return Err(format!(
+                        "pane count must be 1..={}",
+                        crate::mux_layout::MAX_PANES
+                    ));
+                }
+                let ids: Vec<u32> = (0..panes as u32).collect();
+                crate::mux_layout::preset_layout(
+                    preset,
+                    &ids,
+                    crate::mux_layout::Rect::new(cols, rows, 0, 0),
+                    0,
+                )?
+            }
+            None => crate::mux_layout::parse_layout(spec)?,
+        };
+        self.log(
+            now,
+            "describe_mux_layout",
+            format!("described mux layout: {} pane(s)", node.leaf_count()),
+            true,
+            "read-only",
+        );
+        Ok(format!(
+            "{}; tmux layout {}",
+            crate::mux_layout::describe(&node),
+            crate::mux_layout::serialize_layout(&node)
+        ))
+    }
+
+    /// Leap-9 planner (read-gated, audited): validate a
+    /// prompt-theme format string and preview it against a
+    /// fixed fictional context (never the user's real
+    /// user/host/paths). Returns the preview, its cell
+    /// width, and any validation issues.
+    pub fn check_prompt_theme(&mut self, format: &str, now: i64) -> Result<String, String> {
+        if self.read_gate().is_err() {
+            self.log(
+                now,
+                "check_prompt_theme",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read terminal state".into());
+        }
+        let issues = crate::prompt_theme::validate_format(format);
+        let ctx = crate::prompt_theme::PromptContext {
+            user: "user".into(),
+            host: "host.example.com".into(),
+            cwd: "/home/user/projects/demo".into(),
+            home: "/home/user".into(),
+            shell: "bash".into(),
+            exit_status: Some(0),
+            ..Default::default()
+        };
+        let rendered = crate::prompt_theme::render(
+            format,
+            &ctx,
+            &crate::prompt_theme::RenderOptions::default(),
+        )?;
+        self.log(
+            now,
+            "check_prompt_theme",
+            format!(
+                "checked prompt theme: {} cell(s), {} issue(s)",
+                rendered.width,
+                issues.len() + rendered.warnings.len()
+            ),
+            true,
+            "read-only",
+        );
+        let mut out = format!("preview {:?} ({} cell(s))", rendered.plain, rendered.width);
+        for issue in issues.iter().chain(rendered.warnings.iter()) {
+            out.push_str(&format!("; issue: {issue}"));
+        }
+        Ok(out)
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let p = self.permissions;
         let read_reason = if p.can_read {
@@ -819,7 +968,10 @@ impl AgentApi {
             info("describe_graphics", "Describe a sixel/kitty payload and caps verdict (planner, no rendering)", p.can_read, false, read_reason.clone()),
             info("plan_mode_query", "Answer a DECRQM mode query against power-on state (planner)", p.can_read, false, read_reason.clone()),
             info("describe_window_op", "Classify an XTWINOPS request and default-policy verdict (planner)", p.can_read, false, read_reason.clone()),
-            info("check_macro", "Validate a macro definition, content-free summary only (planner, no typing)", p.can_read, false, read_reason),
+            info("check_macro", "Validate a macro definition, content-free summary only (planner, no typing)", p.can_read, false, read_reason.clone()),
+            info("plan_ssh_host", "Resolve an ssh_config alias and audit risks (planner, no connection)", p.can_read, false, read_reason.clone()),
+            info("describe_mux_layout", "Verify a tmux layout string or solve a preset layout (planner)", p.can_read, false, read_reason.clone()),
+            info("check_prompt_theme", "Validate a prompt theme format and preview it on a fictional context (planner)", p.can_read, false, read_reason),
             // requires_confirmation is only meaningful on an
             // allowed verb; a denied verb reports false.
             info("activate_tab", "Make a tab active", p.can_control, p.can_control && p.require_confirmation, control_reason.clone()),
@@ -1659,6 +1811,46 @@ mod tests {
             assert!(
                 actions.iter().find(|a| a.name == name).unwrap().allowed,
                 "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn leap9_planners_are_read_gated_and_redacted() {
+        let now = 1_700_000_200;
+        let mut api = AgentApi::empty(AgentPermissions::default());
+        let config = "Host bastion\n HostName bastion.example.com\n User ops\n IdentityFile ~/.ssh/id_secret_name\nHost *\n StrictHostKeyChecking no\n";
+        let summary = api.plan_ssh_host(config, "bastion", now).unwrap();
+        assert!(summary.contains("ops@bastion.example.com:22"), "{summary}");
+        assert!(summary.contains("hostkey-checking-off"), "{summary}");
+        assert!(!summary.contains("id_secret_name"), "{summary}");
+        let layout = api.describe_mux_layout("tiled", 4, 80, 24, now).unwrap();
+        assert!(layout.contains("4 pane(s)"), "{layout}");
+        let parsed = api
+            .describe_mux_layout("80x24,0,0{40x24,0,0,1,39x24,41,0,2}", 0, 0, 0, now)
+            .unwrap();
+        assert!(parsed.contains("2 pane(s)"), "{parsed}");
+        let theme = api
+            .check_prompt_theme("[$username@$hostname](bold fg:green) $character ", now)
+            .unwrap();
+        assert!(theme.contains("user@host"), "{theme}");
+        // Audit carries counts only: no alias, host, or paths.
+        for entry in api.audit() {
+            assert!(!entry.detail.contains("bastion"), "{}", entry.detail);
+            assert!(!entry.detail.contains("id_secret"), "{}", entry.detail);
+        }
+        let mut denied = AgentApi::empty(AgentPermissions {
+            can_read: false,
+            ..Default::default()
+        });
+        assert!(denied.plan_ssh_host(config, "bastion", now).is_err());
+        assert!(denied.describe_mux_layout("tiled", 4, 80, 24, now).is_err());
+        assert!(denied.check_prompt_theme("$character", now).is_err());
+        let actions = api.actions();
+        for name in ["plan_ssh_host", "describe_mux_layout", "check_prompt_theme"] {
+            assert!(
+                actions.iter().any(|a| a.name == name && a.allowed),
+                "{name} missing from catalog"
             );
         }
     }
