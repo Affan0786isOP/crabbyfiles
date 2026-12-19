@@ -15,6 +15,9 @@ assoc decide <file> |
 assoc status|install|uninstall --config-dir DIR [--execute] |
 image inspect <disk> | media inspect <install.iso> |
 profile templates | profile list|show|resolve|add-template|remove <store.txt> |
+profile templates | profile list|resolve|add-template|remove <store.txt> |
+profile copy <src-store.txt> <id> <dst-store.txt> [--as NEWID]
+[--execute] |
 vm registry list|add|remove|show <registry.txt> |
 vm-plan [name] [--guest windows|linux] | vm-plan --registry <registry.txt> <name>
 [--share-virtiofs tag=/abs/path[:ro]]... | classify <code> <stderr...> |
@@ -376,6 +379,25 @@ refuse to launch, and `assoc decide` stays decision-only.
   Resolution prints provenance and launches nothing on its
   own; `run`/`open --profile-store` apply the resolved
   profile as described above.
+  `profile copy <src-store.txt> <id> <dst-store.txt> [--as
+  NEWID] [--execute]` (`profile_copy.rs`) duplicates one profile
+  into another store: dry-run by default (the plan prints,
+  nothing is written, a missing destination is not created, an
+  existing one is byte-for-byte unchanged), and `--execute`
+  saves only the destination store, creating it if needed; the
+  source is never written and a missing source refuses rather
+  than being created. `--as` renames the copy, which also
+  allows duplicating within one store; without it an id already
+  present in the destination refuses. The plan warns when the
+  copied matcher overlaps a destination profile (it may shadow
+  or be shadowed in resolution), when the profile names a
+  managed prefix (the prefix itself is not copied), and when
+  its runtime choice may not suit the destination machine; env
+  values are copied but never printed. Evidence is fixture
+  stores only; no live profile has been copied between real
+  user stores. Resolution prints provenance and launches
+  nothing on its own; `run`/`open --profile-store` apply the
+  resolved profile as described above.
 - **`.exe` association** (`association.rs`): decision function for
   double-clicking a Windows program — structural classification
   (a renamed text file is rejected), per-extension handler table

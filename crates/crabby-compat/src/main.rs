@@ -102,7 +102,8 @@ use crabby_compat::vmimage::{
 };
 use crabby_compat::vmstore::{load_vm_registry_file, save_vm_registry_file};
 use crabby_compat::{
-    open_regular_file, open_store_file, read_bounded_text, read_head_bytes, MAX_TEXT_INPUT_BYTES,
+    open_regular_file, open_store_file, plan_profile_copy, read_bounded_text, read_head_bytes,
+    render_profile_copy_plan, MAX_TEXT_INPUT_BYTES,
 };
 use std::io::Read;
 use std::path::PathBuf;
@@ -1819,7 +1820,6 @@ fn profile_show_cli(args: &[String], roots: &ProbeRoots) -> ExitCode {
                 // not a registry file named `--bogus`.
                 let Some(value) = args.get(i + 1).filter(|v| !v.starts_with("--")) else {
                     eprintln!("--prefix-registry needs a value");
-                    return usage();
                 };
                 prefix_registry = Some(PathBuf::from(value));
                 i += 1;
@@ -1827,7 +1827,6 @@ fn profile_show_cli(args: &[String], roots: &ProbeRoots) -> ExitCode {
             flag if flag.starts_with("--") => {
                 eprintln!("unknown flag {flag}");
                 return usage();
-            }
             other => positional.push(other),
         }
         i += 1;
@@ -1841,25 +1840,16 @@ fn profile_show_cli(args: &[String], roots: &ProbeRoots) -> ExitCode {
         Err(e) => {
             eprintln!("refused: {e}");
             return ExitCode::from(1);
-        }
-    };
     if skipped > 0 {
         eprintln!("warning: {skipped} corrupt profile line(s) skipped");
-    }
     if !existed {
         eprintln!(
             "refused: no profile store at {} (profile show never creates it)",
             file.display()
         );
         return ExitCode::from(1);
-    }
     let Some(profile) = store.profiles().iter().find(|p| p.id == *id) else {
-        eprintln!(
             "refused: no profile {id:?} in the store (see `profile list {}`)",
-            file.display()
-        );
-        return ExitCode::from(1);
-    };
     // The registry, when named, is loaded even if the profile
     // pins no prefix: a missing/corrupt registry the caller
     // explicitly pointed at must not pass silently.
@@ -1870,22 +1860,17 @@ fn profile_show_cli(args: &[String], roots: &ProbeRoots) -> ExitCode {
                 Err(e) => {
                     eprintln!("refused: {e}");
                     return ExitCode::from(1);
-                }
             };
             if skipped > 0 {
                 eprintln!("warning: {skipped} corrupt registry line(s) skipped");
-            }
             if !existed {
                 eprintln!(
                     "refused: no prefix registry at {} (profile show never creates it)",
                     registry_file.display()
                 );
                 return ExitCode::from(1);
-            }
             Some(registry)
-        }
         None => None,
-    };
     let prefix_check = match (&profile.settings.prefix_id, &registry) {
         (Some(prefix_id), Some(registry)) => Some(match registry.get(prefix_id) {
             Some(entry) => PrefixCheck::Found {
@@ -1896,7 +1881,6 @@ fn profile_show_cli(args: &[String], roots: &ProbeRoots) -> ExitCode {
         }),
         (Some(_), None) => Some(PrefixCheck::NotChecked),
         (None, _) => None,
-    };
     let detected: Vec<DetectedRuntimeSummary> = detect_runtimes(roots)
         .iter()
         .map(DetectedRuntimeSummary::from_install)
@@ -1906,12 +1890,10 @@ fn profile_show_cli(args: &[String], roots: &ProbeRoots) -> ExitCode {
     print!("{rendered}");
     if !rendered.ends_with('\n') {
         println!();
-    }
     if status.is_ready() {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)
-    }
 }
 
 /// `profile templates|list|show|resolve|add-template|remove ...`:
@@ -1922,10 +1904,16 @@ fn profile_show_cli(args: &[String], roots: &ProbeRoots) -> ExitCode {
 /// store only. Nothing here launches anything.
 fn profile_cli(args: &[String], roots: &ProbeRoots) -> ExitCode {
     let Some(sub) = args.get(1).map(String::as_str) else {
-        return usage();
-    };
     if sub == "show" {
         return profile_show_cli(args, roots);
+/// `profile templates|list|resolve|add-template|remove|copy
+/// ...`: per-app profile store (profile.rs). list/resolve are
+/// store only; copy duplicates one profile into another store
+/// (dry run unless `--execute`). Nothing here launches
+/// anything.
+fn profile_cli(args: &[String]) -> ExitCode {
+    if sub == "copy" {
+        return profile_copy_cli(args);
     }
     if sub == "templates" {
         if args.len() != 2 {
@@ -2070,6 +2058,129 @@ fn profile_cli(args: &[String], roots: &ProbeRoots) -> ExitCode {
         }
         _ => usage(),
     }
+}
+
+/// A profile id as typed on the command line: non-empty, no
+/// whitespace or control characters, no leading `-` (which
+/// would read as a flag).
+fn valid_profile_id_arg(id: &str) -> bool {
+    !id.is_empty()
+        && !id.starts_with('-')
+        && !id.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// `profile copy <src-store.txt> <id> <dst-store.txt>
+/// [--as NEWID] [--execute]`: copy one profile between stores
+/// (profile_copy.rs). Dry run by default: prints the plan and
+/// writes nothing — a missing destination is not created and
+/// an existing one stays byte-for-byte unchanged. `--execute`
+/// adds the planned profile to the destination store and saves
+/// only that file (creating it if needed); the source is never
+/// written, so copying within one store needs `--as` to avoid
+/// the id collision. Env values are never printed.
+fn profile_copy_cli(args: &[String]) -> ExitCode {
+    // Strict validation before any file is read, so a malformed
+    // invocation never opens either store.
+    let (Some(src), Some(id), Some(dst)) = (args.get(2), args.get(3), args.get(4)) else {
+        return usage();
+    };
+    if src.starts_with("--") || dst.starts_with("--") || !valid_profile_id_arg(id) {
+        return usage();
+    }
+    let mut as_id: Option<&str> = None;
+    let mut execute = false;
+    let mut i = 5;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--execute" => {
+                if execute {
+                    eprintln!("repeated flag --execute");
+                    return usage();
+                }
+                execute = true;
+                i += 1;
+            }
+            "--as" => {
+                if as_id.is_some() {
+                    eprintln!("repeated flag --as");
+                    return usage();
+                }
+                let Some(value) = args.get(i + 1).filter(|v| !v.starts_with("--")) else {
+                    eprintln!("--as needs a value");
+                    return usage();
+                };
+                if !valid_profile_id_arg(value) {
+                    return usage();
+                }
+                as_id = Some(value);
+                i += 2;
+            }
+            _ => return usage(),
+        }
+    }
+    let src_path = PathBuf::from(src);
+    let dst_path = PathBuf::from(dst);
+    let (src_store, src_skipped, src_existed) = match load_profile_store_file(&src_path) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("refused: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if !src_existed {
+        eprintln!(
+            "refused: no profile store at {} (source is never created)",
+            src_path.display()
+        );
+        return ExitCode::from(1);
+    }
+    if src_skipped > 0 {
+        eprintln!("warning: {src_skipped} corrupt profile line(s) skipped in source store");
+    }
+    let (mut dst_store, dst_skipped, _dst_existed) = match load_profile_store_file(&dst_path) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("refused: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if dst_skipped > 0 {
+        eprintln!("warning: {dst_skipped} corrupt profile line(s) skipped in destination store");
+    }
+    let plan = match plan_profile_copy(&src_store, id, &dst_store, as_id) {
+        Ok(plan) => plan,
+        Err(e) => {
+            eprintln!("refused: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if !execute {
+        let text = render_profile_copy_plan(&plan, src, dst, false);
+        print!("{text}");
+        if !text.ends_with('\n') {
+            println!();
+        }
+        return ExitCode::SUCCESS;
+    }
+    // Render before the profile moves into the store; print
+    // only after the save succeeds so the report never claims
+    // a copy that did not land.
+    let text = render_profile_copy_plan(&plan, src, dst, true);
+    let copied_id = plan.profile.id.clone();
+    if let Err(e) = dst_store.add(plan.profile) {
+        eprintln!("refused: {e}");
+        return ExitCode::from(1);
+    }
+    if let Err(e) = save_profile_store_file(&dst_path, &dst_store) {
+        eprintln!("refused: {e}");
+        return ExitCode::from(1);
+    }
+    print!("{text}");
+    if !text.ends_with('\n') {
+        println!();
+    }
+    println!("copied profile {copied_id:?} to {}", dst_path.display());
+    ExitCode::SUCCESS
 }
 
 /// `vm registry list|add|remove|show <registry.txt> ...`:
