@@ -2114,12 +2114,7 @@ mod tests {
             classify_clipboard_payload(b"\x1b[31mred").is_err(),
             "escapes"
         );
-        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-        png.extend_from_slice(&13u32.to_be_bytes());
-        png.extend_from_slice(b"IHDR");
-        png.extend_from_slice(&2u32.to_be_bytes());
-        png.extend_from_slice(&3u32.to_be_bytes());
-        png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        let png = crate::guest_agent::test_png(2, 3);
         assert_eq!(
             classify_clipboard_payload(&png).unwrap(),
             ClipboardFormat::Png

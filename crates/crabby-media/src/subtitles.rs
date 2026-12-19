@@ -412,6 +412,13 @@ impl CueSheet {
         container_duration_secs: Option<f64>,
     ) -> Self {
         let is_ass = track.codec_id != "S_TEXT/UTF8";
+        let starts: Vec<f64> = track
+            .cues
+            .iter()
+            .take(MAX_CUES)
+            .map(|c| c.start_secs)
+            .collect();
+        let next_starts = next_greater_starts(&starts);
         let mut cues = Vec::new();
         for (i, cue) in track.cues.iter().take(MAX_CUES).enumerate() {
             let text = if is_ass {
@@ -431,12 +438,7 @@ impl CueSheet {
                         .filter(|ns| *ns > 0)
                         .map(|ns| cue.start_secs + ns as f64 / 1_000_000_000.0)
                 })
-                .or_else(|| {
-                    track.cues[i + 1..]
-                        .iter()
-                        .map(|next| next.start_secs)
-                        .find(|start| start.is_finite() && *start > cue.start_secs)
-                })
+                .or(next_starts[i])
                 .or_else(|| {
                     container_duration_secs.filter(|end| end.is_finite() && *end > cue.start_secs)
                 });
@@ -464,6 +466,13 @@ impl CueSheet {
         track: &crate::mp4::Mp4SubtitleCues,
         container_duration_secs: Option<f64>,
     ) -> Self {
+        let starts: Vec<f64> = track
+            .cues
+            .iter()
+            .take(MAX_CUES)
+            .map(|c| c.start_secs)
+            .collect();
+        let next_starts = next_greater_starts(&starts);
         let mut cues = Vec::new();
         for (i, cue) in track.cues.iter().take(MAX_CUES).enumerate() {
             let text = strip_markup(&cue.text);
@@ -473,12 +482,7 @@ impl CueSheet {
             let end_secs = cue
                 .end_secs
                 .filter(|end| end.is_finite())
-                .or_else(|| {
-                    track.cues[i + 1..]
-                        .iter()
-                        .map(|next| next.start_secs)
-                        .find(|start| start.is_finite() && *start > cue.start_secs)
-                })
+                .or(next_starts[i])
                 .or_else(|| {
                     container_duration_secs.filter(|end| end.is_finite() && *end > cue.start_secs)
                 });
@@ -527,27 +531,69 @@ impl CueSheet {
     }
 }
 
+/// Cue timestamps past a week are forged, not a cue.
+const MAX_CUE_SECS: f64 = 7.0 * 24.0 * 3600.0;
+
 fn parse_timestamp(s: &str) -> Option<f64> {
     // "00:01:23,456" (SRT) or "01:23.456" / "00:01:23.456" (VTT)
-    // Every component must be finite and non-negative: Rust's
-    // f64 parser accepts "NaN"/"inf"/"-1", and a NaN cue
-    // would slip past the end<=start guards (comparisons
-    // with NaN are false) and poison sorting/lookup.
-    // is_sign_negative also rejects "-0", whose value would
-    // otherwise cancel into a positive total ("-0:01:00").
+    // Strict digit components only: Rust's f64 parser also
+    // accepts "NaN"/"inf"/"1e2"/"-0", which would poison
+    // sorting/lookup or silently misread the stamp.
     let component = |part: &str| -> Option<f64> {
-        let v: f64 = part.trim().parse().ok()?;
-        (v.is_finite() && !v.is_sign_negative()).then_some(v)
+        let part = part.trim();
+        if part.is_empty()
+            || !part.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            || part.matches('.').count() > 1
+        {
+            return None;
+        }
+        let v: f64 = part.parse().ok()?;
+        v.is_finite().then_some(v)
     };
     let s = s.trim().replace(',', ".");
     let mut parts = s.split(':');
     let first = component(parts.next()?)?;
     let total = match (parts.next(), parts.next(), parts.next()) {
-        (Some(m), Some(sec), None) => first * 3600.0 + component(m)? * 60.0 + component(sec)?,
-        (Some(sec), None, None) => first * 60.0 + component(sec)?,
+        (Some(m), Some(sec), None) => {
+            let (m, sec) = (component(m)?, component(sec)?);
+            if m >= 60.0 || sec >= 60.0 {
+                return None;
+            }
+            first * 3600.0 + m * 60.0 + sec
+        }
+        (Some(sec), None, None) => {
+            let sec = component(sec)?;
+            if sec >= 60.0 {
+                return None;
+            }
+            first * 60.0 + sec
+        }
         _ => return None,
     };
-    (total.is_finite() && total >= 0.0).then_some(total)
+    (total.is_finite() && (0.0..=MAX_CUE_SECS).contains(&total)).then_some(total)
+}
+
+/// For each cue, the first later cue start strictly greater
+/// than its own (the end bound for cues stored without one).
+/// Next-greater-element with a monotonic stack: O(n). The
+/// naive forward scan per cue is quadratic on a flood of
+/// same-start cues (100k cues -> 10^10 comparisons).
+fn next_greater_starts(starts: &[f64]) -> Vec<Option<f64>> {
+    let mut out = vec![None; starts.len()];
+    let mut stack: Vec<usize> = Vec::new();
+    for i in (0..starts.len()).rev() {
+        while let Some(&j) = stack.last() {
+            if starts[j].is_finite() && starts[j] > starts[i] {
+                break;
+            }
+            stack.pop();
+        }
+        out[i] = stack.last().map(|&j| starts[j]);
+        if starts[i].is_finite() {
+            stack.push(i);
+        }
+    }
+    out
 }
 
 fn parse_timed_blocks(text: &str) -> Vec<Cue> {
@@ -577,7 +623,19 @@ fn parse_timed_blocks(text: &str) -> Vec<Cue> {
         else {
             continue;
         };
-        let text: Vec<&str> = lines.collect();
+        // Accumulate only a bounded prefix: display text is
+        // capped at MAX_CUE_TEXT_CHARS anyway, and joining a
+        // multi-MB cue body several times is wasted work.
+        let mut text = String::new();
+        for line in lines {
+            if text.len() > 65_536 {
+                break;
+            }
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(line);
+        }
         if text.is_empty()
             || !start_secs.is_finite()
             || !end_secs.is_finite()
@@ -589,7 +647,7 @@ fn parse_timed_blocks(text: &str) -> Vec<Cue> {
         cues.push(Cue {
             start_secs,
             end_secs,
-            text: cap_cue_text(strip_markup(&text.join("\n"))),
+            text: cap_cue_text(strip_markup(&text)),
         });
         if cues.len() >= MAX_CUES {
             break;
@@ -600,7 +658,7 @@ fn parse_timed_blocks(text: &str) -> Vec<Cue> {
 
 /// Drop simple `<i>...</i>` / `<font ...>` style tags for display.
 fn strip_markup(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+    let mut out = String::with_capacity(s.len().min(65_536));
     let mut in_tag = false;
     for ch in s.chars() {
         match ch {
@@ -727,7 +785,7 @@ fn parse_ass_timestamp(s: &str) -> Option<f64> {
 }
 
 fn clean_ass_text(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+    let mut out = String::with_capacity(s.len().min(65_536));
     let mut chars = s.chars();
     while let Some(ch) = chars.next() {
         match ch {

@@ -55,10 +55,21 @@ impl Lyrics {
 }
 
 fn parse_timestamp(tag: &str) -> Option<f64> {
-    // [mm:ss.xx] or [mm:ss]
+    // [mm:ss.xx] or [mm:ss], strict digits: float
+    // expressions ("1.5:30", "1e2:00") are not stamps.
     let (mm, rest) = tag.split_once(':')?;
-    let mins: f64 = mm.trim().parse().ok()?;
-    let secs: f64 = rest.trim().parse().ok()?;
+    let mm = mm.trim();
+    let rest = rest.trim();
+    if mm.is_empty()
+        || !mm.bytes().all(|b| b.is_ascii_digit())
+        || rest.is_empty()
+        || !rest.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        || rest.matches('.').count() > 1
+    {
+        return None;
+    }
+    let mins: f64 = mm.parse().ok()?;
+    let secs: f64 = rest.parse().ok()?;
     if !(0.0..=599.0).contains(&mins) || !(0.0..60.0).contains(&secs) {
         return None;
     }
@@ -72,6 +83,8 @@ pub fn parse_lrc(text: &str) -> Lyrics {
         let mut rest = raw.trim();
         let mut stamps = Vec::new();
         while rest.starts_with('[') {
+            // Linear overall: each search either consumes
+            // past the ']' it found or breaks the loop.
             let Some(end) = rest.find(']') else { break };
             let tag = &rest[1..end];
             if let Some(t) = parse_timestamp(tag) {

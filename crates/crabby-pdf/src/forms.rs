@@ -690,6 +690,44 @@ fn parse_string_array(raw: &str) -> Vec<String> {
     out
 }
 
+fn signature_dict_looks_signed(raw: &str) -> bool {
+    let Some(range) = crate::scan::key_value_rest(raw, "ByteRange") else {
+        return false;
+    };
+    let range = range.trim_start();
+    let Some(array) = range.strip_prefix('[') else {
+        return false;
+    };
+    let Some(close) = array.find(']') else {
+        return false;
+    };
+    let numbers: Vec<&str> = array[..close].split_whitespace().collect();
+    if numbers.len() != 4
+        || !numbers
+            .iter()
+            .all(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    let Some(contents) = crate::scan::key_value_rest(raw, "Contents") else {
+        return false;
+    };
+    let contents = contents.trim_start();
+    if contents.starts_with("<<") {
+        return false;
+    }
+    let Some(hex) = contents.strip_prefix('<') else {
+        return false;
+    };
+    let Some(close) = hex.find('>') else {
+        return false;
+    };
+    hex[..close].bytes().any(|b| b.is_ascii_hexdigit())
+        && hex[..close]
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || b.is_ascii_whitespace())
+}
+
 fn parse_value(raw: &str, kind: FieldKind) -> FieldValue {
     let raw = raw.trim();
     match kind {
@@ -728,11 +766,13 @@ fn parse_value(raw: &str, kind: FieldKind) -> FieldValue {
         // empty `<<>>` or a dangling reference must not read
         // as "(signed)". The caller resolves references and
         // passes the signature dictionary text; signed means
-        // it carries both /ByteRange and /Contents (validity
-        // itself is crate::sign's verdict, not this flag's).
-        FieldKind::Signature => {
-            FieldValue::Signed(raw.contains("/ByteRange") && raw.contains("/Contents"))
-        }
+        // it carries a /ByteRange array of four non-negative
+        // integers and a non-empty /Contents hex string, as
+        // actual name tokens (any `#xx` spelling) -- mentions
+        // inside a string, an empty `<>`, or a non-array range
+        // are not a signature. Validity itself is
+        // crate::sign's verdict, not this flag's.
+        FieldKind::Signature => FieldValue::Signed(signature_dict_looks_signed(raw)),
         _ => match parse_pdf_string(raw) {
             Some(s) => FieldValue::Text(s),
             None => FieldValue::Empty,
@@ -768,15 +808,17 @@ pub fn parse_form(data: &[u8]) -> Result<Form> {
     let catalog = set.root.and_then(|r| objects.get(&r)).or_else(|| {
         objects
             .values()
-            .find(|dict| dict.contains("/Type /Catalog") || dict.contains("/Type/Catalog"))
+            .find(|dict| crate::scan::has_type(dict, "Catalog"))
     });
     let mut acro: Option<String> = None;
     if let Some(dict) = catalog {
         if let Some(value) = dict_value(dict, "AcroForm") {
-            if let Some(r) = parse_refs(value).first() {
-                acro = objects.get(r).cloned();
-            } else if value.contains("<<") {
+            // Inline dict first: its /Fields refs are not a
+            // reference to the AcroForm object itself.
+            if value.trim_start().starts_with("<<") {
                 acro = Some(value.to_string());
+            } else if let Some(r) = parse_refs(value).first() {
+                acro = objects.get(r).cloned();
             }
         }
     }
@@ -856,7 +898,13 @@ fn collect_field(
     let kind = dict_value(dict, "FT")
         .map(|v| {
             let v = v.trim().trim_start_matches('/');
-            match v.split_whitespace().next().unwrap_or("") {
+            let token = v
+                .split(|c: char| {
+                    c.is_whitespace() || matches!(c, '/' | '<' | '>' | '[' | ']' | '(' | ')')
+                })
+                .next()
+                .unwrap_or("");
+            match crate::scan::unescape_name(token).as_str() {
                 "Tx" => FieldKind::Text,
                 "Btn" => FieldKind::Button,
                 "Ch" => FieldKind::Choice,
@@ -1319,7 +1367,11 @@ pub fn write_form_values(data: &[u8], form: &Form) -> Result<Vec<u8>> {
     let mut written: Vec<(u32, usize)> = Vec::new();
     let mut write_obj = |out: &mut Vec<u8>, num: u32, body: &str| {
         written.push((num, out.len()));
-        out.extend_from_slice(format!("{num} 0 obj\n{body}\nendobj\n").as_bytes());
+        out.extend_from_slice(format!("{num} 0 obj\n").as_bytes());
+        // Dict text from object_set is latin-1; write it back
+        // byte-for-byte instead of UTF-8-expanding high bytes.
+        out.extend_from_slice(&crate::scan::latin1_bytes(body));
+        out.extend_from_slice(b"\nendobj\n");
     };
 
     let mut wrote_any = false;

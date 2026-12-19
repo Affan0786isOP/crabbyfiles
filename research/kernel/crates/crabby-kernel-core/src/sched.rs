@@ -134,7 +134,9 @@ impl<const N: usize> Scheduler<N> {
     }
 
     pub fn spawn(&mut self, name: &'static str, priority: u8) -> Result<TaskId, SchedError> {
-        if name.is_empty() {
+        // Names end up in boot logs: bounded printable ASCII,
+        // no log-line injection through a task name.
+        if name.is_empty() || name.len() > 64 || !name.bytes().all(|b| (0x20..0x7F).contains(&b)) {
             return Err(SchedError::InvalidTask);
         }
         if priority >= PRIORITY_LEVELS {
@@ -190,6 +192,10 @@ impl<const N: usize> Scheduler<N> {
     /// path (shell) or the idle loop; must stay O(N) and
     /// allocation-free so it is IRQ-context safe in principle.
     pub fn tick(&mut self) {
+        // At saturation time cannot advance: a sleeper whose
+        // deadline saturated to u64::MAX must not wake merely
+        // because sleep_until <= ticks is already true.
+        let saturated = self.ticks == u64::MAX;
         self.ticks = self.ticks.saturating_add(1);
         if let Some(cur) = self.current {
             if let Some(t) = self.tasks[cur].as_mut() {
@@ -201,7 +207,7 @@ impl<const N: usize> Scheduler<N> {
         }
         for slot in self.tasks.iter_mut().flatten() {
             match slot.state {
-                TaskState::Sleeping if slot.sleep_until_tick <= self.ticks => {
+                TaskState::Sleeping if !saturated && slot.sleep_until_tick <= self.ticks => {
                     slot.state = TaskState::Ready;
                     slot.wait_ticks = 0;
                 }
@@ -291,8 +297,9 @@ impl<const N: usize> Scheduler<N> {
         t.state = TaskState::Running;
         t.effective_priority = t.base_priority;
         t.wait_ticks = 0;
-        t.switches_in = t.switches_in.saturating_add(1);
+        // Re-picking the running task is not a switch-in.
         if self.current != Some(chosen) {
+            t.switches_in = t.switches_in.saturating_add(1);
             self.total_switches = self.total_switches.saturating_add(1);
         }
         self.current = Some(chosen);
@@ -302,10 +309,12 @@ impl<const N: usize> Scheduler<N> {
 
     /// Current task voluntarily gives up the CPU.
     pub fn yield_current(&mut self) -> Option<TaskId> {
-        if let Some(cur) = self.current {
-            if let Some(t) = self.tasks[cur].as_mut() {
-                t.slice_remaining = 0;
-            }
+        // No running current task: nothing yielded, so do not
+        // pick a task and report it as the yield result.
+        let cur = self.current?;
+        match self.tasks[cur].as_mut() {
+            Some(t) if t.state == TaskState::Running => t.slice_remaining = 0,
+            _ => return None,
         }
         self.pick_next()
     }
@@ -386,6 +395,13 @@ impl<const N: usize> Scheduler<N> {
     /// True when every spawned task except `except` (typically the
     /// idle task) has exited.
     pub fn all_exited_except(&self, except: TaskId) -> bool {
+        // The excepted task (idle) must exist and be alive:
+        // an empty table, a bogus id, or a dead idle reporting
+        // "all done" is a false completion for the shell loop.
+        match self.task(except) {
+            Some(t) if t.state != TaskState::Exited => {}
+            _ => return false,
+        }
         self.tasks
             .iter()
             .enumerate()
@@ -584,5 +600,131 @@ mod hostile_tests {
         assert!(s.set_current(a).is_err());
         assert_eq!(s.current(), Some(idle));
         assert!(s.spawn("", 2).is_err());
+    }
+}
+
+#[cfg(test)]
+mod hostile_round4_tests {
+    use super::*;
+
+    #[test]
+    fn all_exited_except_requires_a_live_except_task() {
+        // An empty table, a bogus id, or an exited idle task all
+        // used to report "everything else exited" — the shell
+        // loop breaks on that as successful completion.
+        let s = Scheduler::<4>::new();
+        assert!(!s.all_exited_except(0));
+        let mut s = Scheduler::<4>::new();
+        let idle = s.spawn("idle", PRIORITY_IDLE).unwrap();
+        let a = s.spawn("a", 2).unwrap();
+        assert!(!s.all_exited_except(99));
+        assert_eq!(s.pick_next(), Some(a));
+        s.exit_current().unwrap();
+        assert!(s.all_exited_except(idle));
+        // Idle itself dead: not a clean completion.
+        s.kill(idle).unwrap();
+        assert!(!s.all_exited_except(idle));
+    }
+
+    #[test]
+    fn sleep_at_tick_saturation_does_not_wake_immediately() {
+        // ticks saturates at u64::MAX; a sleeper whose deadline
+        // saturated to MAX used to wake on the very next tick
+        // because sleep_until <= ticks was already true.
+        let mut s = Scheduler::<4>::new();
+        let idle = s.spawn("idle", PRIORITY_IDLE).unwrap();
+        let a = s.spawn("a", 2).unwrap();
+        assert_eq!(s.pick_next(), Some(a));
+        s.ticks = u64::MAX;
+        assert_eq!(s.sleep_current(1000).unwrap(), Some(idle));
+        s.tick();
+        assert_eq!(s.task(a).unwrap().state, TaskState::Sleeping);
+        s.tick();
+        assert_eq!(s.task(a).unwrap().state, TaskState::Sleeping);
+    }
+
+    #[test]
+    fn repick_and_yield_accounting_is_honest() {
+        let mut s = Scheduler::<4>::new();
+        // Yield with no current task must not pick one and
+        // report it as the yield result.
+        let a = s.spawn("a", 2).unwrap();
+        assert_eq!(s.yield_current(), None);
+        assert_eq!(s.current(), None);
+        // Re-picking the running task is not a switch-in.
+        assert_eq!(s.pick_next(), Some(a));
+        assert_eq!(s.task(a).unwrap().switches_in, 1);
+        assert_eq!(s.pick_next(), Some(a));
+        assert_eq!(s.task(a).unwrap().switches_in, 1);
+        assert_eq!(s.total_switches(), 1);
+    }
+
+    #[test]
+    fn hostile_task_names_rejected() {
+        let mut s = Scheduler::<4>::new();
+        assert!(s.spawn("evil\nFAKE DONE", 2).is_err());
+        assert!(s.spawn("ok-name_1", 2).is_ok());
+    }
+
+    #[test]
+    fn seeded_scheduler_ops_keep_invariants() {
+        let mut state = 0xABCD_EF01_2345_6789u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut s = Scheduler::<8>::new();
+        let idle = s.spawn("idle", PRIORITY_IDLE).unwrap();
+        s.set_current(idle).unwrap();
+        let names = ["t0", "t1", "t2", "t3", "t4", "t5", "t6"];
+        for name in names {
+            let _ = s.spawn(name, (next() % 8) as u8);
+        }
+        for _ in 0..6000 {
+            match next() % 8 {
+                0 => s.tick(),
+                1 => {
+                    let _ = s.pick_next();
+                }
+                2 => {
+                    let _ = s.yield_current();
+                }
+                3 => {
+                    let _ = s.sleep_current(next() % 20);
+                }
+                4 => {
+                    let _ = s.block_current();
+                }
+                5 => {
+                    let _ = s.wake((next() % 10) as usize);
+                }
+                6 => {
+                    let _ = s.kill((next() % 10) as usize);
+                }
+                _ => {
+                    let _ = s.need_resched();
+                }
+            }
+            // Exactly the current task (if any) is Running, and a
+            // current task is always Running.
+            let running = (0..8)
+                .filter(|&i| s.task(i).is_some_and(|t| t.state == TaskState::Running))
+                .count();
+            match s.current() {
+                Some(cur) => {
+                    assert_eq!(running, 1);
+                    assert_eq!(s.task(cur).unwrap().state, TaskState::Running);
+                }
+                None => assert_eq!(running, 0),
+            }
+            for i in 0..8 {
+                if let Some(t) = s.task(i) {
+                    assert!(t.base_priority < PRIORITY_LEVELS);
+                    assert!(t.effective_priority <= t.base_priority);
+                }
+            }
+        }
     }
 }

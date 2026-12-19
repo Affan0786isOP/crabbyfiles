@@ -188,6 +188,18 @@ impl LogicalStream {
 /// Pages for streams past the cap are dropped and counted
 /// in `bad_pages`.
 const MAX_OGG_STREAMS: usize = 1024;
+/// Packet cap across all streams: zero-length packets pack
+/// 255 to a 282-byte page, so packet-table memory can
+/// amplify input ~30x without a cap. Excess pages are
+/// dropped and counted in `bad_pages`.
+const MAX_OGG_PACKETS: usize = 1_000_000;
+/// Bad-page cap: resync after a CRC failure re-checks
+/// overlapping claimed pages, so an overlap flood is
+/// quadratic CRC work without a cap.
+const MAX_OGG_BAD_PAGES: usize = 1024;
+/// Single-packet cap (setup/comment packets with cover art
+/// are the largest legitimate packets, a few MiB).
+const MAX_OGG_PACKET_BYTES: usize = 64 * 1024 * 1024;
 
 struct ParsedOgg {
     streams: Vec<LogicalStream>,
@@ -202,6 +214,7 @@ fn parse_pages(data: &[u8]) -> ParsedOgg {
     let mut streams: Vec<LogicalStream> = Vec::new();
     let mut bad_pages = 0usize;
     let mut skipped_bytes = 0usize;
+    let mut total_packets = 0usize;
     let mut pos = 0usize;
 
     while pos + 27 <= data.len() {
@@ -246,6 +259,10 @@ fn parse_pages(data: &[u8]) -> ParsedOgg {
         );
         if version != 0 || crc != stored_crc {
             bad_pages += 1;
+            if bad_pages > MAX_OGG_BAD_PAGES {
+                skipped_bytes += data.len() - pos;
+                break;
+            }
             pos += 4; // resync after this capture pattern
             continue;
         }
@@ -290,15 +307,26 @@ fn parse_pages(data: &[u8]) -> ParsedOgg {
         for &seg in segments {
             let seg = seg as usize;
             if !stream.discarding {
-                stream
-                    .pending
-                    .extend_from_slice(&data[body_off..body_off + seg]);
+                if stream.pending.len() + seg > MAX_OGG_PACKET_BYTES {
+                    // Oversized packet: drop it whole.
+                    stream.pending.clear();
+                    stream.discarding = true;
+                    bad_pages += 1;
+                } else {
+                    stream
+                        .pending
+                        .extend_from_slice(&data[body_off..body_off + seg]);
+                }
             }
             body_off += seg;
             if seg < 255 {
                 if stream.discarding {
                     stream.discarding = false;
+                } else if total_packets >= MAX_OGG_PACKETS {
+                    stream.pending.clear();
+                    bad_pages += 1;
                 } else {
+                    total_packets += 1;
                     let packet = Packet {
                         data: std::mem::take(&mut stream.pending),
                         granule: None,
@@ -340,10 +368,10 @@ fn parse_comment(data: &[u8], framing: bool) -> Option<(String, Vec<(String, Str
         *pos += len;
         Some(String::from_utf8_lossy(bytes).into_owned())
     };
-    let vendor = take_str(data, &mut pos)?;
+    let vendor: String = take_str(data, &mut pos)?.chars().take(512).collect();
     let count = u32::from_le_bytes(data.get(pos..pos + 4)?.try_into().ok()?) as usize;
     pos += 4;
-    if count > 100_000 {
+    if count > 4096 {
         return None;
     }
     let mut tags = Vec::new();
@@ -351,7 +379,18 @@ fn parse_comment(data: &[u8], framing: bool) -> Option<(String, Vec<(String, Str
         let entry = take_str(data, &mut pos)?;
         if let Some((key, value)) = entry.split_once('=') {
             if !key.is_empty() {
-                tags.push((key.to_string(), value.to_string()));
+                // Display tags are capped; the picture block
+                // is base64 cover art and gets a cover-sized
+                // cap instead of a display-sized one.
+                let value_cap = if key.eq_ignore_ascii_case("METADATA_BLOCK_PICTURE") {
+                    8_388_608
+                } else {
+                    4096
+                };
+                tags.push((
+                    key.chars().take(128).collect(),
+                    value.chars().take(value_cap).collect(),
+                ));
             }
         }
     }
@@ -379,7 +418,7 @@ fn identify(stream: &LogicalStream, complete: bool) -> OggStreamInfo {
         codec = OggCodec::Vorbis;
         let channels = first[11] as u16;
         let rate = u32::from_le_bytes(first[12..16].try_into().unwrap());
-        if channels > 0 && rate > 0 {
+        if (1..=64).contains(&channels) && (1_000..=768_000).contains(&rate) {
             format = Some(AudioFormat {
                 sample_rate: rate,
                 channels,
@@ -397,7 +436,7 @@ fn identify(stream: &LogicalStream, complete: bool) -> OggStreamInfo {
         codec = OggCodec::Opus;
         let channels = first[9] as u16;
         granule_bias = u16::from_le_bytes([first[10], first[11]]) as i64;
-        if channels > 0 {
+        if (1..=64).contains(&channels) {
             format = Some(AudioFormat {
                 sample_rate: 48_000,
                 channels,
@@ -458,9 +497,22 @@ fn identify(stream: &LogicalStream, complete: bool) -> OggStreamInfo {
     // final granule, but only when the data is the whole file or
     // EOS was seen — a head probe of a long file must not report
     // the granule it happened to reach as the track length.
+    // A granule is a claim; sanity-bound it by packet
+    // count at a generous 65536 frames/packet so
+    // sparse-granule streams still pass. Past that it is
+    // forged and duration is unknown, not astronomical.
+    // Unknown codecs have no granule unit we can vouch for.
+    let per_packet_max: Option<u64> = match codec {
+        OggCodec::Vorbis | OggCodec::Opus | OggCodec::Flac => Some(65536),
+        OggCodec::Other(_) => None,
+    };
+    let granule_bound = per_packet_max.map(|m| m * stream.packets.len() as u64);
+    let plausible = |frames: u64| granule_bound.map(|bound| frames <= bound).unwrap_or(false);
     let granule_total = stream
         .last_granule()
-        .map(|g| (g - granule_bias).max(0) as u64);
+        .map(|g| (g - granule_bias).max(0) as u64)
+        .filter(|f| plausible(*f));
+    let header_total = header_total.filter(|f| plausible(*f));
     let total_frames = header_total.or(if complete || stream.eos {
         granule_total
     } else {
@@ -473,6 +525,9 @@ fn identify(stream: &LogicalStream, complete: bool) -> OggStreamInfo {
     let mut seek_points: Vec<(u64, u64)> = Vec::new();
     for &(granule, offset) in &stream.granule_pages {
         let frame = (granule - granule_bias).max(0) as u64;
+        if !plausible(frame) {
+            continue;
+        }
         if seek_points.last().map(|(f, _)| frame > *f).unwrap_or(true) {
             seek_points.push((frame, offset));
         }
@@ -878,17 +933,20 @@ pub fn demux_ogg(data: &[u8]) -> DecodeResult<OggDemux> {
             break;
         }
         let page = &data[pos..pos + page_len];
-        // CRC over the page with the CRC field zeroed.
-        let mut crc_data = page.to_vec();
-        crc_data[22..26].fill(0);
-        let crc_ok = version == 0 && ogg_crc32(&crc_data) == crc_stored;
+        // CRC over the page with the CRC field zeroed
+        // (no per-page copy).
+        let crc = ogg_crc32_update(
+            ogg_crc32_update(ogg_crc32(&page[..22]), &[0, 0, 0, 0]),
+            &page[26..],
+        );
+        let crc_ok = version == 0 && crc == crc_stored;
         pos += page_len;
         if !saw_page {
             stream.serial = serial;
             saw_page = true;
         }
         if serial != stream.serial {
-            if !extra_serials.contains(&serial) {
+            if extra_serials.len() < MAX_OGG_STREAMS && !extra_serials.contains(&serial) {
                 extra_serials.push(serial);
             }
             continue;
@@ -920,9 +978,19 @@ pub fn demux_ogg(data: &[u8]) -> DecodeResult<OggDemux> {
         let mut body_at = 27 + nseg;
         for (i, &seg) in segments.iter().enumerate() {
             let seg = seg as usize;
-            partial.extend_from_slice(&page[body_at..body_at + seg]);
+            if partial.len() + seg > MAX_OGG_PACKET_BYTES {
+                partial.clear();
+                stream.crc_errors += 1;
+            } else {
+                partial.extend_from_slice(&page[body_at..body_at + seg]);
+            }
             body_at += seg;
             if seg < 255 {
+                if packets.len() >= MAX_OGG_PACKETS {
+                    partial.clear();
+                    stream.crc_errors += 1;
+                    continue;
+                }
                 let is_last = i + 1 == segments.len();
                 packets.push(OggPacket {
                     data: std::mem::take(&mut partial),
@@ -992,7 +1060,11 @@ fn parse_comment_at(data: &[u8], header_len: usize) -> (String, Vec<(String, Str
         *at += len;
         Some(String::from_utf8_lossy(bytes).into_owned())
     };
-    let vendor = read_str(data, &mut at).unwrap_or_default();
+    let vendor: String = read_str(data, &mut at)
+        .unwrap_or_default()
+        .chars()
+        .take(512)
+        .collect();
     let count = le_u32(data, at).unwrap_or(0) as usize;
     at += 4;
     let mut tags = Vec::new();
@@ -1001,7 +1073,15 @@ fn parse_comment_at(data: &[u8], header_len: usize) -> (String, Vec<(String, Str
             break;
         };
         if let Some((k, v)) = entry.split_once('=') {
-            tags.push((k.to_ascii_uppercase(), v.to_string()));
+            let value_cap = if k.eq_ignore_ascii_case("METADATA_BLOCK_PICTURE") {
+                8_388_608
+            } else {
+                4096
+            };
+            tags.push((
+                k.to_ascii_uppercase().chars().take(128).collect(),
+                v.chars().take(value_cap).collect(),
+            ));
         }
     }
     (vendor, tags)
@@ -1040,6 +1120,9 @@ fn parse_vorbis_setup(data: &[u8], channels: u16) -> Option<VorbisSetupSummary> 
         }
         let dimensions = r.read(16)?;
         let entries = r.read(24)?;
+        if dimensions > 1024 || entries > 262_144 {
+            return None;
+        }
         if r.read(1)? == 1 {
             // Ordered codeword lengths.
             let mut current = r.read(5)? + 1;
@@ -1073,7 +1156,7 @@ fn parse_vorbis_setup(data: &[u8], channels: u16) -> Option<VorbisSetupSummary> 
             let value_bits = r.read(4)? + 1;
             let sequence_p = r.read(1)?;
             let _ = sequence_p;
-            let values = if lookup_type == 1 {
+            let values: u64 = if lookup_type == 1 {
                 // lookup1_values: largest root.
                 let mut v = 1u32;
                 while v
@@ -1082,10 +1165,19 @@ fn parse_vorbis_setup(data: &[u8], channels: u16) -> Option<VorbisSetupSummary> 
                 {
                     v += 1;
                 }
-                v - 1
+                (v - 1) as u64
             } else {
-                entries * dimensions
+                // u64: entries*dimensions overflows u32 for
+                // forged headers (panic in debug).
+                entries as u64 * dimensions as u64
             };
+            // Each multiplicand consumes value_bits from the
+            // packet; a count past the remaining bits is
+            // forged, not a long loop.
+            let remaining_bits = (data.len() * 8).saturating_sub(r.pos) as u64;
+            if values > remaining_bits / value_bits.max(1) as u64 {
+                return None;
+            }
             for _ in 0..values {
                 r.read(value_bits as usize)?;
             }
@@ -1296,9 +1388,9 @@ impl OggIndex {
             let p = &first.data;
             let channels = p[11] as u16;
             let rate = le_u32(p, 12).unwrap_or(0);
-            if channels == 0 || rate == 0 {
+            if channels == 0 || channels > 64 || !(1_000..=768_000).contains(&rate) {
                 return Err(DecodeError::Invalid(
-                    "Vorbis identification header has zero channels/rate".into(),
+                    "Vorbis identification header channels/rate out of range".into(),
                 ));
             }
             index.codec = OggCodec::Vorbis;
@@ -1312,8 +1404,13 @@ impl OggIndex {
                 le_i32(p, 24).unwrap_or(0),
             ));
             let blocksizes = p[28];
+            let (short, long) = (1u32 << (blocksizes & 0x0F), 1u32 << (blocksizes >> 4));
             index.vorbis_block_sizes =
-                Some((1u32 << (blocksizes & 0x0F), 1u32 << (blocksizes >> 4)));
+                if (64..=8192).contains(&short) && short <= long && long <= 8192 {
+                    Some((short, long))
+                } else {
+                    None
+                };
             for packet in demux.packets.iter().skip(1).take(2) {
                 if packet.data.len() >= 7 && &packet.data[1..7] == b"vorbis" {
                     match packet.data[0] {
@@ -1334,7 +1431,8 @@ impl OggIndex {
                 .stream
                 .last_granule
                 .filter(|g| *g >= 0)
-                .map(|g| g as u64);
+                .map(|g| g as u64)
+                .filter(|f| *f <= 65536 * demux.packets.len() as u64);
         } else if first.data.len() >= 19 && &first.data[0..8] == b"OpusHead" {
             let p = &first.data;
             let channels = p[9] as u16;
@@ -1342,9 +1440,14 @@ impl OggIndex {
             let input_rate = le_u32(p, 12).unwrap_or(0);
             index.codec = OggCodec::Opus;
             // Opus always decodes at 48 kHz (RFC 7845).
+            if channels == 0 || channels > 64 {
+                return Err(DecodeError::Invalid(
+                    "OpusHead channel count out of range".into(),
+                ));
+            }
             index.format = AudioFormat {
                 sample_rate: 48_000,
-                channels: channels.max(1),
+                channels,
             };
             index.opus_pre_skip = Some(pre_skip);
             index.opus_input_rate = Some(input_rate);
@@ -1359,16 +1462,18 @@ impl OggIndex {
             index.audio_packets = audio.len();
             // Granule is authoritative (includes pre-skip); fall
             // back to summing packet durations.
+            let packet_sum: u64 = audio
+                .iter()
+                .filter_map(|p| opus_packet_samples(&p.data))
+                .map(|s| s as u64)
+                .sum();
             index.total_frames = match demux.stream.last_granule.filter(|g| *g >= 0) {
-                Some(granule) => Some((granule as u64).saturating_sub(pre_skip as u64)),
-                None => {
-                    let sum: u64 = audio
-                        .iter()
-                        .filter_map(|p| opus_packet_samples(&p.data))
-                        .map(|s| s as u64)
-                        .sum();
-                    Some(sum.saturating_sub(pre_skip as u64))
+                // Granule past what the packets can hold is
+                // forged; the packet sum is the honest total.
+                Some(granule) if (granule as u64) <= 65536 * demux.packets.len() as u64 => {
+                    Some((granule as u64).saturating_sub(pre_skip as u64))
                 }
+                _ => Some(packet_sum.saturating_sub(pre_skip as u64)),
             };
         } else if first.data.len() >= 9 && &first.data[0..5] == b"\x7fFLAC" {
             index.codec = OggCodec::Flac;
@@ -1391,7 +1496,8 @@ impl OggIndex {
                 .stream
                 .last_granule
                 .filter(|g| *g >= 0)
-                .map(|g| g as u64);
+                .map(|g| g as u64)
+                .filter(|f| *f <= 65536 * demux.packets.len() as u64);
         } else {
             index.audio_packets = demux.packets.len();
         }

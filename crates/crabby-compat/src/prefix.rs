@@ -538,6 +538,11 @@ fn normalized_path_for_compare(path: &Path) -> PathBuf {
     }
 }
 
+/// Cap on registered prefixes, so a hostile or corrupted
+/// registry file cannot materialize an unbounded entry list
+/// (each entry also costs a canonicalizing duplicate check).
+pub const MAX_REGISTERED_PREFIXES: usize = 512;
+
 #[derive(Clone, Debug, Default)]
 pub struct PrefixRegistry {
     prefixes: Vec<ManagedPrefix>,
@@ -568,8 +573,55 @@ impl PrefixRegistry {
     /// spelled with `../`, `.` components, or through a symlinked
     /// ancestor is still a duplicate.
     pub fn add(&mut self, prefix: ManagedPrefix) -> Result<(), String> {
+        if self.prefixes.len() >= MAX_REGISTERED_PREFIXES {
+            return Err(format!(
+                "prefix registry is full ({MAX_REGISTERED_PREFIXES} prefixes); remove one first"
+            ));
+        }
         if prefix.id.is_empty() || slugify(&prefix.id) != prefix.id {
             return Err(format!("prefix id {:?} is not a slug", prefix.id));
+        }
+        if prefix.name.is_empty()
+            || prefix.name.len() > 256
+            || prefix.name.chars().any(char::is_control)
+        {
+            return Err("prefix name must be 1..=256 bytes without control characters".into());
+        }
+        // Stored paths are absolute (register_prefix_path
+        // absolutizes): a relative path would silently rebind
+        // to whatever the process cwd is at load/delete time.
+        // A Windows drive spelling is accepted so a registry
+        // written on Windows still parses elsewhere. The root
+        // itself is never a managed prefix.
+        let path_text = prefix.path.to_str().ok_or_else(|| {
+            format!(
+                "prefix path {} is not valid UTF-8; refusing to store it lossy",
+                prefix.path.display()
+            )
+        })?;
+        let windows_drive = path_text.len() >= 3
+            && path_text.as_bytes()[0].is_ascii_alphabetic()
+            && path_text.as_bytes()[1] == b':'
+            && matches!(path_text.as_bytes()[2], b'/' | b'\\');
+        if path_text.is_empty()
+            || !(prefix.path.is_absolute() || windows_drive)
+            || prefix.path.parent().is_none()
+        {
+            return Err(format!(
+                "prefix path {} must be an absolute directory path",
+                prefix.path.display()
+            ));
+        }
+        if let Some(runtime) = &prefix.runtime_id {
+            // "-" is the on-disk None sentinel: storing it as a
+            // runtime id would round-trip to None.
+            if runtime.is_empty()
+                || runtime == "-"
+                || runtime.len() > 128
+                || runtime.chars().any(char::is_control)
+            {
+                return Err(format!("runtime id {runtime:?} is not a valid identifier"));
+            }
         }
         if self.get(&prefix.id).is_some() {
             return Err(format!("prefix id {:?} already exists", prefix.id));
@@ -672,24 +724,31 @@ impl PrefixRegistry {
             let f: Vec<&str> = line.split('\t').collect();
             let parsed = match f.as_slice() {
                 ["P", id, name, path, kind, arch, runtime, created, last_used] => {
+                    let last_used_unix = match *last_used {
+                        "-" => Some(None),
+                        other => other.parse::<i64>().ok().map(Some),
+                    };
                     match (
                         PrefixKind::from_str(kind),
                         PrefixArch::from_str(arch),
                         created.parse::<i64>(),
+                        last_used_unix,
                     ) {
-                        (Some(kind), Some(arch), Ok(created_unix)) => Some(ManagedPrefix {
-                            id: unesc(id),
-                            name: unesc(name),
-                            path: PathBuf::from(unesc(path)),
-                            kind,
-                            arch,
-                            runtime_id: match unesc(runtime).as_str() {
-                                "-" => None,
-                                other => Some(other.to_string()),
-                            },
-                            created_unix,
-                            last_used_unix: last_used.parse().ok(),
-                        }),
+                        (Some(kind), Some(arch), Ok(created_unix), Some(last_used_unix)) => {
+                            Some(ManagedPrefix {
+                                id: unesc(id),
+                                name: unesc(name),
+                                path: PathBuf::from(unesc(path)),
+                                kind,
+                                arch,
+                                runtime_id: match unesc(runtime).as_str() {
+                                    "-" => None,
+                                    other => Some(other.to_string()),
+                                },
+                                created_unix,
+                                last_used_unix,
+                            })
+                        }
                         _ => None,
                     }
                 }
@@ -748,6 +807,18 @@ pub fn load_registry_file(path: &Path) -> std::io::Result<(PrefixRegistry, usize
 /// failure-learning store: writing through a symlink could clobber
 /// an unrelated file, and the registry records local paths.
 pub fn save_registry_file(path: &Path, registry: &PrefixRegistry) -> std::io::Result<()> {
+    // Never write a registry the loader would refuse for size.
+    let text = registry.to_text();
+    if text.len() as u64 > MAX_REGISTRY_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "serialized prefix registry is {} bytes, over the {MAX_REGISTRY_BYTES}-byte \
+                 load cap; refusing to save",
+                text.len()
+            ),
+        ));
+    }
     refuse_symlinked_store_parent(path, "prefix registry")?;
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
@@ -785,7 +856,7 @@ pub fn save_registry_file(path: &Path, registry: &PrefixRegistry) -> std::io::Re
         }
         let mut file = opts.open(&tmp)?;
         created = true;
-        file.write_all(registry.to_text().as_bytes())?;
+        file.write_all(text.as_bytes())?;
         file.sync_all()?;
         drop(file);
         std::fs::rename(&tmp, path)

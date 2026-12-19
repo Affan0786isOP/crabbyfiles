@@ -153,7 +153,8 @@ rotated in-file).
   incremental `/Prev` target are read from the actual xref
   chain, never from same-named tokens in page content, and
   `/Encrypt null` means unencrypted while a hex-escaped
-  `/Encry#70t` still counts as encrypted;
+  `/Encry#70t` still counts as encrypted, and a planted
+  duplicate `/Encrypt null` never masks a real entry;
   sidecar/recent reads and JSON nesting are capped;
   bake/export temp files are `create_new` under unpredictable
   names, and attachment save-out is no-clobber by construction
@@ -165,7 +166,17 @@ rotated in-file).
   producer-controlled count/offset, cycle guards on the
   AcroForm field tree, and a deterministic truncation/
   mutation sweep (`tests/hostile_input.rs`) over every sample
-  PDF and parser entry point. The password prompt localizes
+  PDF and parser entry point. A seeded corpus suite
+  (`tests/corpus_depth.rs`) adds semantic invariants over
+  generated/mutated documents: page-tree `/Count` and leaf
+  `/Type` must agree before a scan calls itself complete,
+  `#xx`-escaped dictionary keys and type names are the same
+  names everywhere (including signature detection, so an
+  escaped `/Byte#52ange` cannot slip a signed file past
+  merge/organize), present-but-invalid xref-stream
+  `/Index`/`/Size` and indirect stream `/Filter` are errors
+  rather than silent defaults, and content/CMap operand,
+  token, run, and decoded-text floods are capped. The password prompt localizes
   fully (en/fr/de/es, accessible name included).
 - Layout extraction (`src/extract.rs`): positioned text runs
   (Tm/Td/Tf/Tc/Tw/Tz/TJ) grouped into lines/words in reading

@@ -174,6 +174,13 @@
 //! connected components, SSIM), and digital
 //! filter/spectral depth (Butterworth/Chebyshev SOS design,
 //! Welch PSD/coherence, LPC).
+//! Leap-23 adds `leap23`: engineering computation (structural
+//! mechanics with truss/beam finite elements, fluid mechanics
+//! and heat transfer, thermodynamics and psychrometrics,
+//! electrical power and RF), classifiers and clustering beyond
+//! trees (naive Bayes, DBSCAN, hierarchical clustering, LDA/QDA,
+//! MLP, Pegasos SVM), and shape-preserving / scattered
+//! interpolation (PCHIP, IDW, RBF, ordinary kriging).
 //! Honest limits: there is no currency conversion (no live
 //! rates without a network service), and the agent API is a
 //! library facade, not a network endpoint.
@@ -198,6 +205,7 @@ pub mod leap19;
 pub mod leap20;
 pub mod leap21;
 pub mod leap22;
+pub mod leap23;
 pub mod leap7;
 pub mod leap8;
 pub mod leap9;
@@ -589,4 +597,46 @@ pub use leap22::{
     MAX_FOREST_TREES, MAX_IMAGE_DIM, MAX_IMAGE_PIXELS, MAX_INVENTORY_PERIODS, MAX_KERNEL_DIM,
     MAX_LPC_ORDER, MAX_ML_WORK, MAX_MODEL_STEPS, MAX_RICCATI_ITERATIONS, MAX_SIGNAL22_LEN,
     MAX_TREE_CLASSES, MAX_TREE_DEPTH, MAX_TREE_FEATURES, MAX_TREE_NODES, MAX_TREE_ROWS,
+};
+pub use leap23::{
+    beam_fe_solve, column_critical_stress, cycle_brayton_analysis, cycle_carnot_cop_refrigerator,
+    cycle_carnot_efficiency, cycle_diesel_efficiency, cycle_otto_analysis, cycle_otto_efficiency,
+    cycle_rankine_from_enthalpies, dbscan, elec_dc_power_flow, elec_three_phase_fault,
+    elec_three_phase_power, euler_buckling_load, fluid_flow_regime, fluid_reynolds_number,
+    gas_normal_shock, gas_speed_of_sound_m_per_s, gas_stagnation_temperature_k,
+    heat_composite_wall_heat_rate, heat_cylindrical_shell, heat_dittus_boelter_nusselt,
+    heat_exchanger_epsilon_ntu, heat_fin_efficiency, heat_fin_parameter_m,
+    heat_radiation_exchange_gray_plates, heat_thermal_resistance_cylindrical,
+    hierarchical_clustering, hx_effectiveness_from_ntu, idw_interpolate,
+    johnson_parabolic_critical_stress, manning_flow_rate, manning_velocity, mohr_circle,
+    nozzle_choked_mass_flux_kg_per_s_m2, nozzle_critical_pressure_ratio,
+    open_channel_rectangular_flow, open_channel_rectangular_normal_depth, orifice_flow,
+    pipe_friction_factor_colebrook, pipe_friction_factor_haaland, pipe_head_loss_darcy,
+    pipe_minor_head_loss, plane_stress_transform, psychro_coil_load, psychro_dew_point_c,
+    psychro_enthalpy_kj_per_kg_da, psychro_humidity_ratio, psychro_mix_streams,
+    psychro_relative_humidity, psychro_saturation_vapour_pressure_pa,
+    psychro_temperature_from_enthalpy_c, psychro_vapour_pressure_pa, psychro_wet_bulb_c,
+    pump_operating_point, rf_db_to_power_ratio, rf_free_space_path_loss_db,
+    rf_friis_received_power_w, rf_noise_figure_cascade_db, rf_power_ratio_to_db,
+    rf_vswr_from_gamma, rf_wavelength_m, section_circle, section_polygon, section_rectangle,
+    slenderness_ratio, solve_truss, thermo_compressor_exit_temp_k, thermo_ideal_gas_pressure_pa,
+    thermo_isentropic_temp_from_pressure_ratio_k, thermo_isentropic_temp_from_volume_ratio_k,
+    thermo_turbine_exit_temp_k, tline_abcd_nominal_pi, tline_abcd_short, tline_input_impedance_ohm,
+    tline_sending_end, variogram_value, von_mises_plane, weir_rectangular_flow, xfmr_efficiency,
+    xfmr_voltage_regulation_percent, AbcdLine, AcPower, Activation23, BeamFeSolution,
+    BeamNodalLoad, BeamSupport, BraytonCycle, DbscanResult, DcPowerFlow, Dendrogram23, ElecPhasor,
+    FeatureStandardizer, FlowRegime, GaussianNaiveBayes, HeatExchangerResult, LinearDiscriminant,
+    LinearSvmPegasos, Linkage23, MergeStep23, MlpClassifier, MohrCircle, MultinomialNaiveBayes,
+    NormalShock, OpenChannelFlow, OrdinaryKriging, OttoCycle, Pchip, PsychroCoilLoad, PsychroState,
+    PumpOperatingPoint, QuadraticDiscriminant, RankineCycle, RbfInterpolator, RbfKernel23,
+    SectionProps, ThreePhaseFault, TrussLoad, TrussMember, TrussNode, TrussSolution, TrussSupport,
+    VariogramModel23, WallLayer, ELEC_MAX_BRANCHES, ELEC_MAX_BUSES, ELEC_MAX_MAGNITUDE,
+    FLUID_STANDARD_GRAVITY_M_S2, HEAT_STEFAN_BOLTZMANN_W_M2_K4, MAX_BEAM_ELEMENTS,
+    MAX_CLUSTER23_POINTS, MAX_HIER23_POINTS, MAX_INTERP23_POINTS, MAX_KRIGING23_POINTS,
+    MAX_ML23_CLASSES, MAX_ML23_FEATURES, MAX_ML23_ROWS, MAX_ML23_WORK, MAX_MLP23_EPOCHS,
+    MAX_MLP23_HIDDEN, MAX_RBF23_POINTS, MAX_SECTION_POLYGON_VERTICES, MAX_TRUSS_MEMBERS,
+    MAX_TRUSS_NODES, MAX_WALL_LAYERS, PSYCHRO_MOLAR_MASS_RATIO, PSYCHRO_STANDARD_PRESSURE_PA,
+    RF_BOLTZMANN_J_PER_K, RF_MAX_FREQUENCY_HZ, RF_MU0_H_PER_M, RF_SPEED_OF_LIGHT_M_PER_S,
+    THERMO_MAX_MAGNITUDE, THERMO_MAX_PRESSURE_PA, THERMO_MAX_TEMP_K, THERMO_R_AIR_J_PER_KG_K,
+    THERMO_R_UNIVERSAL_J_PER_MOL_K,
 };
