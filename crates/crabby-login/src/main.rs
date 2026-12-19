@@ -34,6 +34,7 @@ use crabby_login::model::{
     GreeterController, GreeterPhase, LocalePicker, PowerAction, PowerMenu, PowerPhase,
     SubmitResult, UnavailableAuthenticator,
 };
+use crabby_login::persist::{default_path, GreeterPrefs};
 
 /// Family-limits gate from `CRABBY_FAMILY_GATE_FILE`, when set.
 /// A load failure is a printed warning and no gate — never a
@@ -123,6 +124,11 @@ struct App {
     caps_lock: bool,
     /// When the last entry was rejected, for the shake.
     shake_started: Option<Instant>,
+    /// Remembered-choices prefs file (live mode only; demo and
+    /// render never load or save it). Non-credential choices
+    /// only — see persist module security note.
+    prefs_path: Option<std::path::PathBuf>,
+    prefs_dirty: bool,
 }
 
 impl App {
@@ -134,6 +140,7 @@ impl App {
         offset_source: OffsetSource,
         frozen_now: Option<i64>,
         seed: SeedState,
+        prefs_path: Option<std::path::PathBuf>,
     ) -> Self {
         let time = match frozen_now {
             Some(t) => TimeSource::frozen(t),
@@ -196,7 +203,10 @@ impl App {
             reject_demo: false,
             caps_lock: false,
             shake_started: None,
+            prefs_path: if demo { None } else { prefs_path },
+            prefs_dirty: false,
         };
+        app.apply_prefs();
         app.controller
             .set_family_gate(family_gate_from_env(), offset_min);
         if let Some(reason) = app.controller.family_blocked_reason(now) {
@@ -205,6 +215,68 @@ impl App {
         }
         app.seed(seed, now);
         app
+    }
+
+    /// Load remembered choices and apply them, validated
+    /// against the discovered user/session lists and the
+    /// known locale/keyboard codes. A remembered user/session
+    /// that no longer exists falls back to the first entry
+    /// and says so; auth behaviour is unchanged (preview
+    /// authenticator still fails closed / demo stub labelled).
+    fn apply_prefs(&mut self) {
+        let Some(path) = &self.prefs_path else {
+            return;
+        };
+        let prefs = GreeterPrefs::load_from(path);
+        let mut notes = Vec::new();
+        if prefs.remembered_user_missing(&self.controller.users) {
+            notes.push("remembered user no longer exists");
+        }
+        if prefs.remembered_session_missing(&self.controller.sessions) {
+            notes.push("remembered session no longer exists");
+        }
+        self.controller.selected_user = prefs.user_index(&self.controller.users);
+        self.controller.selected_session = prefs.session_index(&self.controller.sessions);
+        let remembered = prefs.locale_picker();
+        if prefs.locale_code.is_some() {
+            self.locale.locale = remembered.locale;
+        }
+        if prefs.keyboard_code.is_some() {
+            self.locale.keyboard = remembered.keyboard;
+        }
+        self.a11y = prefs.accessibility;
+        if !notes.is_empty() {
+            self.status = format!(
+                "Preview only: does not log you in. {} - defaults selected.",
+                notes.join("; ")
+            );
+        }
+    }
+
+    /// Save remembered choices after an explicit change
+    /// (user/session/locale/keyboard/accessibility). Never
+    /// saves on a plain close with no change, so a missing
+    /// remembered user is not silently overwritten.
+    fn persist_prefs(&mut self) {
+        if self.demo || !self.prefs_dirty {
+            return;
+        }
+        let Some(path) = self.prefs_path.clone() else {
+            return;
+        };
+        let prefs = GreeterPrefs {
+            last_user: self.controller.current_user().map(|u| u.username.clone()),
+            last_session: self.controller.current_session().map(|s| s.id.clone()),
+            locale_code: Some(self.locale.locale().code.to_string()),
+            keyboard_code: Some(self.locale.keyboard().code.to_string()),
+            accessibility: self.a11y,
+        };
+        match prefs.save_to(&path) {
+            Ok(()) => self.prefs_dirty = false,
+            Err(e) => {
+                self.status = format!("Could not save remembered choices: {e}");
+            }
+        }
     }
 
     fn seed(&mut self, seed: SeedState, now: i64) {
@@ -337,6 +409,21 @@ impl App {
     }
 
     fn activate(&mut self, id: &str) {
+        let prefs_relevant = id.starts_with("user:")
+            || id.starts_with("session:")
+            || id.starts_with("locale-")
+            || id.starts_with("kb-")
+            || id.starts_with("a11y-");
+        if prefs_relevant {
+            self.prefs_dirty = true;
+        }
+        self.activate_inner(id);
+        if prefs_relevant {
+            self.persist_prefs();
+        }
+    }
+
+    fn activate_inner(&mut self, id: &str) {
         if let Some(name) = id.strip_prefix("theme:") {
             if let Some(k) = chrome::theme_from_str(name) {
                 self.kind = k;
@@ -1559,6 +1646,7 @@ struct Args {
     state: SeedState,
     offset_min: Option<i32>,
     now: Option<i64>,
+    prefs: Option<String>,
 }
 
 fn parse_args(args: Vec<String>) -> Result<Args, String> {
@@ -1571,6 +1659,7 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         state: SeedState::Greeter,
         offset_min: None,
         now: None,
+        prefs: None,
     };
     let mut seen_state = false;
     let mut count = 0usize;
@@ -1676,6 +1765,10 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                 }
                 a.offset_min = Some(n);
             }
+            "--prefs" => {
+                dup(a.prefs.is_some(), "--prefs")?;
+                a.prefs = Some(value(&mut it, "--prefs", false)?);
+            }
             "--now" => {
                 dup(a.now.is_some(), "--now")?;
                 let v = value(&mut it, "--now", true)?;
@@ -1716,6 +1809,10 @@ Usage: crabby-login [--theme light|dark|glass] [--demo] [--real]
   --offset-min <n> Local UTC offset in minutes (default: env
                    CRABBY_TZ_OFFSET_SECS, else system date, else UTC)
   --now <unix>     Freeze the clock at this Unix time (QA)
+  --prefs <path>   Remembered user/session/locale/keyboard/
+                   accessibility file (env CRABBY_LOGIN_PREFS;
+                   default: Crabby config directory; live
+                   mode only, never in demo/render)
   --render <path>  Render one frame headlessly to a PNG and exit
                    (demo state; env CRABBY_LOGIN_RENDER too)
   --help           This text
@@ -1823,6 +1920,20 @@ fn main() {
         None if demo => (-300, OffsetSource::Explicit),
         None => discover_offset_min(),
     };
+    let prefs_path = if demo {
+        None
+    } else {
+        args.prefs
+            .clone()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("CRABBY_LOGIN_PREFS")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            })
+            .map(std::path::PathBuf::from)
+            .or_else(default_path)
+    };
     let mut app = App::new(
         kind,
         demo,
@@ -1831,6 +1942,7 @@ fn main() {
         offset_source,
         args.now,
         args.state,
+        prefs_path,
     );
     let text = Text::load();
 
@@ -1862,7 +1974,10 @@ fn main() {
     let (mut w, mut h) = window.size();
     loop {
         match window.next_event(Duration::from_millis(250)) {
-            Some(Event::Close) => break,
+            Some(Event::Close) => {
+                app.persist_prefs();
+                break;
+            }
             Some(Event::Resize { width, height }) => {
                 w = width;
                 h = height;
@@ -1953,9 +2068,12 @@ mod args_tests {
             vec!["--offset-min", "9999"],
             vec!["--now", "-1"],
             vec!["--bogus"],
+            vec!["--prefs", "a", "--prefs", "b"],
+            vec!["--prefs", "--demo"],
         ] {
             assert!(p(&bad).is_err(), "{bad:?}");
         }
+        assert!(p(&["--prefs", "x.txt"]).is_ok());
     }
     #[test]
     fn symlinked_render_destination_refused() {
@@ -1978,6 +2096,58 @@ mod args_tests {
         }
         assert!(check_render_destination(&base.join("real/new.png")).is_ok());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn prefs_load_apply_save_live_only() {
+        use super::{App, SeedState, DEMO_NOW_UNIX};
+        use crabby_login::persist::GreeterPrefs;
+        use crabby_login::time::OffsetSource;
+        let dir =
+            std::env::temp_dir().join(format!("crabby-login-prefs-main-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("login-prefs.txt");
+        let mut prefs = GreeterPrefs::default();
+        prefs.last_user = Some("ghost-user".into());
+        prefs.last_session = Some("no-such-session".into());
+        prefs.locale_code = Some("es_ES.UTF-8".into());
+        prefs.accessibility.large_text = true;
+        prefs.save_to(&path).unwrap();
+        let mut app = App::new(
+            ui::ThemeKind::Light,
+            false,
+            false,
+            0,
+            OffsetSource::Explicit,
+            Some(DEMO_NOW_UNIX),
+            SeedState::Greeter,
+            Some(path.clone()),
+        );
+        assert_eq!(app.controller.selected_user, 0);
+        assert_eq!(app.locale.locale().code, "es_ES.UTF-8");
+        assert!(app.a11y.large_text);
+        assert!(app.status.contains("remembered user"), "{}", app.status);
+        app.activate("a11y-contrast");
+        let saved = GreeterPrefs::load_from(&path);
+        assert!(saved.accessibility.high_contrast);
+        assert_eq!(
+            saved.last_user,
+            app.controller.current_user().map(|u| u.username.clone())
+        );
+        let demo_app = App::new(
+            ui::ThemeKind::Light,
+            true,
+            false,
+            -300,
+            OffsetSource::Explicit,
+            None,
+            SeedState::Greeter,
+            Some(path.clone()),
+        );
+        assert!(demo_app.prefs_path.is_none());
+        assert!(!demo_app.a11y.large_text);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

@@ -611,10 +611,12 @@ mod tests {
     #[test]
     fn hostile_notify_is_bounded_and_log_redacted() {
         let mut server = NotificationServer::default();
-        let big = "s".repeat(200_000);
+        // Hostile but encodable: the transport message cap
+        // rejects larger payloads before the server sees them.
+        let big = "s".repeat(20_000);
         let mut args = notify_args(
             (0..1000).map(|_| "k").collect(),
-            (0..1000)
+            (0..100)
                 .map(|i| hint_pair(&format!("hint{i}"), Value::String(big.clone())))
                 .collect(),
         );
