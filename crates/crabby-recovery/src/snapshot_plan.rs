@@ -61,14 +61,49 @@ impl Manifest {
     /// Paths appearing more than once (sorted, unique). A
     /// duplicate is reported, never silently collapsed.
     pub fn duplicate_paths(&self) -> Vec<String> {
-        let mut seen = std::collections::BTreeSet::new();
-        let mut dup = std::collections::BTreeSet::new();
+        // Exact duplicates AND aliases that collide on the
+        // filesystems a restore may land on: case-insensitive
+        // (Windows/macOS), separator-insensitive, trailing
+        // dot/space stripping (Windows), and decomposed vs
+        // precomposed accents (macOS). Two entries that would
+        // write the same file are duplicates, however spelled.
+        let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for e in &self.entries {
-            if !seen.insert(e.path.as_str()) {
-                dup.insert(e.path.clone());
+            groups
+                .entry(path_alias_key(&e.path))
+                .or_default()
+                .push(e.path.clone());
+        }
+        let mut dup = std::collections::BTreeSet::new();
+        for paths in groups.values() {
+            if paths.len() > 1 {
+                // Exact-duplicate spelling collapses to one
+                // reported path; distinct alias spellings are
+                // each reported so the collision is visible.
+                for p in paths {
+                    dup.insert(p.clone());
+                }
             }
         }
         dup.into_iter().collect()
+    }
+    /// Entries whose recorded checksum is present but malformed
+    /// (not 64 lower-case hex): present-but-unusable is not
+    /// "checksummed", and must never verify or diff as equal.
+    pub fn malformed_checksum_paths(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|e| {
+                e.sha256_hex
+                    .as_deref()
+                    .is_some_and(|h| !valid_sha256_hex(h))
+            })
+            .map(|e| e.path.clone())
+            .collect();
+        out.sort();
+        out.dedup();
+        out
     }
     /// Paths that escape the snapshot root or are unusable:
     /// absolute, `..` components, empty, or control characters.
@@ -87,7 +122,7 @@ impl Manifest {
     pub fn checksummed_entries(&self) -> usize {
         self.entries
             .iter()
-            .filter(|e| e.sha256_hex.is_some())
+            .filter(|e| e.sha256_hex.as_deref().is_some_and(valid_sha256_hex))
             .count()
     }
     fn by_path(&self) -> BTreeMap<&str, &ManifestEntry> {
@@ -99,6 +134,42 @@ impl Manifest {
         }
         map
     }
+}
+
+pub fn valid_sha256_hex(h: &str) -> bool {
+    h.len() == 64
+        && h.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn path_alias_key(path: &str) -> String {
+    // Lower-case, strip combining marks, and fold common
+    // precomposed Latin letters to their base letter, so NFC
+    // and NFD spellings of one name alias.
+    fn base(c: char) -> char {
+        match c {
+            '\u{e0}'..='\u{e5}' => 'a',
+            '\u{e8}'..='\u{eb}' => 'e',
+            '\u{ec}'..='\u{ef}' => 'i',
+            '\u{f2}'..='\u{f6}' | '\u{f8}' => 'o',
+            '\u{f9}'..='\u{fc}' => 'u',
+            '\u{fd}' | '\u{ff}' => 'y',
+            '\u{f1}' => 'n',
+            '\u{e7}' => 'c',
+            _ => c,
+        }
+    }
+    path.split(['/', '\\'])
+        .map(|part| {
+            part.trim_end_matches(['.', ' '])
+                .chars()
+                .flat_map(|c| c.to_lowercase())
+                .filter(|c| !matches!(c, '\u{300}'..='\u{36f}'))
+                .map(base)
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 pub fn manifest_path_ok(path: &str) -> bool {
@@ -135,6 +206,17 @@ pub fn manifest_path_ok(path: &str) -> bool {
                     | "PRN"
                     | "AUX"
                     | "NUL"
+                    | "CONIN$"
+                    | "CONOUT$"
+                    | "CLOCK$"
+                    | "COM0"
+                    | "COM\u{b9}"
+                    | "COM\u{b2}"
+                    | "COM\u{b3}"
+                    | "LPT0"
+                    | "LPT\u{b9}"
+                    | "LPT\u{b2}"
+                    | "LPT\u{b3}"
                     | "COM1"
                     | "COM2"
                     | "COM3"
@@ -215,7 +297,11 @@ pub fn diff_manifests(older: &Manifest, newer: &Manifest) -> ManifestDiff {
             Some(prev) => {
                 let changed = prev.size_bytes != entry.size_bytes
                     || match (&prev.sha256_hex, &entry.sha256_hex) {
-                        (Some(a), Some(b)) => a != b,
+                        // Malformed checksums prove nothing:
+                        // identical garbage on both sides is
+                        // changed/unproven, never unchanged.
+                        (Some(a), Some(b)) if valid_sha256_hex(a) && valid_sha256_hex(b) => a != b,
+                        (Some(_), Some(_)) => true,
                         (None, None) => prev.modified_unix != entry.modified_unix,
                         // One-sided checksum: content equality is
                         // unproven, never "unchanged" by mtime.
@@ -246,6 +332,10 @@ pub fn diff_manifests(older: &Manifest, newer: &Manifest) -> ManifestDiff {
     diff.duplicates = duplicates;
     let mut invalid = older.invalid_paths();
     invalid.extend(newer.invalid_paths());
+    // Malformed-checksum entries ride in invalid_paths so
+    // is_empty()/summary consumers cannot read the diff clean.
+    invalid.extend(older.malformed_checksum_paths());
+    invalid.extend(newer.malformed_checksum_paths());
     invalid.sort();
     invalid.dedup();
     diff.invalid_paths = invalid;
@@ -312,11 +402,7 @@ pub fn verify_manifest(manifest: &Manifest, actual: &BTreeMap<String, Vec<u8>>) 
             report.unverifiable.push(entry.path.clone());
             continue;
         };
-        if expected.len() != 64
-            || !expected
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
+        if !valid_sha256_hex(expected) {
             report.unverifiable.push(entry.path.clone());
             continue;
         }
@@ -382,6 +468,18 @@ pub fn plan_retention(
     policy: &RetentionPolicy,
     now_unix: i64,
 ) -> Vec<RetentionDecision> {
+    // A negative window is a malformed policy, not "prune
+    // everything": never emit prune decisions from it.
+    if policy.keep_daily_days < 0 || policy.keep_weekly_weeks < 0 {
+        return points
+            .iter()
+            .map(|p| RetentionDecision {
+                point_id: p.id.clone(),
+                keep: true,
+                reason: "Invalid retention policy (negative window); nothing pruned".into(),
+            })
+            .collect();
+    }
     let day = 86_400i64;
     // Index-based throughout: duplicate point ids each get their
     // own decision (reported, kept), never collapsed into one.
@@ -553,6 +651,20 @@ pub fn plan_restore(target: &Manifest, current: Option<&Manifest>) -> RestorePla
          cannot be executed from Crabby Recovery"
             .to_string(),
     ];
+    if target.entries.is_empty() {
+        blockers.push(
+            "Snapshot manifest is empty: restoring it would write nothing and proves no coverage"
+                .to_string(),
+        );
+    }
+    let malformed = target.malformed_checksum_paths();
+    if !malformed.is_empty() {
+        blockers.push(format!(
+            "{} file(s) carry a malformed checksum (e.g. {}) and cannot be integrity-checked",
+            malformed.len(),
+            sanitize_text(&malformed[0])
+        ));
+    }
     let unverifiable = target.entries.len() - target.checksummed_entries();
     if unverifiable > 0 {
         blockers.push(format!(
@@ -584,7 +696,7 @@ pub fn plan_restore(target: &Manifest, current: Option<&Manifest>) -> RestorePla
         }
     }
     RestorePlan {
-        snapshot_id: target.snapshot_id.chars().take(256).collect(),
+        snapshot_id: sanitize_text(&target.snapshot_id.chars().take(256).collect::<String>()),
         steps,
         files_to_restore,
         files_to_remove,
@@ -799,6 +911,21 @@ mod hostile_audit_tests {
     use super::*;
     use std::collections::BTreeMap;
 
+    fn point(id: &str, created: Option<i64>, kind: SnapshotKind) -> RestorePoint {
+        RestorePoint {
+            id: id.into(),
+            provider_id: "timeshift".into(),
+            label: id.into(),
+            created_unix: created,
+            created_label: String::new(),
+            kind,
+            size_bytes: None,
+            description: String::new(),
+            verified: false,
+            tags: Vec::new(),
+        }
+    }
+
     fn entry(path: &str, size: u64, hash: Option<String>) -> ManifestEntry {
         ManifestEntry {
             path: path.into(),
@@ -855,5 +982,55 @@ mod hostile_audit_tests {
             assert!(!manifest_path_ok(bad), "{bad}");
         }
         assert!(manifest_path_ok("etc/hosts"));
+    }
+
+    #[test]
+    fn alias_duplicates_and_malformed_checksums_block() {
+        let m = Manifest {
+            snapshot_id: "s\u{1b}[31m".into(),
+            created_unix: 0,
+            entries: vec![
+                entry("Docs/A.txt", 2, Some("ZZZ".into())),
+                entry("docs\\a.txt", 2, Some("ZZZ".into())),
+                entry("cafe\u{301}.txt", 2, None),
+                entry("caf\u{e9}.txt", 2, None),
+            ],
+        };
+        assert_eq!(m.duplicate_paths().len(), 4, "{:?}", m.duplicate_paths());
+        assert_eq!(m.checksummed_entries(), 0);
+        assert_eq!(m.malformed_checksum_paths().len(), 2);
+        assert!(!diff_manifests(&m, &m).is_empty());
+        let plan = plan_restore(&m, None);
+        assert!(plan
+            .blockers
+            .iter()
+            .any(|b| b.contains("malformed checksum")));
+        assert!(!plan.snapshot_id.contains('\u{1b}'));
+        for bad in ["COM0", "com\u{b9}.txt", "CONIN$", "LPT0.log", "CLOCK$"] {
+            assert!(!manifest_path_ok(bad), "{bad}");
+        }
+        let empty = Manifest {
+            snapshot_id: "e".into(),
+            created_unix: 0,
+            entries: vec![],
+        };
+        assert!(plan_restore(&empty, None)
+            .blockers
+            .iter()
+            .any(|b| b.contains("empty")));
+        // Negative policy prunes nothing.
+        let now = 1_800_000_000;
+        let pts = vec![
+            point("old", Some(now - 400 * 86_400), SnapshotKind::Scheduled),
+            point("new", Some(now), SnapshotKind::Scheduled),
+        ];
+        let bad_policy = RetentionPolicy {
+            keep_last: 0,
+            keep_daily_days: -1,
+            keep_weekly_weeks: 0,
+        };
+        assert!(plan_retention(&pts, &bad_policy, now)
+            .iter()
+            .all(|d| d.keep));
     }
 }

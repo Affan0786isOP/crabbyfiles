@@ -90,6 +90,9 @@ impl<'a> FramebufferConsole<'a> {
             col: 0,
             row: 0,
         };
+        if c.cols() == 0 || c.rows() == 0 {
+            return None; // geometry that draws nothing is not a console
+        }
         c.clear();
         Some(c)
     }
@@ -500,11 +503,10 @@ mod tests {
         let mut c2 = console(&mut buf2);
         c2.write_str("A\t");
         assert_eq!((c2.col, c2.row), (8, 0));
-        // A console too small for one cell: tab is a no-op.
+        // A console too small for one cell is refused, not a
+        // silently-drawing-nothing Some.
         let mut tiny = [0u32; 5 * 5];
-        let mut c3 = FramebufferConsole::new(&mut tiny, 5, 5, 5, PixelFormat::Bgrx).unwrap();
-        c3.write_char('\t');
-        c3.write_char('A');
+        assert!(FramebufferConsole::new(&mut tiny, 5, 5, 5, PixelFormat::Bgrx).is_none());
     }
 }
 
@@ -558,7 +560,14 @@ mod hostile_round4_tests {
                     assert!(c.row < c.rows().max(1));
                 }
                 None => {
-                    assert!(width == 0 || height == 0 || give < cells || stride < width);
+                    assert!(
+                        width == 0
+                            || height == 0
+                            || give < cells
+                            || stride < width
+                            || width < CELL_W
+                            || height < CELL_H
+                    );
                 }
             }
         }

@@ -130,9 +130,12 @@ fn is_guid(s: &str) -> bool {
 pub fn parse_vssadmin_shadows(text: &str) -> Vec<RestorePoint> {
     let mut points = Vec::new();
     let mut creation: Option<String> = None;
+    let mut creation_conflict = false;
     let mut shadow_id: Option<String> = None;
     let mut original_volume: Option<String> = None;
+    let mut seen_volume = false;
     let mut kind = SnapshotKind::Unknown;
+    let mut seen_type = false;
     let flush = |points: &mut Vec<RestorePoint>,
                  creation: &Option<String>,
                  shadow_id: &Option<String>,
@@ -145,10 +148,10 @@ pub fn parse_vssadmin_shadows(text: &str) -> Vec<RestorePoint> {
             return;
         }
         if let Some(id) = shadow_id.as_ref().filter(|id| is_guid(id)) {
-            if points
-                .iter()
-                .any(|p: &RestorePoint| p.id == format!("windows-restore:{id}"))
-            {
+            if points.iter().any(|p: &RestorePoint| {
+                p.id.strip_prefix("windows-restore:")
+                    .is_some_and(|seen| seen.eq_ignore_ascii_case(id))
+            }) {
                 return;
             }
             let created_label: String =
@@ -180,18 +183,39 @@ pub fn parse_vssadmin_shadows(text: &str) -> Vec<RestorePoint> {
             });
         }
     };
-    for line in text.lines() {
+    for line in text.lines().take(65_536) {
         let line = line.trim();
-        if let Some(rest) = line.split("creation time:").nth(1) {
+        // Only the real set header carries the creation time; a
+        // stray "creation time:" inside another field must not
+        // flush/relabel the copy being read.
+        let creation_rest = line
+            .strip_prefix("Contained ")
+            .and_then(|r| r.split_once(" shadow copies at creation time:"))
+            .map(|(_, rest)| rest);
+        if let Some(rest) = creation_rest {
             // A new set's creation time arrives before its Shadow
             // Copy ID; flush the previous copy with ITS time first.
             if shadow_id.is_some() {
                 flush(&mut points, &creation, &shadow_id, &original_volume, kind);
                 shadow_id = None;
                 original_volume = None;
+                seen_volume = false;
                 kind = SnapshotKind::Unknown;
+                seen_type = false;
+                creation = None;
+                creation_conflict = false;
             }
-            creation = Some(rest.trim().to_string());
+            let value = rest.trim().to_string();
+            if creation_conflict {
+                // Stays cleared: conflicting headers verify nothing.
+            } else if let Some(prev) = &creation {
+                if *prev != value {
+                    creation = None;
+                    creation_conflict = true;
+                }
+            } else {
+                creation = Some(value);
+            }
         } else if let Some(rest) = line.strip_prefix("Shadow Copy ID:") {
             // A new shadow copy in the same set: flush the previous.
             flush(&mut points, &creation, &shadow_id, &original_volume, kind);
@@ -201,9 +225,13 @@ pub fn parse_vssadmin_shadows(text: &str) -> Vec<RestorePoint> {
                 .and_then(|r| r.strip_suffix('}'))
                 .map(str::to_string);
             original_volume = None;
+            seen_volume = false;
             kind = SnapshotKind::Unknown;
+            seen_type = false;
         } else if let Some(rest) = line.strip_prefix("Original Volume:") {
-            // "(C:)\\?\Volume{...}\" -> "C:"
+            // "(C:)\\?\Volume{...}\" -> "C:". A second,
+            // different volume for one copy is ambiguous: clear
+            // it instead of letting the last line win.
             let rest = rest.trim();
             let vol = rest
                 .trim_start_matches('(')
@@ -211,17 +239,31 @@ pub fn parse_vssadmin_shadows(text: &str) -> Vec<RestorePoint> {
                 .next()
                 .unwrap_or(rest);
             let b = vol.as_bytes();
-            original_volume = if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            let parsed = if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
                 Some(vol.to_string())
             } else {
                 None
             };
+            if seen_volume && original_volume != parsed {
+                original_volume = None;
+            } else if !seen_volume {
+                original_volume = parsed;
+            }
+            seen_volume = true;
         } else if let Some(rest) = line.strip_prefix("Type:") {
-            kind = if rest.trim().eq_ignore_ascii_case("ClientAccessible") {
+            // Same rule for Type: a conflicting duplicate must
+            // not upgrade a non-restore shadow to verified.
+            let parsed = if rest.trim().eq_ignore_ascii_case("ClientAccessible") {
                 SnapshotKind::System
             } else {
                 SnapshotKind::Unknown
             };
+            if seen_type && kind != parsed {
+                kind = SnapshotKind::Unknown;
+            } else if !seen_type {
+                kind = parsed;
+            }
+            seen_type = true;
         }
     }
     flush(&mut points, &creation, &shadow_id, &original_volume, kind);
@@ -261,7 +303,15 @@ pub fn parse_reagentc_info(text: &str) -> ReagentcInfo {
             seen_status = true;
         } else if let Some(rest) = line.strip_prefix("Windows RE location:") {
             let v = rest.trim();
-            let parsed = if !v.is_empty() && v.len() <= 512 && !v.chars().any(|c| c.is_control()) {
+            // A WinRE location ends in Recovery\\WindowsRE; any
+            // other path is not a recovery store to report.
+            let lower = v.to_ascii_lowercase();
+            let parsed = if !v.is_empty()
+                && v.len() <= 512
+                && !v.chars().any(|c| c.is_control())
+                && (lower.ends_with("\\recovery\\windowsre")
+                    || lower.ends_with("/recovery/windowsre"))
+            {
                 Some(v.to_string())
             } else {
                 None
@@ -282,6 +332,7 @@ pub fn parse_reagentc_info(text: &str) -> ReagentcInfo {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TmDestination {
     pub name: Option<String>,
+    pub kind: Option<String>,
     pub mount_point: Option<String>,
     pub id: Option<String>,
     pub configured: bool,
@@ -318,6 +369,7 @@ pub fn parse_tmutil_destinationinfo(text: &str) -> TmDestination {
         }
         let slot = match key.trim() {
             "Name" => &mut dest.name,
+            "Kind" => &mut dest.kind,
             "Mount Point" => &mut dest.mount_point,
             "ID" => &mut dest.id,
             _ => continue,
@@ -328,14 +380,21 @@ pub fn parse_tmutil_destinationinfo(text: &str) -> TmDestination {
             *slot = Some(value.to_string());
         }
     }
-    // Configured needs the whole identity: name, mount point and
-    // a GUID-shaped ID, with no conflicting duplicate block.
+    // Configured needs the whole identity tmutil prints: name,
+    // a known Kind, a /Volumes mount point and a GUID-shaped
+    // ID, with no conflicting duplicate block. A partial block
+    // assembled from stray lines is not a destination.
     dest.configured = !ambiguous
         && dest.name.is_some()
         && dest
+            .kind
+            .as_deref()
+            .map(|k| k.eq_ignore_ascii_case("Local") || k.eq_ignore_ascii_case("Network"))
+            .unwrap_or(false)
+        && dest
             .mount_point
             .as_deref()
-            .map(|m| m.starts_with('/'))
+            .map(|m| m.starts_with("/Volumes/") && m.len() > "/Volumes/".len())
             .unwrap_or(false)
         && dest.id.as_deref().map(is_guid).unwrap_or(false);
     dest
@@ -357,7 +416,10 @@ pub fn parse_tmutil_listbackups(text: &str) -> Vec<RestorePoint> {
         // Garbage lines are not backups: an absolute Time Machine
         // path (Backups.backupdb tree or .backup leaf) whose leaf
         // is a real timestamp, with no traversal/control chars.
-        if !path.starts_with('/')
+        // Time Machine destinations mount under /Volumes; a
+        // timestamped .backup tree elsewhere (e.g. /tmp) is not
+        // a backup, however well-formed its leaf looks.
+        if !path.starts_with("/Volumes/")
             || path.chars().any(|c| c.is_control())
             || path.split('/').any(|part| part == ".." || part == ".")
         {
@@ -825,6 +887,51 @@ mod hostile_audit_tests {
         assert!(
             parse_tmutil_listbackups("/Volumes/B/Backups.backupdb/../2026-12-15-101500\n")
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn conflicting_duplicates_never_upgrade() {
+        // Second Type line must not upgrade a rollback shadow.
+        let text = "Contained 1 shadow copies at creation time: 12/15/2026 10:00:00 AM\nShadow Copy ID: {AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}\nOriginal Volume: (C:)\\\\?\\Volume{99999999-8888-7777-6666-555555555555}\\\nOriginal Volume: (D:)\\\\?\\Volume{99999999-8888-7777-6666-555555555555}\\\nType: DataVolumeRollback\nType: ClientAccessible\n";
+        let pts = parse_vssadmin_shadows(text);
+        assert_eq!(pts.len(), 1);
+        assert!(!pts[0].verified, "conflicting Type verifies nothing");
+        assert!(!pts[0].label.contains("D:"), "{}", pts[0].label);
+        // Conflicting creation headers clear the time.
+        let text = "Contained 1 shadow copies at creation time: 12/15/2026 10:00:00 AM\nContained 1 shadow copies at creation time: 12/10/2026 10:00:00 AM\nShadow Copy ID: {AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}\nType: ClientAccessible\n";
+        let pts = parse_vssadmin_shadows(text);
+        assert_eq!(pts.len(), 1);
+        assert_eq!(pts[0].created_unix, None);
+        assert!(!pts[0].verified);
+        // A stray creation-time phrase in another field is ignored,
+        // and GUID case does not duplicate a copy.
+        let text = "Contained 1 shadow copies at creation time: 12/15/2026 10:00:00 AM\nShadow Copy ID: {AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}\nProvider: 'x creation time: 1/1/2020 1:00:00 AM'\nType: ClientAccessible\nShadow Copy ID: {aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}\nType: ClientAccessible\n";
+        let pts = parse_vssadmin_shadows(text);
+        assert_eq!(pts.len(), 1, "same GUID, different case");
+        assert!(pts[0].created_unix.is_some());
+        // WinRE location must be a WindowsRE path.
+        assert_eq!(
+            parse_reagentc_info("Windows RE location:       C:\\evil\\payload\n")
+                .winre_location,
+            None
+        );
+        // Destination needs Kind + /Volumes mount; .backup tree
+        // outside /Volumes is not a Time Machine backup.
+        assert!(!parse_tmutil_destinationinfo(
+            "Name : Backup\nMount Point : /Volumes/Backup\nID : 12345678-1234-1234-1234-1234567890AB\n"
+        )
+        .configured);
+        assert!(!parse_tmutil_destinationinfo(
+            "Name : Backup\nKind : Local\nMount Point : /tmp/Backup\nID : 12345678-1234-1234-1234-1234567890AB\n"
+        )
+        .configured);
+        assert!(
+            parse_tmutil_listbackups("/tmp/Backup/2026-12-15-101500.backup\n").is_empty()
+        );
+        assert_eq!(
+            parse_tmutil_listbackups("/Volumes/Backup/2026-12-15-101500.backup\n").len(),
+            1
         );
     }
 

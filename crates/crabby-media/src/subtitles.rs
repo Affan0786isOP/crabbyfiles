@@ -855,6 +855,20 @@ impl SubtitleSelection {
     /// are only auto-picked when they match the preferred language
     /// and nothing else does.
     pub fn auto(tracks: &[SubtitleTrack], preferred_lang: &str) -> Self {
+        Self::auto_with_prefs(tracks, preferred_lang, false, false)
+    }
+
+    /// [`Self::auto`] honouring the forced-only and
+    /// prefer-hearing-impaired settings: forced-only picks
+    /// only a forced track (preferred language first, else
+    /// off); prefer-HI ranks hearing-impaired tracks ahead
+    /// of plain ones within the same language tier.
+    pub fn auto_with_prefs(
+        tracks: &[SubtitleTrack],
+        preferred_lang: &str,
+        forced_only: bool,
+        prefer_hi: bool,
+    ) -> Self {
         let pref = preferred_lang.to_ascii_lowercase();
         let matches_pref = |t: &SubtitleTrack| {
             !pref.is_empty()
@@ -864,11 +878,28 @@ impl SubtitleSelection {
                     .map(|p| p.eq_ignore_ascii_case(&pref))
                     .unwrap_or(false)
         };
+        if forced_only {
+            let pick = tracks
+                .iter()
+                .position(|t| t.forced && matches_pref(t))
+                .or_else(|| tracks.iter().position(|t| t.forced));
+            return Self { active: pick };
+        }
+        // Rank: language tier first, then HI preference,
+        // then non-forced, then original order.
+        let rank = |t: &SubtitleTrack| {
+            (
+                !matches_pref(t),
+                prefer_hi && !t.hearing_impaired,
+                t.forced,
+            )
+        };
         let pick = tracks
             .iter()
-            .position(|t| !t.forced && matches_pref(t))
-            .or_else(|| tracks.iter().position(|t| !t.forced))
-            .or_else(|| tracks.iter().position(|t| matches_pref(t)));
+            .enumerate()
+            .filter(|(_, t)| !t.forced || matches_pref(t))
+            .min_by_key(|(i, t)| (rank(t), *i))
+            .map(|(i, _)| i);
         Self { active: pick }
     }
 
@@ -969,6 +1000,37 @@ mod tests {
         assert_eq!(sheet.cue_at(2.0).unwrap().text, "Hello,\nworld !");
         assert_eq!(sheet.cue_at(7.0).unwrap().text, "Second line");
         assert!(sheet.cue_at(4.5).is_none());
+    }
+
+    #[test]
+    fn auto_with_prefs_forced_only_and_prefer_hi() {
+        let tracks = vec![
+            SubtitleTrack::sidecar(PathBuf::from("/v/m.en.srt")).unwrap(),
+            SubtitleTrack::sidecar(PathBuf::from("/v/m.en.sdh.srt")).unwrap(),
+            SubtitleTrack::sidecar(PathBuf::from("/v/m.fr.forced.srt")).unwrap(),
+            SubtitleTrack::sidecar(PathBuf::from("/v/m.en.forced.srt")).unwrap(),
+        ];
+        assert!(tracks[1].hearing_impaired);
+        // Default: first preferred-language non-forced.
+        assert_eq!(
+            SubtitleSelection::auto_with_prefs(&tracks, "en", false, false).active,
+            Some(0)
+        );
+        // Prefer HI: SDH track in the same language wins.
+        assert_eq!(
+            SubtitleSelection::auto_with_prefs(&tracks, "en", false, true).active,
+            Some(1)
+        );
+        // Forced only: preferred-language forced track.
+        assert_eq!(
+            SubtitleSelection::auto_with_prefs(&tracks, "en", true, false).active,
+            Some(3)
+        );
+        // Forced only with no forced track: off.
+        assert_eq!(
+            SubtitleSelection::auto_with_prefs(&tracks[..2], "en", true, false).active,
+            None
+        );
     }
 
     #[test]

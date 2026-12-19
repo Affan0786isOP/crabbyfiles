@@ -25,6 +25,9 @@ pub struct ScancodeDecoder {
     extended_pending: bool,
     shift_left: bool,
     shift_right: bool,
+    ctrl: bool,
+    alt: bool,
+    num_lock: bool,
     caps_lock: bool,
     caps_held: bool,
     /// Bytes left to swallow of a Pause (0xE1) sequence.
@@ -40,6 +43,9 @@ impl ScancodeDecoder {
             extended_pending: false,
             shift_left: false,
             shift_right: false,
+            ctrl: false,
+            alt: false,
+            num_lock: false,
             caps_lock: false,
             caps_held: false,
             pause_remaining: 0,
@@ -64,8 +70,17 @@ impl ScancodeDecoder {
         if byte == 0x00 || byte == 0xFF {
             // Overrun / keyboard error, not a key — and it cancels
             // a pending E0 prefix, or the next real key decodes as
-            // a phantom extended key.
+            // a phantom extended key. Held modifiers are reset
+            // too: a lost break code must not stick shift/ctrl
+            // for every later key. (Caps/num lock toggles stay:
+            // they are latched state, not held keys.)
             self.extended_pending = false;
+            self.shift_left = false;
+            self.shift_right = false;
+            self.ctrl = false;
+            self.alt = false;
+            self.caps_held = false;
+            self.print_screen = false;
             return None;
         }
         if byte == 0xE0 {
@@ -93,10 +108,22 @@ impl ScancodeDecoder {
         if extended && code == 0x37 {
             self.print_screen = true; // break sequence starts
         }
+        match code {
+            // Ctrl/Alt exist in both plain (left) and extended
+            // (right) forms.
+            0x1D => self.ctrl = pressed,
+            0x38 => self.alt = pressed,
+            _ => {}
+        }
         if !extended {
             match code {
                 0x2A => self.shift_left = pressed,
                 0x36 => self.shift_right = pressed,
+                0x45 => {
+                    if pressed {
+                        self.num_lock = !self.num_lock;
+                    }
+                }
                 0x3A => {
                     // Toggle once per physical press; typematic
                     // repeats arrive as extra makes with no break.
@@ -109,8 +136,24 @@ impl ScancodeDecoder {
             }
         }
         let shift = self.shift_left || self.shift_right;
-        let ascii = if pressed && !extended {
-            decode_ascii(code, shift, self.caps_lock)
+        let ascii = if pressed && self.ctrl && !extended {
+            // Ctrl+letter is a control code, not the plain letter.
+            decode_ascii(code, false, false).and_then(|c| {
+                if c.is_ascii_alphabetic() {
+                    Some(c & 0x1F)
+                } else {
+                    None
+                }
+            })
+        } else if pressed && extended {
+            // Extended Enter / keypad slash.
+            match code {
+                0x1C => Some(b'\n'),
+                0x35 => Some(b'/'),
+                _ => None,
+            }
+        } else if pressed {
+            decode_ascii(code, shift, self.caps_lock).or_else(|| keypad_ascii(code, self.num_lock))
         } else {
             None
         };
@@ -127,6 +170,28 @@ impl Default for ScancodeDecoder {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn keypad_ascii(code: u8, num_lock: bool) -> Option<u8> {
+    // Keypad operators always; digits only with NumLock on
+    // (otherwise they are navigation keys, no ASCII).
+    Some(match code {
+        0x37 => b'*',
+        0x4A => b'-',
+        0x4E => b'+',
+        0x47 if num_lock => b'7',
+        0x48 if num_lock => b'8',
+        0x49 if num_lock => b'9',
+        0x4B if num_lock => b'4',
+        0x4C if num_lock => b'5',
+        0x4D if num_lock => b'6',
+        0x4F if num_lock => b'1',
+        0x50 if num_lock => b'2',
+        0x51 if num_lock => b'3',
+        0x52 if num_lock => b'0',
+        0x53 if num_lock => b'.',
+        _ => return None,
+    })
 }
 
 fn decode_ascii(code: u8, shift: bool, caps: bool) -> Option<u8> {

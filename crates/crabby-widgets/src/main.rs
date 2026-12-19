@@ -42,7 +42,9 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use chrome::{Btn, Hits, Pal, Text, CRAB};
-use crabby_widgets::media::{MediaCommand, MediaProvider, MediaState, MprisProvider};
+use crabby_widgets::media::{
+    MediaCommand, MediaProvider, MediaState, MprisProvider, TransportAction,
+};
 use crabby_widgets::model::{Board, TodoItem, WidgetConfig, WidgetKind, BOARD_COLUMNS};
 use crabby_widgets::scheduler::{Freshness, RefreshScheduler};
 use crabby_widgets::suite_data::{load_suite_data, SuiteData, SuitePaths};
@@ -556,6 +558,19 @@ impl App {
             return;
         }
         match id {
+            // Unscoped transport ids (kept for compatibility):
+            // routed through the same capability-gated,
+            // demo-guarded async command path as the
+            // widget-scoped ids, instead of a synchronous
+            // ungated send on the UI thread.
+            "media-prev" | "media-play" | "media-next" => {
+                let action = match id {
+                    "media-prev" => TransportAction::Previous,
+                    "media-next" => TransportAction::Next,
+                    _ => TransportAction::PlayPause,
+                };
+                self.media_command(MediaCommand::from(action));
+            }
             "edit-toggle" => {
                 self.edit_mode = !self.edit_mode;
                 self.status = if self.edit_mode {

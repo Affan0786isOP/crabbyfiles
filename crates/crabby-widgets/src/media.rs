@@ -115,7 +115,9 @@ pub struct MediaSession {
     /// Which app/session this came from, e.g. "Spotify (MPRIS)".
     /// Required for display, like weather attribution.
     pub source: String,
-    /// D-Bus well-known name commands are sent to.
+    /// D-Bus well-known name commands are sent to; empty
+    /// when the session has no live transport (controls
+    /// stay disabled).
     pub bus_name: String,
     /// `mpris:trackid`, needed for SetPosition.
     pub track_id: Option<String>,
@@ -300,9 +302,12 @@ impl MediaState {
     }
 
     /// Transport controls are only live with a real session
-    /// that advertises at least one capability.
+    /// that carries a transport destination (non-empty
+    /// MPRIS bus name) and advertises at least one
+    /// capability.
     pub fn controls_enabled(&self) -> bool {
-        self.session().is_some_and(|s| s.any_control_enabled())
+        self.session()
+            .is_some_and(|s| !s.bus_name.is_empty() && s.any_control_enabled())
     }
 
     /// Scheduler bookkeeping: a session or a settled
@@ -322,6 +327,24 @@ pub trait MediaProvider {
     /// honestly unsupported.
     fn command(&self, _session: &MediaSession, _command: MediaCommand) -> Result<(), String> {
         Err("this media provider cannot send transport commands".into())
+    }
+}
+
+/// Honest stub provider: never fabricates a track. Used
+/// where no live backend is wired (and available to demo /
+/// non-Linux callers); the board itself shows the labelled
+/// demo state in demo mode and polls `MprisProvider` live.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StubMediaProvider;
+
+impl MediaProvider for StubMediaProvider {
+    fn current(&self) -> MediaState {
+        MediaState::NotConnected {
+            detail: "No media player session was found (MPRIS on \
+                     Linux; SMTC / MediaRemote not wired yet). Nothing is \
+                     shown as playing because nothing was read."
+                .into(),
+        }
     }
 }
 
@@ -767,6 +790,314 @@ impl MediaProvider for MprisProvider {
     }
 }
 
+// ------------------------------------------------------------ MPRIS (Linux)
+
+/// Transport actions the widget can send to an MPRIS player.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransportAction {
+    PlayPause,
+    Next,
+    Previous,
+}
+
+impl From<TransportAction> for MediaCommand {
+    fn from(action: TransportAction) -> Self {
+        match action {
+            TransportAction::PlayPause => MediaCommand::PlayPause,
+            TransportAction::Next => MediaCommand::Next,
+            TransportAction::Previous => MediaCommand::Previous,
+        }
+    }
+}
+
+impl TransportAction {
+    pub fn method(self) -> &'static str {
+        match self {
+            TransportAction::PlayPause => "PlayPause",
+            TransportAction::Next => "Next",
+            TransportAction::Previous => "Previous",
+        }
+    }
+}
+
+const MAX_PLAYERS_QUERIED: usize = 8;
+const MAX_MEDIA_TEXT: usize = 200;
+
+fn clean_media_text(raw: &str) -> String {
+    let mut out = String::new();
+    for c in raw.chars() {
+        if c.is_control()
+            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+        {
+            continue;
+        }
+        if out.chars().count() >= MAX_MEDIA_TEXT {
+            break;
+        }
+        out.push(c);
+    }
+    out.trim().to_string()
+}
+
+/// Player bus names from a `ListNames` reply: well-formed
+/// `org.mpris.MediaPlayer2.*` names only, sorted, capped. A
+/// hostile bus peer cannot make us query arbitrary destinations.
+pub fn mpris_player_names(names: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = names
+        .iter()
+        .filter(|n| {
+            n.starts_with(MPRIS_PREFIX)
+                && n.len() > MPRIS_PREFIX.len()
+                && n.len() <= 255
+                && n.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+                && !n.ends_with('.')
+                && !n.contains("..")
+        })
+        .cloned()
+        .collect();
+    out.sort();
+    out.dedup();
+    out.truncate(MAX_PLAYERS_QUERIED);
+    out
+}
+
+fn player_label(bus_name: &str) -> String {
+    let rest = bus_name.strip_prefix(MPRIS_PREFIX).unwrap_or(bus_name);
+    // Drop instance suffixes ("spotify.instance1234" -> "spotify").
+    let base = rest.split('.').next().unwrap_or(rest);
+    format!("{} (MPRIS)", clean_media_text(base))
+}
+
+#[cfg(unix)]
+fn variant<'a>(
+    props: &'a [(String, platform::dbus::Value)],
+    key: &str,
+) -> Option<&'a platform::dbus::Value> {
+    props.iter().find(|(k, _)| k == key).map(|(_, v)| match v {
+        platform::dbus::Value::Variant { value, .. } => value.as_ref(),
+        other => other,
+    })
+}
+
+/// Build a session from MPRIS `Properties.GetAll` output for
+/// `org.mpris.MediaPlayer2.Player`. Pure and hostile-input safe:
+/// wrong types, negative/absurd times and spoofing text are
+/// dropped or refused; no title means no session (never a
+/// fabricated track).
+#[cfg(unix)]
+pub fn session_from_mpris_properties(
+    bus_name: &str,
+    props: &[(String, platform::dbus::Value)],
+) -> Option<MediaSession> {
+    use platform::dbus::Value as V;
+    let state = match variant(props, "PlaybackStatus") {
+        Some(V::String(s)) if s == "Playing" => PlaybackState::Playing,
+        Some(V::String(s)) if s == "Paused" => PlaybackState::Paused,
+        Some(V::String(s)) if s == "Stopped" => PlaybackState::Stopped,
+        _ => return None,
+    };
+    let metadata = match variant(props, "Metadata") {
+        Some(V::Array { items, .. }) => items,
+        _ => return None,
+    };
+    let mut title = String::new();
+    let mut artist = String::new();
+    let mut album = String::new();
+    let mut duration_secs = None;
+    let mut track_id = None;
+    for item in metadata.iter().take(64) {
+        let V::DictEntry(k, v) = item else { continue };
+        let V::String(key) = k.as_ref() else { continue };
+        let value = match v.as_ref() {
+            V::Variant { value, .. } => value.as_ref(),
+            other => other,
+        };
+        match (key.as_str(), value) {
+            ("xesam:title", V::String(s)) => title = clean_media_text(s),
+            ("xesam:album", V::String(s)) => album = clean_media_text(s),
+            ("xesam:artist", V::Array { items, .. }) => {
+                let names: Vec<String> = items
+                    .iter()
+                    .take(8)
+                    .filter_map(|i| match i {
+                        V::String(s) => Some(clean_media_text(s)),
+                        _ => None,
+                    })
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                artist = clean_media_text(&names.join(", "));
+            }
+            ("mpris:length", V::Int64(us)) if *us > 0 && *us <= 7 * 86_400 * 1_000_000 => {
+                duration_secs = Some(*us as f64 / 1_000_000.0);
+            }
+            ("mpris:trackid", V::ObjectPath(s)) | ("mpris:trackid", V::String(s)) => {
+                // Needed for SetPosition; only well-formed
+                // object paths survive.
+                let cleaned = clean_media_text(s);
+                if cleaned.starts_with('/')
+                    && cleaned.len() <= 255
+                    && !cleaned.contains(char::is_whitespace)
+                {
+                    track_id = Some(cleaned);
+                }
+            }
+            _ => {}
+        }
+    }
+    if title.is_empty() {
+        return None;
+    }
+    let position_secs = match variant(props, "Position") {
+        Some(V::Int64(us)) if *us >= 0 && *us <= 7 * 86_400 * 1_000_000 => {
+            Some(*us as f64 / 1_000_000.0)
+        }
+        _ => None,
+    };
+    // Position past the end (stale player) is dropped, not shown.
+    let position_secs = match (position_secs, duration_secs) {
+        (Some(p), Some(d)) if p > d + 1.0 => None,
+        (p, _) => p,
+    };
+    let cap = |key: &str| matches!(variant(props, key), Some(V::Bool(true)));
+    let session = MediaSession {
+        title,
+        artist,
+        album,
+        state,
+        position_secs,
+        duration_secs,
+        source: player_label(bus_name),
+        bus_name: bus_name.to_string(),
+        track_id,
+        can_play: cap("CanPlay"),
+        can_pause: cap("CanPause"),
+        can_go_next: cap("CanGoNext"),
+        can_go_previous: cap("CanGoPrevious"),
+        can_seek: cap("CanSeek"),
+    };
+    session.validate().ok().map(|()| session)
+}
+
+/// Live MPRIS provider over the session bus. Any failure (no
+/// bus, no player, hostile reply) is `NotConnected`, never a
+/// fabricated session. Prefers a Playing player, then Paused.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MprisMediaProvider;
+
+impl MediaProvider for MprisMediaProvider {
+    fn current(&self) -> MediaState {
+        #[cfg(unix)]
+        {
+            mpris_current().unwrap_or_else(|| StubMediaProvider.current())
+        }
+        #[cfg(not(unix))]
+        {
+            StubMediaProvider.current()
+        }
+    }
+}
+
+#[cfg(unix)]
+fn mpris_connect() -> Option<platform::dbus_client::Connection> {
+    let addresses = platform::dbus_client::session_bus_addresses().ok()?;
+    platform::dbus_client::Connection::connect_any(&addresses).ok()
+}
+
+#[cfg(unix)]
+fn mpris_current() -> Option<MediaState> {
+    use platform::dbus::Value as V;
+    use std::time::Duration;
+    let mut conn = mpris_connect()?;
+    let reply = conn
+        .call_timeout(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "ListNames",
+            &[],
+            Duration::from_millis(750),
+        )
+        .ok()?;
+    let names: Vec<String> = match reply.first() {
+        Some(V::Array { items, .. }) => items
+            .iter()
+            .filter_map(|i| match i {
+                V::String(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect(),
+        _ => return None,
+    };
+    let mut best: Option<MediaSession> = None;
+    for bus_name in mpris_player_names(&names) {
+        let Ok(reply) = conn.call_timeout(
+            Some(&bus_name),
+            "/org/mpris/MediaPlayer2",
+            Some("org.freedesktop.DBus.Properties"),
+            "GetAll",
+            &[V::String("org.mpris.MediaPlayer2.Player".into())],
+            Duration::from_millis(750),
+        ) else {
+            continue;
+        };
+        let props: Vec<(String, V)> = match reply.first() {
+            Some(V::Array { items, .. }) => items
+                .iter()
+                .filter_map(|i| match i {
+                    V::DictEntry(k, v) => match k.as_ref() {
+                        V::String(key) => Some((key.clone(), (**v).clone())),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect(),
+            _ => continue,
+        };
+        let Some(session) = session_from_mpris_properties(&bus_name, &props) else {
+            continue;
+        };
+        match (&best, session.state) {
+            (_, PlaybackState::Playing) => return Some(MediaState::Session(session)),
+            (None, _) => best = Some(session),
+            (Some(prev), PlaybackState::Paused) if prev.state == PlaybackState::Stopped => {
+                best = Some(session)
+            }
+            _ => {}
+        }
+    }
+    best.map(MediaState::Session)
+}
+
+/// Send a transport action to the session's player. The bus
+/// name is re-validated against the MPRIS shape before use as a
+/// call destination.
+pub fn send_transport(bus_name: &str, action: TransportAction) -> Result<(), String> {
+    if mpris_player_names(&[bus_name.to_string()]).is_empty() {
+        return Err("not an MPRIS player name; nothing sent".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::time::Duration;
+        let mut conn = mpris_connect().ok_or("no session bus; nothing sent")?;
+        conn.call_timeout(
+            Some(bus_name),
+            "/org/mpris/MediaPlayer2",
+            Some("org.mpris.MediaPlayer2.Player"),
+            action.method(),
+            &[],
+            Duration::from_millis(1500),
+        )
+        .map_err(|e| format!("{} failed: {e}", action.method()))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = action;
+        Err("MPRIS transport is Linux-only in this build".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -846,6 +1177,61 @@ mod tests {
         assert!(MediaCommand::Next.allowed_on(&s));
         assert!(!MediaCommand::Previous.allowed_on(&s));
         assert!(s.validate().is_ok());
+    }
+
+    #[test]
+    fn stub_shows_no_fake_track() {
+        let state = StubMediaProvider.current();
+        assert!(matches!(state, MediaState::NotConnected { .. }));
+        assert_eq!(state.headline(), "No media session");
+        assert!(!state.controls_enabled());
+        assert!(state.detail().contains("nothing was read"));
+    }
+
+    #[test]
+    fn session_progress_and_labels() {
+        let s = MediaSession {
+            title: "Track".into(),
+            artist: "Artist".into(),
+            album: "Album".into(),
+            state: PlaybackState::Playing,
+            position_secs: Some(93.0),
+            duration_secs: Some(186.0),
+            source: "Player (MPRIS)".into(),
+            bus_name: "org.mpris.MediaPlayer2.player".into(),
+            track_id: None,
+            can_play: true,
+            can_pause: true,
+            can_go_next: true,
+            can_go_previous: true,
+            can_seek: true,
+        };
+        assert!(s.validate().is_ok());
+        assert_eq!(s.progress(), Some(0.5));
+        assert_eq!(s.artist_album_label(), "Artist — Album");
+        assert_eq!(format_track_time(187.0), "3:07");
+        assert_eq!(format_track_time(-5.0), "0:00");
+        let mut bad = s.clone();
+        bad.source = String::new();
+        assert!(bad.validate().is_err());
+        bad = s.clone();
+        bad.position_secs = Some(999.0);
+        assert!(bad.validate().is_err());
+        bad = s.clone();
+        bad.duration_secs = None;
+        assert_eq!(bad.progress(), None);
+        for v in [f64::NAN, f64::INFINITY, -1.0] {
+            bad = s.clone();
+            bad.position_secs = Some(v);
+            assert!(bad.validate().is_err(), "{v}");
+            assert_eq!(bad.progress(), None);
+            bad = s.clone();
+            bad.duration_secs = Some(v);
+            assert!(bad.validate().is_err(), "{v}");
+            assert_eq!(bad.progress(), None);
+        }
+        assert_eq!(format_track_time(f64::NAN), "0:00");
+        assert_eq!(format_track_time(f64::INFINITY), "0:00");
     }
 
     #[test]
@@ -1015,5 +1401,69 @@ mod tests {
         let mut stopped = s.clone();
         stopped.state = PlaybackState::Stopped;
         assert!(!MediaCommand::Stop.allowed_on(&stopped));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mpris_properties_parse_and_hostile_refused() {
+        use platform::dbus::Value as V;
+        let props = vec![
+            (
+                "PlaybackStatus".into(),
+                V::variant(V::String("Playing".into())).unwrap(),
+            ),
+            ("Position".into(), V::variant(V::Int64(93_000_000)).unwrap()),
+            (
+                "Metadata".into(),
+                V::variant(V::dict(
+                    "s",
+                    "v",
+                    vec![
+                        (
+                            V::String("xesam:title".into()),
+                            V::variant(V::String("Track\u{202e}X".into())).unwrap(),
+                        ),
+                        (
+                            V::String("xesam:artist".into()),
+                            V::variant(V::array("s", vec![V::String("Artist".into())])).unwrap(),
+                        ),
+                        (
+                            V::String("xesam:album".into()),
+                            V::variant(V::String("Album".into())).unwrap(),
+                        ),
+                        (
+                            V::String("mpris:length".into()),
+                            V::variant(V::Int64(186_000_000)).unwrap(),
+                        ),
+                    ],
+                ))
+                .unwrap(),
+            ),
+        ];
+        let s = session_from_mpris_properties("org.mpris.MediaPlayer2.spotify.instance1", &props)
+            .unwrap();
+        assert_eq!(s.title, "TrackX"); // bidi override stripped
+        assert_eq!(s.artist, "Artist");
+        assert_eq!(s.source, "spotify (MPRIS)");
+        assert_eq!(s.progress(), Some(0.5));
+        // No title / bad status / wrong types: no session.
+        assert!(session_from_mpris_properties("org.mpris.MediaPlayer2.x", &[]).is_none());
+        let bad = vec![(
+            "PlaybackStatus".into(),
+            V::variant(V::String("Exploding".into())).unwrap(),
+        )];
+        assert!(session_from_mpris_properties("org.mpris.MediaPlayer2.x", &bad).is_none());
+        // Player-name filter refuses arbitrary destinations.
+        assert_eq!(
+            mpris_player_names(&[
+                "org.mpris.MediaPlayer2.vlc".into(),
+                "org.freedesktop.Notifications".into(),
+                "org.mpris.MediaPlayer2.".into(),
+                "org.mpris.MediaPlayer2.evil name".into(),
+                ":1.42".into(),
+            ]),
+            vec!["org.mpris.MediaPlayer2.vlc".to_string()]
+        );
+        assert!(send_transport("org.freedesktop.DBus", TransportAction::PlayPause).is_err());
     }
 }

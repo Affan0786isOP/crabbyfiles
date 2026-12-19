@@ -3,8 +3,9 @@
 //! network), grid packing, shell focus/accessibility/layout
 //! diagnostics, JSON persistence, real Linux
 //! `/proc` + `/sys` readouts, Open-Meteo weather (no API
-//! key, foundation TLS + bounded HTTP), MPRIS media over
-//! the D-Bus session bus, and a semantic agent API with
+//! key, foundation TLS + bounded HTTP), live MPRIS media
+//! over the D-Bus session bus (plus an honest stub media
+//! provider), and a semantic agent API with
 //! deny-by-default permissions, confirmation and audit.
 //!
 //! Pure Rust, no new dependencies. The GUI binary (`main.rs`)
@@ -37,8 +38,8 @@ pub use agent::{
 };
 pub use media::{
     format_track_time, player_names_from_list_names, sanitize_media_text, select_session,
-    session_from_properties, MediaCommand, MediaProvider, MediaSession, MediaState, MprisProvider,
-    PlaybackState,
+    send_transport, session_from_properties, MediaCommand, MediaProvider, MediaSession, MediaState,
+    MprisMediaProvider, MprisProvider, PlaybackState, StubMediaProvider, TransportAction,
 };
 pub use model::{
     Board, Placement, RefreshState, TodoItem, WidgetConfig, WidgetInstance, WidgetKind, WidgetSize,

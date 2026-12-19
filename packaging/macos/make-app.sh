@@ -446,7 +446,113 @@ sed_escape() { # string -> sed-replacement-escaped
 }
 plist_value() { sed_escape "$(xml_escape "$1")"; }
 
-make_bundle() { # $1=id $2=binary $3=display $4=source binary path
+# Catalog MimeType -> macOS handler types. The catalog is the
+# single source (Linux .desktop MimeType, Windows OpenWithProgids
+# checked by check-suite-catalog.py); this table only translates
+# each MIME type to its UTI + extensions. An unmapped MIME type
+# refuses the bundle build: adding a catalog association without
+# its macOS translation must fail loudly, never ship a bundle
+# that silently cannot open the files its row claims.
+mime_uti_exts() { # mime -> "uti ext..."
+    case "$1" in
+        application/zip) printf '%s %s\n' "public.zip-archive" "zip" ;;
+        application/x-tar) printf '%s %s\n' "public.tar-archive" "tar" ;;
+        application/gzip) printf '%s %s\n' "org.gnu.gnu-zip-archive" "gz tgz" ;;
+        application/x-xz) printf '%s %s\n' "org.tukaani.xz-archive" "xz" ;;
+        application/x-bzip2) printf '%s %s\n' "org.bzip.bzip2-archive" "bz2" ;;
+        application/zstd) printf '%s %s\n' "com.github.facebook.zstd" "zst" ;;
+        application/x-7z-compressed) printf '%s %s\n' "org.7-zip.7-zip-archive" "7z" ;;
+        application/vnd.rar) printf '%s %s\n' "com.rarlab.rar-archive" "rar" ;;
+        text/html) printf '%s %s\n' "public.html" "html htm" ;;
+        text/calendar) printf '%s %s\n' "com.apple.ical.ics" "ics" ;;
+        image/png) printf '%s %s\n' "public.png" "png" ;;
+        image/jpeg) printf '%s %s\n' "public.jpeg" "jpg jpeg" ;;
+        image/gif) printf '%s %s\n' "com.compuserve.gif" "gif" ;;
+        image/webp) printf '%s %s\n' "org.webmproject.webp" "webp" ;;
+        image/bmp) printf '%s %s\n' "com.microsoft.bmp" "bmp" ;;
+        image/svg+xml) printf '%s %s\n' "public.svg-image" "svg" ;;
+        audio/mpeg) printf '%s %s\n' "public.mp3" "mp3" ;;
+        audio/flac) printf '%s %s\n' "org.xiph.flac" "flac" ;;
+        audio/ogg) printf '%s %s\n' "org.xiph.ogg-audio" "ogg oga" ;;
+        audio/wav) printf '%s %s\n' "com.microsoft.waveform-audio" "wav" ;;
+        video/mp4) printf '%s %s\n' "public.mpeg-4" "mp4 m4v" ;;
+        video/webm) printf '%s %s\n' "org.webmproject.webm" "webm" ;;
+        video/x-matroska) printf '%s %s\n' "org.matroska.mkv" "mkv" ;;
+        application/pdf) printf '%s %s\n' "com.adobe.pdf" "pdf" ;;
+        text/plain) printf '%s %s\n' "public.plain-text" "txt text log" ;;
+        text/markdown) printf '%s %s\n' "net.daringfireball.markdown" "md markdown" ;;
+        text/x-rust) printf '%s %s\n' "org.rust-lang.rust" "rs" ;;
+        text/x-python) printf '%s %s\n' "public.python-script" "py" ;;
+        text/x-csrc) printf '%s %s\n' "public.c-source" "c h" ;;
+        text/x-shellscript) printf '%s %s\n' "public.shell-script" "sh" ;;
+        application/json) printf '%s %s\n' "public.json" "json" ;;
+        *) return 1 ;;
+    esac
+}
+# freedesktop Categories -> LSApplicationCategoryType. Order
+# matters: the specific category wins over generic Utility/System.
+app_category() { # categories
+    case "$1" in
+        *Photography*) echo public.app-category.photography ;;
+        *RasterGraphics*) echo public.app-category.graphics-design ;;
+        *Graphics*) echo public.app-category.graphics-design ;;
+        *AudioVideo*) echo public.app-category.entertainment ;;
+        *Development*) echo public.app-category.developer-tools ;;
+        *Office*) echo public.app-category.productivity ;;
+        *) echo public.app-category.utilities ;;
+    esac
+}
+# Handler fragment for one catalog row: CFBundleDocumentTypes
+# (Alternate role) for file MIME types, CFBundleURLTypes for
+# x-scheme-handler/* rows. Empty when the row claims neither.
+# Sets HANDLER_FRAGMENT (plist XML, no trailing newline needed).
+handler_fragment() { # display mimetype
+    HANDLER_FRAGMENT=""
+    _docs="" _urls="" _rest=$2
+    while [ -n "$_rest" ]; do
+        case "$_rest" in
+            *';'*) _mime=${_rest%%;*}; _rest=${_rest#*;} ;;
+            *) _mime=$_rest; _rest="" ;;
+        esac
+        [ -n "$_mime" ] || continue
+        case "$_mime" in
+            x-scheme-handler/*)
+                _scheme=${_mime#x-scheme-handler/}
+                case "$_scheme" in ''|*[!a-z0-9+.-]*)
+                    echo "error: bad URL scheme in catalog: $_mime" >&2; exit 1 ;;
+                esac
+                _urls="$_urls\t\t\t<string>$(xml_escape "$_scheme")</string>\n"
+                ;;
+            inode/directory)
+                echo "error: inode/directory is core-only, not a suite row" >&2; exit 1 ;;
+            *)
+                _mapped=$(mime_uti_exts "$_mime") || {
+                    echo "error: no macOS UTI mapping for catalog MIME type $_mime; extend mime_uti_exts in make-app.sh" >&2
+                    exit 1; }
+                _uti=${_mapped%% *}; _exts=${_mapped#* }
+                _docs="$_docs\t\t<dict>\n"
+                _docs="$_docs\t\t\t<key>CFBundleTypeName</key>\n\t\t\t<string>$(xml_escape "$1") document</string>\n"
+                _docs="$_docs\t\t\t<key>CFBundleTypeRole</key>\n\t\t\t<string>Alternate</string>\n"
+                _docs="$_docs\t\t\t<key>LSHandlerRank</key>\n\t\t\t<string>Alternate</string>\n"
+                _docs="$_docs\t\t\t<key>LSItemContentTypes</key>\n\t\t\t<array>\n\t\t\t\t<string>$_uti</string>\n\t\t\t</array>\n"
+                _docs="$_docs\t\t\t<key>CFBundleTypeExtensions</key>\n\t\t\t<array>\n"
+                for _ext in $_exts; do
+                    _docs="$_docs\t\t\t\t<string>$_ext</string>\n"
+                done
+                _docs="$_docs\t\t\t</array>\n\t\t</dict>\n"
+                ;;
+        esac
+    done
+    if [ -n "$_docs" ]; then
+        HANDLER_FRAGMENT="\t<key>CFBundleDocumentTypes</key>\n\t<array>\n${_docs}\t</array>\n"
+    fi
+    if [ -n "$_urls" ]; then
+        HANDLER_FRAGMENT="${HANDLER_FRAGMENT}\t<key>CFBundleURLTypes</key>\n\t<array>\n\t\t<dict>\n\t\t\t<key>CFBundleURLName</key>\n\t\t\t<string>$(xml_escape "$1")</string>\n\t\t\t<key>CFBundleURLSchemes</key>\n\t\t\t<array>\n${_urls}\t\t\t</array>\n\t\t</dict>\n\t</array>\n"
+    fi
+}
+
+
+make_bundle() { # $1=id $2=binary $3=display $4=source $5=categories $6=mimetype
     app="$OUT/$3.app"
     rm -rf "$app"
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
@@ -458,25 +564,52 @@ make_bundle() { # $1=id $2=binary $3=display $4=source binary path
             > "$app/Contents/Info.plist"
     else
         bundle_id="com.crabbyfiles.$(printf '%s' "$1" | tr -d '-')"
+        handler_fragment "$3" "$6"
+        # Splice the handler fragment over its token line with
+        # awk (sed cannot insert multiline text portably); the
+        # fragment travels via the environment, never argv, and
+        # printf %b expands only the \t/\n escapes built above
+        # (catalog values were XML-escaped / validated already).
+        HANDLER_FRAGMENT=$(printf '%b' "$HANDLER_FRAGMENT")
+        export HANDLER_FRAGMENT
         sed -e "s/__DISPLAY__/$(plist_value "$3")/g" \
             -e "s/__BINARY__/$(plist_value "$2")/g" \
             -e "s/__BUNDLE_ID__/$(plist_value "$bundle_id")/g" \
+            -e "s/__CATEGORY__/$(app_category "$5")/g" \
             -e "s/__VERSION__/$(plist_value "$VERSION")/g" \
             "$ROOT/packaging/macos/Info-suite.plist.in" \
+            | awk 'BEGIN { frag = ENVIRON["HANDLER_FRAGMENT"] }
+                   /^__HANDLER_TYPES__/ { printf "%s", frag; next }
+                   { print }' \
             > "$app/Contents/Info.plist"
+        if grep -q '__[A-Z_]*__' "$app/Contents/Info.plist"; then
+            echo "error: unsubstituted token in $3 Info.plist" >&2; exit 1
+        fi
     fi
     cp "$ROOT/LICENSE" "$app/Contents/Resources/LICENSE"
     make_icns "$app/Contents/Resources/crabbyfiles.icns"
     echo "created $app"
 }
 
-mkdir -p "$OUT"
-make_bundle files crabbyfiles CrabbyFiles "$BIN"
+# Handler-mapping preflight: an unmapped catalog MIME type must
+# refuse before the first bundle rm -rf, not mid-suite.
 while IFS="$(printf '\037')" read -r id binary display group categories \
         comment nodisplay generic mimetype keywords execargs package terminal; do
     case "$id" in ''|'#'*|id|files) continue ;; esac
     if selected "$id" "$group"; then
-        make_bundle "$id" "$binary" "$display" "$BIN_DIR/$binary"
+        handler_fragment "$display" "$mimetype"
+    fi
+done <<EOF
+$(printf '%s\n' "$CATALOG_TEXT" | tr '\t' '\037')
+EOF
+
+mkdir -p "$OUT"
+make_bundle files crabbyfiles CrabbyFiles "$BIN" "" ""
+while IFS="$(printf '\037')" read -r id binary display group categories \
+        comment nodisplay generic mimetype keywords execargs package terminal; do
+    case "$id" in ''|'#'*|id|files) continue ;; esac
+    if selected "$id" "$group"; then
+        make_bundle "$id" "$binary" "$display" "$BIN_DIR/$binary" "$categories" "$mimetype"
     fi
 done <<EOF
 $(printf '%s\n' "$CATALOG_TEXT" | tr '\t' '\037')

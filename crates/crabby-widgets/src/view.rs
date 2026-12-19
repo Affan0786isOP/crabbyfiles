@@ -3,9 +3,10 @@
 //! naming the real data source plus scheduler freshness.
 //! No emojis anywhere; every icon is painter shapes.
 //! Weather shows Open-Meteo current conditions (stale cache
-//! labelled stale), media shows the MPRIS session with
-//! capability-gated transport controls; absent battery /
-//! non-Linux system readout / demo mode render their
+//! labelled stale), media shows the live MPRIS session with
+//! capability-gated transport controls; honest stubs /
+//! absent media session / absent battery / non-Linux
+//! system readout / demo mode render their
 //! not-connected state plainly instead of sample data.
 
 use crabby_widgets::media::{format_track_time, MediaState, PlaybackState};

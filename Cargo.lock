@@ -227,6 +227,9 @@ dependencies = [
 [[package]]
 name = "crabby-auth"
 version = "0.2.0"
+dependencies = [
+ "foundation",
+]
 
 [[package]]
 name = "crabby-backup"
