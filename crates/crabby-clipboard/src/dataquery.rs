@@ -475,17 +475,19 @@ fn plain_scalar(text: &str) -> DataValue {
 /// zeros, so "0123" stays an identifier string), 0x hex,
 /// 0o octal, 0b binary, underscores between digits.
 fn parse_yaml_int(text: &str) -> Option<i64> {
-    let (sign, rest) = match text.strip_prefix('-') {
-        Some(rest) => (-1i64, rest),
-        None => (1i64, text.strip_prefix('+').unwrap_or(text)),
+    let (negative, rest) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
     };
     for (prefix, radix) in [("0x", 16), ("0o", 8), ("0b", 2)] {
         if let Some(digits) = rest.strip_prefix(prefix) {
             if !digits_with_underscores(digits, radix) {
                 return None;
             }
-            let value = i64::from_str_radix(&digits.replace('_', ""), radix).ok()?;
-            return value.checked_mul(sign);
+            // Magnitude as u64 so -0x8000...0 (i64::MIN)
+            // parses; anything beyond still refuses.
+            let magnitude = u64::from_str_radix(&digits.replace('_', ""), radix).ok()?;
+            return apply_sign(magnitude, negative);
         }
     }
     if !digits_with_underscores(rest, 10) {
@@ -495,8 +497,25 @@ fn parse_yaml_int(text: &str) -> Option<i64> {
     if rest.len() > 1 && rest.starts_with('0') {
         return None;
     }
-    let value: i64 = rest.replace('_', "").parse().ok()?;
-    value.checked_mul(sign)
+    // Magnitude as u64 so -9223372036854775808 (i64::MIN)
+    // parses instead of demoting to a string.
+    let magnitude: u64 = rest.replace('_', "").parse().ok()?;
+    apply_sign(magnitude, negative)
+}
+
+/// Signed value from a parsed magnitude, admitting
+/// i64::MIN exactly and refusing anything beyond range
+/// on either side.
+fn apply_sign(magnitude: u64, negative: bool) -> Option<i64> {
+    if negative {
+        if magnitude == i64::MAX as u64 + 1 {
+            Some(i64::MIN)
+        } else {
+            i64::try_from(magnitude).ok()?.checked_neg()
+        }
+    } else {
+        i64::try_from(magnitude).ok()
+    }
 }
 
 /// YAML 1.2 core-schema float, including .inf/.nan.
@@ -598,9 +617,13 @@ fn quote_opens(line: &str, at: usize) -> bool {
     }
     // Anchor/tag token immediately before the quote:
     // `&anchor "x # y"`, `!!str 'x # y'`.
+    // Whitespace may be multibyte (NBSP, U+2003, ...):
+    // advance past the whole char, never one byte into it.
     let word_start = before
-        .rfind(|c: char| c.is_whitespace())
-        .map(|i| i + 1)
+        .char_indices()
+        .rev()
+        .find(|(_, c)| c.is_whitespace())
+        .map(|(i, c)| i + c.len_utf8())
         .unwrap_or(0);
     let word = &before[word_start..];
     word.starts_with('&') || word.starts_with('!')
@@ -1507,10 +1530,18 @@ impl YamlParser {
     fn yaml_key_decorated(&mut self, raw_key: &str) -> Result<String, String> {
         let trimmed = raw_key.trim();
         if let Some(name) = yaml_alias_name(trimmed) {
-            return match self.anchors.get(name) {
-                Some(DataValue::Str(text)) => Ok(text.clone()),
-                Some(_) => Err("YAML alias key is not a string".into()),
-                None => Err("unknown YAML alias".into()),
+            // Charge the key clone like any alias expansion:
+            // a huge anchored key string reused on many
+            // lines must not allocate unbounded vs input.
+            let value = self
+                .anchors
+                .get(name)
+                .cloned()
+                .ok_or_else(|| "unknown YAML alias".to_string())?;
+            self.charge_clone(&value)?;
+            return match value {
+                DataValue::Str(text) => Ok(text),
+                _ => Err("YAML alias key is not a string".into()),
             };
         }
         let (anchor, tag, rest) = Self::decorations(trimmed)?;
@@ -1925,13 +1956,13 @@ fn toml_value(text: &str, depth: usize) -> Result<DataValue, String> {
 /// malformed token (leading zeros, misplaced underscores,
 /// `1.`, `.5`) is an error rather than a reinterpretation.
 fn parse_toml_number(text: &str) -> Result<Option<DataValue>, String> {
-    let (sign, rest) = match text.strip_prefix('-') {
-        Some(rest) => (-1i64, rest),
-        None => (1i64, text.strip_prefix('+').unwrap_or(text)),
+    let (negative, rest) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
     };
     for (prefix, radix) in [("0x", 16), ("0o", 8), ("0b", 2)] {
         if let Some(digits) = rest.strip_prefix(prefix) {
-            if sign < 0 || text.starts_with('+') {
+            if negative || text.starts_with('+') {
                 return Err("invalid TOML integer".into());
             }
             if !digits_with_underscores(digits, radix) {
@@ -1962,11 +1993,13 @@ fn parse_toml_number(text: &str) -> Result<Option<DataValue>, String> {
         return Err("invalid TOML number".into());
     }
     if frac_part.is_none() && exponent.is_none() {
-        let value: i64 = int_part
+        // Magnitude as u64 so -9223372036854775808
+        // (i64::MIN) parses; beyond-range still refuses.
+        let magnitude: u64 = int_part
             .replace('_', "")
             .parse()
             .map_err(|_| "TOML integer out of range")?;
-        let value = value.checked_mul(sign).ok_or("TOML integer out of range")?;
+        let value = apply_sign(magnitude, negative).ok_or("TOML integer out of range")?;
         return Ok(Some(DataValue::Int(value)));
     }
     if let Some(frac) = frac_part {
@@ -3383,31 +3416,84 @@ pub fn convert_entry_data(
 /// `api_key`, `db_token`, ...)? Component-wise, so
 /// `author` and `tokenizer` are not secret keys.
 fn is_secret_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    lower
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|part| {
-            matches!(
-                part,
-                "password"
-                    | "passwd"
-                    | "passphrase"
-                    | "pass"
-                    | "pwd"
-                    | "secret"
-                    | "token"
-                    | "apikey"
-                    | "authorization"
-                    | "credential"
-                    | "credentials"
-                    | "auth"
-                    | "private"
-            )
-        })
-        || matches!(
-            lower.as_str(),
-            "api_key" | "api-key" | "access_token" | "refresh_token" | "client_secret"
+    fn is_secret_part(part: &str) -> bool {
+        matches!(
+            part,
+            "password"
+                | "passwd"
+                | "passphrase"
+                | "pass"
+                | "pwd"
+                | "secret"
+                | "token"
+                | "apikey"
+                | "authorization"
+                | "credential"
+                | "credentials"
+                | "auth"
+                | "private"
         )
+    }
+    // Split one alphanumeric run at camelCase boundaries.
+    // `acronym` additionally splits before the last capital
+    // of a run followed by lowercase (`HTTPAuth` -> HTTP,
+    // Auth). Both segmentations are checked so `APIKey`
+    // still matches as `apikey` while `HTTPAuth` matches
+    // as `auth`; component-wise either way, so `author`,
+    // `tokenizer`, `monkeyBusiness` stay non-secret.
+    fn camel_parts(run: &str, acronym: bool) -> Vec<String> {
+        let chars: Vec<char> = run.chars().collect();
+        let mut parts = Vec::new();
+        let mut start = 0;
+        for i in 1..chars.len() {
+            let (prev, cur) = (chars[i - 1], chars[i]);
+            let boundary = (prev.is_ascii_lowercase() && cur.is_ascii_uppercase())
+                || (acronym
+                    && prev.is_ascii_uppercase()
+                    && cur.is_ascii_uppercase()
+                    && chars.get(i + 1).is_some_and(|c| c.is_ascii_lowercase()));
+            if boundary {
+                parts.push(
+                    chars[start..i]
+                        .iter()
+                        .collect::<String>()
+                        .to_ascii_lowercase(),
+                );
+                start = i;
+            }
+        }
+        parts.push(
+            chars[start..]
+                .iter()
+                .collect::<String>()
+                .to_ascii_lowercase(),
+        );
+        parts
+    }
+    let lower = key.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "api_key" | "api-key" | "access_token" | "refresh_token" | "client_secret"
+    ) {
+        return true;
+    }
+    // camelCase secret keys (`dbPassword`, `accessToken`,
+    // `clientSecret`, `privateKey`, `authToken`) must not
+    // launder past the separator-only split.
+    key.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|run| !run.is_empty())
+        .any(|run| {
+            [camel_parts(run, false), camel_parts(run, true)]
+                .iter()
+                .any(|parts| {
+                    parts.iter().any(|part| is_secret_part(part))
+                        // `apiKey` splits to api+Key; the pair
+                        // rejoined is the secret part `apikey`.
+                        || parts
+                            .windows(2)
+                            .any(|pair| is_secret_part(&format!("{}{}", pair[0], pair[1])))
+                })
+        })
 }
 
 fn value_has_secret_key(value: &DataValue) -> bool {
@@ -4197,6 +4283,110 @@ mod proof_tests {
         let e = entry("user: ada\npassword: |\n  hunter2x\n");
         assert!(query_entry_data(&e, None, "$.password").is_err());
         assert!(convert_entry_data(&e, None, DataFormat::Json).is_err());
+    }
+
+    #[test]
+    fn proof_multibyte_whitespace_before_quote_does_not_panic() {
+        // NBSP / em-space / ideographic space are multibyte
+        // whitespace; quote_opens used to slice one byte
+        // into them and panic.
+        for ws in ['\u{a0}', '\u{2003}', '\u{3000}'] {
+            let doc = format!("a: b{ws}c 'x # y'\n");
+            let parsed = parse_yaml(&doc).unwrap();
+            assert!(matches!(parsed.value.get("a"), Some(DataValue::Str(_))));
+            // Also via split_key_value's quote tracking.
+            let doc = format!("a{ws}'k # v': 1\n");
+            let _ = parse_yaml(&doc);
+        }
+    }
+
+    #[test]
+    fn proof_camel_case_secret_keys_are_secret() {
+        for key in [
+            "dbPassword",
+            "accessToken",
+            "clientSecret",
+            "privateKey",
+            "authToken",
+            "APIKey",
+            "HTTPAuth",
+            "myApiKey",
+            "apiKey",
+        ] {
+            assert!(is_secret_key(key), "{key} must be secret-shaped");
+            // Values under such keys are never returned or
+            // converted, even when the bare value looks benign.
+            let e = entry(&format!(r#"{{ "{key}": "hunter2x", "a": 1 }}"#));
+            assert!(
+                query_entry_data(&e, None, &format!("$.{key}")).is_err()
+                    || query_entry_data(&e, None, &format!("$.{key}"))
+                        .unwrap()
+                        .hits
+                        .is_empty(),
+                "{key} value leaked via query"
+            );
+            assert!(
+                convert_entry_data(&e, None, DataFormat::Json).is_err(),
+                "{key} value leaked via convert"
+            );
+        }
+        // Non-secret camelCase keys stay queryable.
+        for key in [
+            "userName",
+            "monkeyBusiness",
+            "authorName",
+            "tokenizerConfig",
+            "secretaryGeneral",
+        ] {
+            assert!(!is_secret_key(key), "{key} must not be secret-shaped");
+            let e = entry(&format!(r#"{{ "{key}": "ada" }}"#));
+            let hits = query_entry_data(&e, None, &format!("$.{key}")).unwrap();
+            assert_eq!(hits.hits.len(), 1, "{key} hit dropped");
+        }
+    }
+
+    #[test]
+    fn proof_i64_min_parses_yaml_and_toml() {
+        let parsed = parse_yaml("a: -9223372036854775808\nb: 9223372036854775807\n").unwrap();
+        assert_eq!(parsed.value.get("a"), Some(&DataValue::Int(i64::MIN)));
+        assert_eq!(parsed.value.get("b"), Some(&DataValue::Int(i64::MAX)));
+        // Beyond range demotes to string in YAML, never wraps.
+        for doc in ["a: -9223372036854775809\n", "a: 9223372036854775808\n"] {
+            let parsed = parse_yaml(doc).unwrap();
+            assert!(
+                matches!(parsed.value.get("a"), Some(DataValue::Str(_))),
+                "{doc} must demote to Str"
+            );
+        }
+        // Radix forms admit i64::MIN too.
+        let parsed = parse_yaml("a: -0x8000000000000000\n").unwrap();
+        assert_eq!(parsed.value.get("a"), Some(&DataValue::Int(i64::MIN)));
+
+        let parsed = parse_toml("a = -9223372036854775808\nb = 9223372036854775807\n").unwrap();
+        assert_eq!(parsed.value.get("a"), Some(&DataValue::Int(i64::MIN)));
+        assert_eq!(parsed.value.get("b"), Some(&DataValue::Int(i64::MAX)));
+        assert!(parse_toml("a = -9223372036854775809\n").is_err());
+        assert!(parse_toml("a = 9223372036854775808\n").is_err());
+    }
+
+    #[test]
+    fn proof_yaml_alias_key_clone_is_charged() {
+        // A huge anchored key string reused as an alias key
+        // on many lines clones per use; that clone is
+        // charged against the same byte budget as alias
+        // values.
+        let big = "k".repeat(60_000);
+        let mut doc = format!("&x \"{big}\" : 0\n");
+        for _ in 0..20 {
+            doc.push_str("*x : 1\n");
+        }
+        assert!(
+            parse_yaml(&doc).is_err(),
+            "alias key byte expansion must be refused"
+        );
+        // A modest alias key still works.
+        let parsed = parse_yaml("&x mykey : 0\n*x : 1\n").unwrap();
+        assert_eq!(parsed.value.get("mykey"), Some(&DataValue::Int(1)));
     }
 
     #[test]
