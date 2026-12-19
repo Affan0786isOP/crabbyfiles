@@ -2100,6 +2100,144 @@ impl AgentApi {
         result
     }
 
+    /// All complex roots (Leap-16 Aberth-Ehrlich) of a
+    /// polynomial with ascending real coefficients
+    /// `c0,c1,...,cn`, as `(re, im)` pairs.
+    pub fn complex_roots(
+        &mut self,
+        coefficients: &str,
+        now: i64,
+    ) -> Result<Vec<(f64, f64)>, String> {
+        self.read_gate("complex_roots", now)?;
+        let result = (|| {
+            if coefficients.len() > 4096 {
+                return Err("input too long".to_string());
+            }
+            let mut coeffs = Vec::new();
+            for part in coefficients.split(',') {
+                coeffs.push(
+                    part.trim()
+                        .parse::<f64>()
+                        .map_err(|_| "coefficients must be numbers c0,c1,...".to_string())?,
+                );
+            }
+            let set = crate::leap16::real_poly_complex_roots(&coeffs, 500).ok_or_else(|| {
+                "invalid polynomial (zero, non-finite, or degree too large)".to_string()
+            })?;
+            if !set.converged {
+                return Err("root iteration did not converge".to_string());
+            }
+            Ok(set.roots.iter().map(|r| (r.re, r.im)).collect())
+        })();
+        self.log(
+            now,
+            "complex_roots",
+            format!("coeffs text len {}", coefficients.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Point on a clamped uniform B-spline (Leap-16) at
+    /// parameter `u` in `[0, 1]`, control points typed as
+    /// `x,y;x,y;...`.
+    pub fn bspline_eval(
+        &mut self,
+        control: &str,
+        degree: usize,
+        u: f64,
+        now: i64,
+    ) -> Result<(f64, f64), String> {
+        self.read_gate("bspline_eval", now)?;
+        let result = (|| {
+            if control.len() > 64 * 1024 {
+                return Err("input too long".to_string());
+            }
+            let mut points = Vec::new();
+            for pair in control.split(';') {
+                let mut parts = pair.split(',');
+                let x = parts
+                    .next()
+                    .and_then(|v| v.trim().parse::<f64>().ok())
+                    .ok_or_else(|| "control points must be x,y;x,y;...".to_string())?;
+                let y = parts
+                    .next()
+                    .and_then(|v| v.trim().parse::<f64>().ok())
+                    .ok_or_else(|| "control points must be x,y;x,y;...".to_string())?;
+                if parts.next().is_some() {
+                    return Err("control points must be x,y;x,y;...".to_string());
+                }
+                points.push((x, y));
+            }
+            let curve = crate::leap16::BSpline::clamped_uniform(degree, points)
+                .ok_or_else(|| "invalid degree or control points".to_string())?;
+            curve.eval(u).ok_or_else(|| "u outside [0, 1]".to_string())
+        })();
+        self.log(
+            now,
+            "bspline_eval",
+            format!("control text len {}, degree {degree}, u {u}", control.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Gaussian-process posterior (Leap-16) mean/variance at
+    /// `x` for 1-D training data `xs`/`ys` (comma-separated),
+    /// squared-exponential kernel with the given length scale
+    /// and unit signal sd.
+    pub fn gp_predict(
+        &mut self,
+        xs: &str,
+        ys: &str,
+        length_scale: f64,
+        x: f64,
+        now: i64,
+    ) -> Result<(f64, f64), String> {
+        self.read_gate("gp_predict", now)?;
+        let parse = |text: &str| -> Result<Vec<f64>, String> {
+            if text.len() > 64 * 1024 {
+                return Err("input too long".to_string());
+            }
+            text.split(',')
+                .map(|part| {
+                    part.trim()
+                        .parse::<f64>()
+                        .map_err(|_| "entries must be numbers".to_string())
+                })
+                .collect()
+        };
+        let result = (|| {
+            let xs = parse(xs)?;
+            let ys = parse(ys)?;
+            let hyper = crate::leap16::GpHyper {
+                kernel: crate::leap16::GpKernel::SquaredExponential,
+                length_scales: vec![length_scale],
+                signal_sd: 1.0,
+                noise_sd: 1e-6,
+                mean: 0.0,
+            };
+            let gp = crate::leap16::GaussianProcess::fit_1d(&xs, &ys, &hyper)
+                .ok_or_else(|| "invalid training data or length scale".to_string())?;
+            gp.predict(&[x])
+                .ok_or_else(|| "invalid prediction point".to_string())
+        })();
+        self.log(
+            now,
+            "gp_predict",
+            format!(
+                "xs text len {}, ys text len {}, length_scale {length_scale}, x {x}",
+                xs.len(),
+                ys.len()
+            ),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
     /// Read-only health summary: counts, caps and policy flags
     /// only — never expression/history content — so a readonly
     /// caller can tell the facade is alive and bounded without
@@ -2785,6 +2923,39 @@ impl AgentApi {
             ActionInfo::new(
                 "affine_self_division",
                 "Affine enclosure of x/x over an interval",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "complex_roots",
+                "All complex roots of a real polynomial (Aberth-Ehrlich)",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "bspline_eval",
+                "Point on a clamped uniform B-spline curve",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "gp_predict",
+                "Gaussian-process posterior mean/variance at a point",
                 self.permissions.can_read,
                 false,
                 if self.permissions.can_read {
@@ -3711,5 +3882,45 @@ mod tests {
         assert!(denied.lll_reduce("1,0;0,1", 2).is_err());
         assert!(denied.ntt_convolution("1", "1", 3).is_err());
         assert!(denied.affine_self_division(1.0, 2.0, 4).is_err());
+    }
+
+    #[test]
+    fn leap16_agent_verbs_read_gated_and_audited() {
+        let mut api = AgentApi::new(Calculator::new(), AgentPermissions::read_only());
+        // x^2 + 1 -> roots +-i.
+        let roots = api.complex_roots("1,0,1", 1).unwrap();
+        assert_eq!(roots.len(), 2);
+        assert!(roots.iter().all(|r| r.0.abs() < 1e-9 && r.1.abs() > 0.99));
+        assert!(api.complex_roots("a,b", 2).is_err());
+        // Quadratic Bezier midpoint.
+        let mid = api.bspline_eval("0,0;1,2;2,0", 2, 0.5, 3).unwrap();
+        assert!((mid.0 - 1.0).abs() < 1e-12 && (mid.1 - 1.0).abs() < 1e-12);
+        assert!(api.bspline_eval("0,0;1,2", 5, 0.5, 4).is_err());
+        assert!(api.bspline_eval("0,0;1,2;2,0", 2, 1.5, 5).is_err());
+        // GP through sine samples predicts near sin at a
+        // training point with small variance.
+        let (mean, var) = api
+            .gp_predict(
+                "0,1,2,3",
+                "0,0.8414709848,0.9092974268,0.1411200081",
+                1.0,
+                1.0,
+                6,
+            )
+            .unwrap();
+        assert!((mean - 0.8414709848).abs() < 0.01 && var < 0.01);
+        assert!(api.gp_predict("0,1", "0", 1.0, 0.5, 7).is_err());
+        assert_eq!(api.audit().len(), 7);
+        let actions = api.actions();
+        for name in ["complex_roots", "bspline_eval", "gp_predict"] {
+            assert!(
+                actions.iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        let mut denied = AgentApi::new(Calculator::new(), AgentPermissions::denied());
+        assert!(denied.complex_roots("1,0,1", 1).is_err());
+        assert!(denied.bspline_eval("0,0;1,1", 1, 0.5, 2).is_err());
+        assert!(denied.gp_predict("0,1", "0,1", 1.0, 0.5, 3).is_err());
     }
 }
