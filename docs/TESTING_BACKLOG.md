@@ -2343,3 +2343,15 @@ app, the testing still owed before the app can be called done.
       one pre-existing failure in
       `config_change_batch_dry_run_and_journal` from the
       round-2 batch mapping was fixed this cycle)
+
+## Settings journal undo/redo affordances (2026-12-19, chief lane 5)
+- [x] Offline unit tests: journal status labels skip
+      redacted entries and track the cursor (no secret text
+      in labels); Search journal actions offered only when
+      the host corpus reports undo/redo available (builtin
+      agent corpus offers none)
+- [ ] Real-input proof: Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y in
+      Settings and Search "Undo last settings change"
+      activation on a real display, Light/Dark/Glass status
+      lines; CLI `settings undo|redo|journal` against a
+      seeded journal on GNOME/Windows/macOS

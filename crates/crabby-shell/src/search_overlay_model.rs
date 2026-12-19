@@ -164,6 +164,11 @@ pub enum Intent {
     RunQuery {
         query: String,
     },
+    /// Undo/redo the last journaled Settings change. Only
+    /// offered when the host corpus says the journal can.
+    SettingsJournal {
+        undo: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -226,6 +231,11 @@ pub struct SearchCorpus {
     pub include_suite_apps: bool,
     /// Include shell actions + panel openers.
     pub include_actions: bool,
+    /// (can_undo, can_redo) for the Settings change journal,
+    /// supplied by the host from the live journal. `None`
+    /// (builtin/agent corpus) offers no journal action: a
+    /// labels-only corpus must not promise a host write.
+    pub settings_journal: Option<(bool, bool)>,
 }
 
 impl SearchCorpus {
@@ -239,6 +249,7 @@ impl SearchCorpus {
             recents: Vec::new(),
             include_suite_apps: true,
             include_actions: true,
+            settings_journal: None,
         }
     }
 }
@@ -465,6 +476,32 @@ pub fn search(
                     highlights: highlight_ranges(&label, query),
                     intent: Intent::OpenPanel { panel },
                 });
+            }
+        }
+    }
+
+    if filter.accepts(ResultKind::Action) && corpus.include_actions {
+        if let Some((can_undo, can_redo)) = corpus.settings_journal {
+            for (undo, available, title, id) in [
+                (true, can_undo, "Undo last settings change", "settings:undo"),
+                (false, can_redo, "Redo settings change", "settings:redo"),
+            ] {
+                if !available {
+                    continue;
+                }
+                if let Some(score) =
+                    score_candidate(&toks, title, id, "Settings journal undo redo history")
+                {
+                    push(SearchResult {
+                        kind: ResultKind::Action,
+                        id: id.to_string(),
+                        title: title.to_string(),
+                        subtitle: "Settings journal".to_string(),
+                        score,
+                        highlights: highlight_ranges(title, query),
+                        intent: Intent::SettingsJournal { undo },
+                    });
+                }
             }
         }
     }
@@ -977,6 +1014,31 @@ mod tests {
             },
         ];
         c
+    }
+
+    #[test]
+    fn settings_journal_actions_only_when_host_says_available() {
+        let c = corpus();
+        let groups = search(&c, "undo settings", SearchFilter::All, 0);
+        assert!(!groups
+            .iter()
+            .flat_map(|g| &g.results)
+            .any(|r| matches!(r.intent, Intent::SettingsJournal { .. })));
+        let mut c = corpus();
+        c.settings_journal = Some((true, false));
+        let groups = search(&c, "undo settings", SearchFilter::All, 0);
+        let hits: Vec<_> = groups
+            .iter()
+            .flat_map(|g| &g.results)
+            .filter(|r| matches!(r.intent, Intent::SettingsJournal { .. }))
+            .collect();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].intent, Intent::SettingsJournal { undo: true });
+        let groups = search(&c, "redo settings", SearchFilter::All, 0);
+        assert!(!groups
+            .iter()
+            .flat_map(|g| &g.results)
+            .any(|r| matches!(r.intent, Intent::SettingsJournal { undo: false })));
     }
 
     #[test]

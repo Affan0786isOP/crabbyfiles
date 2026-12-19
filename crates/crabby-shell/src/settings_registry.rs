@@ -3811,6 +3811,53 @@ fn journal_step(undo: bool) -> Result<String, String> {
     Ok(message)
 }
 
+/// What the journal can do next, for GUI/Search/CLI affordances.
+/// Labels name the next undoable/redoable entry (redacted entries
+/// are skipped exactly as `undo`/`redo` skip them, and their
+/// values were never stored, so a label cannot leak one).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JournalStatus {
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub undo_label: Option<String>,
+    pub redo_label: Option<String>,
+    /// Entries currently applied (before the cursor).
+    pub applied: usize,
+}
+
+pub fn journal_status_from(
+    journal: &crate::settings_change_history::SettingsJournal,
+) -> JournalStatus {
+    let undo_label = journal
+        .entries()
+        .iter()
+        .rev()
+        .find(|e| !e.redacted)
+        .map(|e| e.describe());
+    // The redo tail is not exposed; probe a clone rather than
+    // widening the journal surface.
+    let mut probe = journal.clone();
+    let redo_label = probe.redo().map(|(key, value)| match value {
+        Some(v) => format!("{key} set to {v}"),
+        None => format!("{key} cleared"),
+    });
+    JournalStatus {
+        can_undo: undo_label.is_some(),
+        can_redo: redo_label.is_some(),
+        undo_label,
+        redo_label,
+        applied: journal.len(),
+    }
+}
+
+/// Live journal status from disk (bounded load; a missing or
+/// planted-oversized journal reads as empty, never an error).
+pub fn journal_status() -> JournalStatus {
+    journal_status_from(&crate::settings_change_history::SettingsJournal::load_from(
+        &journal_file(),
+    ))
+}
+
 /// Undo the most recent journaled extension write/clear.
 pub fn undo_last_ext_write() -> Result<String, String> {
     journal_step(true)
@@ -3988,6 +4035,31 @@ mod tests {
         }
         assert!(parse_deep_link(&"x".repeat(300)).is_none());
         assert!(parse_deep_link(&format!("settings://display/{}", "a".repeat(129))).is_none());
+    }
+
+    #[test]
+    fn journal_status_labels_skip_redacted_and_track_cursor() {
+        use crate::settings_change_history::{ChangeSource, SettingsJournal};
+        let mut j = SettingsJournal::new();
+        assert_eq!(journal_status_from(&j), JournalStatus::default());
+        j.record("ext.gaming.mode", None, Some("on"), ChangeSource::User, 1)
+            .unwrap();
+        j.record(
+            "ext.accounts.password_hint",
+            None,
+            Some("hunter2"),
+            ChangeSource::User,
+            2,
+        )
+        .unwrap();
+        let s = journal_status_from(&j);
+        assert!(s.can_undo && !s.can_redo && s.applied == 2);
+        assert_eq!(s.undo_label.as_deref(), Some("ext.gaming.mode set to on"));
+        assert_eq!(j.undo().unwrap().0, "ext.gaming.mode");
+        let s = journal_status_from(&j);
+        assert!(!s.can_undo && s.can_redo);
+        assert_eq!(s.redo_label.as_deref(), Some("ext.gaming.mode set to on"));
+        assert!(!format!("{s:?}").contains("hunter2"));
     }
 
     #[test]

@@ -7,6 +7,24 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Shell/Settings/Search: journal undo/redo affordances (2026-12-19)
+- **Undo/redo reachable**: the Settings change journal now
+  has user surfaces, not just library functions —
+  Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y in Settings (hint line
+  updated), "Undo last settings change" / "Redo settings
+  change" Search actions offered only when the live journal
+  can actually step, and `crabby-shell settings
+  undo|redo|journal` on the CLI. Every path shares
+  `settings_registry::undo_last_ext_write` /
+  `redo_last_ext_write`, so host pages re-apply through
+  their executor and backend rows still say stored-only;
+  the GUI refreshes settings/theme/density/snapshot and
+  Alt-Tab prefs after a restore. `journal_status` labels
+  skip redacted entries exactly as undo/redo do, so no
+  sensitive value can surface in a label. The builtin
+  (agent) Search corpus offers no journal action — a
+  labels-only corpus must not promise a host write.
+
 ### Shell/Settings/Search depth: journal undo, deep-link hardening (2026-12-19)
 - **Settings change journal wired**: confirmed extension
   writes and override clears now journal their old-to-new
