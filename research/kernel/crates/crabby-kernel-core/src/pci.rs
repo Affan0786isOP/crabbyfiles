@@ -53,7 +53,10 @@ impl PciId {
     }
 
     pub fn is_nvme(&self) -> bool {
-        self.class == 0x01 && self.subclass == 0x08
+        // Prog-if 0x02 is NVM Express; 0x00 is vendor-specific.
+        // Keep this in lockstep with the registry NVME rule so
+        // probe code and binding never disagree about a device.
+        self.class == 0x01 && self.subclass == 0x08 && self.prog_if == 0x02
     }
     pub fn is_xhci(&self) -> bool {
         self.class == 0x0C && self.subclass == 0x03 && self.prog_if == 0x30
@@ -164,6 +167,19 @@ impl MatchRule {
         }
     }
 
+    /// Rule shape that can mean something: not all-wildcard,
+    /// vendor not 0 (absent device), and a specific device id
+    /// only with a specific vendor (device ids are per-vendor).
+    pub const fn is_valid(&self) -> bool {
+        !(self.vendor == 0xFFFF
+            && self.device == 0xFFFF
+            && self.class == 0xFF
+            && self.subclass == 0xFF
+            && self.prog_if == 0xFF)
+            && self.vendor != 0
+            && !(self.vendor == 0xFFFF && self.device != 0xFFFF)
+    }
+
     /// Match score: higher wins when several drivers claim a device.
     /// Exact ID > class+subclass+prog_if > class+subclass > class.
     /// `None` = no match.
@@ -171,13 +187,9 @@ impl MatchRule {
         if id.vendor == 0xFFFF || id.vendor == 0 {
             return None; // absent device matches nothing
         }
-        // An all-wildcard rule matches nothing, not everything.
-        if self.vendor == 0xFFFF
-            && self.device == 0xFFFF
-            && self.class == 0xFF
-            && self.subclass == 0xFF
-            && self.prog_if == 0xFF
-        {
+        // An invalid rule (all-wildcard, dead vendor, or
+        // device-only) matches nothing, not everything.
+        if !self.is_valid() {
             return None;
         }
         // Every specific (non-wildcard) field must match, even
@@ -263,21 +275,42 @@ impl PciAddress {
     /// bus/device/function, dword-aligned register offset. Legacy
     /// access cannot reach offsets >= 256 or segments != 0, which
     /// is exactly what ECAM exists for.
-    pub const fn cf8_value(&self, offset: u16) -> u32 {
-        0x8000_0000
-            | ((self.bus as u32) << 16)
-            | (((self.device as u32) & 0x1F) << 11)
-            | (((self.function as u32) & 0x7) << 8)
-            | ((offset as u32) & 0xFC)
+    /// `None` when the address/offset cannot be encoded without
+    /// aliasing another device/register (device >= 32, function
+    /// >= 8, unaligned offset, offset >= 256, segment != 0):
+    /// masking would silently access the wrong function.
+    pub const fn cf8_value(&self, offset: u16) -> Option<u32> {
+        if self.segment != 0
+            || self.device >= 32
+            || self.function >= 8
+            || offset >= 256
+            || offset % 4 != 0
+        {
+            return None;
+        }
+        Some(
+            0x8000_0000
+                | ((self.bus as u32) << 16)
+                | ((self.device as u32) << 11)
+                | ((self.function as u32) << 8)
+                | (offset as u32),
+        )
     }
 
     /// Byte offset into an ECAM window (1 MiB per bus: 32 devices x
-    /// 8 functions x 4 KiB config space).
-    pub const fn ecam_offset(&self, offset: u16) -> u64 {
-        ((self.bus as u64) << 20)
-            | (((self.device as u64) & 0x1F) << 15)
-            | (((self.function as u64) & 0x7) << 12)
-            | ((offset as u64) & 0xFFC)
+    /// 8 functions x 4 KiB config space). `bus` here is relative
+    /// to the window's start bus. `None` on aliasing inputs, as
+    /// with [`PciAddress::cf8_value`]; ECAM offsets go to 4092.
+    pub const fn ecam_offset(&self, offset: u16) -> Option<u64> {
+        if self.device >= 32 || self.function >= 8 || offset >= 4096 || offset % 4 != 0 {
+            return None;
+        }
+        Some(
+            ((self.bus as u64) << 20)
+                | ((self.device as u64) << 15)
+                | ((self.function as u64) << 12)
+                | (offset as u64),
+        )
     }
 }
 
@@ -371,6 +404,22 @@ pub struct PciDevice {
     pub cap_ptr: u8,
     /// For bridges (header type 1): secondary bus number, else 0.
     pub secondary_bus: u8,
+    /// For bridges: subordinate (last downstream) bus, else 0.
+    pub subordinate_bus: u8,
+}
+
+impl BarInfo {
+    /// A BAR window a driver may actually dereference/map:
+    /// assigned (non-zero), sized, size-aligned, no wrap.
+    /// Enumeration stores unassigned/misaligned BARs with
+    /// `size == 0` or base 0; this is the check consumers use.
+    pub fn is_usable(&self) -> bool {
+        self.base != 0
+            && self.size >= 4
+            && self.size.is_power_of_two()
+            && self.base % self.size == 0
+            && self.base.checked_add(self.size).is_some()
+    }
 }
 
 impl PciDevice {
@@ -395,6 +444,7 @@ impl PciDevice {
         interrupt_pin: 0,
         cap_ptr: 0,
         secondary_bus: 0,
+        subordinate_bus: 0,
     };
 
     /// First memory BAR with a non-zero base, as (index, info).
@@ -432,6 +482,20 @@ pub struct EnumStats {
     pub truncated: usize,
     pub bridges: usize,
     pub buses_scanned: usize,
+    /// Bridge subtrees not scanned (already-visited bus, depth
+    /// limit, or invalid primary/secondary/subordinate window).
+    /// Non-zero means the inventory is known-incomplete.
+    pub buses_dropped: usize,
+    /// Devices with unknown header types, bad interrupt pins,
+    /// or out-of-range capability pointers (recorded, fields
+    /// sanitized, never trusted as-is).
+    pub header_anomalies: usize,
+    /// Pairs of usable BAR windows (same address space) that
+    /// overlap: two devices claiming one window is a firmware
+    /// assignment bug no driver may paper over.
+    pub bar_overlaps: usize,
+    /// BAR/command restore readback mismatches after sizing.
+    pub restore_mismatches: usize,
 }
 
 fn probe_bars<C: ConfigSpace>(
@@ -440,11 +504,15 @@ fn probe_bars<C: ConfigSpace>(
     header_type: u8,
     command: u16,
     size_bars: bool,
+    restore_mismatches: &mut usize,
 ) -> ([Option<BarInfo>; 6], u8) {
     let bar_count: u8 = match header_type & 0x7F {
         0 => 6,
         1 => 2,
-        _ => 1,
+        // Unknown header type: BAR layout is undefined (CardBus
+        // type 2 has one BAR at a different meaning). Claim no
+        // BARs rather than sizing registers we cannot name.
+        _ => 0,
     };
     let mut bars = [None; 6];
     // BAR sizing writes all-ones into BARs; decode must be off or
@@ -482,6 +550,9 @@ fn probe_bars<C: ConfigSpace>(
                     let mask_hi = cfg.read32(addr, offset + 4);
                     cfg.write32(addr, offset, raw);
                     cfg.write32(addr, offset + 4, high_raw);
+                    if cfg.read32(addr, offset) != raw || cfg.read32(addr, offset + 4) != high_raw {
+                        *restore_mismatches += 1;
+                    }
                     let lo_size = bar_size_from_probe_mask(bar.kind, mask_lo);
                     // A 64-bit BAR whose size fits in 32 bits reads
                     // back all-ones in the high mask; larger BARs
@@ -498,12 +569,7 @@ fn probe_bars<C: ConfigSpace>(
                         }
                     };
                 }
-                bars[i] = Some(BarInfo {
-                    kind: bar.kind,
-                    base,
-                    size,
-                    prefetchable: bar.prefetchable,
-                });
+                bars[i] = Some(sanitized_bar(bar.kind, base, size, bar.prefetchable));
                 i += 2; // high dword consumed
                 continue;
             }
@@ -511,21 +577,49 @@ fn probe_bars<C: ConfigSpace>(
                 cfg.write32(addr, offset, 0xFFFF_FFFF);
                 let mask = cfg.read32(addr, offset);
                 cfg.write32(addr, offset, raw);
+                if cfg.read32(addr, offset) != raw {
+                    *restore_mismatches += 1;
+                }
                 size = bar_size_from_probe_mask(bar.kind, mask);
             }
-            bars[i] = Some(BarInfo {
-                kind: bar.kind,
-                base,
-                size,
-                prefetchable: bar.prefetchable,
-            });
+            bars[i] = Some(sanitized_bar(bar.kind, base, size, bar.prefetchable));
         }
         i += 1;
     }
     if size_bars && decode_was_on {
         cfg.write32(addr, 0x04, command as u32);
+        // Snapshot-restore is not verified restore: read the
+        // command half back and count a device/firmware that
+        // changed decode or bus-master under us.
+        let readback = (cfg.read32(addr, 0x04) & 0xFFFF) as u16;
+        let bits = command::IO_SPACE | command::MEMORY_SPACE | command::BUS_MASTER;
+        if readback & bits != command & bits {
+            *restore_mismatches += 1;
+        }
     }
     (bars, bar_count)
+}
+
+/// A sized BAR whose base is misaligned for its size or whose
+/// window wraps is not a window: keep the base for the log,
+/// zero the size so no consumer treats it as dereferenceable.
+/// Base 0 with a probed size is an unassigned BAR (kept, for a
+/// future assignment rung; `BarInfo::is_usable` is false).
+fn sanitized_bar(kind: BarKind, base: u64, size: u64, prefetchable: bool) -> BarInfo {
+    let size = if size != 0
+        && base != 0
+        && (!size.is_power_of_two() || base % size != 0 || base.checked_add(size).is_none())
+    {
+        0
+    } else {
+        size
+    };
+    BarInfo {
+        kind,
+        base,
+        size,
+        prefetchable,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -541,8 +635,11 @@ fn scan_bus<C: ConfigSpace>(
 ) {
     // A bridge pointing at an already-scanned bus (firmware bug or
     // loop) must not recurse forever; depth is belt-and-braces.
+    // Either way the dropped subtree is counted: an inventory
+    // that silently omits a bus is false-complete.
     let bit = 1u64 << (bus % 64);
     if visited[(bus / 64) as usize] & bit != 0 || depth > 16 {
+        stats.buses_dropped += 1;
         return;
     }
     visited[(bus / 64) as usize] |= bit;
@@ -550,12 +647,19 @@ fn scan_bus<C: ConfigSpace>(
 
     for device in 0..32u8 {
         let addr0 = PciAddress::new(segment, bus, device, 0);
-        if PciId::from_config_dwords(cfg.read32(addr0, 0x00), 0).is_none() {
-            continue;
-        }
-        let header_dword = cfg.read32(addr0, 0x0C);
-        let multi_function = (header_dword >> 16) & 0x80 != 0;
-        let functions = if multi_function { 8 } else { 1 };
+        let fn0_present = PciId::from_config_dwords(cfg.read32(addr0, 0x00), 0).is_some();
+        // Multi-function bit lives on function 0. If function 0
+        // is absent, still probe 1..8: a device hiding behind a
+        // missing function 0 must not be invisible. (When fn0 is
+        // present and not multi-function, extra functions may
+        // alias fn0, so they are not scanned.)
+        let functions = if !fn0_present {
+            8
+        } else if (cfg.read32(addr0, 0x0C) >> 16) & 0x80 != 0 {
+            8
+        } else {
+            1
+        };
         for function in 0..functions {
             let addr = PciAddress::new(segment, bus, device, function);
             let d0 = cfg.read32(addr, 0x00);
@@ -566,23 +670,59 @@ fn scan_bus<C: ConfigSpace>(
             let command = (cmd_status & 0xFFFF) as u16;
             let status = (cmd_status >> 16) as u16;
             let header_type = ((cfg.read32(addr, 0x0C) >> 16) & 0x7F) as u8;
-            let (bars, bar_count) = probe_bars(cfg, addr, header_type, command, size_bars);
-            let interrupt = cfg.read32(addr, 0x3C);
+            if header_type > 1 {
+                // Unknown layout (e.g. CardBus type 2): record
+                // the device, trust no BAR/cap/interrupt offsets.
+                stats.header_anomalies += 1;
+            }
+            let (bars, bar_count) = probe_bars(
+                cfg,
+                addr,
+                header_type,
+                command,
+                size_bars,
+                &mut stats.restore_mismatches,
+            );
+            let interrupt = if header_type <= 1 {
+                cfg.read32(addr, 0x3C)
+            } else {
+                0
+            };
+            let mut interrupt_pin = ((interrupt >> 8) & 0xFF) as u8;
+            if interrupt_pin > 4 {
+                // Only pins 0 (none) ..= 4 (INTD) exist.
+                stats.header_anomalies += 1;
+                interrupt_pin = 0;
+            }
             let (sub_vendor, sub_device) = if header_type == 0 {
                 let s = cfg.read32(addr, 0x2C);
                 ((s & 0xFFFF) as u16, (s >> 16) as u16)
             } else {
                 (0, 0)
             };
-            let cap_ptr = if status & (1 << 4) != 0 {
+            let mut cap_ptr = if status & (1 << 4) != 0 && header_type <= 1 {
                 (cfg.read32(addr, 0x34) & 0xFC) as u8
             } else {
                 0
             };
-            let secondary_bus = if header_type == 1 {
-                ((cfg.read32(addr, 0x18) >> 8) & 0xFF) as u8
+            if cap_ptr != 0 && cap_ptr < 0x40 {
+                // Capability list cannot live in the header.
+                stats.header_anomalies += 1;
+                cap_ptr = 0;
+            }
+            // Bridge bus window: primary | secondary | subordinate.
+            let (secondary_bus, subordinate_bus, bridge_window_ok) = if header_type == 1 {
+                let w = cfg.read32(addr, 0x18);
+                let primary = (w & 0xFF) as u8;
+                let secondary = ((w >> 8) & 0xFF) as u8;
+                let subordinate = ((w >> 16) & 0xFF) as u8;
+                let ok = primary == bus
+                    && secondary != 0
+                    && secondary != bus
+                    && secondary <= subordinate;
+                (secondary, subordinate, ok)
             } else {
-                0
+                (0, 0, false)
             };
             let dev = PciDevice {
                 address: addr,
@@ -595,9 +735,10 @@ fn scan_bus<C: ConfigSpace>(
                 subsystem_vendor: sub_vendor,
                 subsystem_device: sub_device,
                 interrupt_line: (interrupt & 0xFF) as u8,
-                interrupt_pin: ((interrupt >> 8) & 0xFF) as u8,
+                interrupt_pin,
                 cap_ptr,
                 secondary_bus,
+                subordinate_bus,
             };
             if stats.devices < out.len() {
                 out[stats.devices] = dev;
@@ -607,7 +748,7 @@ fn scan_bus<C: ConfigSpace>(
             }
             if header_type == 1 {
                 stats.bridges += 1;
-                if secondary_bus != 0 && secondary_bus != bus {
+                if bridge_window_ok {
                     scan_bus(
                         cfg,
                         segment,
@@ -618,6 +759,8 @@ fn scan_bus<C: ConfigSpace>(
                         visited,
                         depth + 1,
                     );
+                } else {
+                    stats.buses_dropped += 1;
                 }
             }
         }
@@ -626,8 +769,9 @@ fn scan_bus<C: ConfigSpace>(
 
 /// Enumerate one segment starting at `start_bus`, recursing through
 /// PCI-PCI bridges. Fixed-capacity output; overflow is counted in
-/// `truncated`, never silently dropped. `size_bars` runs the
-/// all-ones BAR probe (writes, all restored).
+/// `truncated`, dropped bridge subtrees in `buses_dropped`, never
+/// silently omitted. `size_bars` runs the all-ones BAR probe
+/// (writes, all restored and readback-verified).
 pub fn enumerate<C: ConfigSpace>(
     cfg: &mut C,
     segment: u16,
@@ -647,6 +791,32 @@ pub fn enumerate<C: ConfigSpace>(
         &mut visited,
         0,
     );
+    // Cross-device BAR overlap pass over the stored inventory:
+    // two usable windows in the same address space claiming the
+    // same bytes is a firmware assignment bug.
+    let stored = stats.devices.min(out.len());
+    for i in 0..stored {
+        for j in i..stored {
+            for (bi, a) in out[i].bars.iter().enumerate() {
+                for (bj, b) in out[j].bars.iter().enumerate() {
+                    if i == j && bj <= bi {
+                        continue;
+                    }
+                    if let (Some(a), Some(b)) = (a, b) {
+                        let same_space = (a.kind == BarKind::Io) == (b.kind == BarKind::Io);
+                        if same_space
+                            && a.is_usable()
+                            && b.is_usable()
+                            && a.base < b.base + b.size
+                            && b.base < a.base + a.size
+                        {
+                            stats.bar_overlaps += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
     stats
 }
 
@@ -658,43 +828,91 @@ pub struct Capability {
 
 /// Walk the standard capability list. Bounded and cycle-safe:
 /// firmware/device bugs producing a loop terminate the walk
-/// instead of hanging boot.
+/// instead of hanging boot. Returns `(count, incomplete)` where
+/// `incomplete` is true when the list was truncated (output
+/// full) or broken (cycle, reserved id, unaligned/out-of-range
+/// pointer, capability overlapping an earlier one) — a prefix
+/// must never be mistaken for the whole list.
 pub fn walk_capabilities<C: ConfigSpace>(
     cfg: &mut C,
     addr: PciAddress,
     cap_ptr: u8,
     out: &mut [Capability],
-) -> usize {
+) -> (usize, bool) {
     if !addr.is_valid() || cap_ptr % 4 != 0 {
-        return 0; // aliased address / unaligned pointer: no walk
+        return (0, cap_ptr != 0); // aliased address / unaligned pointer
     }
     let mut count = 0usize;
-    let mut seen = [0u64; 4]; // offsets are 4-aligned: 64 slots
+    let mut seen = [0u64; 4]; // cap starts, 4-aligned: 64 slots
+    let mut claimed = [0u64; 4]; // bytes claimed by known-length caps
     let mut offset = cap_ptr;
+    let mut incomplete = false;
     while offset >= 0x40 {
+        if offset > 0xFC {
+            incomplete = true; // structure crosses legacy config
+            break;
+        }
         let slot = (offset / 4) as usize;
         if seen[slot / 64] & (1u64 << (slot % 64)) != 0 {
-            break; // cycle
+            incomplete = true; // cycle
+            break;
+        }
+        if claimed[slot / 64] & (1u64 << (slot % 64)) != 0 {
+            incomplete = true; // starts inside an earlier cap
+            break;
         }
         seen[slot / 64] |= 1u64 << (slot % 64);
         let header = cfg.read32(addr, offset as u16);
         let id = (header & 0xFF) as u8;
         if id == 0xFF || id == 0 {
-            break; // absent / reserved id: not a capability
+            incomplete = true; // absent / reserved id mid-list
+            break;
+        }
+        // Claim the structure's bytes when its length is known:
+        // vendor caps carry a length byte; MSI/MSI-X lengths
+        // follow from their control registers.
+        let cap_len: usize = match id {
+            cap_id::VENDOR_SPECIFIC => ((header >> 16) & 0xFF) as usize,
+            cap_id::MSI => {
+                let ctrl = (header >> 16) as u16;
+                let mut len = 8usize;
+                if ctrl & (1 << 7) != 0 {
+                    len += 4; // 64-bit address
+                }
+                len += 4; // message data dword
+                if ctrl & (1 << 8) != 0 {
+                    len += 8; // mask + pending
+                }
+                len
+            }
+            cap_id::MSI_X => 12,
+            _ => 4,
+        };
+        if offset as usize + cap_len > 256 {
+            incomplete = true;
+            break;
+        }
+        for s in slot..slot + cap_len.div_ceil(4) {
+            claimed[s / 64] |= 1u64 << (s % 64);
         }
         if count < out.len() {
             out[count] = Capability { id, offset };
             count += 1;
         } else {
+            incomplete = true; // output full: list continues
             break;
         }
         let next = ((header >> 8) & 0xFF) as u8;
-        if next % 4 != 0 {
-            break; // unaligned next pointer: broken list
+        if next != 0 && (next % 4 != 0 || next < 0x40) {
+            incomplete = true; // unaligned / in-header next pointer
+            break;
         }
         offset = next;
     }
-    count
+    if cap_ptr != 0 && cap_ptr < 0x40 {
+        incomplete = true;
+    }
+    (count, incomplete)
 }
 
 // ---- virtio PCI transport (probe-level decode) ----
@@ -756,7 +974,9 @@ pub fn virtio_kind(id: &PciId) -> Option<VirtioKind> {
         0x1004 => VirtioKind::Scsi,
         0x1005 => VirtioKind::Rng,
         0x1009 => VirtioKind::NineP,
-        d if d >= 0x1040 => match d - 0x1040 {
+        // Modern ids are 0x1040..=0x107F (virtio type < 64);
+        // beyond that is not a virtio device we may name.
+        d if (0x1040..=0x107F).contains(&d) => match d - 0x1040 {
             1 => VirtioKind::Network,
             2 => VirtioKind::Block,
             3 => VirtioKind::Console,
@@ -770,7 +990,10 @@ pub fn virtio_kind(id: &PciId) -> Option<VirtioKind> {
             26 => VirtioKind::Fs,
             t => VirtioKind::Modern(t),
         },
-        d => VirtioKind::Legacy(d),
+        // Unknown legacy ids are not classified as virtio:
+        // 0x1000..=0x103F is the transitional range, and only
+        // the named ids above are known to be virtio at all.
+        _ => return None,
     })
 }
 
@@ -822,8 +1045,29 @@ pub fn decode_virtio_cap(dwords: &[u32]) -> Option<VirtioCap> {
     }
     // offset+length must not wrap the BAR window.
     dwords[2].checked_add(dwords[3])?;
-    if cfg_type == virtio_cfg::NOTIFY && cap_len < 20 {
-        return None; // multiplier dword is mandatory for notify
+    // Per-type minimum structure sizes and alignment: a COMMON
+    // cap claiming 1 byte cannot hold the common-config fields
+    // a probe reads, and unaligned structures fault/misread.
+    let min_len = match cfg_type {
+        virtio_cfg::COMMON => 0x16, // through config_generation
+        virtio_cfg::NOTIFY => 4,    // at least the notify dword
+        virtio_cfg::ISR => 1,
+        virtio_cfg::DEVICE => 4,
+        virtio_cfg::PCI => 4,
+        _ => return None,
+    };
+    if dwords[3] < min_len {
+        return None;
+    }
+    if cfg_type != virtio_cfg::ISR && dwords[2] % 4 != 0 {
+        return None;
+    }
+    if cfg_type == virtio_cfg::NOTIFY {
+        // Multiplier dword is mandatory and must be non-zero:
+        // queue notify offsets are multiplier-scaled.
+        if cap_len < 20 || dwords.len() < 5 || dwords[4] == 0 {
+            return None;
+        }
     }
     Some(VirtioCap {
         cfg_type,
@@ -899,6 +1143,19 @@ pub fn parse_nvme_cap(cap: u64) -> NvmeCap {
 }
 
 impl NvmeCap {
+    /// Maximum queue entries: MQES is 0-based in hardware, so
+    /// the count is mqes + 1 (sizing a queue at mqes is the
+    /// classic off-by-one).
+    pub fn max_queue_entries(&self) -> u32 {
+        self.mqes as u32 + 1
+    }
+    /// MPS fields are coherent only when max >= min.
+    pub fn mps_coherent(&self) -> bool {
+        self.mps_max >= self.mps_min
+    }
+    pub fn max_page_size(&self) -> u64 {
+        4096u64 << (self.mps_max & 0xF)
+    }
     pub fn doorbell_stride(&self) -> u64 {
         // Mask to the hardware field width: pub fields can be
         // hand-built with values that would overflow the shift.
@@ -907,6 +1164,39 @@ impl NvmeCap {
     /// Minimum memory page size the controller accepts.
     pub fn min_page_size(&self) -> u64 {
         4096u64 << (self.mps_min & 0xF)
+    }
+}
+
+/// NVMe Controller Configuration register decode. The shell
+/// reads CC during probe; decoding it in core keeps the
+/// README/DRIVERS "CAP/VS/CC/CSTS decode" claim honest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NvmeConfig {
+    pub enabled: bool,
+    /// I/O submission/completion queue entry sizes (2^n bytes).
+    pub iosqes: u8,
+    pub iocqes: u8,
+    /// Memory page size exponent: page = 4096 << mps.
+    pub mps: u8,
+    /// Command set selected (0 = NVM).
+    pub css: u8,
+}
+
+pub fn parse_nvme_cc(cc: u32) -> NvmeConfig {
+    NvmeConfig {
+        enabled: cc & 1 != 0,
+        iosqes: ((cc >> 16) & 0xF) as u8,
+        iocqes: ((cc >> 20) & 0xF) as u8,
+        mps: ((cc >> 7) & 0xF) as u8,
+        css: ((cc >> 4) & 0x7) as u8,
+    }
+}
+
+impl NvmeVersion {
+    /// Version 0.0.0 is an absent/garbage register, not a
+    /// controller revision.
+    pub fn is_present(&self) -> bool {
+        self.major != 0 || self.minor != 0 || self.tertiary != 0
     }
 }
 
@@ -929,7 +1219,15 @@ pub fn parse_nvme_vs(vs: u32) -> NvmeVersion {
 pub struct NvmeStatus {
     pub ready: bool,
     pub fatal: bool,
+    /// 0 = normal, 1 = shutdown in progress, 2 = complete;
+    /// 3 is reserved (see `shutdown_reserved`).
     pub shutdown_status: u8,
+}
+
+impl NvmeStatus {
+    pub fn shutdown_reserved(&self) -> bool {
+        self.shutdown_status == 3
+    }
 }
 
 pub fn parse_nvme_csts(csts: u32) -> NvmeStatus {
@@ -938,6 +1236,208 @@ pub fn parse_nvme_csts(csts: u32) -> NvmeStatus {
         fatal: csts & (1 << 1) != 0,
         shutdown_status: ((csts >> 2) & 0x3) as u8,
     }
+}
+
+// ---- MSI / MSI-X capability decode + message encode ----
+//
+// Roadmap core model: capability layouts and the x86 LAPIC
+// message address/data encoding, host-tested. NOT wired into
+// the boot path: no device has MSI enabled by this prototype,
+// and actual delivery needs QEMU/hardware evidence. Enabling
+// MSI also needs the IOMMU/interrupt-remapping story first
+// (a device that can write an arbitrary MSI address can write
+// anywhere), so decode/encode is where this rung stops.
+
+/// Decoded MSI capability (id 0x05) message-control fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MsiCap {
+    pub enabled: bool,
+    /// Vectors the function can request: 1, 2, 4, ..., 32.
+    pub multiple_message_capable: u8,
+    /// Vectors currently enabled (same encoding, <= capable).
+    pub multiple_message_enable: u8,
+    pub addr_64_capable: bool,
+    pub per_vector_masking: bool,
+}
+
+/// Decode MSI message control (cap offset +2). Reserved
+/// encodings (MMC/MME > 5, MME > MMC, reserved bits set) are
+/// refused rather than interpreted.
+pub fn decode_msi_control(ctrl: u16) -> Option<MsiCap> {
+    if ctrl & 0xFE00 != 0 {
+        return None; // reserved bits 15:9
+    }
+    let mmc = ((ctrl >> 1) & 0x7) as u8;
+    let mme = ((ctrl >> 4) & 0x7) as u8;
+    if mmc > 5 || mme > mmc {
+        return None;
+    }
+    Some(MsiCap {
+        enabled: ctrl & 1 != 0,
+        multiple_message_capable: 1 << mmc,
+        multiple_message_enable: 1 << mme,
+        addr_64_capable: ctrl & (1 << 7) != 0,
+        per_vector_masking: ctrl & (1 << 8) != 0,
+    })
+}
+
+/// Message-control value to program for `vectors` (power of
+/// two, 1..=32, not exceeding the capable count), preserving
+/// the capable/64-bit/masking bits from the decoded cap.
+pub fn msi_control_value(cap: &MsiCap, vectors: u8, enable: bool) -> Option<u16> {
+    if !vectors.is_power_of_two() || vectors > cap.multiple_message_capable {
+        return None;
+    }
+    let mme = vectors.trailing_zeros() as u16;
+    let mmc = cap.multiple_message_capable.trailing_zeros() as u16;
+    let mut ctrl = (mmc << 1) | (mme << 4);
+    if cap.addr_64_capable {
+        ctrl |= 1 << 7;
+    }
+    if cap.per_vector_masking {
+        ctrl |= 1 << 8;
+    }
+    if enable {
+        ctrl |= 1;
+    }
+    Some(ctrl)
+}
+
+/// Decoded MSI-X capability (id 0x11).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MsiXCap {
+    pub enabled: bool,
+    pub function_mask: bool,
+    /// Table entries: 1..=2048.
+    pub table_size: u16,
+    /// BAR indicator + offset of the message table.
+    pub table_bir: u8,
+    pub table_offset: u32,
+    pub pba_bir: u8,
+    pub pba_offset: u32,
+}
+
+/// Decode MSI-X from its three config dwords
+/// [id|next|ctrl, table offset/BIR, PBA offset/BIR].
+pub fn decode_msix_cap(dwords: &[u32]) -> Option<MsiXCap> {
+    if dwords.len() < 3 || (dwords[0] & 0xFF) as u8 != cap_id::MSI_X {
+        return None;
+    }
+    let ctrl = (dwords[0] >> 16) as u16;
+    if ctrl & 0x3800 != 0 {
+        return None; // reserved bits 13:11
+    }
+    let table_bir = (dwords[1] & 0x7) as u8;
+    let pba_bir = (dwords[2] & 0x7) as u8;
+    if table_bir > 5 || pba_bir > 5 {
+        return None;
+    }
+    Some(MsiXCap {
+        enabled: ctrl & (1 << 15) != 0,
+        function_mask: ctrl & (1 << 14) != 0,
+        table_size: (ctrl & 0x7FF) + 1,
+        table_bir,
+        table_offset: dwords[1] & !0x7,
+        pba_bir,
+        pba_offset: dwords[2] & !0x7,
+    })
+}
+
+impl MsiXCap {
+    /// Byte length of the message table (16 bytes per entry).
+    pub fn table_bytes(&self) -> u64 {
+        self.table_size as u64 * 16
+    }
+    /// Pending-bit array length: one bit per entry, 8-byte units.
+    pub fn pba_bytes(&self) -> u64 {
+        (self.table_size as u64).div_ceil(64) * 8
+    }
+    /// Table and PBA windows must lie inside their BARs and
+    /// must not overlap each other when they share a BAR.
+    /// `bars` is the device's BAR array (index = BIR).
+    pub fn windows_valid(&self, bars: &[Option<BarInfo>; 6], bar_count: u8) -> bool {
+        let table_bar = match bars.get(self.table_bir as usize).copied().flatten() {
+            Some(b) => b,
+            None => return false,
+        };
+        if bar_window(
+            &table_bar,
+            bar_count,
+            self.table_bir as usize,
+            self.table_offset as u64,
+            self.table_bytes(),
+        )
+        .is_none()
+        {
+            return false;
+        }
+        let pba_bar = match bars.get(self.pba_bir as usize).copied().flatten() {
+            Some(b) => b,
+            None => return false,
+        };
+        if bar_window(
+            &pba_bar,
+            bar_count,
+            self.pba_bir as usize,
+            self.pba_offset as u64,
+            self.pba_bytes(),
+        )
+        .is_none()
+        {
+            return false;
+        }
+        if self.table_bir == self.pba_bir {
+            let t = (self.table_offset as u64, self.table_bytes());
+            let p = (self.pba_offset as u64, self.pba_bytes());
+            if t.0 < p.0 + p.1 && p.0 < t.0 + t.1 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// One MSI-X table entry (16 bytes in the BAR window).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MsiXEntry {
+    pub address: u64,
+    pub data: u32,
+    pub masked: bool,
+}
+
+pub fn decode_msix_entry(dwords: &[u32]) -> Option<MsiXEntry> {
+    if dwords.len() < 4 {
+        return None;
+    }
+    // Vector control: only bit 0 (mask) is defined.
+    if dwords[3] & !1 != 0 {
+        return None;
+    }
+    Some(MsiXEntry {
+        address: (dwords[0] as u64) | ((dwords[1] as u64) << 32),
+        data: dwords[2],
+        masked: dwords[3] & 1 != 0,
+    })
+}
+
+/// x86 LAPIC MSI message address: 0xFEE0_0000 base, destination
+/// APIC id in bits 19:12 (physical mode), redirection hint and
+/// destination mode clear (fixed physical delivery). Ids above
+/// 255 need x2APIC interrupt remapping, not truncation.
+pub fn msi_message_address(dest_apic_id: u32) -> Option<u32> {
+    if dest_apic_id > 0xFF {
+        return None;
+    }
+    Some(0xFEE0_0000 | (dest_apic_id << 12))
+}
+
+/// x86 MSI message data: vector in bits 7:0, fixed delivery,
+/// edge-triggered, asserted. Exception vectors are refused.
+pub fn msi_message_data(vector: u8) -> Option<u16> {
+    if vector < 32 {
+        return None;
+    }
+    Some(vector as u16)
 }
 
 #[cfg(test)]
@@ -1082,12 +1582,16 @@ mod enum_tests {
         let a = PciAddress::new(0, 1, 0x1F, 7);
         assert_eq!(
             a.cf8_value(0x10),
-            0x8000_0000 | (1 << 16) | (0x1F << 11) | (7 << 8) | 0x10
+            Some(0x8000_0000 | (1 << 16) | (0x1F << 11) | (7 << 8) | 0x10)
         );
         assert_eq!(
             a.ecam_offset(0x40),
-            (1 << 20) | (0x1F << 15) | (7 << 12) | 0x40
+            Some((1 << 20) | (0x1F << 15) | (7 << 12) | 0x40)
         );
+        // Aliasing inputs are refused, not masked.
+        assert_eq!(PciAddress::new(1, 0, 32, 0).cf8_value(0x100), None);
+        assert_eq!(PciAddress::new(0, 0, 0, 8).ecam_offset(0), None);
+        assert_eq!(a.cf8_value(0x11), None);
     }
 
     #[test]
@@ -1127,14 +1631,14 @@ mod enum_tests {
         let mut cfg = fake_topology();
         let addr = PciAddress::new(0, 1, 0, 0);
         let mut caps = [Capability { id: 0, offset: 0 }; 8];
-        let n = walk_capabilities(&mut cfg, addr, 0x40, &mut caps);
-        assert_eq!(n, 2);
+        let (n, incomplete) = walk_capabilities(&mut cfg, addr, 0x40, &mut caps);
+        assert_eq!((n, incomplete), (2, false));
         assert_eq!(caps[0].id, cap_id::MSI_X);
         assert_eq!(caps[1].id, cap_id::VENDOR_SPECIFIC);
         // Make a cycle: vendor cap points back to 0x40.
         cfg.write32(addr, 0x50, 0x0000_4009);
-        let n = walk_capabilities(&mut cfg, addr, 0x40, &mut caps);
-        assert_eq!(n, 2); // terminates
+        let (n, incomplete) = walk_capabilities(&mut cfg, addr, 0x40, &mut caps);
+        assert_eq!((n, incomplete), (2, true)); // cycle: terminates, flagged
     }
 
     #[test]
@@ -1334,12 +1838,12 @@ mod hostile_tests {
         let mut caps = [Capability { id: 0, offset: 0 }; 4];
         assert_eq!(
             walk_capabilities(&mut cfg, PciAddress::new(0, 0, 0, 0), 0x40, &mut caps),
-            0
+            (0, true) // id 0 mid-list is broken, not empty
         );
-        // Aliased address (device 32 masks to 0) walks nothing.
+        // Aliased address (device 32) walks nothing.
         assert_eq!(
             walk_capabilities(&mut cfg, PciAddress::new(0, 0, 32, 0), 0x40, &mut caps),
-            0
+            (0, true)
         );
     }
     #[test]
@@ -1468,5 +1972,276 @@ mod hostile_round3_tests {
         // off, status half zero. Last restores the original command.
         assert_eq!(cfg.writes[0], (0x04, 0));
         assert_eq!(cfg.writes[cfg.n - 1], (0x04, 0x0006));
+    }
+}
+
+#[cfg(test)]
+mod msi_and_audit_tests {
+    use super::*;
+
+    #[test]
+    fn msi_control_decode_and_program() {
+        // Enabled, MMC=4 vectors (2), MME=2 (1), 64-bit, masking.
+        let ctrl = 1 | (2 << 1) | (1 << 4) | (1 << 7) | (1 << 8);
+        let cap = decode_msi_control(ctrl).unwrap();
+        assert_eq!(cap.multiple_message_capable, 4);
+        assert_eq!(cap.multiple_message_enable, 2);
+        assert!(cap.addr_64_capable && cap.per_vector_masking);
+        assert_eq!(msi_control_value(&cap, 4, true), Some(0x1A5)); // MME=2
+        assert_eq!(msi_control_value(&cap, 8, true), None); // exceeds capable
+        assert_eq!(msi_control_value(&cap, 3, true), None); // not power of two
+        assert_eq!(decode_msi_control(6 << 1), None); // MMC reserved
+        assert_eq!(decode_msi_control((1 << 1) | (2 << 4)), None); // MME > MMC
+        assert_eq!(decode_msi_control(1 << 9), None); // reserved bit
+        assert_eq!(msi_message_address(3), Some(0xFEE0_3000));
+        assert_eq!(msi_message_address(256), None);
+        assert_eq!(msi_message_data(0x40), Some(0x40));
+        assert_eq!(msi_message_data(14), None); // exception vector
+    }
+
+    #[test]
+    fn msix_decode_and_window_validation() {
+        // 8 entries, table BAR2 offset 0x3000, PBA BAR2 0x2000.
+        let dwords = [0x0007_0011u32, 0x0000_3002, 0x0000_2002];
+        let cap = decode_msix_cap(&dwords).unwrap();
+        assert_eq!(cap.table_size, 8);
+        assert_eq!(cap.table_bytes(), 128);
+        assert_eq!(cap.pba_bytes(), 8);
+        let mut bars = [None; 6];
+        bars[2] = Some(BarInfo {
+            kind: BarKind::Memory64,
+            base: 0xFEB0_0000,
+            size: 0x4000,
+            prefetchable: false,
+        });
+        assert!(cap.windows_valid(&bars, 6));
+        // PBA overlapping the table in the same BAR: invalid.
+        let bad = decode_msix_cap(&[0x0007_0011, 0x0000_3002, 0x0000_3002]).unwrap();
+        assert!(!bad.windows_valid(&bars, 6));
+        // Table running past the BAR end: invalid.
+        let bad = decode_msix_cap(&[0x07FF_0011, 0x0000_3002, 0x0000_2002]).unwrap();
+        assert!(!bad.windows_valid(&bars, 6));
+        assert_eq!(decode_msix_cap(&[0x0007_0011, 6, 0]), None); // BIR 6
+        let entry = decode_msix_entry(&[0xFEE0_3000, 0, 0x40, 1]).unwrap();
+        assert!(entry.masked && entry.data == 0x40);
+        assert_eq!(decode_msix_entry(&[0, 0, 0, 2]), None); // reserved ctrl bit
+    }
+
+    #[test]
+    fn virtio_and_nvme_bounds() {
+        let id = |device: u16| PciId {
+            vendor: VIRTIO_VENDOR,
+            device,
+            class: 0,
+            subclass: 0,
+            prog_if: 0,
+            revision: 0,
+        };
+        assert_eq!(virtio_kind(&id(0xFFFF)), None);
+        assert_eq!(virtio_kind(&id(0x0001)), None);
+        assert_eq!(virtio_kind(&id(0x1040)), Some(VirtioKind::Modern(0)));
+        // COMMON cap claiming a 1-byte structure; NOTIFY with a
+        // zero multiplier; unaligned common offset.
+        assert_eq!(decode_virtio_cap(&[0x0110_0009, 4, 0, 1]), None);
+        assert_eq!(
+            decode_virtio_cap(&[0x0214_0009, 4, 0x1000, 0x1000, 0]),
+            None
+        );
+        assert_eq!(decode_virtio_cap(&[0x0110_0009, 4, 1, 0x1000]), None);
+        let cap = parse_nvme_cap(2047 | (1 << 48) | (2 << 52));
+        assert_eq!(cap.max_queue_entries(), 2048);
+        assert!(cap.mps_coherent());
+        assert_eq!(cap.max_page_size(), 16384);
+        let cc = parse_nvme_cc(1 | (6 << 16) | (6 << 20) | (1 << 7));
+        assert!(cc.enabled && cc.iosqes == 6 && cc.mps == 1 && cc.css == 0);
+        assert!(parse_nvme_csts(3 << 2).shutdown_reserved());
+        assert!(!parse_nvme_vs(0).is_present());
+    }
+
+    #[test]
+    fn match_rule_shape_validation() {
+        let id = PciId::from_config_dwords(0x100E_8086, 0x0200_0000).unwrap();
+        // Device-only rule matches nothing under any vendor.
+        let device_only = MatchRule {
+            vendor: 0xFFFF,
+            device: 0x100E,
+            class: 0xFF,
+            subclass: 0xFF,
+            prog_if: 0xFF,
+        };
+        assert!(!device_only.is_valid());
+        assert_eq!(device_only.score(&id), None);
+        assert!(!MatchRule::exact(0, 0x100E).is_valid());
+        assert!(MatchRule::exact(0x8086, 0x100E).is_valid());
+    }
+}
+
+#[cfg(test)]
+mod enum_audit_tests {
+    extern crate std;
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[derive(Default)]
+    struct Cfg {
+        map: BTreeMap<(u8, u8, u8, u16), u32>,
+    }
+    impl Cfg {
+        fn add(&mut self, bus: u8, dev: u8, func: u8, regs: &[(u16, u32)]) {
+            for (off, val) in regs {
+                self.map.insert((bus, dev, func, *off), *val);
+            }
+        }
+    }
+    impl ConfigSpace for Cfg {
+        fn read32(&mut self, addr: PciAddress, offset: u16) -> u32 {
+            // BAR size probes: all-ones write reads back mask.
+            *self
+                .map
+                .get(&(addr.bus, addr.device, addr.function, offset))
+                .unwrap_or(&0xFFFF_FFFF)
+        }
+        fn write32(&mut self, addr: PciAddress, offset: u16, value: u32) {
+            if value == 0xFFFF_FFFF && (0x10..0x28).contains(&offset) {
+                // 16 KiB memory BAR mask / IO mask by current type bits.
+                let cur = self.read32(addr, offset);
+                let mask = if cur & 1 != 0 {
+                    0xFFFF_C001
+                } else {
+                    0xFFFF_C000
+                };
+                self.map
+                    .insert((addr.bus, addr.device, addr.function, offset), mask);
+                return;
+            }
+            self.map
+                .insert((addr.bus, addr.device, addr.function, offset), value);
+        }
+    }
+
+    fn bridge(cfg: &mut Cfg, bus: u8, dev: u8, secondary: u8, subordinate: u8) {
+        cfg.add(
+            bus,
+            dev,
+            0,
+            &[
+                (0x00, 0x244E_8086),
+                (0x08, 0x0604_0000),
+                (0x0C, 0x0001_0000),
+                (
+                    0x18,
+                    (bus as u32) | ((secondary as u32) << 8) | ((subordinate as u32) << 16),
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn dropped_subtrees_are_counted() {
+        let mut cfg = Cfg::default();
+        // Two bridges both claiming secondary bus 5: the second
+        // subtree is dropped and counted, not silently omitted.
+        bridge(&mut cfg, 0, 1, 5, 5);
+        bridge(&mut cfg, 0, 2, 5, 5);
+        // Bridge with secondary > subordinate: invalid window.
+        bridge(&mut cfg, 0, 3, 9, 7);
+        cfg.add(5, 0, 0, &[(0x00, 0x100E_8086), (0x08, 0x0200_0000)]);
+        let mut out = [PciDevice::EMPTY; 16];
+        let stats = enumerate(&mut cfg, 0, 0, false, &mut out);
+        assert_eq!(stats.devices, 4);
+        assert_eq!(stats.buses_dropped, 2);
+        assert_eq!(out[1].subordinate_bus, 0); // bus-5 NIC, scanned via bridge 1
+    }
+
+    #[test]
+    fn header_anomalies_and_fn0_absent() {
+        let mut cfg = Cfg::default();
+        // Unknown header type 0x7F, pin 255, cap_ptr in header.
+        cfg.add(
+            0,
+            1,
+            0,
+            &[
+                (0x00, 0x100E_8086),
+                (0x04, 0x0010_0000),
+                (0x08, 0x0200_0000),
+                (0x0C, 0x007F_0000),
+                (0x34, 0x20),
+                (0x3C, 0x0000_FF00),
+            ],
+        );
+        // Function 0 absent, function 2 present: still found.
+        cfg.add(0, 4, 2, &[(0x00, 0x100E_8086), (0x08, 0x0200_0000)]);
+        let mut out = [PciDevice::EMPTY; 16];
+        let stats = enumerate(&mut cfg, 0, 0, false, &mut out);
+        assert_eq!(stats.devices, 2);
+        assert!(stats.header_anomalies >= 1);
+        assert_eq!(out[0].bar_count, 0);
+        assert_eq!(out[0].cap_ptr, 0);
+        assert_eq!(out[1].address.function, 2);
+    }
+
+    #[test]
+    fn bar_overlap_and_misalignment() {
+        let mut cfg = Cfg::default();
+        // Two devices, same 16 KiB BAR window; third misaligned
+        // for its probed size (base 0xFEB0_1000, size 0x4000).
+        for (dev, base) in [(1u8, 0xFEB0_0000u32), (2, 0xFEB0_0000), (3, 0xFEB0_1000)] {
+            cfg.add(
+                0,
+                dev,
+                0,
+                &[
+                    (0x00, 0x100E_8086),
+                    (0x04, 0x0000_0006),
+                    (0x08, 0x0200_0000),
+                    (0x0C, 0x0000_0000),
+                    (0x10, base),
+                ],
+            );
+        }
+        let mut out = [PciDevice::EMPTY; 16];
+        let stats = enumerate(&mut cfg, 0, 0, true, &mut out);
+        assert_eq!(stats.bar_overlaps, 1);
+        assert_eq!(out[2].bars[0].unwrap().size, 0); // misaligned: untrusted
+        assert!(!out[2].bars[0].unwrap().is_usable());
+        assert!(out[0].bars[0].unwrap().is_usable());
+    }
+
+    #[test]
+    fn capability_truncation_flagged() {
+        let mut cfg = Cfg::default();
+        // Vendor cap len 0x40 at 0x40, next cap inside it at 0x44.
+        cfg.add(
+            0,
+            0,
+            0,
+            &[
+                (0x00, 0x100E_8086),
+                (0x40, 0x0040_4409),
+                (0x44, 0x0000_0011),
+            ],
+        );
+        let mut caps = [Capability { id: 0, offset: 0 }; 8];
+        let (n, incomplete) =
+            walk_capabilities(&mut cfg, PciAddress::new(0, 0, 0, 0), 0x40, &mut caps);
+        assert_eq!((n, incomplete), (1, true));
+        // Output-full is truncation, not a complete list.
+        let mut cfg = Cfg::default();
+        cfg.add(
+            0,
+            0,
+            0,
+            &[
+                (0x00, 0x100E_8086),
+                (0x40, 0x0000_4405),
+                (0x44, 0x0000_4811),
+                (0x48, 0x0000_0010),
+            ],
+        );
+        let mut one = [Capability { id: 0, offset: 0 }; 1];
+        let (n, incomplete) =
+            walk_capabilities(&mut cfg, PciAddress::new(0, 0, 0, 0), 0x40, &mut one);
+        assert_eq!((n, incomplete), (1, true));
     }
 }

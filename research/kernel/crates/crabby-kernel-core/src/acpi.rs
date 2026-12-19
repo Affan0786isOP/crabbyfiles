@@ -51,9 +51,15 @@ pub fn parse_rsdp(bytes: &[u8]) -> Result<Rsdp, AcpiError> {
         return Err(AcpiError::BadChecksum);
     }
     let revision = bytes[15];
+    // Revision 1 is undefined (0 = ACPI 1.0, 2+ = ACPI 2.0+):
+    // treating it as 1.0 would silently ignore a present XSDT.
+    if revision == 1 {
+        return Err(AcpiError::BadLength);
+    }
     let rsdt_addr = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
-    if rsdt_addr == 0 {
-        // The shell dereferences this address; 0 is not a table.
+    if rsdt_addr == 0 || rsdt_addr % 4 != 0 {
+        // The shell dereferences this address; 0 is not a table
+        // and SDTs are at least 4-byte aligned.
         return Err(AcpiError::BadLength);
     }
     let mut oem_id = [0u8; 6];
@@ -70,7 +76,7 @@ pub fn parse_rsdp(bytes: &[u8]) -> Result<Rsdp, AcpiError> {
             return Err(AcpiError::BadChecksum);
         }
         let xsdt = u64::from_le_bytes(bytes[24..32].try_into().unwrap());
-        if xsdt == 0 {
+        if xsdt == 0 || xsdt % 4 != 0 {
             return Err(AcpiError::BadLength);
         }
         Some(xsdt)
@@ -118,32 +124,69 @@ pub fn parse_sdt(bytes: &[u8]) -> Result<SdtHeader, AcpiError> {
     })
 }
 
-/// Entry count of an XSDT (8-byte pointers after the 36-byte header).
+/// Entry count of an XSDT (8-byte pointers after the 36-byte
+/// header). A length that is not a whole number of entries is a
+/// malformed table: count 0 rather than a partial inventory.
 pub fn xsdt_entry_count(header: &SdtHeader) -> usize {
-    (header.length as usize).saturating_sub(36) / 8
+    let body = (header.length as usize).saturating_sub(36);
+    if &header.signature != b"XSDT" || body % 8 != 0 {
+        return 0;
+    }
+    body / 8
 }
 
 /// Read the `i`-th XSDT entry address from the full table bytes.
+/// The table checksum is verified here, not left to the caller:
+/// an entry is an address the shell will dereference, so a
+/// corrupt/forged table, a zero entry, or a misaligned entry
+/// yields `None`, never a pointer to chase.
 pub fn xsdt_entry(bytes: &[u8], i: usize) -> Option<u64> {
+    sdt_entry(bytes, b"XSDT", 8, i)
+}
+
+/// Entry count of an RSDT (4-byte pointers after the header);
+/// same malformed-length rule as [`xsdt_entry_count`].
+pub fn rsdt_entry_count(header: &SdtHeader) -> usize {
+    let body = (header.length as usize).saturating_sub(36);
+    if &header.signature != b"RSDT" || body % 4 != 0 {
+        return 0;
+    }
+    body / 4
+}
+
+/// Read the `i`-th RSDT entry address; checksum-verified and
+/// zero/misaligned-filtered like [`xsdt_entry`]. (The shell used
+/// to hand-roll this walk; it belongs in core where it is tested.)
+pub fn rsdt_entry(bytes: &[u8], i: usize) -> Option<u64> {
+    sdt_entry(bytes, b"RSDT", 4, i)
+}
+
+fn sdt_entry(bytes: &[u8], signature: &[u8; 4], entry_size: usize, i: usize) -> Option<u64> {
+    let header = parse_sdt(bytes).ok()?;
+    if &header.signature != signature {
+        return None;
+    }
+    let table_len = header.length as usize;
+    if (table_len - 36) % entry_size != 0 {
+        return None; // trailing partial entry: malformed table
+    }
+    // Checked: a hostile/huge index must yield None, not overflow.
     // The entry must lie inside the table's own declared length,
     // not merely inside whatever slice the caller handed us
     // (bytes past the table are some other table's data).
-    if bytes.len() < 36 || &bytes[0..4] != b"XSDT" {
-        return None;
-    }
-    let table_len = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
-    if table_len < 36 || table_len > bytes.len() {
-        return None;
-    }
-    // Checked: a hostile/huge index must yield None, not overflow.
-    let off = i.checked_mul(8)?.checked_add(36)?;
-    let end = off.checked_add(8)?;
+    let off = i.checked_mul(entry_size)?.checked_add(36)?;
+    let end = off.checked_add(entry_size)?;
     if end > table_len {
         return None;
     }
-    bytes
-        .get(off..end)
-        .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+    let addr = match entry_size {
+        8 => u64::from_le_bytes(bytes.get(off..end)?.try_into().unwrap()),
+        _ => u32::from_le_bytes(bytes.get(off..end)?.try_into().unwrap()) as u64,
+    };
+    if addr == 0 || addr % 4 != 0 {
+        return None;
+    }
+    Some(addr)
 }
 
 // ---- MCFG: PCI Express ECAM windows ----
@@ -185,39 +228,52 @@ pub fn parse_mcfg(bytes: &[u8], out: &mut [McfgEntry]) -> Result<(usize, usize),
         return Err(AcpiError::BadSignature);
     }
     let len = header.length as usize;
-    if len < 44 {
+    // A trailing partial entry is a malformed table, not an
+    // entry to silently ignore.
+    if len < 44 || (len - 44) % 16 != 0 {
         return Err(AcpiError::BadLength);
     }
     let entries = (len - 44) / 16;
-    let mut stored = 0usize;
-    let mut valid = 0usize;
-    for i in 0..entries {
+    let entry_at = |i: usize| -> McfgEntry {
         let off = 44 + i * 16;
-        let entry = McfgEntry {
+        McfgEntry {
             base: u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap()),
             segment: u16::from_le_bytes(bytes[off + 8..off + 10].try_into().unwrap()),
             start_bus: bytes[off + 10],
             end_bus: bytes[off + 11],
-        };
-        if entry.end_bus < entry.start_bus
-            || entry.base == 0
-            || !entry.base.is_multiple_of(1 << 20)
+        }
+    };
+    let basic_ok = |e: &McfgEntry| {
+        e.end_bus >= e.start_bus
+            && e.base != 0
+            && e.base.is_multiple_of(1 << 20)
             // Window must not wrap the address space.
-            || entry.base.checked_add(entry.window_bytes()).is_none()
-            // A second window claiming buses an earlier stored
-            // window already claims is ambiguous: first wins.
-            || out[..stored].iter().any(|prev| {
-                (prev.segment == entry.segment
-                    && entry.start_bus <= prev.end_bus
-                    && prev.start_bus <= entry.end_bus)
-                    // Physically overlapping ECAM windows alias one
-                    // segment's config space as another's.
-                    || (entry.base < prev.base + prev.window_bytes()
-                        && prev.base < entry.base + entry.window_bytes())
-            })
-        {
+            && e.base.checked_add(e.window_bytes()).is_some()
+    };
+    let overlaps = |a: &McfgEntry, b: &McfgEntry| {
+        (a.segment == b.segment && a.start_bus <= b.end_bus && b.start_bus <= a.end_bus)
+            // Physically overlapping ECAM windows alias one
+            // segment's config space as another's.
+            || (a.base < b.base + b.window_bytes() && b.base < a.base + a.window_bytes())
+    };
+    // Validity is decided against every earlier *valid* entry,
+    // not only the ones that fit in `out`: with a small output
+    // buffer, an entry overlapping a truncated predecessor is
+    // still ambiguous and must not inflate the valid count.
+    let mut valid_flags = [false; 256];
+    if entries > valid_flags.len() {
+        // No real MCFG names 257 ECAM windows; refuse rather
+        // than track validity in unbounded state.
+        return Err(AcpiError::BadLength);
+    }
+    let mut stored = 0usize;
+    let mut valid = 0usize;
+    for i in 0..entries {
+        let entry = entry_at(i);
+        if !basic_ok(&entry) || (0..i).any(|j| valid_flags[j] && overlaps(&entry, &entry_at(j))) {
             continue; // bogus entry: skip, do not trust the window
         }
+        valid_flags[i] = true;
         valid += 1;
         if stored < out.len() {
             out[stored] = entry;
@@ -227,6 +283,317 @@ pub fn parse_mcfg(bytes: &[u8], out: &mut [McfgEntry]) -> Result<(usize, usize),
     // Truncated = valid entries that did not fit; bogus entries
     // are skipped, not truncation.
     Ok((stored, valid - stored))
+}
+
+// ---- GAS, FADT, HPET ----
+//
+// Roadmap rung 3 (ACPI depth) core models: the Generic Address
+// Structure decoder shared by FADT/HPET, FADT ("FACP") parsing,
+// and HPET table + capabilities-register decode. Parsing only,
+// host-tested; NOT wired into the boot path yet (the shell still
+// walks RSDP -> XSDT/RSDT -> MADT/MCFG only), so nothing here is
+// a boot or hardware claim. AML interpretation remains the
+// explicit non-goal recorded at the top of this file.
+
+/// ACPI Generic Address Structure (12 bytes): where a register
+/// lives and how wide an access to it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Gas {
+    /// 0 = system memory, 1 = system I/O, 2 = PCI config,
+    /// 3 = embedded controller, 4 = SMBus, 0x7F = functional
+    /// fixed hardware; other values are reserved/OEM.
+    pub address_space: u8,
+    pub bit_width: u8,
+    pub bit_offset: u8,
+    /// 0 = undefined, 1 = byte, 2 = word, 3 = dword, 4 = qword.
+    pub access_size: u8,
+    pub address: u64,
+}
+
+impl Gas {
+    pub fn is_system_memory(&self) -> bool {
+        self.address_space == 0
+    }
+    pub fn is_system_io(&self) -> bool {
+        self.address_space == 1
+    }
+    /// A GAS naming nothing (zero address) is "register absent"
+    /// in FADT fields; callers must not dereference it.
+    pub fn is_present(&self) -> bool {
+        self.address != 0
+    }
+}
+
+/// Decode a GAS from its 12 table bytes. Rejects encodings that
+/// cannot describe a real register access: access size > 4, a
+/// bit field wider than 64 bits, or offset+width past 64.
+pub fn decode_gas(bytes: &[u8]) -> Option<Gas> {
+    if bytes.len() < 12 {
+        return None;
+    }
+    let gas = Gas {
+        address_space: bytes[0],
+        bit_width: bytes[1],
+        bit_offset: bytes[2],
+        access_size: bytes[3],
+        address: u64::from_le_bytes(bytes[4..12].try_into().unwrap()),
+    };
+    if gas.access_size > 4
+        || gas.bit_width > 64
+        || gas.bit_offset >= 64
+        || gas.bit_offset as u16 + gas.bit_width as u16 > 64
+    {
+        return None;
+    }
+    Some(gas)
+}
+
+/// Fixed ACPI Description Table fields this prototype can use.
+/// 32-bit and X_ (64-bit) forms are resolved the way the spec
+/// directs: a non-zero X_ address supersedes the 32-bit one.
+/// Fields a short (ACPI 1.0, 116-byte) table does not carry are
+/// `None`/zero, never read past the declared length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fadt {
+    pub revision: u8,
+    /// DSDT address (X_DSDT if present and non-zero, else DSDT).
+    pub dsdt_addr: u64,
+    /// FACS address, `None` when firmware provides none.
+    pub facs_addr: Option<u64>,
+    pub preferred_pm_profile: u8,
+    /// System Control Interrupt (IOAPIC/PIC input).
+    pub sci_int: u16,
+    pub smi_cmd_port: u32,
+    pub acpi_enable: u8,
+    pub acpi_disable: u8,
+    /// PM1a event block (X_ form resolved), if present.
+    pub pm1a_evt: Option<Gas>,
+    pub pm1a_cnt: Option<Gas>,
+    pub pm_tmr: Option<Gas>,
+    pub pm1_evt_len: u8,
+    pub pm1_cnt_len: u8,
+    pub pm_tmr_len: u8,
+    pub gpe0_blk_len: u8,
+    pub gpe1_blk_len: u8,
+    pub gpe1_base: u8,
+    pub century: u8,
+    pub iapc_boot_arch: u16,
+    pub flags: u32,
+    /// Reset register + value, only when the table carries them
+    /// *and* flags bit 10 (RESET_REG_SUP) says they are valid.
+    pub reset: Option<(Gas, u8)>,
+}
+
+impl Fadt {
+    /// FADT flags bit 20: hardware-reduced ACPI (no PM1/GPE
+    /// fixed registers; sleep via the sleep control register).
+    pub fn hw_reduced(&self) -> bool {
+        self.flags & (1 << 20) != 0
+    }
+    /// FADT flags bit 10: reset register is supported.
+    pub fn reset_supported(&self) -> bool {
+        self.flags & (1 << 10) != 0
+    }
+    /// IAPC boot-arch bit 1: 8042 PS/2 controller present.
+    pub fn has_8042(&self) -> bool {
+        self.iapc_boot_arch & (1 << 1) != 0
+    }
+}
+
+fn gas_at(bytes: &[u8], off: usize, table_len: usize) -> Option<Gas> {
+    if off + 12 > table_len {
+        return None;
+    }
+    decode_gas(&bytes[off..off + 12]).filter(|g| g.is_present())
+}
+
+/// A legacy 32-bit I/O-port block as a GAS, when non-zero.
+fn io_block_gas(port: u32, bit_width: u8) -> Option<Gas> {
+    if port == 0 {
+        return None;
+    }
+    Some(Gas {
+        address_space: 1,
+        bit_width,
+        bit_offset: 0,
+        access_size: 0,
+        address: port as u64,
+    })
+}
+
+/// Parse an FADT ("FACP"). Minimum accepted length is the
+/// ACPI 1.0 core (116 bytes); longer tables expose the reset
+/// register (116+) and X_ fields (132+) only when the declared
+/// length actually covers them. A zero/misaligned resolved DSDT
+/// address is an error: it is a pointer the shell would chase.
+pub fn parse_fadt(bytes: &[u8]) -> Result<Fadt, AcpiError> {
+    let header = parse_sdt(bytes)?;
+    if &header.signature != b"FACP" {
+        return Err(AcpiError::BadSignature);
+    }
+    let len = header.length as usize;
+    if len < 116 {
+        return Err(AcpiError::BadLength);
+    }
+    let u32_at = |off: usize| u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+    let u64_at = |off: usize| u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+    let x_dsdt = if len >= 148 { u64_at(140) } else { 0 };
+    let dsdt_addr = if x_dsdt != 0 {
+        x_dsdt
+    } else {
+        u32_at(40) as u64
+    };
+    if dsdt_addr == 0 || dsdt_addr % 4 != 0 {
+        return Err(AcpiError::BadLength);
+    }
+    let x_facs = if len >= 140 { u64_at(132) } else { 0 };
+    let facs_raw = if x_facs != 0 {
+        x_facs
+    } else {
+        u32_at(36) as u64
+    };
+    let facs_addr = if facs_raw == 0 {
+        None
+    } else if facs_raw % 4 != 0 {
+        return Err(AcpiError::BadLength);
+    } else {
+        Some(facs_raw)
+    };
+    let flags = u32_at(112);
+    // X_ register blocks start at 148, 12 bytes each:
+    // PM1a_EVT 148, PM1b_EVT 160, PM1a_CNT 172, PM1b_CNT 184,
+    // PM2_CNT 196, PM_TMR 208, GPE0 220, GPE1 232.
+    let pm1_evt_len = bytes[88];
+    let pm1_cnt_len = bytes[89];
+    let pm_tmr_len = bytes[91];
+    let reset = if flags & (1 << 10) != 0 && len >= 129 {
+        decode_gas(&bytes[116..128])
+            .filter(|g| g.is_present())
+            .map(|g| (g, bytes[128]))
+    } else {
+        None
+    };
+    Ok(Fadt {
+        revision: header.revision,
+        dsdt_addr,
+        facs_addr,
+        preferred_pm_profile: bytes[45],
+        sci_int: u16::from_le_bytes(bytes[46..48].try_into().unwrap()),
+        smi_cmd_port: u32_at(48),
+        acpi_enable: bytes[52],
+        acpi_disable: bytes[53],
+        pm1a_evt: gas_at(bytes, 148, len)
+            .or_else(|| io_block_gas(u32_at(56), pm1_evt_len.saturating_mul(8))),
+        pm1a_cnt: gas_at(bytes, 172, len)
+            .or_else(|| io_block_gas(u32_at(64), pm1_cnt_len.saturating_mul(8))),
+        pm_tmr: gas_at(bytes, 208, len)
+            .or_else(|| io_block_gas(u32_at(76), pm_tmr_len.saturating_mul(8))),
+        pm1_evt_len,
+        pm1_cnt_len,
+        pm_tmr_len,
+        gpe0_blk_len: bytes[92],
+        gpe1_blk_len: bytes[93],
+        gpe1_base: bytes[94],
+        century: bytes[108],
+        iapc_boot_arch: u16::from_le_bytes(bytes[109..111].try_into().unwrap()),
+        flags,
+        reset,
+    })
+}
+
+/// HPET description table. The base GAS must name system memory:
+/// HPET registers are MMIO, and a table pointing at I/O space or
+/// address 0 is firmware fiction, not a timer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hpet {
+    pub hardware_rev_id: u8,
+    /// Comparator (timer) count, 3..=32 per the HPET spec.
+    pub comparator_count: u8,
+    pub counter_size_64: bool,
+    pub legacy_replacement: bool,
+    pub pci_vendor_id: u16,
+    pub base: Gas,
+    pub hpet_number: u8,
+    pub minimum_tick: u16,
+    pub page_protection: u8,
+}
+
+pub fn parse_hpet(bytes: &[u8]) -> Result<Hpet, AcpiError> {
+    let header = parse_sdt(bytes)?;
+    if &header.signature != b"HPET" {
+        return Err(AcpiError::BadSignature);
+    }
+    if (header.length as usize) < 56 {
+        return Err(AcpiError::BadLength);
+    }
+    let block_id = u32::from_le_bytes(bytes[36..40].try_into().unwrap());
+    let hardware_rev_id = (block_id & 0xFF) as u8;
+    // Bits 12:8 are NUM_TIM_CAP = timers - 1; spec minimum is
+    // 3 timers, so a field below 2 is not a real HPET.
+    let num_tim_cap = ((block_id >> 8) & 0x1F) as u8;
+    if hardware_rev_id == 0 || num_tim_cap < 2 {
+        return Err(AcpiError::BadLength);
+    }
+    let base = decode_gas(&bytes[40..52]).ok_or(AcpiError::BadLength)?;
+    if !base.is_system_memory() || base.address == 0 || base.address % 8 != 0 {
+        return Err(AcpiError::BadLength);
+    }
+    Ok(Hpet {
+        hardware_rev_id,
+        comparator_count: num_tim_cap + 1,
+        counter_size_64: block_id & (1 << 13) != 0,
+        legacy_replacement: block_id & (1 << 15) != 0,
+        pci_vendor_id: (block_id >> 16) as u16,
+        base,
+        hpet_number: bytes[52],
+        minimum_tick: u16::from_le_bytes(bytes[53..55].try_into().unwrap()),
+        page_protection: bytes[55],
+    })
+}
+
+/// HPET General Capabilities and ID register (MMIO offset 0),
+/// decoded. Pure bit layout; reading the register is the shell's
+/// job and needs a boot to verify.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HpetCapabilities {
+    pub rev_id: u8,
+    pub timer_count: u8,
+    pub counter_size_64: bool,
+    pub legacy_replacement: bool,
+    pub vendor_id: u16,
+    /// Main-counter period in femtoseconds (spec: non-zero and
+    /// at most 0x05F5_E100 = 100 ns).
+    pub period_fs: u32,
+}
+
+impl HpetCapabilities {
+    /// Counter frequency in Hz (10^15 fs/s / period), floor.
+    pub fn frequency_hz(&self) -> u64 {
+        1_000_000_000_000_000u64 / self.period_fs as u64
+    }
+    /// Ticks for a duration, checked: `None` on overflow rather
+    /// than a wrapped comparator value.
+    pub fn ticks_for_ns(&self, ns: u64) -> Option<u64> {
+        // ticks = ns * 1e6 fs/ns / period_fs.
+        let ticks = (ns as u128) * 1_000_000u128 / self.period_fs as u128;
+        u64::try_from(ticks).ok()
+    }
+}
+
+pub fn parse_hpet_capabilities(reg: u64) -> Option<HpetCapabilities> {
+    let period_fs = (reg >> 32) as u32;
+    let rev_id = (reg & 0xFF) as u8;
+    if rev_id == 0 || period_fs == 0 || period_fs > 0x05F5_E100 {
+        return None;
+    }
+    Some(HpetCapabilities {
+        rev_id,
+        timer_count: (((reg >> 8) & 0x1F) as u8) + 1,
+        counter_size_64: reg & (1 << 13) != 0,
+        legacy_replacement: reg & (1 << 15) != 0,
+        vendor_id: (reg >> 16) as u16,
+        period_fs,
+    })
 }
 
 #[cfg(test)]
@@ -367,6 +734,8 @@ mod hostile_tests {
         b[4..8].copy_from_slice(&44u32.to_le_bytes());
         b[36..44].copy_from_slice(&0x1111_0000u64.to_le_bytes());
         b[44..52].copy_from_slice(&0x2222_0000u64.to_le_bytes());
+        let sum: u8 = b[..44].iter().fold(0u8, |a, &x| a.wrapping_add(x));
+        b[9] = 0u8.wrapping_sub(sum);
         assert_eq!(xsdt_entry(&b, 0), Some(0x1111_0000));
         assert_eq!(xsdt_entry(&b, 1), None);
         b[0] = b'F'; // not an XSDT at all
@@ -446,5 +815,236 @@ mod hostile_round3_tests {
         }; 4];
         let (n, truncated) = parse_mcfg(&b, &mut out).unwrap();
         assert_eq!((n, truncated), (1, 0));
+    }
+}
+
+#[cfg(test)]
+mod fadt_hpet_tests {
+    use super::*;
+
+    fn fix_checksum(b: &mut [u8]) {
+        b[9] = 0;
+        let s: u8 = b.iter().fold(0u8, |a, &x| a.wrapping_add(x));
+        b[9] = 0u8.wrapping_sub(s);
+    }
+
+    fn make_fadt(len: usize) -> [u8; 276] {
+        let mut b = [0u8; 276];
+        b[0..4].copy_from_slice(b"FACP");
+        b[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+        b[8] = 6;
+        b[10..16].copy_from_slice(b"CRABBY");
+        b[36..40].copy_from_slice(&0xF_1000u32.to_le_bytes()); // FACS
+        b[40..44].copy_from_slice(&0xF_2000u32.to_le_bytes()); // DSDT
+        b[45] = 1; // desktop profile
+        b[46..48].copy_from_slice(&9u16.to_le_bytes()); // SCI_INT
+        b[48..52].copy_from_slice(&0xB2u32.to_le_bytes()); // SMI_CMD
+        b[52] = 0xA0;
+        b[53] = 0xA1;
+        b[56..60].copy_from_slice(&0x400u32.to_le_bytes()); // PM1a_EVT
+        b[64..68].copy_from_slice(&0x404u32.to_le_bytes()); // PM1a_CNT
+        b[76..80].copy_from_slice(&0x408u32.to_le_bytes()); // PM_TMR
+        b[88] = 4;
+        b[89] = 2;
+        b[91] = 4;
+        b[109..111].copy_from_slice(&0b11u16.to_le_bytes()); // legacy + 8042
+        b[112..116].copy_from_slice(&((1u32 << 10) | (1 << 20)).to_le_bytes());
+        // Reset GAS at 116: system I/O port 0xCF9, byte access.
+        b[116] = 1;
+        b[117] = 8;
+        b[119] = 1;
+        b[120..128].copy_from_slice(&0xCF9u64.to_le_bytes());
+        b[128] = 0x0E;
+        // X_DSDT at 140 supersedes the 32-bit DSDT.
+        b[140..148].copy_from_slice(&0x1_0000_2000u64.to_le_bytes());
+        fix_checksum(&mut b[..len]);
+        b
+    }
+
+    #[test]
+    fn parses_fadt_full_and_short() {
+        let b = make_fadt(276);
+        let f = parse_fadt(&b[..276]).unwrap();
+        assert_eq!(f.dsdt_addr, 0x1_0000_2000);
+        assert_eq!(f.facs_addr, Some(0xF_1000));
+        assert_eq!(f.sci_int, 9);
+        assert!(f.hw_reduced() && f.reset_supported() && f.has_8042());
+        let (gas, value) = f.reset.unwrap();
+        assert!(gas.is_system_io() && gas.address == 0xCF9 && value == 0x0E);
+        assert_eq!(f.pm_tmr.unwrap().address, 0x408);
+        // ACPI 1.0-length table: no reset/X_ fields are invented.
+        let b = make_fadt(116);
+        let f = parse_fadt(&b[..116]).unwrap();
+        assert_eq!(f.dsdt_addr, 0xF_2000);
+        assert_eq!(f.reset, None);
+    }
+
+    #[test]
+    fn fadt_hostile_tables_rejected() {
+        let mut b = make_fadt(276);
+        b[40..44].copy_from_slice(&0u32.to_le_bytes());
+        b[140..148].copy_from_slice(&0u64.to_le_bytes());
+        fix_checksum(&mut b);
+        assert!(parse_fadt(&b).is_err()); // no DSDT anywhere
+        let b = make_fadt(100);
+        assert_eq!(parse_fadt(&b[..100]), Err(AcpiError::BadLength));
+        // Reset flag clear: reset fields present but not valid.
+        let mut b = make_fadt(276);
+        b[112..116].copy_from_slice(&0u32.to_le_bytes());
+        fix_checksum(&mut b);
+        assert_eq!(parse_fadt(&b).unwrap().reset, None);
+    }
+
+    fn make_hpet() -> [u8; 56] {
+        let mut b = [0u8; 56];
+        b[0..4].copy_from_slice(b"HPET");
+        b[4..8].copy_from_slice(&56u32.to_le_bytes());
+        b[8] = 1;
+        b[10..16].copy_from_slice(b"CRABBY");
+        // rev 1, 3 timers (field 2), 64-bit counter, legacy repl.,
+        // vendor 0x8086.
+        let block_id: u32 = 1 | (2 << 8) | (1 << 13) | (1 << 15) | (0x8086 << 16);
+        b[36..40].copy_from_slice(&block_id.to_le_bytes());
+        b[40] = 0; // system memory
+        b[44..52].copy_from_slice(&0xFED0_0000u64.to_le_bytes());
+        b[53..55].copy_from_slice(&0x80u16.to_le_bytes());
+        fix_checksum(&mut b);
+        b
+    }
+
+    #[test]
+    fn parses_hpet_and_capabilities() {
+        let h = parse_hpet(&make_hpet()).unwrap();
+        assert_eq!(h.comparator_count, 3);
+        assert!(h.counter_size_64 && h.legacy_replacement);
+        assert_eq!(h.base.address, 0xFED0_0000);
+        // ~14.318 MHz HPET: period 69,841,279 fs = 69.84 ns,
+        // under the 100 ns spec cap.
+        let reg: u64 = 1 | (2 << 8) | (1 << 13) | (0x8086u64 << 16) | (69_841_279u64 << 32);
+        let cap = parse_hpet_capabilities(reg).unwrap();
+        assert_eq!(cap.timer_count, 3);
+        assert_eq!(cap.frequency_hz(), 14_318_179); // floor
+        assert_eq!(cap.ticks_for_ns(1_000_000), Some(14_318));
+        let fast = HpetCapabilities {
+            period_fs: 1,
+            ..cap
+        };
+        assert_eq!(fast.ticks_for_ns(u64::MAX), None);
+        assert_eq!(parse_hpet_capabilities(0), None);
+        assert_eq!(parse_hpet_capabilities(1 | (0x05F5_E101u64 << 32)), None);
+    }
+
+    #[test]
+    fn hpet_hostile_tables_rejected() {
+        let mut b = make_hpet();
+        b[40] = 1; // I/O space base: not MMIO
+        fix_checksum(&mut b);
+        assert!(parse_hpet(&b).is_err());
+        let mut b = make_hpet();
+        b[44..52].copy_from_slice(&0u64.to_le_bytes());
+        fix_checksum(&mut b);
+        assert!(parse_hpet(&b).is_err());
+        let mut b = make_hpet();
+        b[36] = 0; // rev 0
+        fix_checksum(&mut b);
+        assert!(parse_hpet(&b).is_err());
+    }
+
+    #[test]
+    fn gas_decode_bounds() {
+        assert!(decode_gas(&[0, 64, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0]).is_some());
+        assert!(decode_gas(&[0, 8, 60, 1, 0, 0, 0, 0, 0, 0, 0, 0]).is_none());
+        assert!(decode_gas(&[0, 8, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0]).is_none());
+        assert!(decode_gas(&[0u8; 11]).is_none());
+    }
+
+    #[test]
+    fn xsdt_entry_verifies_checksum_and_filters_zero() {
+        let mut b = [0u8; 52];
+        b[0..4].copy_from_slice(b"XSDT");
+        b[4..8].copy_from_slice(&52u32.to_le_bytes());
+        b[10..16].copy_from_slice(b"CRABBY");
+        // Entry 0 zero, entry 1 misaligned: both filtered.
+        b[44..52].copy_from_slice(&0x1111_0001u64.to_le_bytes());
+        fix_checksum(&mut b);
+        assert_eq!(xsdt_entry(&b, 0), None);
+        assert_eq!(xsdt_entry(&b, 1), None);
+        b[44] ^= 0xFF; // break checksum
+        assert_eq!(xsdt_entry(&b, 1), None);
+        // Partial trailing entry: malformed, count 0.
+        let mut b = [0u8; 47];
+        b[0..4].copy_from_slice(b"XSDT");
+        b[4..8].copy_from_slice(&47u32.to_le_bytes());
+        fix_checksum(&mut b);
+        let h = parse_sdt(&b).unwrap();
+        assert_eq!(xsdt_entry_count(&h), 0);
+        assert_eq!(xsdt_entry(&b, 0), None);
+    }
+
+    #[test]
+    fn rsdt_entries_parse() {
+        let mut b = [0u8; 44];
+        b[0..4].copy_from_slice(b"RSDT");
+        b[4..8].copy_from_slice(&44u32.to_le_bytes());
+        b[10..16].copy_from_slice(b"CRABBY");
+        b[36..40].copy_from_slice(&0xF_0000u32.to_le_bytes());
+        b[40..44].copy_from_slice(&0xF_1000u32.to_le_bytes());
+        fix_checksum(&mut b);
+        let h = parse_sdt(&b).unwrap();
+        assert_eq!(rsdt_entry_count(&h), 2);
+        assert_eq!(rsdt_entry(&b, 1), Some(0xF_1000));
+        assert_eq!(rsdt_entry(&b, 2), None);
+    }
+
+    #[test]
+    fn mcfg_partial_tail_and_truncated_overlap() {
+        // Length with a partial third entry: malformed.
+        let mut b = [0u8; 44 + 16 + 8];
+        b[0..4].copy_from_slice(b"MCFG");
+        b[4..8].copy_from_slice(&((44 + 16 + 8) as u32).to_le_bytes());
+        b[10..16].copy_from_slice(b"CRABBY");
+        fix_checksum(&mut b);
+        let mut out = [McfgEntry {
+            base: 0,
+            segment: 0,
+            start_bus: 0,
+            end_bus: 0,
+        }; 4];
+        assert_eq!(parse_mcfg(&b, &mut out), Err(AcpiError::BadLength));
+        // Capacity 1: entry 2 overlaps truncated entry 1, so it
+        // is bogus, not "valid but truncated".
+        let mut b = [0u8; 44 + 48];
+        b[0..4].copy_from_slice(b"MCFG");
+        b[4..8].copy_from_slice(&92u32.to_le_bytes());
+        b[10..16].copy_from_slice(b"CRABBY");
+        for (i, base) in [0xA000_0000u64, 0xB000_0000, 0xB000_0000]
+            .iter()
+            .enumerate()
+        {
+            let off = 44 + i * 16;
+            b[off..off + 8].copy_from_slice(&base.to_le_bytes());
+            b[off + 8..off + 10].copy_from_slice(&(i as u16).to_le_bytes());
+            b[off + 11] = 15;
+        }
+        fix_checksum(&mut b);
+        let mut out = [McfgEntry {
+            base: 0,
+            segment: 0,
+            start_bus: 0,
+            end_bus: 0,
+        }; 1];
+        assert_eq!(parse_mcfg(&b, &mut out), Ok((1, 1)));
+    }
+
+    #[test]
+    fn rsdp_revision_one_rejected() {
+        let mut b = [0u8; 36];
+        b[0..8].copy_from_slice(b"RSD PTR ");
+        b[9..15].copy_from_slice(b"CRABBY");
+        b[15] = 1;
+        b[16..20].copy_from_slice(&0xF_0000u32.to_le_bytes());
+        let s: u8 = b[0..20].iter().fold(0u8, |a, &x| a.wrapping_add(x));
+        b[8] = 0u8.wrapping_sub(s);
+        assert!(parse_rsdp(&b).is_err());
     }
 }

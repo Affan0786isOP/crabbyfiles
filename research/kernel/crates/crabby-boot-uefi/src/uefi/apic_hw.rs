@@ -277,7 +277,7 @@ pub fn init_ioapic(madt: &MadtInfo, dest_lapic_id: u32) -> Option<IoApicSetup> {
     if dest_lapic_id > 0xFF {
         return None;
     }
-    let (gsi, polarity, trigger) = madt.gsi_for_isa_irq(1);
+    let (gsi, polarity, trigger) = madt.gsi_for_isa_irq(1)?;
     let ioapic = madt.ioapic_for_gsi(gsi)?;
     let pin = gsi.checked_sub(ioapic.gsi_base)?;
     unsafe {

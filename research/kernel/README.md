@@ -78,7 +78,7 @@ probe decode against a synthetic config space, the boundary-tag
 heap allocator, scheduler policy (RR/priority/aging/sleep/
 preemption contract), ELF64 parsing + load planning, syscall
 dispatch + user-pointer validation, and TSS field offsets.
-**209 unit tests, all passing** (`cargo test` in this directory;
+**232 unit tests, all passing** (`cargo test` in this directory;
 count re-verified 2026-12-19 — it drifts as core models land, so
 trust `cargo test` over this number).
 
@@ -124,6 +124,31 @@ honestly; TSS descriptor limits never claim past the TSS,
 handlerless IDT gates encode as missing, and null/non-canonical
 TSS stack tops are refused; `align_up` hostile alignments and a
 zero-capacity ring log no longer panic or under-report drops.
+
+Single-pass completion round (2026-12-19, host evidence only;
+no new QEMU, UEFI-target, or real-hardware claim) closed the
+remaining offline-completable core surface: ACPI GAS decoder,
+FADT ("FACP") and HPET table/capabilities parsing, RSDT entry
+API, MSI/MSI-X capability decode + LAPIC message encode,
+NVMe CC decode and queue/page-size helpers, x2APIC MSR and
+IOAPIC version/pin helpers — all host-tested models, **none
+wired into the boot path yet** (no MSI is enabled, no FADT/HPET
+register is touched; that needs the IOMMU/UC-MMIO rungs and a
+fresh QEMU boot). The same round fixed audit findings across
+the core: enumeration counts dropped bridge subtrees, header
+anomalies, BAR overlaps, and restore mismatches instead of
+reporting a false-complete inventory; capability walks report
+truncation/breakage; MADT cross-entry aliasing (LAPIC/IOAPIC
+page, overlapping GSI ranges, ownerless overrides, empty CPU
+inventory, duplicate UIDs, truncated known entries) is
+rejected and x2APIC processors are inventoried explicitly;
+probe-only drivers bind with their stage in the result and
+tied drivers report Ambiguous instead of first-registered
+wins; directory capabilities scope file/image names to their
+directory; address encoders refuse aliasing inputs instead of
+masking them. Boot-shell callers were updated for the changed
+core APIs, but the shell itself still needs a UEFI-target
+build + QEMU smoke to be called boot-verified.
 
 The hardware-touching shell (`crates/crabby-boot-uefi`) contains
 hand-written raw UEFI structs and the only `unsafe` in the
@@ -194,7 +219,9 @@ a regression test. Real hardware remains untested.
 | Memory-map sanitize + bump frame allocator | Implemented, host-tested |
 | Buddy frame allocator + reclaim policy | Implemented in core, host-tested; **not yet wired into boot path** (bump allocator still runs at boot) — see `docs/FRAME_ALLOC.md` |
 | ACPI RSDP discovery + MADT walk | Implemented in boot path (RSDP → XSDT/RSDT → MADT, checksum-verified; defaults + log if absent) |
-| ACPI table parsing (RSDP/XSDT/MADT/MCFG, checksums) | Implemented in core, host-tested, wired to real tables |
+| ACPI table parsing (RSDP/XSDT/RSDT/MADT/MCFG, checksums) | Implemented in core, host-tested, wired to real tables |
+| ACPI FADT/HPET + GAS parsing | Implemented in core, host-tested; **not yet wired into boot path** |
+| MSI/MSI-X decode + message encode | Implemented in core, host-tested; **not enabled on any device** (needs IOMMU/remapping + QEMU evidence) |
 | PCI decode (IDs, BARs, match rules) | Implemented in core, host-tested |
 | PCI enumeration (ECAM + CF8/CFC) | Implemented + QEMU-verified (bridge recursion, multi-function, BAR sizing/restore, capability walk) |
 | Driver registry (match + capability policy) | Implemented; enumerated devices bound under probe policy (DMA drivers Denied until IOMMU; design-only matches report `DesignOnly`, never Bound) |
@@ -242,7 +269,7 @@ decision point, not a silent drift.
 
 ```sh
 cd research/kernel
-cargo test                                   # 181 host tests
+cargo test                                   # host tests (count above)
 ./scripts/test-scripts.sh                    # offline script/verdict tests (stubbed QEMU; boots nothing)
 rustup target add x86_64-unknown-uefi        # one-time
 cargo build --release -p crabby-boot-uefi --target x86_64-unknown-uefi
@@ -276,7 +303,7 @@ so `cargo test` for the whole research workspace works anywhere.
    Remaining: MSI/MSI-X, UC MMIO mapping under our page tables,
    IOMMU (VT-d/AMD-Vi) policy grant, then first *operating*
    drivers (virtio-blk/net, NVMe admin+IO queues).
-3. **ACPI depth**: FADT in the boot path (MADT/MCFG done); AML
+3. **ACPI depth**: FADT/HPET parsing done in core; wiring FADT into the boot path remains; AML
    interpreter decision (port an existing one vs. write) is a
    major fork — see `docs/DRIVERS.md`.
 4. ~~**Heap + kernel threads/scheduler subsets**~~ and

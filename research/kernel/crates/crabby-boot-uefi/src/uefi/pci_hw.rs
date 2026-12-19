@@ -27,12 +27,12 @@ use core::fmt::Write as _;
 
 use crabby_kernel_core::acpi::{parse_mcfg, McfgEntry};
 use crabby_kernel_core::driver::{
-    builtin, BindingState, Bus, Capabilities, DeviceDescriptor, Registry,
+    builtin, BindingState, Bus, Capabilities, DeviceDescriptor, DriverStage, Registry,
 };
 use crabby_kernel_core::pci::{
-    bar_window, cap_id, command, decode_virtio_cap, enumerate, parse_nvme_cap, parse_nvme_csts,
-    parse_nvme_vs, virtio_cfg, virtio_kind, walk_capabilities, Capability, ConfigSpace, PciAddress,
-    PciDevice, VirtioKind, VirtioProbe,
+    bar_window, cap_id, command, decode_virtio_cap, enumerate, parse_nvme_cap, parse_nvme_cc,
+    parse_nvme_csts, parse_nvme_vs, virtio_cfg, virtio_kind, walk_capabilities, Capability,
+    ConfigSpace, PciAddress, PciDevice, VirtioKind, VirtioProbe,
 };
 
 use super::apic_hw;
@@ -68,7 +68,7 @@ impl HwConfig {
                     addr.device,
                     addr.function,
                 );
-                Some(e.base + rel.ecam_offset(offset))
+                rel.ecam_offset(offset).map(|o| e.base + o)
             } else {
                 None
             }
@@ -81,11 +81,11 @@ impl ConfigSpace for HwConfig {
         if let Some(mmio) = self.ecam_addr(addr, offset) {
             return unsafe { core::ptr::read_volatile(mmio as *const u32) };
         }
-        if addr.segment != 0 || offset >= 256 {
+        let Some(cf8) = addr.cf8_value(offset) else {
             return 0xFFFF_FFFF;
-        }
+        };
         unsafe {
-            outl(CF8, addr.cf8_value(offset));
+            outl(CF8, cf8);
             inl(CFC)
         }
     }
@@ -95,11 +95,11 @@ impl ConfigSpace for HwConfig {
             unsafe { core::ptr::write_volatile(mmio as *mut u32, value) };
             return;
         }
-        if addr.segment != 0 || offset >= 256 {
+        let Some(cf8) = addr.cf8_value(offset) else {
             return;
-        }
+        };
         unsafe {
-            outl(CF8, addr.cf8_value(offset));
+            outl(CF8, cf8);
             outl(CFC, value);
         }
     }
@@ -136,6 +136,8 @@ pub struct PciSummary {
     pub buses: usize,
     pub ecam_windows: usize,
     pub bound: usize,
+    pub probe_only: usize,
+    pub ambiguous: usize,
     pub denied: usize,
     pub unmatched: usize,
     pub design_only: usize,
@@ -175,7 +177,14 @@ fn ensure_memory_decode(cfg: &mut HwConfig, dev: &PciDevice) -> bool {
 fn probe_virtio(cfg: &mut HwConfig, dev: &PciDevice, serial: &mut Serial) -> Option<VirtioProbe> {
     let kind = virtio_kind(&dev.id)?;
     let mut caps = [Capability { id: 0, offset: 0 }; 24];
-    let cap_count = walk_capabilities(cfg, dev.address, dev.cap_ptr, &mut caps);
+    let (cap_count, caps_incomplete) = walk_capabilities(cfg, dev.address, dev.cap_ptr, &mut caps);
+    if caps_incomplete {
+        let _ = writeln!(
+            serial,
+            "virtio probe: capability list truncated/broken after {} caps",
+            cap_count
+        );
+    }
     let mut common = None;
     let mut notify_multiplier = 0u32;
     let mut notify_seen = false;
@@ -312,7 +321,8 @@ fn probe_nvme(
     let cap_raw = (read32(nvme_reg::CAP) as u64) | ((read32(nvme_reg::CAP + 4) as u64) << 32);
     let cap = parse_nvme_cap(cap_raw);
     let vs = parse_nvme_vs(read32(nvme_reg::VS));
-    let cc = read32(nvme_reg::CC);
+    let cc_raw = read32(nvme_reg::CC);
+    let cc = parse_nvme_cc(cc_raw);
     let csts = parse_nvme_csts(read32(nvme_reg::CSTS));
     let _ = writeln!(
         serial,
@@ -320,7 +330,7 @@ fn probe_nvme(
         dev.address.segment, dev.address.bus, dev.address.device, dev.address.function,
         bar_idx, bar.base, bar.size, cap_raw, cap.mqes, cap.contiguous_queues_required,
         cap.dstrd, cap.doorbell_stride(), cap.css, cap.min_page_size(),
-        4096u64 << cap.mps_max, vs.major, vs.minor, vs.tertiary, cc, cc & 1,
+        cap.max_page_size(), vs.major, vs.minor, vs.tertiary, cc_raw, cc.enabled as u8,
         csts.ready, csts.fatal,
         if enabled { " (mem decode enabled by probe)" } else { "" }
     );
@@ -330,7 +340,12 @@ fn probe_nvme(
     summary.nvme_ready = csts.ready;
     // A real controller reports a sane version and queue depth;
     // all-ones/all-zero reads mean the BAR did not decode.
-    vs.major >= 1 && cap.mqes > 0 && cap_raw != u64::MAX
+    vs.is_present()
+        && vs.major >= 1
+        && cap.max_queue_entries() > 1
+        && cap.mps_coherent()
+        && !csts.shutdown_reserved()
+        && cap_raw != u64::MAX
 }
 
 /// Enumerate PCI, register devices with the driver registry under
@@ -369,8 +384,10 @@ pub fn enumerate_and_probe(rsdp_addr: u64, serial: &mut Serial) -> PciSummary {
     };
     let _ = writeln!(
         serial,
-        "pci: {} devices on {} buses ({} bridges, {} truncated)",
-        stats.devices, stats.buses_scanned, stats.bridges, stats.truncated
+        "pci: {} devices on {} buses ({} bridges, {} truncated, {} buses dropped, {} header anomalies, {} BAR overlaps, {} restore mismatches)",
+        stats.devices, stats.buses_scanned, stats.bridges, stats.truncated,
+        stats.buses_dropped, stats.header_anomalies, stats.bar_overlaps,
+        stats.restore_mismatches
     );
 
     // Registry binding under probe policy: MMIO + port I/O only.
@@ -394,9 +411,19 @@ pub fn enumerate_and_probe(rsdp_addr: u64, serial: &mut Serial) -> PciSummary {
             .ok();
         let binding = idx.map(|i| registry.bind(i, policy));
         let binding_text = match binding {
-            Some(BindingState::Bound { driver, .. }) => {
-                summary.bound += 1;
+            Some(BindingState::Bound { driver, stage, .. }) => {
+                // Probe-only is not operating support: count it
+                // separately from bound prototype drivers.
+                if stage == DriverStage::ProbeOnly {
+                    summary.probe_only += 1;
+                } else {
+                    summary.bound += 1;
+                }
                 registry.driver(driver).map(|d| d.name).unwrap_or("?")
+            }
+            Some(BindingState::Ambiguous { .. }) => {
+                summary.ambiguous += 1;
+                "-"
             }
             Some(BindingState::Denied { driver, .. }) => {
                 summary.denied += 1;
@@ -412,7 +439,12 @@ pub fn enumerate_and_probe(rsdp_addr: u64, serial: &mut Serial) -> PciSummary {
             }
         };
         let binding_kind = match binding {
+            Some(BindingState::Bound {
+                stage: DriverStage::ProbeOnly,
+                ..
+            }) => "probe-only(not operating)",
             Some(BindingState::Bound { .. }) => "bound",
+            Some(BindingState::Ambiguous { .. }) => "ambiguous(tied drivers)",
             Some(BindingState::Denied { .. }) => "denied(no DMA/IRQ policy)",
             Some(BindingState::DesignOnly { .. }) => "design-only(not bound)",
             _ => "unmatched",
@@ -448,8 +480,9 @@ pub fn enumerate_and_probe(rsdp_addr: u64, serial: &mut Serial) -> PciSummary {
     }
     let _ = writeln!(
         serial,
-        "pci registry: bound={} denied={} design_only={} unmatched={} (probe policy MMIO|PORT_IO)",
-        summary.bound, summary.denied, summary.design_only, summary.unmatched
+        "pci registry: bound={} probe_only={} ambiguous={} denied={} design_only={} unmatched={} (probe policy MMIO|PORT_IO)",
+        summary.bound, summary.probe_only, summary.ambiguous, summary.denied,
+        summary.design_only, summary.unmatched
     );
     summary
 }

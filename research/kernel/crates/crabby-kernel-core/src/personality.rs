@@ -996,6 +996,13 @@ struct Object {
     size: u64,
     exit_code: Option<i32>,
     owner_pid: u32,
+    /// Directory object this file lives in. Files created via
+    /// Open are scoped to the directory capability used: a
+    /// capability for directory B cannot name, open, or collide
+    /// with a file created in directory A. `None` is the
+    /// kernel-registered root namespace (pre-existing objects
+    /// the kernel itself placed, e.g. shared files/images).
+    parent: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1158,6 +1165,7 @@ impl PersonalityKernel {
             size: 0,
             exit_code: None,
             owner_pid: binding.pid,
+            parent: None,
         })?;
         Ok(KernelObjectId(id))
     }
@@ -1197,6 +1205,35 @@ impl PersonalityKernel {
             size: 0,
             exit_code: None,
             owner_pid: 0,
+            parent: None,
+        })?;
+        Ok(KernelObjectId(id))
+    }
+
+    /// Register a pre-existing object inside a directory, so
+    /// only a capability for that directory can name it.
+    pub fn register_object_in(
+        &mut self,
+        directory: KernelObjectId,
+        kind: ObjectKind,
+        name: Option<NormalizedName>,
+        owner: Personality,
+        shared: bool,
+    ) -> Result<KernelObjectId, KernelError> {
+        let dir = self.object(directory.0).ok_or(KernelError::NotFound)?;
+        if dir.kind != ObjectKind::Directory {
+            return Err(KernelError::WrongKind);
+        }
+        let id = self.alloc_object(Object {
+            id: 0,
+            kind,
+            name,
+            owner,
+            shared,
+            size: 0,
+            exit_code: None,
+            owner_pid: 0,
+            parent: Some(directory.0),
         })?;
         Ok(KernelObjectId(id))
     }
@@ -1734,7 +1771,10 @@ impl PersonalityKernel {
                     .objects
                     .iter()
                     .flatten()
-                    .find(|o| o.name == Some(name))
+                    .find(|o| {
+                        o.name == Some(name)
+                            && (o.parent == Some(grant.object) || o.parent.is_none())
+                    })
                     .map(|o| o.id);
                 let (object_id, mut undo) = match existing {
                     Some(id) => {
@@ -1774,6 +1814,7 @@ impl PersonalityKernel {
                             size: 0,
                             exit_code: None,
                             owner_pid: binding.pid,
+                            parent: Some(grant.object),
                         })?;
                         let undo = self.record_undo(binding, Inverse::RemoveCreated { object: id });
                         (id, undo)
@@ -1863,7 +1904,10 @@ impl PersonalityKernel {
                     .objects
                     .iter()
                     .flatten()
-                    .find(|o| o.name == Some(image))
+                    .find(|o| {
+                        o.name == Some(image)
+                            && (o.parent == Some(grant.object) || o.parent.is_none())
+                    })
                     .map(|o| o.id)
                     .ok_or(KernelError::NotFound)?;
                 let img = self.object(image_id).unwrap();
@@ -1925,6 +1969,7 @@ impl PersonalityKernel {
                     size: 0,
                     exit_code: None,
                     owner_pid: child_pid,
+                    parent: None,
                 })?;
                 let undo =
                     self.record_undo(binding, Inverse::TerminateSpawned { object: object_id });
@@ -3176,5 +3221,89 @@ mod hostile_round3_tests {
         // Latest undo works; the evicted oldest is a forgery now.
         assert!(kernel.undo(LINUX, last_undo.unwrap(), &mut sink).is_ok());
         assert!(kernel.undo(LINUX, first_undo.unwrap(), &mut sink).is_err());
+    }
+}
+
+#[cfg(test)]
+mod directory_scope_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Sink;
+    impl AuditSink for Sink {
+        fn record(&mut self, _record: &AuditRecord) {}
+    }
+
+    #[test]
+    fn directory_capabilities_scope_names() {
+        let linux = ProcessBinding::new(10, Personality::Linux);
+        let mut kernel = PersonalityKernel::new(0xABCD);
+        kernel.register_process(linux).unwrap();
+        let rights = Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::CREATE.0 | Rights::SPAWN.0);
+        let dir_a = kernel
+            .register_object(ObjectKind::Directory, None, Personality::Linux, false)
+            .unwrap();
+        let dir_b = kernel
+            .register_object(ObjectKind::Directory, None, Personality::Linux, false)
+            .unwrap();
+        let cap_a = kernel.mint_capability(linux, dir_a, rights).unwrap();
+        let cap_b = kernel.mint_capability(linux, dir_b, rights).unwrap();
+        let name = normalize_posix_path(b"notes.txt").unwrap();
+        let create = CommonRequest::Open {
+            name,
+            access: AccessMode::ReadWrite,
+            create: true,
+            create_exclusive: true,
+            truncate: false,
+        };
+        let mut sink = Sink;
+        let out_a = kernel
+            .dispatch(linux, Some(cap_a), create, &mut sink)
+            .unwrap();
+        // Directory B cannot see A's file: open without create
+        // is NotFound, and exclusive create makes a distinct file.
+        let open = CommonRequest::Open {
+            name,
+            access: AccessMode::Read,
+            create: false,
+            create_exclusive: false,
+            truncate: false,
+        };
+        assert_eq!(
+            kernel.dispatch(linux, Some(cap_b), open, &mut sink).err(),
+            Some(KernelError::NotFound)
+        );
+        let out_b = kernel
+            .dispatch(linux, Some(cap_b), create, &mut sink)
+            .unwrap();
+        assert_ne!(
+            out_a.capability.unwrap().object,
+            out_b.capability.unwrap().object
+        );
+        // Spawn is scoped the same way.
+        let spawn = CommonRequest::Spawn { image: name };
+        assert!(kernel
+            .dispatch(linux, Some(cap_a), spawn, &mut sink)
+            .is_ok());
+        // A kernel-registered file inside B is invisible from A
+        // under a fresh name.
+        let img = normalize_posix_path(b"tool").unwrap();
+        kernel
+            .register_object_in(
+                dir_b,
+                ObjectKind::File,
+                Some(img),
+                Personality::Linux,
+                false,
+            )
+            .unwrap();
+        let spawn = CommonRequest::Spawn { image: img };
+        assert_eq!(
+            kernel.dispatch(linux, Some(cap_a), spawn, &mut sink).err(),
+            Some(KernelError::NotFound)
+        );
+        assert!(kernel
+            .dispatch(linux, Some(cap_b), spawn, &mut sink)
+            .is_ok());
     }
 }
