@@ -2077,3 +2077,17 @@ app, the testing still owed before the app can be called done.
       appearing in the other), per-volume .Trash-<uid> on a
       real removable mount, Windows/macOS bin listing proof
       on real hardware (parsers are fixture-proven only)
+
+## Explorer archive worker + details columns (2026-12-18, chief lane 1)
+- [x] Offline unit/e2e tests: core extract-progress cancel
+      (ZIP/TAR/7z/single-file), detail-columns model, app
+      worker compress/extract + password retry + columns
+      menu/drag/persist; Light/Dark/Glass renders
+      (`archive-job`, `details-columns`) visually verified
+- [ ] Real-Windows/macOS proof: archive progress dialog and
+      column drag-resize under real pointer input, high-DPI
+      header geometry, RTL column mirroring on a real RTL
+      locale session
+- [ ] Very-large-archive cancel latency on real hardware
+      (single huge entry / solid 7z folder / LZMA finalize
+      are entry-boundary cancellable only, by design)

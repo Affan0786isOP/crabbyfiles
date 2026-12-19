@@ -1821,3 +1821,17 @@ nothing here claims real-Windows/Mac proof.
 7. Real-hardware verification debt across all apps: Windows
    and Mac runs, high-DPI, and real FTP/CalDAV/IMAP servers.
    CI (Linux/Windows/macOS/Nix) is the current ceiling.
+
+## Closed 2026-12-18 (Explorer archive worker + details columns, chief lane 1)
+
+Archive compress/extract no longer run synchronously on the
+UI thread: owned worker jobs with progress/cancel for every
+format (core `ExtractProgress`, typed
+`ArchiveError::Cancelled { written }`), modal progress
+dialog, password-prompt retry through the worker, cancelled
+compress writes nothing, cancelled extract reports written
+files remaining. Details columns landed whole: choose/
+resize/fit/reset, per-folder persistence, Extension sort
+key, Rating/Tags display columns, a11y sort stops following
+visible columns. Remaining Explorer debt is real-hardware
+proof only (see TESTING_BACKLOG).

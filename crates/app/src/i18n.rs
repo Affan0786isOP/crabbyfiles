@@ -439,6 +439,94 @@ const STRINGS: &[(&str, [&str; 7])] = &[
         ],
     ),
     (
+        "col.extension",
+        ["Extension", "Extensión", "Extension", "Erweiterung", "Расширение", "拡張子", "الامتداد"],
+    ),
+    (
+        "col.rating",
+        ["Rating", "Valoración", "Note", "Bewertung", "Рейтинг", "評価", "التقييم"],
+    ),
+    (
+        "col.tags",
+        ["Tags", "Etiquetas", "Étiquettes", "Tags", "Теги", "タグ", "الوسوم"],
+    ),
+    (
+        "col.menu_title",
+        ["Columns", "Columnas", "Colonnes", "Spalten", "Столбцы", "列", "الأعمدة"],
+    ),
+    (
+        "col.fit",
+        [
+            "Size columns to fit",
+            "Ajustar columnas al contenido",
+            "Ajuster les colonnes au contenu",
+            "Spalten an Inhalt anpassen",
+            "Подогнать ширину столбцов",
+            "列幅を内容に合わせる",
+            "ملاءمة عرض الأعمدة للمحتوى",
+        ],
+    ),
+    (
+        "col.reset",
+        [
+            "Reset columns",
+            "Restablecer columnas",
+            "Réinitialiser les colonnes",
+            "Spalten zurücksetzen",
+            "Сбросить столбцы",
+            "列をリセット",
+            "إعادة تعيين الأعمدة",
+        ],
+    ),
+    (
+        "col.shown",
+        [
+            "{name} column shown",
+            "Columna {name} visible",
+            "Colonne {name} affichée",
+            "Spalte {name} eingeblendet",
+            "Столбец {name} показан",
+            "{name} 列を表示しました",
+            "ظهر عمود {name}",
+        ],
+    ),
+    (
+        "col.hidden",
+        [
+            "{name} column hidden",
+            "Columna {name} oculta",
+            "Colonne {name} masquée",
+            "Spalte {name} ausgeblendet",
+            "Столбец {name} скрыт",
+            "{name} 列を非表示にしました",
+            "اختفى عمود {name}",
+        ],
+    ),
+    (
+        "col.fit_done",
+        [
+            "Columns sized to fit",
+            "Columnas ajustadas al contenido",
+            "Colonnes ajustées au contenu",
+            "Spalten an Inhalt angepasst",
+            "Ширина столбцов подогнана",
+            "列幅を内容に合わせました",
+            "تمت ملاءمة عرض الأعمدة",
+        ],
+    ),
+    (
+        "col.reset_done",
+        [
+            "Columns reset",
+            "Columnas restablecidas",
+            "Colonnes réinitialisées",
+            "Spalten zurückgesetzt",
+            "Столбцы сброшены",
+            "列をリセットしました",
+            "أُعيد تعيين الأعمدة",
+        ],
+    ),
+    (
         "header.hidden",
         [
             "Hidden",

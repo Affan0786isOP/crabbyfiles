@@ -99,9 +99,59 @@ on the UI thread anymore.
   cancelled, worker failure); render scene `file-tools-running`;
   gallery shots `file-tools-running-*.png`.
 
+### Archive compress/extract worker wiring + details columns (chief/explorer-next6)
+The last synchronous Explorer surface is closed, and the list
+header gained real details columns.
+
+- Compress (ZIP/TAR.GZ/7Z) and every extract path (session
+  selected/all, extract-file, password retry) are owned
+  `ArchiveJob`s on a named worker thread (`crabby-archive`)
+  behind a modal progress dialog: bytes, percent, elapsed+ETA,
+  indeterminate sweeping segment while finalizing/unknown,
+  Esc/Cancel, input gating (keys/clicks/text/paste swallowed,
+  second operation refused), typed panic/dead-worker failure,
+  listing reload + selection on completion. The worker
+  machinery is shared with File Tools (`JobWorker`/`spawn_job`/
+  `draw_job_progress` in `explorer_depth.rs`); File Tools was
+  refactored onto it.
+- Core gained `ExtractProgress` + `ArchiveError::Cancelled
+  { written }` and progress variants for every extractor
+  (ZIP, TAR, TAR.GZ, 7z, RAR single/volume-set, ar/cpio/ISO
+  containers, single-file wrappers). Cancellation is checked
+  between entries; verify/decode and write passes each
+  contribute half the reported bytes. Cancelled compress
+  writes nothing (temp sibling + rename on success only, no
+  partial temp left); cancelled extract leaves written files
+  in place and reports the count — never success.
+- Password flow is typed end to end: the job reports
+  password-required before writing anything, the prompt is
+  shown with the destination fixed, submitting starts a fresh
+  job carrying the prompt, and a wrong password restores the
+  prompt with its attempt count. The password is scrubbed in
+  the worker after its one use.
+- Details columns (core `detail_columns`): Name/Type/Size/
+  Modified/Extension/Rating/Tags, right-click header
+  choose-columns menu (checked items, Name locked on),
+  separator drag-resize, size-to-fit, reset, per-folder
+  persistence in the folder-view sidecar (`columns = ...`,
+  old sidecars parse with defaults). Name flexes; header
+  labels, row cells, sort zones, separators, and a11y focus
+  rects/`sort:` action ids all read the one core span
+  geometry, RTL mirrored. Extension is a real sort key
+  (`SortKey::Extension`, serialized in sort specs);
+  Rating/Tags are display-only (sidecar data the entry sorter
+  cannot order by) and say so by having no sort affordance.
+- 18 new i18n keys × 7 full languages + 5 partial; render
+  scenes `archive-job` and `details-columns`; gallery shots
+  in `screenshots/file-explorer/explorer-depth/`.
+
 ## Honest limits
-- Archive compress/extract still run synchronously (separate
-  surface, `archive_ui.rs`); the File Tools dialog does not.
+- Opening an archive and opening one entry inside it still
+  decode synchronously; compress/extract do not. A single
+  huge entry, a solid 7z folder decode, and the final
+  compression pass cannot be interrupted mid-entry —
+  cancellation lands at the next entry boundary (the dialog
+  says so).
 - Secure erase cannot guarantee block erasure on SSD/CoW —
   stated in the dialog and every report.
 - Windows xattrs unsupported (see above); Finder-tag colors
@@ -120,5 +170,12 @@ on the UI thread anymore.
   plus progress math, job cancel semantics, and an end-to-end
   worker split through the dialog (running-state input gating,
   poll-to-done, parts on disk).
+- Archive/columns additions: core extract-progress cancel
+  (ZIP/TAR/7z/single-file), detail-columns model/geometry,
+  folder-view columns round-trip; app compress-cancel writes
+  nothing, extract-selected cancel counts, worker
+  compress/extract end-to-end with modal gating, password
+  prompt retry flow through the worker, columns
+  menu/drag/persist.
 - Headless renders verified visually in Light/Dark/Glass,
   including the `file-tools-running` progress state.

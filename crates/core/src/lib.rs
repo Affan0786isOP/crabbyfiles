@@ -138,6 +138,7 @@ pub mod bzip2;
 pub mod checksum;
 pub mod clipboard_formats;
 pub mod containers;
+pub mod detail_columns;
 pub mod drag_drop;
 pub mod dup_detect;
 pub mod dup_plan;
@@ -404,8 +405,8 @@ pub use trash_service::{
     scan_macos_trash, scan_recycle_bin, stats_of as trash_stats_of, trash_age_days,
     trash_payload_size, volume_trash_candidates, DirectorySize, MacTrashEntry, OrphanPurge,
     PruneCandidate, PrunePlan, PruneReason, RecycleBinEntry, RecycleInfo, RestorePolicy,
-    RetentionPolicy, TrashBatchReport, TrashEntry, TrashHealth, TrashSize, TrashSort,
-    TrashStats, TRASH_SIZE_MAX_ENTRIES,
+    RetentionPolicy, TrashBatchReport, TrashEntry, TrashHealth, TrashSize, TrashSort, TrashStats,
+    TRASH_SIZE_MAX_ENTRIES,
 };
 pub use watch::{
     native_backend, RecursiveWatch, WatchBackend, WatchError, WatchEvent, WatchKind, Watcher,

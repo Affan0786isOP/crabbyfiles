@@ -599,6 +599,20 @@ pub fn extract_tar(data: &[u8], dest: &Path) -> Result<Vec<PathBuf>> {
 /// skipped, never created (see module docs), so they are not
 /// stamped either.
 pub fn extract_tar_with_report(data: &[u8], dest: &Path) -> Result<ExtractionReport> {
+    extract_tar_progress_with_report(data, dest, &mut |_, _| true)
+}
+
+/// [`extract_tar_with_report`] with progress and cooperative
+/// cancellation between entries (see
+/// [`crate::archive::ExtractProgress`]). Sparse entries count
+/// their full logical size. Cancelling stops before the next
+/// entry; files already written remain and are counted in
+/// [`ArchiveError::Cancelled`].
+pub fn extract_tar_progress_with_report(
+    data: &[u8],
+    dest: &Path,
+    progress: crate::archive::ExtractProgress<'_>,
+) -> Result<ExtractionReport> {
     let entries = list_tar(data)?;
     // Pre-pass: unsafe names and the bomb budget (sparse entries are
     // ratio-checked against their stored chunk bytes, so a tiny
@@ -617,9 +631,15 @@ pub fn extract_tar_with_report(data: &[u8], dest: &Path) -> Result<ExtractionRep
             _ => {}
         }
     }
+    let total: u64 = entries
+        .iter()
+        .filter(|e| e.kind == TarKind::File)
+        .map(|e| e.size)
+        .sum();
     let dest = prepare_dest(dest)?;
     let mut written = Vec::new();
     let mut mtimes = MtimeRestorer::new();
+    let mut done: u64 = 0;
     for entry in &entries {
         match entry.kind {
             TarKind::Dir => {
@@ -627,6 +647,11 @@ pub fn extract_tar_with_report(data: &[u8], dest: &Path) -> Result<ExtractionRep
                 mtimes.dir(&path, Some(entry.mtime));
             }
             TarKind::File => {
+                if !progress(done, total) {
+                    return Err(ArchiveError::Cancelled {
+                        written: written.len(),
+                    });
+                }
                 let (path, mut file) = open_contained_file(&dest, &entry.name)?;
                 match &entry.sparse {
                     None => {
@@ -669,12 +694,14 @@ pub fn extract_tar_with_report(data: &[u8], dest: &Path) -> Result<ExtractionRep
                     }
                 }
                 written.push(path);
+                done += entry.size;
             }
             _ => {
                 // Links/devices/fifos: deliberately not created.
             }
         }
     }
+    let _ = progress(total, total);
     let (mtimes_restored, mtime_warnings) = mtimes.finish();
     Ok(ExtractionReport {
         written,
@@ -1103,6 +1130,18 @@ pub fn extract_tar_gz(data: &[u8], dest: &Path) -> Result<Vec<PathBuf>> {
 /// the tar entries' mtimes are restored.
 pub fn extract_tar_gz_with_report(data: &[u8], dest: &Path) -> Result<ExtractionReport> {
     extract_tar_with_report(&gunzip(data)?, dest)
+}
+
+/// [`extract_tar_gz_with_report`] with progress and
+/// cancellation (see [`extract_tar_progress_with_report`]);
+/// the gzip unwrap itself is one in-memory step before the
+/// first progress call.
+pub fn extract_tar_gz_progress_with_report(
+    data: &[u8],
+    dest: &Path,
+    progress: crate::archive::ExtractProgress<'_>,
+) -> Result<ExtractionReport> {
+    extract_tar_progress_with_report(&gunzip(data)?, dest, progress)
 }
 
 pub fn write_tar_gz_file(path: &Path, files: &[(&str, &[u8])]) -> Result<()> {

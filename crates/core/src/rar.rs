@@ -6922,13 +6922,26 @@ fn decode_all_in_session(
     volumes: &[&[u8]],
     entries: &[RarEntry],
     password: Option<&[u8]>,
+    progress: crate::archive::ExtractProgress<'_>,
 ) -> Result<Vec<Option<Vec<u8>>>> {
+    // Decode is the first of two passes (decode, then write);
+    // it contributes the first half of the reported bytes.
+    let total: u64 = entries
+        .iter()
+        .filter(|e| !e.is_dir && e.link_target.is_none())
+        .map(|e| e.size)
+        .sum();
     let mut decoded = Vec::with_capacity(entries.len());
+    let mut done: u64 = 0;
     for (index, entry) in entries.iter().enumerate() {
         if entry.is_dir || entry.link_target.is_some() {
             decoded.push(None);
         } else {
+            if !progress(done / 2, total) {
+                return Err(ArchiveError::Cancelled { written: 0 });
+            }
             decoded.push(Some(session.read(volumes, entries, index, password)?));
+            done += entry.size;
         }
     }
     Ok(decoded)
@@ -6941,7 +6954,8 @@ fn decode_all_in_session(
 fn extract_entries(
     entries: &[RarEntry],
     dest: &Path,
-    decode_all: &dyn Fn() -> Result<Vec<Option<Vec<u8>>>>,
+    decode_all: &mut dyn FnMut(crate::archive::ExtractProgress<'_>) -> Result<Vec<Option<Vec<u8>>>>,
+    progress: crate::archive::ExtractProgress<'_>,
 ) -> Result<ExtractionReport> {
     let mut budget = ExtractionBudget::default();
     for entry in entries {
@@ -6961,10 +6975,16 @@ fn extract_entries(
     // -per-entry quadratic behaviour. Decoded bytes are held
     // for the write pass; the budget above bounds their total
     // by the declared sizes.
-    let decoded = decode_all()?;
+    let decoded = decode_all(progress)?;
+    let total: u64 = entries
+        .iter()
+        .filter(|e| !e.is_dir && e.link_target.is_none())
+        .map(|e| e.size)
+        .sum();
     let dest = prepare_dest(dest)?;
     let mut written = Vec::new();
     let mut mtimes = MtimeRestorer::new();
+    let mut done: u64 = 0;
     for (entry, bytes) in entries.iter().zip(&decoded) {
         if entry.link_target.is_some() {
             continue;
@@ -6973,6 +6993,12 @@ fn extract_entries(
             let path = create_contained_dir(&dest, &entry.name)?;
             mtimes.dir(&path, entry.mtime_unix);
             continue;
+        }
+        // Write pass: second half of the reported bytes.
+        if !progress((total + done) / 2, total) {
+            return Err(ArchiveError::Cancelled {
+                written: written.len(),
+            });
         }
         let bytes = bytes.as_deref().unwrap_or(&[]);
         let path = write_contained_file(&dest, &entry.name, bytes)?;
@@ -6985,7 +7011,9 @@ fn extract_entries(
             let _ = fs::set_permissions(&path, fs::Permissions::from_mode(mode & 0o777));
         }
         written.push(path);
+        done += entry.size;
     }
+    let _ = progress(total, total);
     let (mtimes_restored, mtime_warnings) = mtimes.finish();
     Ok(ExtractionReport {
         written,
@@ -7027,10 +7055,37 @@ pub fn extract_rar_with_password_and_report(
     dest: &Path,
     password: Option<&[u8]>,
 ) -> Result<ExtractionReport> {
+    extract_rar_with_password_progress_and_report(data, dest, password, &mut |_, _| true)
+}
+
+/// [`extract_rar_with_password_and_report`] with progress and
+/// cooperative cancellation between entries (see
+/// [`crate::archive::ExtractProgress`]). The decode pass and
+/// the write pass each contribute half of the reported bytes;
+/// cancelling during decode leaves `dest` untouched, during
+/// the write pass the files already written remain and are
+/// counted in [`ArchiveError::Cancelled`].
+pub fn extract_rar_with_password_progress_and_report(
+    data: &[u8],
+    dest: &Path,
+    password: Option<&[u8]>,
+    progress: crate::archive::ExtractProgress<'_>,
+) -> Result<ExtractionReport> {
     let entries = parse_entries(data, password)?;
-    extract_entries(&entries, dest, &|| {
-        decode_all_in_session(&mut RarReadSession::default(), &[data], &entries, password)
-    })
+    extract_entries(
+        &entries,
+        dest,
+        &mut |progress| {
+            decode_all_in_session(
+                &mut RarReadSession::default(),
+                &[data],
+                &entries,
+                password,
+                progress,
+            )
+        },
+        progress,
+    )
 }
 
 /// Extract a complete RAR volume set (volume bytes in set order)
@@ -7065,10 +7120,33 @@ pub fn extract_rar_volumes_with_password_and_report(
     dest: &Path,
     password: Option<&[u8]>,
 ) -> Result<ExtractionReport> {
+    extract_rar_volumes_with_password_progress_and_report(volumes, dest, password, &mut |_, _| true)
+}
+
+/// [`extract_rar_volumes_with_password_and_report`] with
+/// progress and cancellation (see
+/// [`extract_rar_with_password_progress_and_report`]).
+pub fn extract_rar_volumes_with_password_progress_and_report(
+    volumes: &[&[u8]],
+    dest: &Path,
+    password: Option<&[u8]>,
+    progress: crate::archive::ExtractProgress<'_>,
+) -> Result<ExtractionReport> {
     let entries = list_rar_volumes_with_password(volumes, password)?;
-    extract_entries(&entries, dest, &|| {
-        decode_all_in_session(&mut RarReadSession::default(), volumes, &entries, password)
-    })
+    extract_entries(
+        &entries,
+        dest,
+        &mut |progress| {
+            decode_all_in_session(
+                &mut RarReadSession::default(),
+                volumes,
+                &entries,
+                password,
+                progress,
+            )
+        },
+        progress,
+    )
 }
 
 // ---------- volume naming & loading from disk ----------
@@ -7376,15 +7454,33 @@ impl RarVolumeSet {
         dest: &Path,
         password: Option<&[u8]>,
     ) -> Result<ExtractionReport> {
+        self.extract_with_password_progress_and_report(dest, password, &mut |_, _| true)
+    }
+
+    /// [`Self::extract_with_password_and_report`] with progress
+    /// and cancellation between entries (see
+    /// [`extract_rar_with_password_progress_and_report`]).
+    pub fn extract_with_password_progress_and_report(
+        &self,
+        dest: &Path,
+        password: Option<&[u8]>,
+        progress: crate::archive::ExtractProgress<'_>,
+    ) -> Result<ExtractionReport> {
         let volumes: Vec<&[u8]> = self.volumes.iter().map(|v| v.as_slice()).collect();
-        extract_entries(&self.entries, dest, &|| {
-            decode_all_in_session(
-                &mut self.session.borrow_mut(),
-                &volumes,
-                &self.entries,
-                password,
-            )
-        })
+        extract_entries(
+            &self.entries,
+            dest,
+            &mut |progress| {
+                decode_all_in_session(
+                    &mut self.session.borrow_mut(),
+                    &volumes,
+                    &self.entries,
+                    password,
+                    progress,
+                )
+            },
+            progress,
+        )
     }
 }
 
