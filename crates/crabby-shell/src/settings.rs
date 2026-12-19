@@ -4712,6 +4712,24 @@ pub fn xrandr_args(connector: &str, resolution: &str, orientation: &str) -> Opti
     ])
 }
 
+/// Whether `resolution` may be handed to xrandr for `monitor`:
+/// when the monitor advertises a mode list, only an advertised
+/// resolution is applied (an unadvertised stored value is kept
+/// stored, never forced — xrandr would reject it or, worse, a
+/// custom mode could drive the panel out of spec). An empty
+/// mode list means the probe learned nothing, so the validated
+/// resolution is attempted as before. Unparseable resolutions
+/// are never advertised.
+pub fn display_mode_advertised(monitor: &MonitorInfo, resolution: &str) -> bool {
+    if monitor.modes.is_empty() {
+        return Resolution::parse(resolution).is_some_and(|r| r.is_valid());
+    }
+    let Some(want) = Resolution::parse(resolution) else {
+        return false;
+    };
+    monitor.modes.iter().any(|m| m.resolution == want)
+}
+
 fn run_argv(argv: &[String]) -> bool {
     !argv.is_empty()
         && std::process::Command::new(&argv[0])
@@ -5043,8 +5061,13 @@ pub fn dynamic_backend_status(snap: &Snapshot, s: &Settings, id: &str, value: &s
                     .unwrap_or("no backend on this platform");
                 return format!(" (stored; {reason})");
             }
-            let connector = snap.monitors.first().map(|m| m.id.0.as_str()).unwrap_or("");
-            match xrandr_args(connector, value, &s.display_orientation) {
+            let Some(monitor) = snap.monitors.first() else {
+                return " (stored; no monitor detected)".into();
+            };
+            if !display_mode_advertised(monitor, value) {
+                return " (stored; not an advertised mode for this monitor)".into();
+            }
+            match xrandr_args(&monitor.id.0, value, &s.display_orientation) {
                 Some(argv) if run_argv(&argv) => " (applied via xrandr)".into(),
                 _ => " (stored; xrandr unavailable)".into(),
             }
@@ -5067,6 +5090,9 @@ pub fn apply_display_mode(snap: &Snapshot, s: &Settings) -> bool {
     } else {
         s.display_resolution.clone()
     };
+    if !display_mode_advertised(monitor, &resolution) {
+        return false;
+    }
     xrandr_args(&monitor.id.0, &resolution, &s.display_orientation)
         .map(|argv| run_argv(&argv))
         .unwrap_or(false)
@@ -6761,6 +6787,24 @@ mod tests {
             ]
         );
         assert!(xrandr_args("HDMI-A-1;evil", "1920x1080", "landscape").is_none());
+        // Advertised-mode gate: listed modes pass, unlisted or
+        // unparseable stored values never reach xrandr.
+        let monitor = &snap.monitors[0];
+        assert!(display_mode_advertised(monitor, "1920x1080"));
+        assert!(display_mode_advertised(monitor, "3840x2160"));
+        assert!(!display_mode_advertised(monitor, "800x600"));
+        assert!(!display_mode_advertised(monitor, "huge"));
+        // Unknown mode list (probe learned nothing): validated
+        // resolutions still attempt, invalid ones do not.
+        let mut unknown = monitor.clone();
+        unknown.modes.clear();
+        assert!(display_mode_advertised(&unknown, "800x600"));
+        assert!(!display_mode_advertised(&unknown, "12x9"));
+        // apply_display_mode refuses an unadvertised stored
+        // resolution without invoking xrandr.
+        let mut unadvertised = Settings::default();
+        unadvertised.display_resolution = "800x600".into();
+        assert!(!apply_display_mode(&snap, &unadvertised));
         assert!(confirmation_for("display.resolution", Action::Choice(0), &s, &snap).is_some());
         // Round-trip + corrupt fallback.
         let back = Settings::from_config(&Config::parse(&s.to_config().serialize()).unwrap());

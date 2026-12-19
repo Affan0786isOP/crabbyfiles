@@ -294,7 +294,7 @@ fn suite_actions_and_registry_listing() {
         .unwrap();
     let list = actions.get("actions").unwrap().as_arr().unwrap();
     // bus.actions is granted-actions-only discovery: the full
-    // 691-action catalog stays host-side (registry.descriptors;
+    // 739-action catalog stays host-side (registry.descriptors;
     // +4 Viewer Leap-2 verbs health/search_images/read_metadata/
     // analyze_image (read_color_profile was already counted,
     // now bus-reachable), +4 PDF Leap-2 verbs properties/list_links/follow_link/
@@ -335,11 +335,11 @@ fn suite_actions_and_registry_listing() {
     // since the 631 pin, dispatch now wired) = 645,
     // +18 Leap-14/Paint verbs (p1 x9 + shell/search x5
     // auto-counted since the 645 pin, dispatch now wired;
-    // files/office/paint x4 new) = 691), and
+    // files/office/paint x4 new) = 739), and
     // ungranted/sensitive/unavailable verbs are not disclosed
     // to this caller.
-    assert_eq!(reg.descriptors().len(), 691);
-    assert!(list.len() < 691);
+    assert_eq!(reg.descriptors().len(), 739);
+    assert!(list.len() < 739);
     assert!(list
         .iter()
         .all(|a| a.get("allowed").and_then(Json::as_bool) == Some(true)));
@@ -363,7 +363,7 @@ fn suite_actions_and_registry_listing() {
     assert!(list
         .iter()
         .all(|a| a.get("available").and_then(Json::as_bool) == Some(true)));
-    // Host-side catalog (691): auth/login/lock control verbs
+    // Host-side catalog (739): auth/login/lock control verbs
     // are unavailable honest stubs; status verbs are sensitive
     // and excluded from `readonly`.
     for (desc, allowed, _) in reg.descriptors() {
@@ -929,5 +929,58 @@ fn files_checksum_create_verify_dispatch_and_gates() {
     )
     .unwrap();
     assert!(!root.join("SHA256SUMS").exists());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn files_cleanup_plan_dispatch_excludes_sensitive_and_trashes_nothing() {
+    let base = temp_workspace("cleanup-plan");
+    let root = base.join("workspace");
+    std::fs::write(root.join("keep.tmp"), vec![b'x'; 10]).unwrap();
+    std::fs::write(root.join(".env"), vec![b'x'; 999]).unwrap();
+    std::fs::create_dir_all(root.join("empty-dir")).unwrap();
+    // Readonly grant suffices: the plan is a pure read.
+    let mut reg = registry(&base, &["readonly"]);
+    let plan = reg
+        .call(
+            "test",
+            "files.cleanup_plan",
+            &args(vec![
+                ("path", Json::s(root.to_string_lossy())),
+                ("include_hidden", Json::Bool(true)),
+            ]),
+            CallOptions::default(),
+            100,
+        )
+        .unwrap();
+    assert_eq!(
+        plan.get("reclaimable_bytes").and_then(Json::as_u64),
+        Some(10)
+    );
+    assert_eq!(plan.get("excluded_entries").and_then(Json::as_u64), Some(1));
+    let candidates = plan.get("candidates").and_then(Json::as_arr).unwrap();
+    assert!(candidates.iter().all(|c| !c
+        .get("path")
+        .and_then(Json::as_str)
+        .unwrap_or("")
+        .contains(".env")));
+    assert!(candidates
+        .iter()
+        .any(|c| c.get("category").and_then(Json::as_str) == Some("temporary")));
+    // Nothing was trashed or removed by planning.
+    assert!(root.join("keep.tmp").exists());
+    assert!(root.join(".env").exists());
+    assert!(root.join("empty-dir").exists());
+    // Outside the grant refuses.
+    let err = reg
+        .call(
+            "test",
+            "files.cleanup_plan",
+            &args(vec![("path", Json::s(base.to_string_lossy()))]),
+            CallOptions::default(),
+            100,
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "permission_denied", "{err}");
     let _ = std::fs::remove_dir_all(&base);
 }

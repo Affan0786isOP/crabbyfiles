@@ -7,6 +7,47 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Settings display advertised-mode gate (2026-12-18, chief chunk 5)
+- **Unadvertised resolutions no longer reach xrandr**: the
+  direct GUI apply paths (`apply_display_mode` and the
+  `display.resolution` backend suffix) now check
+  `display_mode_advertised` first. When the monitor advertises
+  a mode list, a stored resolution outside it stays stored
+  with an honest in-row suffix ("not an advertised mode for
+  this monitor") instead of a doomed/unsafe xrandr call; no
+  monitor detected is named too. An empty mode list (probe
+  learned nothing) keeps the previous validated-attempt
+  behavior. No new agent verbs; catalog stays 739.
+### Swoop agent fold-in: catalog recount 739 (2026-12-18)
+- **Thirteen swoop verbs wired into the agent bus**, none
+  faked: `notes.set_recurring_reminder` (exact undo incl.
+  recurrence anchor), `mail.carddav_sync_preview` (sensitive,
+  stateless), `archive.edit` (rename/delete/add/replace into
+  a new archive, undo deletes it), `backup.rotation_plan`
+  (plan only; execution stays CLI with the seed file),
+  `media.import_playlist` / `media.export_playlist` (export
+  sensitive: paths disclosed), `pdf.split_plan`,
+  `store.import_preview` (plan only; host store-home opt-in
+  via `P1Options.store_home`, refused without one), and
+  `files.cleanup_plan` (Explorer cleanup recommendations as
+  a read-only, policy-filtered plan; nothing trashed,
+  credential/denied/hidden excluded inside the walk and
+  counted only, escaping links excluded entirely) are newly
+  advertised (+9). `task_manager.process_inspector`
+  (sensitive), `task_manager.set_efficiency_mode`,
+  `task_manager.set_affinity`, and
+  `image_viewer.strip_metadata_copy` were already counted
+  unavailable and are now wired available (host-confirmation
+  for the writers; undo restores previous nice/mask or
+  deletes the stripped copy). Measured catalog 739 (the old 691 pin was stale by 39:
+  730 descriptors were actually registered at fold-in base,
+  +9 newly advertised here). Catalog pin 739 everywhere
+  (README, architecture, checklist, draft notes);
+  `packaging/check-release-facts.py` green. Gallery
+  recounted exact: header == refs == disk == 2,163; stale
+  2,154 claims in README/architecture/checklist/draft notes
+  fixed and duplicated count lines from merges removed.
+
 ### Explorer network + archive-open worker jobs (2026-12-18)
 - **Network locations no longer block the window**: connect,
   browse, download (single + recursive), paste-upload, delete,

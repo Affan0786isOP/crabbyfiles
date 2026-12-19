@@ -339,8 +339,7 @@ impl FilesApp {
             },
             // Cleanup recommendations preview (read-only):
             // candidates/totals/fingerprint only; nothing is
-            // trashed by this verb. Descriptor/catalog wiring
-            // is integrator-owned (see chunk report).
+            // trashed by this verb.
             "cleanup_plan" => AgentRequest::CleanupPlan {
                 path: path("path")?,
                 include_hidden: opt_bool(args, "include_hidden", false),
@@ -1407,6 +1406,7 @@ fn response_json(r: &AgentResponse) -> Json {
         }
         AgentResponse::CleanupPlanned {
             root,
+            scanned_at_unix,
             visited,
             files,
             dirs,
@@ -1417,11 +1417,13 @@ fn response_json(r: &AgentResponse) -> Json {
             preselected_bytes,
             excluded_entries,
             skipped_hidden,
+            depth_limited_dirs,
             error_count,
             truncated,
             plan_fingerprint,
         } => Json::obj(vec![
             ("root", Json::s(root.to_string_lossy())),
+            ("scanned_at_unix", Json::Num(*scanned_at_unix as f64)),
             ("visited", Json::Num(*visited as f64)),
             ("files", Json::Num(*files as f64)),
             ("dirs", Json::Num(*dirs as f64)),
@@ -1458,6 +1460,7 @@ fn response_json(r: &AgentResponse) -> Json {
                         .map(|t| {
                             Json::obj(vec![
                                 ("category", Json::s(t.category.tag())),
+                                ("label", Json::s(t.category.label())),
                                 ("items", Json::Num(t.items as f64)),
                                 ("logical_bytes", Json::Num(t.logical_bytes as f64)),
                                 (
@@ -1474,13 +1477,21 @@ fn response_json(r: &AgentResponse) -> Json {
             ("preselected_bytes", Json::Num(*preselected_bytes as f64)),
             ("excluded_entries", Json::Num(*excluded_entries as f64)),
             ("skipped_hidden", Json::Num(*skipped_hidden as f64)),
+            (
+                "depth_limited_dirs",
+                Json::Num(*depth_limited_dirs as f64),
+            ),
             ("error_count", Json::Num(*error_count as f64)),
             ("truncated", Json::Bool(*truncated)),
+            (
+                "complete",
+                Json::Bool(!*truncated && *error_count == 0 && *depth_limited_dirs == 0),
+            ),
             ("plan_fingerprint", Json::s(plan_fingerprint)),
             (
                 "note",
                 Json::s(
-                    "read-only cleanup preview; nothing trashed, execution stays with the host/GUI or the individual trash verb",
+                    "read-only cleanup recommendations; nothing trashed - execution stays with the human in Explorer or files.trash, one path at a time",
                 ),
             ),
         ]),
@@ -1666,7 +1677,7 @@ impl SemanticApp for FilesApp {
             desc(
                 "files",
                 "cleanup_plan",
-                "Cleanup recommendations preview for a folder (temporary/cache/old-log/installer/old-large/empty/broken-link candidates, per-category totals, honest hard-link reclaimable bytes, plan fingerprint); read-only, nothing trashed, sensitive/denied/hidden excluded during the walk and counted only (categories: temporary|cache|logs|installers|old-large|empty-files|empty-folders|broken-symlinks)",
+                "Cleanup recommendations preview for a folder (temporary/cache/old-log/installer/old-large/empty/broken-link candidates, per-category totals, honest hard-link reclaimable bytes, plan fingerprint); read-only, nothing trashed, sensitive/denied/hidden excluded during the walk and counted only, escaping links excluded entirely (categories: temporary|cache|logs|installers|old-large|empty-files|empty-folders|broken-symlinks)",
                 false,
                 false,
                 p(&[
@@ -4576,6 +4587,49 @@ impl SemanticApp for OfficeApp {
                 "Document lint plan across Writer/Sheets/Slides (heading structure, placeholders, tables, sheet names/formula errors, slide density) with score and first findings; read-only, fixes nothing (sensitive: document content, explicit grant)",
                 schema(&[]),
             ),
+            desc_sensitive(
+                "office",
+                "writer_toc",
+                "Writer table of contents entries (heading level + text, no page numbers); read-only (sensitive: document content, explicit grant)",
+                schema(&[]),
+            ),
+            desc_sensitive(
+                "office",
+                "writer_stats",
+                "Writer document statistics (words/chars/sentences/paragraphs/headings/tables, reading/speaking minutes); read-only (sensitive: document content, explicit grant)",
+                schema(&[]),
+            ),
+            desc(
+                "office",
+                "writer_insert_toc",
+                "Insert a generated Contents section after the Writer title block (in-process state, not undoable through the bus)",
+                true,
+                true,
+                schema(&[]),
+            ),
+            desc_sensitive(
+                "office",
+                "slides_find",
+                "Case-insensitive find across slide shapes + speaker notes: match count + slide numbers; read-only (sensitive: document content, explicit grant)",
+                schema(&[("needle", "string", true)]),
+            ),
+            desc(
+                "office",
+                "slides_replace_all",
+                "Replace all occurrences in slide shapes + speaker notes (in-process state, not undoable through the bus)",
+                true,
+                true,
+                schema(&[("needle", "string", true), ("replacement", "string", true)]),
+            ),
+            desc_sensitive(
+                "office",
+                "slides_timing",
+                "Presenter timing plan per slide from notes word counts (wpm/transition_secs optional); read-only (sensitive: slide titles, explicit grant)",
+                schema(&[
+                    ("wpm", "integer", false),
+                    ("transition_secs", "integer", false),
+                ]),
+            ),
             desc(
                 "office",
                 "slides_set_notes",
@@ -4641,6 +4695,27 @@ impl SemanticApp for OfficeApp {
                 theirs_text: arg_str(args, "theirs_text")?.to_string(),
             },
             "lint_plan" => A::LintPlan,
+            "writer_toc" => A::WriterToc,
+            "writer_stats" => A::WriterStats,
+            "writer_insert_toc" => A::WriterInsertToc,
+            "slides_find" => A::SlidesFind {
+                needle: arg_str(args, "needle")?.to_string(),
+            },
+            "slides_replace_all" => A::SlidesReplaceAll {
+                needle: arg_str(args, "needle")?.to_string(),
+                replacement: arg_str(args, "replacement")?.to_string(),
+            },
+            "slides_timing" => A::SlidesTiming {
+                wpm: u32::try_from(opt_u64(args, "wpm").unwrap_or(130)).map_err(|_| {
+                    BusError::InvalidInput {
+                        reason: "wpm out of range".into(),
+                    }
+                })?,
+                transition_secs: u32::try_from(opt_u64(args, "transition_secs").unwrap_or(5))
+                    .map_err(|_| BusError::InvalidInput {
+                        reason: "transition_secs out of range".into(),
+                    })?,
+            },
             "slides_set_notes" => A::SlideSetNotes {
                 slide: idx("slide")?,
                 notes: arg_str(args, "notes")?.to_string(),
@@ -5479,11 +5554,30 @@ mod catalog_pin_tests {
             "calendar.presence_ooo_conflicts",
             "calendar.presence_next_up",
             "mail.assess_message_safety",
+            // Swoop fold-in (+9 newly advertised; measured
+            // catalog 739 -- the old 691 pin was stale by 39
+            // against descriptors actually registered): p1/files verbs
+            // newly advertised; the four ttev verbs were
+            // already counted unavailable and are now wired
+            // available (task_manager x3, image_viewer x1).
+            "notes.set_recurring_reminder",
+            "mail.carddav_sync_preview",
+            "archive.edit",
+            "backup.rotation_plan",
+            "media.import_playlist",
+            "media.export_playlist",
+            "pdf.split_plan",
+            "store.import_preview",
+            "files.cleanup_plan",
+            "task_manager.process_inspector",
+            "task_manager.set_efficiency_mode",
+            "task_manager.set_affinity",
+            "image_viewer.strip_metadata_copy",
         ] {
             assert!(ids.contains(&verb), "missing {verb}");
         }
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 691; // 645 + 18 Leap-14/Paint facade verbs + 4 Paint pro-tools reads + 7 Text Editor body reads (p1 x9 + shell/search x5 auto-counted since the 645 pin, dispatch now wired; files/office/paint x4 new; notifications.list_redacted wired as sensitive metadata-only read + 16 verbs landed on main since bundle base (9 counted + 7 facade verbs wired here: browser service workers x2, calendar presence x4, mail assess_message_safety) = 691 union)
+    const CATALOG_PIN: usize = 739; // measured recount 2026-12-18: old 691 pin was stale by 39 (730 descriptors actually registered at fold-in base) + 9 swoop fold-in verbs newly advertised (notes.set_recurring_reminder, mail.carddav_sync_preview, archive.edit, backup.rotation_plan, media.import/export_playlist, pdf.split_plan, store.import_preview, files.cleanup_plan); task_manager.process_inspector/set_efficiency_mode/set_affinity + image_viewer.strip_metadata_copy were already counted unavailable and are now wired available, count unchanged for those four
 }

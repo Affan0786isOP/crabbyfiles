@@ -118,8 +118,13 @@ returned `Effect::None` there; only the agent path applied it).
 ## Known gaps / next integration step
 
 - Display resolution/orientation apply via the direct xrandr path
-  (`apply_display_mode`/`dynamic_backend_status`), not yet through
-  `plan_display_mode`'s advertised-mode validation. Default apps
+  (`apply_display_mode`/`dynamic_backend_status`), now gated by
+  `display_mode_advertised`: when the monitor advertises a mode
+  list, an unadvertised stored resolution stays stored and never
+  reaches xrandr (honest in-row suffix); an empty mode list means
+  the probe learned nothing and the validated resolution is still
+  attempted. Routing the apply through `plan_display_mode`'s
+  runner/read-back chain remains future work. Default apps
   write `mimeapps.list` directly (real, per-user); `xdg-mime
   default` is not additionally invoked.
 - No UPower D-Bus, BlueZ, or NetworkManager D-Bus client yet;

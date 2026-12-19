@@ -658,7 +658,7 @@ mod tests {
                 candidates,
                 totals,
                 skipped_hidden: 0,
-                skipped_excluded: 0,
+                excluded_entries: 0,
                 depth_limited_dirs: 0,
                 errors: Vec::new(),
                 error_count: 0,
