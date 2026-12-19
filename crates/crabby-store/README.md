@@ -104,9 +104,14 @@ inputs refused). Leap-7 added the real host-conditions probe
 conditions with explicit flags overriding, agent
 `host_conditions` verb): battery/AC/link facts are observed,
 metered/user-active/free-disk have no sysfs source and are
-reported unknown, never guessed. GUI wiring and bus
-registration are still owed; nothing executes a plan
-automatically, and non-Linux hosts report all-unknown.
+reported unknown, never guessed. Leap-27 (chief/bos-next12)
+wires the GUI: Updates > Host conditions opens a modal
+dialog with the probe's observed/unknown lines, pending
+count and the Notify-policy consequence, Probe again
+re-reads sysfs, en/es/fr/de chrome, Light/Dark/Glass
+(`--view host` renders it). Bus registration is still owed;
+nothing executes a plan automatically, and non-Linux hosts
+report all-unknown.
 
 ## Agent API
 

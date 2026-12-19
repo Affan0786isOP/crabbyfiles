@@ -2298,3 +2298,21 @@ app, the testing still owed before the app can be called done.
 - [ ] Slow-server cancel latency: single transfer/listing/
       connect cancel lands only when the server answers or
       the core timeout fires, by design
+
+## Backup + Office + Store Leap-27 GUI wiring (2026-12-18, chief/bos-next12)
+- [x] Offline unit tests: Office DV picker open/move/apply/
+      refusal/Esc/modal + TOC insert + stats/timing panels +
+      deck find/replace; Backup timeline dialog report/modal/
+      typed file path/Esc; Store host-conditions dialog
+      probe/unknowns/modal/refresh/Esc (counts in commit)
+- [x] Light/Dark/Glass renders visually verified:
+      office-dv-picker, backup-timeline, store-host
+      (gallery recount exact in commit)
+- [ ] Real-host proof: Office picker/TOC/stats/timing under
+      real pointer + screen reader, high-DPI; Backup timeline
+      on a real multi-snapshot job (demo temp snapshots only
+      in renders); Store host probe on real Windows/macOS
+      (sysfs absent there: all-unknown is the honest result,
+      never run) and on a battery laptop (VM has no battery)
+- [ ] Native-speaker review of new es/de/fr strings
+      (Office picker, Backup timeline, Store host dialog)

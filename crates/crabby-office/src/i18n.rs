@@ -353,6 +353,62 @@ const CATALOG: &[(&str, &str, &str, &str, &str)] = &[
         "{0} in {1} geöffnet.",
         "{0} ouvert dans {1}.",
     ),
+    (
+        "dv.picker.title",
+        "Choose a value for {0}",
+        "Elige un valor para {0}",
+        "Wert für {0} wählen",
+        "Choisir une valeur pour {0}",
+    ),
+    (
+        "dv.picker.hint",
+        "Showing {0}-{1} of {2}. Up/Down and Enter, or click. Esc cancels.",
+        "Mostrando {0}-{1} de {2}. Flechas y Enter, o clic. Esc cancela.",
+        "{0}-{1} von {2}. Pfeile und Enter oder klicken. Esc bricht ab.",
+        "{0}-{1} sur {2}. Flèches et Entrée, ou cliquez. Échap annule.",
+    ),
+    (
+        "dv.picker.prompt",
+        "{0}: choose one of {1} listed value(s). Enter applies, Esc cancels.",
+        "{0}: elige uno de {1} valor(es). Enter aplica, Esc cancela.",
+        "{0}: einen von {1} Werten wählen. Enter übernimmt, Esc bricht ab.",
+        "{0} : choisissez parmi {1} valeur(s). Entrée applique, Échap annule.",
+    ),
+    (
+        "dv.picker.empty",
+        "{0}: the dropdown list is empty right now; nothing to pick.",
+        "{0}: la lista desplegable está vacía; nada que elegir.",
+        "{0}: die Auswahlliste ist gerade leer; nichts zu wählen.",
+        "{0} : la liste déroulante est vide ; rien à choisir.",
+    ),
+    (
+        "dv.picker.none",
+        "{0} has no dropdown list rule. Add one with Data > Validate (list:...), then Pick.",
+        "{0} no tiene lista desplegable. Añade una con Datos > Validar (list:...).",
+        "{0} hat keine Auswahlliste. Mit Daten > Prüfen (list:...) anlegen.",
+        "{0} n'a pas de liste déroulante. Ajoutez-en une via Données > Valider (list:...).",
+    ),
+    (
+        "dv.picker.applied",
+        "{0} = {1} (picked from the validation list; undo reverts).",
+        "{0} = {1} (elegido de la lista; deshacer revierte).",
+        "{0} = {1} (aus der Liste gewählt; Rückgängig macht es rückgängig).",
+        "{0} = {1} (choisi dans la liste ; annuler rétablit).",
+    ),
+    (
+        "dv.picker.refused",
+        "{0}: {1:?} was refused by a validation rule; picker stays open.",
+        "{0}: {1:?} fue rechazado por una regla; el selector sigue abierto.",
+        "{0}: {1:?} wurde von einer Regel abgelehnt; Auswahl bleibt offen.",
+        "{0} : {1:?} refusé par une règle ; le sélecteur reste ouvert.",
+    ),
+    (
+        "dv.picker.closed",
+        "Picker closed. Cell unchanged.",
+        "Selector cerrado. Celda sin cambios.",
+        "Auswahl geschlossen. Zelle unverändert.",
+        "Sélecteur fermé. Cellule inchangée.",
+    ),
 ];
 
 /// (english label, es, de, fr) for fixed ribbon chrome.
@@ -480,6 +536,25 @@ const CHROME: &[(&str, &str, &str, &str)] = &[
         "IMPORTACIÓN SOLO LECTURA",
         "IMPORT NUR LESEN",
         "IMPORT LECTURE SEULE",
+    ),
+    ("Pick", "Elegir", "Wählen", "Choisir"),
+    ("Contents", "Índice", "Inhalt", "Sommaire"),
+    ("Stats", "Estadísticas", "Statistik", "Statistiques"),
+    ("Timing", "Tiempos", "Zeitplan", "Minutage"),
+    ("Validate", "Validar", "Prüfen", "Valider"),
+    ("Conditional", "Condicional", "Bedingt", "Conditionnel"),
+    ("Re-anchor", "Reanclar", "Neu verankern", "Réancrer"),
+    (
+        "Clear cond.",
+        "Quitar cond.",
+        "Bedingt löschen",
+        "Effacer cond.",
+    ),
+    (
+        "Clear valid.",
+        "Quitar valid.",
+        "Prüfung löschen",
+        "Effacer valid.",
     ),
 ];
 

@@ -6269,8 +6269,8 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    CRABBY_BACKUP_RENDER_STATE=health|restore-plan|
                    restore-empty|verified|restored|
                    restore-conflict|jobs-error|editor-new|
-                   editor-edit|editor-error|backup-progress
-                   picks the state)
+                   editor-edit|editor-error|backup-progress|
+                   bundle|rotate|timeline picks the state)
   --once           Print the demo job list to stdout and exit
   --locale <tag>   UI locale, strict: en, es, fr or de catalogs
                    (fr-FR / de_DE.UTF-8 forms accepted; anything

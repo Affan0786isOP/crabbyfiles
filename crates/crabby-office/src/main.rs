@@ -516,6 +516,26 @@ fn main() {
         app.set_presenting(true, false);
         app.present_step(true);
     }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("dv-picker") {
+        // Screenshot QA: a Status column with a list-validation
+        // dropdown, picker open on F2 (Leap-27 GUI wiring).
+        app.mode = AppMode::Sheets;
+        app.ribbon_tab = 4;
+        let at = crabby_office::sheet::CellAddr::new;
+        app.sheet.set(at(5, 0), "Status");
+        app.sheet.set(at(5, 1), "In progress");
+        app.sheet.set(at(5, 2), "Open");
+        app.sheet.set(at(5, 3), "Done");
+        if let Some(rule) = crabby_office::sheet::DvRule::parse(
+            "list:Open,In progress,Done,Blocked",
+            at(5, 1),
+            at(5, 6),
+        ) {
+            app.sheet.add_dv_rule(rule);
+        }
+        app.sheet.selected = at(5, 1);
+        app.begin_dv_picker();
+    }
     if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("unsaved") {
         app.type_text(" (edited)");
         app.activate("act:new");

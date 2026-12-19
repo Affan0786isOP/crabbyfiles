@@ -419,8 +419,11 @@ external dependencies, no telemetry):
   and document statistics (words/chars/sentences/reading and
   speaking minutes). Slides gained deck-wide find/replace
   (shape text + notes, one undo step) and a presenter timing
-  plan from notes word counts. GUI buttons for TOC/stats/
-  deck find/timing and bus verbs for them are still owed;
+  plan from notes word counts. Leap-27 wires the GUI:
+  Writer Insert > Contents (one undo step, honest no-heading
+  no-op) and Review > Stats panel, Slides Show/Review >
+  Timing panel, and deck-wide Find/Replace prompts cycling
+  shape-text/notes hits. Bus verbs for them are still owed;
   ROW()/COLUMN() with no argument and bracket-relative R1C1
   ADDRESS need a host cell the evaluator does not carry and
   are honest `#VALUE!`.
@@ -491,8 +494,12 @@ external dependencies, no telemetry):
   fixed order / live range values, blanks skipped,
   case-insensitive dedup, bounded — and `dv_apply_choice`,
   exact listed spelling only, Stop rules honoured, one undo
-  step); the in-window picker rendering is still owed, as
-  are agent/bus verbs.
+  step). Leap-27 (chief/bos-next12) wires the in-window
+  picker: Data > Pick opens a modal list (current value
+  highlighted, Up/Down + Enter or click applies through
+  `dv_apply_choice`, Esc closes unchanged, honest refusal
+  with no list rule or an empty list, en/es/de/fr chrome,
+  Light/Dark/Glass). Agent/bus verbs are still owed.
 
 - **Leap-24 ODS conditional formatting + data validation**:
   `.ods` export writes standard `style:map` conditions

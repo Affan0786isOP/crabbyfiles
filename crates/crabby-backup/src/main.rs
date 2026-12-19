@@ -17,7 +17,7 @@
 //!     CRABBY_BACKUP_RENDER_STATE=health|restore-plan|
 //!     restore-empty|verified|restored|restore-conflict|
 //!     jobs-error|editor-new|editor-edit|editor-error|
-//!     backup-progress|bundle|rotate picks the rendered state,
+//!     backup-progress|bundle|rotate|timeline picks the rendered state,
 //!     defaulting to the legacy health-dialog demo render)
 //!   crabby-backup --once             (demo job table, then exit)
 //!
@@ -472,6 +472,12 @@ struct App {
     rotate_path: String,
     rotate_note: String,
     rotate_pending: Option<(String, String)>,
+    /// Cross-snapshot timeline dialog (Leap-27 GUI wiring of
+    /// the Leap-4..7 timeline engine): read-only report over
+    /// the selected job's snapshots, with an optional
+    /// file-history path. Nothing is restored from here.
+    timeline_dialog: bool,
+    timeline_file: String,
     /// Semantic hit registry rebuilt each frame (Tab order).
     hits: suite::Hits,
     a11y: SuiteA11y,
@@ -558,6 +564,8 @@ impl App {
             rotate_path: String::new(),
             rotate_note: String::new(),
             rotate_pending: None,
+            timeline_dialog: false,
+            timeline_file: String::new(),
             hits: suite::Hits::default(),
             a11y,
             a11y_shared: ui::A11yShared::new(),
@@ -1205,6 +1213,55 @@ impl App {
             }
             return;
         }
+        if self.timeline_dialog {
+            let d = timeline_dialog_rect(self, w, h);
+            self.hits.push_semantic(
+                d,
+                "timeline-dialog",
+                HitMeta::button(tr(&self.locale, "a11y.timeline_dialog", &[]))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            let summary = self.timeline_lines().join("; ");
+            self.hits.push_semantic(
+                Rect::new(
+                    d.x() + 24.0,
+                    d.y() + 56.0,
+                    d.width() - 48.0,
+                    (d.height() - 190.0).max(24.0),
+                ),
+                "timeline-summary",
+                HitMeta::button(tr(
+                    &self.locale,
+                    "a11y.timeline_summary",
+                    &[("summary", &summary)],
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            self.hits.push_semantic(
+                timeline_field_rect(d),
+                "timeline-file",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    tr(&self.locale, "timeline.file_label", &[]),
+                    self.timeline_file
+                ))
+                .role(ui::Role::TextField),
+            );
+            let (refresh, close) = timeline_button_rects(d);
+            self.hits.push_semantic(
+                refresh,
+                "timeline-refresh",
+                HitMeta::button(tr(&self.locale, "timeline.refresh", &[])),
+            );
+            self.hits.push_semantic(
+                close,
+                "timeline-close",
+                HitMeta::button(tr(&self.locale, "a11y.close_timeline", &[])).shortcut("Esc"),
+            );
+            return;
+        }
         if self.health_dialog {
             let d = health_dialog_rect(self, w, h);
             self.hits.push_semantic(
@@ -1440,6 +1497,11 @@ impl App {
             HitMeta::button(tr(&self.locale, "action.rotate_key", &[])).access_key('k'),
         );
         self.hits.push_semantic(
+            l.timeline_btn,
+            "timeline-open",
+            HitMeta::button(tr(&self.locale, "action.timeline", &[])).access_key('t'),
+        );
+        self.hits.push_semantic(
             l.new_job_btn,
             "new-job",
             HitMeta::button(tr(&self.locale, "action.new_job", &[])).access_key('j'),
@@ -1620,6 +1682,17 @@ impl App {
             "rotate-generate" => self.rotate_generate(),
             "rotate-plan" => self.rotate_plan_action(),
             "rotate-confirm" => self.rotate_confirm_action(),
+            "timeline-open" => self.open_timeline(),
+            "timeline-close" => {
+                self.timeline_dialog = false;
+                self.pending_focus = Some("timeline-open".into());
+            }
+            "timeline-refresh" => {
+                // Report recomputes from disk on every draw;
+                // refresh just re-states it in the status line.
+                let lines = self.timeline_lines();
+                self.status = lines.first().cloned().unwrap_or_default();
+            }
             _ => {
                 if let Some(name) = id.strip_prefix("theme:") {
                     let kind = match name {
@@ -1813,9 +1886,48 @@ impl App {
                 _ => {}
             }
         }
+        if self.timeline_dialog {
+            let in_field = self.a11y.focused_id() == Some("timeline-file");
+            match key {
+                Key::Escape => {
+                    self.activate("timeline-close");
+                    return true;
+                }
+                Key::Tab => {
+                    let _ = self.a11y.handle_key(if modifiers.shift {
+                        A11yKey::ShiftTab
+                    } else {
+                        A11yKey::Tab
+                    });
+                    return true;
+                }
+                Key::Char(c)
+                    if in_field && !modifiers.alt && !modifiers.ctrl && !modifiers.meta =>
+                {
+                    self.timeline_file.push(c);
+                    return true;
+                }
+                Key::Space if in_field => {
+                    self.timeline_file.push(' ');
+                    return true;
+                }
+                Key::Backspace if in_field => {
+                    self.timeline_file.pop();
+                    return true;
+                }
+                Key::Enter if in_field => {
+                    self.activate("timeline-refresh");
+                    return true;
+                }
+                _ => {}
+            }
+        }
         match key {
             Key::Escape => {
-                if self.health_dialog {
+                if self.timeline_dialog {
+                    self.activate("timeline-close");
+                    true
+                } else if self.health_dialog {
                     self.activate("health-close");
                     true
                 } else if self.dialog {
@@ -1851,7 +1963,8 @@ impl App {
                     && !modifiers.meta
                     && !self.dialog
                     && !self.bundle_dialog
-                    && !self.rotate_dialog =>
+                    && !self.rotate_dialog
+                    && !self.timeline_dialog =>
             {
                 if self.health_dialog {
                     self.activate("health-close");
@@ -1865,6 +1978,7 @@ impl App {
                     && !self.health_dialog
                     && !self.bundle_dialog
                     && !self.rotate_dialog
+                    && !self.timeline_dialog
                     && self.editor.is_none() =>
             {
                 let delta: isize = if key == Key::Down { 1 } else { -1 };
@@ -1928,6 +2042,7 @@ impl App {
                     && !self.health_dialog
                     && !self.bundle_dialog
                     && !self.rotate_dialog
+                    && !self.timeline_dialog
                     && self.editor.is_none() =>
             {
                 if self.focused_job().is_some() || self.a11y.focused_id().is_none() {
@@ -1954,6 +2069,7 @@ impl App {
                     && !self.health_dialog
                     && !self.bundle_dialog
                     && !self.rotate_dialog
+                    && !self.timeline_dialog
                     && self.editor.is_none() =>
             {
                 if self.focused_job().is_some() || self.a11y.focused_id().is_none() {
@@ -2796,6 +2912,57 @@ impl App {
         lines
     }
 
+    /// Timeline report lines for the dialog: the same engine
+    /// report as `--timeline` (chain health, growth, churn,
+    /// most-changed, deleted/recoverable), bounded rows, plus
+    /// one file's version history when a path is typed.
+    /// Read-only; honest empty state with no snapshots.
+    fn timeline_lines(&self) -> Vec<String> {
+        let job = if self.real {
+            self.selected_job()
+        } else {
+            Self::demo_job()
+        };
+        let snapshots = list_snapshots(&job);
+        if snapshots.is_empty() {
+            return vec![
+                tr(
+                    &self.locale,
+                    "timeline.no_snapshots",
+                    &[("name", &job.name)],
+                ),
+                tr(&self.locale, "timeline.run_first", &[]),
+            ];
+        }
+        let manifests: Vec<_> = snapshots.into_iter().map(|s| s.manifest).collect();
+        match Timeline::new(manifests) {
+            Ok(timeline) => {
+                let file = self.timeline_file.trim();
+                timeline.report_lines(&TimelineReportOptions {
+                    file: if file.is_empty() {
+                        None
+                    } else {
+                        Some(file.to_string())
+                    },
+                    at_unix: None,
+                    quota_bytes: None,
+                    limit: 5,
+                })
+            }
+            Err(e) => vec![tr(
+                &self.locale,
+                "timeline.failed",
+                &[("error", &e.to_string())],
+            )],
+        }
+    }
+
+    fn open_timeline(&mut self) {
+        self.timeline_dialog = true;
+        self.status = tr(&self.locale, "status.timeline_open", &[]);
+        self.pending_focus = Some("timeline-file".into());
+    }
+
     fn execute_restore_action(&mut self) {
         let Some(dir) = self.active_snapshot() else {
             self.status = tr(
@@ -2862,6 +3029,7 @@ struct Layout {
     health_btn: Rect,
     bundle_btn: Rect,
     rotate_btn: Rect,
+    timeline_btn: Rect,
     new_job_btn: Rect,
     edit_job_btn: Rect,
     toggle_job_btn: Rect,
@@ -2894,11 +3062,12 @@ fn layout(w: f32, _h: f32, job_count: usize, job_scroll: usize) -> Layout {
         restore_btn: Rect::new(688.0, 404.0, 176.0, 36.0),
         health_btn: Rect::new(876.0, 404.0, 132.0, 36.0),
         bundle_btn: Rect::new(1020.0, 404.0, 136.0, 36.0),
-        new_job_btn: Rect::new(340.0, 448.0, 170.0, 36.0),
-        edit_job_btn: Rect::new(522.0, 448.0, 160.0, 36.0),
-        toggle_job_btn: Rect::new(694.0, 448.0, 170.0, 36.0),
-        repair_btn: Rect::new(876.0, 448.0, 160.0, 36.0),
-        rotate_btn: Rect::new(1048.0, 448.0, 108.0, 36.0),
+        new_job_btn: Rect::new(340.0, 448.0, 132.0, 36.0),
+        edit_job_btn: Rect::new(484.0, 448.0, 124.0, 36.0),
+        toggle_job_btn: Rect::new(620.0, 448.0, 132.0, 36.0),
+        repair_btn: Rect::new(764.0, 448.0, 140.0, 36.0),
+        timeline_btn: Rect::new(916.0, 448.0, 116.0, 36.0),
+        rotate_btn: Rect::new(1044.0, 448.0, 112.0, 36.0),
     }
 }
 fn dialog_rect(w: f32, h: f32) -> Rect {
@@ -2929,6 +3098,21 @@ fn health_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
 }
 fn health_close_rect(d: Rect) -> Rect {
     Rect::new(d.right() - 134.0, d.bottom() - 56.0, 110.0, 36.0)
+}
+fn timeline_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
+    let lines = app.timeline_lines().len().min(16);
+    let dw = (w - 160.0).min(760.0);
+    let dh = (210.0 + lines as f32 * 23.0).min(h - 80.0);
+    Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
+}
+fn timeline_field_rect(d: Rect) -> Rect {
+    Rect::new(d.x() + 24.0, d.bottom() - 112.0, d.width() - 48.0, 38.0)
+}
+fn timeline_button_rects(d: Rect) -> (Rect, Rect) {
+    (
+        Rect::new(d.right() - 274.0, d.bottom() - 56.0, 130.0, 36.0),
+        Rect::new(d.right() - 134.0, d.bottom() - 56.0, 110.0, 36.0),
+    )
 }
 fn bundle_dialog_rect(w: f32, h: f32) -> Rect {
     let dw = (w - 160.0).min(700.0);
@@ -3232,6 +3416,14 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         app,
         text,
         &mut p,
+        l.timeline_btn,
+        &tr(&app.locale, "action.timeline", &[]),
+        false,
+    );
+    button(
+        app,
+        text,
+        &mut p,
         l.new_job_btn,
         &tr(&app.locale, "action.new_job", &[]),
         false,
@@ -3353,6 +3545,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     if app.health_dialog {
         draw_health_dialog(app, text, &mut p, w, h);
+    }
+    if app.timeline_dialog {
+        draw_timeline_dialog(app, text, &mut p, w, h);
     }
     if app.bundle_dialog {
         draw_bundle_dialog(app, text, &mut p, w, h);
@@ -4283,6 +4478,111 @@ fn draw_health_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     );
 }
 
+fn draw_timeline_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let pal = &app.pal;
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let lines = app.timeline_lines();
+    let d = timeline_dialog_rect(app, w, h);
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    // Opaque dialog surface in every theme (Glass included).
+    p.rounded_rect(d, 16.0, pal.dialog);
+    p.border(d, 16.0, 1.0, pal.border);
+    text.draw(
+        p,
+        &tr(&app.locale, "dialog.timeline_title", &[]),
+        d.x() + 24.0,
+        d.y() + 42.0,
+        19.0,
+        pal.text,
+    );
+    text.draw_right(
+        p,
+        &tr(&app.locale, "dialog.esc_close", &[]),
+        d.right() - 24.0,
+        d.y() + 42.0,
+        12.0,
+        pal.muted,
+    );
+    let mut ly = d.y() + 74.0;
+    for line in lines.iter().take(16) {
+        if ly > d.bottom() - 132.0 {
+            break;
+        }
+        text.draw(
+            p,
+            &text.fit(line, 12.5, d.width() - 48.0),
+            d.x() + 24.0,
+            ly,
+            12.5,
+            pal.text,
+        );
+        ly += 23.0;
+    }
+    if lines.len() > 16 {
+        text.draw(
+            p,
+            &tr(
+                &app.locale,
+                "timeline.more",
+                &[("count", &(lines.len() - 16).to_string())],
+            ),
+            d.x() + 24.0,
+            ly,
+            12.0,
+            pal.faint,
+        );
+    }
+    let field = timeline_field_rect(d);
+    let focused = app.a11y.focused_id() == Some("timeline-file");
+    p.rounded_rect(field, 8.0, pal.panel_alt);
+    p.border(
+        field,
+        8.0,
+        if focused { 2.0 } else { 1.0 },
+        if focused { CRAB } else { pal.border },
+    );
+    let shown = if app.timeline_file.is_empty() {
+        tr(&app.locale, "timeline.file_hint", &[])
+    } else {
+        app.timeline_file.clone()
+    };
+    text.draw(
+        p,
+        &text.fit(&shown, 13.0, field.width() - 24.0),
+        field.x() + 12.0,
+        field.center().y + 4.5,
+        13.0,
+        if app.timeline_file.is_empty() {
+            pal.faint
+        } else {
+            pal.text
+        },
+    );
+    let (refresh, close) = timeline_button_rects(d);
+    button(
+        app,
+        text,
+        p,
+        refresh,
+        &tr(&app.locale, "timeline.refresh", &[]),
+        false,
+    );
+    button(
+        app,
+        text,
+        p,
+        close,
+        &tr(&app.locale, "action.close", &[]),
+        false,
+    );
+}
+
 fn draw_editor(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let pal = &app.pal;
     let Some(editor) = &app.editor else { return };
@@ -4477,6 +4777,8 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             // Click outside a modal dialog dismisses it (legacy),
             // except the editor: unsaved edits need Cancel/Esc.
             if app.editor.is_some() {
+            } else if app.timeline_dialog {
+                app.activate("timeline-close");
             } else if app.bundle_dialog {
                 app.activate("bundle-close");
             } else if app.health_dialog {
@@ -4537,6 +4839,7 @@ enum RenderState {
     BackupProgress,
     Bundle,
     Rotate,
+    Timeline,
 }
 
 fn parse_render_state(v: &str) -> Option<RenderState> {
@@ -4555,6 +4858,7 @@ fn parse_render_state(v: &str) -> Option<RenderState> {
         "backup-progress" => Some(RenderState::BackupProgress),
         "bundle" => Some(RenderState::Bundle),
         "rotate" => Some(RenderState::Rotate),
+        "timeline" => Some(RenderState::Timeline),
         _ => None,
     }
 }
@@ -4702,6 +5006,20 @@ fn apply_render_state(app: &mut App, state: RenderState) {
                 app.run_demo_backup();
             }
             app.open_rotate();
+        }
+        RenderState::Timeline => {
+            if !app.real {
+                // Two demo snapshots an hour apart, like Health,
+                // so growth/churn/deleted rows are real.
+                let last = list_snapshots(&App::demo_job())
+                    .last()
+                    .map(|s| s.manifest.created_unix)
+                    .unwrap_or(0);
+                let base = now_unix().max(last + 3600);
+                app.run_demo_backup_at(base);
+                app.run_demo_backup_at(base + 3600);
+            }
+            app.open_timeline();
         }
         RenderState::JobsError => {
             // Fail-closed jobs-file surface: a malformed jobs
@@ -6961,5 +7279,41 @@ mod gui_wiring_tests {
             drill_summary(&job, &snapshots)
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn timeline_dialog_wiring() {
+        let mut app = App::with_jobs_path(ThemeKind::Light, None);
+        // Honest empty state before any snapshot in a fresh
+        // demo root is covered by timeline_lines branches; here
+        // two real demo snapshots give a real report.
+        let last = list_snapshots(&App::demo_job())
+            .last()
+            .map(|s| s.manifest.created_unix)
+            .unwrap_or(0);
+        let base = now_unix().max(last + 3600);
+        app.run_demo_backup_at(base);
+        app.run_demo_backup_at(base + 3600);
+        app.activate("timeline-open");
+        assert!(app.timeline_dialog);
+        let lines = app.timeline_lines();
+        assert!(lines[0].starts_with("timeline: job"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("chain:")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("deleted:")), "{lines:?}");
+        // Modal registration: only timeline controls.
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"timeline-file"), "{ids:?}");
+        assert!(ids.contains(&"timeline-close"), "{ids:?}");
+        assert!(!ids.contains(&"run-backup"), "modal: {ids:?}");
+        // Typing a file path filters to its history; Esc closes.
+        app.pending_focus = Some("timeline-file".into());
+        app.sync_a11y(1180.0, 760.0);
+        for c in "notes".chars() {
+            assert!(app.handle_key(Key::Char(c), Modifiers::NONE));
+        }
+        assert_eq!(app.timeline_file, "notes");
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+        assert!(!app.timeline_dialog);
+        assert_eq!(parse_render_state("timeline"), Some(RenderState::Timeline));
     }
 }

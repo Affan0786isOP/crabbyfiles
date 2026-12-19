@@ -633,6 +633,49 @@ const CATALOG: &[(&str, &str, &str, &str, &str)] = &[
     ("journal_hold_set", "Updates held", "Actualizaciones en espera", "Mises à jour suspendues", "Updates angehalten"),
     ("journal_hold_cleared", "Hold cleared", "Espera eliminada", "Suspension levée", "Anhalten aufgehoben"),
     ("journal_policy_cleared", "Update policy cleared", "Política de actualización eliminada", "Politique de mise à jour effacée", "Update-Richtlinie gelöscht"),
+    (
+        "host_title",
+        "Host conditions",
+        "Estado del equipo",
+        "État de l'appareil",
+        "Gerätezustand",
+    ),
+    (
+        "host_refresh",
+        "Probe again",
+        "Comprobar otra vez",
+        "Revérifier",
+        "Erneut prüfen",
+    ),
+    ("host_close", "Close", "Cerrar", "Fermer", "Schließen"),
+    (
+        "host_pending",
+        "Updates pending",
+        "Actualizaciones pendientes",
+        "Mises à jour en attente",
+        "Ausstehende Updates",
+    ),
+    (
+        "host_not_probed",
+        "Not probed yet.",
+        "Aún sin comprobar.",
+        "Pas encore vérifié.",
+        "Noch nicht geprüft.",
+    ),
+    (
+        "host_policy_note",
+        "Default policy is Notify: nothing downloads or installs automatically, whatever these facts say. Unknown fields are named above, never guessed.",
+        "La política predeterminada es avisar: nada se descarga ni instala solo. Los campos desconocidos se nombran, nunca se adivinan.",
+        "Politique par défaut : notifier. Rien ne se télécharge ni ne s'installe automatiquement. Les champs inconnus sont nommés, jamais devinés.",
+        "Standard ist Benachrichtigen: Nichts lädt oder installiert sich automatisch. Unbekannte Felder werden benannt, nie geraten.",
+    ),
+    (
+        "host_open_status",
+        "Host conditions probed (read-only). Esc closes.",
+        "Estado del equipo comprobado (solo lectura). Esc cierra.",
+        "État de l'appareil vérifié (lecture seule). Échap ferme.",
+        "Gerätezustand geprüft (nur Lesen). Esc schließt.",
+    ),
 ];
 
 /// Translate a catalog key. Unknown keys return the key itself

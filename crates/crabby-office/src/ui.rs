@@ -145,6 +145,16 @@ pub struct OfficeApp {
     /// the current surface; running it never edits or dirties
     /// the document.
     pub lint_report: Option<LintReport>,
+    /// Sheets data-validation dropdown picker (Leap-27 GUI
+    /// wiring of the Leap-26 backend): (cell, choices,
+    /// highlighted index) while up. Modal: click a choice or
+    /// Up/Down + Enter applies it through `dv_apply_choice`
+    /// (exact listed spelling only); Esc closes unchanged.
+    pub dv_picker: Option<(CellAddr, Vec<String>, usize)>,
+    /// Read-only info panel (Writer statistics / Slides
+    /// timing plan): (title, lines) while up; Esc closes.
+    /// Running it never edits or dirties the document.
+    pub info_panel: Option<(String, Vec<String>)>,
 }
 
 impl OfficeApp {
@@ -200,6 +210,8 @@ impl OfficeApp {
             sheet_anchor: None,
             sheet_clipboard: None,
             lint_report: None,
+            dv_picker: None,
+            info_panel: None,
         }
     }
 
@@ -587,6 +599,10 @@ impl OfficeApp {
     pub fn escape(&mut self) {
         if self.pending_confirm.take().is_some() {
             self.status = self.locale.t("cancelled.edits").into();
+        } else if self.dv_picker.take().is_some() {
+            self.status = self.locale.t("dv.picker.closed").into();
+        } else if self.info_panel.take().is_some() {
+            self.status = "Panel closed. Document unchanged.".into();
         } else if self.lint_report.take().is_some() {
             self.status = "Lint panel closed. Document unchanged.".into();
         } else if self.presenting {
@@ -616,7 +632,7 @@ impl OfficeApp {
 
     /// Ctrl+F / Find button: in-window Find prompt (Writer).
     pub fn begin_find(&mut self) {
-        if self.mode != AppMode::Writer {
+        if self.mode == AppMode::Sheets {
             self.status = self.locale.t("find.writer.only").into();
             return;
         }
@@ -633,6 +649,25 @@ impl OfficeApp {
         };
         if needle.trim().is_empty() {
             self.status = self.locale.t("find.empty").into();
+            return;
+        }
+        if self.mode == AppMode::Slides {
+            // Deck-wide find (BOS refill model): cycle hits
+            // across shape text and speaker notes, jumping to
+            // the hit's slide.
+            let hits = self.deck.find(&needle);
+            if hits.is_empty() {
+                self.status = self.locale.tf("find.nomatch", &[&needle]);
+                return;
+            }
+            let idx = self.find_cursor % hits.len();
+            self.deck.current = hits[idx].0;
+            self.selected_shape = hits[idx].1;
+            self.find_cursor = idx + 1;
+            self.status = self.locale.tf(
+                "find.match",
+                &[&(idx + 1).to_string(), &hits.len().to_string(), &needle],
+            );
             return;
         }
         let hits = self.doc.find(&needle);
@@ -653,7 +688,7 @@ impl OfficeApp {
     /// (Writer). The model replace-all existed without a GUI;
     /// this wires it with an honest count in the status line.
     pub fn begin_replace(&mut self) {
-        if self.mode != AppMode::Writer {
+        if self.mode == AppMode::Sheets {
             self.status = self.locale.t("replace.writer.only").into();
             return;
         }
@@ -674,7 +709,11 @@ impl OfficeApp {
                 self.status = self.locale.t("replace.empty").into();
                 return;
             }
-            let hits = self.doc.find(&needle).len();
+            let hits = if self.mode == AppMode::Slides {
+                self.deck.find(&needle).len()
+            } else {
+                self.doc.find(&needle).len()
+            };
             self.replace_prompt = Some((needle.clone(), replacement, true));
             self.status = self
                 .locale
@@ -682,7 +721,11 @@ impl OfficeApp {
             return;
         }
         self.replace_prompt = None;
-        let n = self.doc.replace_all(&needle, &replacement);
+        let n = if self.mode == AppMode::Slides {
+            self.deck.replace_all(&needle, &replacement)
+        } else {
+            self.doc.replace_all(&needle, &replacement)
+        };
         if n > 0 {
             self.dirty = true;
         }
@@ -1021,6 +1064,173 @@ impl OfficeApp {
         } else {
             self.status = "No validation rules to clear.".into();
         }
+    }
+
+    /// Data > Pick (Leap-27): open the in-window dropdown
+    /// picker for the selected cell when a list validation
+    /// rule with the dropdown shown covers it. Honest refusal
+    /// (status line, no picker) when there is no such rule or
+    /// the list is empty right now.
+    pub fn begin_dv_picker(&mut self) {
+        if self.mode != AppMode::Sheets {
+            self.status = "Data validation is a Sheets action.".into();
+            return;
+        }
+        let addr = self.sheet.selected;
+        match self.sheet.dv_dropdown_choices(addr) {
+            Some(choices) if !choices.is_empty() => {
+                let current = self.sheet.display(addr);
+                let highlight = choices
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case(&current))
+                    .unwrap_or(0);
+                self.open_error = None;
+                self.sheet_edit = None;
+                self.status = self.locale.tf(
+                    "dv.picker.prompt",
+                    &[&addr.name(), &choices.len().to_string()],
+                );
+                self.dv_picker = Some((addr, choices, highlight));
+            }
+            Some(_) => {
+                self.status = self.locale.tf("dv.picker.empty", &[&addr.name()]);
+            }
+            None => {
+                self.status = self.locale.tf("dv.picker.none", &[&addr.name()]);
+            }
+        }
+    }
+
+    /// Move the picker highlight (wraps; no-op when closed).
+    pub fn dv_picker_move(&mut self, delta: i32) {
+        if let Some((_, choices, highlight)) = &mut self.dv_picker {
+            if !choices.is_empty() {
+                let n = choices.len() as i32;
+                *highlight = (*highlight as i32 + delta).rem_euclid(n) as usize;
+            }
+        }
+    }
+
+    /// Apply the highlighted (or clicked) picker choice.
+    /// `dv_apply_choice` re-checks the exact listed spelling
+    /// and every covering rule, so a stale picker cannot
+    /// smuggle an unlisted value past a Stop rule; a refusal
+    /// keeps the picker up and says so.
+    pub fn confirm_dv_picker(&mut self, index: Option<usize>) {
+        let Some((addr, choices, highlight)) = self.dv_picker.clone() else {
+            return;
+        };
+        let Some(choice) = choices.get(index.unwrap_or(highlight)).cloned() else {
+            return;
+        };
+        if self.sheet.dv_apply_choice(addr, &choice) {
+            self.dv_picker = None;
+            self.dirty = true;
+            self.recalc_workbook_ui();
+            self.status = self
+                .locale
+                .tf("dv.picker.applied", &[&addr.name(), &choice]);
+        } else {
+            self.status = self
+                .locale
+                .tf("dv.picker.refused", &[&addr.name(), &choice]);
+        }
+    }
+
+    /// Writer Insert > Contents: insert a generated table of
+    /// contents after the current paragraph (one undo step).
+    /// No headings is an honest no-op, never an empty shell.
+    pub fn insert_contents(&mut self) {
+        if self.mode != AppMode::Writer {
+            self.status = "Contents is a Writer action.".into();
+            return;
+        }
+        let at = (self.writer_block + 1).min(self.doc.blocks.len());
+        let n = self.doc.insert_table_of_contents(at);
+        if n == 0 {
+            // Action dispatch armed dirty; caller restores it
+            // via was_dirty when nothing was inserted (below).
+            self.status =
+                "Contents: no Heading 1-3 paragraphs yet, so nothing was inserted.".into();
+        } else {
+            self.writer_block = at;
+            self.status = format!(
+                "Inserted table of contents ({n} heading(s), no page numbers - no true pagination; undo reverts)."
+            );
+        }
+    }
+
+    /// Writer Review > Stats: document statistics panel
+    /// (read-only; words/chars/sentences/reading+speaking).
+    pub fn show_writer_stats(&mut self) {
+        if self.mode != AppMode::Writer {
+            self.status = "Statistics is a Writer action.".into();
+            return;
+        }
+        let st = self.doc.stats();
+        self.info_panel = Some((
+            "Document statistics".into(),
+            vec![
+                format!("Words: {}", st.words),
+                format!(
+                    "Characters: {} ({} without spaces)",
+                    st.chars, st.chars_no_spaces
+                ),
+                format!("Sentences: {}", st.sentences),
+                format!(
+                    "Paragraphs: {} ({} heading(s), {} title(s), {} list item(s))",
+                    st.paragraphs, st.headings, st.titles, st.list_items
+                ),
+                format!("Tables: {} ({} cell(s))", st.tables, st.table_cells),
+                format!(
+                    "Reading time: {} min at 200 wpm; speaking: {} min at 130 wpm",
+                    st.reading_minutes, st.speaking_minutes
+                ),
+                "Estimate from word counts; Esc closes.".into(),
+            ],
+        ));
+        self.status = format!("{} words. Statistics panel open (Esc closes).", st.words);
+    }
+
+    /// Slides Show > Timing: presenter timing plan panel
+    /// (notes words at 130 wpm + 5 s transition per slide;
+    /// slides without notes are flagged, not guessed).
+    pub fn show_deck_timing(&mut self) {
+        if self.mode != AppMode::Slides {
+            self.status = "Timing is a Slides action.".into();
+            return;
+        }
+        let plan = self.deck.timing_plan(130, 5);
+        let total = self.deck.estimated_talk_secs(130, 5);
+        let mut lines: Vec<String> = plan
+            .iter()
+            .take(14)
+            .map(|t| {
+                format!(
+                    "Slide {}: {} - {}s ({} notes word(s){})",
+                    t.slide + 1,
+                    t.title,
+                    t.total_secs,
+                    t.notes_words,
+                    if t.has_notes { "" } else { ", no notes" }
+                )
+            })
+            .collect();
+        if plan.len() > 14 {
+            lines.push(format!("... and {} more slide(s)", plan.len() - 14));
+        }
+        lines.push(format!(
+            "Total estimate: {} min {}s at 130 wpm + 5s transitions. Esc closes.",
+            total / 60,
+            total % 60
+        ));
+        self.info_panel = Some(("Presenter timing plan".into(), lines));
+        self.status = format!(
+            "Timing plan: about {} min {}s for {} slide(s) (Esc closes).",
+            total / 60,
+            total % 60,
+            plan.len()
+        );
     }
 
     /// Data > Pivot (Leap-25): prompt for a pivot spec over
@@ -1594,6 +1804,22 @@ impl OfficeApp {
         if self.lint_report.is_some() && !matches!(id, "act:lint" | "act:lint-close") {
             return;
         }
+        // Picker / info panel are modal the same way.
+        if self.dv_picker.is_some()
+            && !id.starts_with("dv-choice:")
+            && !matches!(id, "act:dv-pick-close")
+        {
+            return;
+        }
+        if self.info_panel.is_some() && !matches!(id, "act:info-close") {
+            return;
+        }
+        if let Some(n) = id.strip_prefix("dv-choice:") {
+            if let Ok(i) = n.parse::<usize>() {
+                self.confirm_dv_picker(Some(i));
+            }
+            return;
+        }
         if let Some(name) = id.strip_prefix("theme:") {
             if let Some(k) = chrome::theme_from_str(name) {
                 self.kind = k;
@@ -1778,6 +2004,11 @@ impl OfficeApp {
                 | "copy-cells"
                 | "lint"
                 | "lint-close"
+                | "dv-pick"
+                | "dv-pick-close"
+                | "stats"
+                | "timing"
+                | "info-close"
         ) {
             self.dirty = true;
         }
@@ -2070,6 +2301,17 @@ impl OfficeApp {
             (AppMode::Sheets, "validate") => self.begin_validate(),
             (AppMode::Sheets, "clear-validate") => self.clear_validate(),
             (AppMode::Sheets, "pivot") => self.begin_pivot(),
+            (AppMode::Sheets, "dv-pick") => self.begin_dv_picker(),
+            (_, "dv-pick-close") => self.escape(),
+            (AppMode::Writer, "contents") => {
+                self.insert_contents();
+                if self.status.starts_with("Contents: no") {
+                    self.dirty = was_dirty;
+                }
+            }
+            (AppMode::Writer, "stats") => self.show_writer_stats(),
+            (AppMode::Slides, "timing") => self.show_deck_timing(),
+            (_, "info-close") => self.escape(),
             (_, "cf-confirm") => self.confirm_conditional(),
             (_, "cf-close") => self.escape(),
             (_, "dv-confirm") => self.confirm_validate(),
@@ -2255,7 +2497,7 @@ impl OfficeApp {
     }
 
     pub fn type_text(&mut self, s: &str) {
-        if self.lint_report.is_some() {
+        if self.lint_report.is_some() || self.dv_picker.is_some() || self.info_panel.is_some() {
             return;
         }
         if let Some(buf) = &mut self.open_prompt {
@@ -2340,7 +2582,7 @@ impl OfficeApp {
     }
 
     pub fn backspace(&mut self) {
-        if self.lint_report.is_some() {
+        if self.lint_report.is_some() || self.dv_picker.is_some() || self.info_panel.is_some() {
             return;
         }
         if let Some(buf) = &mut self.open_prompt {
@@ -2427,7 +2669,11 @@ impl OfficeApp {
     }
 
     pub fn enter(&mut self) {
-        if self.lint_report.is_some() {
+        if self.dv_picker.is_some() {
+            self.confirm_dv_picker(None);
+            return;
+        }
+        if self.lint_report.is_some() || self.info_panel.is_some() {
             return;
         }
         if self.open_prompt.is_some() {
@@ -2530,6 +2776,12 @@ impl OfficeApp {
     }
 
     pub fn move_selection(&mut self, dx: i32, dy: i32) {
+        if self.dv_picker.is_some() {
+            if dy != 0 {
+                self.dv_picker_move(dy);
+            }
+            return;
+        }
         if self.presenting {
             self.present_step(dx + dy > 0);
             return;
@@ -2740,6 +2992,7 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                 buttons: vec![
                     b("act:table", "Table", "table"),
                     b("act:heading", "Heading", "heading"),
+                    b("act:contents", "Contents", "contents"),
                 ],
             },
             RibbonGroup {
@@ -2771,6 +3024,7 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                     b("act:lint", "Lint", "lint"),
                     b("act:find", "Find", "find"),
                     b("act:replace", "Replace", "find"),
+                    b("act:stats", "Stats", "stats"),
                     b("act:undo", "Undo", "undo"),
                 ],
             },
@@ -2836,6 +3090,7 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                     b("act:conditional", "Conditional", "conditional"),
                     b("act:clear-conditional", "Clear cond.", "clear-conditional"),
                     b("act:validate", "Validate", "validate"),
+                    b("act:dv-pick", "Pick", "pick"),
                     b("act:pivot", "Pivot", "pivot"),
                     b("act:clear-validate", "Clear valid.", "clear-validate"),
                     b("act:freeze", "Freeze", "freeze"),
@@ -2889,6 +3144,9 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                 buttons: vec![
                     b("act:from-start", "From start", "play"),
                     b("act:present", "Present", "play"),
+                    b("act:timing", "Timing", "timing"),
+                    b("act:find", "Find", "find"),
+                    b("act:replace", "Replace", "find"),
                     b("act:undo", "Undo", "undo"),
                 ],
             },
@@ -2919,7 +3177,12 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
             },
             RibbonGroup {
                 label: "Review",
-                buttons: vec![b("act:lint", "Lint", "lint")],
+                buttons: vec![
+                    b("act:lint", "Lint", "lint"),
+                    b("act:timing", "Timing", "timing"),
+                    b("act:find", "Find", "find"),
+                    b("act:replace", "Replace", "find"),
+                ],
             },
         ],
     }
@@ -3378,6 +3641,132 @@ fn glyph(p: &mut Painter, text: &Text, kind: &str, cx: f32, cy: f32, ink: Color)
             p.line(
                 Point::new(cx - 6.0, cy + 4.0),
                 Point::new(cx - 1.0, cy - 6.0),
+                2.2,
+                CRAB,
+            );
+        }
+        "pick" | "validate" => {
+            // List box with a chevron (pick) / check (validate).
+            p.border(Rect::new(cx - 11.0, cy - 9.0, 22.0, 18.0), 3.0, 1.6, ink);
+            if kind == "pick" {
+                p.line(
+                    Point::new(cx - 5.0, cy - 2.0),
+                    Point::new(cx, cy + 3.0),
+                    2.2,
+                    CRAB,
+                );
+                p.line(
+                    Point::new(cx, cy + 3.0),
+                    Point::new(cx + 5.0, cy - 2.0),
+                    2.2,
+                    CRAB,
+                );
+            } else {
+                p.line(
+                    Point::new(cx - 6.0, cy),
+                    Point::new(cx - 2.0, cy + 4.0),
+                    2.2,
+                    CRAB,
+                );
+                p.line(
+                    Point::new(cx - 2.0, cy + 4.0),
+                    Point::new(cx + 6.0, cy - 5.0),
+                    2.2,
+                    CRAB,
+                );
+            }
+        }
+        "contents" => {
+            // Heading lines with dotted leaders.
+            for i in 0..3 {
+                let y = cy - 7.0 + i as f32 * 7.0;
+                let indent = if i == 1 { 3.0 } else { 0.0 };
+                p.line(
+                    Point::new(cx - 10.0 + indent, y),
+                    Point::new(cx + 2.0, y),
+                    2.2,
+                    ink,
+                );
+                p.circle(Point::new(cx + 7.0, y), 1.4, ink);
+                p.circle(Point::new(cx + 11.0, y), 1.4, ink);
+            }
+        }
+        "stats" => {
+            // Three bars of rising height.
+            for (i, hgt) in [7.0, 12.0, 17.0].iter().enumerate() {
+                p.fill_rect(
+                    Rect::new(cx - 10.0 + i as f32 * 8.0, cy + 9.0 - hgt, 5.0, *hgt),
+                    if i == 2 { CRAB } else { ink },
+                );
+            }
+        }
+        "timing" => {
+            // Clock face with hands.
+            p.circle(Point::new(cx, cy), 10.0, ink.with_alpha(40));
+            p.border(Rect::new(cx - 10.0, cy - 10.0, 20.0, 20.0), 10.0, 1.8, ink);
+            p.line(Point::new(cx, cy), Point::new(cx, cy - 6.0), 2.0, ink);
+            p.line(
+                Point::new(cx, cy),
+                Point::new(cx + 5.0, cy + 2.0),
+                2.0,
+                CRAB,
+            );
+        }
+        "conditional" | "pivot" => {
+            // Grid; conditional shades one cell, pivot shades
+            // the header row and column.
+            let r = Rect::new(cx - 11.0, cy - 9.0, 22.0, 18.0);
+            p.border(r, 2.0, 1.6, ink);
+            p.line(
+                Point::new(cx - 3.5, cy - 9.0),
+                Point::new(cx - 3.5, cy + 9.0),
+                1.2,
+                ink,
+            );
+            p.line(
+                Point::new(cx + 3.5, cy - 9.0),
+                Point::new(cx + 3.5, cy + 9.0),
+                1.2,
+                ink,
+            );
+            p.line(
+                Point::new(cx - 11.0, cy - 3.0),
+                Point::new(cx + 11.0, cy - 3.0),
+                1.2,
+                ink,
+            );
+            p.line(
+                Point::new(cx - 11.0, cy + 3.0),
+                Point::new(cx + 11.0, cy + 3.0),
+                1.2,
+                ink,
+            );
+            if kind == "conditional" {
+                p.fill_rect(
+                    Rect::new(cx - 3.5, cy - 3.0, 7.0, 6.0),
+                    CRAB.with_alpha(200),
+                );
+            } else {
+                p.fill_rect(
+                    Rect::new(cx - 11.0, cy - 9.0, 22.0, 6.0),
+                    ink.with_alpha(120),
+                );
+                p.fill_rect(
+                    Rect::new(cx - 11.0, cy - 3.0, 7.5, 12.0),
+                    CRAB.with_alpha(160),
+                );
+            }
+        }
+        "clear-conditional" | "clear-validate" => {
+            p.line(
+                Point::new(cx - 7.0, cy - 7.0),
+                Point::new(cx + 7.0, cy + 7.0),
+                2.2,
+                ink,
+            );
+            p.line(
+                Point::new(cx + 7.0, cy - 7.0),
+                Point::new(cx - 7.0, cy + 7.0),
                 2.2,
                 CRAB,
             );
@@ -6437,6 +6826,146 @@ fn draw_lint_overlay(
     draw_overlay_buttons(app, text, p, card, pal, &[("act:lint-close", "Close")]);
 }
 
+fn draw_dv_picker_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    let Some((addr, choices, highlight)) = app.dv_picker.clone() else {
+        return;
+    };
+    p.fill_rect(
+        Rect::new(0.0, chrome::title_h(), w, h - chrome::title_h()),
+        Color::BLACK.with_alpha(96),
+    );
+    // Window of at most 10 rows around the highlight; the
+    // count line keeps the full list size honest.
+    let shown = choices.len().min(10);
+    let start = highlight
+        .saturating_sub(shown / 2)
+        .min(choices.len() - shown);
+    let card_w = 460.0f32.min(w - 48.0);
+    let card_h = 150.0 + shown as f32 * 34.0;
+    let card = Rect::new((w - card_w) / 2.0, (h - card_h) / 2.0, card_w, card_h);
+    chrome::card(p, card, pal, glass);
+    if glass {
+        p.rounded_rect(card, 12.0, pal.paper);
+        p.border(card, 12.0, 1.2, pal.border_strong);
+    }
+    let x = card.x() + 24.0;
+    let inner_w = card_w - 48.0;
+    chrome::heading(
+        text,
+        p,
+        &app.locale.tf("dv.picker.title", &[&addr.name()]),
+        x,
+        card.y() + 34.0,
+        pal,
+    );
+    text.draw(
+        p,
+        &text.fit(
+            &app.locale.tf(
+                "dv.picker.hint",
+                &[
+                    &(start + 1).to_string(),
+                    &(start + shown).to_string(),
+                    &choices.len().to_string(),
+                ],
+            ),
+            12.5,
+            inner_w,
+        ),
+        x,
+        card.y() + 58.0,
+        12.5,
+        pal.muted,
+    );
+    let current = app.sheet.display(addr);
+    for (row, i) in (start..start + shown).enumerate() {
+        let r = Rect::new(x, card.y() + 72.0 + row as f32 * 34.0, inner_w, 30.0);
+        if i == highlight {
+            p.rounded_rect(r, 8.0, pal.hover);
+            p.border(r, 8.0, 1.4, pal.accent);
+        } else if r.contains(app.hover) {
+            p.rounded_rect(r, 8.0, pal.chip);
+        }
+        let mark = if choices[i].eq_ignore_ascii_case(&current) {
+            "  (current)"
+        } else {
+            ""
+        };
+        text.draw(
+            p,
+            &text.fit(&format!("{}{mark}", choices[i]), 13.5, inner_w - 24.0),
+            r.x() + 12.0,
+            r.center().y + 4.5,
+            13.5,
+            pal.ink,
+        );
+        app.hits.push_semantic(
+            r,
+            format!("dv-choice:{i}"),
+            HitMeta::button(format!("{}: {}", addr.name(), choices[i]))
+                .role(ui::Role::ListItem)
+                .group(app.locale.t("dv.picker.title").replace("{0}", &addr.name()))
+                .selected(i == highlight),
+        );
+    }
+    draw_overlay_buttons(app, text, p, card, pal, &[("act:dv-pick-close", "Cancel")]);
+}
+
+fn draw_info_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    let Some((title, lines)) = app.info_panel.clone() else {
+        return;
+    };
+    p.fill_rect(
+        Rect::new(0.0, chrome::title_h(), w, h - chrome::title_h()),
+        Color::BLACK.with_alpha(96),
+    );
+    let card_w = 620.0f32.min(w - 48.0);
+    let card_h = (140.0 + lines.len() as f32 * 23.0).min(h - 120.0);
+    let card = Rect::new((w - card_w) / 2.0, (h - card_h) / 2.0, card_w, card_h);
+    chrome::card(p, card, pal, glass);
+    if glass {
+        p.rounded_rect(card, 12.0, pal.paper);
+        p.border(card, 12.0, 1.2, pal.border_strong);
+    }
+    let x = card.x() + 24.0;
+    let inner_w = card_w - 48.0;
+    chrome::heading(text, p, &title, x, card.y() + 34.0, pal);
+    for (i, line) in lines.iter().enumerate() {
+        text.draw(
+            p,
+            &text.fit(line, 13.0, inner_w),
+            x,
+            card.y() + 66.0 + i as f32 * 23.0,
+            13.0,
+            pal.ink,
+        );
+    }
+    app.hits.push_semantic(
+        Rect::new(x, card.y() + 44.0, inner_w, (card_h - 110.0).max(24.0)),
+        "info-summary",
+        HitMeta::button(format!("{title}: {}", lines.join("; ")))
+            .role(ui::Role::Label)
+            .disabled(true),
+    );
+    draw_overlay_buttons(app, text, p, card, pal, &[("act:info-close", "Close")]);
+}
+
 fn draw_overlay_buttons(
     app: &mut OfficeApp,
     text: &Text,
@@ -6538,6 +7067,8 @@ pub fn draw(app: &mut OfficeApp, text: &Text, fb: &mut Framebuffer, w: f32, h: f
     );
     draw_open_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_lint_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_dv_picker_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_info_overlay(app, text, &mut p, w, h, &pal, glass);
     let status = app.status.clone();
     chrome::draw_statusbar(text, &mut p, w, h, &status, &right, app.kind, &pal);
     app.hits.push_semantic(
@@ -7367,5 +7898,90 @@ mod gui_wiring_tests {
                 .entries()
                 .any(|(_, id, meta)| { id == "cell:E2" && meta.label.contains("spills") }));
         }
+    }
+    #[test]
+    fn dv_picker_toc_stats_timing_and_deck_find() {
+        // Picker: list rule, open, move, apply exact spelling.
+        let mut app = OfficeApp::new(ThemeKind::Light, AppMode::Sheets, true);
+        app.sheet.set(CellAddr::parse("F1").unwrap(), "Status");
+        app.sheet.set(CellAddr::parse("F2").unwrap(), "Open");
+        let rule = crate::sheet::DvRule::parse(
+            "list:Open,In progress,Done",
+            CellAddr::parse("F2").unwrap(),
+            CellAddr::parse("F7").unwrap(),
+        )
+        .expect("list rule parses");
+        assert!(app.sheet.add_dv_rule(rule));
+        app.sheet.selected = CellAddr::parse("F2").unwrap();
+        app.begin_dv_picker();
+        let (_, choices, highlight) = app.dv_picker.clone().expect("picker up");
+        assert_eq!(choices, ["Open", "In progress", "Done"]);
+        assert_eq!(highlight, 0, "current value highlighted");
+        app.move_selection(0, 1);
+        app.move_selection(0, 1);
+        app.enter();
+        assert!(app.dv_picker.is_none());
+        assert_eq!(app.sheet.display(CellAddr::parse("F2").unwrap()), "Done");
+        assert!(app.dirty);
+        // No rule: honest refusal, no picker.
+        app.sheet.selected = CellAddr::parse("A1").unwrap();
+        app.begin_dv_picker();
+        assert!(app.dv_picker.is_none());
+        assert!(app.status.contains("no dropdown list"), "{}", app.status);
+        // Esc closes unchanged; click choice applies.
+        app.sheet.selected = CellAddr::parse("F3").unwrap();
+        app.begin_dv_picker();
+        app.escape();
+        assert!(app.dv_picker.is_none());
+        app.begin_dv_picker();
+        app.activate("dv-choice:1");
+        assert_eq!(
+            app.sheet.display(CellAddr::parse("F3").unwrap()),
+            "In progress"
+        );
+        // Modal: background activation refused while picker up.
+        app.begin_dv_picker();
+        app.activate("act:sum");
+        assert!(app.dv_picker.is_some());
+
+        // Writer TOC + stats.
+        let mut app = OfficeApp::new(ThemeKind::Light, AppMode::Writer, true);
+        let headings = app.doc.table_of_contents().len();
+        assert!(headings > 0, "demo doc has headings");
+        let blocks = app.doc.blocks.len();
+        app.activate("act:contents");
+        assert_eq!(app.doc.blocks.len(), blocks + headings + 1);
+        app.activate("act:stats");
+        let (title, lines) = app.info_panel.clone().expect("stats panel");
+        assert_eq!(title, "Document statistics");
+        assert!(lines.iter().any(|l| l.starts_with("Words:")), "{lines:?}");
+        assert!(!app.dirty || app.doc.blocks.len() > blocks);
+        app.escape();
+        assert!(app.info_panel.is_none());
+
+        // Slides timing + deck find/replace.
+        let mut app = OfficeApp::new(ThemeKind::Light, AppMode::Slides, true);
+        app.activate("act:timing");
+        let (title, lines) = app.info_panel.clone().expect("timing panel");
+        assert_eq!(title, "Presenter timing plan");
+        assert!(
+            lines.last().unwrap().starts_with("Total estimate:"),
+            "{lines:?}"
+        );
+        app.escape();
+        let needle = app.deck.slides[0].title();
+        let word = needle.split_whitespace().next().unwrap_or("").to_string();
+        assert!(!word.is_empty());
+        app.begin_find();
+        app.type_text(&word);
+        app.enter();
+        assert!(app.status.contains("Match"), "{}", app.status);
+        app.escape();
+        app.begin_replace();
+        app.type_text(&word);
+        app.enter();
+        app.type_text("Zqx");
+        app.enter();
+        assert!(app.deck.find("Zqx").len() >= 1);
     }
 }

@@ -230,6 +230,19 @@ pub const KEYS: &[&str] = &[
     "rotate.confirm",
     "rotate.note",
     "a11y.rotate_dialog",
+    "action.timeline",
+    "dialog.timeline_title",
+    "timeline.file_label",
+    "timeline.file_hint",
+    "timeline.refresh",
+    "timeline.no_snapshots",
+    "timeline.run_first",
+    "timeline.failed",
+    "timeline.more",
+    "status.timeline_open",
+    "a11y.timeline_dialog",
+    "a11y.timeline_summary",
+    "a11y.close_timeline",
 ];
 
 fn catalog(language: &str, key: &str) -> Option<&'static str> {
@@ -548,6 +561,19 @@ const EN: &[(&str, &str)] = &[
     ("rotate.confirm", "Confirm rotation"),
     ("rotate.note", "Re-signs every snapshot with the new key and points auto-sign at it. Invalid signatures block rotation; the old seed is retired, never deleted here."),
     ("a11y.rotate_dialog", "Rotate signing key dialog"),
+    ("action.timeline", "Timeline..."),
+    ("dialog.timeline_title", "Snapshot timeline"),
+    ("timeline.file_label", "File history path"),
+    ("timeline.file_hint", "Optional: relative path for version history, then Enter"),
+    ("timeline.refresh", "Refresh"),
+    ("timeline.no_snapshots", "No snapshots yet for {name}."),
+    ("timeline.run_first", "Run a backup twice to see growth, churn and deleted-file recovery here. Read-only; nothing is restored from this dialog."),
+    ("timeline.failed", "Timeline unavailable: {error}"),
+    ("timeline.more", "... and {count} more line(s) (crabby-backup --timeline lists them all)"),
+    ("status.timeline_open", "Timeline open (read-only). Esc closes."),
+    ("a11y.timeline_dialog", "Snapshot timeline dialog"),
+    ("a11y.timeline_summary", "Timeline: {summary}"),
+    ("a11y.close_timeline", "Close timeline"),
 ];
 
 const ES: &[(&str, &str)] = &[
@@ -781,6 +807,19 @@ const ES: &[(&str, &str)] = &[
     ("rotate.confirm", "Confirmar rotación"),
     ("rotate.note", "Vuelve a firmar cada instantánea con la clave nueva y apunta la firma automática a ella. Las firmas inválidas bloquean la rotación; la semilla antigua se retira, nunca se borra aquí."),
     ("a11y.rotate_dialog", "Diálogo de rotación de clave de firma"),
+    ("action.timeline", "Historial..."),
+    ("dialog.timeline_title", "Historial de instantáneas"),
+    ("timeline.file_label", "Ruta para historial"),
+    ("timeline.file_hint", "Opcional: ruta relativa para ver versiones, luego Enter"),
+    ("timeline.refresh", "Actualizar"),
+    ("timeline.no_snapshots", "Aún no hay instantáneas para {name}."),
+    ("timeline.run_first", "Haz dos copias para ver crecimiento, cambios y archivos borrados. Solo lectura; nada se restaura aquí."),
+    ("timeline.failed", "Historial no disponible: {error}"),
+    ("timeline.more", "... y {count} línea(s) más (--timeline las lista todas)"),
+    ("status.timeline_open", "Historial abierto (solo lectura). Esc cierra."),
+    ("a11y.timeline_dialog", "Diálogo de historial"),
+    ("a11y.timeline_summary", "Historial: {summary}"),
+    ("a11y.close_timeline", "Cerrar historial"),
 ];
 
 const DE: &[(&str, &str)] = &[
@@ -1014,6 +1053,19 @@ const DE: &[(&str, &str)] = &[
     ("rotate.confirm", "Rotation bestätigen"),
     ("rotate.note", "Signiert jeden Snapshot mit dem neuen Schlüssel neu und richtet die Auto-Signatur darauf aus. Ungültige Signaturen blockieren die Rotation; der alte Seed wird hier nie gelöscht."),
     ("a11y.rotate_dialog", "Dialog zum Rotieren des Signaturschlüssels"),
+    ("action.timeline", "Verlauf..."),
+    ("dialog.timeline_title", "Snapshot-Verlauf"),
+    ("timeline.file_label", "Pfad für Dateiverlauf"),
+    ("timeline.file_hint", "Optional: relativer Pfad für Versionen, dann Enter"),
+    ("timeline.refresh", "Aktualisieren"),
+    ("timeline.no_snapshots", "Noch keine Snapshots für {name}."),
+    ("timeline.run_first", "Zweimal sichern, um Wachstum, Änderungen und gelöschte Dateien zu sehen. Nur Lesen; hier wird nichts wiederhergestellt."),
+    ("timeline.failed", "Verlauf nicht verfügbar: {error}"),
+    ("timeline.more", "... und {count} weitere Zeile(n) (--timeline listet alle)"),
+    ("status.timeline_open", "Verlauf offen (nur Lesen). Esc schließt."),
+    ("a11y.timeline_dialog", "Snapshot-Verlauf-Dialog"),
+    ("a11y.timeline_summary", "Verlauf: {summary}"),
+    ("a11y.close_timeline", "Verlauf schließen"),
 ];
 
 const FR: &[(&str, &str)] = &[
@@ -1247,6 +1299,19 @@ const FR: &[(&str, &str)] = &[
     ("rotate.confirm", "Confirmer la rotation"),
     ("rotate.note", "Re-signe chaque instantané avec la nouvelle clé et y pointe la signature automatique. Les signatures invalides bloquent la rotation ; l'ancienne graine n'est jamais supprimée ici."),
     ("a11y.rotate_dialog", "Boîte de dialogue de rotation de clé de signature"),
+    ("action.timeline", "Historique..."),
+    ("dialog.timeline_title", "Historique des instantanés"),
+    ("timeline.file_label", "Chemin pour l'historique"),
+    ("timeline.file_hint", "Optionnel : chemin relatif pour les versions, puis Entrée"),
+    ("timeline.refresh", "Actualiser"),
+    ("timeline.no_snapshots", "Aucun instantané pour {name} pour l'instant."),
+    ("timeline.run_first", "Lancez deux sauvegardes pour voir croissance, changements et fichiers supprimés. Lecture seule ; rien n'est restauré ici."),
+    ("timeline.failed", "Historique indisponible : {error}"),
+    ("timeline.more", "... et {count} ligne(s) de plus (--timeline les liste toutes)"),
+    ("status.timeline_open", "Historique ouvert (lecture seule). Échap ferme."),
+    ("a11y.timeline_dialog", "Dialogue d'historique"),
+    ("a11y.timeline_summary", "Historique : {summary}"),
+    ("a11y.close_timeline", "Fermer l'historique"),
 ];
 
 #[cfg(test)]

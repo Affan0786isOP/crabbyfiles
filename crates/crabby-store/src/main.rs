@@ -193,6 +193,12 @@ struct App {
     /// Update channel policy (engine channels module).
     channel: Channel,
     channel_dialog: bool,
+    /// Host-conditions dialog (Leap-27 GUI wiring of the
+    /// Leap-7 probe): observed battery/AC/link facts with
+    /// unknowns named, never guessed. Read-only; opening it
+    /// downloads and installs nothing.
+    host_dialog: bool,
+    host_probe: Option<HostProbe>,
     /// Rollback consent collected in the channel dialog, bound to
     /// one exact (app, from, to) candidate. Both flags start
     /// false, reset on close/cancel/channel switch, and are
@@ -471,6 +477,8 @@ impl App {
             checking: false,
             channel,
             channel_dialog: false,
+            host_dialog: false,
+            host_probe: None,
             rollback_consent: None,
             rollback_demo: false,
             plan_demo: false,
@@ -791,6 +799,44 @@ impl App {
     /// register, over a disabled Dialog node for the surface.
     fn register_hits(&mut self, w: f32, h: f32) {
         self.hits.clear();
+        if self.host_dialog {
+            let d = host_dialog_rect(self, w, h);
+            self.hits.push_semantic(
+                d,
+                "host-dialog",
+                HitMeta::button(self.t("host_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(
+                    d.x() + 24.0,
+                    d.y() + 56.0,
+                    d.width() - 48.0,
+                    (d.height() - 130.0).max(24.0),
+                ),
+                "host-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("host_title"),
+                    self.host_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let (refresh, close) = host_button_rects(d);
+            self.hits.push_semantic(
+                refresh,
+                "host-refresh",
+                HitMeta::button(self.t("host_refresh")),
+            );
+            self.hits.push_semantic(
+                close,
+                "host-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
         if self.channel_dialog {
             let d = channel_dialog_rect(self, w, h);
             self.hits.push_semantic(
@@ -1059,6 +1105,13 @@ impl App {
                         .access_key('u'),
                     );
                 }
+                if let Some(btn) = lay.host_btn {
+                    self.hits.push_semantic(
+                        btn,
+                        "host-open",
+                        HitMeta::button(self.t("host_title")).access_key('h'),
+                    );
+                }
                 if let Some(btn) = lay.check_updates {
                     self.hits.push_semantic(
                         btn,
@@ -1242,6 +1295,15 @@ impl App {
                 self.pending_focus = Some("detail-action".into());
             }
             "check-updates" => self.start_check(),
+            "host-open" => self.open_host_dialog(),
+            "host-refresh" => {
+                self.host_probe = Some(probe_real_host_conditions());
+                self.status = self.t("host_open_status").to_string();
+            }
+            "host-close" => {
+                self.host_dialog = false;
+                self.pending_focus = Some("host-open".into());
+            }
             "channel-open" => {
                 self.open_channel_dialog();
                 self.pending_focus = Some(
@@ -1328,7 +1390,9 @@ impl App {
         let search_focused = self.a11y.focused_id() == Some("search");
         match key {
             Key::Escape => {
-                if self.channel_dialog {
+                if self.host_dialog {
+                    self.activate("host-close");
+                } else if self.channel_dialog {
                     self.activate("channel-close");
                 } else if self.view == View::Detail {
                     self.activate("detail-back");
@@ -1366,7 +1430,8 @@ impl App {
             Key::Char(c)
                 if (modifiers.ctrl || modifiers.meta)
                     && c.eq_ignore_ascii_case(&'f')
-                    && !self.channel_dialog =>
+                    && !self.channel_dialog
+                    && !self.host_dialog =>
             {
                 if self.a11y.focus("search") {
                     self.view = View::Home;
@@ -1379,7 +1444,9 @@ impl App {
             // model: typing appends, Backspace pops); Up/Down
             // still leave it for the lists.
             Key::Left | Key::Right | Key::Home | Key::End if search_focused => false,
-            Key::PageUp | Key::PageDown if !self.channel_dialog && self.view != View::Detail => {
+            Key::PageUp | Key::PageDown
+                if !self.channel_dialog && !self.host_dialog && self.view != View::Detail =>
+            {
                 self.scroll_by(if key == Key::PageDown { 3 } else { -3 });
                 true
             }
@@ -1455,7 +1522,7 @@ impl App {
                     }
                 }
                 ui::A11yCommand::SetText { action_id, text } => {
-                    if action_id == "search" && !self.channel_dialog {
+                    if action_id == "search" && !self.channel_dialog && !self.host_dialog {
                         self.set_query(text);
                         self.view = View::Home;
                         self.a11y.focus("search");
@@ -1946,6 +2013,31 @@ impl App {
         }
         self.rollback_consent = None;
         self.channel_dialog = false;
+    }
+
+    /// Host-conditions lines for the dialog: the probe's own
+    /// observed/unknown account plus the scheduling consequence
+    /// under the default policy (Notify: automatic work never
+    /// runs, whatever the host facts are).
+    fn host_lines(&self) -> Vec<String> {
+        let Some(probe) = &self.host_probe else {
+            return vec![self.t("host_not_probed").to_string()];
+        };
+        let mut lines = probe.lines();
+        lines.push(format!(
+            "{}: {}",
+            self.t("host_pending"),
+            self.store.updates_pending()
+        ));
+        lines.push(self.t("host_policy_note").to_string());
+        lines
+    }
+
+    fn open_host_dialog(&mut self) {
+        self.host_probe = Some(probe_real_host_conditions());
+        self.host_dialog = true;
+        self.status = self.t("host_open_status").to_string();
+        self.pending_focus = Some("host-refresh".into());
     }
 
     fn open_channel_dialog(&mut self) {
@@ -3173,6 +3265,7 @@ struct Layout {
     detail_uninstall: Option<Rect>,
     check_updates: Option<Rect>,
     channel_btn: Option<Rect>,
+    host_btn: Option<Rect>,
     verify_btn: Option<Rect>,
     reclaim_btn: Option<Rect>,
 }
@@ -3216,6 +3309,7 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
     let mut detail_uninstall = None;
     let mut check_updates = None;
     let mut channel_btn = None;
+    let mut host_btn = None;
     let mut verify_btn = None;
     let mut reclaim_btn = None;
     let mut scroll_up = None;
@@ -3257,8 +3351,9 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
     } else {
         // Updates / Library: full-width rows.
         if app.view == View::Updates {
-            check_updates = Some(Rect::new(cx + cw - 176.0, top_h() + 12.0, 176.0, 34.0));
-            channel_btn = Some(Rect::new(cx + cw - 364.0, top_h() + 12.0, 176.0, 34.0));
+            check_updates = Some(Rect::new(cx + cw - 168.0, top_h() + 12.0, 168.0, 34.0));
+            channel_btn = Some(Rect::new(cx + cw - 348.0, top_h() + 12.0, 168.0, 34.0));
+            host_btn = Some(Rect::new(cx + cw - 528.0, top_h() + 12.0, 168.0, 34.0));
         }
         if app.view == View::Library {
             verify_btn = Some(Rect::new(cx + cw - 364.0, top_h() + 12.0, 176.0, 34.0));
@@ -3297,6 +3392,7 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         detail_uninstall,
         check_updates,
         channel_btn,
+        host_btn,
         verify_btn,
         reclaim_btn,
     }
@@ -3556,6 +3652,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     if app.channel_dialog {
         draw_channel_dialog(app, text, &mut p, w, h);
     }
+    if app.host_dialog {
+        draw_host_dialog(app, text, &mut p, w, h);
+    }
     // One registry for pointer/keyboard/AT: sync, ring, publish.
     app.sync_a11y(w, h);
     let suite_pal = app.a11y.palette(app.theme.kind);
@@ -3563,6 +3662,78 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     if let (Some(node), _issues) = app.a11y.publish("Crabby Store", Rect::new(0.0, 0.0, w, h)) {
         app.a11y_shared.set(node);
     }
+}
+
+fn host_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
+    // Wrapped probe/policy lines take two rows each; budget
+    // for that so the policy note is never cut off.
+    let wrapped: usize = app
+        .host_lines()
+        .iter()
+        .take(14)
+        .map(|l| l.chars().count().div_ceil(92).clamp(1, 2))
+        .sum();
+    let dw = (w - 160.0).min(720.0);
+    let dh = (190.0 + wrapped as f32 * 25.0).min(h - 60.0);
+    Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
+}
+
+fn host_button_rects(d: Rect) -> (Rect, Rect) {
+    (
+        Rect::new(d.right() - 274.0, d.bottom() - 56.0, 130.0, 36.0),
+        Rect::new(d.right() - 134.0, d.bottom() - 56.0, 110.0, 36.0),
+    )
+}
+
+fn draw_host_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let theme = &app.theme;
+    let pal = app.a11y.palette(theme.kind);
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let d = host_dialog_rect(app, w, h);
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    // Opaque dialog surface in every theme (Glass included).
+    p.rounded_rect(d, 16.0, pal.paper);
+    p.border(d, 16.0, 1.0, pal.border);
+    text.draw(
+        p,
+        app.t("host_title"),
+        d.x() + 24.0,
+        d.y() + 42.0,
+        19.0,
+        theme.text,
+    );
+    text.draw_right(
+        p,
+        app.t("esc_close"),
+        d.right() - 24.0,
+        d.y() + 42.0,
+        12.0,
+        theme.text_muted,
+    );
+    let mut ly = d.y() + 78.0;
+    for line in app.host_lines().iter().take(14) {
+        if ly > d.bottom() - 76.0 {
+            break;
+        }
+        // Wrap long probe lines instead of truncating facts.
+        for wrapped in text.wrap(line, 12.5, d.width() - 48.0, 2) {
+            if ly > d.bottom() - 76.0 {
+                break;
+            }
+            text.draw(p, &wrapped, d.x() + 24.0, ly, 12.5, theme.text);
+            ly += 21.0;
+        }
+        ly += 4.0;
+    }
+    let (refresh, close) = host_button_rects(d);
+    draw_button(p, text, app, refresh, app.t("host_refresh"), false);
+    draw_button(p, text, app, close, app.t("host_close"), false);
 }
 
 fn channel_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
@@ -3979,6 +4150,9 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
             &format!("{}: {}...", app.t("update_channel"), app.channel.name()),
             false,
         );
+    }
+    if let Some(btn) = lay.host_btn {
+        draw_button(p, text, app, btn, app.t("host_title"), false);
     }
     if let Some(btn) = lay.verify_btn {
         draw_button(p, text, app, btn, app.t("verify_library"), true);
@@ -4486,7 +4660,7 @@ production store server or signing key exists yet)
 
 Usage:
   crabby-store [--theme light|dark|glass] [--locale en|es|fr|de]
-  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security]
+  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|host]
   crabby-store --once
   crabby-store --check-updates [--installed <app-id>=<version> ...]
   crabby-store --export-state --out <file> [--home <dir>]
@@ -6417,6 +6591,7 @@ fn main() {
                     Some("policy") => View::Updates,
                     Some("rollout") => View::Updates,
                     Some("security") => View::Updates,
+                    Some("host") => View::Updates,
                     other => {
                         eprintln!("crabby-store: unknown view {other:?}");
                         std::process::exit(2);
@@ -6520,6 +6695,11 @@ fn main() {
     app.view = start_view;
     if args.iter().any(|a| a == "channel") {
         app.channel_dialog = true;
+    }
+    if args.iter().any(|a| a == "host") {
+        // Real probe of this host (read-only sysfs); the
+        // dialog names unknowns instead of guessing them.
+        app.open_host_dialog();
     }
     if args.iter().any(|a| a == "plan") {
         // Labeled demo fixture only; execution refuses and
@@ -6637,6 +6817,7 @@ fn main() {
                 // the search field focused brings Home forward;
                 // the modal dialog swallows text.
                 if !app.channel_dialog
+                    && !app.host_dialog
                     && (app.view == View::Home || app.a11y.focused_id() == Some("search"))
                 {
                     app.view = View::Home;
@@ -8088,5 +8269,31 @@ mod gui_wiring_tests {
         assert!(note.is_empty(), "{note}");
         assert!(pending_txn(&dir).unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn host_conditions_dialog_wiring() {
+        let mut app = App::new(suite::theme_for(ThemeKind::Light));
+        app.view = View::Updates;
+        app.activate("host-open");
+        assert!(app.host_dialog);
+        assert!(app.host_probe.is_some());
+        let lines = app.host_lines();
+        assert!(lines[0].starts_with("host conditions:"), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("unknown")),
+            "unknowns named, never guessed: {lines:?}"
+        );
+        // Modal registration: only host controls.
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"host-refresh"), "{ids:?}");
+        assert!(ids.contains(&"host-close"), "{ids:?}");
+        assert!(!ids.contains(&"check-updates"), "modal: {ids:?}");
+        // Refresh re-probes; Esc closes back to Updates.
+        app.activate("host-refresh");
+        assert!(app.host_dialog && app.host_probe.is_some());
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+        assert!(!app.host_dialog);
+        assert!(matches!(app.view, View::Updates));
     }
 }
