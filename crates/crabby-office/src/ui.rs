@@ -15,6 +15,7 @@ use crate::export::{export_docx, export_odp, export_ods, export_odt, export_pptx
 use crate::i18n::Locale;
 use crate::import::{import_path, ImportedOffice};
 use crate::lint::{lint_deck, lint_sheets, lint_writer, LintPolicy, LintReport, LintSeverity};
+use crate::mail_merge::{plan_merge, preview_record, FieldMapping, MailMergePlan, MergeSource};
 use crate::pivot::{parse_pivot_spec, pivot_from_sheet, sheet_headers, write_pivot_to_sheet};
 use crate::sheet::{
     recalc_workbook, unix_to_excel_serial, AutoFilter, CellAddr, CellValue, NumFmt, Sheet,
@@ -172,6 +173,21 @@ pub struct OfficeApp {
     /// the trendline recomputes from the same series and
     /// never edits the sheet.
     pub chart_panel: Option<ChartPanel>,
+    /// Writer mail merge (Leap-34): template from the
+    /// document, records from the sheet, preview + plan
+    /// while the modal is up. Read-only; nothing is sent,
+    /// printed or written.
+    pub merge_panel: Option<MergePanel>,
+}
+
+/// State behind the mail-merge modal.
+#[derive(Clone, Debug)]
+pub struct MergePanel {
+    pub template: String,
+    pub source: MergeSource,
+    pub mapping: FieldMapping,
+    pub record: usize,
+    pub plan: MailMergePlan,
 }
 
 /// State behind the chart-analytics modal.
@@ -251,6 +267,7 @@ impl OfficeApp {
             print_panel: None,
             rules_panel: None,
             chart_panel: None,
+            merge_panel: None,
         }
     }
 
@@ -638,6 +655,8 @@ impl OfficeApp {
     pub fn escape(&mut self) {
         if self.pending_confirm.take().is_some() {
             self.status = self.locale.t("cancelled.edits").into();
+        } else if self.merge_panel.take().is_some() {
+            self.status = "Mail merge closed. Document and sheet unchanged.".into();
         } else if self.chart_panel.take().is_some() {
             self.status = "Chart analytics closed. Sheet unchanged.".into();
         } else if self.rules_panel.take().is_some() {
@@ -1405,6 +1424,67 @@ impl OfficeApp {
             }
         }
         self.status = "No other trendline preset fits this series.".into();
+    }
+
+    /// Writer mail merge (Leap-34): template is the
+    /// document text (`{{field}}` placeholders), records
+    /// come from the sheet (header row + rows). Preview +
+    /// plan only; refuses by name when fields, columns or
+    /// records are missing.
+    pub fn begin_mail_merge(&mut self) {
+        if self.mode != AppMode::Writer {
+            self.status = self.locale.t("merge.none").into();
+            return;
+        }
+        let template = self.doc.plain_text();
+        let Some((max_col, max_row)) = self.sheet.used_range() else {
+            self.status = self.locale.t("merge.none").into();
+            return;
+        };
+        let cols = (max_col + 1).min(32);
+        let rows = (max_row + 1).min(1_001);
+        let mut source_rows: Vec<Vec<String>> = Vec::new();
+        for row in 0..rows {
+            let mut cells = Vec::new();
+            for col in 0..cols {
+                cells.push(self.sheet.display(CellAddr::new(col, row)));
+            }
+            if cells.iter().any(|c| !c.trim().is_empty()) {
+                source_rows.push(cells);
+            }
+        }
+        let result = MergeSource::from_rows(source_rows).and_then(|source| {
+            let mapping = FieldMapping::resolve(&template, &source, "")?;
+            let plan = plan_merge(&template, &source, &mapping, None)?;
+            Ok((source, mapping, plan))
+        });
+        match result {
+            Ok((source, mapping, plan)) => {
+                self.status = format!("Mail merge: {} (Esc closes).", plan.summary());
+                self.merge_panel = Some(MergePanel {
+                    template,
+                    source,
+                    mapping,
+                    record: 0,
+                    plan,
+                });
+            }
+            Err(e) => {
+                self.status = format!("Mail merge refused: {e}");
+            }
+        }
+    }
+
+    /// Cycle the preview record; the plan is unchanged.
+    pub fn next_merge_record(&mut self) {
+        if let Some(panel) = &mut self.merge_panel {
+            panel.record = (panel.record + 1) % panel.source.records.len().max(1);
+            self.status = format!(
+                "Mail merge preview record {} of {}.",
+                panel.record + 1,
+                panel.source.records.len()
+            );
+        }
     }
 
     /// Writer Insert > Contents: insert a generated table of
@@ -2181,6 +2261,9 @@ impl OfficeApp {
         if self.chart_panel.is_some() && !matches!(id, "act:chart-close" | "act:chart-cycle") {
             return;
         }
+        if self.merge_panel.is_some() && !matches!(id, "act:merge-close" | "act:merge-next") {
+            return;
+        }
         if self.rules_panel.is_some()
             && !id.starts_with("rule-row:")
             && !matches!(id, "act:rules-close" | "act:rules-delete")
@@ -2698,6 +2781,9 @@ impl OfficeApp {
             (AppMode::Sheets, "chart") => self.begin_chart(),
             (_, "chart-close") => self.escape(),
             (_, "chart-cycle") => self.cycle_chart(),
+            (AppMode::Writer, "mail-merge") => self.begin_mail_merge(),
+            (_, "merge-close") => self.escape(),
+            (_, "merge-next") => self.next_merge_record(),
             (_, "rules-close") => self.escape(),
             (_, "rules-delete") => self.delete_selected_rule(),
             (_, "dv-pick-close") => self.escape(),
@@ -2911,6 +2997,7 @@ impl OfficeApp {
             || self.info_panel.is_some()
             || self.rules_panel.is_some()
             || self.chart_panel.is_some()
+            || self.merge_panel.is_some()
         {
             return;
         }
@@ -3001,6 +3088,7 @@ impl OfficeApp {
             || self.info_panel.is_some()
             || self.rules_panel.is_some()
             || self.chart_panel.is_some()
+            || self.merge_panel.is_some()
         {
             return;
         }
@@ -3461,6 +3549,7 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                     b("act:stats", "Stats", "stats"),
                     b("act:refresh-fields", "Refresh", "contents"),
                     b("act:print-pdf", "Print/PDF", "export"),
+                    b("act:mail-merge", "Mail merge", "merge"),
                     b("act:undo", "Undo", "undo"),
                 ],
             },
@@ -7799,6 +7888,97 @@ fn draw_chart_overlay(
     );
 }
 
+/// Mail-merge modal (Leap-34): mapping, per-record
+/// preview and merge-to-documents plan from the shared
+/// mail-merge model. Opaque card in Glass; next cycles
+/// the preview record, close leaves everything unchanged.
+fn draw_merge_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    let Some(panel) = app.merge_panel.clone() else {
+        return;
+    };
+    p.fill_rect(
+        Rect::new(0.0, chrome::title_h(), w, h - chrome::title_h()),
+        Color::BLACK.with_alpha(96),
+    );
+    let card_w = 760.0f32.min(w - 48.0);
+    let card_h = 560.0f32.min(h - 100.0);
+    let card = Rect::new((w - card_w) / 2.0, (h - card_h) / 2.0, card_w, card_h);
+    chrome::card(p, card, pal, glass);
+    if glass {
+        p.rounded_rect(card, 12.0, pal.paper);
+        p.border(card, 12.0, 1.2, pal.border_strong);
+    }
+    let x = card.x() + 24.0;
+    let inner_w = card_w - 48.0;
+    chrome::heading(
+        text,
+        p,
+        &text.fit(app.locale.t("merge.title"), 17.0, inner_w),
+        x,
+        card.y() + 36.0,
+        pal,
+    );
+    let mut ly = card.y() + 64.0;
+    for line in text.wrap(app.locale.t("merge.note"), 12.0, inner_w, 3) {
+        text.draw(p, &line, x, ly, 12.0, pal.muted);
+        ly += 18.0;
+    }
+    ly += 8.0;
+    let preview = preview_record(&panel.template, &panel.source, &panel.mapping, panel.record)
+        .unwrap_or_else(|e| e);
+    let mut lines = vec![
+        format!("Mapping: {}", panel.mapping.spec()),
+        format!(
+            "Preview record {} of {}:",
+            panel.record + 1,
+            panel.source.records.len()
+        ),
+    ];
+    lines.extend(text.wrap(&preview, 13.0, inner_w, 6));
+    lines.push(panel.plan.summary());
+    lines.extend(panel.plan.lines(6).into_iter().skip(1));
+    for line in lines {
+        if ly > card.bottom() - 70.0 {
+            break;
+        }
+        for wrapped in text.wrap(&line, 13.0, inner_w, 3) {
+            if ly > card.bottom() - 70.0 {
+                break;
+            }
+            text.draw(p, &wrapped, x, ly, 13.0, pal.ink);
+            ly += 20.0;
+        }
+    }
+    app.hits.push_semantic(
+        Rect::new(x, card.y() + 44.0, inner_w, (card_h - 110.0).max(24.0)),
+        "merge-summary",
+        HitMeta::button(format!(
+            "{}: {}",
+            app.locale.t("merge.title"),
+            panel.plan.lines(50).join("; ")
+        ))
+        .role(ui::Role::Label)
+        .disabled(true),
+    );
+    let next = app.locale.t("merge.next").to_string();
+    draw_overlay_buttons(
+        app,
+        text,
+        p,
+        card,
+        pal,
+        &[("act:merge-next", &next), ("act:merge-close", "Close")],
+    );
+}
+
 fn draw_print_overlay(
     app: &mut OfficeApp,
     text: &Text,
@@ -7996,6 +8176,7 @@ pub fn draw(app: &mut OfficeApp, text: &Text, fb: &mut Framebuffer, w: f32, h: f
     draw_rules_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_info_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_chart_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_merge_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_print_overlay(app, text, &mut p, w, h, &pal, glass);
     let status = app.status.clone();
     chrome::draw_statusbar(text, &mut p, w, h, &status, &right, app.kind, &pal);
@@ -8060,6 +8241,36 @@ mod tests {
         assert_eq!(app.dirty, dirty_before);
         app.escape();
         assert!(app.chart_panel.is_none());
+    }
+
+    #[test]
+    fn leap34_mail_merge_panel_previews_and_doc_unchanged() {
+        let mut app = OfficeApp::new(ThemeKind::Glass, AppMode::Writer, false);
+        app.doc =
+            Document::from_plain_text("Welcome", "Dear {{name}} of {{city}}, total {{amount}}.");
+        app.sheet = crate::sheet::Sheet::default();
+        for (col, header) in ["name", "city", "amount"].iter().enumerate() {
+            app.sheet.set(CellAddr::new(col as u32, 0), *header);
+        }
+        app.sheet.set(CellAddr::new(0, 1), "Ada");
+        app.sheet.set(CellAddr::new(1, 1), "Paris");
+        app.sheet.set(CellAddr::new(2, 1), "10");
+        app.sheet.set(CellAddr::new(0, 2), "Bo");
+        app.sheet.set(CellAddr::new(1, 2), "Rome");
+        let doc_before = app.doc.plain_text();
+        app.activate("act:mail-merge");
+        let panel = app.merge_panel.clone().expect("merge panel");
+        assert_eq!(panel.plan.documents, 2);
+        assert!(!panel.plan.ready);
+        assert_eq!(panel.mapping.spec(), "name=name,city=city,amount=amount");
+        app.activate("act:merge-next");
+        assert_eq!(app.merge_panel.as_ref().unwrap().record, 1);
+        // Modal: other actions refuse while it is up.
+        app.activate("act:bold");
+        assert!(app.merge_panel.is_some());
+        assert_eq!(app.doc.plain_text(), doc_before);
+        app.escape();
+        assert!(app.merge_panel.is_none());
     }
 
     #[test]

@@ -259,6 +259,7 @@ pub use signing::{
     RotationReport, RotationRow, SignatureReport, SignatureVerdict, MAX_TRUSTED_KEYS,
     SIGNATURE_NAME,
 };
+pub mod recovery_kit;
 pub mod shared_store;
 pub mod timeline;
 pub mod verify_plan;
@@ -266,6 +267,9 @@ pub mod verify_schedule;
 pub use planning::{
     assess_job, assess_jobs, gfs_prune_candidates, last_success_from_history, plan_gfs_retention,
     CatchUpPolicy, DueAssessment, DueState, GfsDecision, GfsPolicy,
+};
+pub use recovery_kit::{
+    kit_path, load_kit, save_kit, validate_fingerprint, EscrowChoice, RecoveryKitPlan,
 };
 pub use service::{
     assess_job_local, install_stop_signals, local_schedule_label, new_stop_flag, next_after_local,
@@ -5525,6 +5529,16 @@ pub struct Args {
     pub verify_snapshot: Option<String>,
     /// `--verify-tier <manifest|full-hash>` (default full-hash).
     pub verify_tier: Option<String>,
+    /// `--recovery-kit <job-id> --kit-fingerprint <hex>
+    /// [--kit-escrow print|trusted-person|institution|
+    /// split-shares] [--kit-record]`: printable recovery-kit
+    /// summary (Leap-34); fingerprint + escrow only, never
+    /// secret material. `--kit-record` also records the
+    /// plan in the job directory.
+    pub recovery_kit: Option<String>,
+    pub kit_fingerprint: Option<String>,
+    pub kit_escrow: Option<String>,
+    pub kit_record: bool,
     /// `--skip-missed`: overdue jobs wait for next occurrence.
     pub skip_missed: bool,
     /// `--jobs <path>`: jobs file for the GUI / `--once`
@@ -6136,9 +6150,11 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                 }
             }
             "--shared-retire" => a.shared_retire = true,
+            "--kit-record" => a.kit_record = true,
             "--service-plan" | "--service-exe" | "--service-jobs" | "--tz-next" | "--tz"
             | "--tz-due" | "--verify-schedule" | "--verify-set" | "--verify-record"
-            | "--verify-snapshot" | "--verify-tier" => {
+            | "--verify-snapshot" | "--verify-tier" | "--recovery-kit" | "--kit-fingerprint"
+            | "--kit-escrow" => {
                 let flag = arg.clone();
                 let v = it
                     .next()
@@ -6154,6 +6170,9 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                     "--verify-record" => a.verify_record = Some(v),
                     "--verify-snapshot" => a.verify_snapshot = Some(v),
                     "--verify-tier" => a.verify_tier = Some(v),
+                    "--recovery-kit" => a.recovery_kit = Some(v),
+                    "--kit-fingerprint" => a.kit_fingerprint = Some(v),
+                    "--kit-escrow" => a.kit_escrow = Some(v),
                     _ => a.tz = Some(v),
                 }
             }
@@ -6294,6 +6313,20 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
     if let Some(tier) = &a.verify_tier {
         crate::verify_schedule::VerifyTier::parse(tier).map_err(BackupError::Invalid)?;
     }
+    if a.recovery_kit.is_none()
+        && (a.kit_fingerprint.is_some() || a.kit_escrow.is_some() || a.kit_record)
+    {
+        return invalid("--kit-fingerprint/--kit-escrow/--kit-record need --recovery-kit <job-id>");
+    }
+    if a.recovery_kit.is_some() && a.kit_fingerprint.is_none() {
+        return invalid("--recovery-kit needs --kit-fingerprint <hex groups>");
+    }
+    if let Some(fingerprint) = &a.kit_fingerprint {
+        crate::recovery_kit::validate_fingerprint(fingerprint).map_err(BackupError::Invalid)?;
+    }
+    if let Some(escrow) = &a.kit_escrow {
+        crate::recovery_kit::EscrowChoice::parse(escrow).map_err(BackupError::Invalid)?;
+    }
     let shared_cmds = [
         a.shared_store_plan.is_some(),
         a.shared_store_execute.is_some(),
@@ -6342,7 +6375,7 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    restore-empty|verified|restored|
                    restore-conflict|jobs-error|editor-new|
                    editor-edit|editor-error|backup-progress|
-                   bundle|rotate|timeline|verify-schedule picks the state)
+                   bundle|rotate|timeline|verify-schedule|recovery-kit picks the state)
   --once           Print the demo job list to stdout and exit
   --locale <tag>   UI locale, strict: en, es, fr or de catalogs
                    (fr-FR / de_DE.UTF-8 forms accepted; anything
@@ -6419,6 +6452,17 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    proves the manifest parses and says so)
                    and append the result to the job's
                    integrity history. Exit 1 when unhealthy
+  --recovery-kit <job-id> [--jobs <path>]
+                   --kit-fingerprint <hex groups>
+                   [--kit-escrow print|trusted-person|
+                   institution|split-shares] [--kit-record]
+                   Print the printable recovery-kit summary
+                   (job, target, key fingerprint, escrow
+                   choice, recovery steps). The passphrase
+                   and key material are never stored,
+                   printed or transmitted and no escrow
+                   service is contacted. --kit-record also
+                   records the plan in the job directory
   --jobs <path>    Jobs file for the window / --once
                    (default: $CRABBY_BACKUP_JOBS or
                    ~/.config/crabby/backup-jobs.txt)

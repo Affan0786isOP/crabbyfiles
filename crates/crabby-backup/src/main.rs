@@ -557,6 +557,17 @@ struct App {
     verify_demo: bool,
     verify_pending_record: bool,
     verify_note: String,
+    /// Recovery-kit dialog (Leap-34): printable summary
+    /// of the selected job's recorded kit plan, escrow
+    /// cycle + two-step re-record. Demo jobs show a
+    /// labelled in-memory preview and refuse. The GUI
+    /// never accepts secret material; first recording
+    /// with a fingerprint is CLI/agent.
+    kit_dialog: bool,
+    kit_demo: bool,
+    kit_escrow_idx: usize,
+    kit_pending_record: bool,
+    kit_note: String,
     service_kind_idx: usize,
     service_interval_idx: usize,
     /// Stated zone for the local due lines (Leap-32).
@@ -665,6 +676,11 @@ impl App {
             verify_demo: false,
             verify_pending_record: false,
             verify_note: String::new(),
+            kit_dialog: false,
+            kit_demo: false,
+            kit_escrow_idx: 0,
+            kit_pending_record: false,
+            kit_note: String::new(),
             service_kind_idx: 0,
             service_interval_idx: 1,
             service_zone_idx: 0,
@@ -1506,6 +1522,58 @@ impl App {
             }
             return;
         }
+        if self.kit_dialog {
+            let d = service_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "kit-dialog",
+                HitMeta::button(tr(&self.locale, "a11y.kit_dialog", &[]))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "kit-summary",
+                HitMeta::button(self.kit_lines().join("; "))
+                    .role(ui::Role::Label)
+                    .disabled(true),
+            );
+            let rects = verify_button_rects(d);
+            for (rect, id, label) in [
+                (
+                    rects[0],
+                    "kit-escrow",
+                    tr(
+                        &self.locale,
+                        "kit.escrow",
+                        &[("escrow", self.kit_escrow().token())],
+                    ),
+                ),
+                (
+                    rects[1],
+                    "kit-record",
+                    tr(
+                        &self.locale,
+                        if self.kit_pending_record {
+                            "kit.record_confirm"
+                        } else {
+                            "kit.record"
+                        },
+                        &[],
+                    ),
+                ),
+                (rects[2], "kit-close", tr(&self.locale, "action.close", &[])),
+            ] {
+                let meta = HitMeta::button(label);
+                let meta = if id == "kit-close" {
+                    meta.shortcut("Esc")
+                } else {
+                    meta
+                };
+                self.hits.push_semantic(rect, id, meta);
+            }
+            return;
+        }
         if self.service_dialog {
             let d = service_dialog_rect(w, h);
             self.hits.push_semantic(
@@ -1889,6 +1957,11 @@ impl App {
             HitMeta::button(tr(&self.locale, "action.verify_schedule", &[])),
         );
         self.hits.push_semantic(
+            l.kit_btn,
+            "kit-open",
+            HitMeta::button(tr(&self.locale, "action.recovery_kit", &[])),
+        );
+        self.hits.push_semantic(
             l.service_btn,
             "service-open",
             HitMeta::button(tr(&self.locale, "action.service", &[])).access_key('p'),
@@ -2115,6 +2188,17 @@ impl App {
             }
             "verify-cycle" => self.verify_cycle_action(),
             "verify-record" => self.verify_record_action(),
+            "kit-open" => self.open_kit(),
+            "kit-close" => {
+                self.kit_dialog = false;
+                self.kit_pending_record = false;
+                self.pending_focus = Some("kit-open".into());
+            }
+            "kit-escrow" => {
+                self.kit_escrow_idx = (self.kit_escrow_idx + 1) % 4;
+                self.kit_pending_record = false;
+            }
+            "kit-record" => self.kit_record_action(),
             "service-open" => self.open_service(),
             "service-close" => {
                 self.service_dialog = false;
@@ -2365,6 +2449,23 @@ impl App {
             match key {
                 Key::Escape => {
                     self.activate("verify-close");
+                    return true;
+                }
+                Key::Tab => {
+                    let _ = self.a11y.handle_key(if modifiers.shift {
+                        A11yKey::ShiftTab
+                    } else {
+                        A11yKey::Tab
+                    });
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if self.kit_dialog {
+            match key {
+                Key::Escape => {
+                    self.activate("kit-close");
                     return true;
                 }
                 Key::Tab => {
@@ -3569,6 +3670,121 @@ impl App {
         }
     }
 
+    fn kit_escrow(&self) -> EscrowChoice {
+        [
+            EscrowChoice::PrintOnly,
+            EscrowChoice::TrustedPerson,
+            EscrowChoice::Institution,
+            EscrowChoice::SplitShares,
+        ][self.kit_escrow_idx % 4]
+    }
+
+    fn open_kit(&mut self) {
+        self.kit_dialog = true;
+        self.kit_pending_record = false;
+        self.kit_demo = !self.real;
+        self.kit_note = if self.kit_demo {
+            tr(&self.locale, "status.kit_demo", &[])
+        } else {
+            String::new()
+        };
+        self.status = tr(&self.locale, "status.kit_open", &[]);
+        self.pending_focus = Some("kit-escrow".into());
+    }
+
+    /// Demo fixture plan (labelled, in-memory only).
+    fn kit_demo_plan(&self) -> RecoveryKitPlan {
+        let job = self.selected_job();
+        RecoveryKitPlan::new(
+            &job.id,
+            &job.name,
+            &job.destination.display().to_string(),
+            "AB12 CD34 EF56 7890",
+            self.kit_escrow(),
+            7,
+            now_unix(),
+        )
+        .expect("demo kit plan is valid")
+    }
+
+    fn kit_lines(&self) -> Vec<String> {
+        let mut lines = vec![tr(&self.locale, "kit.note", &[])];
+        if self.kit_demo {
+            lines.push(tr(&self.locale, "status.kit_demo", &[]));
+            lines.extend(self.kit_demo_plan().printable_lines());
+            return lines;
+        }
+        let job = self.selected_job();
+        match load_kit(&job.job_dir()) {
+            Ok(Some(plan)) => lines.extend(plan.printable_lines()),
+            Ok(None) => {
+                lines.push(format!("No recovery kit recorded for job {} yet.", job.id));
+                lines.push(
+                    "Record one with: crabby-backup --recovery-kit <job-id> --kit-fingerprint <hex groups> --kit-record (fingerprint only, never the passphrase)."
+                        .into(),
+                );
+            }
+            Err(e) => lines.push(format!(
+                "Recovery-kit file refused ({e}); not overwriting it."
+            )),
+        }
+        if !self.kit_note.is_empty() {
+            lines.push(self.kit_note.clone());
+        }
+        lines
+    }
+
+    fn kit_record_action(&mut self) {
+        if self.kit_demo {
+            self.status = tr(&self.locale, "status.kit_demo", &[]);
+            return;
+        }
+        let job = self.selected_job();
+        let existing = match load_kit(&job.job_dir()) {
+            Ok(Some(plan)) => plan,
+            Ok(None) => {
+                self.kit_note =
+                    "No kit recorded yet: first recording needs a key fingerprint via CLI/agent; the GUI never accepts secret material."
+                        .into();
+                self.status = self.kit_note.clone();
+                return;
+            }
+            Err(e) => {
+                self.kit_note = format!("Recovery-kit file refused ({e}); not overwriting it.");
+                self.status = self.kit_note.clone();
+                return;
+            }
+        };
+        if !self.kit_pending_record {
+            self.kit_pending_record = true;
+            self.kit_note = format!(
+                "Review: re-record kit for job {} with escrow {} (fingerprint {} unchanged), then confirm.",
+                existing.job_id,
+                self.kit_escrow().token(),
+                existing.fingerprint
+            );
+            self.status = self.kit_note.clone();
+            return;
+        }
+        self.kit_pending_record = false;
+        let plan = RecoveryKitPlan {
+            escrow: self.kit_escrow(),
+            snapshot_count: list_snapshots(&job).len(),
+            created_unix: now_unix(),
+            ..existing
+        };
+        match save_kit(&job.job_dir(), &plan) {
+            Ok(_) => {
+                self.kit_note = format!("Recorded {}", plan.summary());
+                self.status = self.kit_note.clone();
+            }
+            Err(e) => {
+                self.kit_note = format!("Recovery kit refused: {e}");
+                self.status = self.kit_note.clone();
+            }
+        }
+    }
+
     fn open_service(&mut self) {
         self.service_dialog = true;
         self.status = tr(&self.locale, "status.service_open", &[]);
@@ -4218,6 +4434,7 @@ struct Layout {
     orch_btn: Rect,
     service_btn: Rect,
     verify_sched_btn: Rect,
+    kit_btn: Rect,
     new_job_btn: Rect,
     edit_job_btn: Rect,
     toggle_job_btn: Rect,
@@ -4250,18 +4467,19 @@ fn layout(w: f32, _h: f32, job_count: usize, job_scroll: usize) -> Layout {
         restore_btn: Rect::new(688.0, 404.0, 176.0, 36.0),
         health_btn: Rect::new(876.0, 404.0, 132.0, 36.0),
         bundle_btn: Rect::new(1020.0, 404.0, 136.0, 36.0),
-        // Second button row, ten actions (Leap-33 added
-        // Verify schedule): widths fit 340..1156 at 1180.
-        new_job_btn: Rect::new(340.0, 448.0, 64.0, 36.0),
-        edit_job_btn: Rect::new(412.0, 448.0, 64.0, 36.0),
-        toggle_job_btn: Rect::new(484.0, 448.0, 72.0, 36.0),
-        repair_btn: Rect::new(564.0, 448.0, 76.0, 36.0),
-        timeline_btn: Rect::new(648.0, 448.0, 68.0, 36.0),
-        shared_btn: Rect::new(724.0, 448.0, 76.0, 36.0),
-        rotate_btn: Rect::new(808.0, 448.0, 68.0, 36.0),
-        orch_btn: Rect::new(884.0, 448.0, 96.0, 36.0),
-        service_btn: Rect::new(988.0, 448.0, 76.0, 36.0),
-        verify_sched_btn: Rect::new(1072.0, 448.0, 84.0, 36.0),
+        // Second button row, eleven actions (Leap-34
+        // added Recovery kit): widths fit 340..1156.
+        new_job_btn: Rect::new(340.0, 448.0, 56.0, 36.0),
+        edit_job_btn: Rect::new(402.0, 448.0, 56.0, 36.0),
+        toggle_job_btn: Rect::new(464.0, 448.0, 64.0, 36.0),
+        repair_btn: Rect::new(534.0, 448.0, 68.0, 36.0),
+        timeline_btn: Rect::new(608.0, 448.0, 64.0, 36.0),
+        shared_btn: Rect::new(678.0, 448.0, 68.0, 36.0),
+        rotate_btn: Rect::new(752.0, 448.0, 60.0, 36.0),
+        orch_btn: Rect::new(818.0, 448.0, 84.0, 36.0),
+        service_btn: Rect::new(908.0, 448.0, 68.0, 36.0),
+        verify_sched_btn: Rect::new(982.0, 448.0, 76.0, 36.0),
+        kit_btn: Rect::new(1064.0, 448.0, 92.0, 36.0),
     }
 }
 fn dialog_rect(w: f32, h: f32) -> Rect {
@@ -4711,6 +4929,14 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         app,
         text,
         &mut p,
+        l.kit_btn,
+        &tr(&app.locale, "action.recovery_kit", &[]),
+        false,
+    );
+    button(
+        app,
+        text,
+        &mut p,
         l.service_btn,
         &tr(&app.locale, "action.service", &[]),
         false,
@@ -4861,6 +5087,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     if app.verify_dialog {
         draw_verify_dialog(app, text, &mut p, w, h);
+    }
+    if app.kit_dialog {
+        draw_kit_dialog(app, text, &mut p, w, h);
     }
     if app.editor.is_some() {
         draw_editor(app, text, &mut p, w, h);
@@ -5650,6 +5879,96 @@ fn draw_verify_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             *rect,
             &text.fit(&labels[i], 13.5, rect.width() - 12.0),
             i == 1 && app.verify_pending_record,
+        );
+    }
+}
+
+fn draw_kit_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let pal = &app.pal;
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let d = service_dialog_rect(w, h);
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    // Modal surface is opaque in every theme, Glass included.
+    p.rounded_rect(d, 16.0, pal.dialog);
+    p.border(d, 16.0, 1.0, pal.border);
+    text.draw(
+        p,
+        &tr(&app.locale, "dialog.kit_title", &[]),
+        d.x() + 24.0,
+        d.y() + 42.0,
+        19.0,
+        pal.text,
+    );
+    text.draw_right(
+        p,
+        &tr(&app.locale, "dialog.esc_close", &[]),
+        d.right() - 24.0,
+        d.y() + 42.0,
+        12.0,
+        pal.muted,
+    );
+    draw_wrapped_note(
+        text,
+        p,
+        &tr(&app.locale, "kit.note", &[]),
+        d.x() + 24.0,
+        d.y() + 72.0,
+        d.width() - 48.0,
+        12.0,
+        pal.muted,
+        3,
+    );
+    let mut ly = d.y() + 150.0;
+    for line in app.kit_lines().iter().skip(1).take(12) {
+        // Wrap long lines (recovery steps) instead of
+        // truncating them with an ellipsis.
+        let mut rest = line.as_str();
+        for _ in 0..3 {
+            if rest.is_empty() || ly > d.bottom() - 70.0 {
+                break;
+            }
+            let fitted = text.fit(rest, 13.0, d.width() - 48.0);
+            let shown = wrap_prefix(rest, fitted.trim_end_matches("..."));
+            text.draw(p, shown, d.x() + 24.0, ly, 13.0, pal.text);
+            ly += 22.0;
+            if shown.len() >= rest.len() {
+                break;
+            }
+            rest = rest[shown.len()..].trim_start();
+        }
+    }
+    let rects = verify_button_rects(d);
+    let labels = [
+        tr(
+            &app.locale,
+            "kit.escrow",
+            &[("escrow", app.kit_escrow().token())],
+        ),
+        tr(
+            &app.locale,
+            if app.kit_pending_record {
+                "kit.record_confirm"
+            } else {
+                "kit.record"
+            },
+            &[],
+        ),
+        tr(&app.locale, "action.close", &[]),
+    ];
+    for (i, rect) in rects.iter().enumerate() {
+        button(
+            app,
+            text,
+            p,
+            *rect,
+            &text.fit(&labels[i], 13.5, rect.width() - 12.0),
+            i == 1 && app.kit_pending_record,
         );
     }
 }
@@ -6648,6 +6967,7 @@ enum RenderState {
     Orchestration,
     Service,
     VerifySchedule,
+    RecoveryKit,
 }
 
 fn parse_render_state(v: &str) -> Option<RenderState> {
@@ -6671,6 +6991,7 @@ fn parse_render_state(v: &str) -> Option<RenderState> {
         "orchestration" => Some(RenderState::Orchestration),
         "service" => Some(RenderState::Service),
         "verify-schedule" => Some(RenderState::VerifySchedule),
+        "recovery-kit" => Some(RenderState::RecoveryKit),
         _ => None,
     }
 }
@@ -6862,6 +7183,12 @@ fn apply_render_state(app: &mut App, state: RenderState) {
             // persisted schedule/history. Nothing records
             // for a screenshot.
             app.open_verify();
+        }
+        RenderState::RecoveryKit => {
+            // Demo mode shows the labelled in-memory
+            // preview; real mode shows the selected job's
+            // recorded kit plan. Nothing records for a shot.
+            app.open_kit();
         }
         RenderState::JobsError => {
             // Fail-closed jobs-file surface: a malformed jobs
@@ -8209,6 +8536,69 @@ fn main() {
         }
         return;
     }
+    if let Some(job_id) = &args.recovery_kit {
+        // Leap-34: recovery-kit printable summary over the
+        // jobs file; fingerprint + escrow only.
+        let Some(jobs_file) = &jobs_path else {
+            eprintln!("crabby-backup: no jobs file (pass --jobs <path>)");
+            std::process::exit(2);
+        };
+        let jobs = match load_jobs_file(jobs_file) {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                eprintln!(
+                    "crabby-backup: cannot load jobs file {}: {e}",
+                    jobs_file.display()
+                );
+                std::process::exit(2);
+            }
+        };
+        let Some(job) = jobs.iter().find(|j| &j.id == job_id) else {
+            eprintln!(
+                "crabby-backup: no backup job with id {job_id:?} in {}",
+                jobs_file.display()
+            );
+            std::process::exit(2);
+        };
+        let escrow = match args.kit_escrow.as_deref() {
+            None => EscrowChoice::PrintOnly,
+            Some(text) => match EscrowChoice::parse(text) {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            },
+        };
+        let plan = match RecoveryKitPlan::new(
+            &job.id,
+            &job.name,
+            &job.destination.display().to_string(),
+            args.kit_fingerprint.as_deref().unwrap_or_default(),
+            escrow,
+            list_snapshots(job).len(),
+            now_unix(),
+        ) {
+            Ok(plan) => plan,
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        };
+        for line in plan.printable_lines() {
+            println!("{line}");
+        }
+        if args.kit_record {
+            match save_kit(&job.job_dir(), &plan) {
+                Ok(path) => println!("recorded recovery-kit plan at {}", path.display()),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        return;
+    }
     if let Some(jobs_path) = &args.orchestration_plan {
         // Leap-22: print the wave plan for jobs due now;
         // runs nothing, writes nothing.
@@ -9459,6 +9849,44 @@ mod gui_wiring_tests {
         assert_eq!(
             parse_render_state("verify-schedule"),
             Some(RenderState::VerifySchedule)
+        );
+    }
+
+    #[test]
+    fn leap34_recovery_kit_dialog_demo_refuses() {
+        let mut app = App::with_jobs_path(ThemeKind::Glass, None);
+        drawn(&mut app);
+        assert!(app.hits.entries().any(|(_, id, _)| id == "kit-open"));
+        app.activate("kit-open");
+        assert!(app.kit_dialog);
+        assert!(app.kit_demo);
+        let lines = app.kit_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("AB12 CD34 EF56 7890")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("cannot decrypt")),
+            "{lines:?}"
+        );
+        drawn(&mut app);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"kit-dialog"), "{ids:?}");
+        assert!(ids.contains(&"kit-escrow"), "{ids:?}");
+        assert!(!ids.contains(&"service-open"), "modal: {ids:?}");
+        app.activate("kit-escrow");
+        assert_eq!(app.kit_escrow(), EscrowChoice::TrustedPerson);
+        app.activate("kit-record");
+        assert!(
+            app.status.contains("demo") || app.status.contains("Demo"),
+            "{}",
+            app.status
+        );
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+        assert!(!app.kit_dialog);
+        assert_eq!(
+            parse_render_state("recovery-kit"),
+            Some(RenderState::RecoveryKit)
         );
     }
 }

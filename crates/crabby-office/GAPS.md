@@ -786,3 +786,10 @@ What does **not** exist — no compatibility is claimed:
 - Verification is VM/CI only: unit tests plus headless
   screenshot renders. Nothing here has been run on real
   Windows or macOS hardware.
+
+- Leap-34 mail merge is preview/plan only: no merged
+  documents are written, sent or printed, and there is no
+  address-book/contacts backend (CSV file or sheet rows
+  are the sources). Saved merge jobs store mapping +
+  labels only, never record values. Excel/Word mail-merge
+  interop (MERGEFIELD parts) is not implemented.

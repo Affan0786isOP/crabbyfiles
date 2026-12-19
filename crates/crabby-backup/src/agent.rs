@@ -2644,6 +2644,20 @@ impl AgentApi {
                 control_reason.clone(),
             ),
             mk(
+                "recovery_kit_plan",
+                "Recovery-kit printable summary for a job (fingerprint + escrow choice; no secret material, contacts nothing)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "recovery_kit_record",
+                "Record the recovery-kit plan in the job directory (fingerprint + escrow only; never secret material)",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
                 "orchestration_plan",
                 "Wave plan for due jobs: dependencies, exclusive groups, budgets, deferrals; runs nothing",
                 self.permissions.can_read,
@@ -3038,6 +3052,84 @@ impl AgentApi {
             summary.clone(),
             record.healthy,
             "record kept as evidence; re-verify to supersede",
+        );
+        Ok(summary)
+    }
+
+    /// Recovery-kit plan (Leap-34): printable summary
+    /// from a caller-supplied key fingerprint (hex groups
+    /// only; secret-shaped input refuses) and escrow
+    /// choice. Read-only; contacts no escrow service.
+    pub fn recovery_kit_plan(
+        &mut self,
+        job_id: &str,
+        fingerprint: &str,
+        escrow: &str,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.read_gate("recovery_kit_plan", now)?;
+        let job = self.job(job_id)?.clone();
+        let escrow = if escrow.is_empty() {
+            crate::EscrowChoice::PrintOnly
+        } else {
+            crate::EscrowChoice::parse(escrow)?
+        };
+        let plan = crate::RecoveryKitPlan::new(
+            &job.id,
+            &job.name,
+            &job.destination.display().to_string(),
+            fingerprint,
+            escrow,
+            crate::list_snapshots(&job).len(),
+            now.max(0) as u64,
+        )?;
+        let lines = plan.printable_lines();
+        self.log(
+            now,
+            "recovery_kit_plan",
+            plan.summary(),
+            true,
+            "no state changed; no secret material handled",
+        );
+        Ok(lines)
+    }
+
+    /// Record the recovery-kit plan in the job directory
+    /// (control + confirmation). Stores fingerprint +
+    /// escrow only.
+    pub fn recovery_kit_record(
+        &mut self,
+        job_id: &str,
+        fingerprint: &str,
+        escrow: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.gate("recovery_kit_record", confirmed, now)?;
+        let job = self.job(job_id)?.clone();
+        let escrow = if escrow.is_empty() {
+            crate::EscrowChoice::PrintOnly
+        } else {
+            crate::EscrowChoice::parse(escrow)?
+        };
+        let plan = crate::RecoveryKitPlan::new(
+            &job.id,
+            &job.name,
+            &job.destination.display().to_string(),
+            fingerprint,
+            escrow,
+            crate::list_snapshots(&job).len(),
+            now.max(0) as u64,
+        )?;
+        crate::save_kit(&job.job_dir(), &plan)
+            .map_err(|e| format!("could not save recovery kit: {e}"))?;
+        let summary = format!("recorded {}", plan.summary());
+        self.log(
+            now,
+            "recovery_kit_record",
+            summary.clone(),
+            true,
+            "record again to replace the plan; no secret material stored",
         );
         Ok(summary)
     }

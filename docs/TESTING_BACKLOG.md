@@ -2340,6 +2340,60 @@ app, the testing still owed before the app can be called done.
       flow for the 16 new verbs (catalog/descriptor/dispatch
       unit-covered; no live agent session run)
 
+## Backup + Office + Store Leap-34 mail-merge/kit/storage/gift (2026-12-19, chief/bos-next19)
+- [x] Offline evidence (2026-12-19, cargo --offline -j2,
+      debuginfo=0): crabby-backup 275 lib + 22 bin passed;
+      crabby-office 238 lib + 3 bin passed; crabby-store
+      209 lib + 33 bin passed (incl. fixing a pre-existing
+      duplicated #[test] on the Leap-32 wishlist GUI test
+      that ran it twice in parallel against one temp dir);
+      crabby-agent catalog pin 794 measured (787 base
+      b91299b5 + 7 Leap-34 verbs). Light/Dark/Glass renders
+      visually read: office-mail-merge,
+      backup-recovery-kit, store-storage-usage,
+      store-gift-redeem trios (recovery-steps truncation
+      fixed by wrapping and recaptured; Glass modals
+      opaque); gallery recount exact: header == refs ==
+      disk == TOC == 2235 (Backup 78, Office 87, Store 72).
+      crabby-agent p1_registry 13/14 passed;
+      every_facade_action_registered_exactly_once fails on
+      this base for non-BOS facade verbs not yet bus-wired
+      here (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_* x3,
+      media.export/import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan) — all
+      6 Leap-34 p1 BOS verbs are present on both sides
+      (office mail merge is in the main catalog).
+      CLI smoke: office --mail-merge preview/plan +
+      bad-mapping refusal; backup add-job,
+      --recovery-kit --kit-record + passphrase-shaped
+      fingerprint refusal, recovery-kit.txt 0600; store
+      --storage-record/--storage/--storage-clear-plan
+      --confirm + bad-category refusal,
+      storage-usage.txt 0600; --gift-validate ok +
+      bad-checksum refusal, --gift-plan recorded masked
+      only (full code absent from file),
+      gift-redeem-plans.txt 0600
+- [ ] Office mail merge: merged-document execution and
+      sending/printing, contacts/address-book backend,
+      Word MERGEFIELD / Excel/LibreOffice interop;
+      live-host bus grant for
+      office.writer_mail_merge_preview; real
+      pointer/screen reader/high-DPI, native-speaker
+      review of es/fr/de
+- [ ] Backup recovery kit: split-share generation, real
+      escrow/institution handoff, GUI first-recording
+      fingerprint entry, real backup targets/restores on
+      Windows/macOS/Linux; live-host bus
+      grant/confirmation for record verb; real
+      pointer/screen reader/high-DPI, native review
+- [ ] Store storage + gift: live per-app size measurement
+      and a verified clear-cache executor, production
+      Store server/signing and account/balance backend
+      for real gift redemption; live-host bus
+      grant/confirmation for clear-plan/redeem-plan; real
+      pointer/screen reader/high-DPI, native review
+
 ## Backup + Office + Store Leap-33 chart/verify/reviews/queue (2026-12-19, chief/bos-next18)
 - [x] Offline evidence (2026-12-19, cargo --offline -j2,
       debuginfo=0): crabby-backup 272 lib + 21 bin passed;

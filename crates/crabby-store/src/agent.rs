@@ -678,6 +678,116 @@ impl AgentApi {
         Ok(summary)
     }
 
+    /// Storage usage + clear-cache plan (Leap-34):
+    /// recorded sizes by category; only cache/logs are
+    /// ever planned for clearing, and planning deletes
+    /// nothing (no executor yet).
+    pub fn storage_usage_list(&mut self, app_id: &str, now: i64) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "storage_usage_list",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, _) = self.library_state("storage_usage_list", now)?;
+        let usage = crate::storage_usage::load_usage(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let filter = if app_id.is_empty() {
+            None
+        } else {
+            Some(app_id)
+        };
+        let lines = usage.lines(filter, 50);
+        self.log(
+            now,
+            "storage_usage_list",
+            usage.summary(),
+            true,
+            "read-only; nothing deleted",
+        );
+        Ok(lines)
+    }
+
+    pub fn storage_clear_cache_plan(
+        &mut self,
+        app_id: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("storage_clear_cache_plan", confirmed, now)?;
+        let (home, _) = self.library_state("storage_clear_cache_plan", now)?;
+        let usage = crate::storage_usage::load_usage(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let filter = if app_id.is_empty() {
+            None
+        } else {
+            Some(app_id)
+        };
+        let plan = usage.clear_cache_plan(filter, confirmed)?;
+        let lines = plan.lines();
+        self.log(
+            now,
+            "storage_clear_cache_plan",
+            plan.summary(),
+            true,
+            "plan only; nothing deleted, no executor yet",
+        );
+        Ok(lines)
+    }
+
+    /// Gift / redeem code (Leap-34): format validation
+    /// only. No account/balance backend exists; codes are
+    /// never stored or logged (masked form only).
+    pub fn gift_code_validate(&mut self, code: &str, now: i64) -> Result<String, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let masked = crate::gift_redeem::validate_code(code)?;
+        let summary = format!(
+            "{masked} is well-formed (format + checksum only; value and validity need a store backend that does not exist)"
+        );
+        self.log(
+            now,
+            "gift_code_validate",
+            summary.clone(),
+            true,
+            "read-only; code not stored or logged",
+        );
+        Ok(summary)
+    }
+
+    pub fn gift_redeem_plan(
+        &mut self,
+        code: &str,
+        denomination: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.gate("gift_redeem_plan", confirmed, now)?;
+        let (home, _) = self.library_state("gift_redeem_plan", now)?;
+        let mut plans = crate::gift_redeem::load_gift_plans(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let plan = plans.plan(code, denomination, now.max(0) as u64)?;
+        crate::gift_redeem::save_gift_plans(&home, &plans)
+            .map_err(|e| format!("could not save gift plans: {e}"))?;
+        let summary = format!("recorded redeem plan {}", plan.label());
+        self.log(
+            now,
+            "gift_redeem_plan",
+            summary.clone(),
+            true,
+            "cancel the plan to withdraw; nothing redeemed or credited",
+        );
+        Ok(summary)
+    }
+
     /// Re-read persisted installed state into the in-memory
     /// state machine after an on-disk verb: disk is the truth
     /// once the journaled executor has run. Transient states
@@ -2204,6 +2314,38 @@ impl AgentApi {
             mk(
                 "download_queue_apply",
                 "Apply one download-queue action (enqueue/start/pause/resume/cancel/progress/fail/verify); state only, installs nothing (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "storage_usage_list",
+                "Recorded per-app storage usage by category with safe/unsafe clear classification; read-only, deletes nothing (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "storage_clear_cache_plan",
+                "Two-step clear-cache plan naming exact cache/log targets and bytes; plan only, deletes nothing (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "gift_code_validate",
+                "Gift/redeem code format + checksum validation only; code never stored or logged, nothing redeemed",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "gift_redeem_plan",
+                "Record a gift redeem plan (masked code only) awaiting a store backend; redeems and credits nothing (needs store home)",
                 self.permissions.can_control && self.store_home.is_some(),
                 self.permissions.require_confirmation,
                 disk_reason.clone(),

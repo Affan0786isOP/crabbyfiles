@@ -7,6 +7,59 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Backup + Office + Store Leap-34 (2026-12-19)
+- **Office mail merge**: template `{{field}}` placeholders
+  merged against a CSV/contacts data source with explicit
+  field mapping (`field=column`), per-record preview
+  (missing values named, never silently blank) and a
+  merge-to-documents plan (document names, missing list,
+  size estimate) from one shared model
+  (`src/mail_merge.rs`); Writer Review > Mail merge modal
+  (document template + sheet records, record cycling,
+  en/es/fr/de), CLI `--mail-merge <template> --source
+  <data.csv> [--map ...] [--record n]`, bus
+  `office.writer_mail_merge_preview` (sensitive read).
+  Saved merge jobs keep mapping + labels only, never
+  record values (strict atomic 0600). Plan/preview only:
+  nothing is sent, printed or written; bounds refuse.
+- **Backup recovery-kit export plan**: printable summary
+  (job, target, key fingerprint, escrow choice
+  print/trusted-person/institution/split-shares, recovery
+  steps) from one shared model (`src/recovery_kit.rs`);
+  GUI Recovery kit dialog (escrow cycle + two-step
+  re-record, en/es/fr/de), CLI `--recovery-kit <job-id>
+  --kit-fingerprint <hex> [--kit-escrow ...]
+  [--kit-record]`, bus `backup.recovery_kit_plan`
+  (sensitive read) + `backup.recovery_kit_record`
+  (confirmation-gated). Fingerprint is hex-groups only;
+  passphrase/key material is never stored, printed or
+  transmitted and no escrow service is contacted
+  (split-share generation is plan-only and says so).
+- **Store per-app storage usage + clear-cache plan**:
+  recorded sizes by category (app/cache/logs/data/
+  documents/downloads) with safe/unsafe clear
+  classification; only cache/logs ever enter the two-step
+  clear plan naming exact targets and bytes (strict
+  atomic 0600 `storage-usage.txt`). Detail > Storage
+  dialog en/es/fr/de, CLI `--storage/--storage-record/
+  --storage-clear-plan [--confirm]`, bus
+  `store.storage_usage_list` (sensitive read) +
+  `store.storage_clear_cache_plan`
+  (confirmation-gated). Plan only: nothing is measured
+  live or deleted; no clear executor yet.
+- **Store gift/redeem code plan**: `CRAB-XXXX-XXXX-XXXX`
+  format + checksum validation and recorded redeem plans
+  (planned/cancelled/redeemed-elsewhere, legal moves
+  only; strict atomic 0600 `gift-redeem-plans.txt`).
+  Detail > Gift code dialog en/es/fr/de, CLI
+  `--gift-validate/--gift-plan/--gift-plans`, bus
+  `store.gift_code_validate` (sensitive read) +
+  `store.gift_redeem_plan` (confirmation-gated). Codes
+  are never stored or logged (masked form only); no
+  account/balance backend exists, so nothing is redeemed
+  or credited. Agent catalog 787 -> 794 measured;
+  gallery 2223 -> 2235.
+
 ### Backup + Office + Store Leap-33 (2026-12-19)
 - **Office chart analytics**: trendlines (linear, log,
   exponential, power, quadratic, moving average), forecast

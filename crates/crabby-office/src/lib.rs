@@ -44,6 +44,7 @@ pub mod history;
 pub mod i18n;
 pub mod import;
 pub mod lint;
+pub mod mail_merge;
 pub mod pivot;
 pub mod print;
 pub mod regress;
@@ -73,6 +74,11 @@ pub use import::{import_office, import_path, ImportKind, ImportReport, ImportedO
 pub use lint::{
     lint_all, lint_deck, lint_sheets, lint_writer, LintFinding, LintKind, LintPolicy, LintReport,
     LintSeverity, MAX_LINT_BLOCKS, MAX_LINT_CHARS, MAX_LINT_FINDINGS, MAX_LINT_POLICY_TEXT_BYTES,
+};
+pub use mail_merge::{
+    load_merge_jobs, merge_jobs_path, plan_merge as plan_mail_merge, preview_record,
+    save_merge_jobs, template_fields, FieldMapping, MailMergePlan, MergeJob, MergeJobs,
+    MergeSource,
 };
 pub use pivot::{
     build_pivot, parse_pivot_spec, pivot_from_sheet, sheet_headers, write_pivot_to_sheet,

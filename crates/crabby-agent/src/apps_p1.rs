@@ -424,6 +424,9 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // Leap-33: verification schedule/history
                 // names job + snapshot ids and health.
                 | "verification_schedule"
+                // Leap-34: recovery-kit plan names job,
+                // target path and key fingerprint.
+                | "recovery_kit_plan"
                 | "plan_shared_store" | "plan_shared_gc"
         ) | (
             "store",
@@ -438,6 +441,10 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // Leap-33: reviews carry user-written
                 // text; queue names apps/download state.
                 | "reviews_list" | "download_queue_list"
+                // Leap-34: storage sizes name apps; gift
+                // validation takes a code argument (masked
+                // in every output, never logged).
+                | "storage_usage_list" | "gift_code_validate"
         ) | ("media", "search" | "player_info" | "queue" | "bookmark")
     )
 }
@@ -10342,6 +10349,26 @@ impl SemanticApp for BackupApp {
                         ("tier", "string", false),
                     ],
                 ),
+                // Leap-34 recovery-kit plan (fingerprint +
+                // escrow only; no secret material, no
+                // escrow service contacted).
+                verb(
+                    "recovery_kit_plan",
+                    false,
+                    &[
+                        ("job_id", "string", true),
+                        ("fingerprint", "string", true),
+                        ("escrow", "string", false),
+                    ],
+                ),
+                destructive(
+                    "recovery_kit_record",
+                    &[
+                        ("job_id", "string", true),
+                        ("fingerprint", "string", true),
+                        ("escrow", "string", false),
+                    ],
+                ),
                 verb(
                     "orchestration_plan",
                     false,
@@ -10699,6 +10726,11 @@ impl SemanticApp for BackupApp {
                 opt_str(args, "tier").unwrap_or("full-hash"),
                 opt_str(args, "snapshot_id").filter(|s| !s.is_empty()).unwrap_or("latest"),
                 arg_str(args, "job_id").unwrap_or("?")
+            ),
+            "recovery_kit_record" => format!(
+                "Record recovery-kit plan for backup job {} with escrow {:?} in its job directory (key fingerprint + escrow only; passphrase and key material are never stored, printed or transmitted; no escrow service contacted)",
+                arg_str(args, "job_id").unwrap_or("?"),
+                opt_str(args, "escrow").unwrap_or("print")
             ),
             other => format!("backup.{other}"),
         })
@@ -12248,6 +12280,39 @@ impl SemanticApp for BackupApp {
                     "the appended integrity record is evidence and is not removed by undo",
                 )
             }
+            "recovery_kit_plan" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let fingerprint = arg_str(args, "fingerprint")?.to_string();
+                let escrow = opt_str(args, "escrow").unwrap_or("").to_string();
+                let lines = self
+                    .api
+                    .recovery_kit_plan(&job_id, &fingerprint, &escrow, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("job_id", Json::s(&job_id)),
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("printable summary only; no secret material, no escrow service contacted"),
+                    ),
+                ]))
+            }
+            "recovery_kit_record" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let fingerprint = arg_str(args, "fingerprint")?.to_string();
+                let escrow = opt_str(args, "escrow").unwrap_or("").to_string();
+                let summary = self
+                    .api
+                    .recovery_kit_record(&job_id, &fingerprint, &escrow, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("job_id", Json::s(&job_id)),
+                        ("summary", Json::s(&summary)),
+                    ]),
+                    "record again to replace the plan; no secret material was stored",
+                )
+            }
             "orchestration_plan" => {
                 let mut policy = crabby_backup::orchestration::OrchestrationPolicy::default();
                 policy.now_unix = now.max(0) as u64;
@@ -13394,6 +13459,17 @@ impl SemanticApp for StoreApp {
                 ),
                 verb("download_queue_list", false, &[]),
                 destructive("download_queue_apply", &[("action", "string", true)]),
+                // Leap-34 storage usage / clear-cache plan
+                // (plan only, deletes nothing) + gift code
+                // format validation / redeem plan (no
+                // backend; codes never stored or logged).
+                verb("storage_usage_list", false, &[("app_id", "string", false)]),
+                destructive("storage_clear_cache_plan", &[("app_id", "string", false)]),
+                verb("gift_code_validate", false, &[("code", "string", true)]),
+                destructive(
+                    "gift_redeem_plan",
+                    &[("code", "string", true), ("denomination", "string", true)],
+                ),
                 // Leap-32 batch bus registration: the six
                 // facade batch verbs. Artifacts are
                 // app_id=/absolute/path file references,
@@ -13532,6 +13608,14 @@ impl SemanticApp for StoreApp {
             "download_queue_apply" => format!(
                 "Apply download-queue action {:?} to the persisted queue state (state only: downloads, installs and executes nothing; bytes move via the verified-manifest path)",
                 arg_str(args, "action").unwrap_or("?")
+            ),
+            "storage_clear_cache_plan" => format!(
+                "Plan clearing cache/logs for {} in the local store home (exact targets and bytes named in the plan; app data, documents and downloads never planned; plan only, deletes nothing)",
+                opt_str(args, "app_id").filter(|s| !s.is_empty()).unwrap_or("all recorded apps")
+            ),
+            "gift_redeem_plan" => format!(
+                "Record a gift redeem plan for a {:?} card in the local store home (masked code only; the code is never stored or logged; nothing is redeemed or credited without a store backend)",
+                arg_str(args, "denomination").unwrap_or("?")
             ),
             "install_batch" | "install_batch_on_disk" => {
                 let requested = batch_requested_arg(args).unwrap_or_default();
@@ -14860,6 +14944,58 @@ impl SemanticApp for StoreApp {
                         ("summary", Json::s(&summary)),
                     ]),
                     "apply the inverse queue action to undo; nothing was downloaded or installed",
+                )
+            }
+            "storage_usage_list" => {
+                let app_id = opt_str(args, "app_id").unwrap_or("").to_string();
+                let lines = self
+                    .api
+                    .storage_usage_list(&app_id, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("app_id", Json::s(&app_id)),
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("recorded local snapshot; nothing measured live or deleted"),
+                    ),
+                ]))
+            }
+            "storage_clear_cache_plan" => {
+                let app_id = opt_str(args, "app_id").unwrap_or("").to_string();
+                let lines = self
+                    .api
+                    .storage_clear_cache_plan(&app_id, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("app_id", Json::s(&app_id)),
+                        ("lines", strs_json(&lines)),
+                    ]),
+                    "plan only; nothing was deleted and no executor exists yet",
+                )
+            }
+            "gift_code_validate" => {
+                let code = arg_str(args, "code")?.to_string();
+                let summary = self.api.gift_code_validate(&code, now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&summary)),
+                    (
+                        "note",
+                        Json::s("format + checksum only; code not stored or logged"),
+                    ),
+                ]))
+            }
+            "gift_redeem_plan" => {
+                let code = arg_str(args, "code")?.to_string();
+                let denomination = arg_str(args, "denomination")?.to_string();
+                let summary = self
+                    .api
+                    .gift_redeem_plan(&code, &denomination, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("summary", Json::s(&summary))]),
+                    "cancel the plan to withdraw; nothing was redeemed or credited",
                 )
             }
             "reclaim_library" => {

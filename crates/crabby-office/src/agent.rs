@@ -240,6 +240,16 @@ pub enum OfficeAction {
         range: String,
         spec: String,
     },
+    /// Leap-34 mail merge (read): template with
+    /// `{{field}}` placeholders + CSV source + optional
+    /// `field=column` mapping; returns the first-record
+    /// preview and the merge-to-documents plan. Mutates
+    /// nothing, sends/prints/writes nothing.
+    MailMergePreview {
+        template: String,
+        source_csv: String,
+        mapping: String,
+    },
 }
 
 impl OfficeAction {
@@ -300,6 +310,7 @@ impl OfficeAction {
             Self::SheetDvClear { .. } => "sheets.dv_clear",
             Self::SheetPivotMaterialise { .. } => "sheets.pivot_materialise",
             Self::SheetChart { .. } => "sheets.chart",
+            Self::MailMergePreview { .. } => "writer.mail_merge_preview",
         }
     }
 }
@@ -718,6 +729,25 @@ impl OfficeAgent {
                     },
                     report.summary(),
                     report.lines(50).join("\n")
+                ))
+            }
+            OfficeAction::MailMergePreview {
+                template,
+                source_csv,
+                mapping,
+            } => {
+                bounded(template)?;
+                bounded(source_csv)?;
+                bounded(mapping)?;
+                let source = crate::mail_merge::MergeSource::parse_csv(source_csv)?;
+                let resolved =
+                    crate::mail_merge::FieldMapping::resolve(template, &source, mapping)?;
+                let preview = crate::mail_merge::preview_record(template, &source, &resolved, 0)?;
+                let plan = crate::mail_merge::plan_merge(template, &source, &resolved, None)?;
+                Ok(format!(
+                    "{}\npreview record 1: {preview}\n{}",
+                    plan.summary(),
+                    plan.lines(20).join("\n")
                 ))
             }
             OfficeAction::LintPlan => {

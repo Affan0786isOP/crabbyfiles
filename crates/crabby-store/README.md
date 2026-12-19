@@ -610,6 +610,33 @@ separate step. Still owed: production server/signing,
 review publication backend, queue fetcher wiring and
 real Windows/macOS proof.
 
+Leap-34 adds per-app storage usage + clear-cache plan and
+gift/redeem code plans, both local-only. Storage
+(`src/storage_usage.rs`): recorded sizes by category
+(app/cache/logs/data/documents/downloads) with safe
+(cache/logs) vs unsafe clear classification, two-step
+clear plan naming exact targets/bytes, strict atomic
+0600 `storage-usage.txt`; Detail > Storage dialog
+(en/es/fr/de), CLI `--storage`, `--storage-record
+<app-id> --sizes app=N,cache=N,...`,
+`--storage-clear-plan [--confirm]`; bus
+`store.storage_usage_list` (sensitive read) +
+`store.storage_clear_cache_plan` (confirmation-gated).
+Sizes are recorded, not measured live, and planning
+deletes nothing (no clear executor yet). Gift codes
+(`src/gift_redeem.rs`): `CRAB-XXXX-XXXX-XXXX` format +
+checksum validation and redeem plans
+(planned/cancelled/redeemed-elsewhere) in strict atomic
+0600 `gift-redeem-plans.txt`, masked code only — codes
+are never stored or logged; Detail > Gift code dialog,
+CLI `--gift-validate/--gift-plan/--gift-plans`, bus
+`store.gift_code_validate` (sensitive read) +
+`store.gift_redeem_plan` (confirmation-gated). No
+account/balance backend exists; nothing is redeemed or
+credited. Still owed: live size measurement + clear
+executor, gift backend, production server/signing, real
+Windows/macOS proof.
+
 ## Tests
 
 ```sh

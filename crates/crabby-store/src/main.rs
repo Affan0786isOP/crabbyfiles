@@ -251,6 +251,21 @@ struct App {
     queue: DownloadQueue,
     queue_blocked: Option<String>,
     queue_demo: bool,
+    /// Storage usage / clear-cache dialog (Leap-34):
+    /// recorded sizes by category; plan only, deletes
+    /// nothing.
+    storage_dialog: bool,
+    usage: StorageUsage,
+    usage_blocked: Option<String>,
+    storage_demo: bool,
+    storage_plan_armed: bool,
+    /// Gift / redeem dialog (Leap-34): format check +
+    /// redeem plan; codes never stored or logged.
+    gift_dialog: bool,
+    gift_plans: GiftPlans,
+    gift_blocked: Option<String>,
+    gift_demo: bool,
+    gift_plan_armed: bool,
     /// Rollback consent collected in the channel dialog, bound to
     /// one exact (app, from, to) candidate. Both flags start
     /// false, reset on close/cancel/channel switch, and are
@@ -498,6 +513,14 @@ impl App {
             Ok(q) => (q.unwrap_or_default(), None),
             Err(e) => (DownloadQueue::default(), Some(e)),
         };
+        let (usage, usage_blocked) = match load_usage(&home) {
+            Ok(u) => (u.unwrap_or_default(), None),
+            Err(e) => (StorageUsage::default(), Some(e)),
+        };
+        let (gift_plans, gift_blocked) = match load_gift_plans(&home) {
+            Ok(g) => (g.unwrap_or_default(), None),
+            Err(e) => (GiftPlans::default(), Some(e)),
+        };
         let remote_config = remote_config_from_env().ok().flatten();
         let status = match (&state_note, &remote_config) {
             (Some(note), _) if state_blocked => note.clone(),
@@ -565,6 +588,16 @@ impl App {
             queue,
             queue_blocked,
             queue_demo: false,
+            storage_dialog: false,
+            usage,
+            usage_blocked,
+            storage_demo: false,
+            storage_plan_armed: false,
+            gift_dialog: false,
+            gift_plans,
+            gift_blocked,
+            gift_demo: false,
+            gift_plan_armed: false,
             artifact_path: String::new(),
             artifact_note: String::new(),
             artifact_pending: None,
@@ -1114,6 +1147,79 @@ impl App {
             );
             return;
         }
+        if self.storage_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "storage-dialog",
+                HitMeta::button(self.t("storage_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "storage-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("storage_title"),
+                    self.storage_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "storage-record",
+                HitMeta::button(self.t("storage_record")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "storage-plan",
+                HitMeta::button(self.t("storage_plan")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "storage-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
+        if self.gift_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "gift-dialog",
+                HitMeta::button(self.t("gift_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "gift-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("gift_title"),
+                    self.gift_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "gift-validate",
+                HitMeta::button(self.t("gift_validate")),
+            );
+            self.hits
+                .push_semantic(rects[1], "gift-plan", HitMeta::button(self.t("gift_plan")));
+            self.hits.push_semantic(
+                rects[2],
+                "gift-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
         if self.wishlist_dialog {
             let d = batch_dialog_rect(self, w, h);
             self.hits.push_semantic(
@@ -1508,6 +1614,20 @@ impl App {
                             HitMeta::button(self.t("queue_open")),
                         );
                     }
+                    if let Some(btn) = lay.detail_storage {
+                        self.hits.push_semantic(
+                            btn,
+                            "storage-open",
+                            HitMeta::button(self.t("storage_open")),
+                        );
+                    }
+                    if let Some(btn) = lay.detail_gift {
+                        self.hits.push_semantic(
+                            btn,
+                            "gift-open",
+                            HitMeta::button(self.t("gift_open")),
+                        );
+                    }
                     if let Some(btn) = lay.detail_artifact {
                         self.hits.push_semantic(
                             btn,
@@ -1847,6 +1967,22 @@ impl App {
                 self.pending_focus = Some("queue-open".into());
             }
             "queue-enqueue" => self.queue_enqueue_gui(),
+            "storage-open" => self.open_storage_dialog(),
+            "storage-close" => {
+                self.storage_dialog = false;
+                self.storage_plan_armed = false;
+                self.pending_focus = Some("storage-open".into());
+            }
+            "storage-record" => self.storage_record_gui(),
+            "storage-plan" => self.storage_plan_gui(),
+            "gift-open" => self.open_gift_dialog(),
+            "gift-close" => {
+                self.gift_dialog = false;
+                self.gift_plan_armed = false;
+                self.pending_focus = Some("gift-open".into());
+            }
+            "gift-validate" => self.gift_validate_gui(),
+            "gift-plan" => self.gift_plan_gui(),
             "queue-pause-resume" => self.queue_pause_resume_gui(),
             "batch-open" => self.open_batch_dialog(),
             "batch-close" => {
@@ -1950,6 +2086,10 @@ impl App {
                     self.activate("reviews-close");
                 } else if self.queue_dialog {
                     self.activate("queue-close");
+                } else if self.storage_dialog {
+                    self.activate("storage-close");
+                } else if self.gift_dialog {
+                    self.activate("gift-close");
                 } else if self.wishlist_dialog {
                     self.activate("wishlist-close");
                 } else if self.batch_dialog {
@@ -3043,6 +3183,210 @@ impl App {
         self.status =
             "Demo download-queue preview (in-memory only): changes are disabled and nothing persists"
                 .into();
+    }
+
+    fn open_storage_dialog(&mut self) {
+        self.storage_dialog = true;
+        self.storage_plan_armed = false;
+        self.status = self.t("storage_status").to_string();
+        self.pending_focus = Some("storage-record".into());
+    }
+
+    fn storage_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("storage_note").to_string()];
+        if let Some(blocked) = &self.usage_blocked {
+            lines.push(format!(
+                "Storage-usage file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.usage.lines(None, 6));
+        if self.storage_plan_armed {
+            match self.usage.clear_cache_plan(None, true) {
+                Ok(plan) => lines.extend(plan.lines()),
+                Err(e) => lines.push(e),
+            }
+        }
+        lines
+    }
+
+    fn storage_record_gui(&mut self) {
+        if self.storage_demo {
+            self.status =
+                "Demo storage preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.usage_blocked {
+            self.status = format!("Storage-usage file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        // Record the catalog download size as the app
+        // category; other categories stay unrecorded until
+        // measured (CLI --storage-record). Never invented.
+        let bytes = self
+            .catalog
+            .get(&self.selected)
+            .and_then(|e| e.size_bytes)
+            .unwrap_or(0);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let app_id = self.selected.clone();
+        let before = self.usage.clone();
+        match self
+            .usage
+            .record(&app_id, vec![(UsageCategory::AppBinary, bytes)], now)
+        {
+            Ok(recorded) => match save_usage(&self.home.clone(), &self.usage) {
+                Ok(_) => {
+                    self.storage_plan_armed = false;
+                    self.status = format!(
+                        "Recorded {} (catalog size; cache/data unmeasured)",
+                        recorded.label()
+                    );
+                }
+                Err(e) => {
+                    self.usage = before;
+                    self.status = format!("Could not save storage usage: {e}");
+                }
+            },
+            Err(e) => self.status = e,
+        }
+    }
+
+    fn storage_plan_gui(&mut self) {
+        if self.storage_demo {
+            self.status =
+                "Demo storage preview (in-memory only): planning is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        // Two-step: first click arms and shows exact
+        // targets; second confirms the plan. Either way
+        // nothing is deleted (no executor yet).
+        match self.usage.clear_cache_plan(None, self.storage_plan_armed) {
+            Ok(plan) => {
+                if self.storage_plan_armed {
+                    self.status = format!("{}; nothing deleted", plan.summary());
+                    self.storage_plan_armed = false;
+                } else {
+                    self.storage_plan_armed = true;
+                    self.status =
+                        format!("{}; review the exact targets, then confirm", plan.summary());
+                }
+            }
+            Err(e) => self.status = e,
+        }
+    }
+
+    fn seed_storage_demo(&mut self) {
+        self.persisted = false;
+        self.storage_demo = true;
+        self.usage = StorageUsage::default();
+        let _ = self.usage.record(
+            "com.crabbyfiles.notes",
+            parse_sizes("app=10485760,cache=2097152,logs=65536,data=524288,documents=131072")
+                .unwrap_or_default(),
+            1_700_000_000,
+        );
+        let _ = self.usage.record(
+            "com.crabbyfiles.mail",
+            parse_sizes("app=15728640,cache=5242880,logs=131072,data=2097152,downloads=1048576")
+                .unwrap_or_default(),
+            1_700_000_100,
+        );
+        self.view = View::Detail;
+        self.open_storage_dialog();
+        self.storage_plan_armed = true;
+        self.status =
+            "Demo storage preview (in-memory only): recording is disabled and nothing persists"
+                .into();
+    }
+
+    fn open_gift_dialog(&mut self) {
+        self.gift_dialog = true;
+        self.gift_plan_armed = false;
+        self.status = self.t("gift_status").to_string();
+        self.pending_focus = Some("gift-validate".into());
+    }
+
+    fn gift_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("gift_note").to_string()];
+        if let Some(blocked) = &self.gift_blocked {
+            lines.push(format!(
+                "Gift-plans file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.gift_plans.lines(6));
+        lines
+    }
+
+    fn gift_validate_gui(&mut self) {
+        // Validates a labelled demo code so the format
+        // check is visible without typing a real code
+        // into a screenshot; real codes go through the
+        // CLI/agent and are never stored or logged.
+        match code_from_payload("DEM01234567").and_then(|code| validate_code(&code)) {
+            Ok(masked) => {
+                self.status = format!(
+                    "Demo code {masked} is well-formed (format + checksum only; nothing redeemed)"
+                );
+            }
+            Err(e) => self.status = e,
+        }
+    }
+
+    fn gift_plan_gui(&mut self) {
+        if self.gift_demo {
+            self.status =
+                "Demo gift preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.gift_blocked {
+            self.status = format!("Gift-plans file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        // Two-step arm/confirm, but the GUI never accepts
+        // a typed code: recording a real plan is CLI/agent
+        // only so codes stay out of screenshots and logs.
+        if !self.gift_plan_armed {
+            self.gift_plan_armed = true;
+            self.status =
+                "Review: recording keeps only the masked code. Confirm to see how to record."
+                    .into();
+            return;
+        }
+        self.gift_plan_armed = false;
+        self.status =
+            "Record a real plan with: crabby-store --gift-plan <code> --denomination <label> (masked only; nothing redeemed)"
+                .into();
+    }
+
+    fn seed_gift_demo(&mut self) {
+        self.persisted = false;
+        self.gift_demo = true;
+        self.gift_plans = GiftPlans::default();
+        if let Ok(code) = code_from_payload("AB12CD34EF5") {
+            let _ = self
+                .gift_plans
+                .plan(&code, "25 USD gift card", 1_700_000_000);
+        }
+        if let Ok(code) = code_from_payload("ZZ99YY88XX7") {
+            if let Ok(plan) = self
+                .gift_plans
+                .plan(&code, "10 USD gift card", 1_700_100_000)
+            {
+                let _ = self
+                    .gift_plans
+                    .move_state(&plan.id, RedeemState::RedeemedElsewhere);
+            }
+        }
+        self.view = View::Detail;
+        self.open_gift_dialog();
+        self.status =
+            "Demo gift preview (in-memory only): recording is disabled and nothing persists".into();
     }
 
     fn open_batch_dialog(&mut self) {
@@ -5049,6 +5393,8 @@ struct Layout {
     detail_wishlist: Option<Rect>,
     detail_reviews: Option<Rect>,
     detail_queue: Option<Rect>,
+    detail_storage: Option<Rect>,
+    detail_gift: Option<Rect>,
     check_updates: Option<Rect>,
     updates_btn: Option<Rect>,
     channel_btn: Option<Rect>,
@@ -5100,6 +5446,8 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
     let mut detail_wishlist = None;
     let mut detail_reviews = None;
     let mut detail_queue = None;
+    let mut detail_storage = None;
+    let mut detail_gift = None;
     let mut check_updates = None;
     let mut updates_btn = None;
     let mut channel_btn = None;
@@ -5121,6 +5469,8 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         detail_wishlist = Some(Rect::new(cx + 640.0, top_h() + 158.0, 150.0, 38.0));
         detail_reviews = Some(Rect::new(cx + 128.0, top_h() + 204.0, 150.0, 38.0));
         detail_queue = Some(Rect::new(cx + 290.0, top_h() + 204.0, 190.0, 38.0));
+        detail_storage = Some(Rect::new(cx + 492.0, top_h() + 204.0, 150.0, 38.0));
+        detail_gift = Some(Rect::new(cx + 654.0, top_h() + 204.0, 150.0, 38.0));
     } else if app.view == View::Home {
         let cols = 3usize;
         let gap = 14.0;
@@ -5198,6 +5548,8 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         detail_wishlist,
         detail_reviews,
         detail_queue,
+        detail_storage,
+        detail_gift,
         check_updates,
         updates_btn,
         channel_btn,
@@ -5486,6 +5838,12 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     if app.queue_dialog {
         draw_queue_dialog(app, text, &mut p, w, h);
+    }
+    if app.storage_dialog {
+        draw_storage_dialog(app, text, &mut p, w, h);
+    }
+    if app.gift_dialog {
+        draw_gift_dialog(app, text, &mut p, w, h);
     }
     // One registry for pointer/keyboard/AT: sync, ring, publish.
     app.sync_a11y(w, h);
@@ -5938,6 +6296,42 @@ fn draw_queue_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         [
             (app.t("queue_enqueue"), false),
             (app.t("queue_pause_resume"), false),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_storage_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "storage_title",
+        "storage_note",
+        &app.storage_lines(),
+        [
+            (app.t("storage_record"), false),
+            (app.t("storage_plan"), app.storage_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_gift_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "gift_title",
+        "gift_note",
+        &app.gift_lines(),
+        [
+            (app.t("gift_validate"), false),
+            (app.t("gift_plan"), app.gift_plan_armed),
             (app.t("host_close"), false),
         ],
     );
@@ -6928,6 +7322,12 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
     if let Some(btn) = lay.detail_queue {
         draw_button(p, text, app, btn, app.t("queue_open"), false);
     }
+    if let Some(btn) = lay.detail_storage {
+        draw_button(p, text, app, btn, app.t("storage_open"), false);
+    }
+    if let Some(btn) = lay.detail_gift {
+        draw_button(p, text, app, btn, app.t("gift_open"), false);
+    }
     if let InstallState::Downloading { progress, .. } = &state {
         let elapsed = app.download_secs.get(&entry.id).copied().unwrap_or(0.0);
         draw_progress(
@@ -7150,7 +7550,7 @@ production store server or signing key exists yet)
 
 Usage:
   crabby-store [--theme light|dark|glass] [--locale en|es|fr|de]
-  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|host|artifact|updates-plan|library-detail|batch|wishlist|reviews|queue]
+  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|host|artifact|updates-plan|library-detail|batch|wishlist|reviews|queue|storage|gift]
   crabby-store --once
   crabby-store --check-updates [--installed <app-id>=<version> ...]
   crabby-store --export-state --out <file> [--home <dir>]
@@ -7178,6 +7578,27 @@ Usage:
                progress:<app>:<bytes>, fail:<app>:<reason>,
                verify-ok/verify-bad:<app>; state only, bytes
                move via the verified-manifest path)
+  crabby-store --storage [--app-id <id>] [--home <dir>]
+               (Leap-34 per-app storage usage by category
+               with safe/unsafe clear classification;
+               read-only, deletes nothing)
+  crabby-store --storage-record <app-id>
+               --sizes app=N,cache=N,logs=N,data=N,
+               documents=N,downloads=N [--home <dir>]
+               (record measured sizes locally)
+  crabby-store --storage-clear-plan [--app-id <id>]
+               [--confirm] [--home <dir>]
+               (two-step clear-cache plan naming exact
+               cache/log targets and bytes; plan only,
+               deletes nothing, no executor yet)
+  crabby-store --gift-validate <code>
+               (Leap-34 gift code format + checksum
+               check only; code never stored or logged,
+               nothing redeemed)
+  crabby-store --gift-plan <code> --denomination <label>
+               [--home <dir>]  (record a redeem plan,
+               masked code only, awaiting a backend)
+  crabby-store --gift-plans [--home <dir>]
   crabby-store --history [--home <dir>] [--app-id <id>]
                (local activity journal: recorded installs,
                updates, rollbacks, uninstalls and policy
@@ -8601,6 +9022,67 @@ fn run_cli(args: &[String]) -> Option<i32> {
             }
             return Ok(());
         }
+        if has("--storage") || has("--storage-record") || has("--storage-clear-plan") {
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut usage = load_usage(&home)?.unwrap_or_default();
+            if let Some(app_id) = arg_value(args, "--storage-record") {
+                if builtin_catalog().get(app_id).is_none() {
+                    return Err(format!("{app_id:?} is not in the catalog"));
+                }
+                let sizes = parse_sizes(
+                    arg_value(args, "--sizes")
+                        .ok_or("--storage-record needs --sizes app=N,cache=N,...")?,
+                )?;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let recorded = usage.record(app_id, sizes, now)?;
+                save_usage(&home, &usage)?;
+                println!("recorded {}", recorded.label());
+            }
+            if has("--storage-clear-plan") {
+                let plan = usage.clear_cache_plan(arg_value(args, "--app-id"), has("--confirm"))?;
+                for line in plan.lines() {
+                    println!("{line}");
+                }
+                return Ok(());
+            }
+            for line in usage.lines(arg_value(args, "--app-id"), 128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+        if has("--gift-validate") || has("--gift-plan") || has("--gift-plans") {
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            if let Some(code) = arg_value(args, "--gift-validate") {
+                let masked = validate_code(code)?;
+                println!(
+                    "{masked} is well-formed (format + checksum only; value and validity need a store backend that does not exist; code not stored)"
+                );
+                return Ok(());
+            }
+            let mut plans = load_gift_plans(&home)?.unwrap_or_default();
+            if let Some(code) = arg_value(args, "--gift-plan") {
+                let denomination = arg_value(args, "--denomination")
+                    .ok_or("--gift-plan needs --denomination <label>")?;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let plan = plans.plan(code, denomination, now)?;
+                save_gift_plans(&home, &plans)?;
+                println!("recorded redeem plan {}", plan.label());
+            }
+            for line in plans.lines(128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
         if has("--history") {
             // Local activity journal from the persisted state
             // (real mutations only; preview never journals).
@@ -9161,6 +9643,12 @@ fn run_cli(args: &[String]) -> Option<i32> {
         "--review-moderate",
         "--download-queue",
         "--download-queue-apply",
+        "--storage",
+        "--storage-record",
+        "--storage-clear-plan",
+        "--gift-validate",
+        "--gift-plan",
+        "--gift-plans",
         "--export-state",
         "--import-state",
         "--plan-updates",
@@ -9242,6 +9730,8 @@ fn main() {
                     Some("wishlist") => View::Detail,
                     Some("reviews") => View::Detail,
                     Some("queue") => View::Detail,
+                    Some("storage") => View::Detail,
+                    Some("gift") => View::Detail,
                     other => {
                         eprintln!("crabby-store: unknown view {other:?}");
                         std::process::exit(2);
@@ -9405,6 +9895,16 @@ fn main() {
         // Labeled demo fixture with the reviews dialog up;
         // submit/approve refuse, nothing persists.
         app.seed_reviews_demo();
+    }
+    if args.iter().any(|a| a == "storage") {
+        // Labeled demo fixture with the storage dialog up;
+        // record/plan refuse, nothing persists or deletes.
+        app.seed_storage_demo();
+    }
+    if args.iter().any(|a| a == "gift") {
+        // Labeled demo fixture with the gift dialog up;
+        // recording refuses, nothing persists.
+        app.seed_gift_demo();
     }
     if args.iter().any(|a| a == "queue") {
         // Labeled demo fixture with the download-queue
@@ -11096,7 +11596,6 @@ mod gui_wiring_tests {
     }
 
     #[test]
-    #[test]
     fn leap32_wishlist_dialog_demo_refusal_and_persistence() {
         let (mut app, dir) = a11y_app("leap32-wishlist");
         app.seed_wishlist_demo();
@@ -11179,6 +11678,57 @@ mod gui_wiring_tests {
         assert!(app.status.contains("queued"), "{}", app.status);
         let loaded = load_queue(&dir).unwrap().unwrap();
         assert_eq!(loaded.entries.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap34_storage_and_gift_dialogs_demo_refusal_and_persistence() {
+        let (mut app, dir) = a11y_app("leap34-storage-gift");
+        app.seed_storage_demo();
+        assert!(app.storage_dialog);
+        assert_eq!(app.usage.entries.len(), 2);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"storage-dialog"), "{ids:?}");
+        assert!(ids.contains(&"storage-plan"), "{ids:?}");
+        assert!(!ids.contains(&"verify-library"), "modal: {ids:?}");
+        app.activate("storage-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!usage_path(&dir).exists());
+        app.activate("storage-close");
+        assert!(!app.storage_dialog);
+        // Real record + two-step plan persist/plan only.
+        app.storage_demo = false;
+        app.usage = StorageUsage::default();
+        app.storage_record_gui();
+        assert!(app.status.contains("Recorded"), "{}", app.status);
+        let loaded = load_usage(&dir).unwrap().unwrap();
+        assert_eq!(loaded.entries.len(), 1);
+        let _ = app.usage.record(
+            "com.crabbyfiles.notes",
+            parse_sizes("app=100,cache=50,logs=10,data=999").unwrap(),
+            1,
+        );
+        app.storage_plan_gui();
+        assert!(app.storage_plan_armed);
+        app.storage_plan_gui();
+        assert!(!app.storage_plan_armed);
+        assert!(app.status.contains("nothing deleted"), "{}", app.status);
+
+        app.seed_gift_demo();
+        assert!(app.gift_dialog);
+        assert_eq!(app.gift_plans.entries.len(), 2);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"gift-dialog"), "{ids:?}");
+        assert!(ids.contains(&"gift-validate"), "{ids:?}");
+        app.activate("gift-plan");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!gift_path(&dir).exists());
+        app.activate("gift-validate");
+        assert!(app.status.contains("well-formed"), "{}", app.status);
+        app.activate("gift-close");
+        assert!(!app.gift_dialog);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

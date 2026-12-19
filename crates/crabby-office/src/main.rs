@@ -77,6 +77,13 @@ struct Args {
     chart: Option<String>,
     chart_range: Option<String>,
     chart_spec: Option<String>,
+    /// `--mail-merge <template.txt> --source <data.csv>
+    /// [--map field=column,...] [--record n]`: preview +
+    /// merge-to-documents plan, writes nothing.
+    mail_merge: Option<String>,
+    merge_source: Option<String>,
+    merge_map: Option<String>,
+    merge_record: Option<usize>,
     help: bool,
     version: bool,
 }
@@ -104,6 +111,10 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
         chart: None,
         chart_range: None,
         chart_spec: None,
+        mail_merge: None,
+        merge_source: None,
+        merge_map: None,
+        merge_record: None,
         help: false,
         version: false,
     };
@@ -155,6 +166,16 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
             "--chart" => a.chart = Some(value("--chart", inline, &mut it)?),
             "--range" => a.chart_range = Some(value("--range", inline, &mut it)?),
             "--spec" => a.chart_spec = Some(value("--spec", inline, &mut it)?),
+            "--mail-merge" => a.mail_merge = Some(value("--mail-merge", inline, &mut it)?),
+            "--source" => a.merge_source = Some(value("--source", inline, &mut it)?),
+            "--map" => a.merge_map = Some(value("--map", inline, &mut it)?),
+            "--record" => {
+                let v = value("--record", inline, &mut it)?;
+                a.merge_record = Some(
+                    v.parse()
+                        .map_err(|_| format!("--record needs a record number, got {v:?}"))?,
+                );
+            }
             "--open-prompt" => {
                 a.open_prompt = Some(inline.unwrap_or_default());
             }
@@ -180,6 +201,11 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
     }
     if a.chart.is_none() && (a.chart_range.is_some() || a.chart_spec.is_some()) {
         return Err("--range/--spec need --chart".into());
+    }
+    if a.mail_merge.is_none()
+        && (a.merge_source.is_some() || a.merge_map.is_some() || a.merge_record.is_some())
+    {
+        return Err("--source/--map/--record need --mail-merge <template>".into());
     }
     if a.lint.is_none() && (a.lint_policy.is_some() || a.lint_limit.is_some()) {
         return Err("--lint-policy/--lint-limit need --lint <file>".into());
@@ -244,6 +270,16 @@ Usage: crabby-office [--app writer|sheets|slides]
                   error:percent:5 labels:value' select the
                   analytics. Writes nothing; no editable
                   chart part is produced
+  --mail-merge <template.txt>
+                  Mail-merge preview + plan: template with
+                  {{field}} placeholders merged against
+                  --source <data.csv> (header row +
+                  records), optional --map
+                  field=column,... and --record n
+                  (1-based preview record). Prints the
+                  preview and merge-to-documents plan
+                  with missing values named. Sends,
+                  prints and writes nothing
   --help          This text
   --version       Print version and exit
 
@@ -558,6 +594,62 @@ fn run_chart(args: &Args) -> i32 {
     }
 }
 
+/// Leap-34: headless `--mail-merge` over the shared
+/// mail-merge model. Exit 0 plan, 2 refused/unreadable.
+fn run_mail_merge(args: &Args) -> i32 {
+    let Some(template_path) = &args.mail_merge else {
+        return 2;
+    };
+    let Some(source_path) = &args.merge_source else {
+        eprintln!("crabby-office: --mail-merge needs --source <data.csv>");
+        return 2;
+    };
+    let template = match read_lint_text(template_path, 1024 * 1024) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("crabby-office: {e}");
+            return 2;
+        }
+    };
+    let csv = match read_lint_text(source_path, 16 * 1024 * 1024) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("crabby-office: {e}");
+            return 2;
+        }
+    };
+    let record = args.merge_record.unwrap_or(1);
+    if record == 0 {
+        eprintln!("crabby-office: --record is 1-based");
+        return 2;
+    }
+    let result = crabby_office::mail_merge::MergeSource::parse_csv(&csv).and_then(|source| {
+        let mapping = crabby_office::mail_merge::FieldMapping::resolve(
+            &template,
+            &source,
+            args.merge_map.as_deref().unwrap_or(""),
+        )?;
+        let preview =
+            crabby_office::mail_merge::preview_record(&template, &source, &mapping, record - 1)?;
+        let plan = crabby_office::mail_merge::plan_merge(&template, &source, &mapping, None)?;
+        Ok((preview, plan))
+    });
+    match result {
+        Ok((preview, plan)) => {
+            println!("{}", plan.summary());
+            println!("preview record {record}: {}", term_safe(&preview));
+            for line in plan.lines(50) {
+                println!("{}", term_safe(&line));
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("crabby-office: mail merge refused: {e}");
+            2
+        }
+    }
+}
+
 fn main() {
     platform::enable_dpi_awareness();
     let args = match parse_args() {
@@ -580,6 +672,9 @@ fn main() {
     }
     if args.chart.is_some() {
         std::process::exit(run_chart(&args));
+    }
+    if args.mail_merge.is_some() {
+        std::process::exit(run_mail_merge(&args));
     }
     if args.print_preview.is_some() || args.export_pdf.is_some() {
         std::process::exit(run_print_model(&args));
@@ -892,6 +987,38 @@ fn main() {
         app.sheet.selected = at(1, 28);
         app.sheet_anchor = Some(at(0, 20));
         app.begin_chart();
+    }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("mail-merge") {
+        // Screenshot QA (Leap-34): Writer template with
+        // {{field}} placeholders, sheet records, mail-merge
+        // modal up (mapping + preview + plan; one missing
+        // value named, nothing sent or written).
+        app.mode = AppMode::Writer;
+        app.ribbon_tab = 4;
+        app.doc = crabby_office::writer::Document::from_plain_text(
+            "Welcome letter",
+            "Dear {{name}} of {{city}},\n\nYour balance is {{amount}}. Welcome aboard.\n\nThe Crabby team",
+        );
+        app.sheet = crabby_office::sheet::Sheet::default();
+        let at = crabby_office::sheet::CellAddr::new;
+        for (col, header) in ["name", "city", "amount"].iter().enumerate() {
+            app.sheet.set(at(col as u32, 0), *header);
+        }
+        for (row, record) in [
+            ["Ada Lovelace", "Paris", "10"],
+            ["Bo Peep", "Rome", ""],
+            ["Cy Young", "Oslo", "42"],
+        ]
+        .iter()
+        .enumerate()
+        {
+            for (col, value) in record.iter().enumerate() {
+                if !value.is_empty() {
+                    app.sheet.set(at(col as u32, 1 + row as u32), *value);
+                }
+            }
+        }
+        app.begin_mail_merge();
     }
     if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("unsaved") {
         app.type_text(" (edited)");

@@ -126,6 +126,16 @@ pub use reviews::{
     load_reviews, reviews_path, save_reviews, RatingSummary, Review, ReviewState, Reviews,
     MAX_REVIEWS,
 };
+pub mod gift_redeem;
+pub use gift_redeem::{
+    code_from_payload, gift_path, load_gift_plans, save_gift_plans, validate_code, GiftPlans,
+    RedeemPlan, RedeemState,
+};
+pub mod storage_usage;
+pub use storage_usage::{
+    human_bytes, load_usage, parse_sizes, save_usage, usage_path, AppUsage, ClearCachePlan,
+    ClearTarget, StorageUsage, UsageCategory,
+};
 pub mod wishlist;
 pub use wishlist::{
     load_wishlist, save_wishlist, valid_collection, wishlist_path, Wishlist, DEFAULT_COLLECTION,

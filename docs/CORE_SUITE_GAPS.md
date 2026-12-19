@@ -8,6 +8,41 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Closed 2026-12-19 (Backup/Office/Store Leap-34, chief/bos-next19)
+
+- Office: mail merge (template fields, CSV/contacts
+  source, field mapping, per-record preview, merge plan
+  with missing values named) from one shared model behind
+  Writer Review > Mail merge modal (en/es/fr/de), CLI
+  `--mail-merge/--source/--map/--record`, bus
+  `office.writer_mail_merge_preview` sensitive read.
+  Plan/preview only; saved jobs keep no record values.
+- Backup: recovery-kit export plan (printable summary,
+  key fingerprint, escrow choices) behind GUI Recovery
+  kit dialog, CLI `--recovery-kit/--kit-fingerprint/
+  --kit-escrow/--kit-record`, bus
+  `backup.recovery_kit_plan` sensitive read +
+  `backup.recovery_kit_record` confirmation-gated. No
+  secret material anywhere; no escrow service contacted.
+- Store: per-app storage usage by category + safe/unsafe
+  clear classification + two-step clear-cache plan
+  (cache/logs only, exact targets/bytes) behind Detail >
+  Storage dialog, CLI `--storage/--storage-record/
+  --storage-clear-plan`, bus `store.storage_usage_list`
+  sensitive read + `store.storage_clear_cache_plan`
+  confirmation-gated. Plan only; deletes nothing.
+- Store: gift/redeem code format+checksum validation +
+  redeem plans (masked code only, never stored/logged)
+  behind Detail > Gift code dialog, CLI
+  `--gift-validate/--gift-plan/--gift-plans`, bus
+  `store.gift_code_validate` sensitive read +
+  `store.gift_redeem_plan` confirmation-gated. No
+  account/balance backend; nothing redeemed. Catalog
+  787 -> 794 measured. Still open: merge execution/
+  sending, split-share generation, clear-cache executor
+  + live measurement, gift backend, production
+  server/signing, real-host proof.
+
 ## Closed 2026-12-19 (Backup/Office/Store Leap-33, chief/bos-next18)
 
 - Office: chart analytics (trendlines linear/log/exp/

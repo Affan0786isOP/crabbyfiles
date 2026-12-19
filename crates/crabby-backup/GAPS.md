@@ -365,3 +365,11 @@ Honest limits / not yet:
   (`apps/backup/`), accent and `.crabenc` association are
   proposals pending owner confirmation, signing/store steps
   need Roshan's approval. No outreach/distribution.
+
+- Leap-34 recovery kit is a plan/printable summary only:
+  it identifies a backup by key fingerprint and records
+  an escrow choice, but no escrow service is contacted,
+  split-share generation is not implemented, and the GUI
+  cannot do first recording (fingerprint entry is
+  CLI/agent so secret-shaped input stays out of the
+  window). Passphrase/key material is never handled here.
