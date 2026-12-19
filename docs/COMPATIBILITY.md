@@ -37,6 +37,9 @@ gaming import <settings.txt> [--program <exe>] |
   [--timeout-secs N] [--execute] |
   spice client --socket PATH [--client remote-viewer|spicy]
   [--client-bin PATH] [--timeout-secs N] [--execute] |
+  vm looking-glass <registry.txt> <name> plan|status|client
+  [--client-dir DIR] [--client PATH]
+  [--spice-port N|--no-spice] [--timeout-secs N] [--execute] |
   learn show|consent|record-failure|record-success|recommend|
   forget|exclude|include|prune <store>`.
 `run`/`vm-run`/`open` are dry-run by default; only `--execute`
@@ -1084,6 +1087,44 @@ refuse to launch, and `assoc decide` stays decision-only.
   is attached, and a reused writer pid reads as `live`.
   Evidence is fixture/socket CLI tests; a live QEMU guest
   and a shell/UI consumer are still owed.
+  may be looking at a stale socket. Exit 0 requires all
+  three: the socket present, the seam parsing strictly,
+  and the state `listening` or `serving`; anything else
+  exits 1. Even then the snapshot is last-reported state,
+  not proof of life — the socket probe does not connect,
+  so neither half proves a guest is attached. Evidence is
+  fixture/socket CLI tests; a live QEMU guest and a
+  shell/UI consumer are still owed.
+  Looking Glass has the same managed bridge:
+  `vm looking-glass <registry.txt> <name> plan|status|client
+  [--client-dir DIR] [--client PATH]
+  [--spice-port N|--no-spice] [--timeout-secs N]
+  [--execute]` resolves the registered spec's
+  `looking-glass` line — the shm path and WxH come from
+  the saved spec only, with no command-line override for
+  either, so the bridge cannot drift from the IVSHMEM
+  device the VM plan emits. A spec registered without
+  Looking Glass is refused with the re-register remedy
+  (`--looking-glass WxH:/abs/shm-path`), and arguments
+  are validated strictly (exit 2) before the registry is
+  read. `plan` is read-only: it prints the resolved shm
+  path, the WxH-derived size in MiB, and the equivalent
+  raw `looking-glass` command, and states the honesty
+  limits plainly — it only pays off with a
+  passed-through GPU, nothing here installs or starts
+  the guest host service, and no guest application is
+  launched or proven to be writing frames. `status`
+  probes the shm path without opening it: absent exits
+  1 naming the `looking-glass prepare` remedy, a regular
+  non-symlink file of exactly the planned size exits 0,
+  and a size mismatch, symlink, or non-regular file
+  exits 1 — exact size proves the file's shape only,
+  not that a guest is attached. `client` dry-runs by
+  default and on `--execute` spawns the host client
+  through the same preflight as raw `looking-glass
+  client` above. Evidence is fixture/fake-client CLI
+  tests only; a live passed-through-GPU guest run is
+  still owed.
 - Failure learning is counts, not a model, and only as good as
   the recorded history. Signatures are stored locally only, in a
   caller-supplied store file; nothing records until consent is
