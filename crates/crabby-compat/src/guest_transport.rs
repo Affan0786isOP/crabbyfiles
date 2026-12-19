@@ -1389,10 +1389,8 @@ mod tests {
             // SAFETY: plain libc call, no pointers; this
             // process exists only for this check.
             unsafe { umask(0) };
-            let dir = std::env::temp_dir().join(format!(
-                "crabby-guest-bind-umask-{}",
-                std::process::id()
-            ));
+            let dir = std::env::temp_dir()
+                .join(format!("crabby-guest-bind-umask-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let path = dir.join("agent.sock");
