@@ -274,9 +274,11 @@ en/es/fr/de rows, selection, a11y labels); agent verbs
 catalog wiring owed outside this crate). Honest limits: no
 server contact (no CalDAV free-busy-query REPORT, no iTIP
 send), one daily working-hours window per attendee (no lunch
-breaks/per-day exceptions), holds are in-memory only (not yet
-in the store file), and no GUI dialog paints the assistant
-model yet (screenshots owed when it does).
+breaks/per-day exceptions), holds persist in the store file
+since the 2026-12-18 swoop (`meta-holds`, strict bounded
+format, agent load/save-to-meta, active count in the
+sidebar/header sync label), and no GUI dialog paints the
+assistant model yet (screenshots owed when it does).
 
 ## Leap-10: inbound iTIP processing (2026-12-18)
 
