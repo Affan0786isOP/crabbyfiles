@@ -175,22 +175,59 @@ impl LiveReport {
     }
 }
 
+/// Classify a store path before any loader opens it.
+/// `path.exists()` is the wrong test: a FIFO/device at the
+/// store path "exists" and hangs the loader on open forever,
+/// while a broken symlink does not "exist" and was silently
+/// treated as a fresh store, then written through on first
+/// mutation. A symlink to a regular file/dir is a legitimate
+/// user layout and is followed; anything else refuses.
+enum StorePath {
+    Missing,
+    Present,
+}
+
+fn store_preflight(path: &Path, what: &str, expect_dir: bool) -> Result<StorePath, BusError> {
+    let refuse = |why: &str| BusError::Failed {
+        reason: format!(
+            "live {what} store {} {why}; refusing to start rather than \
+             hang on it or overwrite it with an empty store",
+            path.display()
+        ),
+    };
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(StorePath::Missing),
+        Err(e) => Err(refuse(&format!("cannot be inspected ({e})"))),
+        Ok(_) => match std::fs::metadata(path) {
+            // symlink_metadata succeeded but metadata failed:
+            // a broken symlink (or a race) -- not a fresh store.
+            Err(e) => Err(refuse(&format!("is a broken symlink or unreadable ({e})"))),
+            Ok(meta) if expect_dir && meta.is_dir() => Ok(StorePath::Present),
+            Ok(meta) if !expect_dir && meta.is_file() => Ok(StorePath::Present),
+            Ok(_) => Err(refuse(if expect_dir {
+                "exists but is not a directory"
+            } else {
+                "exists but is not a regular file"
+            })),
+        },
+    }
+}
+
 fn load_or_fresh<T>(
     path: &Path,
     what: &str,
     fresh: impl FnOnce() -> T,
     load: impl FnOnce(&Path) -> Result<T, String>,
 ) -> Result<T, BusError> {
-    if path.exists() {
-        load(path).map_err(|e| BusError::Failed {
+    match store_preflight(path, what, false)? {
+        StorePath::Present => load(path).map_err(|e| BusError::Failed {
             reason: format!(
                 "live {what} store {} exists but cannot be loaded ({e}); \
                  refusing to start rather than overwrite it with an empty store",
                 path.display()
             ),
-        })
-    } else {
-        Ok(fresh())
+        }),
+        StorePath::Missing => Ok(fresh()),
     }
 }
 
@@ -239,6 +276,10 @@ pub fn register_live_suite(
     // primary existing (the old code) skipped backup
     // recovery for a missing primary and let the first
     // mutation overwrite the backup with an empty history.
+    // Same preflight as the other stores: a FIFO would hang
+    // the session loader, a broken symlink would be "healed"
+    // by writing through it.
+    let _ = store_preflight(&paths.clipboard, "clipboard", false)?;
     let (history, clipboard_store) =
         match crabby_clipboard::load_history_for_session(&paths.clipboard) {
             crabby_clipboard::SessionLoad::Loaded(loaded) => {
@@ -311,18 +352,30 @@ pub fn register_live_suite(
     // P1 apps: browser/mail/calendar/notes live, the rest as
     // in register_p1 (no store exists for them yet).
     let p1 = &options.p1;
-    let profile = if paths.browser_profile.exists() {
-        crabby_browser::Profile::load_from(&paths.browser_profile).map_err(|e| {
-            BusError::Failed {
-                reason: format!(
-                    "live browser profile {} cannot be loaded ({e}); refusing to start",
-                    paths.browser_profile.display()
-                ),
-            }
-        })?
-    } else {
-        crabby_browser::Profile::default()
-    };
+    let profile =
+        match store_preflight(&paths.browser_profile, "browser", true)? {
+            StorePath::Present => crabby_browser::Profile::load_from(&paths.browser_profile)
+                .map_err(|e| BusError::Failed {
+                    reason: format!(
+                        "live browser profile {} cannot be loaded ({e}); refusing to start",
+                        paths.browser_profile.display()
+                    ),
+                })?,
+            StorePath::Missing => crabby_browser::Profile::default(),
+        };
+    // Snapshot (restore) store: a load error is not an empty
+    // store. Swallowing it would let the next save persist an
+    // empty snapshot set over the real restore data. Missing
+    // files already load as a fresh store inside load_from.
+    let snapshot_store = crabby_browser::SnapshotStore::load_from(&paths.browser_profile)
+        .map(|loaded| loaded.store)
+        .map_err(|e| BusError::Failed {
+            reason: format!(
+                "live browser snapshot store in {} cannot be loaded ({e}); \
+                 refusing to start rather than overwrite it with an empty store",
+                paths.browser_profile.display()
+            ),
+        })?;
     report.loaded.push((
         "browser".into(),
         format!(
@@ -343,11 +396,7 @@ pub fn register_live_suite(
         )
         .with_reading_list(profile.reading_list)
         .with_site_permissions(profile.site_permissions)
-        .with_snapshot_store(
-            crabby_browser::SnapshotStore::load_from(&paths.browser_profile)
-                .map(|loaded| loaded.store)
-                .unwrap_or_else(|_| crabby_browser::SnapshotStore::new()),
-        )
+        .with_snapshot_store(snapshot_store)
         .with_profile_dir(paths.browser_profile.clone()),
     ));
 
@@ -436,7 +485,10 @@ pub fn register_live_suite(
     // (same format the daemon tick reads); a malformed file
     // refuses startup rather than silently running with zero
     // jobs. Absent file = empty, labelled session-only below.
-    let backup_jobs = if paths.backup_jobs.exists() {
+    let backup_jobs = if matches!(
+        store_preflight(&paths.backup_jobs, "backup", false)?,
+        StorePath::Present
+    ) {
         let jobs =
             crabby_backup::load_jobs_file(&paths.backup_jobs).map_err(|e| BusError::Failed {
                 reason: format!(
@@ -523,10 +575,22 @@ impl SharedHost {
     pub fn new(mut host: Host) -> SharedHost {
         let inbox: Arc<Mutex<Vec<ApprovalRequest>>> = Arc::new(Mutex::new(Vec::new()));
         let capture = Arc::clone(&inbox);
+        // The approver knows each request's expiry and the
+        // host TTL, hence the request time: prune expired
+        // inbox entries on every push, so an agent cycling
+        // gated requests past expiry cannot grow the inbox
+        // without bound while the GUI is not polling. A
+        // poisoned inbox lock recovers its Vec (plain data)
+        // instead of silently dropping the approval request
+        // while still telling the agent it is pending.
+        let ttl = host.confirmation_ttl();
         host.set_approver(Box::new(move |request| {
-            if let Ok(mut queue) = capture.lock() {
-                queue.push(request.clone());
-            }
+            let now = request.expires_at.saturating_sub(ttl);
+            let mut queue = capture
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            queue.retain(|r| now <= r.expires_at);
+            queue.push(request.clone());
             ApprovalDecision::Defer
         }));
         SharedHost {
@@ -550,7 +614,10 @@ impl SharedHost {
     /// Expired entries are pruned (their tokens can no longer
     /// execute; the agent must re-request).
     pub fn pending_requests(&self, now_unix: i64) -> Vec<ApprovalRequest> {
-        let mut queue = self.inbox.lock().expect("inbox mutex poisoned");
+        let mut queue = self
+            .inbox
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         queue.retain(|r| now_unix <= r.expires_at);
         queue.clone()
     }
@@ -587,9 +654,11 @@ impl SharedHost {
     }
 
     fn drop_from_inbox(&self, token: &str) {
-        if let Ok(mut queue) = self.inbox.lock() {
-            queue.retain(|r| r.token.as_str() != token);
-        }
+        let mut queue = self
+            .inbox
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        queue.retain(|r| r.token.as_str() != token);
     }
 
     /// Handle one MCP JSON-RPC message, locking the host for
@@ -1176,6 +1245,81 @@ mod tests {
             "not a crabby store\nentry junk\n",
             "unreadable store must be left untouched"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn live_store_fifo_and_broken_symlink_refuse_startup() {
+        // A FIFO store path would hang the loader forever on
+        // open; a broken symlink looks "missing" to exists()
+        // and would be silently treated as a fresh store,
+        // then written through on first mutation.
+        let dir = temp_dir("fifo-store");
+        let fifo = dir.join("notes.crabby");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let opts = live_options(&dir);
+        assert!(
+            opts.build_registry().is_err(),
+            "fifo store must refuse, not hang"
+        );
+        std::fs::remove_file(&fifo).unwrap();
+        std::os::unix::fs::symlink(dir.join("nowhere.crabby"), &fifo).unwrap();
+        assert!(
+            opts.build_registry().is_err(),
+            "broken-symlink store must refuse"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_corrupt_browser_snapshot_refuses_startup() {
+        // Snapshot load errors were swallowed into an empty
+        // store, which the next save would persist over the
+        // real restore data.
+        let dir = temp_dir("snapshot-corrupt");
+        let profile = dir.join("browser-profile");
+        std::fs::create_dir_all(&profile).unwrap();
+        // Oversize restore file with no valid backup: load_from errors.
+        std::fs::write(profile.join("restore.txt"), "x".repeat(17 * 1024 * 1024)).unwrap();
+        let opts = live_options(&dir);
+        let err = match opts.build_registry() {
+            Ok(_) => panic!("corrupt snapshot store must refuse startup"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("snapshot"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_host_inbox_prunes_expired_entries() {
+        // Cycling gated requests past expiry must not grow the
+        // GUI inbox without bound when nobody polls it.
+        let dir = temp_dir("inbox-prune");
+        let opts = live_options(&dir);
+        let host = opts.build_host().unwrap();
+        let shared = SharedHost::new(host);
+        let session = shared.open_session("agent", vec!["*".into()]).unwrap();
+        let mut now = 1_700_000_000i64;
+        for i in 0..40 {
+            let msg = Json::parse(&format!(
+                r#"{{"jsonrpc":"2.0","id":{i},"method":"tools/call","params":{{"name":"notes__create_note","arguments":{{"title":"n{i}","body":"x"}}}}}}"#
+            )).unwrap();
+            let resp = shared.handle_mcp_message(&session, &msg, now).unwrap();
+            assert!(
+                resp.to_string_compact().contains("needs_confirmation"),
+                "{resp:?}"
+            );
+            now += 1_000; // past the confirmation TTL each round
+        }
+        // Only the latest (unexpired) entry may remain in the
+        // raw inbox, before any GUI poll prunes it.
+        assert_eq!(shared.inbox.lock().unwrap().len(), 1);
+        assert_eq!(shared.pending_count(now - 1_000 + 1), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
