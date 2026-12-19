@@ -483,12 +483,33 @@ impl PciDevice {
     }
 }
 
-/// Cap on devices the quadratic BAR-overlap pass examines.
-/// Real inventories are far smaller; past this the pass stops
-/// and flags `bar_overlaps_incomplete` rather than letting a
-/// hostile config space (up to 256 buses x 256 functions)
-/// turn enumeration into ~10^10 pair checks.
-pub const MAX_BAR_OVERLAP_DEVICES: usize = 512;
+/// Usable-BAR intervals the plain [`enumerate`] wrapper can
+/// count exactly with its on-stack scratch. Callers with a
+/// larger inventory pass their own scratch to
+/// [`enumerate_with_scratch`]; past the scratch size the
+/// count covers the collected prefix and
+/// `bar_overlaps_incomplete` is set, never a silent partial
+/// count presented as complete.
+pub const MAX_BAR_OVERLAP_BARS: usize = 1024;
+
+/// One usable BAR window, collected into caller scratch for
+/// the sort/sweep overlap count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BarInterval {
+    /// I/O space (true) vs memory space (false): windows in
+    /// different spaces never overlap.
+    pub io: bool,
+    pub start: u64,
+    pub end: u64,
+}
+
+impl BarInterval {
+    pub const EMPTY: Self = BarInterval {
+        io: false,
+        start: 0,
+        end: 0,
+    };
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct EnumStats {
@@ -509,10 +530,9 @@ pub struct EnumStats {
     /// overlap: two devices claiming one window is a firmware
     /// assignment bug no driver may paper over.
     pub bar_overlaps: usize,
-    /// True when the stored inventory exceeded the bounded
-    /// BAR-overlap pass: `bar_overlaps` then covers only the
-    /// first `MAX_BAR_OVERLAP_DEVICES` devices and must not be
-    /// read as "no overlaps" for the rest.
+    /// True when usable BARs exceeded the overlap scratch:
+    /// `bar_overlaps` then covers only the collected prefix
+    /// and must not be read as "no overlaps" for the rest.
     pub bar_overlaps_incomplete: bool,
     /// BAR/command restore readback mismatches after sizing.
     pub restore_mismatches: usize,
@@ -807,22 +827,29 @@ fn scan_bus<C: ConfigSpace>(
     }
 }
 
-/// Enumerate one segment starting at `start_bus`, recursing through
-/// PCI-PCI bridges. Fixed-capacity output; overflow is counted in
-/// `truncated`, dropped bridge subtrees in `buses_dropped`, never
-/// silently omitted. `size_bars` runs the all-ones BAR probe
-/// (writes, all restored and readback-verified). The
-/// cross-device BAR-overlap pass is quadratic, so it examines
-/// at most [`MAX_BAR_OVERLAP_DEVICES`] stored devices and
-/// flags `bar_overlaps_incomplete` past that — bounded work
-/// with an honest incomplete marker, never a silent partial
-/// count presented as complete.
-pub fn enumerate<C: ConfigSpace>(
+/// Enumerate one segment starting at `start_bus`, recursing
+/// through PCI-PCI bridges. Fixed-capacity output; overflow
+/// is counted in `truncated`, dropped bridge subtrees in
+/// `buses_dropped`, never silently omitted. `size_bars` runs
+/// the all-ones BAR probe (writes, all restored and
+/// readback-verified).
+///
+/// The cross-device BAR-overlap count is exact for the whole
+/// stored inventory, however large: usable BAR windows are
+/// collected into `scratch`, sorted by (space, start), and
+/// each window's overlapping successors are counted by
+/// binary search — O(n log n) in usable BARs, replacing the
+/// quadratic pair pass that had to cap at 512 devices and
+/// flag the rest incomplete. If usable BARs exceed
+/// `scratch`, the count covers the collected prefix and
+/// `bar_overlaps_incomplete` says so.
+pub fn enumerate_with_scratch<C: ConfigSpace>(
     cfg: &mut C,
     segment: u16,
     start_bus: u8,
     size_bars: bool,
     out: &mut [PciDevice],
+    scratch: &mut [BarInterval],
 ) -> EnumStats {
     let mut stats = EnumStats::default();
     let mut visited = [0u64; 4];
@@ -837,37 +864,57 @@ pub fn enumerate<C: ConfigSpace>(
         &mut visited,
         0,
     );
-    // Cross-device BAR overlap pass over the stored inventory:
-    // two usable windows in the same address space claiming the
-    // same bytes is a firmware assignment bug.
+    // Collect usable BAR windows from the stored inventory:
+    // two windows in the same address space claiming the
+    // same bytes is a firmware assignment bug. Only live
+    // bar_count slots are examined.
     let stored = stats.devices.min(out.len());
-    let checked = stored.min(MAX_BAR_OVERLAP_DEVICES);
-    stats.bar_overlaps_incomplete = stored > checked;
-    for i in 0..checked {
-        for j in i..checked {
-            let live_i = (out[i].bar_count as usize).min(out[i].bars.len());
-            let live_j = (out[j].bar_count as usize).min(out[j].bars.len());
-            for (bi, a) in out[i].bars[..live_i].iter().enumerate() {
-                for (bj, b) in out[j].bars[..live_j].iter().enumerate() {
-                    if i == j && bj <= bi {
-                        continue;
-                    }
-                    if let (Some(a), Some(b)) = (a, b) {
-                        let same_space = (a.kind == BarKind::Io) == (b.kind == BarKind::Io);
-                        if same_space
-                            && a.is_usable()
-                            && b.is_usable()
-                            && a.base < b.base + b.size
-                            && b.base < a.base + a.size
-                        {
-                            stats.bar_overlaps += 1;
-                        }
-                    }
-                }
+    let mut collected = 0usize;
+    for dev in &out[..stored] {
+        let live = (dev.bar_count as usize).min(dev.bars.len());
+        for bar in dev.bars[..live].iter().flatten() {
+            if !bar.is_usable() {
+                continue;
             }
+            if collected == scratch.len() {
+                stats.bar_overlaps_incomplete = true;
+                continue;
+            }
+            scratch[collected] = BarInterval {
+                io: bar.kind == BarKind::Io,
+                start: bar.base,
+                end: bar.base + bar.size,
+            };
+            collected += 1;
         }
     }
+    let intervals = &mut scratch[..collected];
+    intervals.sort_unstable_by_key(|b| (b.io, b.start, b.end));
+    // Sorted by start within each space, window i overlaps
+    // exactly the successors j with start_j < end_i (their
+    // end_j > start_j >= start_i settles the other half of
+    // the overlap test), so each count is one binary search.
+    for i in 0..intervals.len() {
+        let (io, end) = (intervals[i].io, intervals[i].end);
+        let successors = intervals[i + 1..].partition_point(|b| b.io == io && b.start < end);
+        stats.bar_overlaps += successors;
+    }
     stats
+}
+
+/// [`enumerate_with_scratch`] with on-stack scratch for
+/// [`MAX_BAR_OVERLAP_BARS`] usable BARs (exact well past any
+/// real inventory; boot code with a tight stack should pass
+/// BSS scratch to `enumerate_with_scratch` instead).
+pub fn enumerate<C: ConfigSpace>(
+    cfg: &mut C,
+    segment: u16,
+    start_bus: u8,
+    size_bars: bool,
+    out: &mut [PciDevice],
+) -> EnumStats {
+    let mut scratch = [BarInterval::EMPTY; MAX_BAR_OVERLAP_BARS];
+    enumerate_with_scratch(cfg, segment, start_bus, size_bars, out, &mut scratch)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2331,7 +2378,7 @@ mod enum_audit_tests {
     }
 
     #[test]
-    fn bar_overlap_pass_is_bounded_and_flagged_incomplete() {
+    fn bar_overlap_count_exact_past_old_quadratic_cap() {
         // Every function on three buses present, all claiming the
         // same BAR window: 768 stored devices. The overlap pass
         // must not run quadratically over an unbounded inventory;
@@ -2388,10 +2435,18 @@ mod enum_audit_tests {
         let mut out = std::vec![PciDevice::EMPTY; 1024];
         let stats = enumerate(&mut cfg, 0, 0, true, &mut out);
         assert!(stats.devices > 512, "devices={}", stats.devices);
+        // Sort/sweep counting is exact past the old 512-device
+        // quadratic cap: every stored device claims the same
+        // window, so every pair overlaps and nothing is
+        // incomplete.
+        assert!(!stats.bar_overlaps_incomplete);
+        assert_eq!(stats.bar_overlaps, stats.devices * (stats.devices - 1) / 2);
+        // Scratch too small for the inventory: prefix count
+        // only, flagged incomplete, never presented exact.
+        let mut tiny = [BarInterval::EMPTY; 10];
+        let stats = enumerate_with_scratch(&mut cfg, 0, 0, true, &mut out, &mut tiny);
         assert!(stats.bar_overlaps_incomplete);
-        // Count covers exactly the capped prefix: every pair in
-        // it overlaps (same window), none beyond it is counted.
-        assert_eq!(stats.bar_overlaps, 512 * 511 / 2);
+        assert_eq!(stats.bar_overlaps, 10 * 9 / 2);
     }
 
     #[test]
