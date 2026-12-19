@@ -5544,11 +5544,9 @@ impl AgentApi {
             None => crate::settings_applet_backends::default_roots(),
         };
         if !crate::settings_applet_consumers::agent_access_allowed(&roots) {
-            return Err(
-                "agent access is disabled by policy (agent.access): \
+            return Err("agent access is disabled by policy (agent.access): \
                  an administrator policy overrides Privacy > Agent access"
-                    .into(),
-            );
+                .into());
         }
         Ok(())
     }
@@ -6061,11 +6059,9 @@ impl AgentApi {
                     // system writes are off (the backend state
                     // would keep the old value).
                     if !self.ext_writes_persist() {
-                        return Err(
-                            "non-persisting agent adapter: extension setting not reset \
+                        return Err("non-persisting agent adapter: extension setting not reset \
                              (no settings file write)"
-                                .into(),
-                        );
+                            .into());
                     }
                     if !self.apply_system_writes {
                         if let Some(reason) = ext_backend_write_reason(id) {

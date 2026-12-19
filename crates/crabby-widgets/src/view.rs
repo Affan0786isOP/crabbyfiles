@@ -1,12 +1,16 @@
 //! Per-widget card rendering for the board: header with a
 //! drawn vector icon, kind-specific content, and a footer
-//! naming the real data source. No emojis anywhere; every
-//! icon is painter shapes. Honest stubs (weather, media,
-//! absent battery, non-Linux system readout) render their
+//! naming the real data source plus scheduler freshness.
+//! No emojis anywhere; every icon is painter shapes.
+//! Weather shows Open-Meteo current conditions (stale cache
+//! labelled stale), media shows the MPRIS session with
+//! capability-gated transport controls; absent battery /
+//! non-Linux system readout / demo mode render their
 //! not-connected state plainly instead of sample data.
 
-use crabby_widgets::media::MediaState;
-use crabby_widgets::model::{RefreshState, WidgetInstance, WidgetKind};
+use crabby_widgets::media::{format_track_time, MediaState, PlaybackState};
+use crabby_widgets::model::{WidgetInstance, WidgetKind};
+use crabby_widgets::scheduler::Freshness;
 use crabby_widgets::suite_data::{Source, SuiteData};
 use crabby_widgets::system::{format_bytes, primary_interface, SystemSnapshot};
 use crabby_widgets::time::{
@@ -29,6 +33,12 @@ pub struct CardCtx<'a> {
     pub cpu_percent: Option<f32>,
     pub weather: &'a WeatherState,
     pub media: &'a MediaState,
+    /// Demo/render: weather/media are labelled not-fetched
+    /// and their controls are disabled.
+    pub demo: bool,
+    /// Scheduler freshness for this widget + its footer label.
+    pub freshness: Freshness,
+    pub freshness_label: String,
     pub calendar_month_offset: i32,
     pub suite: &'a SuiteData,
     pub edit_mode: bool,
@@ -120,7 +130,7 @@ pub fn draw_card(
         WidgetKind::Weather => draw_weather(text, p, content, widget, ctx, pal, hits),
         WidgetKind::System => draw_system(text, p, content, ctx, pal),
         WidgetKind::Notes => draw_notes(text, p, content, widget, ctx, pal, hits),
-        WidgetKind::Media => draw_media(text, p, content, ctx, pal),
+        WidgetKind::Media => draw_media(text, p, content, widget, ctx, pal, hits),
         WidgetKind::Battery => draw_battery(text, p, content, ctx, pal),
         WidgetKind::Network => draw_network(text, p, content, ctx, pal),
     }
@@ -130,6 +140,8 @@ pub fn draw_card(
     // label so the card never understates where its data
     // came from (or that it could not be read).
     let source_label: &str = match widget.kind {
+        WidgetKind::Weather if ctx.demo => "Demo: weather not fetched",
+        WidgetKind::Media if ctx.demo => "Demo: media session not read",
         WidgetKind::Clock if ctx.suite.clock.is_configured() => match &ctx.suite.clock {
             Source::Loaded(_) => "Live local time + Crabby Clock alarms (read-only)",
             _ => "Live local time; Crabby Clock alarms unreadable",
@@ -144,26 +156,20 @@ pub fn draw_card(
         },
         _ => widget.kind.data_source(),
     };
-    // Freshness label (right): live only for per-second
-    // sources, an explicit refresh cadence for slower ones,
-    // and "No provider connected" where nothing is wired.
-    let mut refresh = RefreshState::for_kind(widget.kind);
-    if widget.kind.refresh_interval_secs() == Some(1) {
-        refresh.mark_refreshed(ctx.now_unix);
-    }
-    let fresh = match widget.kind.refresh_interval_secs() {
-        None => refresh.staleness_label(ctx.now_unix),
-        Some(1) => refresh.staleness_label(ctx.now_unix),
-        Some(secs) => format!("Refresh {secs}s"),
-    };
+    // Freshness label (right) comes from the refresh
+    // scheduler via the caller: up to date / stale / update
+    // failed, with the reading age where one exists.
+    let fresh = ctx.freshness_label.clone();
     let fresh_w = text.width(&fresh, 10.5) + 16.0;
     let source = text.fit(source_label, 10.5, (w - 32.0 - fresh_w).max(40.0));
     text.draw(p, &source, x + 16.0, y + h - 6.0, 10.5, pal.faint);
-    let dot_color = match widget.kind.refresh_interval_secs() {
-        None => pal.warn,
-        Some(1) => pal.good,
-        Some(_) => accent,
+    let dot_color = match ctx.freshness {
+        Freshness::Fresh => pal.good,
+        Freshness::Stale => pal.warn,
+        Freshness::Error => pal.danger,
+        Freshness::Static => pal.warn,
     };
+    let _ = accent;
     p.circle(
         Point::new(x + w - 16.0 - text.width(&fresh, 10.5) - 8.0, y + h - 10.0),
         3.0,
@@ -744,7 +750,7 @@ fn draw_calendar(
     }
 }
 
-// ---------- weather (honest stub) ----------
+// ---------- weather (Open-Meteo current conditions) ----------
 
 fn draw_weather(
     text: &Text,
@@ -768,82 +774,130 @@ fn draw_weather(
         5.5,
         pal.faint,
     );
-    let location = widget.config.location.trim();
-    let place = if location.is_empty() {
-        "No place set".to_string()
-    } else {
-        location.to_string()
+    // Resolved place label from the provider when we have a
+    // reading (a fuzzy geocode match stays visible); else the
+    // configured place.
+    let configured = widget.config.location.trim();
+    let place = match ctx.weather.reading() {
+        Some(reading) => reading.location.clone(),
+        None if configured.is_empty() => "No place set".to_string(),
+        None => configured.to_string(),
     };
-    let place = text.fit(&place, 15.0, r.width() - 120.0);
-    text.draw_bold(p, &place, r.x() + 46.0, r.y() + 20.0, 15.0, pal.ink);
+    let narrow = r.width() < 400.0;
+    let (units_w, place_w, refresh_w) = if narrow {
+        (52.0, 64.0, 80.0)
+    } else {
+        (118.0, 72.0, 88.0)
+    };
+    let chips_w = units_w + place_w + refresh_w + 16.0;
+    let place_label = text.fit(&place, 15.0, (r.width() - 46.0 - chips_w).max(40.0));
+    text.draw_bold(p, &place_label, r.x() + 46.0, r.y() + 20.0, 15.0, pal.ink);
+    let headline_color = if ctx.weather.reading().is_some() && !ctx.weather.is_stale() {
+        pal.muted
+    } else {
+        pal.warn
+    };
     text.draw(
         p,
         &ctx.weather.headline(),
         r.x() + 46.0,
         r.y() + 40.0,
         12.5,
-        pal.warn,
+        headline_color,
     );
-    // Units chip (display preference only until a provider lands).
+    // Units / Place / Refresh chips.
     let units = if widget.config.units_celsius {
-        "Celsius"
+        if narrow {
+            "°C"
+        } else {
+            "Celsius"
+        }
+    } else if narrow {
+        "°F"
     } else {
         "Fahrenheit"
     };
-    let chip = Rect::new(r.x() + r.width() - 186.0, r.y(), 112.0, 24.0);
-    chrome::button(
-        text,
-        p,
-        chip,
-        units,
-        Btn::Op,
-        pal,
-        chip.contains(ctx.hover),
-        12.0,
-    );
-    hits.push(chip, format!("w-units:{}", widget.id));
-    let set = Rect::new(r.x() + r.width() - 66.0, r.y(), 66.0, 24.0);
-    chrome::button(
-        text,
-        p,
-        set,
-        "Place",
-        Btn::Normal,
-        pal,
-        set.contains(ctx.hover),
-        12.0,
-    );
-    hits.push(set, format!("w-config:{}", widget.id));
-
-    let lines = text.wrap(&ctx.weather.detail(), 12.5, r.width() - 4.0, 3);
-    for (i, line) in lines.iter().enumerate() {
-        text.draw(
+    let mut chip_x = r.x() + r.width() - chips_w;
+    for (label, id, w, style) in [
+        (units, format!("w-units:{}", widget.id), units_w, Btn::Op),
+        (
+            "Place",
+            format!("w-config:{}", widget.id),
+            place_w,
+            Btn::Normal,
+        ),
+        (
+            "Refresh",
+            format!("w-refresh:{}", widget.id),
+            refresh_w,
+            Btn::Normal,
+        ),
+    ] {
+        let chip = Rect::new(chip_x, r.y(), w, 24.0);
+        chrome::button(
+            text,
             p,
-            line,
-            r.x(),
-            r.y() + 66.0 + i as f32 * 17.0,
-            12.5,
-            pal.muted,
+            chip,
+            label,
+            style,
+            pal,
+            chip.contains(ctx.hover),
+            12.0,
         );
+        hits.push(chip, id);
+        chip_x += w + 8.0;
     }
-    // What a connected provider would fill, labelled as
-    // unavailable rather than invented (no fake forecast).
-    if r.height() > 105.0 {
-        let rows = ["Hourly forecast", "Severe-weather alerts"];
-        let mut ry = r.y() + r.height() - 34.0;
-        for row in rows {
-            p.circle(Point::new(r.x() + 5.0, ry - 4.0), 3.0, pal.warn);
-            text.draw(p, row, r.x() + 16.0, ry, 12.0, pal.muted);
-            text.draw_right(
-                p,
-                "unavailable",
-                r.x() + r.width(),
-                ry,
-                12.0,
-                pal.faint,
-                false,
-            );
-            ry += 16.0;
+
+    match ctx.weather.reading() {
+        Some(reading) => {
+            // Big temperature + humidity/wind metrics.
+            let temp = reading.temp_label(widget.config.units_celsius);
+            text.draw_bold(p, &temp, r.x(), r.y() + 86.0, 34.0, pal.ink);
+            let mx = r.x() + text.width(&temp, 34.0) + 22.0;
+            let mut metrics: Vec<String> = Vec::new();
+            if let Some(h) = reading.humidity_percent {
+                metrics.push(format!("Humidity {h}%"));
+            }
+            if let Some(w) = reading.wind_kmh {
+                metrics.push(format!("Wind {w:.0} km/h"));
+            }
+            metrics.push(reading.freshness_label(ctx.now_unix));
+            for (i, line) in metrics.iter().enumerate() {
+                let fitted = text.fit(line, 12.5, (r.x() + r.width() - mx).max(40.0));
+                text.draw(
+                    p,
+                    &fitted,
+                    mx,
+                    r.y() + 62.0 + i as f32 * 17.0,
+                    12.5,
+                    pal.muted,
+                );
+            }
+            if r.height() > 105.0 {
+                // Current conditions only: say what is not
+                // fetched rather than implying a forecast.
+                let note = if ctx.weather.is_stale() {
+                    text.fit(&ctx.weather.detail(), 11.5, r.width() - 4.0)
+                } else {
+                    "Hourly forecast and alerts are not fetched; current conditions only."
+                        .to_string()
+                };
+                let note = text.fit(&note, 11.5, r.width() - 4.0);
+                text.draw(p, &note, r.x(), r.y() + r.height() - 4.0, 11.5, pal.faint);
+            }
+        }
+        None => {
+            let lines = text.wrap(&ctx.weather.detail(), 12.5, r.width() - 4.0, 3);
+            for (i, line) in lines.iter().enumerate() {
+                text.draw(
+                    p,
+                    line,
+                    r.x(),
+                    r.y() + 66.0 + i as f32 * 17.0,
+                    12.5,
+                    pal.muted,
+                );
+            }
         }
     }
 }
@@ -1093,10 +1147,19 @@ fn draw_notes(
     }
 }
 
-// ---------- media (honest stub) ----------
+// ---------- media (MPRIS now-playing) ----------
 
-fn draw_media(text: &Text, p: &mut Painter, r: Rect, ctx: &CardCtx, pal: &Pal) {
-    // Disc artwork placeholder: drawn rings, not a fake cover.
+fn draw_media(
+    text: &Text,
+    p: &mut Painter,
+    r: Rect,
+    widget: &WidgetInstance,
+    ctx: &CardCtx,
+    pal: &Pal,
+    hits: &mut Hits,
+) {
+    // Disc artwork placeholder: drawn rings, not a fake cover
+    // (MPRIS art URLs are not fetched).
     let disc = Point::new(r.x() + 30.0, r.y() + 34.0);
     p.circle(disc, 28.0, pal.chip);
     p.circle_border(disc, 28.0, 1.5, pal.border);
@@ -1104,58 +1167,187 @@ fn draw_media(text: &Text, p: &mut Painter, r: Rect, ctx: &CardCtx, pal: &Pal) {
     p.circle(disc, 6.0, CRAB.with_alpha(160));
     p.circle(disc, 2.4, pal.paper);
 
+    let session = ctx.media.session();
     let tx = r.x() + 70.0;
     let avail = r.x() + r.width() - tx;
     let headline = text.fit(&ctx.media.headline(), 15.5, avail);
     text.draw_bold(p, &headline, tx, r.y() + 24.0, 15.5, pal.ink);
-    let lines = text.wrap(&ctx.media.detail(), 12.0, avail, 3);
+    let lines = text.wrap(&ctx.media.detail(), 12.0, avail, 2);
     for (i, line) in lines.iter().enumerate() {
         text.draw(p, line, tx, r.y() + 44.0 + i as f32 * 16.0, 12.0, pal.muted);
     }
-    // Transport controls: visibly disabled, no hits registered,
-    // until a real media session backend is connected.
+
+    // Progress bar + times when the player reported them.
+    // Clicking the bar seeks (SetPosition) when the player
+    // advertises CanSeek and sent a track id; the bar is
+    // split into strips so the click position survives the
+    // id-only hit system.
+    let bar_y = r.y() + r.height() - 46.0;
+    if let Some(s) = session {
+        if let (Some(pos), Some(dur)) = (s.position_secs, s.duration_secs) {
+            if dur > 0.0 {
+                text.draw(
+                    p,
+                    &format_track_time(pos),
+                    r.x(),
+                    bar_y - 4.0,
+                    11.0,
+                    pal.faint,
+                );
+                text.draw_right(
+                    p,
+                    &format_track_time(dur),
+                    r.x() + r.width(),
+                    bar_y - 4.0,
+                    11.0,
+                    pal.faint,
+                    false,
+                );
+                let bar = Rect::new(r.x(), bar_y, r.width(), 6.0);
+                p.rounded_rect(bar, 3.0, pal.chip);
+                if let Some(frac) = s.progress() {
+                    if frac > 0.01 {
+                        p.rounded_rect(
+                            Rect::new(r.x(), bar_y, (r.width() * frac).max(6.0), 6.0),
+                            3.0,
+                            CRAB.with_alpha(200),
+                        );
+                    }
+                }
+                if s.can_seek && s.track_id.is_some() && !ctx.demo {
+                    let strips = 20usize;
+                    let strip_w = r.width() / strips as f32;
+                    for i in 0..strips {
+                        let strip =
+                            Rect::new(r.x() + i as f32 * strip_w, bar_y - 6.0, strip_w, 18.0);
+                        // Centre of the strip, in permille.
+                        let permille = (i * 1000 / strips) + 500 / strips;
+                        hits.push(strip, format!("media-seekpos:{}:{permille}", widget.id));
+                    }
+                }
+            }
+        }
+    }
+
+    // Transport controls, enabled per advertised capability.
+    // Disabled controls are grey and register no hit, so a
+    // click can never pretend to have worked.
     let cy = r.y() + r.height() - 16.0;
     let cx = r.x() + r.width() / 2.0;
-    let grey = pal.faint.with_alpha(150);
-    // Previous.
-    p.polygon(
-        &[
-            Point::new(cx - 52.0, cy - 7.0),
-            Point::new(cx - 52.0, cy + 7.0),
-            Point::new(cx - 64.0, cy),
-        ],
-        grey,
-    );
-    p.fill_rect(Rect::new(cx - 68.0, cy - 7.0, 3.0, 14.0), grey);
-    // Play.
-    p.circle(Point::new(cx, cy), 15.0, pal.chip);
-    p.polygon(
-        &[
-            Point::new(cx - 4.0, cy - 7.0),
-            Point::new(cx - 4.0, cy + 7.0),
-            Point::new(cx + 7.0, cy),
-        ],
-        grey,
-    );
-    // Next.
-    p.polygon(
-        &[
-            Point::new(cx + 52.0, cy - 7.0),
-            Point::new(cx + 52.0, cy + 7.0),
-            Point::new(cx + 64.0, cy),
-        ],
-        grey,
-    );
-    p.fill_rect(Rect::new(cx + 65.0, cy - 7.0, 3.0, 14.0), grey);
-    if !ctx.media.controls_enabled() {
-        text.draw_right(
+    let enabled = |ok: bool| ok && !ctx.demo;
+    let can_prev = enabled(session.is_some_and(|s| s.can_go_previous));
+    let can_next = enabled(session.is_some_and(|s| s.can_go_next));
+    let can_play_pause = enabled(session.is_some_and(|s| s.can_play_pause()));
+    let can_seek = enabled(session.is_some_and(|s| s.can_seek));
+    let can_stop = enabled(session.is_some_and(|s| s.state != PlaybackState::Stopped));
+    let color = |ok: bool| {
+        if ok {
+            pal.ink
+        } else {
+            pal.faint.with_alpha(130)
+        }
+    };
+    // Previous / next track.
+    for (sign, ok, id) in [
+        (-1.0f32, can_prev, format!("media-prev:{}", widget.id)),
+        (1.0f32, can_next, format!("media-next:{}", widget.id)),
+    ] {
+        let bx = cx + sign * 112.0;
+        p.polygon(
+            &[
+                Point::new(bx - sign * 6.0, cy - 7.0),
+                Point::new(bx - sign * 6.0, cy + 7.0),
+                Point::new(bx + sign * 6.0, cy),
+            ],
+            color(ok),
+        );
+        p.fill_rect(
+            Rect::new(bx + sign * 7.0 - 1.5, cy - 7.0, 3.0, 14.0),
+            color(ok),
+        );
+        if ok {
+            hits.push(Rect::new(bx - 14.0, cy - 14.0, 28.0, 28.0), id);
+        }
+    }
+    // Seek -10s / +10s.
+    for (sign, label, id) in [
+        (-1.0f32, "-10s", format!("media-seek-back:{}", widget.id)),
+        (1.0f32, "+10s", format!("media-seek-fwd:{}", widget.id)),
+    ] {
+        let bx = cx + sign * 64.0;
+        let chip = Rect::new(bx - 34.0, cy - 11.0, 68.0, 22.0);
+        chrome::button(
+            text,
             p,
-            "controls disabled",
-            r.x() + r.width(),
+            chip,
+            label,
+            Btn::Op,
+            pal,
+            can_seek && chip.contains(ctx.hover),
+            11.0,
+        );
+        if can_seek {
+            hits.push(chip, id);
+        }
+    }
+    // Play/pause: icon reflects the reported state.
+    p.circle(Point::new(cx, cy), 15.0, pal.chip);
+    p.circle_border(
+        Point::new(cx, cy),
+        15.0,
+        1.2,
+        if can_play_pause { CRAB } else { pal.border },
+    );
+    if session.is_some_and(|s| s.state == PlaybackState::Playing) {
+        p.fill_rect(
+            Rect::new(cx - 6.0, cy - 7.0, 4.0, 14.0),
+            color(can_play_pause),
+        );
+        p.fill_rect(
+            Rect::new(cx + 2.0, cy - 7.0, 4.0, 14.0),
+            color(can_play_pause),
+        );
+    } else {
+        p.polygon(
+            &[
+                Point::new(cx - 4.0, cy - 7.0),
+                Point::new(cx - 4.0, cy + 7.0),
+                Point::new(cx + 7.0, cy),
+            ],
+            color(can_play_pause),
+        );
+    }
+    if can_play_pause {
+        hits.push(
+            Rect::new(cx - 16.0, cy - 16.0, 32.0, 32.0),
+            format!("media-playpause:{}", widget.id),
+        );
+    }
+    // Stop, at the right edge.
+    let stop_chip = Rect::new(r.x() + r.width() - 68.0, cy - 11.0, 68.0, 22.0);
+    chrome::button(
+        text,
+        p,
+        stop_chip,
+        "Stop",
+        Btn::Op,
+        pal,
+        can_stop && stop_chip.contains(ctx.hover),
+        11.0,
+    );
+    if can_stop {
+        hits.push(stop_chip, format!("media-stop:{}", widget.id));
+    }
+    if session.is_none() {
+        text.draw(p, "controls disabled", r.x(), cy + 4.0, 11.0, pal.faint);
+    } else if !ctx.media.controls_enabled() {
+        text.draw(
+            p,
+            "no controls advertised",
+            r.x(),
             cy + 4.0,
             11.0,
             pal.faint,
-            false,
         );
     }
 }

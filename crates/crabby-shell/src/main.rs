@@ -201,6 +201,9 @@ use std::collections::HashMap;
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crabby_shell::a11y_input::{
+    self, A11yRuntime, AnnouncePriority, Mods, MouseButtonKind, OskAction,
+};
 use crabby_shell::capture::{capture_to_file, CaptureMode, CaptureOutcome};
 use crabby_shell::config_watch::{ConfigReload, ConfigWatcher, CONFIG_POLL_MS};
 use crabby_shell::core::{
@@ -509,6 +512,33 @@ struct Shell {
     cal_month: u32,
     cal_day: u32,
     last_desktop_refresh: Instant,
+    /// Accessibility + input preferences (registry-built from
+    /// the shared settings file) and their in-shell runtime:
+    /// sticky/filter/mouse/dwell keys, pointer transform,
+    /// announcements/captions, on-screen keyboard. Refreshed
+    /// whenever settings reload; see `a11y_input`.
+    a11y: crabby_shell::settings_accessibility::AccessibilitySettings,
+    input: crabby_shell::settings_input::InputSettings,
+    a11y_rt: A11yRuntime,
+    /// Mouse-keys direction currently held (numpad), if any.
+    mouse_key_dir: Option<(i32, i32)>,
+    last_announced_status: String,
+    /// Live StatusNotifierItem tray (crabby-quicksettings
+    /// transport); started in the run loop, never in tests/render.
+    sni: Option<crabby_quicksettings::SniTransport>,
+    sni_started: bool,
+    sni_overflow_open: bool,
+    /// Do-Not-Disturb schedule (system_tray_model), persisted.
+    dnd_schedule: crabby_shell::system_tray_model::DndSchedule,
+    /// Start pins/folders + recommended (start_menu_model).
+    start_pins: crabby_shell::start_menu_model::StartPins,
+    start_recommended: crabby_shell::start_menu_model::Recommended,
+    /// Taskbar badges + progress (taskbar_pins/progress models),
+    /// fed by notifications and Unity LauncherEntry signals.
+    badges: crabby_shell::taskbar_pins::BadgeStore,
+    progress: crabby_shell::taskbar_progress_model::TaskbarProgress,
+    jump_lists: crabby_shell::taskbar_pins::JumpLists,
+    last_dnd_sent: bool,
 }
 
 /// A consequential Settings action waiting on the opaque
@@ -702,6 +732,38 @@ impl Shell {
             cal_month: 1,
             cal_day: 1,
             last_desktop_refresh: Instant::now() - Duration::from_secs(10),
+            a11y: {
+                let cfg = settings::load_config_file();
+                settings_registry::build_accessibility(&cfg)
+            },
+            input: {
+                let cfg = settings::load_config_file();
+                settings_registry::build_input(&cfg)
+            },
+            a11y_rt: A11yRuntime::default(),
+            mouse_key_dir: None,
+            last_announced_status: String::new(),
+            sni: None,
+            sni_started: false,
+            sni_overflow_open: false,
+            dnd_schedule: crabby_shell::system_tray_model::DndSchedule::load_from(
+                &crabby_shell::system_tray_model::dnd_path(&data_dir()),
+            ),
+            start_pins: crabby_shell::start_menu_model::StartPins::load_from(
+                &crabby_shell::start_menu_model::start_pins_path(&data_dir()),
+            ),
+            start_recommended: {
+                let path = data_dir().join("start-recommended.txt");
+                std::fs::read_to_string(&path)
+                    .map(|t| crabby_shell::start_menu_model::Recommended::from_text(&t))
+                    .unwrap_or_default()
+            },
+            badges: crabby_shell::taskbar_pins::BadgeStore::new(),
+            progress: crabby_shell::taskbar_progress_model::TaskbarProgress::new(),
+            jump_lists: crabby_shell::taskbar_pins::JumpLists::load_from(
+                &crabby_shell::taskbar_pins::jump_lists_path(&data_dir()),
+            ),
+            last_dnd_sent: false,
             hover: std::env::var("CRABBY_SHELL_HOVER")
                 .ok()
                 .and_then(|v| {
@@ -1104,6 +1166,57 @@ impl Shell {
         out.geometry_changed || out.tiles_changed
     }
 
+    /// Effective Do Not Disturb: manual toggle or an active
+    /// schedule rule (system_tray_model::DndSchedule).
+    fn effective_dnd(&self) -> bool {
+        if self.settings.do_not_disturb {
+            return true;
+        }
+        let now = unix_now() + i64::from(tz_offset());
+        let days = now.div_euclid(86_400);
+        // 1970-01-01 was Thursday; weekday 0=Sunday.
+        let weekday = (days + 4).rem_euclid(7) as u8;
+        let minute = (now.rem_euclid(86_400) / 60) as u16;
+        self.dnd_schedule.is_active(weekday, minute)
+    }
+
+    fn persist_start(&self) {
+        let _ = self
+            .start_pins
+            .save_to(&crabby_shell::start_menu_model::start_pins_path(&data_dir()));
+        let _ = self
+            .start_recommended
+            .save_to(&data_dir().join("start-recommended.txt"));
+        let _ = self
+            .jump_lists
+            .save_to(&crabby_shell::taskbar_pins::jump_lists_path(&data_dir()));
+    }
+
+    /// Reload accessibility/input preferences from the shared
+    /// settings file and sync the runtime. Called on every
+    /// settings reload path so chrome behaviour follows the
+    /// stored preferences without a restart.
+    fn refresh_a11y_input(&mut self) {
+        let cfg = settings::load_config_file();
+        self.a11y = settings_registry::build_accessibility(&cfg);
+        self.input = settings_registry::build_input(&cfg);
+        self.a11y_rt.sync_settings(&self.a11y);
+    }
+
+    /// Announce through narrator/captions/visual-alert wiring.
+    fn announce(&mut self, text: &str, priority: AnnouncePriority) {
+        let a11y = self.a11y.clone();
+        if let Some(shown) = self
+            .a11y_rt
+            .announcer
+            .announce(text, priority, now_ms(), &a11y)
+        {
+            if a11y.hearing.visual_alerts || a11y.vision.narrator.enabled {
+                self.status = shown;
+            }
+        }
+    }
+
     /// Poll the shared settings file for external edits and
     /// apply them live. Returns true when live state
     /// changed (redraw). Deferred while a confirmation
@@ -1127,9 +1240,18 @@ impl Shell {
             Some(ConfigReload::Changed(cfg)) => {
                 let new_settings = Settings::from_config(&cfg);
                 let new_alt_tab = AltTabPrefs::from_overrides(|k| cfg.get_string(k));
-                if new_settings == self.settings && new_alt_tab == self.alt_tab_prefs {
+                let new_a11y = settings_registry::build_accessibility(&cfg);
+                let new_input = settings_registry::build_input(&cfg);
+                if new_settings == self.settings
+                    && new_alt_tab == self.alt_tab_prefs
+                    && new_a11y == self.a11y
+                    && new_input == self.input
+                {
                     return false;
                 }
+                self.a11y = new_a11y;
+                self.input = new_input;
+                self.a11y_rt.sync_settings(&self.a11y);
                 self.settings = new_settings;
                 self.alt_tab_prefs = new_alt_tab;
                 // QA theme override wins over the file, same
@@ -1141,6 +1263,7 @@ impl Shell {
                     self.theme = theme_for(&self.settings.theme);
                 }
                 self.settings.publish_density();
+                self.refresh_a11y_input();
                 self.snapshot = settings::snapshot();
                 // An open Alt-Tab strip resizes/reorders
                 // live; the helper may replace the status
@@ -1348,6 +1471,7 @@ impl Shell {
         self.settings = Settings::load();
         self.theme = theme_for(&self.settings.theme);
         self.settings.publish_density();
+        self.refresh_a11y_input();
         self.snapshot = settings::snapshot();
         self.refresh_alt_tab_prefs();
         self.config_watch.note_current();
@@ -1651,7 +1775,7 @@ impl Shell {
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
-            let suppressed = self.settings.do_not_disturb && urgency != Urgency::Critical;
+            let suppressed = self.effective_dnd() && urgency != Urgency::Critical;
             let id = self
                 .notifications
                 .push("Crabby Shell", title, body, urgency, now);
@@ -1676,6 +1800,16 @@ impl Shell {
         self.launch_inner(name, exec, fallback);
     }
     fn launch_inner(&mut self, name: &str, exec: &str, fallback: Option<&str>) {
+        if !exec.starts_with('@') {
+            self.start_recommended.record_open(
+                exec,
+                name,
+                crabby_shell::start_menu_model::RecentKind::App,
+                unix_now(),
+            );
+            self.jump_lists.record_recent(exec, name);
+            self.persist_start();
+        }
         if !exec.starts_with("@screenshot") && self.launch_history.record(exec, unix_now()) {
             let _ = self
                 .launch_history
@@ -2013,6 +2147,7 @@ impl Shell {
                 self.settings = Settings::load();
                 self.theme = theme_for(&self.settings.theme);
                 self.settings.publish_density();
+                self.refresh_a11y_input();
                 self.snapshot = settings::snapshot();
                 self.refresh_alt_tab_prefs();
                 self.status = message;
@@ -2061,17 +2196,20 @@ impl Shell {
                 self.settings = Settings::load();
                 self.theme = theme_for(&self.settings.theme);
                 self.settings.publish_density();
+                self.refresh_a11y_input();
                 self.snapshot = settings::snapshot();
             }
             if row.id.starts_with(switcher::ALT_TAB_EXT_PREFIX) {
                 self.refresh_alt_tab_prefs();
             }
+            self.refresh_a11y_input();
             return;
         }
         if let Some(cat) = pending.reset_category {
             let n = settings::reset_category(&mut self.settings, cat);
             self.theme = theme_for(&self.settings.theme);
             self.settings.publish_density();
+            self.refresh_a11y_input();
             self.status = format!("Reset {n} {} setting(s) to defaults", cat.label());
             if let Err(e) = self.settings.save() {
                 self.status = format!("Could not save settings: {e}");
@@ -2290,9 +2428,7 @@ impl Shell {
                         self.snapshot = settings::snapshot();
                     }
                     Effect::DoNotDisturb => {
-                        self.service_send(ServiceCommand::SetDoNotDisturb(
-                            self.settings.do_not_disturb,
-                        ));
+                        self.service_send(ServiceCommand::SetDoNotDisturb(self.effective_dnd()));
                         status.push_str(" (notification server updated)");
                     }
                     // Radio toggles reach here only after the UI
@@ -2487,6 +2623,35 @@ fn status_rect(w: f32, h: f32, bh: f32) -> Rect {
         40.0 * ui,
     )
 }
+/// Live SNI tray icons: up to 4 visible left of the shell
+/// tool buttons, the rest behind an overflow chevron.
+fn sni_visible_count(shell: &Shell) -> usize {
+    shell
+        .sni
+        .as_ref()
+        .map(|t| t.registry.len().min(4))
+        .unwrap_or(0)
+}
+fn sni_rect(shell: &Shell, i: usize, w: f32, h: f32, bh: f32) -> Rect {
+    let ui = crabby_suite_ui::current_density().ui();
+    let n = sni_visible_count(shell);
+    let overflow = shell.sni.as_ref().is_some_and(|t| t.registry.len() > 4);
+    let slots = n + usize::from(overflow);
+    Rect::new(
+        tray_rect(0, w, h, bh).x() - 8.0 * ui - (slots - i) as f32 * 44.0 * ui,
+        h - bh + (bh - 40.0 * ui) / 2.0,
+        40.0 * ui,
+        40.0 * ui,
+    )
+}
+fn sni_overflow_rect(shell: &Shell, w: f32, h: f32, bh: f32) -> Option<Rect> {
+    let t = shell.sni.as_ref()?;
+    if t.registry.len() <= 4 {
+        return None;
+    }
+    Some(sni_rect(shell, 4, w, h, bh))
+}
+
 /// Tray icon buttons (notifications, clipboard, calculator,
 /// screenshot), left of the system-status pill.
 fn tray_rect(i: usize, w: f32, h: f32, bh: f32) -> Rect {
@@ -2700,7 +2865,31 @@ fn start_footer_rects(menu: Rect) -> (Rect, Rect, Rect) {
 }
 /// Shared OS tokens for the shell's current theme + accent.
 fn os_tokens(shell: &Shell) -> os::OsTokens {
-    os::tokens(shell.theme.kind, accent_color(&shell.settings))
+    let mut tok = os::tokens(shell.theme.kind, accent_color(&shell.settings));
+    // Accessibility contrast (high/custom, validated) overrides
+    // chrome text/surfaces; reduce-transparency makes acrylic
+    // opaque. Theme choice stays the user's underneath.
+    let pres = a11y_input::presentation(&shell.a11y);
+    if let Some((fgc, bgc, link)) = pres.contrast {
+        let fg = Color::rgb(fgc.r, fgc.g, fgc.b);
+        let bg = Color::rgb(bgc.r, bgc.g, bgc.b);
+        tok.text = fg;
+        tok.muted = fg;
+        tok.faint = fg;
+        tok.surface0 = bg;
+        tok.surface1 = bg;
+        tok.surface2 = bg;
+        tok.surface3 = bg;
+        tok.acrylic = bg;
+        tok.acrylic_strong = bg;
+        tok.accent = Color::rgb(link.r, link.g, link.b);
+        tok.stroke = fg;
+        tok.stroke_strong = fg;
+    } else if pres.reduce_transparency {
+        tok.acrylic = tok.surface1;
+        tok.acrylic_strong = tok.surface1;
+    }
+    tok
 }
 fn accent(shell: &Shell) -> Color {
     Color::from_hex(&shell.config.accent).unwrap_or(Color::rgb(0xf0, 0x64, 0x23))
@@ -3319,6 +3508,71 @@ fn draw(shell: &Shell, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     draw_taskbar_overflow(shell, text, &mut p, w, h, &tok);
     draw_taskbar_tooltip(shell, text, &mut p, w, h, &tok);
     draw_context_menu(shell, text, &mut p, &tok);
+    draw_a11y_overlays(shell, text, &mut p, w, h);
+    drop(p);
+    // Magnifier lens/docked/full-screen: nearest-neighbour
+    // resample of the already-drawn frame (smooth_edges uses
+    // bilinear). Source is snapshotted first so the lens never
+    // magnifies itself.
+    if let Some((dest, src)) = a11y_input::magnifier_rects(
+        &shell.a11y,
+        (w, h),
+        (shell.hover.x.max(0.0), shell.hover.y.max(0.0)),
+    ) {
+        let (fw, fh) = (fb.width() as usize, fb.height() as usize);
+        if fw > 0 && fh > 0 && fb.pixels().len() == fw * fh {
+            let snapshot: Vec<u32> = fb.pixels().to_vec();
+            let smooth = shell.a11y.vision.magnifier.smooth_edges;
+            let pixels = fb.pixels_mut();
+            let x0 = (dest.0 * scale).max(0.0) as usize;
+            let y0 = (dest.1 * scale).max(0.0) as usize;
+            let x1 = ((dest.0 + dest.2) * scale).min(fw as f32) as usize;
+            let y1 = ((dest.1 + dest.3) * scale).min(fh as f32) as usize;
+            for y in y0..y1 {
+                let v = (y as f32 / scale - dest.1) / dest.3.max(1.0);
+                let sy = (src.1 + v * src.3) * scale;
+                for x in x0..x1 {
+                    let u = (x as f32 / scale - dest.0) / dest.2.max(1.0);
+                    let sx = (src.0 + u * src.2) * scale;
+                    pixels[y * fw + x] = if smooth {
+                        let (ix, iy) = (sx.floor() as i32, sy.floor() as i32);
+                        let (fx, fy) = (sx - ix as f32, sy - iy as f32);
+                        let sample = |cx: i32, cy: i32| -> (f32, f32, f32) {
+                            let cx = cx.clamp(0, fw as i32 - 1) as usize;
+                            let cy = cy.clamp(0, fh as i32 - 1) as usize;
+                            let px = snapshot[cy * fw + cx];
+                            (
+                                ((px >> 16) & 0xff) as f32,
+                                ((px >> 8) & 0xff) as f32,
+                                (px & 0xff) as f32,
+                            )
+                        };
+                        let (r00, g00, b00) = sample(ix, iy);
+                        let (r10, g10, b10) = sample(ix + 1, iy);
+                        let (r01, g01, b01) = sample(ix, iy + 1);
+                        let (r11, g11, b11) = sample(ix + 1, iy + 1);
+                        let mix = |a: f32, b: f32, c: f32, d: f32| -> u32 {
+                            (a * (1.0 - fx) * (1.0 - fy)
+                                + b * fx * (1.0 - fy)
+                                + c * (1.0 - fx) * fy
+                                + d * fx * fy)
+                                .round()
+                                .clamp(0.0, 255.0) as u32
+                        };
+                        0xff00_0000
+                            | (mix(r00, r10, r01, r11) << 16)
+                            | (mix(g00, g10, g01, g11) << 8)
+                            | mix(b00, b10, b01, b11)
+                    } else {
+                        let ix = (sx as i32).clamp(0, fw as i32 - 1) as usize;
+                        let iy = (sy as i32).clamp(0, fh as i32 - 1) as usize;
+                        snapshot[iy * fw + ix]
+                    };
+                }
+            }
+        }
+    }
+    a11y_input::apply_color_filter(fb.pixels_mut(), &shell.a11y);
 }
 
 /// Desktop icons: suite apps first, then real `~/Desktop`
@@ -4151,6 +4405,43 @@ fn draw_taskbar(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32, tok
         if running || focused {
             os::draw_running_indicator(p, r, tok, focused);
         }
+        // Badge (notifications + Unity count) and progress bar.
+        let badge_count = shell.badges.count(exec).max(shell.badges.count(name));
+        if badge_count > 0 {
+            let badge = Rect::new(r.right() - 18.0, r.y() + 1.0, 17.0, 16.0);
+            p.rounded_rect(badge, 8.0, Color::rgb(0xdc, 0x26, 0x26));
+            let n = badge_count.min(99).to_string();
+            text.draw(
+                p,
+                &n,
+                badge.center().x - text.width(&n, 10.0) / 2.0,
+                badge.center().y + 3.5,
+                10.0,
+                Color::WHITE,
+            );
+        }
+        if let Some(prog) = shell
+            .progress
+            .app_progress(exec)
+            .or_else(|| shell.progress.app_progress(name))
+        {
+            use crabby_shell::taskbar_progress_model::ProgressState;
+            let bar = Rect::new(r.x() + 6.0, r.bottom() - 5.0, r.width() - 12.0, 3.0);
+            p.rounded_rect(bar, 1.5, tok.stroke);
+            let (frac, color) = match prog.state {
+                ProgressState::Error => (1.0, Color::rgb(0xdc, 0x26, 0x26)),
+                ProgressState::Paused => (prog.fraction, Color::rgb(0xd9, 0x77, 0x06)),
+                ProgressState::Indeterminate => (0.35, tok.accent),
+                _ => (prog.fraction, tok.accent),
+            };
+            if frac > 0.0 {
+                p.rounded_rect(
+                    Rect::new(bar.x(), bar.y(), bar.width() * frac.clamp(0.0, 1.0), 3.0),
+                    1.5,
+                    color,
+                );
+            }
+        }
     }
     if let Some(r) = chevron {
         if shell.taskbar_overflow_open {
@@ -4217,6 +4508,87 @@ fn draw_taskbar(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32, tok
             );
         }
     }
+    // Live SNI tray icons (real apps via StatusNotifierItem).
+    if let Some(t) = &shell.sni {
+        for (i, item) in t.registry.ordered().iter().take(4).enumerate() {
+            let r = sni_rect(shell, i, w, h, bh);
+            if r.contains(shell.hover) {
+                p.rounded_rect(r, 10.0, tok.hover);
+            }
+            let initial = item
+                .title
+                .chars()
+                .next()
+                .unwrap_or('?')
+                .to_uppercase()
+                .to_string();
+            p.circle(r.center(), 13.0, tok.surface2);
+            p.circle_border(r.center(), 13.0, 1.0, tok.stroke);
+            text.draw(
+                p,
+                &initial,
+                r.center().x - text.width(&initial, 13.0) / 2.0,
+                r.center().y + 4.5,
+                13.0,
+                tok.text,
+            );
+            if item.status == crabby_quicksettings::TrayStatus::NeedsAttention {
+                p.circle(
+                    Point::new(r.right() - 6.0, r.y() + 6.0),
+                    4.0,
+                    Color::rgb(0xdc, 0x26, 0x26),
+                );
+            }
+        }
+        if let Some(r) = sni_overflow_rect(shell, w, h, bh) {
+            if shell.sni_overflow_open || r.contains(shell.hover) {
+                p.rounded_rect(r, 10.0, tok.hover);
+            }
+            os::draw_tray_glyph(p, TrayGlyph::ChevronUp, r.center(), 9.0, tok.text);
+        }
+        if shell.sni_overflow_open && t.registry.len() > 4 {
+            let items: Vec<_> = t.registry.ordered().into_iter().skip(4).collect();
+            let fw = 300.0;
+            let fh = 16.0 + items.len() as f32 * 40.0;
+            let fr = Rect::new(tray_rect(0, w, h, bh).x() - fw, h - bh - fh - 8.0, fw, fh);
+            p.shadow(
+                fr,
+                14.0,
+                Point::new(0.0, 6.0),
+                16.0,
+                Color::BLACK.with_alpha(90),
+            );
+            p.rounded_rect(fr, 14.0, panel_bg(shell));
+            p.border(fr, 14.0, 1.0, tok.stroke);
+            for (i, item) in items.iter().enumerate() {
+                let row = Rect::new(
+                    fr.x() + 8.0,
+                    fr.y() + 8.0 + i as f32 * 40.0,
+                    fw - 16.0,
+                    36.0,
+                );
+                if row.contains(shell.hover) {
+                    p.rounded_rect(row, 8.0, tok.hover);
+                }
+                text.draw(
+                    p,
+                    &text.fit(&item.title, 13.5, fw - 90.0),
+                    row.x() + 12.0,
+                    row.center().y + 4.5,
+                    13.5,
+                    tok.text,
+                );
+                text.draw(
+                    p,
+                    item.status.label(),
+                    row.right() - 10.0 - text.width(item.status.label(), 11.0),
+                    row.center().y + 4.0,
+                    11.0,
+                    tok.muted,
+                );
+            }
+        }
+    }
     // Tray icon buttons.
     for i in 0..4 {
         let r = tray_rect(i, w, h, bh);
@@ -4271,27 +4643,91 @@ fn draw_taskbar(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32, tok
         8.0,
         tok.muted,
     );
+    // Real status: wifi only with a gateway/interface, volume
+    // muted state, battery only when hardware reports one,
+    // DND (manual or scheduled) replaces the chevron slot dot.
+    let cluster = {
+        use crabby_shell::system_tray_model::{
+            IndicatorKind, IndicatorState, StatusCluster, StatusIndicator,
+        };
+        let mut indicators = vec![
+            StatusIndicator {
+                kind: IndicatorKind::Network,
+                state: if shell.snapshot.gateway.is_some() {
+                    IndicatorState::Ok
+                } else if shell.snapshot.interfaces.is_empty() {
+                    IndicatorState::Absent
+                } else {
+                    IndicatorState::Notice
+                },
+                label: shell
+                    .snapshot
+                    .gateway
+                    .clone()
+                    .unwrap_or_else(|| "no gateway".into()),
+            },
+            StatusIndicator {
+                kind: IndicatorKind::Volume,
+                state: if shell.settings.muted {
+                    IndicatorState::Notice
+                } else {
+                    IndicatorState::Ok
+                },
+                label: format!("{}%", shell.settings.volume_pct),
+            },
+        ];
+        if let Some((_, pct, status)) = &shell.snapshot.battery {
+            indicators.push(crabby_shell::system_tray_model::StatusCluster::battery(
+                Some(*pct),
+                status.eq_ignore_ascii_case("charging"),
+            ));
+        }
+        StatusCluster { indicators }
+    };
+    let ink_for = |kind: crabby_shell::system_tray_model::IndicatorKind| {
+        use crabby_shell::system_tray_model::IndicatorState;
+        match cluster
+            .indicators
+            .iter()
+            .find(|i| i.kind == kind)
+            .map(|i| i.state)
+        {
+            Some(IndicatorState::Absent) | None => tok.faint,
+            Some(IndicatorState::Notice) => Color::rgb(0xd9, 0x77, 0x06),
+            Some(IndicatorState::Problem) => Color::rgb(0xdc, 0x26, 0x26),
+            _ => tok.text,
+        }
+    };
     os::draw_tray_glyph(
         p,
         TrayGlyph::Wifi,
         Point::new(st.x() + 42.0, st.center().y),
         10.0,
-        tok.text,
+        ink_for(crabby_shell::system_tray_model::IndicatorKind::Network),
     );
     os::draw_tray_glyph(
         p,
         TrayGlyph::Volume,
         Point::new(st.x() + 68.0, st.center().y),
         10.0,
-        tok.text,
+        ink_for(crabby_shell::system_tray_model::IndicatorKind::Volume),
     );
-    os::draw_tray_glyph(
-        p,
-        TrayGlyph::Battery,
-        Point::new(st.x() + 96.0, st.center().y),
-        10.0,
-        tok.text,
-    );
+    if shell.snapshot.battery.is_some() {
+        os::draw_tray_glyph(
+            p,
+            TrayGlyph::Battery,
+            Point::new(st.x() + 96.0, st.center().y),
+            10.0,
+            ink_for(crabby_shell::system_tray_model::IndicatorKind::Battery),
+        );
+    }
+    if shell.effective_dnd() {
+        p.circle(
+            Point::new(st.right() - 8.0, st.y() + 8.0),
+            4.0,
+            Color::rgb(0x7c, 0x3a, 0xed),
+        );
+    }
     // Clock + date.
     if shell.config.show_clock && shell.settings.show_taskbar_clock {
         let (clock, date) = now_clock(shell);
@@ -5397,6 +5833,49 @@ fn clip_row_rect(body: Rect, i: usize) -> Rect {
     )
 }
 
+/// Start grid order: search ranking when querying; otherwise
+/// Start-pinned apps first (pin order, folders flattened),
+/// then the category filter order. Pins persist via
+/// start_menu_model::StartPins.
+fn start_apps(shell: &Shell) -> Vec<LauncherApp> {
+    let base = launcher_apps(&shell.apps, shell.filter, &shell.query);
+    if !shell.query.trim().is_empty() || shell.start_pins.pins().is_empty() {
+        return base.into_iter().cloned().collect();
+    }
+    let mut out: Vec<LauncherApp> = Vec::new();
+    for pin in shell.start_pins.pins() {
+        if let Some(app) = shell.apps.iter().find(|a| a.exec == pin.app_id) {
+            if !out.iter().any(|a: &LauncherApp| a.exec == app.exec) {
+                out.push(app.clone());
+            }
+        }
+    }
+    for app in base {
+        if !out.iter().any(|a: &LauncherApp| a.exec == app.exec) {
+            out.push(app.clone());
+        }
+    }
+    out
+}
+
+/// Toggle Start pin for the selected launcher app.
+fn toggle_start_pin(shell: &mut Shell) {
+    let apps = start_apps(&shell);
+    let Some(app) = apps.get(shell.selected).or_else(|| apps.first()).cloned() else {
+        return;
+    };
+    if shell.start_pins.is_pinned(&app.exec) {
+        let _ = shell.start_pins.unpin(&app.exec);
+        shell.status = format!("Unpinned {} from Start", app.name);
+    } else {
+        match shell.start_pins.pin(&app.exec, &app.name) {
+            Ok(()) => shell.status = format!("Pinned {} to Start", app.name),
+            Err(e) => shell.status = e,
+        }
+    }
+    shell.persist_start();
+}
+
 /// Recommended apps for Start's right pane: recently launched
 /// first, then everyday suite picks, de-duplicated.
 fn recommended_apps(shell: &Shell) -> Vec<LauncherApp> {
@@ -5414,6 +5893,18 @@ fn recommended_apps(shell: &Shell) -> Vec<LauncherApp> {
         .iter()
         .map(|(_, e)| e.as_str())
         .collect();
+    // start_menu_model Recommended (dismiss/block aware) first.
+    let exclude: std::collections::BTreeSet<String> = shell
+        .start_pins
+        .pins()
+        .iter()
+        .map(|p| p.app_id.clone())
+        .collect();
+    for item in shell.start_recommended.top(unix_now(), 6, &exclude) {
+        if let Some(app) = shell.apps.iter().find(|a| a.exec == item.id) {
+            push(app, &mut out);
+        }
+    }
     for record in shell.launch_history.ranked(unix_now(), 6, &pinned) {
         if let Some(app) = shell.apps.iter().find(|a| a.exec == record.exec) {
             push(app, &mut out);
@@ -5928,7 +6419,7 @@ fn draw_start_menu(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) 
         tok.muted,
     );
     // Pinned grid: transparent cells, hover/selected plate only.
-    let apps = launcher_apps(&shell.apps, shell.filter, &shell.query);
+    let apps = start_apps(&shell);
     let per_page = launcher_per_page(body);
     let pages = apps.len().div_ceil(per_page).max(1);
     let page = shell.page.min(pages - 1);
@@ -6310,7 +6801,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     if on { Color::WHITE } else { pal.muted },
                 );
             }
-            let apps = launcher_apps(&shell.apps, shell.filter, &shell.query);
+            let apps = start_apps(&shell);
             let per_page = launcher_per_page(body);
             let pages = apps.len().div_ceil(per_page).max(1);
             let page = shell.page.min(pages - 1);
@@ -8887,6 +9378,40 @@ fn right_click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                 return;
             }
         }
+        if shell.sni.is_some() {
+            let visible: Vec<_> = shell
+                .sni
+                .as_ref()
+                .unwrap()
+                .registry
+                .ordered()
+                .into_iter()
+                .take(4)
+                .cloned()
+                .collect();
+            for (i, item) in visible.iter().enumerate() {
+                if sni_rect(shell, i, w, h, bh).contains(pt) {
+                    // First dbusmenu entry click is the context
+                    // action when a menu exists; otherwise the
+                    // SNI ContextMenu call.
+                    if let Some(t) = &mut shell.sni {
+                        shell.status = match t.context_menu(item, x as i32, y as i32) {
+                            Ok(()) => format!(
+                                "{} menu: {}",
+                                item.title,
+                                if item.menu_items.is_empty() {
+                                    "ContextMenu sent".to_string()
+                                } else {
+                                    item.menu_items.join(" · ")
+                                }
+                            ),
+                            Err(e) => e,
+                        };
+                    }
+                    return;
+                }
+            }
+        }
         if clock_rect(w, h, bh).contains(pt) || status_rect(w, h, bh).contains(pt) {
             shell.open_context_menu(CtxTarget::Clock, x, y - 8.0, w, h);
         } else {
@@ -8916,6 +9441,26 @@ fn right_click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
         shell.context_menu = None;
         return;
     }
+    if shell.view == View::Launcher {
+        // Right-click a Start tile toggles its Start pin.
+        let menu = start_menu_rect(w, h, bh);
+        let body = launcher_body(menu);
+        let apps = start_apps(&shell);
+        let per_page = launcher_per_page(body);
+        let page = shell.page.min(apps.len().div_ceil(per_page).max(1) - 1);
+        for i in 0..per_page {
+            if launcher_cell(body, i).contains(pt) {
+                if let Some(app) = apps.get(page * per_page + i).cloned() {
+                    shell.selected = page * per_page + i;
+                    toggle_start_pin(shell);
+                    let _ = app;
+                }
+                return;
+            }
+        }
+        shell.context_menu = None;
+        return;
+    }
     if shell.view != View::Desktop {
         shell.context_menu = None;
         return;
@@ -8936,6 +9481,637 @@ fn right_click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
     shell.open_context_menu(CtxTarget::EmptyDesktop, x, y, w, h);
 }
 
+// ---------- accessibility/input wiring (a11y_input) ----------
+
+fn to_mods(m: platform::Modifiers) -> Mods {
+    Mods {
+        shift: m.shift,
+        ctrl: m.ctrl,
+        alt: m.alt,
+        meta: m.meta,
+    }
+}
+fn from_mods(m: Mods) -> platform::Modifiers {
+    platform::Modifiers {
+        shift: m.shift,
+        ctrl: m.ctrl,
+        alt: m.alt,
+        meta: m.meta,
+    }
+}
+fn key_label(key: Key) -> String {
+    match key {
+        Key::Char(c) => c.to_string(),
+        Key::Enter => "Enter".into(),
+        Key::Escape => "Escape".into(),
+        Key::Backspace => "Backspace".into(),
+        Key::Delete => "Delete".into(),
+        Key::Tab => "Tab".into(),
+        Key::Space => "Space".into(),
+        Key::Left => "Left".into(),
+        Key::Right => "Right".into(),
+        Key::Up => "Up".into(),
+        Key::Down => "Down".into(),
+        Key::Home => "Home".into(),
+        Key::End => "End".into(),
+        Key::PageUp => "PageUp".into(),
+        Key::PageDown => "PageDown".into(),
+        Key::F(n) => format!("F{n}"),
+        Key::Unknown(n) => format!("Unknown{n}"),
+    }
+}
+fn key_from_label(label: &str) -> Option<Key> {
+    Some(match label {
+        "Enter" => Key::Enter,
+        "Escape" => Key::Escape,
+        "Backspace" => Key::Backspace,
+        "Delete" => Key::Delete,
+        "Tab" => Key::Tab,
+        "Space" => Key::Space,
+        "Left" => Key::Left,
+        "Right" => Key::Right,
+        "Up" => Key::Up,
+        "Down" => Key::Down,
+        "Home" => Key::Home,
+        "End" => Key::End,
+        "PageUp" => Key::PageUp,
+        "PageDown" => Key::PageDown,
+        other => {
+            let mut chars = other.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) => Key::Char(c),
+                _ => return None,
+            }
+        }
+    })
+}
+
+/// Transform one platform event through accessibility/input
+/// preferences. Returns None when the event was absorbed
+/// (filter keys, mouse keys, emulated middle release).
+fn a11y_transform_event(shell: &mut Shell, ev: Option<Event>, w: f32, h: f32) -> Option<Event> {
+    let ev = ev?;
+    let now = now_ms();
+    match ev {
+        Event::MouseMove { x, y, modifiers } => {
+            let msgs = shell
+                .a11y_rt
+                .note_modifiers(to_mods(modifiers), now, &shell.a11y.clone());
+            for m in msgs {
+                shell.announce(&m, AnnouncePriority::Normal);
+            }
+            let (vx, vy) =
+                shell
+                    .a11y_rt
+                    .pointer
+                    .map_move(x as f32, y as f32, &shell.input.clone(), (w, h));
+            if shell.a11y.mobility.dwell_click.enabled {
+                let d = shell.a11y.mobility.dwell_click;
+                let (progress, fire) = shell.a11y_rt.dwell.update(
+                    vx,
+                    vy,
+                    now,
+                    d.dwell_time_ms,
+                    d.movement_tolerance_px,
+                );
+                shell.a11y_rt.dwell_progress = progress;
+                if fire {
+                    shell.hover = Point::new(vx, vy);
+                    click(shell, vx, vy, w, h);
+                    shell.announce("Dwell click", AnnouncePriority::Low);
+                }
+            }
+            Some(Event::MouseMove {
+                x: vx.round() as i32,
+                y: vy.round() as i32,
+                modifiers,
+            })
+        }
+        Event::MouseDown {
+            x,
+            y,
+            button,
+            modifiers,
+        } => {
+            shell.a11y_rt.dwell.reset();
+            shell.a11y_rt.dwell_progress = 0.0;
+            let kind = match button {
+                MouseButton::Left => MouseButtonKind::Left,
+                MouseButton::Middle => MouseButtonKind::Middle,
+                MouseButton::Right => MouseButtonKind::Right,
+                MouseButton::Other(_) => {
+                    return Some(Event::MouseDown {
+                        x,
+                        y,
+                        button,
+                        modifiers,
+                    })
+                }
+            };
+            let effective = shell
+                .a11y_rt
+                .pointer
+                .map_button(kind, true, &shell.input.clone())?;
+            let _ = shell.a11y_rt.pointer.is_double_click(
+                now,
+                x as f32,
+                y as f32,
+                effective,
+                &shell.input.clone(),
+            );
+            Some(Event::MouseDown {
+                x,
+                y,
+                button: match effective {
+                    MouseButtonKind::Left => MouseButton::Left,
+                    MouseButtonKind::Middle => MouseButton::Middle,
+                    MouseButtonKind::Right => MouseButton::Right,
+                },
+                modifiers,
+            })
+        }
+        Event::MouseUp {
+            x,
+            y,
+            button,
+            modifiers,
+        } => {
+            let kind = match button {
+                MouseButton::Left => MouseButtonKind::Left,
+                MouseButton::Middle => MouseButtonKind::Middle,
+                MouseButton::Right => MouseButtonKind::Right,
+                MouseButton::Other(_) => {
+                    return Some(Event::MouseUp {
+                        x,
+                        y,
+                        button,
+                        modifiers,
+                    })
+                }
+            };
+            let effective = shell
+                .a11y_rt
+                .pointer
+                .map_button(kind, false, &shell.input.clone())?;
+            Some(Event::MouseUp {
+                x,
+                y,
+                button: match effective {
+                    MouseButtonKind::Left => MouseButton::Left,
+                    MouseButtonKind::Middle => MouseButton::Middle,
+                    MouseButtonKind::Right => MouseButton::Right,
+                },
+                modifiers,
+            })
+        }
+        Event::Wheel {
+            x,
+            y,
+            delta_x,
+            delta_y,
+            modifiers,
+        } => {
+            let (dx, dy) = shell
+                .a11y_rt
+                .pointer
+                .map_scroll(delta_y, delta_x, &shell.input.clone());
+            Some(Event::Wheel {
+                x,
+                y,
+                delta_x: dx,
+                delta_y: dy,
+                modifiers,
+            })
+        }
+        Event::Key {
+            key,
+            pressed,
+            modifiers,
+        } => {
+            let a11y = shell.a11y.clone();
+            let msgs = shell.a11y_rt.note_modifiers(to_mods(modifiers), now, &a11y);
+            for m in msgs {
+                shell.announce(&m, AnnouncePriority::Normal);
+            }
+            // Mouse keys: numpad chars in non-text views.
+            if a11y.mobility.mouse_keys.enabled
+                && !matches!(
+                    shell.view,
+                    View::Launcher | View::Search | View::Control | View::Calculator
+                )
+            {
+                if let Key::Char(c) = key {
+                    if let Some((action, double)) = a11y_input::mouse_key_action(c) {
+                        if pressed {
+                            match action {
+                                a11y_input::MouseKeyAction::Move { dx, dy } => {
+                                    shell.mouse_key_dir = Some((dx, dy));
+                                }
+                                a11y_input::MouseKeyAction::Click => {
+                                    let (hx, hy) = (shell.hover.x, shell.hover.y);
+                                    match shell.a11y_rt.mouse_keys.button {
+                                        MouseButtonKind::Right => right_click(shell, hx, hy, w, h),
+                                        _ => {
+                                            click(shell, hx, hy, w, h);
+                                            if double {
+                                                click(shell, hx, hy, w, h);
+                                            }
+                                        }
+                                    }
+                                }
+                                a11y_input::MouseKeyAction::DragLock => {
+                                    shell.a11y_rt.mouse_keys.drag_locked = true;
+                                    shell.status = "Mouse keys: drag locked".into();
+                                }
+                                a11y_input::MouseKeyAction::DragRelease => {
+                                    shell.a11y_rt.mouse_keys.drag_locked = false;
+                                    shell.status = "Mouse keys: drag released".into();
+                                }
+                                a11y_input::MouseKeyAction::SelectLeft => {
+                                    shell.a11y_rt.mouse_keys.button = MouseButtonKind::Left;
+                                }
+                                a11y_input::MouseKeyAction::SelectBoth => {
+                                    shell.a11y_rt.mouse_keys.button = MouseButtonKind::Middle;
+                                }
+                                a11y_input::MouseKeyAction::SelectRight => {
+                                    shell.a11y_rt.mouse_keys.button = MouseButtonKind::Right;
+                                }
+                            }
+                        } else if matches!(action, a11y_input::MouseKeyAction::Move { .. }) {
+                            shell.mouse_key_dir = None;
+                            shell.a11y_rt.mouse_keys.release_direction();
+                        }
+                        return None;
+                    }
+                }
+            }
+            // Filter keys (slow/bounce/repeat ownership).
+            let fk = a11y.mobility.filter_keys;
+            let kb = &shell.input.keyboard;
+            let filter_active = fk.enabled
+                && (fk.slow_keys_delay_ms > 0
+                    || fk.bounce_keys_delay_ms > 0
+                    || fk.repeat_rate_per_sec > 0);
+            if filter_active {
+                let label = key_label(key);
+                if pressed {
+                    match shell.a11y_rt.filter.press(
+                        &label,
+                        now,
+                        fk.slow_keys_delay_ms,
+                        fk.bounce_keys_delay_ms,
+                    ) {
+                        a11y_input::KeyDecision::Deliver => {}
+                        _ => return None,
+                    }
+                } else {
+                    shell.a11y_rt.filter.release(&label, now);
+                }
+            } else if !kb.repeat_enabled && pressed {
+                // Keyboard repeat off: swallow platform repeats
+                // of a key still held (tracked via filter state).
+                let label = key_label(key);
+                if shell.a11y_rt.filter.is_held(&label) {
+                    return None;
+                }
+                shell.a11y_rt.filter.press(&label, now, 0, 0);
+            } else if !pressed {
+                shell.a11y_rt.filter.release(&key_label(key), now);
+            }
+            let effective = if pressed {
+                shell.a11y_rt.effective_mods(to_mods(modifiers))
+            } else {
+                to_mods(modifiers).union(shell.a11y_rt.sticky.active())
+            };
+            Some(Event::Key {
+                key,
+                pressed,
+                modifiers: from_mods(effective),
+            })
+        }
+        other => Some(other),
+    }
+}
+
+/// Per-frame a11y tick: filter-key emissions, mouse-keys
+/// motion, dwell progress, status announcements/captions.
+/// Returns synthetic key presses to dispatch.
+fn a11y_tick(shell: &mut Shell, w: f32, h: f32) -> Vec<Key> {
+    let now = now_ms();
+    let fk = shell.a11y.mobility.filter_keys;
+    let mut keys = Vec::new();
+    if fk.enabled {
+        for label in shell.a11y_rt.filter.tick(
+            now,
+            fk.slow_keys_delay_ms,
+            fk.repeat_delay_ms,
+            fk.repeat_rate_per_sec,
+        ) {
+            if let Some(key) = key_from_label(&label) {
+                keys.push(key);
+            }
+        }
+    }
+    if let Some(dir) = shell.mouse_key_dir {
+        let mk = shell.a11y.mobility.mouse_keys;
+        let (dx, dy) = shell.a11y_rt.mouse_keys.velocity(
+            dir,
+            now,
+            mk.max_speed_px_per_sec,
+            mk.acceleration_ms,
+            Mods::default(),
+            mk.ctrl_shift_adjusts_speed,
+            50,
+        );
+        shell.hover = Point::new(
+            (shell.hover.x + dx).clamp(0.0, w),
+            (shell.hover.y + dy).clamp(0.0, h),
+        );
+        shell
+            .a11y_rt
+            .pointer
+            .sync_virtual(shell.hover.x, shell.hover.y);
+    }
+    if shell.a11y.mobility.dwell_click.enabled && shell.hover.x >= 0.0 {
+        let d = shell.a11y.mobility.dwell_click;
+        let (progress, fire) = shell.a11y_rt.dwell.update(
+            shell.hover.x,
+            shell.hover.y,
+            now,
+            d.dwell_time_ms,
+            d.movement_tolerance_px,
+        );
+        shell.a11y_rt.dwell_progress = progress;
+        if fire {
+            let (hx, hy) = (shell.hover.x, shell.hover.y);
+            click(shell, hx, hy, w, h);
+        }
+    }
+    // Status line changes are announced/captioned.
+    if (shell.a11y.vision.narrator.enabled
+        || shell.a11y.hearing.captions.enabled
+        || shell.a11y.hearing.visual_alerts)
+        && !shell.status.is_empty()
+        && shell.status != shell.last_announced_status
+    {
+        shell.last_announced_status = shell.status.clone();
+        let status = shell.status.clone();
+        shell.announce(&status, AnnouncePriority::Normal);
+    }
+    keys
+}
+
+/// Dispatch a filter-keys synthetic press (slow-key
+/// registration / shell repeat) into text-entry and navigation
+/// surfaces — the keys repeat/slow actually applies to.
+fn dispatch_synthetic_key(shell: &mut Shell, key: Key) {
+    match key {
+        Key::Char(c) => match shell.view {
+            View::Search => {
+                let mut q = shell.search.query().to_string();
+                q.push(c);
+                shell.search.set_query(&q);
+                shell.search_scroll = 0;
+            }
+            View::Launcher => {
+                shell.query.push(c);
+                shell.selected = 0;
+                shell.page = 0;
+            }
+            View::Control => {
+                shell.settings_query.push(c);
+                shell.settings_scroll = 0;
+            }
+            View::Calculator => shell.calc.press(&c.to_string()),
+            _ => {}
+        },
+        Key::Space => dispatch_synthetic_key(shell, Key::Char(' ')),
+        Key::Backspace | Key::Delete => match shell.view {
+            View::Search => {
+                let mut q = shell.search.query().to_string();
+                q.pop();
+                shell.search.set_query(&q);
+                shell.search_scroll = 0;
+            }
+            View::Launcher => {
+                shell.query.pop();
+                shell.selected = 0;
+            }
+            View::Control => {
+                shell.settings_query.pop();
+                shell.settings_scroll = 0;
+            }
+            View::Calculator => shell.calc.press("back"),
+            _ => {}
+        },
+        Key::Down => match shell.view {
+            View::Launcher => {
+                shell.selected = shell.selected.saturating_add(1);
+            }
+            View::Control => {
+                shell.settings_scroll = shell.settings_scroll.saturating_add(1);
+            }
+            _ => {}
+        },
+        Key::Up => match shell.view {
+            View::Launcher => {
+                shell.selected = shell.selected.saturating_sub(1);
+            }
+            View::Control => {
+                shell.settings_scroll = shell.settings_scroll.saturating_sub(1);
+            }
+            _ => {}
+        },
+        Key::Escape => {
+            shell.view = View::Desktop;
+            shell.context_menu = None;
+            shell.taskbar_overflow_open = false;
+        }
+        _ => {}
+    }
+}
+
+/// On-screen keyboard geometry: (panel, rows of (rect,label,key)).
+fn osk_layout(
+    shell: &Shell,
+    w: f32,
+    h: f32,
+) -> Option<(Rect, Vec<Vec<(Rect, String, a11y_input::OskKey)>>)> {
+    if !shell.a11y.mobility.on_screen_keyboard {
+        return None;
+    }
+    let rows = shell.a11y_rt.osk.rows();
+    let panel_w = (w - 48.0).min(860.0);
+    let key_h = 44.0;
+    let panel_h = rows.len() as f32 * (key_h + 6.0) + 18.0;
+    let panel = Rect::new(
+        (w - panel_w) / 2.0,
+        h - bar_h(shell) - panel_h - 12.0,
+        panel_w,
+        panel_h,
+    );
+    let mut out = Vec::new();
+    for (ri, row) in rows.iter().enumerate() {
+        let n = row.len().max(1) as f32;
+        let kw = (panel_w - 24.0 - (n - 1.0) * 6.0) / n;
+        let y = panel.y() + 12.0 + ri as f32 * (key_h + 6.0);
+        out.push(
+            row.iter()
+                .enumerate()
+                .map(|(ci, (label, key))| {
+                    (
+                        Rect::new(panel.x() + 12.0 + ci as f32 * (kw + 6.0), y, kw, key_h),
+                        label.clone(),
+                        *key,
+                    )
+                })
+                .collect(),
+        );
+    }
+    Some((panel, out))
+}
+
+fn osk_click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) -> bool {
+    let Some((panel, rows)) = osk_layout(shell, w, h) else {
+        return false;
+    };
+    if !panel.contains(Point::new(x, y)) {
+        return false;
+    }
+    for row in rows {
+        for (rect, _label, key) in row {
+            if rect.contains(Point::new(x, y)) {
+                match shell.a11y_rt.osk.press(key) {
+                    Some(OskAction::Insert(text)) => match shell.view {
+                        View::Search => {
+                            let mut q = shell.search.query().to_string();
+                            q.push_str(&text);
+                            shell.search.set_query(&q);
+                            shell.search_scroll = 0;
+                        }
+                        View::Launcher => {
+                            shell.query.push_str(&text);
+                            shell.selected = 0;
+                            shell.page = 0;
+                        }
+                        View::Control => {
+                            shell.settings_query.push_str(&text);
+                            shell.settings_scroll = 0;
+                        }
+                        View::Calculator => {
+                            for ch in text.chars() {
+                                shell.calc.press(&ch.to_string());
+                            }
+                        }
+                        _ => {}
+                    },
+                    Some(OskAction::Backspace) => match shell.view {
+                        View::Search => {
+                            let mut q = shell.search.query().to_string();
+                            q.pop();
+                            shell.search.set_query(&q);
+                        }
+                        View::Launcher => {
+                            shell.query.pop();
+                        }
+                        View::Control => {
+                            shell.settings_query.pop();
+                        }
+                        _ => {}
+                    },
+                    Some(OskAction::Enter) => {
+                        shell.status = "On-screen keyboard: Enter".into();
+                    }
+                    None => {}
+                }
+                return true;
+            }
+        }
+    }
+    true
+}
+
+/// Captions bar, dwell progress ring, sticky indicator,
+/// on-screen keyboard. Drawn last (above panels/taskbar).
+fn draw_a11y_overlays(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let bh = bar_h(shell);
+    // Captions.
+    if shell.a11y.hearing.captions.enabled {
+        if let Some((caption, expires)) = &shell.a11y_rt.announcer.caption {
+            if now_ms() <= *expires {
+                let cap = &shell.a11y.hearing.captions;
+                let size = 16.0 * cap.font_scale_pct.clamp(50, 300) as f32 / 100.0;
+                let tw = (text.width(caption, size) + 36.0).min(w - 32.0);
+                let y = match cap.position {
+                    crabby_shell::settings_accessibility::CaptionPosition::Top => 16.0,
+                    crabby_shell::settings_accessibility::CaptionPosition::Bottom => h - bh - 64.0,
+                };
+                let r = Rect::new((w - tw) / 2.0, y, tw, size + 24.0);
+                let bg = Color::rgb(cap.background.r, cap.background.g, cap.background.b)
+                    .with_alpha((cap.background_opacity_pct.min(100) as u16 * 255 / 100) as u8);
+                p.rounded_rect(r, 8.0, bg);
+                text.draw(
+                    p,
+                    &text.fit(caption, size, tw - 28.0),
+                    r.x() + 14.0,
+                    r.y() + size + 8.0,
+                    size,
+                    Color::rgb(cap.foreground.r, cap.foreground.g, cap.foreground.b),
+                );
+            }
+        }
+    }
+    // Sticky-keys indicator.
+    let active = shell.a11y_rt.sticky.active();
+    if active.any() {
+        let label = format!("Sticky: {}", active.label());
+        let tw = text.width(&label, 12.5) + 24.0;
+        let r = Rect::new(w - tw - 12.0, 12.0, tw, 28.0);
+        p.rounded_rect(r, 8.0, Color::rgb(0x10, 0x24, 0x3e).with_alpha(235));
+        text.draw(p, &label, r.x() + 12.0, r.y() + 19.0, 12.5, Color::WHITE);
+    }
+    // Dwell progress.
+    if shell.a11y.mobility.dwell_click.enabled && shell.a11y_rt.dwell_progress > 0.0 {
+        let c = shell.hover;
+        p.circle(c, 14.0, Color::WHITE.with_alpha(70));
+        p.circle(c, 4.0 + 8.0 * shell.a11y_rt.dwell_progress, accent(shell));
+    }
+    // On-screen keyboard.
+    if let Some((panel, rows)) = osk_layout(shell, w, h) {
+        p.shadow(
+            panel,
+            14.0,
+            Point::new(0.0, 6.0),
+            16.0,
+            Color::BLACK.with_alpha(90),
+        );
+        p.rounded_rect(panel, 14.0, panel_bg(shell));
+        p.border(panel, 14.0, 1.0, fg_a(shell, 70));
+        for row in rows {
+            for (rect, label, _key) in row {
+                let hover = rect.contains(shell.hover);
+                p.rounded_rect(
+                    rect,
+                    8.0,
+                    if hover {
+                        accent(shell).with_alpha(200)
+                    } else {
+                        fg_a(shell, 28)
+                    },
+                );
+                text.draw(
+                    p,
+                    &label,
+                    rect.center().x - text.width(&label, 14.0) / 2.0,
+                    rect.center().y + 5.0,
+                    14.0,
+                    if hover { Color::WHITE } else { fg(shell) },
+                );
+            }
+        }
+    }
+}
+
 fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
     let pt = Point::new(x, y);
     if shell.pending_confirm.is_some() {
@@ -8946,6 +10122,9 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
             shell.pending_confirm = None;
             shell.status = "Cancelled".into();
         }
+        return;
+    }
+    if osk_click(shell, x, y, w, h) {
         return;
     }
     let bh = bar_h(shell);
@@ -9104,6 +10283,67 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
         };
         return;
     }
+    // Live SNI tray icons: click activates, overflow chevron
+    // opens the hidden-icons flyout.
+    if shell.sni.is_some() {
+        if let Some(r) = sni_overflow_rect(shell, w, h, bh) {
+            if r.contains(pt) {
+                shell.sni_overflow_open = !shell.sni_overflow_open;
+                return;
+            }
+        }
+        if shell.sni_overflow_open {
+            let items: Vec<_> = shell
+                .sni
+                .as_ref()
+                .unwrap()
+                .registry
+                .ordered()
+                .into_iter()
+                .skip(4)
+                .cloned()
+                .collect();
+            let fw = 300.0;
+            let fh = 16.0 + items.len() as f32 * 40.0;
+            let fr = Rect::new(tray_rect(0, w, h, bh).x() - fw, h - bh - fh - 8.0, fw, fh);
+            if fr.contains(pt) {
+                let row = ((pt.y - fr.y() - 8.0) / 40.0).floor() as i32;
+                if row >= 0 && (row as usize) < items.len() {
+                    let item = items[row as usize].clone();
+                    shell.sni_overflow_open = false;
+                    if let Some(t) = &mut shell.sni {
+                        shell.status = match t.activate(&item, x as i32, y as i32) {
+                            Ok(()) => format!("Activated {}", item.title),
+                            Err(e) => e,
+                        };
+                    }
+                }
+                return;
+            }
+            shell.sni_overflow_open = false;
+        }
+        let visible: Vec<_> = shell
+            .sni
+            .as_ref()
+            .unwrap()
+            .registry
+            .ordered()
+            .into_iter()
+            .take(4)
+            .cloned()
+            .collect();
+        for (i, item) in visible.iter().enumerate() {
+            if sni_rect(shell, i, w, h, bh).contains(pt) {
+                if let Some(t) = &mut shell.sni {
+                    shell.status = match t.activate(item, x as i32, y as i32) {
+                        Ok(()) => format!("Activated {}", item.title),
+                        Err(e) => e,
+                    };
+                }
+                return;
+            }
+        }
+    }
     for (i, exec) in ["@notifications", "@clipboard", "@calculator", "@screenshot"]
         .iter()
         .enumerate()
@@ -9248,10 +10488,7 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                 return;
             }
         }
-        let apps: Vec<LauncherApp> = launcher_apps(&shell.apps, shell.filter, &shell.query)
-            .into_iter()
-            .cloned()
-            .collect();
+        let apps: Vec<LauncherApp> = start_apps(&shell);
         let per_page = launcher_per_page(body);
         let pages = apps.len().div_ceil(per_page).max(1);
         // Paging dots row: left half prev, right half next.
@@ -9348,10 +10585,7 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                     return;
                 }
             }
-            let apps: Vec<LauncherApp> = launcher_apps(&shell.apps, shell.filter, &shell.query)
-                .into_iter()
-                .cloned()
-                .collect();
+            let apps: Vec<LauncherApp> = start_apps(&shell);
             let per_page = launcher_per_page(body);
             let pages = apps.len().div_ceil(per_page).max(1);
             let page = shell.page.min(pages - 1);
@@ -9577,6 +10811,7 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                     .is_some()
                                     {
                                         shell.settings.publish_density();
+                                        shell.refresh_a11y_input();
                                         shell.status = format!("{}: {value}%", row.label);
                                         if let Err(e) = shell.settings.save() {
                                             shell.status = format!("Could not save settings: {e}");
@@ -12961,7 +14196,7 @@ fn start_notification_server(shell: &mut Shell) {
     let (events_tx, events_rx) = std::sync::mpsc::channel();
     let (cmds_tx, cmds_rx) = std::sync::mpsc::channel();
     let mut service = NotificationService::new(shell.notifications.clone());
-    service.do_not_disturb = shell.settings.do_not_disturb;
+    service.do_not_disturb = shell.effective_dnd();
     let replace = std::env::var("CRABBY_NOTIFICATIONS_REPLACE").as_deref() == Ok("1");
     spawn_notification_server(service, events_tx, cmds_rx, replace);
     shell.service_events = Some(events_rx);
@@ -13007,6 +14242,9 @@ fn serve_notifications_headless() {
                     mirror.dismiss(u64::from(id));
                     let _ = mirror.save_to(&notifications_path());
                 }
+                ServiceEvent::LauncherEntry { app_uri, .. } => {
+                    println!("launcher entry update: {app_uri}");
+                }
                 ServiceEvent::Status(status) => {
                     println!("{status}");
                     if status.contains("another server owns") || status.contains("no session bus") {
@@ -13035,12 +14273,14 @@ fn print_help() {
          \x20 crabby-shell foreground-app --app NAME|--none|--show ...\n\
          \x20 crabby-shell foreground-producer [--plan|--status] ...\n\
          \x20 crabby-shell foreground-app-alias --list|--add PRODUCER --allowed NAME|--remove PRODUCER [--execute] ...\n\
+         \x20 crabby-shell voice-command [--confirm] <transcript...>  (ASR external)\n\
          \x20    session-services loop; WARNING: without --dry-run, idle\n\
          \x20    deadlines run real systemctl/loginctl/xset commands\n\
          Env: CRABBY_SHELL_VIEW, CRABBY_SHELL_THEME=light|dark|glass,\n\
          \x20    CRABBY_SHELL_LAYER_TASKBAR=1 (Wayland layer-shell taskbar,\n\
          \x20    opt-in, needs CRABBY_BACKEND=wayland),\n\
          \x20    CRABBY_NOTIFICATIONS_SERVER=0, CRABBY_NOTIFICATIONS_REPLACE=1,\n\
+         \x20    CRABBY_SHELL_SNI=0 (disable StatusNotifier tray),\n\
          \x20    CRABBY_SCREENSHOT_BACKEND=portal|x11|auto, CRABBY_SCREENSHOT_DIR"
     );
 }
@@ -13077,12 +14317,51 @@ fn main() {
         std::process::exit(foreground_app_cli(&args[1..]));
     }
     if args.first().map(String::as_str) == Some("foreground-producer") {
-        std::process::exit(
-            crabby_shell::foreground_producer::foreground_producer_cli(&args[1..]),
-        );
+        std::process::exit(crabby_shell::foreground_producer::foreground_producer_cli(
+            &args[1..],
+        ));
     }
     if args.first().map(String::as_str) == Some("foreground-app-alias") {
         std::process::exit(foreground_app_alias_cli(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some("voice-command") {
+        // ASR is external; this is the dispatch surface a
+        // recognizer (or a test) feeds transcripts into.
+        // Destructive actions print needs-confirmation and
+        // exit 3 unless --confirm is present.
+        let confirm = args.iter().any(|a| a == "--confirm");
+        let text: Vec<&str> = args[1..]
+            .iter()
+            .map(String::as_str)
+            .filter(|a| *a != "--confirm")
+            .collect();
+        let config = settings::load_config_file();
+        let a11y = crabby_shell::settings_registry::build_accessibility(&config);
+        if !a11y.mobility.voice_control.enabled {
+            eprintln!("voice commands are off in accessibility settings");
+            std::process::exit(2);
+        }
+        match crabby_shell::a11y_input::parse_voice_command(&text.join(" "), &a11y) {
+            Ok(Some(intent))
+                if crabby_shell::a11y_input::voice_needs_confirmation(&intent, &a11y)
+                    && !confirm =>
+            {
+                println!("needs-confirmation: {intent:?}");
+                std::process::exit(3);
+            }
+            Ok(Some(intent)) => {
+                println!("action: {intent:?}");
+                return;
+            }
+            Ok(None) => {
+                eprintln!("no command recognized (wake phrase required)");
+                std::process::exit(2);
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(2);
+            }
+        }
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print_help();
@@ -13364,7 +14643,9 @@ fn main() {
     loop {
         let mut dirty = true;
         shell.viewport_w = w as f32;
-        match window.next_event(Duration::from_millis(500)) {
+        let raw_event = window.next_event(Duration::from_millis(500));
+        let event = a11y_transform_event(&mut shell, raw_event, w as f32, h as f32);
+        match event {
             Some(Event::Close) => break,
             Some(Event::Resize { width, height }) => {
                 w = width;
@@ -13954,12 +15235,13 @@ fn main() {
                 }
                 Key::Backspace if shell.view == View::Calculator => shell.calc.press("⌫"),
                 Key::Enter if shell.view == View::Calculator => shell.calc.press("="),
+                Key::Char('p') | Key::Char('P')
+                    if shell.view == View::Launcher && modifiers.ctrl =>
+                {
+                    toggle_start_pin(&mut shell);
+                }
                 Key::Enter if shell.view == View::Launcher => {
-                    let apps: Vec<LauncherApp> =
-                        launcher_apps(&shell.apps, shell.filter, &shell.query)
-                            .into_iter()
-                            .cloned()
-                            .collect();
+                    let apps: Vec<LauncherApp> = start_apps(&shell);
                     if let Some(app) = apps.get(shell.selected).or_else(|| apps.first()) {
                         let app = app.clone();
                         shell.launch_app(&app);
@@ -13970,7 +15252,7 @@ fn main() {
                 {
                     let body = launcher_body(start_menu_rect(w as f32, h as f32, bar_h(&shell)));
                     let (cols, per_page) = (launcher_cols(body), launcher_per_page(body));
-                    let count = launcher_apps(&shell.apps, shell.filter, &shell.query).len();
+                    let count = start_apps(&shell).len();
                     if count > 0 {
                         let delta: i32 = match key {
                             Key::Down => cols as i32,
@@ -14015,6 +15297,47 @@ fn main() {
                     }
                     ServiceEvent::Status(status) => {
                         shell.status = status;
+                        dirty = true;
+                    }
+                    ServiceEvent::LauncherEntry {
+                        app_uri,
+                        count,
+                        count_visible,
+                        progress,
+                        progress_visible,
+                        urgent,
+                    } => {
+                        // application://firefox.desktop -> firefox
+                        let app_id = app_uri
+                            .strip_prefix("application://")
+                            .unwrap_or(&app_uri)
+                            .strip_suffix(".desktop")
+                            .unwrap_or(&app_uri)
+                            .to_string();
+                        if count_visible {
+                            shell.badges.set(&app_id, count.max(0) as u32);
+                        } else {
+                            shell.badges.clear(&app_id);
+                        }
+                        use crabby_shell::taskbar_progress_model::ProgressState;
+                        let state = if urgent {
+                            ProgressState::Error
+                        } else if progress_visible {
+                            ProgressState::Normal
+                        } else {
+                            ProgressState::None
+                        };
+                        let window_id = app_id
+                            .bytes()
+                            .fold(0u64, |a, b| a.wrapping_mul(131).wrapping_add(u64::from(b)));
+                        let _ = shell.progress.report(
+                            window_id,
+                            &app_id,
+                            state,
+                            progress as f32,
+                            None,
+                            unix_now(),
+                        );
                         dirty = true;
                     }
                 }
@@ -14113,6 +15436,49 @@ fn main() {
         if shell.view == View::Tasks && shell.last_refresh.elapsed() > Duration::from_secs(2) {
             shell.refresh_procs();
             dirty = true;
+        }
+        // Accessibility/input tick (filter keys, mouse keys,
+        // dwell, announcements). Synthetic keys go through the
+        // same transform as physical ones.
+        for key in a11y_tick(&mut shell, w as f32, h as f32) {
+            dispatch_synthetic_key(&mut shell, key);
+            dirty = true;
+        }
+        // SNI tray: start once in the run loop (never in
+        // tests/render), poll for registrations/signals.
+        if !shell.sni_started {
+            shell.sni_started = true;
+            if std::env::var("CRABBY_SHELL_SNI").as_deref() != Ok("0") {
+                match crabby_quicksettings::SniTransport::connect() {
+                    Ok(t) => {
+                        shell.status = format!("Tray: {}", t.role.label());
+                        shell.sni = Some(t);
+                    }
+                    Err(e) => {
+                        shell.status = format!("Tray unavailable: {e}");
+                    }
+                }
+            }
+        }
+        if let Some(t) = &mut shell.sni {
+            if t.poll(Duration::ZERO) {
+                dirty = true;
+            }
+        }
+        shell.progress.expire_stale(unix_now());
+        // DND schedule transitions reach the notification server.
+        {
+            let dnd = shell.effective_dnd();
+            if dnd != shell.last_dnd_sent {
+                shell.last_dnd_sent = dnd;
+                shell.service_send(ServiceCommand::SetDoNotDisturb(dnd));
+                shell.status = if dnd {
+                    "Do Not Disturb on (schedule)".into()
+                } else {
+                    "Do Not Disturb off".into()
+                };
+                dirty = true;
+            }
         }
         // External settings edits apply live (debounced,
         // deferred under a confirmation dialog).

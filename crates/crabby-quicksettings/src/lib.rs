@@ -22,8 +22,11 @@
 //! (`backend`): allowlisted unprivileged argv only, never sudo,
 //! sysfs brightness, and the model updates only when the
 //! backend actually applied (dry-run and failure are reported
-//! honestly, hardware untouched). The tray is the SNI registry model;
-//! the D-Bus watcher/host transport is crabby-shell integration.
+//! honestly, hardware untouched). The tray is live SNI
+//! (`tray_dbus`): watcher owner when the name is free, else
+//! host of the existing watcher, with real Activate /
+//! ContextMenu / Scroll / dbusmenu clicks; demo items only
+//! in --demo.
 
 pub mod agent;
 pub mod backend;
@@ -33,6 +36,7 @@ pub use crabby_suite_ui::png;
 pub mod probe;
 pub mod reconcile;
 pub mod tray;
+pub mod tray_dbus;
 
 pub use agent::{
     ActionInfo, AgentApi, AgentPermissions, AuditEntry, StateSnapshot, MAX_AUDIT_ENTRIES,
@@ -59,10 +63,11 @@ pub use persist::{
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use probe::{probe_linux, Probe, Readout};
 pub use tray::{
-    demo_registry, TrayCategory, TrayItem, TrayRegistry, TrayStatus, ITEM_INTERFACE, MAX_ID_CHARS,
-    MAX_MENU_ITEMS, MAX_MENU_ITEM_CHARS, MAX_TITLE_CHARS, MAX_TOOLTIP_CHARS, MAX_TRAY_ITEMS,
-    MENU_INTERFACE, WATCHER_PATH, WATCHER_SERVICE,
+    demo_registry, TrayCategory, TrayItem, TrayMenuEntry, TrayRegistry, TrayStatus, ITEM_INTERFACE,
+    MAX_ID_CHARS, MAX_MENU_ITEMS, MAX_MENU_ITEM_CHARS, MAX_TITLE_CHARS, MAX_TOOLTIP_CHARS,
+    MAX_TRAY_ITEMS, MENU_INTERFACE, WATCHER_PATH, WATCHER_SERVICE,
 };
+pub use tray_dbus::{item_from_props, parse_menu_layout, parse_registered, SniTransport, TrayRole};
 
 pub fn now_unix() -> i64 {
     std::time::SystemTime::now()

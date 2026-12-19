@@ -132,7 +132,7 @@ impl AgentApi {
                 .unwrap_or(false),
             battery_percent: match battery.state {
                 BatteryState::NoBattery => None,
-                _ => Some(battery.percent.min(100)),
+                _ => battery.percent.map(|p| p.min(100)),
             },
             battery_charging: battery.state == BatteryState::Charging,
             network: match network.kind {
@@ -334,9 +334,10 @@ mod tests {
             state: PlaybackState::Playing,
             position_secs: 10,
             duration_secs: 200,
-            volume: 50,
+            volume: Some(50),
             can_next: true,
             can_previous: true,
+            can_play_pause: true,
         };
         let battery = BatteryStatus::new(82, BatteryState::Discharging, Some(215));
         let network = NetworkStatus {

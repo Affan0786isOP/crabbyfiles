@@ -10,7 +10,7 @@
 //! externally-sourced label passes through
 //! [`sanitize_display_text`] before it is announced.
 //!
-//! SECURITY: the tree describes the preview only. The
+//! SECURITY: the tree is a read-only description only. The
 //! credential node reports "empty" / "entered", never the exact
 //! entry length, and no node offers a login, credential, user
 //! switch or power action to an agent — the tree is a read-only
@@ -236,7 +236,12 @@ pub fn accessibility_tree(
             true,
         ));
     }
-    for (i, session) in controller.sessions.iter().take(MAX_TREE_SESSIONS).enumerate() {
+    for (i, session) in controller
+        .sessions
+        .iter()
+        .take(MAX_TREE_SESSIONS)
+        .enumerate()
+    {
         nodes.push(node(
             format!("session:{i}"),
             AccessRole::Radio,
