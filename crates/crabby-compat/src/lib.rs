@@ -46,6 +46,7 @@ pub mod lifecycle;
 pub mod looking_glass;
 pub mod media;
 pub mod prefix;
+pub mod prefix_run;
 pub mod probe;
 pub mod profile;
 pub mod qmp;
