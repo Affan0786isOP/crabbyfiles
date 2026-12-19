@@ -256,6 +256,14 @@ Publishing is no longer manual-only: `session-services
 verdict changes (even under `--dry-run`, which only stops the
 idle actuators; `--no-family-gate-publish` opts out), while
 `family-gate --publish` remains the one-shot manual path.
+The seam is now v2-stamped (`writer-pid` + `updated-epoch-secs`;
+v1 still parses as legacy): the loop refreshes an unchanged
+verdict at least every 120s, and login/lock judge freshness at
+consult time — a clock-skewed (>120s future) or >600s
+unrefreshed stamp fails closed even for an `allowed` verdict,
+while a young writer-gone snapshot (one-shot publish) stays
+usable until it ages out. Pid reuse can mask a dead writer;
+the age bound is the backstop.
 Round 11 adds a counts-only session-services status seam:
 `session-services --status-file PATH` publishes the loop's
 state (`starting`/`running`/`finished`), tick, executed,
