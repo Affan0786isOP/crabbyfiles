@@ -2621,13 +2621,13 @@ pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
                 toggle(
                     "storage.sense",
                     "Storage sense",
-                    "Stored; automatic cleanup not wired yet",
+                    "Cleanup policy applied to the host on confirm; asks first",
                     s.storage_sense,
                 ),
                 choice(
                     "storage.cleanup_schedule",
                     "Automatic cleanup",
-                    "Stored preference",
+                    "Applied to the host on confirm; asks first",
                     &CLEANUP_SCHEDULES,
                     &s.cleanup_schedule,
                 ),
@@ -3184,21 +3184,21 @@ pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
                 choice_labeled(
                     "time.time_format",
                     "Time format",
-                    "Applies to shell clocks now",
+                    "Applies to shell clocks now and to the host on confirm",
                     &TIME_FORMATS,
                     &s.time_format,
                 ),
                 choice_labeled(
                     "time.date_format",
                     "Date format",
-                    "Applies to shell dates now",
+                    "Applies to shell dates now and to the host on confirm",
                     &DATE_FORMATS,
                     &s.date_format,
                 ),
                 choice(
                     "time.first_day",
                     "First day of week",
-                    "Stored for calendar apps",
+                    "Calendar apps; applied to the host on confirm",
                     &FIRST_DAYS,
                     &s.first_day,
                 ),
@@ -3282,19 +3282,19 @@ pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
             toggle(
                 "privacy.microphone",
                 "Microphone access",
-                "Stored; per-app prompts pending",
+                "Applied to the host on confirm (GNOME/ConsentStore); per-app prompts pending",
                 s.microphone,
             ),
             toggle(
                 "privacy.camera",
                 "Camera access",
-                "Stored; per-app prompts pending",
+                "Applied to the host on confirm (GNOME/ConsentStore); per-app prompts pending",
                 s.camera,
             ),
             toggle(
                 "privacy.activity_history",
                 "Activity history",
-                "Stored; nothing is recorded while off",
+                "Applied to the host on confirm; nothing is recorded while off",
                 s.activity_history,
             ),
             toggle(
@@ -3329,7 +3329,7 @@ pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
             toggle(
                 "accessibility.high_contrast",
                 "High contrast",
-                "Stronger panel contrast, applies now",
+                "Stronger panel contrast, applies now and to the host on confirm",
                 s.high_contrast,
             ),
             toggle(
@@ -3389,6 +3389,39 @@ pub enum Effect {
     /// executes it via [`system_plan_suffix`] and appends the
     /// honest applied-vs-stored suffix.
     SystemPlan,
+    /// A whole host-executor surface (privacy, accessibility,
+    /// storage, time & language) applies through
+    /// [`core_host_suffix`]; the caller appends its honest
+    /// Applied/Partial/Refused outcome.
+    HostSurface,
+}
+
+/// Core row ids whose write applies a whole host-executor
+/// surface (the shell-next8 executors, wired in shell-next9).
+pub fn is_host_surface_id(id: &str) -> bool {
+    matches!(
+        id,
+        "privacy.microphone"
+            | "privacy.camera"
+            | "privacy.activity_history"
+            | "storage.sense"
+            | "storage.cleanup_schedule"
+            | "accessibility.high_contrast"
+            | "time.time_format"
+            | "time.date_format"
+            | "time.first_day"
+    )
+}
+
+/// Registry module owning a core host-surface row.
+pub fn host_surface_module(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "privacy.microphone" | "privacy.camera" | "privacy.activity_history" => "privacy_security",
+        "storage.sense" | "storage.cleanup_schedule" => "storage",
+        "accessibility.high_contrast" => "accessibility",
+        "time.time_format" | "time.date_format" | "time.first_day" => "time_language",
+        _ => return None,
+    })
 }
 
 /// Row ids whose write is a confirmation-gated backend plan.
@@ -3757,6 +3790,12 @@ pub fn apply(s: &mut Settings, id: &str, action: Action) -> (Effect, String) {
                             format!("{} {}", toggle_label(id), on_off(on)),
                         );
                     }
+                    if is_host_surface_id(id) {
+                        return (
+                            Effect::HostSurface,
+                            format!("{} {}", toggle_label(id), on_off(on)),
+                        );
+                    }
                     if id == "bluetooth.enabled" {
                         return (Effect::Bluetooth, format!("Bluetooth {}", on_off(on)));
                     }
@@ -3915,11 +3954,8 @@ fn apply_choice_index(s: &mut Settings, id: &str, i: usize) -> (Effect, String) 
         "storage.cleanup_schedule" => {
             set_str(&mut s.cleanup_schedule, &CLEANUP_SCHEDULES, i);
             (
-                Effect::None,
-                format!(
-                    "Automatic cleanup: {} (stored)",
-                    title_case(&s.cleanup_schedule)
-                ),
+                Effect::HostSurface,
+                format!("Automatic cleanup: {}", title_case(&s.cleanup_schedule)),
             )
         }
         "printers.color" => {
@@ -3946,17 +3982,17 @@ fn apply_choice_index(s: &mut Settings, id: &str, i: usize) -> (Effect, String) 
         }
         "time.time_format" => {
             let label = set_pair(&mut s.time_format, &TIME_FORMATS, i).unwrap_or("24-hour");
-            (Effect::None, format!("Time format: {label}"))
+            (Effect::HostSurface, format!("Time format: {label}"))
         }
         "time.date_format" => {
             let label = set_pair(&mut s.date_format, &DATE_FORMATS, i).unwrap_or("15 Dec 2026");
-            (Effect::None, format!("Date format: {label}"))
+            (Effect::HostSurface, format!("Date format: {label}"))
         }
         "time.first_day" => {
             set_str(&mut s.first_day, &FIRST_DAYS, i);
             (
-                Effect::None,
-                format!("First day: {} (stored)", title_case(&s.first_day)),
+                Effect::HostSurface,
+                format!("First day: {}", title_case(&s.first_day)),
             )
         }
         "update.channel" => {
@@ -4305,6 +4341,35 @@ pub fn confirmation_for(
             "Apply",
             s.require_password_on_wake,
         ),
+        ("privacy.microphone", Action::Toggle)
+        | ("privacy.camera", Action::Toggle)
+        | ("privacy.activity_history", Action::Toggle) => c(
+            "Change privacy access?",
+            "This applies the whole Privacy page to the host (GNOME privacy settings / Windows ConsentStore) when available; legs with no honest stock command refuse by name in the result. The preference is stored either way.".into(),
+            "Apply",
+            false,
+        ),
+        ("storage.sense", Action::Toggle)
+        | ("storage.cleanup_schedule", Action::Choice(_)) => c(
+            "Change automatic cleanup?",
+            "This applies the cleanup policy to the host (GNOME old-trash/temp removal and save locations) when available. Nothing is deleted by this change itself.".into(),
+            "Apply",
+            false,
+        ),
+        ("accessibility.high_contrast", Action::Toggle) => c(
+            "Change high contrast?",
+            "Applies in Crabby now and to the host accessibility settings when available; refused legs are reported by name.".into(),
+            "Apply",
+            false,
+        ),
+        ("time.time_format", Action::Choice(_))
+        | ("time.date_format", Action::Choice(_))
+        | ("time.first_day", Action::Choice(_)) => c(
+            "Change time & language format?",
+            "Applies in Crabby now and to the host time & language settings when available; refused legs are reported by name.".into(),
+            "Apply",
+            false,
+        ),
         ("privacy.location", Action::Toggle) => c(
             if s.location { "Turn location access off?" } else { "Turn location access on?" },
             "Applied via gsettings (GNOME location services) when available; otherwise the preference is only stored. Per-app prompts are not wired yet.".into(),
@@ -4366,6 +4431,7 @@ pub fn id_requires_confirmation(id: &str) -> bool {
             | "display.resolution"
             | "display.orientation"
     ) || is_system_plan_id(id)
+        || is_host_surface_id(id)
         || is_sensitive(id)
         || (id.starts_with("default_apps.") && id != "default_apps.terminal")
         || id.starts_with("startup.entry:")
@@ -4825,6 +4891,78 @@ pub fn system_plan_suffix(snap: &Snapshot, s: &Settings, id: &str, confirmed: bo
         Ok(Some(plan)) => backend_plan_suffix(platform, id, &plan, confirmed),
         Ok(None) => String::new(),
         Err(e) => format!(" (stored; {e})"),
+    }
+}
+
+/// Apply a whole host-executor surface for a core row write
+/// ([`is_host_surface_id`]) and render the honest outcome
+/// suffix. The surface model is reconstructed from the
+/// persisted config (extension overrides included) with the
+/// not-yet-saved core settings overlaid, so the executor sees
+/// exactly the state the user just confirmed.
+pub fn core_host_suffix(s: &Settings, id: &str) -> String {
+    let Some(module) = host_surface_module(id) else {
+        return String::new();
+    };
+    let mut cfg = load_config_file();
+    // Overlay the not-yet-saved core values for this surface.
+    for (key, value) in [
+        ("privacy.camera", ConfigValue::Bool(s.camera)),
+        ("privacy.microphone", ConfigValue::Bool(s.microphone)),
+        ("privacy.location", ConfigValue::Bool(s.location)),
+        (
+            "privacy.activity_history",
+            ConfigValue::Bool(s.activity_history),
+        ),
+        ("storage.sense", ConfigValue::Bool(s.storage_sense)),
+        (
+            "storage.cleanup_schedule",
+            ConfigValue::String(s.cleanup_schedule.clone()),
+        ),
+        (
+            "accessibility.high_contrast",
+            ConfigValue::Bool(s.high_contrast),
+        ),
+        (
+            "accessibility.text_scale_pct",
+            ConfigValue::Integer(i64::from(s.text_scale_pct)),
+        ),
+        (
+            "time.time_format",
+            ConfigValue::String(s.time_format.clone()),
+        ),
+        (
+            "time.date_format",
+            ConfigValue::String(s.date_format.clone()),
+        ),
+        ("time.first_day", ConfigValue::String(s.first_day.clone())),
+        ("time.timezone", ConfigValue::String(s.timezone.clone())),
+        (
+            "time.keyboard_layout",
+            ConfigValue::String(s.keyboard_layout.clone()),
+        ),
+        (
+            "accounts.lock_after_min",
+            ConfigValue::Integer(i64::from(s.lock_after_min)),
+        ),
+        (
+            "accounts.require_password_on_wake",
+            ConfigValue::Bool(s.require_password_on_wake),
+        ),
+    ] {
+        cfg.set(key, value);
+    }
+    let runner = crate::settings_backends::SystemRunner {
+        timeout: std::time::Duration::from_secs(20),
+    };
+    match crate::settings_registry::host_apply_outcome(
+        module,
+        &cfg,
+        &runner,
+        crate::settings_personalization::OsKind::current(),
+    ) {
+        Some(outcome) => format!(" (host: {})", outcome.message),
+        None => String::new(),
     }
 }
 
@@ -5449,6 +5587,13 @@ impl AgentApi {
                         status.push_str(" (stored; system writes disabled for agent)");
                     }
                 }
+                if effect == Effect::HostSurface {
+                    if self.apply_system_writes {
+                        status.push_str(&core_host_suffix(&self.settings, id));
+                    } else {
+                        status.push_str(" (stored; system writes disabled for agent)");
+                    }
+                }
                 Ok((effect, status))
             }
             "choice" => {
@@ -5504,6 +5649,13 @@ impl AgentApi {
                             id,
                             ok,
                         ));
+                    } else {
+                        status.push_str(" (stored; system writes disabled for agent)");
+                    }
+                }
+                if effect == Effect::HostSurface {
+                    if self.apply_system_writes {
+                        status.push_str(&core_host_suffix(&self.settings, id));
                     } else {
                         status.push_str(" (stored; system writes disabled for agent)");
                     }
@@ -5641,6 +5793,17 @@ impl AgentApi {
         if !self.apply_system_writes && crate::settings_registry::core_dispatch_target(id).is_some()
         {
             return Err("system writes disabled for agent: dispatched setting not changed".into());
+        }
+        if !self.apply_system_writes
+            && id
+                .strip_prefix("ext.")
+                .and_then(|rest| rest.split('.').next())
+                .map(crate::settings_registry::is_host_module)
+                .unwrap_or(false)
+        {
+            return Err(
+                "system writes disabled for agent: host-surface setting not changed".into(),
+            );
         }
         let status = crate::settings_registry::apply_write(&row, action, choice_value.as_deref())?;
         // Keep the in-process core settings in sync for
@@ -6695,5 +6858,49 @@ mod tests {
         assert!(is_secret_id("wifi.passphrase"));
         assert!(is_secret_id("ext.vpn.psk"));
         assert!(!is_secret_id("accounts.require_password_on_wake"));
+    }
+
+    #[test]
+    fn host_surface_core_rows_apply_and_confirm() {
+        let mut s = Settings::default();
+        let snap = Snapshot::default();
+        for id in [
+            "privacy.microphone",
+            "privacy.camera",
+            "privacy.activity_history",
+            "storage.sense",
+            "accessibility.high_contrast",
+        ] {
+            assert!(is_host_surface_id(id), "{id}");
+            assert!(id_requires_confirmation(id), "{id}");
+            assert!(
+                confirmation_for(id, Action::Toggle, &s, &snap).is_some(),
+                "{id} must ask first"
+            );
+            let (fx, status) = apply(&mut s, id, Action::Toggle);
+            assert_eq!(fx, Effect::HostSurface, "{id}");
+            assert!(!status.contains("(stored)"), "{id}: {status}");
+        }
+        for (id, action) in [
+            ("storage.cleanup_schedule", Action::Choice(1)),
+            ("time.time_format", Action::Choice(1)),
+            ("time.date_format", Action::Choice(1)),
+            ("time.first_day", Action::Choice(1)),
+        ] {
+            assert!(is_host_surface_id(id), "{id}");
+            assert!(
+                confirmation_for(id, action, &s, &snap).is_some(),
+                "{id} must ask first"
+            );
+            let (fx, status) = apply(&mut s, id, action);
+            assert_eq!(fx, Effect::HostSurface, "{id}");
+            assert!(!status.contains("(stored)"), "{id}: {status}");
+        }
+        assert_eq!(
+            host_surface_module("privacy.camera"),
+            Some("privacy_security")
+        );
+        assert_eq!(host_surface_module("display.scale"), None);
+        assert_eq!(core_host_suffix(&s, "display.scale"), "");
     }
 }

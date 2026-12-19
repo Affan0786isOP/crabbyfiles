@@ -2240,3 +2240,21 @@ app, the testing still owed before the app can be called done.
 - [ ] Very-large-archive cancel latency on real hardware
       (single huge entry / solid 7z folder / LZMA finalize
       are entry-boundary cancellable only, by design)
+## Settings host-executor GUI wiring (2026-12-18, chief/shell-next9)
+- [x] Registry host wiring unit tests (offline): apply button
+      + confirmation on all 8 host pages, danger gates for
+      cleanup/uninstall, nested-override flattening, model
+      reconstruction from overrides + core values reaching the
+      executor, unknown-OS refusal (never fake applied),
+      localized apply label; core host-surface rows
+      apply/confirm; batch host steps dry-run/unconfirmed/
+      confirmed-stored-only; Flatpak discovery safe-id filter
+- [ ] Real-host proof: GNOME gsettings write + read-back from
+      the Settings GUI for each surface, Windows
+      HKCU/ConsentStore/Run-key legs, macOS defaults/duti
+      legs, flatpak --user uninstall of a real app, winget
+      uninstall on Windows
+- [ ] Visual pass on a real display: apply-button rows,
+      confirmation dialogs, and Partial/Refused status lines
+      in Light/Dark/Glass (headless gallery captures seeded
+      from the registry pages)

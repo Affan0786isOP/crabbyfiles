@@ -2943,6 +2943,47 @@ pub fn execute_uninstall_with(
     a.finish("Uninstall")
 }
 
+/// Flatpak app roots Crabby may list for the uninstall picker.
+/// User installs first; a system install of the same id is
+/// shadowed by the user one, matching flatpak's own precedence.
+pub fn flatpak_app_roots(home: &std::path::Path) -> Vec<std::path::PathBuf> {
+    vec![
+        home.join(".local/share/flatpak/app"),
+        std::path::PathBuf::from("/var/lib/flatpak/app"),
+    ]
+}
+
+/// Discover installed Flatpak apps from the filesystem (directory
+/// names are the app ids; no process is spawned, so Settings can
+/// call this while rendering). Only ids that pass
+/// [`validate_app_id`] and the host-token check are listed, so a
+/// crafted directory name can never reach the uninstall argv.
+/// Sorted by id, deduplicated across roots (first root wins).
+pub fn discover_flatpak_apps(roots: &[std::path::PathBuf]) -> Vec<InstalledApp> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for root in roots {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            continue;
+        };
+        let mut ids: Vec<String> = entries
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|id| validate_app_id(id).is_ok() && valid_host_token(id))
+            .collect();
+        ids.sort();
+        for id in ids {
+            if seen.insert(id.clone()) {
+                let mut app = InstalledApp::new(&id, &id, "");
+                app.source = InstallSource::Flatpak;
+                out.push(app);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod executor_tests {
     use super::*;
@@ -3077,5 +3118,29 @@ mod executor_tests {
         // Same confirmed plan on the wrong OS/source refuses.
         let out = execute_uninstall_with(&MockRunner::new(), OsKind::MacOs, &plan, &flat);
         assert_eq!(out.status, HostStatus::Refused);
+    }
+
+    #[test]
+    fn discover_flatpak_apps_lists_safe_ids_only() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-flatpak-discovery-{}", std::process::id()));
+        let user = base.join("user");
+        let system = base.join("system");
+        for dir in [
+            user.join("org.example.Browser"),
+            user.join("not a valid id"),
+            user.join("-leading-dash"),
+            system.join("org.example.Browser"),
+            system.join("org.example.Mail"),
+        ] {
+            std::fs::create_dir_all(&dir).unwrap();
+        }
+        std::fs::write(user.join("org.example.File"), "").unwrap();
+        let apps = discover_flatpak_apps(&[user, system]);
+        let ids: Vec<&str> = apps.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["org.example.Browser", "org.example.Mail"]);
+        assert!(apps.iter().all(|a| a.source == InstallSource::Flatpak));
+        assert!(apps.iter().all(|a| !a.system && a.uninstallable()));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
