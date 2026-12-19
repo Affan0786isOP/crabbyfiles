@@ -84,9 +84,9 @@ def read_head_bounded(path, count):
     return _read_bounded(path, count, head=True)
 
 KNOWN_SECTIONS = [
-    "Setup", "Languages", "Types", "Components", "Tasks", "Files",
-    "Icons", "Registry", "UninstallRun", "UninstallDelete", "Run",
-    "Code",
+    "Setup", "Languages", "Messages", "Types", "Components",
+    "Tasks", "Files", "Icons", "Registry", "UninstallRun",
+    "UninstallDelete", "Run", "Code",
 ]
 # Flags this script is allowed to use, per section. Deliberately
 # the subset CrabbyFiles needs: a new flag is a reviewable diff
@@ -197,6 +197,11 @@ class Validator:
                 continue
             if not stripped or stripped.startswith(";"):
                 continue
+            if stripped.startswith(("#ifexist", "#ifndef",
+                                     "#endif", "#error")):
+                # Inno preprocessor directives (stub-marker
+                # guard); presence pinned in check_setup.
+                continue
             if stripped.startswith("#define"):
                 m = re.match(r'#define\s+([A-Za-z_]\w*)\s+(.+)$', stripped)
                 if not m:
@@ -304,7 +309,7 @@ class Validator:
                     "DefaultDirName", "LicenseFile", "OutputDir",
                     "OutputBaseFilename", "PrivilegesRequired",
                     "ArchitecturesAllowed", "SetupIconFile",
-                    "UninstallDisplayIcon"):
+                    "UninstallDisplayIcon", "MinVersion"):
             if key not in setup:
                 self.err(f"[Setup] missing required key {key}")
         if self.problems and "AppVersion" not in setup:
@@ -356,6 +361,20 @@ class Validator:
             if rel is not None and rel != "dist":
                 self.err(f"[Setup] OutputDir resolves to {rel!r}, "
                          f"expected 'dist'")
+        if setup.get("MinVersion", (0, ""))[1] != "10.0.17763":
+            self.err("[Setup] MinVersion must stay 10.0.17763 "
+                     "(Windows 10 1809 floor)")
+        for needle in (".crabby-stub-binaries", "#ifexist",
+                       "AllowStubBinaries"):
+            if needle not in text:
+                self.err(f".iss stub-marker preprocessor guard is "
+                         f"missing {needle!r}")
+        welcome = " ".join(
+            line for _, line in self.sections.get("Messages", [])
+            if line.startswith("WelcomeLabel2="))
+        if "unsigned" not in welcome:
+            self.err("[Messages] WelcomeLabel2 must state the "
+                     "build is unsigned")
         for needle in SILENT_CONTRACT:
             if needle not in text:
                 self.err(f".iss header silent-install contract is "

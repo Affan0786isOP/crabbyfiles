@@ -65,6 +65,13 @@ msix_version = f"{max(maj, 1)}.{minor}.{patch}.0"
 check(re.fullmatch(r"[1-9]\d*\.\d+\.\d+\.0", msix_version) is not None,
       f"derived MSIX version {msix_version} satisfies Store rules")
 check("Placeholder" in script, "placeholder identity is clearly marked")
+# DLL staging, stub naming, placeholder guard breadth, and
+# regular-file binary check (text-pinned; no pwsh on this VM).
+for needle in ("crabby_shell.dll", "-AllowMissingShellDll",
+               '"-stub"', "-PathType Leaf",
+               "$Publisher -like \"*Placeholder*\"",
+               "$PublisherDisplayName -like \"*Placeholder*\""):
+    check(needle in script, f"build-msix.ps1 contains {needle!r}")
 
 # Identity values are substituted raw into manifest XML attributes,
 # so build-msix.ps1 must shape-validate them (and the version and
