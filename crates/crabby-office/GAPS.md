@@ -38,7 +38,7 @@ external dependencies, no telemetry):
   (Leap-5; the dotted 2010 names carry `_xlfn.` in .xlsx and
   `COM.MICROSOFT.` in .ods, both stripped back on import;
   LibreOffice recalculation of the ODS spelling is
-  unverified, and there is no MODE.MULT/array return),
+  unverified; MODE.MULT array return landed in Leap-25),
   paired-data statistics and linear regression CORREL,
   COVAR/COVARIANCE.P/COVARIANCE.S, SLOPE, INTERCEPT, RSQ,
   STEYX, FORECAST/FORECAST.LINEAR (text/bool/empty pairs
@@ -54,14 +54,14 @@ external dependencies, no telemetry):
   TRIMMEAN (excluded count rounds down to a multiple of two)
   and the 2010 STDEV.S/STDEV.P/VAR.S/VAR.P spellings (Leap-6;
   dotted names carry `_xlfn.`/`COM.MICROSOFT.` as above,
-  LibreOffice recalculation unverified; no LINEST/TREND
-  array return, no MODE.MULT),
+  LibreOffice recalculation unverified; TREND array return
+  landed in Leap-25, LINEST still owed),
   HLOOKUP (exact/approximate), MATCH
   (exact with wildcards, approximate largest-<= /
   smallest->=), INDEX (one- and two-dimensional) and
   XLOOKUP/XMATCH (exact, next smaller/larger, wildcard,
   reverse/binary search modes, lazy if-not-found for
-  XLOOKUP; one-dimensional arrays only, no spill return),
+  XLOOKUP; Leap-25 adds whole-row/column spill return),
   TEXTJOIN/IFS/IFNA (lazy branches, `_xlfn.` in .xlsx),
   ROUNDUP/ROUNDDOWN/TRUNC/INT/SIGN/CEILING/FLOOR/GCD/LCM,
   SUBSTITUTE/REPT/EXACT/FIND/SEARCH/PROPER/CHAR/CODE/VALUE,
@@ -362,12 +362,46 @@ external dependencies, no telemetry):
   (arithmetic over `[Field]` bucket sums with comparisons
   and ABS/SQRT/MIN/MAX/ROUND/lazy IF, Excel semantics;
   undefined buckets blank and counted, unknown/ambiguous
-  fields refuse). Still owed: in-window pivot builder GUI
-  and XLSX/ODS pivotTable parts; calculated fields are a
+  fields refuse). Leap-25 adds the pivot builder: a spec
+  grammar (`rows:`/`cols:`/`values:sum:Field|count`/
+  `calc:`/`filter:`/`date:`/`sort:`/`top:`/`percent:`/
+  `grand:`, quoted field names, unknown/ambiguous fields
+  refuse with a reason), percent-of-row/column and running
+  totals, materialisation into a fresh sheet (overwrite of
+  a non-empty rectangle refused whole; values are
+  materialised, not a live pivotTable — rebuild after
+  source edits), a Data-ribbon Pivot prompt in the window
+  (Light/Dark/Glass), and a read-only agent verb
+  `sheets.pivot` returning summary + CSV. Still owed:
+  XLSX/ODS pivotTable parts and an agent materialise verb;
+  calculated fields are a
   single value field (no extra calculated columns beside a
   plain aggregate, no calculated items), and date grouping
   has no start/end range or multi-level auto-expansion
   (group two fields explicitly for year+month).
+- **Dynamic-array spill (Leap-25)** (`src/spill.rs` +
+  sheet integration): SORT/SORTBY/UNIQUE/FILTER/SEQUENCE/
+  TAKE/DROP/HSTACK/VSTACK/TOCOL/TOROW/WRAPROWS/WRAPCOLS/
+  EXPAND/CHOOSECOLS/CHOOSEROWS/TEXTSPLIT/MODE.MULT/TREND,
+  whole-row/column INDEX (0 index) and XLOOKUP, broadcast
+  arithmetic/comparisons and an elementwise whitelist
+  (ABS/ROUND/UPPER/IF/IFERROR/IS*/...), `A1#` spill-range
+  references, ghost cells (not stored, not persisted;
+  typing into one obstructs), `#SPILL!` on obstruction
+  (stored cell, merge, earlier spill, grid edge; address
+  order wins), `#CALC!` for empty FILTER/DROP, accent/
+  danger outlines + semantic labels in the grid
+  (Light/Dark/Glass). XLSX writes `_xlfn._xlws.`/`_xlfn.`
+  spellings and ODS `COM.MICROSOFT.*`, both stripped back
+  on import; ghost cells are not written (the anchor
+  formula + cached value travel, the reader recalcs).
+  Honest limits: scalar context is `#VALUE!` (no implicit
+  intersection/`@`), broadcast shape mismatch is
+  `#VALUE!` (Excel pads `#N/A`), no RANDARRAY (no entropy
+  source), omitted-argument `,,` syntax unsupported,
+  cross-sheet `A1#` is `#REF!`, spill capped at 100,000
+  cells, LibreOffice recalculation of the ODS spelling
+  unverified.
 - **BOS refill depth (2026-12-18)**: Sheets gained the math/
   trig/text/info family (SIN..ATANH, EXP/LN/LOG/LOG10,
   DEGREES/RADIANS, EVEN/ODD/MROUND/QUOTIENT/CEILING.MATH/
@@ -603,8 +637,9 @@ What does **not** exist — no compatibility is claimed:
   .xlsx/.ods; no
   charts as
   cell objects (the inspector chart is derived from D2:D7),
-  no pivot builder GUI (engine below),
-  array formulas, a date/time cell type
+  no live pivotTable part (builder materialises values,
+  below), no legacy CSE array formulas (dynamic arrays
+  below), a date/time cell type
   (imported dates become ISO text).
   Formula range expansion is capped. Range selection exists
   (Shift+click / Shift+arrows, with sum/count/average in the

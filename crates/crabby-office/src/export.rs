@@ -1516,6 +1516,15 @@ fn xlsx_formula_text(body: &str) -> String {
                 let upper = ident.to_ascii_uppercase();
                 if matches!(
                     upper.as_str(),
+                    "SORT" | "SORTBY" | "UNIQUE" | "FILTER" | "SEQUENCE"
+                ) && chars.get(i) == Some(&'(')
+                {
+                    // Dynamic-array functions Excel stores with
+                    // the _xlfn._xlws. spelling (Leap-25).
+                    out.push_str("_xlfn._xlws.");
+                    out.push_str(&upper);
+                } else if matches!(
+                    upper.as_str(),
                     "XLOOKUP"
                         | "XMATCH"
                         | "MAXIFS"
@@ -1548,6 +1557,18 @@ fn xlsx_formula_text(body: &str) -> String {
                         | "ISFORMULA"
                         | "FORMULATEXT"
                         | "CONCAT"
+                        | "TAKE"
+                        | "DROP"
+                        | "HSTACK"
+                        | "VSTACK"
+                        | "TOCOL"
+                        | "TOROW"
+                        | "WRAPROWS"
+                        | "WRAPCOLS"
+                        | "EXPAND"
+                        | "CHOOSECOLS"
+                        | "CHOOSEROWS"
+                        | "TEXTSPLIT"
                 ) && chars.get(i) == Some(&'(')
                 {
                     out.push_str("_xlfn.");
@@ -1981,6 +2002,27 @@ fn crabby_formula_to_odf(body: &str) -> String {
                         "VAR.S" => "COM.MICROSOFT.VAR.S",
                         "VAR.P" => "COM.MICROSOFT.VAR.P",
                         "FORECAST.LINEAR" => "COM.MICROSOFT.FORECAST.LINEAR",
+                        // Leap-25 dynamic-array family: outside
+                        // OpenFormula 1.2, LibreOffice spelling
+                        // is COM.MICROSOFT.* (recalculation
+                        // unverified headless for this family).
+                        "SORT" => "COM.MICROSOFT.SORT",
+                        "SORTBY" => "COM.MICROSOFT.SORTBY",
+                        "UNIQUE" => "COM.MICROSOFT.UNIQUE",
+                        "FILTER" => "COM.MICROSOFT.FILTER",
+                        "SEQUENCE" => "COM.MICROSOFT.SEQUENCE",
+                        "TAKE" => "COM.MICROSOFT.TAKE",
+                        "DROP" => "COM.MICROSOFT.DROP",
+                        "HSTACK" => "COM.MICROSOFT.HSTACK",
+                        "VSTACK" => "COM.MICROSOFT.VSTACK",
+                        "TOCOL" => "COM.MICROSOFT.TOCOL",
+                        "TOROW" => "COM.MICROSOFT.TOROW",
+                        "WRAPROWS" => "COM.MICROSOFT.WRAPROWS",
+                        "WRAPCOLS" => "COM.MICROSOFT.WRAPCOLS",
+                        "EXPAND" => "COM.MICROSOFT.EXPAND",
+                        "CHOOSECOLS" => "COM.MICROSOFT.CHOOSECOLS",
+                        "CHOOSEROWS" => "COM.MICROSOFT.CHOOSEROWS",
+                        "TEXTSPLIT" => "COM.MICROSOFT.TEXTSPLIT",
                         _ => &upper,
                     });
                     i = next;

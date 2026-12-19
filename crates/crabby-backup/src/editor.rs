@@ -50,6 +50,9 @@ pub struct JobDraft {
     /// the GUI does not edit them yet, but an edit must never
     /// silently drop dependencies configured in the jobs file.
     pub orchestration: crate::orchestration::JobOrchestration,
+    /// Auto-sign key path carried through edits (Leap-25),
+    /// same rule as orchestration: never silently dropped.
+    pub signing_key_file: Option<PathBuf>,
 }
 
 impl Default for JobDraft {
@@ -64,6 +67,7 @@ impl Default for JobDraft {
             enabled: true,
             excludes: vec!["*.tmp".into(), ".DS_Store".into()],
             orchestration: Default::default(),
+            signing_key_file: None,
         }
     }
 }
@@ -80,6 +84,7 @@ impl JobDraft {
             enabled: job.enabled,
             excludes: job.excludes.clone(),
             orchestration: job.orchestration.clone(),
+            signing_key_file: job.signing_key_file.clone(),
         }
     }
 
@@ -120,6 +125,7 @@ impl JobDraft {
             enabled: self.enabled,
             excludes: self.excludes.clone(),
             orchestration: self.orchestration.clone(),
+            signing_key_file: self.signing_key_file.clone(),
         };
         job.validate()?;
         Ok(job)
@@ -481,6 +487,18 @@ mod tests {
         update_job_in_file(&path, "my-docs", &draft(&dir, "Changed Again")).unwrap();
         assert!(execute_delete_job(&path, &stale).is_err());
         assert_eq!(load_jobs_file(&path).unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn signing_key_custody_survives_draft_round_trip() {
+        let dir = temp_dir("signing-carry");
+        let mut job = BackupJob::new("Docs", vec![dir.join("src")], dir.join("dest"));
+        job.signing_key_file = Some(dir.join("seed.txt"));
+        let draft = JobDraft::from_job(&job);
+        assert_eq!(draft.signing_key_file, job.signing_key_file);
+        let back = draft.to_job(&[]).unwrap();
+        assert_eq!(back.signing_key_file, job.signing_key_file);
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -437,6 +437,7 @@ const CHROME: &[(&str, &str, &str, &str)] = &[
         "Supprimer col.",
     ),
     ("Sort", "Ordenar", "Sortieren", "Trier"),
+    ("Pivot", "Dinámica", "Pivot", "Croisé"),
     ("Filter", "Filtro", "Filter", "Filtre"),
     (
         "Clear filter",

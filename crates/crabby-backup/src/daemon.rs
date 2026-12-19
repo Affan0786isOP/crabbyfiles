@@ -888,6 +888,9 @@ pub fn run_daemon_loop(
 //   cpu-units <n> / io-units <n>   (wave budget units, 1..)
 //   est-bytes <n> / est-secs <n>   (operator estimates for
 //                           byte-budget/window deferrals)
+//   signing-key-file <path> (Leap-25 auto-sign: every backup
+//                           signs its manifest with this seed
+//                           file; `none` clears)
 //   exclude <pattern>      (repeatable; path-aware glob, see
 //                           crate::excludes — bare name prunes at
 //                           any depth, / anchors, trailing / is
@@ -945,6 +948,7 @@ pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
                 enabled: true,
                 excludes: Vec::new(),
                 orchestration: Default::default(),
+                signing_key_file: None,
             });
             continue;
         }
@@ -997,6 +1001,15 @@ pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
                     return Err(err("exclude needs a pattern"));
                 }
                 job.excludes.push(value.to_string());
+            }
+            "signing-key-file" => {
+                job.signing_key_file = if value == "none" {
+                    None
+                } else if value.is_empty() {
+                    return Err(err("signing-key-file needs a path or none"));
+                } else {
+                    Some(PathBuf::from(value))
+                };
             }
             "priority" => {
                 job.orchestration.priority = value.parse().map_err(|_| err("bad priority"))?;
@@ -1165,6 +1178,11 @@ pub fn serialize_jobs_file(jobs: &[BackupJob]) -> Result<String> {
         for pat in &job.excludes {
             clean("exclude pattern", pat)?;
             out.push_str(&format!("exclude {pat}\n"));
+        }
+        if let Some(key) = &job.signing_key_file {
+            let key = key.display().to_string();
+            clean("signing key path", &key)?;
+            out.push_str(&format!("signing-key-file {key}\n"));
         }
         let orch = &job.orchestration;
         if !orch.is_default() {
@@ -1373,6 +1391,24 @@ enabled false
             jobs
         );
         assert!(parse_jobs_file("job a\nsource /x\ndestination /y\nexclude a**\n").is_err());
+        // Auto-sign custody round-trips; `none` clears it.
+        let jobs =
+            parse_jobs_file("job a\nsource /x\ndestination /y\nsigning-key-file /keys/seed.txt\n")
+                .unwrap();
+        assert_eq!(
+            jobs[0].signing_key_file,
+            Some(PathBuf::from("/keys/seed.txt"))
+        );
+        assert_eq!(
+            parse_jobs_file(&serialize_jobs_file(&jobs).unwrap()).unwrap(),
+            jobs
+        );
+        let cleared = parse_jobs_file(
+            "job a\nsource /x\ndestination /y\nsigning-key-file /keys/seed.txt\nsigning-key-file none\n",
+        )
+        .unwrap();
+        assert_eq!(cleared[0].signing_key_file, None);
+        assert!(parse_jobs_file("job a\nsource /x\ndestination /y\nsigning-key-file\n").is_err());
     }
 
     #[test]
@@ -1393,6 +1429,7 @@ enabled false
             enabled,
             excludes: Vec::new(),
             orchestration: Default::default(),
+            signing_key_file: None,
         };
         let jobs = vec![
             mk("due", Schedule::Hourly, true),
@@ -1544,6 +1581,7 @@ enabled false
             enabled: true,
             excludes: Vec::new(),
             orchestration: Default::default(),
+            signing_key_file: None,
         };
         // Backoff shape: 5m doubling, capped, jitter < 60s.
         assert_eq!(backoff_secs("flaky", 0), 0);

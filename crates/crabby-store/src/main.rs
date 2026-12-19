@@ -311,21 +311,62 @@ impl App {
     fn with_home(theme: Theme, home: PathBuf) -> Self {
         let catalog = builtin_catalog();
         let mut store = Store::new();
-        // Crash recovery first (Leap-17 GUI wiring): a journal
-        // left by an interrupted verified install is reconciled
-        // before state is read, so the GUI never shows the
-        // pre-crash version while verified bytes sit installed
-        // (or claims bytes that never landed). Refusals keep
-        // the journal and block new installs at begin time.
+        // Crash recovery first (Leap-17 GUI wiring, Leap-25
+        // batch journals): a journal left by an interrupted
+        // verified install / install batch / uninstall batch
+        // is reconciled before state is read, so the GUI never
+        // shows the pre-crash version while verified bytes sit
+        // installed (or claims bytes that never landed).
+        // Executors refuse while any other journal is pending,
+        // so more than one pending journal means something
+        // outside the executors wrote them: recover none, keep
+        // all, and say so. Refusals keep the journal and block
+        // new installs at begin time.
         let mut recovery_note: Option<String> = None;
-        if txn_path(&home).is_file() {
-            match recover_installs(&home, now_unix()) {
+        let pending: Vec<&str> = [
+            ("install", txn_path(&home).is_file()),
+            ("install batch", install_batch_txn_path(&home).is_file()),
+            ("uninstall", uninstall_txn_path(&home).is_file()),
+        ]
+        .into_iter()
+        .filter(|(_, present)| *present)
+        .map(|(name, _)| name)
+        .collect();
+        match pending.as_slice() {
+            [] => {}
+            ["install"] => match recover_installs(&home, now_unix()) {
                 Ok((report, _)) => recovery_note = Some(report.summary()),
                 Err(e) => {
                     recovery_note = Some(format!(
                         "install recovery failed: {e}; journal kept, new installs will refuse until it is resolved"
                     ));
                 }
+            },
+            ["install batch"] => match recover_install_batch(&home, now_unix()) {
+                Ok(report) => {
+                    recovery_note = Some(format!("install batch recovery: {}", report.summary()))
+                }
+                Err(e) => {
+                    recovery_note = Some(format!(
+                        "install batch recovery failed: {e}; journal kept, new installs will refuse until it is resolved"
+                    ));
+                }
+            },
+            ["uninstall"] => match recover_uninstalls(&home, now_unix()) {
+                Ok(report) => {
+                    recovery_note = Some(format!("uninstall recovery: {}", report.summary()))
+                }
+                Err(e) => {
+                    recovery_note = Some(format!(
+                        "uninstall recovery failed: {e}; journal kept, new installs will refuse until it is resolved"
+                    ));
+                }
+            },
+            many => {
+                recovery_note = Some(format!(
+                    "multiple pending journals ({}); none recovered automatically, journals kept for a human decision, new installs will refuse until resolved",
+                    many.join(", ")
+                ));
             }
         }
         let recovered = recovery_note.is_some();
@@ -6649,6 +6690,87 @@ mod gui_wiring_tests {
         // Uninstall removes the persisted record.
         app.uninstall("com.crabbyfiles.files");
         assert!(load_state(&dir).unwrap().unwrap().installed.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap25_gui_recovers_batch_journals_at_startup() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-store-gui-batch-recovery-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let v = |s: &str| Version::parse(s).unwrap();
+        // Interrupted uninstall batch: record + artifact still
+        // present, journal pending. Startup finishes it.
+        let mut state = StoreState::default();
+        state.record_install("com.crabbyfiles.files", v("0.1.3"), 100);
+        save_state(&dir, &state).unwrap();
+        let artifact_dir = dir.join("install/com.crabbyfiles.files/0.1.3");
+        std::fs::create_dir_all(&artifact_dir).unwrap();
+        std::fs::write(artifact_dir.join("artifact.bin"), b"bytes").unwrap();
+        let txn = UninstallTxn {
+            started_unix: 200,
+            removals: vec![("com.crabbyfiles.files".into(), v("0.1.3"))],
+        };
+        std::fs::write(uninstall_txn_path(&dir), txn.encode()).unwrap();
+        let app = App::with_home(suite::theme_for(ThemeKind::Light), dir.clone());
+        assert!(app.status.contains("uninstall recovery"), "{}", app.status);
+        assert!(app.persisted);
+        assert_eq!(
+            app.store.state("com.crabbyfiles.files"),
+            InstallState::NotInstalled
+        );
+        assert!(!uninstall_txn_path(&dir).exists());
+        assert!(load_state(&dir).unwrap().unwrap().installed.is_empty());
+
+        // Interrupted install batch, item already recorded:
+        // startup rolls forward (journal cleared, state kept).
+        let bytes: &[u8] = b"files-bytes";
+        let mut state = StoreState::default();
+        state.record_install("com.crabbyfiles.files", v("0.1.4"), 300);
+        save_state(&dir, &state).unwrap();
+        let artifact_dir = dir.join("install/com.crabbyfiles.files/0.1.4");
+        std::fs::create_dir_all(&artifact_dir).unwrap();
+        std::fs::write(artifact_dir.join("artifact.bin"), bytes).unwrap();
+        let txn = InstallBatchTxn {
+            started_unix: 400,
+            items: vec![BatchInstallItem {
+                app_id: "com.crabbyfiles.files".into(),
+                from_version: None,
+                to_version: v("0.1.4"),
+                sha256_hex: hex_encode(&foundation::crypto::sha256(bytes)),
+                size_bytes: bytes.len() as u64,
+            }],
+        };
+        std::fs::write(install_batch_txn_path(&dir), txn.encode()).unwrap();
+        let app = App::with_home(suite::theme_for(ThemeKind::Dark), dir.clone());
+        assert!(
+            app.status.contains("install batch recovery"),
+            "{}",
+            app.status
+        );
+        assert_eq!(
+            app.store
+                .state("com.crabbyfiles.files")
+                .installed_version()
+                .map(|x| x.raw.as_str()),
+            Some("0.1.4")
+        );
+        assert!(!install_batch_txn_path(&dir).exists());
+
+        // Two pending journals: recover none, keep both, say so.
+        std::fs::write(install_batch_txn_path(&dir), txn.encode()).unwrap();
+        std::fs::write(uninstall_txn_path(&dir), "pending\n").unwrap();
+        let app = App::with_home(suite::theme_for(ThemeKind::Glass), dir.clone());
+        assert!(
+            app.status.contains("multiple pending journals"),
+            "{}",
+            app.status
+        );
+        assert!(install_batch_txn_path(&dir).exists());
+        assert!(uninstall_txn_path(&dir).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

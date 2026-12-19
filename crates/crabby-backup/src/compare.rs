@@ -583,6 +583,7 @@ mod tests {
             retention: crate::Retention::default(),
             excludes: vec![],
             orchestration: Default::default(),
+            signing_key_file: None,
             enabled: true,
         };
         let report = crate::run_backup(&job, 1_700_000_000).unwrap();

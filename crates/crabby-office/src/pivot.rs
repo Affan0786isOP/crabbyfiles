@@ -1574,6 +1574,481 @@ pub fn pivot_from_sheet(
     build_pivot(&headers, &rows, spec)
 }
 
+/// Percent of the row total (Leap-25 show-as): cell divided
+/// by its row's true aggregate total.
+impl PivotTable {
+    pub fn percent_of_row(&self, row: usize, col: usize) -> Option<f64> {
+        let cell = self.rows.get(row)?.cells.get(col).copied().flatten()?;
+        let total = self.rows[row].total?;
+        if total == 0.0 {
+            return None;
+        }
+        Some(cell / total)
+    }
+    /// Percent of the column total.
+    pub fn percent_of_col(&self, row: usize, col: usize) -> Option<f64> {
+        let cell = self.rows.get(row)?.cells.get(col).copied().flatten()?;
+        let total = if self.col_labels.is_empty() {
+            self.grand_total?
+        } else {
+            self.col_totals.get(col).copied().flatten()?
+        };
+        if total == 0.0 {
+            return None;
+        }
+        Some(cell / total)
+    }
+    /// Running total down the displayed rows for one column
+    /// (blank cells contribute nothing and show the running
+    /// sum so far once any numeric cell has appeared).
+    pub fn running_totals(&self, col: usize) -> Vec<PivotCell> {
+        let mut acc: Option<f64> = None;
+        self.rows
+            .iter()
+            .map(|row| {
+                if let Some(v) = row.cells.get(col).copied().flatten() {
+                    acc = Some(acc.unwrap_or(0.0) + v);
+                }
+                acc
+            })
+            .collect()
+    }
+    /// Header names of the source rectangle this table was
+    /// built from are not retained; the builder UI resolves
+    /// names against the live sheet instead.
+    pub fn dimensions(&self) -> (usize, usize) {
+        let cols = self.row_field_names.len()
+            + self.col_count()
+            + usize::from(!self.col_labels.is_empty() && self.show_grand_total);
+        let rows = 1 + self.rows.len() + usize::from(self.show_grand_total);
+        (rows, cols)
+    }
+}
+
+/// Split a pivot-builder spec into whitespace tokens,
+/// respecting double quotes (field names with spaces) and
+/// bracketed calculated-field references.
+fn pivot_tokens(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut bracket_depth = 0usize;
+    for c in text.chars() {
+        match c {
+            '"' => {
+                in_quotes = !in_quotes;
+                current.push(c);
+            }
+            '[' if !in_quotes => {
+                bracket_depth += 1;
+                current.push(c);
+            }
+            ']' if !in_quotes => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                current.push(c);
+            }
+            c if c.is_whitespace() && !in_quotes && bracket_depth == 0 => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            c => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    // A calc: formula may contain spaces (`calc:Margin=
+    // [Revenue] - [Cost]`): fold following tokens into it
+    // until one starts a known key.
+    let mut merged: Vec<String> = Vec::new();
+    for token in tokens {
+        let starts_key = [
+            "rows:", "row:", "cols:", "col:", "columns:", "values:", "value:", "calc:", "filter:",
+            "date:", "sort:", "top:", "percent:", "grand:",
+        ]
+        .iter()
+        .any(|k| token.to_ascii_lowercase().starts_with(k));
+        match merged.last_mut() {
+            Some(last) if !starts_key && last.to_ascii_lowercase().starts_with("calc:") => {
+                last.push(' ');
+                last.push_str(&token);
+            }
+            _ => merged.push(token),
+        }
+    }
+    merged
+}
+
+fn unquote(text: &str) -> String {
+    let text = text.trim();
+    if text.len() >= 2 && text.starts_with('"') && text.ends_with('"') {
+        text[1..text.len() - 1].replace("\"\"", "\"")
+    } else {
+        text.to_string()
+    }
+}
+
+/// Split on commas that are not inside double quotes.
+fn split_commas(text: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    for c in text.chars() {
+        match c {
+            '"' => {
+                in_quotes = !in_quotes;
+                current.push(c);
+            }
+            ',' if !in_quotes => parts.push(std::mem::take(&mut current)),
+            c => current.push(c),
+        }
+    }
+    parts.push(current);
+    parts
+}
+
+/// Parse a pivot-builder spec against header names (Leap-25,
+/// the in-window builder GUI and agent verb share this):
+///
+/// ```text
+/// rows:Region,Product cols:Quarter values:sum:Sales
+/// rows:"Order Date" date:"Order Date"=month values:count
+/// rows:Region filter:Quarter=Q1|Q2 sort:value-desc top:5
+/// rows:Region calc:Margin=[Revenue]-[Cost] percent:grand
+/// ```
+///
+/// Field names match case-insensitively (quote names with
+/// spaces); an unknown or ambiguous name, an unknown key, or
+/// a missing `rows:`/`values:`/`calc:` refuses with the
+/// reason instead of guessing. `values:` takes
+/// `agg:Field`, or a bare `count` (counts rows of the first
+/// row field, as Excel's Count of a label field does).
+pub fn parse_pivot_spec(headers: &[String], text: &str) -> Result<PivotSpec, String> {
+    let field = |name: &str| -> Result<usize, String> {
+        let name = unquote(name);
+        let hits: Vec<usize> = headers
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| h.eq_ignore_ascii_case(name.trim()))
+            .map(|(i, _)| i)
+            .collect();
+        match hits.as_slice() {
+            [only] => Ok(*only),
+            [] => Err(format!(
+                "pivot field {name:?} is not a header (headers: {})",
+                headers.join(", ")
+            )),
+            _ => Err(format!(
+                "pivot field {name:?} matches {} headers; rename one first",
+                hits.len()
+            )),
+        }
+    };
+    let mut row_fields: Vec<usize> = Vec::new();
+    let mut col_field: Option<usize> = None;
+    let mut value: Option<(usize, PivotAgg)> = None;
+    let mut calculated: Option<CalculatedField> = None;
+    let mut filters: Vec<(usize, Vec<String>)> = Vec::new();
+    let mut sort = PivotSort::LabelAsc;
+    let mut top_n: Option<usize> = None;
+    let mut show_grand_total = true;
+    let mut percent_of_total = false;
+    let mut date_groups: Vec<(usize, DateGroup)> = Vec::new();
+    for token in pivot_tokens(text) {
+        let Some((key, rest)) = token.split_once(':') else {
+            return Err(format!(
+                "pivot spec token {token:?} is not key:value (rows:, cols:, values:, calc:, filter:, date:, sort:, top:, percent:, grand:)"
+            ));
+        };
+        match key.to_ascii_lowercase().as_str() {
+            "rows" | "row" => {
+                for name in split_commas(rest) {
+                    if !name.trim().is_empty() {
+                        row_fields.push(field(&name)?);
+                    }
+                }
+            }
+            "cols" | "col" | "columns" => {
+                if col_field.is_some() {
+                    return Err("pivot spec lists cols: twice".into());
+                }
+                col_field = Some(field(rest)?);
+            }
+            "values" | "value" => {
+                if value.is_some() || calculated.is_some() {
+                    return Err("pivot spec lists values:/calc: twice".into());
+                }
+                match rest.split_once(':') {
+                    Some((agg, name)) => {
+                        let agg = PivotAgg::parse(agg).ok_or_else(|| {
+                            format!("pivot aggregation {agg:?} is not sum/count/average/min/max/median/stddev/distinct/product")
+                        })?;
+                        value = Some((field(name)?, agg));
+                    }
+                    None => {
+                        let agg = PivotAgg::parse(rest).ok_or_else(|| {
+                            format!("pivot values {rest:?} needs agg:Field, e.g. values:sum:Sales")
+                        })?;
+                        if agg != PivotAgg::Count {
+                            return Err(format!(
+                                "pivot values {rest:?} needs a field, e.g. values:{rest}:Sales"
+                            ));
+                        }
+                        // Resolved after rows: is known (below).
+                        value = Some((usize::MAX, agg));
+                    }
+                }
+            }
+            "calc" => {
+                if value.is_some() || calculated.is_some() {
+                    return Err("pivot spec lists values:/calc: twice".into());
+                }
+                let Some((name, formula)) = rest.split_once('=') else {
+                    return Err("pivot calc: needs Name=[Field]-[Field] form".into());
+                };
+                if name.trim().is_empty() || formula.trim().is_empty() {
+                    return Err("pivot calc: needs a name and a formula".into());
+                }
+                calculated = Some(CalculatedField::new(
+                    unquote(name),
+                    formula.trim().to_string(),
+                ));
+            }
+            "filter" => {
+                let Some((name, labels)) = rest.split_once('=') else {
+                    return Err("pivot filter: needs Field=Label|Label form".into());
+                };
+                let allowed: Vec<String> = labels
+                    .split('|')
+                    .map(|l| unquote(l))
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                if allowed.is_empty() {
+                    return Err("pivot filter: needs at least one allowed label".into());
+                }
+                filters.push((field(name)?, allowed));
+            }
+            "date" => {
+                let Some((name, group)) = rest.split_once('=') else {
+                    return Err("pivot date: needs Field=year|quarter|month|week|day".into());
+                };
+                let group = DateGroup::parse(group)
+                    .ok_or_else(|| format!("pivot date group {group:?} is not year/quarter/month/week/day"))?;
+                date_groups.push((field(name)?, group));
+            }
+            "sort" => {
+                sort = match rest.to_ascii_lowercase().as_str() {
+                    "label" | "label-asc" | "asc" => PivotSort::LabelAsc,
+                    "value-desc" | "desc" => PivotSort::ValueDesc,
+                    "value-asc" => PivotSort::ValueAsc,
+                    other => {
+                        return Err(format!(
+                            "pivot sort {other:?} is not label/value-desc/value-asc"
+                        ))
+                    }
+                };
+            }
+            "top" => {
+                let n: usize = rest
+                    .parse()
+                    .map_err(|_| format!("pivot top {rest:?} is not a number"))?;
+                if n == 0 {
+                    return Err("pivot top must be at least 1".into());
+                }
+                top_n = Some(n);
+            }
+            "percent" => {
+                percent_of_total = match rest.to_ascii_lowercase().as_str() {
+                    "grand" | "total" | "on" => true,
+                    "none" | "off" => false,
+                    other => {
+                        return Err(format!("pivot percent {other:?} is not grand/none"))
+                    }
+                };
+            }
+            "grand" => {
+                show_grand_total = match rest.to_ascii_lowercase().as_str() {
+                    "on" | "yes" | "true" => true,
+                    "off" | "no" | "false" => false,
+                    other => return Err(format!("pivot grand {other:?} is not on/off")),
+                };
+            }
+            other => {
+                return Err(format!(
+                    "pivot spec key {other:?} is not rows/cols/values/calc/filter/date/sort/top/percent/grand"
+                ))
+            }
+        }
+    }
+    if row_fields.is_empty() {
+        return Err("pivot spec needs rows:Field[,Field...]".into());
+    }
+    let (value_field, agg) = match (value, &calculated) {
+        (Some((usize::MAX, agg)), _) => (row_fields[0], agg),
+        (Some(pair), _) => pair,
+        (None, Some(_)) => (row_fields[0], PivotAgg::Sum),
+        (None, None) => return Err("pivot spec needs values:agg:Field or calc:Name=formula".into()),
+    };
+    Ok(PivotSpec {
+        row_fields,
+        col_field,
+        value_field,
+        agg,
+        filters,
+        sort,
+        top_n,
+        show_grand_total,
+        percent_of_total,
+        date_groups,
+        calculated_value: calculated,
+    })
+}
+
+/// Headers of a sheet rectangle's header row (blank headers
+/// fall back to the column letters, as `pivot_from_sheet`).
+pub fn sheet_headers(sheet: &Sheet, header_row: u32, first_col: u32, last_col: u32) -> Vec<String> {
+    (first_col..=last_col)
+        .map(|col| {
+            let label = sheet.display(CellAddr::new(col, header_row));
+            if label.trim().is_empty() {
+                CellAddr::col_letters(col)
+            } else {
+                label
+            }
+        })
+        .collect()
+}
+
+/// Materialise a pivot table into a sheet at `origin`
+/// (Leap-25 builder GUI): bold header and grand-total row,
+/// numeric cells as numbers (percent-of-grand cells as
+/// fractions with Percent format), blank aggregates left
+/// blank. Refuses, writing nothing, when the target
+/// rectangle already holds stored content — the builder
+/// creates a fresh sheet, so this only fires on reuse.
+/// Returns the (rows, cols) written.
+pub fn write_pivot_to_sheet(
+    table: &PivotTable,
+    sheet: &mut Sheet,
+    origin: CellAddr,
+) -> Result<(u32, u32), String> {
+    use crate::sheet::{Cell, CellFormat, NumFmt};
+    let (rows, cols) = table.dimensions();
+    let (rows, cols) = (rows as u32, cols as u32);
+    for row in origin.row..origin.row + rows {
+        for col in origin.col..origin.col + cols {
+            if sheet
+                .cells
+                .get(&CellAddr::new(col, row))
+                .is_some_and(|c| !c.input.trim().is_empty())
+            {
+                return Err(format!(
+                    "pivot target {} is not empty; nothing written",
+                    CellAddr::new(col, row).name()
+                ));
+            }
+        }
+    }
+    let bold = CellFormat {
+        bold: true,
+        ..CellFormat::default()
+    };
+    let put = |sheet: &mut Sheet, col: u32, row: u32, input: String, format: CellFormat| {
+        if !input.is_empty() {
+            sheet.cells.insert(
+                CellAddr::new(origin.col + col, origin.row + row),
+                Cell { input, format },
+            );
+        }
+    };
+    for (c, head) in table.header_cells().iter().enumerate() {
+        // A header that looks like a formula/number must stay
+        // text: apostrophe-prefix is the sheet's text marker.
+        let input = if head.starts_with('=')
+            || head.parse::<f64>().is_ok()
+            || head.eq_ignore_ascii_case("true")
+            || head.eq_ignore_ascii_case("false")
+        {
+            format!("'{head}")
+        } else {
+            head.clone()
+        };
+        put(sheet, c as u32, 0, input, bold);
+    }
+    let value_cell = |table: &PivotTable, row: usize, col: usize| -> (String, CellFormat) {
+        match table.rows[row].cells.get(col).copied().flatten() {
+            Some(v) if table.percent_of_total => match table.percent_of_grand(row, col) {
+                Some(p) => (
+                    format_number(p),
+                    CellFormat {
+                        num_fmt: NumFmt::Percent,
+                        ..CellFormat::default()
+                    },
+                ),
+                None => (format_number(v), CellFormat::default()),
+            },
+            Some(v) => (format_number(v), CellFormat::default()),
+            None => (String::new(), CellFormat::default()),
+        }
+    };
+    for (r, row) in table.rows.iter().enumerate() {
+        let out_row = r as u32 + 1;
+        for (c, key) in row.key.iter().enumerate() {
+            let input = if key.starts_with('=') || key.parse::<f64>().is_ok() {
+                format!("'{key}")
+            } else {
+                key.clone()
+            };
+            put(sheet, c as u32, out_row, input, CellFormat::default());
+        }
+        let base = table.row_field_names.len() as u32;
+        for col in 0..table.col_count() {
+            let (input, format) = value_cell(table, r, col);
+            put(sheet, base + col as u32, out_row, input, format);
+        }
+        if !table.col_labels.is_empty() && table.show_grand_total {
+            if let Some(total) = row.total {
+                put(
+                    sheet,
+                    base + table.col_count() as u32,
+                    out_row,
+                    format_number(total),
+                    bold,
+                );
+            }
+        }
+    }
+    if table.show_grand_total {
+        let out_row = table.rows.len() as u32 + 1;
+        put(sheet, 0, out_row, "Grand Total".into(), bold);
+        let base = table.row_field_names.len() as u32;
+        if table.col_labels.is_empty() {
+            if let Some(grand) = table.grand_total {
+                put(sheet, base, out_row, format_number(grand), bold);
+            }
+        } else {
+            for (c, total) in table.col_totals.iter().enumerate() {
+                if let Some(total) = total {
+                    put(sheet, base + c as u32, out_row, format_number(*total), bold);
+                }
+            }
+            if let Some(grand) = table.grand_total {
+                put(
+                    sheet,
+                    base + table.col_count() as u32,
+                    out_row,
+                    format_number(grand),
+                    bold,
+                );
+            }
+        }
+    }
+    sheet.dirty = true;
+    sheet.recalc();
+    Ok((rows, cols))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2050,5 +2525,99 @@ mod tests {
         ));
         let table = build_pivot(&dated_headers(), &rows2, &spec).unwrap();
         assert_eq!(table.rows[0].cells[0], Some(11.0));
+    }
+
+    #[test]
+    fn builder_spec_parses_and_refuses() {
+        let spec = parse_pivot_spec(
+            &headers(),
+            "rows:Region,Product cols:Quarter values:sum:Sales filter:Quarter=Q1|Q2 sort:value-desc top:5 percent:grand",
+        )
+        .unwrap();
+        assert_eq!(spec.row_fields, vec![0, 1]);
+        assert_eq!(spec.col_field, Some(2));
+        assert_eq!(spec.value_field, 3);
+        assert_eq!(spec.agg, PivotAgg::Sum);
+        assert_eq!(
+            spec.filters,
+            vec![(2, vec!["Q1".to_string(), "Q2".to_string()])]
+        );
+        assert_eq!(spec.sort, PivotSort::ValueDesc);
+        assert_eq!(spec.top_n, Some(5));
+        assert!(spec.percent_of_total);
+        // Case-insensitive, bare count, calc, date grouping.
+        let spec = parse_pivot_spec(&headers(), "rows:region values:count").unwrap();
+        assert_eq!(spec.agg, PivotAgg::Count);
+        assert_eq!(spec.value_field, 0);
+        let dated = vec![
+            "Order Date".to_string(),
+            "Revenue".to_string(),
+            "Cost".to_string(),
+        ];
+        let spec = parse_pivot_spec(
+            &dated,
+            "rows:\"Order Date\" date:\"Order Date\"=month calc:Margin=[Revenue] - [Cost]",
+        )
+        .unwrap();
+        assert_eq!(spec.date_groups, vec![(0, DateGroup::Month)]);
+        assert_eq!(spec.calculated_value.as_ref().unwrap().name, "Margin");
+        assert_eq!(
+            spec.calculated_value.as_ref().unwrap().formula,
+            "[Revenue] - [Cost]"
+        );
+        for bad in [
+            "values:sum:Sales",
+            "rows:Region",
+            "rows:Nope values:sum:Sales",
+            "rows:Region values:sum:Nope",
+            "rows:Region values:medianish:Sales",
+            "rows:Region values:sum:Sales bogus:1",
+            "rows:Region values:sum:Sales top:0",
+            "rows:Region calc:Margin",
+            "rows:Region filter:Quarter",
+            "Region values:sum:Sales",
+        ] {
+            assert!(parse_pivot_spec(&headers(), bad).is_err(), "{bad}");
+        }
+        let dup = vec!["A".to_string(), "a".to_string(), "V".to_string()];
+        assert!(parse_pivot_spec(&dup, "rows:A values:sum:V").is_err());
+    }
+
+    #[test]
+    fn show_as_and_running_totals() {
+        let mut spec = PivotSpec::new(vec![0], 3, PivotAgg::Sum);
+        spec.col_field = Some(2);
+        let table = build_pivot(&headers(), &sample(), &spec).unwrap();
+        // East: Q1 150, Q2 300, total 450; grand 750.
+        assert_eq!(table.percent_of_row(0, 0), Some(150.0 / 450.0));
+        assert_eq!(table.percent_of_col(0, 0), Some(150.0 / 350.0));
+        assert_eq!(table.percent_of_grand(0, 1), Some(300.0 / 750.0));
+        assert_eq!(table.running_totals(0), vec![Some(150.0), Some(350.0)]);
+        assert_eq!(table.dimensions(), (4, 4));
+    }
+
+    #[test]
+    fn materialise_writes_numbers_bold_and_refuses_overwrite() {
+        let spec =
+            parse_pivot_spec(&headers(), "rows:Region cols:Quarter values:sum:Sales").unwrap();
+        let table = build_pivot(&headers(), &sample(), &spec).unwrap();
+        let mut sheet = Sheet::new("Pivot");
+        let (rows, cols) = write_pivot_to_sheet(&table, &mut sheet, CellAddr::new(0, 0)).unwrap();
+        assert_eq!((rows, cols), (4, 4));
+        assert_eq!(sheet.display(CellAddr::new(0, 0)), "Region");
+        assert!(sheet.format(CellAddr::new(0, 0)).bold);
+        assert_eq!(sheet.value(CellAddr::new(1, 1)), CellValue::Number(150.0));
+        assert_eq!(sheet.value(CellAddr::new(3, 1)), CellValue::Number(450.0));
+        assert_eq!(sheet.display(CellAddr::new(0, 3)), "Grand Total");
+        assert_eq!(sheet.value(CellAddr::new(3, 3)), CellValue::Number(750.0));
+        // Second write over the same rectangle refuses whole.
+        assert!(write_pivot_to_sheet(&table, &mut sheet, CellAddr::new(0, 0)).is_err());
+        // Percent-of-grand materialises as fraction + format.
+        let spec =
+            parse_pivot_spec(&headers(), "rows:Region values:sum:Sales percent:grand").unwrap();
+        let table = build_pivot(&headers(), &sample(), &spec).unwrap();
+        let mut sheet = Sheet::new("Pivot");
+        write_pivot_to_sheet(&table, &mut sheet, CellAddr::new(0, 0)).unwrap();
+        assert_eq!(sheet.display(CellAddr::new(1, 1)), "60.0%");
     }
 }

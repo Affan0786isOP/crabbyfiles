@@ -14,6 +14,7 @@
 use crate::compare::{compare_documents, plan_merge, MergePolicy};
 use crate::history::{decode_entries, plan_history, recovery_candidate, HistoryPolicy};
 use crate::lint::{lint_all, LintPolicy};
+use crate::pivot::{parse_pivot_spec, pivot_from_sheet, sheet_headers};
 use crate::sheet::{recalc_workbook, CellAddr, Sheet};
 use crate::slides::{Deck, Layout};
 use crate::writer::{Document, Paragraph};
@@ -33,15 +34,25 @@ pub enum OfficeAction {
     /// Title, word/block counts and headings of the document.
     WriterSummary,
     /// Case-insensitive find: match count + block indexes.
-    WriterFind { needle: String },
+    WriterFind {
+        needle: String,
+    },
     /// Append a paragraph (write).
-    WriterAppendParagraph { text: String },
+    WriterAppendParagraph {
+        text: String,
+    },
     /// Replace all occurrences (write); returns the count.
-    WriterReplaceAll { needle: String, replacement: String },
+    WriterReplaceAll {
+        needle: String,
+        replacement: String,
+    },
     /// Sheet names, used ranges and the active sheet name.
     SheetsSummary,
     /// Input + displayed value of one cell, e.g. `B2`.
-    SheetGetCell { sheet: usize, addr: String },
+    SheetGetCell {
+        sheet: usize,
+        addr: String,
+    },
     /// Set one cell's input (value or `=formula`) (write).
     SheetSetCell {
         sheet: usize,
@@ -51,19 +62,32 @@ pub enum OfficeAction {
     /// Deck title, slide count and slide titles.
     SlidesSummary,
     /// Speaker notes of one slide (read).
-    SlideNotes { slide: usize },
+    SlideNotes {
+        slide: usize,
+    },
     /// Append a Title+Content slide (write).
-    SlideAdd { title: String, body: String },
+    SlideAdd {
+        title: String,
+        body: String,
+    },
     /// Set speaker notes of one slide (write).
-    SlideSetNotes { slide: usize, notes: String },
+    SlideSetNotes {
+        slide: usize,
+        notes: String,
+    },
     /// Document-history dry run over encoded history entries
     /// (see `history::encode_entries`): keep/prune summary plus
     /// any crash-recovery candidate. Read-only; deletes nothing.
-    HistoryPlan { entries_text: String, now_unix: u64 },
+    HistoryPlan {
+        entries_text: String,
+        now_unix: u64,
+    },
     /// Leap-13 compare: current Writer document against a
     /// supplied plain-text draft (one paragraph per line).
     /// Read-only; mutates neither side.
-    WriterComparePlan { other_text: String },
+    WriterComparePlan {
+        other_text: String,
+    },
     /// Leap-13 three-way merge plan: current document is
     /// "ours", against supplied base and theirs plain text.
     /// Read-only plan; conflicts are reported, never applied.
@@ -74,6 +98,16 @@ pub enum OfficeAction {
     /// Leap-14 document lint: heading structure, placeholders,
     /// tables, sheet names/formula errors and slide density
     /// across all three models. Read-only; fixes nothing.
+    /// Leap-25 pivot builder (read-only): build a pivot over
+    /// a sheet rectangle from a builder spec
+    /// (`rows:Region values:sum:Sales`) and return its
+    /// summary + CSV. Materialising into a new sheet stays a
+    /// host/GUI action; this mutates nothing.
+    SheetPivot {
+        sheet: usize,
+        range: String,
+        spec: String,
+    },
     LintPlan,
 }
 
@@ -105,6 +139,7 @@ impl OfficeAction {
             Self::HistoryPlan { .. } => "history.plan",
             Self::WriterComparePlan { .. } => "writer.compare_plan",
             Self::WriterMergePlan { .. } => "writer.merge_plan",
+            Self::SheetPivot { .. } => "sheets.pivot",
             Self::LintPlan => "lint.plan",
         }
     }
@@ -278,11 +313,14 @@ impl OfficeAgent {
                     .ok_or_else(|| format!("no sheet {sheet}"))?;
                 let addr = CellAddr::parse(addr).ok_or_else(|| format!("bad cell {addr:?}"))?;
                 Ok(format!(
-                    "{}!{} input={:?} value={}",
+                    "{}!{} input={:?} value={}{}",
                     sh.name,
                     addr.name(),
                     sh.input(addr),
-                    sh.display(addr)
+                    sh.display(addr),
+                    sh.spill_at(addr)
+                        .map(|sp| format!(" ({})", sp.summary()))
+                        .unwrap_or_default()
                 ))
             }
             OfficeAction::SheetSetCell { sheet, addr, input } => {
@@ -377,6 +415,34 @@ impl OfficeAgent {
                 let theirs = Document::from_plain_text("theirs", theirs_text);
                 let plan = plan_merge(&base, models.doc, &theirs, MergePolicy::Manual)?;
                 Ok(format!("merge plan only (manual): {}", plan.summary()))
+            }
+            OfficeAction::SheetPivot { sheet, range, spec } => {
+                bounded(spec)?;
+                bounded(range)?;
+                let sh = models
+                    .sheets
+                    .get(*sheet)
+                    .ok_or_else(|| format!("no sheet {sheet}"))?;
+                let (lo_text, hi_text) = range
+                    .split_once(':')
+                    .ok_or_else(|| format!("pivot range {range:?} needs A1:D6 form"))?;
+                let lo = CellAddr::parse(lo_text.trim())
+                    .ok_or_else(|| format!("bad pivot range start {lo_text:?}"))?;
+                let hi = CellAddr::parse(hi_text.trim())
+                    .ok_or_else(|| format!("bad pivot range end {hi_text:?}"))?;
+                if hi.row <= lo.row || hi.col < lo.col {
+                    return Err("pivot range needs a header row plus data rows".into());
+                }
+                let headers = sheet_headers(sh, lo.row, lo.col, hi.col);
+                let parsed = parse_pivot_spec(&headers, spec)?;
+                let table = pivot_from_sheet(sh, lo.row, lo.col, hi.col, hi.row, &parsed)
+                    .map_err(|e| e.to_string())?;
+                let mut csv = table.to_csv();
+                if csv.chars().count() > 4_000 {
+                    csv = csv.chars().take(4_000).collect();
+                    csv.push_str("... (truncated)");
+                }
+                Ok(format!("pivot read-only: {}\n{csv}", table.summary()))
             }
             OfficeAction::LintPlan => {
                 let report = lint_all(
@@ -555,5 +621,60 @@ mod tests {
             .audit_log()
             .iter()
             .all(|e| e.chars().count() <= MAX_AUDIT_ENTRY_CHARS));
+    }
+
+    #[test]
+    fn sheet_pivot_read_only_and_spill_get_cell() {
+        let mut doc = Document::default();
+        let mut sheets = vec![Sheet::new("Data")];
+        for (addr, input) in [
+            ("A1", "Region"),
+            ("B1", "Sales"),
+            ("A2", "East"),
+            ("B2", "100"),
+            ("A3", "West"),
+            ("B3", "50"),
+            ("A4", "East"),
+            ("B4", "25"),
+            ("D1", "=SORT(B2:B4)"),
+        ] {
+            sheets[0].set(CellAddr::parse(addr).unwrap(), input);
+        }
+        let mut deck = Deck::default();
+        let mut agent = OfficeAgent::new();
+        let out = agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                OfficeAction::SheetPivot {
+                    sheet: 0,
+                    range: "A1:B4".into(),
+                    spec: "rows:Region values:sum:Sales".into(),
+                },
+            )
+            .unwrap();
+        assert!(out.contains("East,125"), "{out}");
+        assert!(agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                OfficeAction::SheetPivot {
+                    sheet: 0,
+                    range: "A1:B4".into(),
+                    spec: "rows:Nope values:sum:Sales".into(),
+                },
+            )
+            .is_err());
+        let ghost = agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                OfficeAction::SheetGetCell {
+                    sheet: 0,
+                    addr: "D2".into(),
+                },
+            )
+            .unwrap();
+        assert!(
+            ghost.contains("value=50") && ghost.contains("spills"),
+            "{ghost}"
+        );
     }
 }
