@@ -845,6 +845,8 @@ pub fn walk_capabilities<C: ConfigSpace>(
     let mut count = 0usize;
     let mut seen = [0u64; 4]; // cap starts, 4-aligned: 64 slots
     let mut claimed = [0u64; 4]; // bytes claimed by known-length caps
+    let mut seen_msi = false;
+    let mut seen_msix = false;
     let mut offset = cap_ptr;
     let mut incomplete = false;
     while offset >= 0x40 {
@@ -868,6 +870,25 @@ pub fn walk_capabilities<C: ConfigSpace>(
             incomplete = true; // absent / reserved id mid-list
             break;
         }
+        // A function has at most one MSI and one MSI-X
+        // capability, and their control encodings must be
+        // legal: a duplicate or a reserved encoding makes the
+        // inventory ambiguous, not a longer clean list. A
+        // vendor cap must at least cover its own header
+        // (id/next/length) for its extent to mean anything.
+        let ctrl = (header >> 16) as u16;
+        let bogus = match id {
+            cap_id::MSI => seen_msi || decode_msi_control(ctrl).is_none(),
+            cap_id::MSI_X => seen_msix || ctrl & 0x3800 != 0,
+            cap_id::VENDOR_SPECIFIC => ((header >> 16) & 0xFF) < 3,
+            _ => false,
+        };
+        if bogus {
+            incomplete = true;
+            break;
+        }
+        seen_msi |= id == cap_id::MSI;
+        seen_msix |= id == cap_id::MSI_X;
         // Claim the structure's bytes when its length is known:
         // vendor caps carry a length byte; MSI/MSI-X lengths
         // follow from their control registers.
@@ -1285,7 +1306,16 @@ pub fn decode_msi_control(ctrl: u16) -> Option<MsiCap> {
 /// two, 1..=32, not exceeding the capable count), preserving
 /// the capable/64-bit/masking bits from the decoded cap.
 pub fn msi_control_value(cap: &MsiCap, vectors: u8, enable: bool) -> Option<u16> {
-    if !vectors.is_power_of_two() || vectors > cap.multiple_message_capable {
+    // A hand-built cap must satisfy the same encoding rules
+    // decode_msi_control enforces, or the value produced here
+    // would program a reserved MMC/MME encoding.
+    let legal = |n: u8| n.is_power_of_two() && n <= 32;
+    if !legal(cap.multiple_message_capable)
+        || !legal(cap.multiple_message_enable)
+        || cap.multiple_message_enable > cap.multiple_message_capable
+        || !vectors.is_power_of_two()
+        || vectors > cap.multiple_message_capable
+    {
         return None;
     }
     let mme = vectors.trailing_zeros() as u16;
@@ -1356,6 +1386,16 @@ impl MsiXCap {
     /// must not overlap each other when they share a BAR.
     /// `bars` is the device's BAR array (index = BIR).
     pub fn windows_valid(&self, bars: &[Option<BarInfo>; 6], bar_count: u8) -> bool {
+        // Hand-built caps: table size is 1..=2048 entries and
+        // both windows are qword-aligned (the BIR occupies the
+        // offset's low three bits in the capability encoding).
+        if self.table_size == 0
+            || self.table_size > 2048
+            || self.table_offset % 8 != 0
+            || self.pba_offset % 8 != 0
+        {
+            return false;
+        }
         let table_bar = match bars.get(self.table_bir as usize).copied().flatten() {
             Some(b) => b,
             None => return false,
@@ -1413,10 +1453,18 @@ pub fn decode_msix_entry(dwords: &[u32]) -> Option<MsiXEntry> {
     if dwords[3] & !1 != 0 {
         return None;
     }
+    let address = (dwords[0] as u64) | ((dwords[1] as u64) << 32);
+    let masked = dwords[3] & 1 != 0;
+    // An unmasked entry naming address 0 is armed to deliver
+    // nowhere (or wherever address 0 decodes); only a masked
+    // placeholder may carry it.
+    if !masked && address == 0 {
+        return None;
+    }
     Some(MsiXEntry {
-        address: (dwords[0] as u64) | ((dwords[1] as u64) << 32),
+        address,
         data: dwords[2],
-        masked: dwords[3] & 1 != 0,
+        masked,
     })
 }
 
@@ -1548,7 +1596,7 @@ mod enum_tests {
                 (0x34, 0x40),
                 (0x3C, 0x0000_010B), // pin 1, line 11
                 (0x40, 0x0000_5011), // MSI-X, next 0x50
-                (0x50, 0x0000_0009), // vendor, next 0
+                (0x50, 0x0004_0009), // vendor len 4, next 0
             ],
         );
         // Virtio-net transitional 00:03.0 multi-function, func 1 is
@@ -1636,7 +1684,7 @@ mod enum_tests {
         assert_eq!(caps[0].id, cap_id::MSI_X);
         assert_eq!(caps[1].id, cap_id::VENDOR_SPECIFIC);
         // Make a cycle: vendor cap points back to 0x40.
-        cfg.write32(addr, 0x50, 0x0000_4009);
+        cfg.write32(addr, 0x50, 0x0004_4009);
         let (n, incomplete) = walk_capabilities(&mut cfg, addr, 0x40, &mut caps);
         assert_eq!((n, incomplete), (2, true)); // cycle: terminates, flagged
     }
@@ -2243,5 +2291,121 @@ mod enum_audit_tests {
         let (n, incomplete) =
             walk_capabilities(&mut cfg, PciAddress::new(0, 0, 0, 0), 0x40, &mut one);
         assert_eq!((n, incomplete), (1, true));
+    }
+}
+
+#[cfg(test)]
+mod proof_kc_tests {
+    use super::*;
+
+    struct Cfg([u32; 64]);
+    impl ConfigSpace for Cfg {
+        fn read32(&mut self, _addr: PciAddress, offset: u16) -> u32 {
+            self.0[(offset / 4) as usize & 0x3F]
+        }
+        fn write32(&mut self, _addr: PciAddress, _offset: u16, _value: u32) {}
+    }
+
+    #[test]
+    fn hand_built_msi_caps_cannot_encode_reserved_control() {
+        for capable in [0u8, 3, 64, 255] {
+            let cap = MsiCap {
+                enabled: false,
+                multiple_message_capable: capable,
+                multiple_message_enable: 1,
+                addr_64_capable: false,
+                per_vector_masking: false,
+            };
+            assert_eq!(msi_control_value(&cap, 1, true), None, "capable {capable}");
+        }
+        // Enable count the cap claims must itself be legal.
+        let cap = MsiCap {
+            enabled: false,
+            multiple_message_capable: 4,
+            multiple_message_enable: 8,
+            addr_64_capable: false,
+            per_vector_masking: false,
+        };
+        assert_eq!(msi_control_value(&cap, 1, true), None);
+    }
+
+    #[test]
+    fn hand_built_msix_windows_and_entry_strictness() {
+        let mut bars = [None; 6];
+        bars[2] = Some(BarInfo {
+            kind: BarKind::Memory64,
+            base: 0xFEB0_0000,
+            size: 0x4000,
+            prefetchable: false,
+        });
+        let base = MsiXCap {
+            enabled: false,
+            function_mask: false,
+            table_size: 8,
+            table_bir: 2,
+            table_offset: 0x3000,
+            pba_bir: 2,
+            pba_offset: 0x2000,
+        };
+        assert!(base.windows_valid(&bars, 6));
+        for bad in [
+            MsiXCap {
+                table_size: 0,
+                ..base
+            },
+            MsiXCap {
+                table_size: 2049,
+                ..base
+            },
+            MsiXCap {
+                table_offset: 0x3004,
+                ..base
+            }, // not qword aligned
+            MsiXCap {
+                pba_offset: 0x2004,
+                ..base
+            },
+        ] {
+            assert!(!bad.windows_valid(&bars, 6), "{bad:?}");
+        }
+        // An unmasked entry naming address 0 would deliver to
+        // nowhere/the wrong place; masked placeholder is fine.
+        assert_eq!(decode_msix_entry(&[0, 0, 0x40, 0]), None);
+        assert!(decode_msix_entry(&[0, 0, 0x40, 1]).is_some());
+    }
+
+    #[test]
+    fn capability_walk_flags_duplicate_and_bogus_msi() {
+        let addr = PciAddress::new(0, 0, 0, 0);
+        let mut caps = [Capability { id: 0, offset: 0 }; 8];
+        // Two MSI caps: a function has at most one; the second
+        // makes the list ambiguous, never a clean inventory.
+        let mut d = [0u32; 64];
+        d[0x40 / 4] = 0x0000_5005; // MSI ctrl 0, next 0x50
+        d[0x50 / 4] = 0x0000_0005; // MSI again
+        let (_, incomplete) = walk_capabilities(&mut Cfg(d), addr, 0x40, &mut caps);
+        assert!(incomplete, "duplicate MSI");
+        // MSI with reserved MMC encoding counted as present.
+        let mut d = [0u32; 64];
+        d[0x40 / 4] = (6u32 << 17) | 0x05; // ctrl MMC=6 reserved
+        let (_, incomplete) = walk_capabilities(&mut Cfg(d), addr, 0x40, &mut caps);
+        assert!(incomplete, "bogus MSI control");
+        // Two MSI-X caps likewise; MSI-X reserved ctrl bits too.
+        let mut d = [0u32; 64];
+        d[0x40 / 4] = 0x0000_5011;
+        d[0x50 / 4] = 0x0000_0011;
+        let (_, incomplete) = walk_capabilities(&mut Cfg(d), addr, 0x40, &mut caps);
+        assert!(incomplete, "duplicate MSI-X");
+        let mut d = [0u32; 64];
+        d[0x40 / 4] = (1u32 << 27) | 0x11; // ctrl reserved bit 11
+        let (_, incomplete) = walk_capabilities(&mut Cfg(d), addr, 0x40, &mut caps);
+        assert!(incomplete, "bogus MSI-X control");
+        // Vendor cap claiming length 0: next pointer would land
+        // inside a structure of unknown extent.
+        let mut d = [0u32; 64];
+        d[0x40 / 4] = 0x0000_5009; // vendor len 0, next 0x50
+        d[0x50 / 4] = 0x0000_0011;
+        let (_, incomplete) = walk_capabilities(&mut Cfg(d), addr, 0x40, &mut caps);
+        assert!(incomplete, "vendor cap length 0");
     }
 }

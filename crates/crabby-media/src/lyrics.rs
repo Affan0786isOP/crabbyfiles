@@ -347,6 +347,13 @@ fn id3_lyrics(head: &[u8]) -> Option<Lyrics> {
         return None;
     }
     let version = head[3];
+    if version < 3 {
+        // ID3v2.2 frames use 6-byte headers and 3-char ids
+        // (ULT/SLT); parsing them with the v2.3+ layout
+        // invents frames from payload bytes. Not extracted
+        // rather than extracted wrong.
+        return None;
+    }
     let tag_size = ((head[6] as usize & 0x7f) << 21)
         | ((head[7] as usize & 0x7f) << 14)
         | ((head[8] as usize & 0x7f) << 7)
@@ -467,10 +474,10 @@ fn flac_lyrics(head: &[u8]) -> Option<Lyrics> {
             let count =
                 u32::from_le_bytes(body.get(pos..pos + 4)?.try_into().ok()?) as usize;
             pos += 4;
-            if count > 4096 {
-                return None;
-            }
-            for _ in 0..count {
+            // The count cap bounds scanning; an entry that
+            // is actually present early still counts even
+            // when the claimed count is a flood.
+            for _ in 0..count.min(4096) {
                 let entry = take(body, &mut pos)?;
                 let entry = String::from_utf8_lossy(entry);
                 if let Some((key, value)) = entry.split_once('=') {
@@ -610,6 +617,35 @@ mod tests {
         assert!(lyrics.is_synced());
         assert_eq!(lyrics.lines[0].text, "la la");
         assert_eq!(lyrics.lines[0].at_secs, Some(0.5));
+    }
+
+    #[test]
+    fn proof_embedded_lyrics_hostile_containers() {
+        // ID3v2.2 uses 6-byte frame headers; parsing it with
+        // the v2.3+ 10-byte layout invents frames. Refuse
+        // honestly instead of extracting garbage.
+        let mut uslt = vec![3u8];
+        uslt.extend_from_slice(b"eng\0");
+        uslt.extend_from_slice(b"should not extract");
+        let mut head = id3_with_frames(&[(b"USLT", &uslt)]);
+        head[3] = 2; // claim v2.2
+        assert!(embedded_from_bytes(&head).is_none());
+        // FLAC comment claiming a huge entry count still
+        // yields a LYRICS entry that is actually present
+        // early; the count cap bounds scanning, not validity.
+        let mut comment = Vec::new();
+        comment.extend_from_slice(&0u32.to_le_bytes());
+        comment.extend_from_slice(&5000u32.to_le_bytes());
+        let lyr = b"LYRICS=early line";
+        comment.extend_from_slice(&(lyr.len() as u32).to_le_bytes());
+        comment.extend_from_slice(lyr);
+        let mut head = b"fLaC".to_vec();
+        head.push(0x84);
+        let len = comment.len();
+        head.extend_from_slice(&[(len >> 16) as u8, (len >> 8) as u8, len as u8]);
+        head.extend_from_slice(&comment);
+        let lyrics = embedded_from_bytes(&head).expect("early LYRICS entry");
+        assert_eq!(lyrics.lines[0].text, "early line");
     }
 
     #[test]
