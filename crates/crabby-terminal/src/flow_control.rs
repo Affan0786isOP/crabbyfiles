@@ -368,6 +368,10 @@ pub fn plan_frames(events: &[OutputEvent], config: PacingConfig) -> PacingPlan {
         if events == 0 {
             return;
         }
+        // A frame can never predate its oldest byte: an overdue
+        // tick deadline (last frame long before this output
+        // arrived) floors at pending_since.
+        let at_ms = since.map(|s| at_ms.max(s)).unwrap_or(at_ms);
         let latency = since.map(|s| at_ms.saturating_sub(s)).unwrap_or(0);
         plan.worst_latency_ms = plan.worst_latency_ms.max(latency);
         if reason == FlushReason::ImmediateEcho {
@@ -397,6 +401,11 @@ pub fn plan_frames(events: &[OutputEvent], config: PacingConfig) -> PacingPlan {
                 .map(|t| t.saturating_add(config.frame_interval_ms))
                 .unwrap_or(since.saturating_add(config.frame_interval_ms));
             if !in_sync && tick_deadline <= now && tick_deadline <= latency_deadline {
+                // Floor at pending_since: if the last frame was
+                // long before this output arrived, the nominal
+                // tick is already past when the bytes land, and
+                // the frame must not predate them.
+                let tick_deadline = tick_deadline.max(since);
                 flush(
                     &mut plan,
                     tick_deadline,
@@ -765,6 +774,38 @@ mod tests {
         let chunk = bp.chunk_bytes;
         bp.on_clean_drain();
         assert!(bp.chunk_bytes > chunk);
+    }
+
+    #[test]
+    fn frame_never_predates_its_bytes() {
+        // Regression (Glint #687.8): after an idle gap the tick
+        // deadline (last frame + interval) lies before the new
+        // output arrived; flushing there emitted a frame dated
+        // before its own bytes.
+        let events = [
+            OutputEvent {
+                at_ms: 0,
+                bytes: 1,
+                kind: EventKind::Bell,
+            },
+            OutputEvent::output(1000, 100),
+            OutputEvent::output(1001, 100),
+        ];
+        let plan = plan_frames(&events, PacingConfig::default());
+        assert_eq!(plan.frames[0].at_ms, 0);
+        assert!(
+            plan.frames[1..].iter().all(|f| f.at_ms >= 1000),
+            "frames: {:?}",
+            plan.frames
+        );
+        assert_eq!(plan.frames[1].at_ms, 1000);
+        assert_eq!(plan.frames[1].max_latency_ms, 0);
+        // Frame times are monotonic and cover all bytes.
+        assert!(plan.frames.windows(2).all(|w| w[0].at_ms <= w[1].at_ms));
+        assert_eq!(
+            plan.frames.iter().map(|f| f.bytes).sum::<usize>(),
+            plan.total_bytes
+        );
     }
 
     #[test]

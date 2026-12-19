@@ -302,8 +302,15 @@ impl BidiReport {
         self.findings.iter().map(|f| f.kind.severity()).max()
     }
     /// True when nothing above Info was found: safe to display
-    /// as-is in a label (mixed-direction prose included).
+    /// as-is in a label (mixed-direction prose included). A
+    /// truncated report is never display-safe: the unexamined
+    /// tail may hold exactly the override the prefix lacked,
+    /// so "no findings in the part we looked at" must not read
+    /// as "safe".
     pub fn is_display_safe(&self) -> bool {
+        if self.truncated {
+            return false;
+        }
         self.worst_severity()
             .map(|s| s == Severity::Info)
             .unwrap_or(true)
@@ -578,24 +585,40 @@ pub fn visual_order(text: &str, base: BaseDirection) -> String {
             _ => None,
         }
     };
-    let mut levels: Vec<u8> = chars
-        .iter()
-        .map(|c| strong_level(bidi_class(*c)).unwrap_or(base_level))
-        .collect();
-    // Neutrals between equal levels adopt that level.
-    for i in 0..chars.len() {
-        if strong_level(bidi_class(chars[i])).is_none() {
-            let before = (0..i)
-                .rev()
-                .find_map(|j| strong_level(bidi_class(chars[j])));
-            let after = (i + 1..chars.len()).find_map(|j| strong_level(bidi_class(chars[j])));
-            if let (Some(b), Some(a)) = (before, after) {
-                if b == a {
-                    levels[i] = b;
-                }
-            }
+    // Strong level per character, computed once. Neutrals
+    // adopt the surrounding level when both sides agree; the
+    // nearest strong level on each side is precomputed in two
+    // linear passes. (Rescanning both directions per neutral
+    // is quadratic: a long run of spaces between strong text
+    // took seconds at 20k chars and minutes at the cap.)
+    let strong: Vec<Option<u8>> = chars.iter().map(|c| strong_level(bidi_class(*c))).collect();
+    let mut prev_strong: Vec<Option<u8>> = Vec::with_capacity(chars.len());
+    let mut seen: Option<u8> = None;
+    for level in &strong {
+        prev_strong.push(seen);
+        if level.is_some() {
+            seen = *level;
         }
     }
+    let mut next_strong: Vec<Option<u8>> = vec![None; chars.len()];
+    seen = None;
+    for i in (0..chars.len()).rev() {
+        next_strong[i] = seen;
+        if strong[i].is_some() {
+            seen = strong[i];
+        }
+    }
+    let levels: Vec<u8> = strong
+        .iter()
+        .enumerate()
+        .map(|(i, level)| match level {
+            Some(l) => *l,
+            None => match (prev_strong[i], next_strong[i]) {
+                (Some(b), Some(a)) if b == a => b,
+                _ => base_level,
+            },
+        })
+        .collect();
     let mut order: Vec<usize> = (0..chars.len()).collect();
     let max_level = levels.iter().copied().max().unwrap_or(0);
     let min_odd = levels.iter().copied().filter(|l| l % 2 == 1).min();
@@ -655,15 +678,19 @@ pub fn sanitize(text: &str, policy: SanitizePolicy) -> String {
 }
 
 /// Wrap untrusted text in FSI…PDI so its directionality cannot
-/// reorder surrounding UI text. Existing overrides inside are
-/// stripped first (an isolate does not neutralise an override
-/// within it).
+/// reorder surrounding UI text. *All* explicit controls inside
+/// are stripped first: an override is not neutralised by an
+/// isolate around it, and an inner PDI would close our isolate
+/// early and let the remainder escape into surrounding text
+/// (likewise an inner isolate/embedding opener would leave the
+/// closing PDI mismatched). The result therefore contains
+/// exactly the two controls we added.
 pub fn wrap_isolate(text: &str) -> String {
     let inner = sanitize(
         text,
         SanitizePolicy {
             strip_overrides: true,
-            strip_all_explicit: false,
+            strip_all_explicit: true,
             strip_invisibles: false,
         },
     );
@@ -827,6 +854,57 @@ mod tests {
         let r = analyze(&long);
         assert!(r.truncated);
         assert_eq!(r.chars, MAX_ANALYZE_CHARS);
+    }
+
+    #[test]
+    fn wrap_isolate_strips_inner_pdi_and_all_explicit() {
+        // Regression (Glint #687.2): an inner PDI must not close
+        // the isolate early and let the tail escape.
+        let wrapped = wrap_isolate("abc\u{2069}evil\u{202E}fdp");
+        assert_eq!(wrapped, "\u{2068}abcevilfdp\u{2069}");
+        assert_eq!(wrapped.matches('\u{2069}').count(), 1);
+        assert!(analyze(&wrapped).is_display_safe());
+        // Inner isolate/embedding openers and PDF go too.
+        let wrapped = wrap_isolate("a\u{2066}b\u{202A}c\u{202C}d\u{2067}e");
+        assert_eq!(wrapped, "\u{2068}abcde\u{2069}");
+        assert!(analyze(&wrapped).is_display_safe());
+    }
+
+    #[test]
+    fn truncated_analysis_is_not_display_safe() {
+        // Regression (Glint #687.4): an override just past the
+        // analysis cap must not report safe.
+        let mut text = "a".repeat(MAX_ANALYZE_CHARS);
+        text.push('\u{202E}');
+        let r = analyze(&text);
+        assert!(r.truncated);
+        assert!(!r.is_display_safe());
+        // Even a benign-looking truncated prefix is unjudged.
+        let r = analyze(&"a".repeat(MAX_ANALYZE_CHARS + 1));
+        assert!(r.truncated && !r.is_display_safe());
+    }
+
+    #[test]
+    fn visual_order_long_neutral_run_is_linear_and_correct() {
+        // Regression (Glint #687.3): neutrals between equal
+        // strong levels adopt that level; a 50k-space run inside
+        // an RTL run must stay inside the reversal, and must
+        // not take quadratic time (this test completing is the
+        // timing evidence).
+        let spaces = " ".repeat(50_000);
+        let text = format!("א{spaces}ב");
+        let out = visual_order(&text, BaseDirection::Ltr);
+        assert_eq!(out.chars().count(), 50_002);
+        assert!(out.starts_with('ב') && out.ends_with('א'));
+        // Neutrals between differing levels take the base level.
+        assert_eq!(
+            visual_order("abc אבג def", BaseDirection::Ltr),
+            "abc גבא def"
+        );
+        assert_eq!(
+            visual_order(&" ".repeat(50_000), BaseDirection::Ltr).len(),
+            50_000
+        );
     }
 
     #[test]
