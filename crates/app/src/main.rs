@@ -147,6 +147,7 @@ mod shell_integration;
 mod speedtest;
 mod terminal;
 mod trash_ui;
+mod volumes_ui;
 mod update_ui;
 mod views;
 mod watch_ui;
@@ -166,6 +167,7 @@ use settings::{AppSettings, SettingsDlg};
 use speedtest::SpeedDlg;
 use terminal::TerminalPane;
 use trash_ui::TrashDlg;
+use volumes_ui::VolumesDlg;
 use views::Column;
 
 /// Case-insensitive substring match for folder search. `query` is
@@ -865,6 +867,7 @@ struct App {
     /// user's association store sidecar.
     open_with_dlg: Option<OpenWithDlg>,
     trash_dlg: Option<TrashDlg>,
+    volumes_dlg: Option<VolumesDlg>,
     associations: crabby_core::AssociationStore,
     associations_path: PathBuf,
     file_tools: Option<explorer_depth::FileToolsDlg>,
@@ -1071,6 +1074,7 @@ impl App {
             tag_dlg: None,
             open_with_dlg: None,
             trash_dlg: None,
+            volumes_dlg: None,
             associations: crabby_core::AssociationStore::load_from(&settings::associations_path()),
             associations_path: settings::associations_path(),
             file_tools: None,

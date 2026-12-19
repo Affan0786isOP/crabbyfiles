@@ -128,6 +128,11 @@
 //! - [`file_tools`]: split/join with hash-verified manifest and
 //!   secure erase (pass presets, hardlink/symlink/system refusals,
 //!   SSD/CoW honesty caveat)
+//! - [`volumes`]: Volumes / This PC service (mountinfo/mounts +
+//!   fstab + blkid parsers, kind/fs classification, statvfs
+//!   capacity + free-space health, This PC grouping, drive-letter
+//!   and mapped-drive models, label rules, eject/unmount/relabel/
+//!   format argv plans with system-volume refusals)
 //! - [`saved_search`]: Windows `.search-ms` / `.library-ms` and
 //!   macOS `.savedSearch` interop (AQS + Spotlight predicate
 //!   translation with named unsupported clauses)
@@ -184,6 +189,7 @@ pub mod trash;
 pub mod trash_service;
 pub mod update;
 pub mod viewport;
+pub mod volumes;
 pub mod watch;
 pub mod watch_coalesce;
 pub mod watch_session;
@@ -515,4 +521,15 @@ pub use path_input::{
     ResolvedPath, RootKind, TargetKind, UnknownEnvPolicy, DEFAULT_HISTORY_CAP,
     DEFAULT_MAX_COMPLETIONS, MAX_COMPONENT_CHARS, MAX_PATH_INPUT_CHARS, MAX_SUGGESTIONS,
     WINDOWS_MAX_PATH_CHARS,
+};
+
+pub use volumes::{
+    audit_fstab, classify_fs, eject_plan, enrich_with_blkid, enumerate_volumes, fill_capacity,
+    format_plan, format_volumes_text, free_letters, is_pseudo_fs, letters_in_mask,
+    next_free_letter, parse_blkid_export, parse_drive_letter, parse_fstab, parse_mount_flags,
+    parse_mountinfo, parse_net_use, parse_proc_mounts, relabel_plan, space_state, this_pc_group,
+    this_pc_volumes, unescape_octal, unmount_plan, validate_label, volume_kind_for,
+    windows_drive_kind, BlkidInfo, FstabEntry, FstabIssue, FsClass, LabelIssue, MappedDrive,
+    MountEntry, MountFlags, PlanRefusal, SpaceState, ThisPcGroup, ThisPcOptions, Volume,
+    VolumeKind, VolumePlan,
 };
