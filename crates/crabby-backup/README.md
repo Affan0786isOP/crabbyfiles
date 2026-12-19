@@ -335,8 +335,13 @@ See `GAPS.md` for the honest-limits list.
   GC, restore and retention of the same job serialize on a
   per-job inter-process lock; a `.partial-` snapshot also makes
   GC refuse.
-- Manifests are unsigned (digest-chained, see above); snapshot
-  folders are plain, encryption is the `.crabenc` export layer.
+- Manifests are digest-chained and can be Ed25519-signed
+  explicitly (`--sign-manifest`, Leap-23; backups do not
+  auto-sign yet, no daemon/GUI key custody); signed snapshots
+  export as signed `.crabbundle` files whose signature is
+  verified on inspect/import (Leap-24, `--require-trusted`).
+  Snapshot folders are plain, encryption is the `.crabenc`
+  export layer. See `GAPS.md`.
 - Deduplication is per job: two jobs backing up the same content
   each keep their own chunk store.
 - Directory mode/mtime is recorded and restored (see above),

@@ -172,8 +172,9 @@ use foundation::crypto::Sha256;
 pub mod agent;
 pub mod bundle;
 pub use bundle::{
-    execute_bundle_import, export_bundle, inspect_bundle, plan_bundle_import, BundleImportPlan,
-    BundleImportReport, BundleInfo,
+    execute_bundle_import, execute_bundle_import_with_trust, export_bundle, inspect_bundle,
+    inspect_bundle_with_trust, plan_bundle_import, plan_bundle_import_with_trust, BundleImportPlan,
+    BundleImportReport, BundleInfo, BundleTrustPolicy,
 };
 pub mod dedup;
 pub use dedup::{
@@ -250,9 +251,10 @@ pub use retention::{
 pub mod service;
 pub mod signing;
 pub use signing::{
-    key_id as signing_key_id, load_public_key, load_signing_seed, parse_hex_32, sign_all_manifests,
-    sign_manifest, signature_path, verify_job_signatures, verify_manifest_signature,
-    ManifestSignature, SignatureReport, SignatureVerdict, MAX_TRUSTED_KEYS, SIGNATURE_NAME,
+    key_id as signing_key_id, load_public_key, load_signature_text, load_signing_seed,
+    parse_hex_32, sign_all_manifests, sign_manifest, signature_path, verify_job_signatures,
+    verify_manifest_signature, verify_signature_text, ManifestSignature, SignatureReport,
+    SignatureVerdict, MAX_TRUSTED_KEYS, SIGNATURE_NAME,
 };
 pub mod shared_store;
 pub mod timeline;
@@ -5585,6 +5587,9 @@ pub struct Args {
     pub trusted_keys: Vec<String>,
     pub trusted_key_files: Vec<String>,
     pub require_signed: bool,
+    /// `--require-trusted` (Leap-24): bundle inspect/import
+    /// refuse unless signed by a configured trusted key.
+    pub require_trusted: bool,
 }
 
 pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
@@ -5830,6 +5835,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                 })?);
             }
             "--require-signed" => a.require_signed = true,
+            "--require-trusted" => a.require_trusted = true,
             "--repair-plan" => {
                 a.repair_plan = Some(it.next().ok_or_else(|| {
                     BackupError::Invalid("--repair-plan needs <job-id>:<snapshot-id>".into())
@@ -6282,9 +6288,15 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    legacy file it references, hash-verified) as
                    a self-contained .crabbundle file; refuses to
                    overwrite an existing file
-  --inspect-bundle <path>
+  --inspect-bundle <path> [--trusted-key <64-hex>...]
+                   [--trusted-key-file <path>...]
+                   [--require-signed] [--require-trusted]
                    Fully verify a bundle (payloads re-hashed,
-                   record set cross-checked); writes nothing
+                   record set cross-checked, signature record
+                   verified when present); writes nothing.
+                   --import-bundle takes the same trust flags;
+                   a signed bundle lands its manifest.sig with
+                   the snapshot, an invalid signature refuses
   --timeline <id> [--timeline-file <rel-path>]
                    [--timeline-at <epoch>] [--timeline-quota <bytes>]
                    [--timeline-limit <n>]

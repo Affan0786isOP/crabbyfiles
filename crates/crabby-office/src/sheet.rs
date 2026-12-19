@@ -9469,7 +9469,7 @@ fn excel_date_serial(year: i64, month: i64, day: i64) -> Option<i64> {
 
 /// (year, month, day) for an Excel 1900-system serial day,
 /// inverse of [`excel_date_serial`] incl. serial 60.
-fn excel_serial_ymd(serial: i64) -> (i64, u32, u32) {
+pub(crate) fn excel_serial_ymd(serial: i64) -> (i64, u32, u32) {
     if serial == 60 {
         return (1900, 2, 29);
     }
