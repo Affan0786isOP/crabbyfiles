@@ -43,19 +43,21 @@ use crate::session_restore::{
     SessionRestorePlan, SessionRestorePolicy,
 };
 use crate::shell_surfaces::{
-    AccessibilityAction, AccessibilitySurface, AccountsAction, AccountsSurface, AppsAction,
-    AppsSurface, DesktopAction, DesktopSurface, DevicesAction, DevicesSurface, DigestAction,
-    DisplayAction, DisplaySurface, FamilyAction, FamilySurface, FocusAction, FocusSurface,
-    GamingAction, GamingSurface, IdleAction2, IdleSurface, InputAction, InputSurface, LayoutAction,
+    AccessibilityAction, AccessibilitySurface, AccountsAction, AccountsSurface,
+    AdvancedSystemSurface, AppsAction, AppsSurface, ColourSurface, DesktopAction, DesktopSurface,
+    DevicesAction, DevicesSurface, DigestAction, DisplayAction, DisplaySurface, FamilyAction,
+    FamilySurface, FocusAction, FocusSurface, FontsTextSurface, GamingAction, GamingSurface,
+    GroupAction21, IdleAction2, IdleSurface, InputAction, InputSurface, LayoutAction,
     LayoutSurface, LockAction, LockSurface, MultitaskingAction, MultitaskingSurface, NetworkAction,
     NetworkSurface, NotificationAction2, NotificationSurface, PersonalizationAction,
     PersonalizationSurface, PlanRequest, PlansSurface, PolicyAction, PolicyAuditAction,
     PolicyAuditSurface, PolicySurface, PowerAction, PowerSurface, PrivacyAction, PrivacySurface,
-    ProgressAction, ProgressSurface, QuickAction, QuickSurface, SearchAction, SearchSurface,
-    SessionAction, SessionSurface, SoundAction, SoundSurface, StartAction, StartSurface,
-    StatusInputs, SurfaceOutcome, SwitcherAction, SwitcherSurface, TaskbarPinAction,
-    TaskbarSurface, TimeLanguageAction, TimeLanguageSurface, TraySurface, TraySurfaceAction,
-    UpdateAction, UpdateSurface, WindowAction, WindowSurface,
+    ProgressAction, ProgressSurface, QuickAction, QuickSurface, RemoteCastingSurface, SearchAction,
+    SearchSurface, SessionAction, SessionSurface, SoundAction, SoundSurface, SpeechTypingSurface,
+    StartAction, StartSurface, StatusInputs, StorageMaintenanceSurface, SurfaceOutcome,
+    SwitcherAction, SwitcherSurface, TaskbarPinAction, TaskbarSurface, TimeLanguageAction,
+    TimeLanguageSurface, TraySurface, TraySurfaceAction, UpdateAction, UpdateSurface, WindowAction,
+    WindowSurface,
 };
 use crate::start_menu_model::{GridCell, RecentKind, StartLayout};
 use crate::switcher::{SwitcherGrouping, SwitcherOrder, SwitcherScope};
@@ -344,6 +346,18 @@ pub struct AgentApi {
     pub accessibility: AccessibilitySurface,
     pub multitasking: MultitaskingSurface,
     pub input_surface: InputSurface,
+    /// Remaining applet/registry models grouped (shell-next21):
+    /// fonts/text, colour/effects, speech/typing,
+    /// remote/casting, storage/maintenance, advanced/system.
+    /// Agent writes are tighten-only; state is sensitive at the
+    /// bus; nothing installs, speaks, connects, casts, deletes
+    /// or runs.
+    pub fonts_text: FontsTextSurface,
+    pub colour: ColourSurface,
+    pub speech_typing: SpeechTypingSurface,
+    pub remote_casting: RemoteCastingSurface,
+    pub storage_maintenance: StorageMaintenanceSurface,
+    pub advanced_system: AdvancedSystemSurface,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
     audit_dropped: usize,
@@ -408,6 +422,12 @@ impl AgentApi {
             accessibility: AccessibilitySurface::in_memory(),
             multitasking: MultitaskingSurface::in_memory(),
             input_surface: InputSurface::in_memory(),
+            fonts_text: FontsTextSurface::in_memory(),
+            colour: ColourSurface::in_memory(),
+            speech_typing: SpeechTypingSurface::in_memory(),
+            remote_casting: RemoteCastingSurface::in_memory(),
+            storage_maintenance: StorageMaintenanceSurface::in_memory(),
+            advanced_system: AdvancedSystemSurface::in_memory(),
             permissions,
             audit: Vec::new(),
             audit_dropped: 0,
@@ -453,6 +473,12 @@ impl AgentApi {
         self.accessibility = AccessibilitySurface::load();
         self.multitasking = MultitaskingSurface::load();
         self.input_surface = InputSurface::load();
+        self.fonts_text = FontsTextSurface::load();
+        self.colour = ColourSurface::load();
+        self.speech_typing = SpeechTypingSurface::load();
+        self.remote_casting = RemoteCastingSurface::load();
+        self.storage_maintenance = StorageMaintenanceSurface::load();
+        self.advanced_system = AdvancedSystemSurface::load();
     }
 
     /// True when surfaces are attached to persisted stores
@@ -982,6 +1008,34 @@ impl AgentApi {
             "Apply an input action: set a canonical input key, add/remove a shortcut, reset (tighten-only for agents; confirmation-gated; cannot enable devices or remap shortcuts)",
         ));
         v.last_mut().unwrap().name = "input_apply";
+        // Shell-next21 grouped applet/registry surfaces.
+        for (name, desc, apply_desc) in [
+            ("fonts_text", "Fonts and text state: font faces/preview, character map, UI/mono/serif families, smoothing/hinting, variable-font axes, fallback order (sensitive read)", "Apply a fonts/text action: set a canonical key, add/remove list lines, reset (tighten-only for agents; confirmation-gated; no font install/remove op exists)"),
+            ("colour", "Colour and effects state: ICC profiles/assignments/intent, accent history, transparency/animation/visual effects, cursor theme/size (sensitive read)", "Apply a colour action: set a canonical key, add/remove list lines, reset (tighten-only for agents; confirmation-gated; cannot enable transparency/animation)"),
+            ("speech", "Speech and typing state: recognizer profiles, dictation/voice commands, recognition/dictation language, TTS voice/rate, typing suggestions/autocorrect, voice typing (sensitive read; recordings never retained)", "Apply a speech/typing action: set a canonical key, add/remove list lines, reset (tighten-only for agents; confirmation-gated; cannot enable speech, dictation or voice typing)"),
+            ("remote", "Remote and casting state: remote desktop/assistance, port, network-level auth, allowed users, casting/discoverable/PIN requirement, phone link, dialing locations/modems (sensitive read; no credential or PIN stored)", "Apply a remote/casting action: set a canonical key, add/remove list lines, reset (tighten-only for agents; confirmation-gated; cannot enable remote, casting or phone link; no credential/PIN op exists)"),
+            ("storage", "Storage and maintenance state: volumes, storage-sense cleanup rules, save locations, storage spaces pools, optimize schedule/drives (sensitive read)", "Apply a storage action: set a canonical key, add/remove list lines, reset (tighten-only for agents; confirmation-gated; cannot enable cleanup or shorten retention; cleanup never executes)"),
+            ("advanced", "Advanced and system state: environment variables and config tree (values redacted), explorer options, scheduler tasks, troubleshooting, power plans, graphics diagnostic report, developer/clipboard/tablet/sensor prefs, about (sensitive read)", "Apply an advanced/system action: set a canonical key, add/remove list lines, reset (tighten-only for agents; confirmation-gated; cannot enable developer mode, discovery, clipboard sync or tasks; env/config values are user-only)"),
+        ] {
+            v.push(read(desc));
+            v.last_mut().unwrap().name = match name {
+                "fonts_text" => "fonts_text_state",
+                "colour" => "colour_state",
+                "speech" => "speech_state",
+                "remote" => "remote_state",
+                "storage" => "storage_state",
+                _ => "advanced_state",
+            };
+            v.push(control(apply_desc));
+            v.last_mut().unwrap().name = match name {
+                "fonts_text" => "fonts_text_apply",
+                "colour" => "colour_apply",
+                "speech" => "speech_apply",
+                "remote" => "remote_apply",
+                "storage" => "storage_apply",
+                _ => "advanced_apply",
+            };
+        }
         v
     }
 
@@ -3835,6 +3889,147 @@ impl AgentApi {
         Ok(out)
     }
 
+    // Shell-next21 grouped applet/registry surfaces: state is
+    // sensitive, apply is host-confirmation-gated and
+    // tighten-only; no credential/unlock/remote-secret/PIN,
+    // install, dial, delete or run op exists in the grammar.
+    pub fn fonts_text_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("fonts-text state")?;
+        self.fonts_text.reload();
+        Ok(self.fonts_text.state_rows())
+    }
+    pub fn fonts_text_apply(
+        &mut self,
+        action: GroupAction21,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("fonts_text_apply", confirmed, now)?;
+        self.fonts_text.reload();
+        let out = self.fonts_text.apply(action, false);
+        self.log(now, "fonts_text_apply", out.message.clone(), out.is_applied(), "fonts/text prefs can be changed again from Settings or this verb (installing/removing fonts is user-only; nothing was installed)");
+        Ok(out)
+    }
+    pub fn colour_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("colour state")?;
+        self.colour.reload();
+        Ok(self.colour.state_rows())
+    }
+    pub fn colour_apply(
+        &mut self,
+        action: GroupAction21,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("colour_apply", confirmed, now)?;
+        self.colour.reload();
+        let out = self.colour.apply(action, false);
+        self.log(now, "colour_apply", out.message.clone(), out.is_applied(), "colour prefs can be changed again from Settings or this verb (enabling transparency/animation is user-only; nothing was repainted)");
+        Ok(out)
+    }
+    pub fn speech_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("speech state")?;
+        self.speech_typing.reload();
+        Ok(self.speech_typing.state_rows())
+    }
+    pub fn speech_apply(
+        &mut self,
+        action: GroupAction21,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("speech_apply", confirmed, now)?;
+        self.speech_typing.reload();
+        let out = self.speech_typing.apply(action, false);
+        self.log(now, "speech_apply", out.message.clone(), out.is_applied(), "speech prefs can be tightened again from Settings or this verb (enabling speech/dictation/voice typing is user-only; recordings are never retained)");
+        Ok(out)
+    }
+    pub fn remote_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("remote state")?;
+        self.remote_casting.reload();
+        Ok(self.remote_casting.state_rows())
+    }
+    pub fn remote_apply(
+        &mut self,
+        action: GroupAction21,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("remote_apply", confirmed, now)?;
+        self.remote_casting.reload();
+        let out = self.remote_casting.apply(action, false);
+        self.log(now, "remote_apply", out.message.clone(), out.is_applied(), "remote prefs can be tightened again from Settings or this verb (enabling remote/casting/phone link is user-only; nothing connected or cast)");
+        Ok(out)
+    }
+    pub fn storage_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("storage state")?;
+        self.storage_maintenance.reload();
+        Ok(self.storage_maintenance.state_rows())
+    }
+    pub fn storage_apply(
+        &mut self,
+        action: GroupAction21,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("storage_apply", confirmed, now)?;
+        self.storage_maintenance.reload();
+        let out = self.storage_maintenance.apply(action, false);
+        self.log(now, "storage_apply", out.message.clone(), out.is_applied(), "storage prefs can be tightened again from Settings or this verb (enabling cleanup is user-only; cleanup never executes from settings)");
+        Ok(out)
+    }
+    pub fn advanced_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("advanced state")?;
+        self.advanced_system.reload();
+        Ok(self.advanced_system.state_rows())
+    }
+    pub fn advanced_apply(
+        &mut self,
+        action: GroupAction21,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("advanced_apply", confirmed, now)?;
+        self.advanced_system.reload();
+        let out = self.advanced_system.apply(action, false);
+        self.log(now, "advanced_apply", out.message.clone(), out.is_applied(), "advanced prefs can be tightened again from Settings or this verb (developer mode, discovery, clipboard sync, env/config values and tasks are user-only; nothing ran)");
+        Ok(out)
+    }
+
+    /// Shared grouped-surface op parsing for GUI/CLI/agent (one
+    /// grammar): `set` name=`<module>:<canonical-key>` or
+    /// `surface.<extra>`, value=canonical value (on/off accepted
+    /// for booleans); `add_lines`/`remove_line` name=module,
+    /// value=canonical line(s); `reset`. No credential, unlock,
+    /// remote-secret, PIN, install, dial, delete or run op.
+    pub fn parse_group21_action(
+        group: &str,
+        op: &str,
+        name: &str,
+        value: &str,
+    ) -> Result<GroupAction21, String> {
+        Ok(match op {
+            "set" => GroupAction21::Set {
+                key: name.to_string(),
+                value: canon_bool20(value),
+            },
+            "add_lines" => GroupAction21::AddLines {
+                module: name.to_string(),
+                lines: value.to_string(),
+            },
+            "remove_line" => GroupAction21::RemoveLine {
+                module: name.to_string(),
+                line: value.to_string(),
+            },
+            "reset" => GroupAction21::Reset,
+            other => {
+                return Err(format!(
+                    "unknown {group} action {other:?} (no credential, unlock, remote-secret, PIN, install, dial, delete or run action exists)"
+                ))
+            }
+        })
+    }
+
     /// Shared op parsing for GUI/CLI/agent (one grammar).
     /// `set` takes name=canonical key, value=canonical value
     /// (on/off are accepted for boolean keys). No credential,
@@ -6275,6 +6470,82 @@ mod tests {
         assert!(AgentApi::parse_multitasking_action("switch_desktop", "", "", 0, false).is_err());
         assert!(AgentApi::parse_accessibility_action("unlock", "", "", 0, false).is_err());
         assert!(AgentApi::parse_update_action("reset_execute", "", "", 0, false, 1006).is_err());
+        // Shell-next21 grouped surfaces: no credential/unlock/
+        // remote-secret/PIN/install/dial/delete/run grammar.
+        for op in [
+            "unlock",
+            "set_password",
+            "remote_secret",
+            "set_pin",
+            "install_font",
+            "dial",
+            "delete_cleanup",
+            "run_task",
+        ] {
+            assert!(
+                AgentApi::parse_group21_action("remote", op, "", "").is_err(),
+                "{op}"
+            );
+        }
+        assert!(api
+            .fonts_text_state()
+            .unwrap()
+            .iter()
+            .any(|r| r.starts_with("ui_font:")));
+        assert!(api
+            .colour_state()
+            .unwrap()
+            .iter()
+            .any(|r| r.starts_with("colour_intent:")));
+        assert!(api
+            .speech_state()
+            .unwrap()
+            .iter()
+            .any(|r| r.starts_with("recordings_retained:false")));
+        assert!(api
+            .remote_state()
+            .unwrap()
+            .iter()
+            .any(|r| r.starts_with("remote_desktop:")));
+        assert!(api
+            .storage_state()
+            .unwrap()
+            .iter()
+            .any(|r| r.starts_with("storage_sense:")));
+        assert!(api
+            .advanced_state()
+            .unwrap()
+            .iter()
+            .any(|r| r.starts_with("developer_mode:")));
+        // Unconfirmed grouped write refuses; confirmed agent
+        // loosening (enable remote) refuses tighten-only.
+        assert!(api
+            .remote_apply(
+                AgentApi::parse_group21_action(
+                    "remote",
+                    "set",
+                    "remote:remote.desktop.enabled",
+                    "true"
+                )
+                .unwrap(),
+                false,
+                2000,
+            )
+            .is_err());
+        let out = api
+            .remote_apply(
+                AgentApi::parse_group21_action(
+                    "remote",
+                    "set",
+                    "remote:remote.desktop.enabled",
+                    "true",
+                )
+                .unwrap(),
+                true,
+                2001,
+            )
+            .unwrap();
+        assert_eq!(out.status, crate::shell_surfaces::SurfaceStatus::Refused);
         let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
         for verb in [
             "update_state",
@@ -6301,6 +6572,18 @@ mod tests {
             "multitasking_apply",
             "input_state",
             "input_apply",
+            "fonts_text_state",
+            "fonts_text_apply",
+            "colour_state",
+            "colour_apply",
+            "speech_state",
+            "speech_apply",
+            "remote_state",
+            "remote_apply",
+            "storage_state",
+            "storage_apply",
+            "advanced_state",
+            "advanced_apply",
         ] {
             assert!(names.contains(&verb), "missing action {verb}");
         }

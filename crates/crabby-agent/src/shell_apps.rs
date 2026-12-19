@@ -181,6 +181,15 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "accessibility_state"
                 | "multitasking_state"
                 | "input_state"
+                // Shell-next21: fonts/colour/speech/remote/
+                // storage/advanced state carries profiles,
+                // allowed users, save paths and routine.
+                | "fonts_text_state"
+                | "colour_state"
+                | "speech_state"
+                | "remote_state"
+                | "storage_state"
+                | "advanced_state"
         ) | (
             "notifications",
             // list/search carry titles/bodies; list_schedules
@@ -244,7 +253,9 @@ fn is_host_confirmation_only(app: &str, name: &str) -> bool {
                         | "display_apply" | "accounts_apply" | "personalization_apply"
                         | "network_apply" | "time_language_apply" | "privacy_apply"
                         | "gaming_apply" | "accessibility_apply" | "multitasking_apply"
-                        | "input_apply"
+                        | "input_apply" | "fonts_text_apply" | "colour_apply"
+                        | "speech_apply" | "remote_apply" | "storage_apply"
+                        | "advanced_apply"
             )
             | ("launcher", "launch")
             | ("wm", "close")
@@ -1564,7 +1575,13 @@ impl SemanticApp for ShellApp {
                     | "gaming_state"
                     | "accessibility_state"
                     | "multitasking_state"
-                    | "input_state" => (false, schema(&[])),
+                    | "input_state"
+                    | "fonts_text_state"
+                    | "colour_state"
+                    | "speech_state"
+                    | "remote_state"
+                    | "storage_state"
+                    | "advanced_state" => (false, schema(&[])),
                     "sound_apply"
                     | "power_apply"
                     | "focus_apply"
@@ -1580,7 +1597,13 @@ impl SemanticApp for ShellApp {
                     | "gaming_apply"
                     | "accessibility_apply"
                     | "multitasking_apply"
-                    | "input_apply" => (
+                    | "input_apply"
+                    | "fonts_text_apply"
+                    | "colour_apply"
+                    | "speech_apply"
+                    | "remote_apply"
+                    | "storage_apply"
+                    | "advanced_apply" => (
                         true,
                         schema(&[
                             ("op", "string", true),
@@ -3772,6 +3795,129 @@ impl SemanticApp for ShellApp {
                 .map_err(|reason| BusError::InvalidInput { reason })?;
                 let out = self.api.input_apply(action, confirmed, now).map_err(err)?;
                 mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling devices and remapping shortcuts is user-only in Settings; no device was reconfigured")
+            }
+            "fonts_text_state" => {
+                let rows = self.api.fonts_text_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "fonts_text_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_group21_action(
+                    "fonts-text",
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .fonts_text_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        ("status", Json::s(out.status.as_str())),
+                        ("message", Json::s(out.message)),
+                    ]),
+                    "installing or removing fonts is user-only in Settings; nothing was installed",
+                )
+            }
+            "colour_state" => {
+                let rows = self.api.colour_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "colour_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_group21_action(
+                    "colour",
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self.api.colour_apply(action, confirmed, now).map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling transparency or animation is user-only in Settings; nothing was repainted")
+            }
+            "speech_state" => {
+                let rows = self.api.speech_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "speech_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_group21_action(
+                    "speech",
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self.api.speech_apply(action, confirmed, now).map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling speech, dictation or voice typing is user-only in Settings; recordings are never retained")
+            }
+            "remote_state" => {
+                let rows = self.api.remote_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "remote_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_group21_action(
+                    "remote",
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self.api.remote_apply(action, confirmed, now).map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling remote, casting or phone link is user-only in Settings; nothing connected or cast and no credential or PIN exists")
+            }
+            "storage_state" => {
+                let rows = self.api.storage_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "storage_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_group21_action(
+                    "storage",
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .storage_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling cleanup or shortening retention is user-only in Settings; cleanup never executes from settings")
+            }
+            "advanced_state" => {
+                let rows = self.api.advanced_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "advanced_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_group21_action(
+                    "advanced",
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .advanced_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "developer mode, discovery, clipboard sync, env/config values and tasks are user-only in Settings; nothing ran")
             }
             other => Err(unknown("shell", other)),
         }

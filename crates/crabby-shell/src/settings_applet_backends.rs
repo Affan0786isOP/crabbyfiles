@@ -97,6 +97,17 @@ pub const SURFACE_BACKEND_MODULES: &[&str] = &[
     "accessibility",
     "multitasking",
     "input",
+    // Shell-next21: storage model plus the six grouped-surface
+    // extras files (fonts/colour/speech/remote/storage/
+    // advanced). The grouped applet models themselves keep
+    // their existing applet backend files above.
+    "storage",
+    "fonts_text",
+    "colour_effects",
+    "speech_typing",
+    "remote_casting",
+    "storage_maintenance",
+    "advanced_system",
 ];
 
 pub fn has_surface_backend(module: &str) -> bool {
@@ -349,6 +360,18 @@ fn default_text(module: &str) -> Option<String> {
         "accessibility" => crate::shell_surfaces::AccessibilityState::default().to_text(),
         "multitasking" => crate::shell_surfaces::MultitaskingState::default().to_text(),
         "input" => crate::shell_surfaces::InputState::default().to_text(),
+        "storage" => {
+            crate::settings_storage::StorageSettings::defaults_for_home(&settings::home_dir())
+                .to_text()
+        }
+        "fonts_text" => crate::shell_surfaces::FontsTextState::default().to_text(),
+        "colour_effects" => crate::shell_surfaces::ColourState::default().to_text(),
+        "speech_typing" => crate::shell_surfaces::SpeechTypingState::default().to_text(),
+        "remote_casting" => crate::shell_surfaces::RemoteCastingState::default().to_text(),
+        "storage_maintenance" => {
+            crate::shell_surfaces::StorageMaintenanceState::default().to_text()
+        }
+        "advanced_system" => crate::shell_surfaces::AdvancedSystemState::default().to_text(),
         _ => return None,
     })
 }
@@ -508,6 +531,33 @@ fn canonical_text(module: &str, text: &str) -> Result<(String, usize), String> {
         ),
         "input" => (
             crate::shell_surfaces::InputState::parse_checked(text)?.to_text(),
+            0,
+        ),
+        // Shell-next21: storage model (strict shared parser in
+        // shell_surfaces) plus grouped-surface extras files.
+        "storage" => (crate::shell_surfaces::storage_canon21(text)?, 0),
+        "fonts_text" => (
+            crate::shell_surfaces::FontsTextState::parse_checked(text)?.to_text(),
+            0,
+        ),
+        "colour_effects" => (
+            crate::shell_surfaces::ColourState::parse_checked(text)?.to_text(),
+            0,
+        ),
+        "speech_typing" => (
+            crate::shell_surfaces::SpeechTypingState::parse_checked(text)?.to_text(),
+            0,
+        ),
+        "remote_casting" => (
+            crate::shell_surfaces::RemoteCastingState::parse_checked(text)?.to_text(),
+            0,
+        ),
+        "storage_maintenance" => (
+            crate::shell_surfaces::StorageMaintenanceState::parse_checked(text)?.to_text(),
+            0,
+        ),
+        "advanced_system" => (
+            crate::shell_surfaces::AdvancedSystemState::parse_checked(text)?.to_text(),
             0,
         ),
         _ => return Err(format!("{module} has no applet backend")),

@@ -14141,7 +14141,7 @@ fn strict_model20(surface: &str, supplied_text: &str, canonical_text: &str) -> R
         if matches!(k.as_str(), "compat" | "game") {
             if !canonical.iter().any(|(ck, cv)| ck == k && cv == v) {
                 return Err(format!(
-                    "{surface} state refused: {k} value {v:?} is not a valid canonical value"
+                    "{surface} state refused: {k} value {v:?} is out of bounds or not a valid canonical value (never clamped)"
                 ));
             }
             continue;
@@ -14152,7 +14152,7 @@ fn strict_model20(surface: &str, supplied_text: &str, canonical_text: &str) -> R
             }
             Some((_, cv)) if cv != v => {
                 return Err(format!(
-                    "{surface} state refused: {k} value {v:?} is not a valid canonical value"
+                    "{surface} state refused: {k} value {v:?} is out of bounds or not a valid canonical value (never clamped)"
                 ));
             }
             _ => {}
@@ -16116,6 +16116,1611 @@ impl InputSurface {
             ),
             Err(out) => out,
         }
+    }
+}
+
+// ---- Remaining applet / registry models (shell-next21) ----
+//
+// Fresh model-only audit (see docs/CORE_SUITE_GAPS.md for the
+// full table): the last shell settings models with no shared
+// Settings-card / surfaces-CLI / agent-verb entry point were
+// the smaller registry/applet modules. Twelve had no surface
+// reference at all (charmap, color, config_editor, env,
+// explorer_options, fonts, graphics_diag, optimize, scheduler,
+// storage, storage_spaces, troubleshoot) and four were only
+// read by the applet-plans preview or for a shared type
+// (phone_modem, remote, speech, power_plans). They are grouped
+// into six coherent surfaces below; every model key is
+// reachable through the canonical key grammar
+// (`<module>:<canonical-key>`, plus `surface.<extra>` for the
+// surface-only preferences the models have no field for, and
+// add-lines/remove-line for list entries). Model state keeps
+// persisting through each module's existing guarded
+// applet-backend state file (canonicalized, atomic 0600,
+// symlink/corrupt refused); `storage` and the six group-extras
+// files join SURFACE_BACKEND_MODULES. Graphics diagnostic is
+// report-only (backend-supplied, no persisted state) and is
+// surfaced as an honest empty report, never invented hardware.
+//
+// Safety: agent writes are tighten-only (remote/casting/
+// developer-mode/discovery/clipboard-sync/speech/dictation/
+// scheduler/optimize/storage-sense cannot be enabled, speech
+// and accessibility-adjacent protections cannot be weakened,
+// cleanup retention cannot be shortened, env/config values and
+// agent-permission keys are user-only); the confirmed user in
+// Settings/CLI may loosen. Credential-shaped keys/names refuse
+// everywhere (no secret is stored in these state files), and
+// env/config/task-arg values are redacted in state rows.
+// Nothing here installs a font, applies a colour profile,
+// speaks, records, connects remotely, casts, dials, deletes,
+// trims, pools a disk, runs a task or a troubleshooter fix:
+// execution is preview plans with honest refusals, recordings
+// are never retained, and cleanup/remote/casting never execute
+// from settings. No credential/unlock/remote-secret/PIN verb
+// exists; the casting PIN is a requirement flag only.
+
+#[derive(Clone, Copy)]
+enum ExtraKind21 {
+    Bool,
+    Num(i64, i64),
+    Choice(&'static [&'static str]),
+    Text(usize),
+}
+
+type ExtraSpec21 = &'static [(&'static str, ExtraKind21, &'static str)];
+
+fn extra_get21(extras: &[(String, String)], spec: ExtraSpec21, key: &str) -> String {
+    extras
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.clone())
+        .unwrap_or_else(|| {
+            spec.iter()
+                .find(|(k, _, _)| *k == key)
+                .map(|(_, _, d)| d.to_string())
+                .unwrap_or_default()
+        })
+}
+
+/// Validate one extra value; returns its canonical spelling.
+/// Out-of-bound numbers say so plainly (never clamped).
+fn extra_validate21(
+    surface: &str,
+    spec: ExtraSpec21,
+    key: &str,
+    value: &str,
+) -> Result<String, String> {
+    let Some((_, kind, _)) = spec.iter().find(|(k, _, _)| *k == key) else {
+        return Err(format!(
+            "{surface} state refused: unknown key surface.{key}"
+        ));
+    };
+    let bad = |want: String| {
+        Err(format!(
+            "{surface} {key} refused: {value:?} is out of bounds or not valid (want {want}; never clamped)"
+        ))
+    };
+    Ok(match kind {
+        ExtraKind21::Bool => match value {
+            "true" | "false" => value.to_string(),
+            _ => return bad("true or false".into()),
+        },
+        ExtraKind21::Num(lo, hi) => match value.parse::<i64>() {
+            Ok(n) if (*lo..=*hi).contains(&n) && n.to_string() == value => value.to_string(),
+            _ => return bad(format!("an integer in {lo}..={hi}")),
+        },
+        ExtraKind21::Choice(options) => {
+            if options.contains(&value) {
+                value.to_string()
+            } else {
+                return bad(format!("one of {}", options.join(", ")));
+            }
+        }
+        ExtraKind21::Text(max) => {
+            let v = value.trim();
+            if v.is_empty()
+                || v.chars().count() > *max
+                || v.chars().any(|c| c.is_control() || c == '=' || c == ';')
+                || credential_shaped21(v)
+            {
+                return bad(format!("1..={max} printable characters, no credential"));
+            }
+            v.to_string()
+        }
+    })
+}
+
+fn credential_shaped21(s: &str) -> bool {
+    let l = s.to_ascii_lowercase();
+    [
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "credential",
+        "private_key",
+        "api_key",
+        "apikey",
+        "access_key",
+    ]
+    .iter()
+    .any(|w| l.contains(w))
+}
+
+/// Strict `key=value` lines for one model; repeated keys refuse
+/// unless the module's canonical form repeats them (list lines
+/// such as `remote.desktop.allowed_user` / `speech.profile`).
+fn kv21(text: &str, surface: &str, repeated: &[&str]) -> Result<Vec<(String, String)>, String> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            return Err(format!("{surface} state refused: malformed line {line:?}"));
+        };
+        let (k, v) = (k.trim().to_string(), v.trim().to_string());
+        if !repeated.contains(&k.as_str()) && out.iter().any(|(seen, _)| *seen == k) {
+            return Err(format!("{surface} state refused: duplicate key {k:?}"));
+        }
+        out.push((k, v));
+    }
+    Ok(out)
+}
+
+/// Every supplied key must be a known canonical key already
+/// carrying its canonical value, so a lenient model parser
+/// cannot silently default, clamp or drop a crafted value.
+/// Out-of-bound values are named as such.
+fn strict_model21(
+    surface: &str,
+    supplied_text: &str,
+    canonical_text: &str,
+    repeated: &[&str],
+) -> Result<(), String> {
+    let supplied = kv21(supplied_text, surface, repeated)?;
+    let canonical = kv21(canonical_text, surface, repeated)?;
+    for (k, v) in &supplied {
+        if repeated.contains(&k.as_str()) {
+            if !canonical.iter().any(|(ck, cv)| ck == k && cv == v) {
+                return Err(format!(
+                    "{surface} state refused: {k} value {v:?} is out of bounds or not a valid canonical value (never clamped)"
+                ));
+            }
+            continue;
+        }
+        match canonical.iter().find(|(ck, _)| ck == k) {
+            None => {
+                if credential_shaped21(k) {
+                    return Err(format!(
+                        "{surface} state refused: credential-shaped key {k:?} is never stored here"
+                    ));
+                }
+                return Err(format!("{surface} state refused: unknown key {k:?}"));
+            }
+            Some((_, cv)) if cv != v => {
+                return Err(format!(
+                    "{surface} state refused: {k} value {v:?} is out of bounds or not a valid canonical value (never clamped)"
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn canon21(
+    surface: &str,
+    supplied: &str,
+    canonical: String,
+    repeated: &[&str],
+) -> Result<String, String> {
+    strict_model21(surface, supplied, &canonical, repeated)?;
+    Ok(canonical)
+}
+
+/// One grouped model: its guarded backend module, canonical
+/// text producers, and repeated list keys.
+struct Module21 {
+    slug: &'static str,
+    default_text: fn() -> String,
+    canonical: fn(&str) -> Result<String, String>,
+    repeated: &'static [&'static str],
+    /// False only for the report-only graphics diagnostic.
+    persisted: bool,
+}
+
+fn fonts_canon21(text: &str) -> Result<String, String> {
+    let s = crate::settings_fonts::FontsSettings::from_text(text);
+    canon21("fonts", text, s.to_text(), &[])
+}
+fn charmap_canon21(text: &str) -> Result<String, String> {
+    let s = crate::settings_charmap::CharmapSettings::from_text(text)
+        .map_err(|e| format!("charmap state refused: {e:?}"))?;
+    canon21("charmap", text, s.to_text(), &[])
+}
+fn color_canon21(text: &str) -> Result<String, String> {
+    let (s, _) = crate::settings_color::ColorSettings::from_text(text)
+        .map_err(|e| format!("color state refused: {e:?}"))?;
+    canon21("color", text, s.to_text(), &[])
+}
+fn speech_canon21(text: &str) -> Result<String, String> {
+    let (s, _) = crate::settings_speech::SpeechSettings::from_text(text)
+        .map_err(|e| format!("speech state refused: {e:?}"))?;
+    s.validate()
+        .map_err(|e| format!("speech state refused: {e:?}"))?;
+    canon21("speech", text, s.to_text(), &["speech.profile"])
+}
+fn remote_canon21(text: &str) -> Result<String, String> {
+    let (s, _) = crate::settings_remote::RemoteSettings::from_text(text)
+        .map_err(|e| format!("remote state refused: {e:?}"))?;
+    s.validate()
+        .map_err(|e| format!("remote state refused: {e:?}"))?;
+    canon21(
+        "remote",
+        text,
+        s.to_text(),
+        &["remote.desktop.allowed_user"],
+    )
+}
+fn phone_canon21(text: &str) -> Result<String, String> {
+    let (s, _) = crate::settings_phone_modem::PhoneModemSettings::from_text(text)
+        .map_err(|e| format!("phone state refused: {e:?}"))?;
+    s.validate()
+        .map_err(|e| format!("phone state refused: {e:?}"))?;
+    canon21("phone_modem", text, s.to_text(), &[])
+}
+pub(crate) fn storage_canon21(text: &str) -> Result<String, String> {
+    let home = crate::settings::home_dir();
+    let s = crate::settings_storage::StorageSettings::parse(text, &home);
+    // Save-location validation needs real volumes; with none
+    // reported (non-Linux host) those errors are not invented.
+    let volumes = crate::settings_storage::sample_volumes(false);
+    let errors: Vec<String> = s
+        .validate(&volumes)
+        .into_iter()
+        .filter(|i| {
+            i.severity == crate::settings_storage::Severity::Error
+                && !(volumes.is_empty() && i.key.starts_with("save."))
+        })
+        .map(|i| format!("{}: {}", i.key, i.message))
+        .collect();
+    if !errors.is_empty() {
+        return Err(format!(
+            "storage state refused: {} (out of bounds; never clamped)",
+            errors.join("; ")
+        ));
+    }
+    canon21("storage", text, s.to_text(), &[])
+}
+fn spaces_canon21(text: &str) -> Result<String, String> {
+    let s = crate::settings_storage_spaces::StorageSpacesSettings::from_text(text);
+    canon21("storage_spaces", text, s.to_text(), &[])
+}
+fn optimize_canon21(text: &str) -> Result<String, String> {
+    let s = crate::settings_optimize::OptimizeSettings::from_text(text);
+    canon21("optimize", text, s.to_text(), &[])
+}
+fn env_canon21(text: &str) -> Result<String, String> {
+    // Credential-shaped variable names never enter this
+    // plaintext state file, whoever asks.
+    for (k, _) in kv21(text, "advanced", &[])? {
+        if let Some(name) = k
+            .strip_prefix("user.")
+            .or_else(|| k.strip_prefix("system."))
+        {
+            if credential_shaped21(name) {
+                return Err(format!(
+                    "advanced state refused: credential-shaped variable {name:?} is never stored here; use the secret store"
+                ));
+            }
+        }
+    }
+    let s = crate::settings_env::EnvSettings::from_text(text);
+    canon21("advanced", text, s.to_text(), &[])
+}
+fn config_canon21(text: &str) -> Result<String, String> {
+    for (k, _) in kv21(text, "config_editor", &[])? {
+        if k != "config_editor.show_protected" && credential_shaped21(&k) {
+            return Err(format!(
+                "config_editor state refused: credential-shaped key {k:?} is never stored here"
+            ));
+        }
+    }
+    let s = crate::settings_config_editor::ConfigEditorSettings::from_text(text);
+    canon21("config_editor", text, s.to_text(), &[])
+}
+fn explorer_canon21(text: &str) -> Result<String, String> {
+    let (s, _) = crate::settings_explorer_options::ExplorerSettings::from_text(text)
+        .map_err(|e| format!("explorer_options state refused: {e:?}"))?;
+    s.validate()
+        .map_err(|e| format!("explorer_options state refused: {e:?}"))?;
+    canon21(
+        "explorer_options",
+        text,
+        s.to_text(),
+        &["explorer.folder_view"],
+    )
+}
+fn scheduler_canon21(text: &str) -> Result<String, String> {
+    let s = crate::settings_scheduler::SchedulerSettings::from_text(text);
+    canon21("scheduler", text, s.to_text(), &[])
+}
+fn troubleshoot_canon21(text: &str) -> Result<String, String> {
+    let s = crate::settings_troubleshoot::TroubleshootSettings::from_text(text);
+    canon21("troubleshooting", text, s.to_text(), &[])
+}
+fn power_plans_canon21(text: &str) -> Result<String, String> {
+    let (s, _) = crate::settings_power_plans::PowerPlanSet::from_text(text)
+        .map_err(|e| format!("power_plans state refused: {e:?}"))?;
+    s.validate()
+        .map_err(|e| format!("power_plans state refused: {e:?}"))?;
+    canon21("power_plans", text, s.to_text(), &[])
+}
+fn graphics_canon21(_text: &str) -> Result<String, String> {
+    Err("graphics_diag is a backend-supplied report with no persisted settings state; nothing to store".into())
+}
+
+const FONTS_MODULES21: &[Module21] = &[
+    Module21 {
+        slug: "fonts",
+        default_text: || crate::settings_fonts::FontsSettings::default().to_text(),
+        canonical: fonts_canon21,
+        repeated: &[],
+        persisted: true,
+    },
+    Module21 {
+        slug: "charmap",
+        default_text: || crate::settings_charmap::CharmapSettings::default().to_text(),
+        canonical: charmap_canon21,
+        repeated: &[],
+        persisted: true,
+    },
+];
+const COLOUR_MODULES21: &[Module21] = &[Module21 {
+    slug: "color",
+    default_text: || crate::settings_color::ColorSettings::default().to_text(),
+    canonical: color_canon21,
+    repeated: &[],
+    persisted: true,
+}];
+const SPEECH_MODULES21: &[Module21] = &[Module21 {
+    slug: "speech",
+    default_text: || crate::settings_speech::SpeechSettings::default().to_text(),
+    canonical: speech_canon21,
+    repeated: &["speech.profile"],
+    persisted: true,
+}];
+const REMOTE_MODULES21: &[Module21] = &[
+    Module21 {
+        slug: "remote",
+        default_text: || crate::settings_remote::RemoteSettings::default().to_text(),
+        canonical: remote_canon21,
+        repeated: &["remote.desktop.allowed_user"],
+        persisted: true,
+    },
+    Module21 {
+        slug: "phone_modem",
+        default_text: || crate::settings_phone_modem::PhoneModemSettings::default().to_text(),
+        canonical: phone_canon21,
+        repeated: &[],
+        persisted: true,
+    },
+];
+const STORAGE_MODULES21: &[Module21] = &[
+    Module21 {
+        slug: "storage",
+        default_text: || {
+            crate::settings_storage::StorageSettings::defaults_for_home(
+                &crate::settings::home_dir(),
+            )
+            .to_text()
+        },
+        canonical: storage_canon21,
+        repeated: &[],
+        persisted: true,
+    },
+    Module21 {
+        slug: "storage_spaces",
+        default_text: || crate::settings_storage_spaces::StorageSpacesSettings::default().to_text(),
+        canonical: spaces_canon21,
+        repeated: &[],
+        persisted: true,
+    },
+    Module21 {
+        slug: "optimize",
+        default_text: || crate::settings_optimize::OptimizeSettings::default().to_text(),
+        canonical: optimize_canon21,
+        repeated: &[],
+        persisted: true,
+    },
+];
+const ADVANCED_MODULES21: &[Module21] = &[
+    Module21 {
+        slug: "advanced",
+        default_text: || crate::settings_env::EnvSettings::default().to_text(),
+        canonical: env_canon21,
+        repeated: &[],
+        persisted: true,
+    },
+    Module21 {
+        slug: "config_editor",
+        default_text: || crate::settings_config_editor::ConfigEditorSettings::default().to_text(),
+        canonical: config_canon21,
+        repeated: &[],
+        persisted: true,
+    },
+    Module21 {
+        slug: "explorer_options",
+        default_text: || crate::settings_explorer_options::ExplorerSettings::default().to_text(),
+        canonical: explorer_canon21,
+        repeated: &["explorer.folder_view"],
+        persisted: true,
+    },
+    Module21 {
+        slug: "scheduler",
+        default_text: || crate::settings_scheduler::SchedulerSettings::default().to_text(),
+        canonical: scheduler_canon21,
+        repeated: &[],
+        persisted: true,
+    },
+    Module21 {
+        slug: "troubleshooting",
+        default_text: || crate::settings_troubleshoot::TroubleshootSettings::default().to_text(),
+        canonical: troubleshoot_canon21,
+        repeated: &[],
+        persisted: true,
+    },
+    Module21 {
+        slug: "power_plans",
+        default_text: || crate::settings_power_plans::PowerPlanSet::default().to_text(),
+        canonical: power_plans_canon21,
+        repeated: &[],
+        persisted: true,
+    },
+    Module21 {
+        slug: "graphics_diag",
+        default_text: String::new,
+        canonical: graphics_canon21,
+        repeated: &[],
+        persisted: false,
+    },
+];
+
+const FONTS_EXTRAS21: ExtraSpec21 = &[
+    ("ui_font_family", ExtraKind21::Text(64), "system"),
+    ("mono_font_family", ExtraKind21::Text(64), "system-mono"),
+    ("serif_font_family", ExtraKind21::Text(64), "system-serif"),
+    (
+        "font_smoothing",
+        ExtraKind21::Choice(&["none", "grayscale", "subpixel"]),
+        "grayscale",
+    ),
+    (
+        "font_hinting",
+        ExtraKind21::Choice(&["none", "slight", "medium", "full"]),
+        "slight",
+    ),
+    (
+        "variable_font_axes",
+        ExtraKind21::Choice(&["default", "weight", "width", "optical-size"]),
+        "default",
+    ),
+    ("fallback_order", ExtraKind21::Text(96), "system,noto,emoji"),
+];
+const COLOUR_EXTRAS21: ExtraSpec21 = &[
+    ("accent_history", ExtraKind21::Text(96), "system"),
+    ("transparency_effects", ExtraKind21::Bool, "false"),
+    ("animation_effects", ExtraKind21::Bool, "true"),
+    (
+        "visual_effects",
+        ExtraKind21::Choice(&["performance", "appearance", "custom"]),
+        "appearance",
+    ),
+    (
+        "cursor_theme",
+        ExtraKind21::Choice(&["system", "black", "white", "inverted"]),
+        "system",
+    ),
+    ("cursor_size_px", ExtraKind21::Num(16, 64), "24"),
+];
+const SPEECH_EXTRAS21: ExtraSpec21 = &[
+    ("recognition_language", ExtraKind21::Text(16), "en-US"),
+    ("dictation_language", ExtraKind21::Text(16), "en-US"),
+    ("tts_voice", ExtraKind21::Text(64), "system"),
+    ("tts_rate_wpm", ExtraKind21::Num(80, 300), "175"),
+    ("typing_suggestions", ExtraKind21::Bool, "false"),
+    ("autocorrect", ExtraKind21::Bool, "false"),
+    ("multilingual_suggestions", ExtraKind21::Bool, "false"),
+    ("hardware_keyboard_suggestions", ExtraKind21::Bool, "false"),
+    ("voice_typing", ExtraKind21::Bool, "false"),
+];
+const REMOTE_EXTRAS21: ExtraSpec21 = &[
+    ("casting_enabled", ExtraKind21::Bool, "false"),
+    ("casting_discoverable", ExtraKind21::Bool, "false"),
+    ("casting_require_pin", ExtraKind21::Bool, "true"),
+    ("phone_link_enabled", ExtraKind21::Bool, "false"),
+    ("cross_device_clipboard", ExtraKind21::Bool, "false"),
+];
+const STORAGE_EXTRAS21: ExtraSpec21 = &[
+    ("cleanup_confirm_required", ExtraKind21::Bool, "true"),
+    ("optimize_notify", ExtraKind21::Bool, "false"),
+    ("pool_warn_before_create", ExtraKind21::Bool, "true"),
+];
+const ADVANCED_EXTRAS21: ExtraSpec21 = &[
+    ("developer_mode", ExtraKind21::Bool, "false"),
+    ("device_discovery", ExtraKind21::Bool, "false"),
+    (
+        "terminal_default",
+        ExtraKind21::Choice(&["crabby-terminal", "system"]),
+        "crabby-terminal",
+    ),
+    ("clipboard_history", ExtraKind21::Bool, "false"),
+    ("clipboard_sync", ExtraKind21::Bool, "false"),
+    ("rotation_lock", ExtraKind21::Bool, "false"),
+    ("tablet_mode", ExtraKind21::Bool, "false"),
+    (
+        "sensor_access",
+        ExtraKind21::Choice(&["allow", "deny"]),
+        "deny",
+    ),
+];
+
+/// One grouped surface definition.
+struct Group21 {
+    /// CLI / verb stem, e.g. "fonts-text".
+    name: &'static str,
+    /// Guarded state file holding the surface extras.
+    extras_module: &'static str,
+    modules: &'static [Module21],
+    extras: ExtraSpec21,
+    owed: &'static str,
+}
+
+const FONTS_GROUP21: Group21 = Group21 {
+    name: "fonts-text",
+    extras_module: "fonts_text",
+    modules: FONTS_MODULES21,
+    extras: FONTS_EXTRAS21,
+    owed: "fontconfig/text-renderer host leg owed (no font was installed, removed or rendered from here)",
+};
+const COLOUR_GROUP21: Group21 = Group21 {
+    name: "colour",
+    extras_module: "colour_effects",
+    modules: COLOUR_MODULES21,
+    extras: COLOUR_EXTRAS21,
+    owed: "colord/compositor host leg owed (no profile was applied and nothing was repainted)",
+};
+const SPEECH_GROUP21: Group21 = Group21 {
+    name: "speech",
+    extras_module: "speech_typing",
+    modules: SPEECH_MODULES21,
+    extras: SPEECH_EXTRAS21,
+    owed: "speech-engine host leg owed (nothing was heard, spoken or recorded; recordings are never retained)",
+};
+const REMOTE_GROUP21: Group21 = Group21 {
+    name: "remote",
+    extras_module: "remote_casting",
+    modules: REMOTE_MODULES21,
+    extras: REMOTE_EXTRAS21,
+    owed:
+        "remote/casting host leg owed (no listener was opened, nothing connected, cast or dialed)",
+};
+const STORAGE_GROUP21: Group21 = Group21 {
+    name: "storage",
+    extras_module: "storage_maintenance",
+    modules: STORAGE_MODULES21,
+    extras: STORAGE_EXTRAS21,
+    owed: "storage/privileged-helper host leg owed (nothing was deleted, trimmed or pooled)",
+};
+const ADVANCED_GROUP21: Group21 = Group21 {
+    name: "advanced",
+    extras_module: "advanced_system",
+    modules: ADVANCED_MODULES21,
+    extras: ADVANCED_EXTRAS21,
+    owed: "host legs owed (no variable, task, fix, plan or device state was applied live)",
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GroupState21 {
+    /// (module slug, canonical model text) in group order.
+    pub modules: Vec<(String, String)>,
+    pub extras: Vec<(String, String)>,
+}
+
+impl GroupState21 {
+    fn default_for(group: &Group21) -> GroupState21 {
+        GroupState21 {
+            modules: group
+                .modules
+                .iter()
+                .map(|m| (m.slug.to_string(), (m.default_text)()))
+                .collect(),
+            extras: Vec::new(),
+        }
+    }
+    pub(crate) fn extra(&self, group: &Group21, key: &str) -> String {
+        extra_get21(&self.extras, group.extras, key)
+    }
+    pub fn module_text(&self, slug: &str) -> &str {
+        self.modules
+            .iter()
+            .find(|(s, _)| s == slug)
+            .map(|(_, t)| t.as_str())
+            .unwrap_or("")
+    }
+    fn value_of(&self, slug: &str, key: &str) -> Option<String> {
+        kv21(
+            self.module_text(slug),
+            slug,
+            &[
+                "speech.profile",
+                "remote.desktop.allowed_user",
+                "explorer.folder_view",
+            ],
+        )
+        .ok()?
+        .into_iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v)
+    }
+    fn extras_text(&self, group: &Group21) -> String {
+        let pairs: Vec<(String, String)> = group
+            .extras
+            .iter()
+            .map(|(k, _, _)| (k.to_string(), self.extra(group, k)))
+            .collect();
+        surface_lines19(&pairs)
+    }
+    /// Strict extras-file parse (the group-extras state file).
+    fn parse_extras(group: &Group21, text: &str) -> Result<Vec<(String, String)>, String> {
+        let (model, extra) = split_surface19(text, group.name)?;
+        if !model.trim().is_empty() {
+            return Err(format!(
+                "{} state refused: extras file carries non-surface lines",
+                group.name
+            ));
+        }
+        let mut out = Vec::new();
+        for (k, v) in extra {
+            out.push((
+                k.clone(),
+                extra_validate21(group.name, group.extras, &k, &v)?,
+            ));
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GroupAction21 {
+    /// `<module>:<canonical-key>` or `surface.<extra>`.
+    Set {
+        key: String,
+        value: String,
+    },
+    /// Append canonical lines (`;`-separated `key=value`) to a
+    /// module: list entries and multi-line records.
+    AddLines {
+        module: String,
+        lines: String,
+    },
+    /// Remove one exact canonical `key=value` line.
+    RemoveLine {
+        module: String,
+        line: String,
+    },
+    Reset,
+}
+
+/// Agent tighten-only gate for the grouped surfaces. `key` is
+/// the canonical model key (or extra name), `old`/`new` the
+/// canonical values.
+fn tighten21(
+    group: &Group21,
+    module: &str,
+    key: &str,
+    old: &str,
+    new: &str,
+    allow_loosen: bool,
+) -> Result<(), SurfaceOutcome> {
+    if allow_loosen || old == new {
+        return Ok(());
+    }
+    let refuse = |what: &str| Err(refuse_loosen(group.name, what));
+    if key.starts_with("agent.") || key.starts_with("audit.") {
+        return refuse("agent permission or audit change");
+    }
+    let enabling = new == "true" && old != "true";
+    let disabling = old == "true" && new != "true";
+    // Exposure switches an agent may never turn on, across all
+    // groups (remote/casting/developer/discovery/clipboard/
+    // speech/scheduler/optimize/storage-sense family).
+    let no_enable = [
+        "speech.enabled",
+        "speech.dictation_enabled",
+        "speech.voice_commands_enabled",
+        "speech.start_on_login",
+        "remote.desktop.enabled",
+        "remote.assistance.enabled",
+        "remote.desktop.clipboard_redirection",
+        "remote.desktop.drive_redirection",
+        "casting_enabled",
+        "casting_discoverable",
+        "phone_link_enabled",
+        "cross_device_clipboard",
+        "voice_typing",
+        "typing_suggestions",
+        "multilingual_suggestions",
+        "hardware_keyboard_suggestions",
+        "storage_sense.enabled",
+        "storage_sense.package_cache",
+        "optimize.enabled",
+        "scheduler.enabled",
+        "troubleshoot.share_results",
+        "explorer.show_hidden_files",
+        "explorer.show_system_files",
+        "explorer.search_system_files",
+        "explorer.recent_files_in_quick_access",
+        "explorer.frequent_folders_in_quick_access",
+        "explorer.restore_previous_folders",
+        "developer_mode",
+        "device_discovery",
+        "clipboard_history",
+        "clipboard_sync",
+        "tablet_mode",
+        "transparency_effects",
+        "animation_effects",
+        "env.show_system",
+        "config_editor.show_protected",
+        "ui.show_system_volumes",
+    ];
+    if no_enable.contains(&key) && enabling {
+        return refuse("exposure enable");
+    }
+    // Protections an agent may never turn off.
+    let no_disable = [
+        "speech.push_to_talk",
+        "remote.desktop.require_network_level_auth",
+        "remote.assistance.require_password",
+        "casting_require_pin",
+        "cleanup_confirm_required",
+        "pool_warn_before_create",
+        "storage_spaces.warn_overcommit",
+        "explorer.hide_protected_system_files",
+        "explorer.show_file_extensions",
+        "rotation_lock",
+    ];
+    if no_disable.contains(&key) && disabling {
+        return refuse("protection disable");
+    }
+    match group.name {
+        "fonts-text" => {
+            if key == "charmap.copy" {
+                return refuse("character-map copy buffer change");
+            }
+        }
+        "speech" => {
+            if key == "tts_rate_wpm" {
+                let (o, n) = (
+                    old.parse::<i64>().unwrap_or(0),
+                    new.parse::<i64>().unwrap_or(0),
+                );
+                if !(80..=300).contains(&n) || (o - n).abs() > 100 {
+                    return refuse("speech rate jump");
+                }
+            }
+        }
+        "remote" => {
+            if key == "remote.desktop.port" {
+                return refuse("remote port change");
+            }
+            // Session/idle/invitation limits may only shrink;
+            // 0 means unlimited, so 0 is the loosest value.
+            if [
+                "remote.desktop.session_time_limit_mins",
+                "remote.desktop.idle_disconnect_mins",
+                "remote.assistance.invitation_expiry_hours",
+            ]
+            .contains(&key)
+            {
+                let (o, n) = (
+                    old.parse::<i64>().unwrap_or(0),
+                    new.parse::<i64>().unwrap_or(0),
+                );
+                if n == 0 && o != 0 || o != 0 && n > o {
+                    return refuse("remote session limit increase");
+                }
+            }
+        }
+        "storage" => {
+            // Cleanup retention may only grow (delete later);
+            // "never" is the tightest value.
+            if [
+                "storage_sense.temp_days",
+                "storage_sense.trash_days",
+                "storage_sense.downloads_days",
+            ]
+            .contains(&key)
+            {
+                if new != "never"
+                    && (old == "never"
+                        || new.parse::<i64>().unwrap_or(0) < old.parse::<i64>().unwrap_or(0))
+                {
+                    return refuse(
+                        "cleanup retention shortening (cleanup never executes from settings)",
+                    );
+                }
+            }
+            if key == "cleanup.min_recommend_bytes"
+                && new.parse::<i64>().unwrap_or(0) < old.parse::<i64>().unwrap_or(0)
+            {
+                return refuse("cleanup recommendation floor lowering");
+            }
+            if key.ends_with(".excluded") && disabling {
+                return refuse("drive optimize exclusion removal");
+            }
+        }
+        "advanced" => {
+            // Env/config values and scheduled-task programs are
+            // user-only for agents.
+            if module == "advanced" && (key.starts_with("user.") || key.starts_with("system."))
+                || module == "config_editor" && key != "config_editor.show_protected"
+            {
+                return refuse("environment or configuration value change");
+            }
+            if key.starts_with("task.") && key.ends_with(".enabled") && enabling {
+                return refuse("scheduled task enable");
+            }
+            if key.starts_with("power.plan.") {
+                return refuse("power plan definition change");
+            }
+            if key == "sensor_access" && old == "deny" && new == "allow" {
+                return refuse("sensor access grant");
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+macro_rules! group_surface21 {
+    ($name:ident, $state:ident, $group:expr) => {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub struct $state {
+            pub inner: GroupState21,
+        }
+        impl Default for $state {
+            fn default() -> Self {
+                $state {
+                    inner: GroupState21::default_for(&$group),
+                }
+            }
+        }
+        impl $state {
+            /// Extras-file form (what the group state file holds).
+            pub fn to_text(&self) -> String {
+                self.inner.extras_text(&$group)
+            }
+            pub fn parse_checked(text: &str) -> Result<$state, String> {
+                Ok($state {
+                    inner: GroupState21 {
+                        modules: GroupState21::default_for(&$group).modules,
+                        extras: GroupState21::parse_extras(&$group, text)?,
+                    },
+                })
+            }
+            pub fn extra(&self, key: &str) -> String {
+                self.inner.extra(&$group, key)
+            }
+        }
+        pub struct $name {
+            roots: Option<BackendRoots>,
+            pub state: $state,
+            pub load_error: Option<String>,
+        }
+        impl $name {
+            pub fn load() -> $name {
+                $name::with_roots(default_roots())
+            }
+            pub fn with_roots(roots: BackendRoots) -> $name {
+                let mut state = $state::default();
+                let mut load_error = None;
+                // Each model file is read raw and strict-parsed:
+                // corrupt/hostile state refuses writes instead
+                // of being silently canonicalized away.
+                for m in $group.modules {
+                    if !m.persisted {
+                        continue;
+                    }
+                    match crate::settings_applet_backends::read_bounded_regular(&state_file(
+                        &roots, m.slug,
+                    )) {
+                        Ok(Some(text)) => match (m.canonical)(&text) {
+                            Ok(canonical) => {
+                                if let Some(slot) =
+                                    state.inner.modules.iter_mut().find(|(s, _)| s == m.slug)
+                                {
+                                    slot.1 = canonical;
+                                }
+                            }
+                            Err(e) => load_error = Some(e),
+                        },
+                        Ok(None) => {}
+                        Err(e) => load_error = Some(e),
+                    }
+                }
+                match crate::settings_applet_backends::read_bounded_regular(&state_file(
+                    &roots,
+                    $group.extras_module,
+                )) {
+                    Ok(Some(text)) => match GroupState21::parse_extras(&$group, &text) {
+                        Ok(extras) => state.inner.extras = extras,
+                        Err(e) => load_error = Some(e),
+                    },
+                    Ok(None) => {}
+                    Err(e) => load_error = Some(e),
+                }
+                $name {
+                    roots: Some(roots),
+                    state,
+                    load_error,
+                }
+            }
+            pub fn in_memory() -> $name {
+                $name {
+                    roots: None,
+                    state: $state::default(),
+                    load_error: None,
+                }
+            }
+            pub fn reload(&mut self) {
+                if let Some(roots) = self.roots.clone() {
+                    *self = $name::with_roots(roots);
+                }
+            }
+            pub fn attached(&self) -> bool {
+                self.roots.is_some()
+            }
+            pub fn state_rows(&self) -> Vec<String> {
+                group_state_rows21(
+                    &$group,
+                    &self.state.inner,
+                    self.attached(),
+                    &self.load_error,
+                )
+            }
+            pub fn plan_rows(&self, what: &str, arg: &str) -> Vec<String> {
+                group_plan_rows21(&$group, &self.state.inner, what, arg)
+            }
+            pub fn apply(&mut self, action: GroupAction21, allow_loosen: bool) -> SurfaceOutcome {
+                group_apply21(
+                    &$group,
+                    &self.roots,
+                    &mut self.state.inner,
+                    &self.load_error,
+                    action,
+                    allow_loosen,
+                )
+            }
+        }
+    };
+}
+
+group_surface21!(FontsTextSurface, FontsTextState, FONTS_GROUP21);
+group_surface21!(ColourSurface, ColourState, COLOUR_GROUP21);
+group_surface21!(SpeechTypingSurface, SpeechTypingState, SPEECH_GROUP21);
+group_surface21!(RemoteCastingSurface, RemoteCastingState, REMOTE_GROUP21);
+group_surface21!(
+    StorageMaintenanceSurface,
+    StorageMaintenanceState,
+    STORAGE_GROUP21
+);
+group_surface21!(AdvancedSystemSurface, AdvancedSystemState, ADVANCED_GROUP21);
+
+/// Redact values that may carry secrets/paths in state rows.
+fn redact21(module: &str, key: &str, value: &str) -> String {
+    let sensitive = (module == "advanced"
+        && (key.starts_with("user.") || key.starts_with("system.")))
+        || (module == "config_editor" && key != "config_editor.show_protected")
+        || (module == "scheduler" && key.contains(".arg"))
+        || key == "charmap.copy";
+    if sensitive {
+        format!("<redacted {} chars>", value.chars().count())
+    } else {
+        value.to_string()
+    }
+}
+
+fn group_state_rows21(
+    group: &Group21,
+    state: &GroupState21,
+    attached: bool,
+    load_error: &Option<String>,
+) -> Vec<String> {
+    let mut out = vec![
+        format!("attached:{attached}"),
+        format!("group:{}", group.name),
+    ];
+    // Human summary rows first (the Settings card filters
+    // these); every canonical key follows as a setting row.
+    let v = |slug: &str, key: &str| state.value_of(slug, key).unwrap_or_default();
+    let x = |key: &str| state.extra(group, key);
+    match group.name {
+        "fonts-text" => {
+            out.push(format!("ui_font:{}", x("ui_font_family")));
+            out.push(format!("mono_font:{}", x("mono_font_family")));
+            out.push(format!("serif_font:{}", x("serif_font_family")));
+            out.push(format!("font_smoothing:{}", x("font_smoothing")));
+            out.push(format!("font_hinting:{}", x("font_hinting")));
+            out.push(format!("fallback_order:{}", x("fallback_order")));
+            out.push(format!(
+                "show_hidden_fonts:{}",
+                v("fonts", "fonts.show_hidden")
+            ));
+            out.push(format!("charmap_block:{}", v("charmap", "charmap.block")));
+            let faces = kv21(state.module_text("fonts"), "fonts", &[])
+                .map(|kv| kv.iter().filter(|(k, _)| k.starts_with("font.")).count())
+                .unwrap_or(0);
+            out.push(format!("font_faces:{faces}"));
+            out.push("text_size_link:display-graphics".into());
+        }
+        "colour" => {
+            out.push(format!("colour_intent:{}", v("color", "color.intent")));
+            out.push(format!("accent_history:{}", x("accent_history")));
+            out.push(format!(
+                "transparency_effects:{}",
+                x("transparency_effects")
+            ));
+            out.push(format!("animation_effects:{}", x("animation_effects")));
+            out.push(format!("visual_effects:{}", x("visual_effects")));
+            out.push(format!("cursor_theme:{}", x("cursor_theme")));
+            out.push(format!("cursor_size_px:{}", x("cursor_size_px")));
+            let profiles = kv21(state.module_text("color"), "color", &[])
+                .map(|kv| {
+                    kv.iter()
+                        .filter(|(k, _)| k.starts_with("color.profile."))
+                        .count()
+                })
+                .unwrap_or(0);
+            out.push(format!("colour_profiles:{profiles}"));
+            out.push("colour_profiles_link:display-graphics".into());
+        }
+        "speech" => {
+            out.push(format!("speech_enabled:{}", v("speech", "speech.enabled")));
+            out.push(format!(
+                "dictation:{}",
+                v("speech", "speech.dictation_enabled")
+            ));
+            out.push(format!(
+                "voice_commands:{}",
+                v("speech", "speech.voice_commands_enabled")
+            ));
+            out.push(format!(
+                "push_to_talk:{}",
+                v("speech", "speech.push_to_talk")
+            ));
+            out.push(format!(
+                "recognition_language:{}",
+                x("recognition_language")
+            ));
+            out.push(format!("tts_voice:{}", x("tts_voice")));
+            out.push(format!("tts_rate_wpm:{}", x("tts_rate_wpm")));
+            out.push(format!("typing_suggestions:{}", x("typing_suggestions")));
+            out.push(format!("voice_typing:{}", x("voice_typing")));
+            out.push("recordings_retained:false (never retained)".into());
+            out.push("narrator_link:accessibility-vision".into());
+        }
+        "remote" => {
+            out.push(format!(
+                "remote_desktop:{}",
+                v("remote", "remote.desktop.enabled")
+            ));
+            out.push(format!(
+                "remote_port:{}",
+                v("remote", "remote.desktop.port")
+            ));
+            out.push(format!(
+                "network_level_auth:{}",
+                v("remote", "remote.desktop.require_network_level_auth")
+            ));
+            out.push(format!(
+                "remote_assistance:{}",
+                v("remote", "remote.assistance.enabled")
+            ));
+            out.push(format!("casting:{}", x("casting_enabled")));
+            out.push(format!(
+                "casting_discoverable:{}",
+                x("casting_discoverable")
+            ));
+            out.push(format!("casting_require_pin:{}", x("casting_require_pin")));
+            out.push(format!("phone_link:{}", x("phone_link_enabled")));
+            out.push(format!(
+                "current_dialing_location:{}",
+                v("phone_modem", "phone.current_location")
+            ));
+            out.push("nearby_sharing_link:devices".into());
+        }
+        "storage" => {
+            out.push(format!(
+                "storage_sense:{}",
+                v("storage", "storage_sense.enabled")
+            ));
+            out.push(format!(
+                "storage_sense_cadence:{}",
+                v("storage", "storage_sense.cadence")
+            ));
+            out.push(format!(
+                "temp_days:{}",
+                v("storage", "storage_sense.temp_days")
+            ));
+            out.push(format!(
+                "trash_days:{}",
+                v("storage", "storage_sense.trash_days")
+            ));
+            out.push(format!(
+                "low_space_warn_pct:{}",
+                v("storage", "storage.low_space_warn_pct")
+            ));
+            out.push(format!(
+                "cleanup_confirm_required:{}",
+                x("cleanup_confirm_required")
+            ));
+            out.push(format!(
+                "optimize_enabled:{}",
+                v("optimize", "optimize.enabled")
+            ));
+            out.push(format!(
+                "optimize_cadence:{}",
+                v("optimize", "optimize.cadence")
+            ));
+            out.push(format!(
+                "warn_overcommit:{}",
+                v("storage_spaces", "storage_spaces.warn_overcommit")
+            ));
+            let volumes = crate::settings_storage::sample_volumes(false);
+            out.push(format!("volumes:{}", volumes.len()));
+            out.push("cleanup_execution:preview only; nothing is deleted from settings".into());
+        }
+        _ => {
+            out.push(format!("developer_mode:{}", x("developer_mode")));
+            out.push(format!("device_discovery:{}", x("device_discovery")));
+            out.push(format!("terminal_default:{}", x("terminal_default")));
+            out.push(format!("clipboard_history:{}", x("clipboard_history")));
+            out.push(format!("clipboard_sync:{}", x("clipboard_sync")));
+            out.push(format!("rotation_lock:{}", x("rotation_lock")));
+            out.push(format!("tablet_mode:{}", x("tablet_mode")));
+            out.push(format!("sensor_access:{}", x("sensor_access")));
+            out.push(format!(
+                "scheduler_enabled:{}",
+                v("scheduler", "scheduler.enabled")
+            ));
+            out.push(format!(
+                "active_power_plan:{}",
+                v("power_plans", "power.active")
+            ));
+            out.push(format!(
+                "about:os {} arch {} (device specs are host-reported; none invented)",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            ));
+        }
+    }
+    for m in group.modules {
+        if !m.persisted {
+            let report = crate::settings_graphics_diag::GraphicsDiagReport::default();
+            out.push(format!(
+                "graphics_diag:adapters {} sound {} input {} problems {} (backend-supplied report; none reported)",
+                report.adapters.len(),
+                report.sound_devices.len(),
+                report.input_devices.len(),
+                report.problems().len()
+            ));
+            continue;
+        }
+        for (k, val) in kv21(state.module_text(m.slug), m.slug, m.repeated).unwrap_or_default() {
+            out.push(format!(
+                "setting:{}:{k}:{}",
+                m.slug,
+                redact21(m.slug, &k, &val)
+            ));
+        }
+    }
+    for (k, _, _) in group.extras {
+        out.push(format!(
+            "setting:surface:surface.{k}:{}",
+            state.extra(group, k)
+        ));
+    }
+    if let Some(e) = load_error {
+        out.push(format!("load_error:{e}"));
+    }
+    out.push(format!("backend:stored preference; {}", group.owed));
+    out
+}
+
+fn days21(v: &str) -> String {
+    if v == "never" {
+        "never".into()
+    } else {
+        format!("{v}d")
+    }
+}
+
+fn group_plan_rows21(group: &Group21, state: &GroupState21, what: &str, arg: &str) -> Vec<String> {
+    let mut out = vec![format!("plan:{what}")];
+    let v = |slug: &str, key: &str| state.value_of(slug, key).unwrap_or_default();
+    let x = |key: &str| state.extra(group, key);
+    let preview = |out: &mut Vec<String>, note: &str| {
+        out.push(format!("execution:preview only; {note}"));
+    };
+    match (group.name, what) {
+        ("fonts-text", "install-plan") => {
+            out.push(format!(
+                "plan_install:font {arg:?} would be validated and installed for the user by the font backend"
+            ));
+            preview(&mut out, "no font file was read, installed or removed");
+        }
+        ("fonts-text", "remove-plan") => {
+            out.push(format!(
+                "plan_remove:font {arg:?} would be hidden (system faces) or removed (user faces) by the font backend"
+            ));
+            preview(&mut out, "nothing was removed");
+        }
+        ("fonts-text", "fallback-plan") => {
+            out.push(format!(
+                "plan_fallback:ui {} mono {} serif {}; fallback {}; smoothing {}; hinting {}; variable axes {}",
+                x("ui_font_family"),
+                x("mono_font_family"),
+                x("serif_font_family"),
+                x("fallback_order"),
+                x("font_smoothing"),
+                x("font_hinting"),
+                x("variable_font_axes")
+            ));
+            preview(&mut out, "text renderer leg applies these");
+        }
+        ("colour", "profile-plan") => {
+            out.push(format!(
+                "plan_profile:intent {}; assignments persist in state; colord/display leg would apply per-device profiles",
+                v("color", "color.intent")
+            ));
+            preview(&mut out, "no profile was applied");
+        }
+        ("colour", "effects-plan") => {
+            out.push(format!(
+                "plan_effects:transparency {}; animation {}; visual effects {}; cursor {} {}px",
+                x("transparency_effects"),
+                x("animation_effects"),
+                x("visual_effects"),
+                x("cursor_theme"),
+                x("cursor_size_px")
+            ));
+            preview(
+                &mut out,
+                "compositor leg applies these; nothing was repainted",
+            );
+        }
+        ("speech", "dictation-plan") => {
+            out.push(format!(
+                "plan_dictation:enabled {}; language {}; push-to-talk {}; voice typing {}",
+                v("speech", "speech.dictation_enabled"),
+                x("dictation_language"),
+                v("speech", "speech.push_to_talk"),
+                x("voice_typing")
+            ));
+            preview(
+                &mut out,
+                "no engine is bundled, nothing was heard and recordings are never retained",
+            );
+        }
+        ("speech", "tts-plan") => {
+            out.push(format!(
+                "plan_tts:voice {}; rate {} wpm; narrator settings live on accessibility-vision",
+                x("tts_voice"),
+                x("tts_rate_wpm")
+            ));
+            preview(&mut out, "nothing was spoken");
+        }
+        ("speech", "calibration-plan") => {
+            out.push(
+                "plan_refused:no voice inventory from a speech backend; calibration needs real voices and a microphone the backend reports"
+                    .into(),
+            );
+            preview(&mut out, "nothing was recorded");
+        }
+        ("remote", "remote-plan") => {
+            out.push(format!(
+                "plan_remote:desktop {}; port {}; network-level auth {}; assistance {}; invitation expiry {}h",
+                v("remote", "remote.desktop.enabled"),
+                v("remote", "remote.desktop.port"),
+                v("remote", "remote.desktop.require_network_level_auth"),
+                v("remote", "remote.assistance.enabled"),
+                v("remote", "remote.assistance.invitation_expiry_hours")
+            ));
+            preview(
+                &mut out,
+                "no listener was opened and no credential exists here",
+            );
+        }
+        ("remote", "casting-plan") => {
+            out.push(format!(
+                "plan_casting:enabled {}; discoverable {}; PIN required {} (requirement flag only; no PIN is stored)",
+                x("casting_enabled"),
+                x("casting_discoverable"),
+                x("casting_require_pin")
+            ));
+            preview(&mut out, "nothing was cast or discovered");
+        }
+        ("remote", "phone-link-plan") => {
+            out.push(format!(
+                "plan_phone_link:enabled {}; cross-device clipboard {}; dialing location {:?}",
+                x("phone_link_enabled"),
+                x("cross_device_clipboard"),
+                v("phone_modem", "phone.current_location")
+            ));
+            preview(&mut out, "no phone was linked and nothing dialed");
+        }
+        ("storage", "cleanup-plan") => {
+            out.push(format!(
+                "plan_cleanup:storage sense {}; cadence {}; temp {}; trash {}; downloads {}; confirmation required {}",
+                v("storage", "storage_sense.enabled"),
+                v("storage", "storage_sense.cadence"),
+                days21(&v("storage", "storage_sense.temp_days")),
+                days21(&v("storage", "storage_sense.trash_days")),
+                days21(&v("storage", "storage_sense.downloads_days")),
+                x("cleanup_confirm_required")
+            ));
+            preview(
+                &mut out,
+                "cleanup rules are previewed only and never delete from settings",
+            );
+        }
+        ("storage", "optimize-plan") => {
+            out.push(format!(
+                "plan_optimize:enabled {}; cadence {}; defrag floor {}% fragmentation; SSDs get TRIM, never defrag",
+                v("optimize", "optimize.enabled"),
+                v("optimize", "optimize.cadence"),
+                v("optimize", "optimize.defrag_min_fragmentation_pct")
+            ));
+            preview(&mut out, "no trim or defrag was run");
+        }
+        ("storage", "pool-plan") => {
+            out.push(format!(
+                "plan_pool:warn overcommit {}; pool creation needs the privileged helper with confirmation",
+                v("storage_spaces", "storage_spaces.warn_overcommit")
+            ));
+            preview(&mut out, "no pool was created and no disk was touched");
+        }
+        ("advanced", "about-plan") => {
+            out.push(format!(
+                "plan_about:os {}; arch {}; family {}; device specs are host-reported and none are invented here",
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                std::env::consts::FAMILY
+            ));
+            preview(&mut out, "read-only");
+        }
+        ("advanced", "developer-plan") => {
+            out.push(format!(
+                "plan_developer:developer mode {}; device discovery {}; terminal {}",
+                x("developer_mode"),
+                x("device_discovery"),
+                x("terminal_default")
+            ));
+            preview(
+                &mut out,
+                "enabling developer mode or discovery is user-only and no service was started",
+            );
+        }
+        ("advanced", "diag-report") => {
+            let report = crate::settings_graphics_diag::GraphicsDiagReport::default();
+            for line in report.to_text().lines().take(12) {
+                out.push(format!("plan_diag:{line}"));
+            }
+            preview(&mut out, "backend-supplied report; no hardware was probed");
+        }
+        ("advanced", "scheduler-plan") => {
+            out.push(format!(
+                "plan_scheduler:enabled {}; tasks are stored plans the integrator runs through confirmation",
+                v("scheduler", "scheduler.enabled")
+            ));
+            preview(&mut out, "no task was run or enabled");
+        }
+        (_, "apply-host") => {
+            out.push(format!("plan_apply:{}", group.owed));
+            preview(&mut out, "nothing was applied live");
+        }
+        _ => out.push(format!("plan_refused:unknown {} plan {what:?}", group.name)),
+    }
+    out
+}
+
+fn group_apply21(
+    group: &Group21,
+    roots: &Option<BackendRoots>,
+    slot: &mut GroupState21,
+    load_error: &Option<String>,
+    action: GroupAction21,
+    allow_loosen: bool,
+) -> SurfaceOutcome {
+    if let Some(e) = load_error {
+        return SurfaceOutcome::refused(format!("{} write refused: {e}", group.name));
+    }
+    let mut next = slot.clone();
+    let result: Result<String, SurfaceOutcome> = (|| match &action {
+        GroupAction21::Set { key, value } => {
+            if let Some(extra_key) = key.strip_prefix("surface.") {
+                let canonical = extra_validate21(group.name, group.extras, extra_key, value)
+                    .map_err(SurfaceOutcome::refused)?;
+                tighten21(
+                    group,
+                    "surface",
+                    extra_key,
+                    &next.extra(group, extra_key),
+                    &canonical,
+                    allow_loosen,
+                )?;
+                next.extras.retain(|(k, _)| k != extra_key);
+                next.extras.push((extra_key.to_string(), canonical.clone()));
+                return Ok(format!("{} {extra_key} stored: {canonical}", group.name));
+            }
+            let Some((slug, model_key)) = key.split_once(':') else {
+                return Err(SurfaceOutcome::refused(format!(
+                    "{} key {key:?} refused: use <module>:<canonical-key> or surface.<extra>",
+                    group.name
+                )));
+            };
+            let Some(m) = group.modules.iter().find(|m| m.slug == slug) else {
+                return Err(SurfaceOutcome::refused(format!(
+                    "{} key {key:?} refused: unknown module {slug:?}",
+                    group.name
+                )));
+            };
+            if !m.persisted {
+                return Err(SurfaceOutcome::refused(format!(
+                    "{slug} is report-only (backend-supplied); no setting can be stored"
+                )));
+            }
+            if credential_shaped21(model_key) && model_key != "remote.assistance.require_password" {
+                return Err(SurfaceOutcome::refused(format!(
+                    "{} key {model_key:?} refused: credential-shaped keys are never stored here",
+                    group.name
+                )));
+            }
+            let old = next.value_of(slug, model_key).ok_or_else(|| {
+                SurfaceOutcome::refused(format!(
+                    "{} key {key:?} refused: unknown key (list entries use add-lines)",
+                    group.name
+                ))
+            })?;
+            tighten21(group, slug, model_key, &old, value, allow_loosen)?;
+            let candidate_text = set_key20(next.module_text(slug), model_key, value);
+            let canonical = (m.canonical)(&candidate_text).map_err(SurfaceOutcome::refused)?;
+            if let Some(s) = next.modules.iter_mut().find(|(s, _)| s == slug) {
+                s.1 = canonical;
+            }
+            Ok(format!(
+                "{} {slug}:{model_key} stored: {}",
+                group.name,
+                redact21(slug, model_key, value)
+            ))
+        }
+        GroupAction21::AddLines { module, lines } => {
+            if !allow_loosen {
+                return Err(refuse_loosen(group.name, "list entry add"));
+            }
+            let Some(m) = group.modules.iter().find(|m| m.slug == module) else {
+                return Err(SurfaceOutcome::refused(format!(
+                    "{} module {module:?} refused: unknown module",
+                    group.name
+                )));
+            };
+            if !m.persisted {
+                return Err(SurfaceOutcome::refused(format!(
+                    "{module} is report-only (backend-supplied); no entry can be stored"
+                )));
+            }
+            let mut candidate_text = next.module_text(module).to_string();
+            if !candidate_text.is_empty() && !candidate_text.ends_with('\n') {
+                candidate_text.push('\n');
+            }
+            for line in lines.split(';') {
+                let line = line.trim();
+                if line.is_empty() || !line.contains('=') || line.chars().any(|c| c.is_control()) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "{} add-lines refused: {line:?} is not a canonical key=value line",
+                        group.name
+                    )));
+                }
+                candidate_text.push_str(line);
+                candidate_text.push('\n');
+            }
+            let canonical = (m.canonical)(&candidate_text).map_err(SurfaceOutcome::refused)?;
+            if let Some(s) = next.modules.iter_mut().find(|(s, _)| s == module) {
+                s.1 = canonical;
+            }
+            Ok(format!("{} {module} entries stored", group.name))
+        }
+        GroupAction21::RemoveLine { module, line } => {
+            if !allow_loosen {
+                return Err(refuse_loosen(group.name, "list entry remove"));
+            }
+            let Some(m) = group.modules.iter().find(|m| m.slug == module) else {
+                return Err(SurfaceOutcome::refused(format!(
+                    "{} module {module:?} refused: unknown module",
+                    group.name
+                )));
+            };
+            if !m.persisted {
+                return Err(SurfaceOutcome::refused(format!(
+                    "{module} is report-only (backend-supplied); no entry can be removed"
+                )));
+            }
+            let mut removed = false;
+            let kept: Vec<&str> = next
+                .module_text(module)
+                .lines()
+                .filter(|l| {
+                    if !removed && l.trim() == line.trim() {
+                        removed = true;
+                        false
+                    } else {
+                        true
+                    }
+                })
+                .collect();
+            if !removed {
+                return Err(SurfaceOutcome::refused(format!(
+                    "{} remove-line refused: no such line in {module}",
+                    group.name
+                )));
+            }
+            let canonical = (m.canonical)(&kept.join("\n")).map_err(SurfaceOutcome::refused)?;
+            if let Some(s) = next.modules.iter_mut().find(|(s, _)| s == module) {
+                s.1 = canonical;
+            }
+            Ok(format!("{} {module} entry removed stored", group.name))
+        }
+        GroupAction21::Reset => {
+            if !allow_loosen {
+                return Err(refuse_loosen(group.name, "reset"));
+            }
+            next = GroupState21::default_for(group);
+            Ok(format!("{} section reset stored", group.name))
+        }
+    })();
+    match result {
+        Ok(message) => {
+            // Persist every module file plus the extras file
+            // through the guarded backend path (atomic 0600,
+            // symlink/corrupt refused, consumer syncs run).
+            if let Some(roots) = roots {
+                for m in group.modules {
+                    if !m.persisted {
+                        continue;
+                    }
+                    if let Err(e) = write_state_text(roots, m.slug, next.module_text(m.slug)) {
+                        return SurfaceOutcome::refused(format!(
+                            "{} write refused: {e}",
+                            group.name
+                        ));
+                    }
+                }
+                if let Err(e) =
+                    write_state_text(roots, group.extras_module, &next.extras_text(group))
+                {
+                    return SurfaceOutcome::refused(format!("{} write refused: {e}", group.name));
+                }
+                *slot = next;
+                SurfaceOutcome::applied(format!("{message}; saved (atomic, 0600); {}", group.owed))
+            } else {
+                *slot = next;
+                SurfaceOutcome::applied(format!("{message}; {}", group.owed))
+            }
+        }
+        Err(out) => out,
     }
 }
 
@@ -18375,6 +19980,294 @@ mod tests {
         assert!(corrupt.load_error.is_some());
         assert_eq!(
             corrupt.apply(GamingAction::Reset, true).status,
+            SurfaceStatus::Refused
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn shell_next21_grouped_applet_registry_surfaces() {
+        let dir = std::env::temp_dir().join(format!("crabby-next21-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let roots = crate::settings_applet_backends::BackendRoots {
+            state_dir: dir.join("applets"),
+            config_home: dir.join("config"),
+        };
+        std::fs::create_dir_all(&roots.state_dir).unwrap();
+        std::fs::create_dir_all(&roots.config_home).unwrap();
+        let set = |key: &str, value: &str| GroupAction21::Set {
+            key: key.to_string(),
+            value: value.to_string(),
+        };
+
+        // Fonts/text: extras + model keys, bounds refuse with
+        // out-of-bounds wording, face list lines persist.
+        let mut fonts = FontsTextSurface::with_roots(roots.clone());
+        assert!(fonts
+            .apply(set("surface.ui_font_family", "Inter"), false)
+            .is_applied());
+        assert!(fonts
+            .apply(set("fonts:fonts.show_hidden", "true"), true)
+            .is_applied());
+        let out = fonts.apply(set("surface.fallback_order", ""), true);
+        assert_eq!(out.status, SurfaceStatus::Refused);
+        assert!(fonts
+            .apply(
+                GroupAction21::AddLines {
+                    module: "fonts".into(),
+                    lines: "font.Inter:Regular=400:ttf:user:enabled".into(),
+                },
+                true,
+            )
+            .is_applied());
+        assert!(
+            fonts
+                .apply(set("charmap:charmap.copy", "U+0041"), false)
+                .status
+                == SurfaceStatus::Refused
+        );
+        assert!(fonts
+            .plan_rows("install-plan", "Inter")
+            .iter()
+            .any(|r| r.contains("preview only")));
+        let rows = FontsTextSurface::with_roots(roots.clone()).state_rows();
+        assert!(rows.iter().any(|r| r == "ui_font:Inter"));
+        assert!(rows.iter().any(|r| r == "font_faces:1"));
+
+        // Colour: agent cannot enable transparency/animation.
+        let mut colour = ColourSurface::with_roots(roots.clone());
+        assert_eq!(
+            colour
+                .apply(set("surface.transparency_effects", "true"), false)
+                .status,
+            SurfaceStatus::Refused
+        );
+        assert!(colour
+            .apply(set("surface.cursor_size_px", "32"), false)
+            .is_applied());
+        let out = colour.apply(set("surface.cursor_size_px", "999"), true);
+        assert_eq!(out.status, SurfaceStatus::Refused);
+        assert!(out.message.contains("out of bounds"), "{}", out.message);
+        assert!(colour
+            .apply(
+                GroupAction21::AddLines {
+                    module: "color".into(),
+                    lines: "color.profile.demo.icc=display:Demo".into(),
+                },
+                true,
+            )
+            .is_applied());
+
+        // Speech: enable is user-only, push-to-talk protected,
+        // recordings never retained.
+        let mut speech = SpeechTypingSurface::with_roots(roots.clone());
+        assert_eq!(
+            speech
+                .apply(set("speech:speech.dictation_enabled", "true"), false)
+                .status,
+            SurfaceStatus::Refused
+        );
+        assert!(speech
+            .apply(set("speech:speech.dictation_enabled", "true"), true)
+            .is_applied());
+        assert_eq!(
+            speech
+                .apply(set("speech:speech.push_to_talk", "false"), false)
+                .status,
+            SurfaceStatus::Refused
+        );
+        assert_eq!(
+            speech
+                .apply(set("surface.voice_typing", "true"), false)
+                .status,
+            SurfaceStatus::Refused
+        );
+        let rows = speech.state_rows();
+        assert!(rows
+            .iter()
+            .any(|r| r.starts_with("recordings_retained:false")));
+        assert!(speech
+            .plan_rows("calibration-plan", "")
+            .iter()
+            .any(|r| r.starts_with("plan_refused:")));
+
+        // Remote/casting: enable/port/NLA/PIN tighten-only,
+        // allowed-user list lines, credential keys refuse.
+        let mut remote = RemoteCastingSurface::with_roots(roots.clone());
+        assert_eq!(
+            remote
+                .apply(set("remote:remote.desktop.enabled", "true"), false)
+                .status,
+            SurfaceStatus::Refused
+        );
+        assert!(remote
+            .apply(
+                GroupAction21::AddLines {
+                    module: "remote".into(),
+                    lines: "remote.desktop.allowed_user=alice".into(),
+                },
+                true,
+            )
+            .is_applied());
+        assert_eq!(
+            remote
+                .apply(
+                    set("remote:remote.desktop.require_network_level_auth", "false"),
+                    false
+                )
+                .status,
+            SurfaceStatus::Refused
+        );
+        assert_eq!(
+            remote
+                .apply(set("surface.casting_require_pin", "false"), false)
+                .status,
+            SurfaceStatus::Refused
+        );
+        assert_eq!(
+            remote
+                .apply(set("surface.casting_enabled", "true"), false)
+                .status,
+            SurfaceStatus::Refused
+        );
+        assert!(remote
+            .apply(set("remote:remote.desktop.enabled", "true"), true)
+            .is_applied());
+        let out = remote.apply(set("remote:remote.desktop.password", "x"), true);
+        assert_eq!(out.status, SurfaceStatus::Refused);
+        assert!(remote
+            .plan_rows("casting-plan", "")
+            .iter()
+            .any(|r| r.contains("no PIN is stored")));
+
+        // Storage: cleanup enable/retention tighten-only,
+        // agent-permission keys user-only, preview only.
+        let mut storage = StorageMaintenanceSurface::with_roots(roots.clone());
+        assert_eq!(
+            storage
+                .apply(set("storage:storage_sense.enabled", "true"), false)
+                .status,
+            SurfaceStatus::Refused
+        );
+        assert!(storage
+            .apply(set("storage:storage_sense.temp_days", "60"), true)
+            .is_applied());
+        assert_eq!(
+            storage
+                .apply(set("storage:storage_sense.temp_days", "7"), false)
+                .status,
+            SurfaceStatus::Refused,
+            "agent may not shorten cleanup retention"
+        );
+        let out = storage.apply(set("storage:storage.low_space_warn_pct", "999"), true);
+        assert_eq!(out.status, SurfaceStatus::Refused);
+        assert!(out.message.contains("out of bounds"), "{}", out.message);
+        assert_eq!(
+            storage
+                .apply(set("storage:agent.require_audit", "false"), false)
+                .status,
+            SurfaceStatus::Refused
+        );
+        assert!(storage
+            .plan_rows("cleanup-plan", "")
+            .iter()
+            .any(|r| r.contains("never delete")));
+
+        // Advanced: developer/discovery/clipboard-sync enable
+        // user-only, env/config values user-only and
+        // credential-shaped names refuse for everyone, scheduler
+        // task lines persist but never run, diag report-only.
+        let mut adv = AdvancedSystemSurface::with_roots(roots.clone());
+        for key in [
+            "surface.developer_mode",
+            "surface.device_discovery",
+            "surface.clipboard_sync",
+        ] {
+            assert_eq!(
+                adv.apply(set(key, "true"), false).status,
+                SurfaceStatus::Refused,
+                "{key}"
+            );
+        }
+        assert!(adv
+            .apply(
+                GroupAction21::AddLines {
+                    module: "advanced".into(),
+                    lines: "user.EDITOR=crabby-editor".into(),
+                },
+                true,
+            )
+            .is_applied());
+        assert_eq!(
+            adv.apply(set("advanced:user.EDITOR", "other"), false)
+                .status,
+            SurfaceStatus::Refused
+        );
+        let out = adv.apply(
+            GroupAction21::AddLines {
+                module: "advanced".into(),
+                lines: "user.API_TOKEN=abc".into(),
+            },
+            true,
+        );
+        assert_eq!(out.status, SurfaceStatus::Refused);
+        let rows = adv.state_rows();
+        assert!(
+            rows.iter().any(|r| r.contains("user.EDITOR:<redacted")),
+            "{rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|r| r.contains("crabby-editor")),
+            "env values redacted"
+        );
+        assert!(adv
+            .apply(
+                GroupAction21::AddLines {
+                    module: "scheduler".into(),
+                    lines: "task.demo.name=Demo;task.demo.program=/bin/true;task.demo.trigger=daily:09:00;task.demo.enabled=false".into(),
+                },
+                true,
+            )
+            .is_applied());
+        assert_eq!(
+            adv.apply(set("scheduler:task.demo.enabled", "true"), false)
+                .status,
+            SurfaceStatus::Refused
+        );
+        assert_eq!(
+            adv.apply(set("graphics_diag:os_build", "1"), true).status,
+            SurfaceStatus::Refused
+        );
+        assert!(adv
+            .plan_rows("diag-report", "")
+            .iter()
+            .any(|r| r.contains("no hardware was probed")));
+        assert!(adv
+            .plan_rows("about-plan", "")
+            .iter()
+            .any(|r| r.contains("none are invented")));
+
+        // State files are 0600 and corrupt state refuses writes.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for module in ["fonts", "remote", "storage", "advanced", "fonts_text"] {
+                let mode =
+                    std::fs::metadata(crate::settings_applet_backends::state_file(&roots, module))
+                        .unwrap()
+                        .permissions()
+                        .mode();
+                assert_eq!(mode & 0o777, 0o600, "{module}");
+            }
+        }
+        std::fs::write(
+            crate::settings_applet_backends::state_file(&roots, "speech"),
+            "speech.enabled=maybe\n",
+        )
+        .unwrap();
+        let mut corrupt = SpeechTypingSurface::with_roots(roots.clone());
+        assert!(corrupt.load_error.is_some());
+        assert_eq!(
+            corrupt.apply(GroupAction21::Reset, true).status,
             SurfaceStatus::Refused
         );
         let _ = std::fs::remove_dir_all(&dir);

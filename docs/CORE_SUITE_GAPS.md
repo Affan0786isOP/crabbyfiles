@@ -2093,6 +2093,84 @@ default-apps registry/xdg-mime, compositor display apply,
 accountsservice/logind), live enforcement and real-host
 proof in TESTING_BACKLOG.
 
+## Closed 2026-12-19 (Shell fonts/colour/speech/remote/storage/advanced, chief/shell-next21)
+
+Full remaining-model audit of every `settings_*` module
+(line counts at base 35d8ba24; "surface" = shared Settings
+card + surfaces CLI + agent verbs):
+
+| Module | Lines | Before | Disposition |
+|---|---:|---|---|
+| settings_storage | 3054 | lib/registry/applet-plans only | storage-maintenance |
+| settings_scheduler | 956 | lib/registry/applet-backend | advanced-system |
+| settings_troubleshoot | 906 | lib/registry/applet-backend | advanced-system |
+| settings_graphics_diag | 831 | lib/registry, report-only | advanced-system (report) |
+| settings_power_plans | 793 | lib/registry/applet-backend, type reused by idle | advanced-system |
+| settings_speech | 701 | lib/registry/applet-backend, plans preview read | speech-typing |
+| settings_phone_modem | 666 | lib/registry/applet-backend, plans preview read | remote-casting |
+| settings_explorer_options | 659 | lib/registry/applet-backend/consumers | advanced-system |
+| settings_env | 653 | lib/registry/applet-backend | advanced-system |
+| settings_remote | 635 | lib/registry/applet-backend, plans preview read | remote-casting |
+| settings_storage_spaces | 600 | lib/registry/applet-backend/plans | storage-maintenance |
+| settings_optimize | 578 | lib/registry/applet-backend | storage-maintenance |
+| settings_charmap | 530 | lib/registry/applet-backend/consumers | fonts-text |
+| settings_fonts | 495 | lib/registry/applet-backend | fonts-text |
+| settings_config_editor | 490 | lib/registry/applet-backend/consumers | advanced-system |
+| settings_color | 481 | lib/registry/applet-backend | colour-effects |
+
+Already-wired settings models (verified, not rebuilt):
+accessibility, accounts, apps, devices, display, family,
+gaming, input, multitasking, network, notifications,
+personalization, policy, power, privacy_security, search,
+sound, system_update, time_language (shared surfaces from
+shell-next16..20). Infrastructure, not settings models:
+applet_backends/consumers/plans/probes (guarded state files,
+consumer syncs, PlansSurface previews), apply_engine,
+backends, backends_platform, bundle, change_history,
+control_applets (icon view driven from main), core,
+deeplink, migration, network_backend, profiles, registry
+(engines/registry driven by main/settings/agent paths).
+
+The six grouped surfaces in shell_surfaces are the single
+shared entry points for the Settings "fonts-text"/
+"colour-effects"/"speech-typing"/"remote-casting"/
+"storage-maintenance"/"advanced-system" cards, CLI
+`surfaces fonts-text|colour|speech|remote|storage|advanced
+...` (canonical `<module>:<key>` grammar: every model key
+reachable, add-lines/remove-line for list entries,
+unknown/duplicate/non-canonical keys refuse, bounds refuse
+with out-of-bounds wording, never clamp), and twelve agent
+verbs (catalog 775 to 787, measured from the pin test; all
+state verbs sensitive, all apply verbs
+host-confirmation-only, agent writes tighten-only:
+remote/casting/developer-mode/discovery/clipboard-sync/
+speech/dictation/voice-typing/scheduler/optimize/
+storage-sense cannot be enabled, push-to-talk/NLA/
+assistance-password/casting-PIN/cleanup-confirmation
+protections cannot be disabled, cleanup retention cannot
+be shortened, env/config values and agent-permission keys
+are user-only; no credential/unlock/remote-secret/PIN/
+install/dial/delete/run verb, asserted in tests;
+credential-shaped keys/names refuse for everyone and
+env/config/task-arg values are redacted in state rows).
+Model state persists through each module's existing guarded
+applet-backend state file; `storage` and the six
+group-extras files join SURFACE_BACKEND_MODULES
+(canonicalized, atomic 0600, symlink/corrupt refused).
+Graphics diagnostic stays report-only (backend-supplied,
+honest empty report). Font install/remove, colour-profile
+apply, speech/dictation/TTS, remote/casting/phone-link,
+cleanup/optimize/pool, scheduler/troubleshooter/developer
+execution are preview plans with honest refusals;
+recordings are never retained and cleanup/remote/casting
+never execute from settings. The settings model-only
+backlog is now empty; remaining gaps are the host backend
+legs owed for every surface (fontconfig/text renderer,
+colord/compositor, speech engine, remote/casting host,
+storage privileged helper, systemd/env/config/explorer/
+power host legs) and real-host proof in TESTING_BACKLOG.
+No live enforcement is claimed.
+
 ## Closed 2026-12-19 (Shell gaming/accessibility/multitasking/input, chief/shell-next20)
 
 Fresh model-only audit: `settings_multitasking` (4,273

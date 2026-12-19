@@ -207,19 +207,20 @@ use crabby_shell::settings_profiles::{self, ProfileStore};
 use crabby_shell::settings_registry;
 use crabby_shell::shell_surfaces::{
     desktop_grid, desktop_metas as shared_desktop_metas, AccessibilityAction, AccessibilitySurface,
-    AccountsAction, AccountsSurface, AppsAction, AppsSurface, DesktopAction, DesktopSurface,
-    DevicesAction, DevicesSurface, DigestAction, DisplayAction, DisplaySurface, FamilyAction,
-    FamilySurface, FocusAction, FocusSurface, GamingAction, GamingSurface, IdleAction2,
-    IdleSurface, InputAction, InputSurface, LayoutAction, LayoutSurface, LockSurface,
-    MultitaskingAction, MultitaskingSurface, NetworkAction, NetworkSurface, NotificationAction2,
-    NotificationSurface, PersonalizationAction, PersonalizationSurface, PlanRequest, PlansSurface,
-    PolicyAction, PolicyAuditAction, PolicyAuditSurface, PolicySurface, PowerAction, PowerSurface,
-    PrivacyAction, PrivacySurface, ProgressAction, ProgressSurface, QuickAction, QuickSurface,
-    SearchAction, SearchSurface, SessionAction, SessionSurface, SoundAction, SoundSurface,
-    StartAction, StartSurface, StatusInputs, SwitcherAction, SwitcherSurface, TaskbarPinAction,
-    TaskbarSurface, TimeLanguageAction, TimeLanguageSurface, ToastVerdict, TraySurface,
-    TraySurfaceAction, UpdateAction, UpdateSurface, WindowAction, WindowSurface,
-    DESKTOP_SUITE_ICONS,
+    AccountsAction, AccountsSurface, AdvancedSystemSurface, AppsAction, AppsSurface, ColourSurface,
+    DesktopAction, DesktopSurface, DevicesAction, DevicesSurface, DigestAction, DisplayAction,
+    DisplaySurface, FamilyAction, FamilySurface, FocusAction, FocusSurface, FontsTextSurface,
+    GamingAction, GamingSurface, GroupAction21, IdleAction2, IdleSurface, InputAction,
+    InputSurface, LayoutAction, LayoutSurface, LockSurface, MultitaskingAction,
+    MultitaskingSurface, NetworkAction, NetworkSurface, NotificationAction2, NotificationSurface,
+    PersonalizationAction, PersonalizationSurface, PlanRequest, PlansSurface, PolicyAction,
+    PolicyAuditAction, PolicyAuditSurface, PolicySurface, PowerAction, PowerSurface, PrivacyAction,
+    PrivacySurface, ProgressAction, ProgressSurface, QuickAction, QuickSurface,
+    RemoteCastingSurface, SearchAction, SearchSurface, SessionAction, SessionSurface, SoundAction,
+    SoundSurface, SpeechTypingSurface, StartAction, StartSurface, StatusInputs,
+    StorageMaintenanceSurface, SwitcherAction, SwitcherSurface, TaskbarPinAction, TaskbarSurface,
+    TimeLanguageAction, TimeLanguageSurface, ToastVerdict, TraySurface, TraySurfaceAction,
+    UpdateAction, UpdateSurface, WindowAction, WindowSurface, DESKTOP_SUITE_ICONS,
 };
 use crabby_shell::start_menu_model::{GridCell, RecentKind, StartLayout};
 use crabby_shell::switcher::{
@@ -623,6 +624,22 @@ struct Shell {
     accessibility_lines: Vec<String>,
     multitasking_lines: Vec<String>,
     input_lines: Vec<String>,
+    /// Remaining applet/registry models grouped (shell-next21;
+    /// Settings search "fonts-text" / "colour-effects" /
+    /// "speech-typing" / "remote-casting" /
+    /// "storage-maintenance" / "advanced-system").
+    fonts_text: FontsTextSurface,
+    colour_surface: ColourSurface,
+    speech_typing: SpeechTypingSurface,
+    remote_casting: RemoteCastingSurface,
+    storage_maintenance: StorageMaintenanceSurface,
+    advanced_system: AdvancedSystemSurface,
+    fonts_text_lines: Vec<String>,
+    colour_lines: Vec<String>,
+    speech_lines: Vec<String>,
+    remote_lines: Vec<String>,
+    storage_lines: Vec<String>,
+    advanced_lines: Vec<String>,
     /// Selected layout row in the Settings layouts card.
     layout_sel: usize,
     /// Layout rename text entry: (old name, draft).
@@ -898,6 +915,18 @@ impl Shell {
             accessibility_lines: Vec::new(),
             multitasking_lines: Vec::new(),
             input_lines: Vec::new(),
+            fonts_text: FontsTextSurface::load(),
+            colour_surface: ColourSurface::load(),
+            speech_typing: SpeechTypingSurface::load(),
+            remote_casting: RemoteCastingSurface::load(),
+            storage_maintenance: StorageMaintenanceSurface::load(),
+            advanced_system: AdvancedSystemSurface::load(),
+            fonts_text_lines: Vec::new(),
+            colour_lines: Vec::new(),
+            speech_lines: Vec::new(),
+            remote_lines: Vec::new(),
+            storage_lines: Vec::new(),
+            advanced_lines: Vec::new(),
             layout_sel: 0,
             layout_rename: None,
             last_surface_poll: Instant::now(),
@@ -2625,6 +2654,18 @@ impl Shell {
         self.multitasking_lines = self.multitasking.state_rows();
         self.input_surface.reload();
         self.input_lines = self.input_surface.state_rows();
+        self.fonts_text.reload();
+        self.fonts_text_lines = self.fonts_text.state_rows();
+        self.colour_surface.reload();
+        self.colour_lines = self.colour_surface.state_rows();
+        self.speech_typing.reload();
+        self.speech_lines = self.speech_typing.state_rows();
+        self.remote_casting.reload();
+        self.remote_lines = self.remote_casting.state_rows();
+        self.storage_maintenance.reload();
+        self.storage_lines = self.storage_maintenance.state_rows();
+        self.advanced_system.reload();
+        self.advanced_lines = self.advanced_system.state_rows();
     }
     /// Poll the cross-process seams on the existing tick:
     /// progress reports, snooze wake-ups, tray attention badge.
@@ -10350,6 +10391,56 @@ fn shell_settings_rows(shell: &Shell) -> Vec<settings::Row> {
             ),
         ),
         (
+            "shell.fonts-text.open",
+            shell.locale.t("fonts_text").to_string(),
+            format!(
+                "Fonts: UI {}, mono {}; search fonts-text for font families, smoothing, fallback and character map",
+                shell.fonts_text.state.extra("ui_font_family"),
+                shell.fonts_text.state.extra("mono_font_family")
+            ),
+        ),
+        (
+            "shell.colour-effects.open",
+            shell.locale.t("colour_effects").to_string(),
+            format!(
+                "Colour: transparency {}, visual effects {}; search colour-effects for ICC profiles, accent history and cursor theme",
+                shell.colour_surface.state.extra("transparency_effects"),
+                shell.colour_surface.state.extra("visual_effects")
+            ),
+        ),
+        (
+            "shell.speech-typing.open",
+            shell.locale.t("speech_typing").to_string(),
+            format!(
+                "Speech: language {}, TTS {} wpm; search speech-typing for dictation, voices and typing suggestions",
+                shell.speech_typing.state.extra("recognition_language"),
+                shell.speech_typing.state.extra("tts_rate_wpm")
+            ),
+        ),
+        (
+            "shell.remote-casting.open",
+            shell.locale.t("remote_casting").to_string(),
+            format!(
+                "Remote: casting {}, PIN required {}; search remote-casting for remote desktop, assistance and phone link",
+                shell.remote_casting.state.extra("casting_enabled"),
+                shell.remote_casting.state.extra("casting_require_pin")
+            ),
+        ),
+        (
+            "shell.storage-maintenance.open",
+            shell.locale.t("storage_maintenance").to_string(),
+            "Storage: cleanup rules preview only; search storage-maintenance for storage sense, pools and optimize".to_string(),
+        ),
+        (
+            "shell.advanced-system.open",
+            shell.locale.t("advanced_system").to_string(),
+            format!(
+                "Advanced: developer mode {}, clipboard sync {}; search advanced-system for environment, scheduler, explorer options and about",
+                shell.advanced_system.state.extra("developer_mode"),
+                shell.advanced_system.state.extra("clipboard_sync")
+            ),
+        ),
+        (
             "shell.privacy-security.open",
             shell.locale.t("privacy_security").to_string(),
             format!(
@@ -11035,6 +11126,18 @@ fn surface_card_term(shell: &Shell) -> Option<&'static str> {
             Some("multitasking-windows")
         }
         "input-devices" | "input" | "touchpad" | "pen settings" => Some("input-devices"),
+        "fonts-text" | "fonts" | "character map" | "font smoothing" => Some("fonts-text"),
+        "colour-effects" | "colour" | "color management" | "visual effects" => {
+            Some("colour-effects")
+        }
+        "speech-typing" | "speech" | "dictation" | "voice typing" => Some("speech-typing"),
+        "remote-casting" | "remote desktop" | "casting" | "phone link" => Some("remote-casting"),
+        "storage-maintenance" | "storage sense" | "storage spaces" | "optimize drives" => {
+            Some("storage-maintenance")
+        }
+        "advanced-system" | "advanced" | "developer options" | "clipboard history" | "about" => {
+            Some("advanced-system")
+        }
         _ => None,
     }
 }
@@ -11548,9 +11651,172 @@ fn humanize_surface_row(row: &str) -> String {
             "Touch keyboard: {}",
             if rest == "true" { "on" } else { "off" }
         ),
+        "ui_font" => format!("UI font: {rest}"),
+        "mono_font" => format!("Monospace font: {rest}"),
+        "serif_font" => format!("Serif font: {rest}"),
+        "font_smoothing" => format!("Font smoothing: {rest}"),
+        "font_hinting" => format!("Font hinting: {rest}"),
+        "fallback_order" => format!("Fallback order: {rest}"),
+        "show_hidden_fonts" => format!(
+            "Show hidden fonts: {}",
+            if rest == "true" { "yes" } else { "no" }
+        ),
+        "charmap_block" => format!("Character map block: {rest}"),
+        "font_faces" => format!("Font faces stored: {rest}"),
+        "colour_intent" => format!("Rendering intent: {rest}"),
+        "accent_history" => format!("Accent history: {rest}"),
+        "transparency_effects" => format!(
+            "Transparency effects: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "animation_effects" => format!(
+            "Animation effects: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "visual_effects" => format!("Visual effects: {rest}"),
+        "cursor_theme" => format!("Cursor theme: {rest}"),
+        "cursor_size_px" => format!("Cursor size: {rest} px"),
+        "colour_profiles" => format!("Colour profiles stored: {rest}"),
+        "speech_enabled" => format!(
+            "Speech recognition: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "dictation" => format!("Dictation: {}", if rest == "true" { "on" } else { "off" }),
+        "voice_commands" => format!(
+            "Voice commands: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "push_to_talk" => format!(
+            "Push to talk: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "recognition_language" => format!("Recognition language: {rest}"),
+        "tts_voice" => format!("Text-to-speech voice: {rest}"),
+        "tts_rate_wpm" => format!("Speech rate: {rest} wpm"),
+        "typing_suggestions" => format!(
+            "Typing suggestions: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "voice_typing" => format!(
+            "Voice typing: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "recordings_retained" => format!("Recordings retained: {rest}"),
+        "remote_desktop" => format!(
+            "Remote desktop: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "remote_port" => format!("Remote port: {rest}"),
+        "network_level_auth" => format!(
+            "Network-level auth: {}",
+            if rest == "true" { "required" } else { "off" }
+        ),
+        "remote_assistance" => format!(
+            "Remote assistance: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "casting" => format!("Casting: {}", if rest == "true" { "on" } else { "off" }),
+        "casting_discoverable" => format!(
+            "Casting discoverable: {}",
+            if rest == "true" { "yes" } else { "no" }
+        ),
+        "casting_require_pin" => format!(
+            "Casting PIN: {}",
+            if rest == "true" {
+                "required"
+            } else {
+                "not required"
+            }
+        ),
+        "phone_link" => format!("Phone link: {}", if rest == "true" { "on" } else { "off" }),
+        "current_dialing_location" => format!(
+            "Dialing location: {}",
+            if rest.is_empty() { "none" } else { rest }
+        ),
+        "storage_sense" => format!(
+            "Storage sense: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "storage_sense_cadence" => format!("Cleanup cadence: {rest}"),
+        "temp_days" => format!("Delete temp after: {rest} days"),
+        "trash_days" => format!("Empty trash after: {rest} days"),
+        "low_space_warn_pct" => format!("Low-space warning: {rest}%"),
+        "cleanup_confirm_required" => format!(
+            "Cleanup confirmation: {}",
+            if rest == "true" { "required" } else { "off" }
+        ),
+        "optimize_enabled" => format!(
+            "Optimize schedule: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "optimize_cadence" => format!("Optimize cadence: {rest}"),
+        "warn_overcommit" => format!(
+            "Pool overcommit warning: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "volumes" => format!("Volumes seen: {rest}"),
+        "developer_mode" => format!(
+            "Developer mode: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "device_discovery" => format!(
+            "Device discovery: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "terminal_default" => format!("Terminal default: {rest}"),
+        "clipboard_history" => format!(
+            "Clipboard history: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "clipboard_sync" => format!(
+            "Clipboard sync: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "rotation_lock" => format!(
+            "Rotation lock: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "tablet_mode" => format!("Tablet mode: {}", if rest == "true" { "on" } else { "off" }),
+        "sensor_access" => format!("Sensor access: {rest}"),
+        "scheduler_enabled" => format!(
+            "Task scheduler: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "active_power_plan" => format!("Active power plan: {rest}"),
+        "about" => format!("About: {rest}"),
         "load_error" => format!("State file problem: {rest}"),
         _ => row.replace('_', " "),
     }
+}
+
+/// Grouped applet/registry card content (shell-next21): pick
+/// the human summary rows, append the honest host-leg note.
+fn group_card21(
+    lines: &[String],
+    prefixes: &[&str],
+    title: String,
+    buttons: Vec<String>,
+    note: &str,
+    empty: &str,
+) -> (String, Vec<String>, Vec<String>) {
+    let rows: Vec<String> = if lines.is_empty() {
+        vec![empty.to_string()]
+    } else if lines.iter().any(|r| r.starts_with("plan")) {
+        lines
+            .iter()
+            .take(9)
+            .map(|r| humanize_surface_row(r))
+            .collect()
+    } else {
+        lines
+            .iter()
+            .filter(|r| prefixes.iter().any(|k| r.starts_with(k)))
+            .take(9)
+            .map(|r| humanize_surface_row(r))
+            .chain(std::iter::once(note.to_string()))
+            .collect()
+    };
+    (title, rows, buttons)
 }
 
 fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<String>) {
@@ -12413,6 +12679,143 @@ fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<
                 ],
             )
         }
+        "fonts-text" => group_card21(
+            &shell.fonts_text_lines,
+            &[
+                "ui_font:",
+                "mono_font:",
+                "serif_font:",
+                "font_smoothing:",
+                "font_hinting:",
+                "fallback_order:",
+                "show_hidden_fonts:",
+                "charmap_block:",
+                "font_faces:",
+            ],
+            shell.locale.t("fonts_text").into(),
+            vec![
+                "Smoothing grayscale".into(),
+                "Fallback plan".into(),
+                "Install plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Stored prefs; fontconfig leg installs and renders, nothing runs from here.",
+            "Fonts state loads on the next surface poll.",
+        ),
+        "colour-effects" => group_card21(
+            &shell.colour_lines,
+            &[
+                "colour_intent:",
+                "accent_history:",
+                "transparency_effects:",
+                "animation_effects:",
+                "visual_effects:",
+                "cursor_theme:",
+                "cursor_size_px:",
+                "colour_profiles:",
+            ],
+            shell.locale.t("colour_effects").into(),
+            vec![
+                "Transparency off".into(),
+                "Profile plan".into(),
+                "Effects plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Stored prefs; colord and compositor legs apply them, nothing repaints here.",
+            "Colour state loads on the next surface poll.",
+        ),
+        "speech-typing" => group_card21(
+            &shell.speech_lines,
+            &[
+                "speech_enabled:",
+                "dictation:",
+                "voice_commands:",
+                "push_to_talk:",
+                "recognition_language:",
+                "tts_voice:",
+                "tts_rate_wpm:",
+                "typing_suggestions:",
+                "recordings_retained:",
+            ],
+            shell.locale.t("speech_typing").into(),
+            vec![
+                "Dictation off".into(),
+                "TTS plan".into(),
+                "Dictation plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Stored prefs; speech engine leg hears and speaks, recordings never retained.",
+            "Speech state loads on the next surface poll.",
+        ),
+        "remote-casting" => group_card21(
+            &shell.remote_lines,
+            &[
+                "remote_desktop:",
+                "remote_port:",
+                "network_level_auth:",
+                "remote_assistance:",
+                "casting:",
+                "casting_discoverable:",
+                "casting_require_pin:",
+                "phone_link:",
+                "current_dialing_location:",
+            ],
+            shell.locale.t("remote_casting").into(),
+            vec![
+                "Remote off".into(),
+                "Remote plan".into(),
+                "Casting plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Stored prefs; remote host leg connects and casts, nothing listens here.",
+            "Remote state loads on the next surface poll.",
+        ),
+        "storage-maintenance" => group_card21(
+            &shell.storage_lines,
+            &[
+                "storage_sense:",
+                "storage_sense_cadence:",
+                "temp_days:",
+                "trash_days:",
+                "low_space_warn_pct:",
+                "cleanup_confirm_required:",
+                "optimize_enabled:",
+                "warn_overcommit:",
+                "volumes:",
+            ],
+            shell.locale.t("storage_maintenance").into(),
+            vec![
+                "Storage sense off".into(),
+                "Cleanup plan".into(),
+                "Optimize plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Stored prefs; cleanup is preview only and never deletes from here.",
+            "Storage state loads on the next surface poll.",
+        ),
+        "advanced-system" => group_card21(
+            &shell.advanced_lines,
+            &[
+                "developer_mode:",
+                "device_discovery:",
+                "terminal_default:",
+                "clipboard_history:",
+                "clipboard_sync:",
+                "rotation_lock:",
+                "tablet_mode:",
+                "sensor_access:",
+                "active_power_plan:",
+            ],
+            shell.locale.t("advanced_system").into(),
+            vec![
+                "Developer off".into(),
+                "About plan".into(),
+                "Diagnostics".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Stored prefs; host legs apply them, no task or fix runs from here.",
+            "Advanced state loads on the next surface poll.",
+        ),
         _ => {
             let lines: Vec<String> = if shell.audit_lines.is_empty() {
                 vec!["Policy audit loads on the next surface poll.".into()]
@@ -15299,6 +15702,156 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                     shell.refresh_surface_caches();
                                     shell.status = "Input refreshed".into();
                                 }
+                                ("fonts-text", 0) => {
+                                    let out = shell.fonts_text.apply(
+                                        GroupAction21::Set {
+                                            key: "surface.font_smoothing".into(),
+                                            value: "grayscale".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("fonts-text", 1) => {
+                                    shell.fonts_text_lines =
+                                        shell.fonts_text.plan_rows("fallback-plan", "");
+                                    shell.status = "Fallback plan: preview only".into();
+                                }
+                                ("fonts-text", 2) => {
+                                    shell.fonts_text_lines =
+                                        shell.fonts_text.plan_rows("install-plan", "example-font");
+                                    shell.status = "Install plan: preview only".into();
+                                }
+                                ("fonts-text", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Fonts refreshed".into();
+                                }
+                                ("colour-effects", 0) => {
+                                    let out = shell.colour_surface.apply(
+                                        GroupAction21::Set {
+                                            key: "surface.transparency_effects".into(),
+                                            value: "false".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("colour-effects", 1) => {
+                                    shell.colour_lines =
+                                        shell.colour_surface.plan_rows("profile-plan", "");
+                                    shell.status = "Profile plan: preview only".into();
+                                }
+                                ("colour-effects", 2) => {
+                                    shell.colour_lines =
+                                        shell.colour_surface.plan_rows("effects-plan", "");
+                                    shell.status = "Effects plan: preview only".into();
+                                }
+                                ("colour-effects", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Colour refreshed".into();
+                                }
+                                ("speech-typing", 0) => {
+                                    let out = shell.speech_typing.apply(
+                                        GroupAction21::Set {
+                                            key: "speech:speech.dictation_enabled".into(),
+                                            value: "false".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("speech-typing", 1) => {
+                                    shell.speech_lines =
+                                        shell.speech_typing.plan_rows("tts-plan", "");
+                                    shell.status = "TTS plan: preview only".into();
+                                }
+                                ("speech-typing", 2) => {
+                                    shell.speech_lines =
+                                        shell.speech_typing.plan_rows("dictation-plan", "");
+                                    shell.status = "Dictation plan: preview only".into();
+                                }
+                                ("speech-typing", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Speech refreshed".into();
+                                }
+                                ("remote-casting", 0) => {
+                                    let out = shell.remote_casting.apply(
+                                        GroupAction21::Set {
+                                            key: "remote:remote.desktop.enabled".into(),
+                                            value: "false".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("remote-casting", 1) => {
+                                    shell.remote_lines =
+                                        shell.remote_casting.plan_rows("remote-plan", "");
+                                    shell.status = "Remote plan: preview only".into();
+                                }
+                                ("remote-casting", 2) => {
+                                    shell.remote_lines =
+                                        shell.remote_casting.plan_rows("casting-plan", "");
+                                    shell.status = "Casting plan: preview only".into();
+                                }
+                                ("remote-casting", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Remote refreshed".into();
+                                }
+                                ("storage-maintenance", 0) => {
+                                    let out = shell.storage_maintenance.apply(
+                                        GroupAction21::Set {
+                                            key: "storage:storage_sense.enabled".into(),
+                                            value: "false".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("storage-maintenance", 1) => {
+                                    shell.storage_lines =
+                                        shell.storage_maintenance.plan_rows("cleanup-plan", "");
+                                    shell.status = "Cleanup plan: preview only".into();
+                                }
+                                ("storage-maintenance", 2) => {
+                                    shell.storage_lines =
+                                        shell.storage_maintenance.plan_rows("optimize-plan", "");
+                                    shell.status = "Optimize plan: preview only".into();
+                                }
+                                ("storage-maintenance", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Storage refreshed".into();
+                                }
+                                ("advanced-system", 0) => {
+                                    let out = shell.advanced_system.apply(
+                                        GroupAction21::Set {
+                                            key: "surface.developer_mode".into(),
+                                            value: "false".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("advanced-system", 1) => {
+                                    shell.advanced_lines =
+                                        shell.advanced_system.plan_rows("about-plan", "");
+                                    shell.status = "About: read-only".into();
+                                }
+                                ("advanced-system", 2) => {
+                                    shell.advanced_lines =
+                                        shell.advanced_system.plan_rows("diag-report", "");
+                                    shell.status = "Diagnostics: backend report only".into();
+                                }
+                                ("advanced-system", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Advanced refreshed".into();
+                                }
                                 _ => {
                                     shell.refresh_surface_caches();
                                     shell.status = "Policy audit refreshed".into();
@@ -15367,6 +15920,12 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                             "accessibility-vision",
                             "multitasking-windows",
                             "input-devices",
+                            "fonts-text",
+                            "colour-effects",
+                            "speech-typing",
+                            "remote-casting",
+                            "storage-maintenance",
+                            "advanced-system",
                         ]
                         .iter()
                         .find(|term| row.id == format!("shell.{term}.open"))
@@ -18129,7 +18688,17 @@ fn surfaces_cli(args: &[String]) -> i32 {
         multitasking set <canonical-key> <value> --confirm | multitasking rename-desktop <index> <name> --confirm | multitasking reset --confirm | \
         input state | input plan <shortcut-conflicts|pressure-preview|repeat-preview|apply-host> | \
         input set <canonical-key> <value> --confirm | input add-shortcut <id> <chord|action> --confirm | \
-        input remove-shortcut <id> --confirm | input reset --confirm";
+        input remove-shortcut <id> --confirm | input reset --confirm | \
+        fonts-text state | fonts-text plan <install-plan|remove-plan|fallback-plan|apply-host> [font] | \
+        colour state | colour plan <profile-plan|effects-plan|apply-host> | \
+        speech state | speech plan <dictation-plan|tts-plan|calibration-plan|apply-host> | \
+        remote state | remote plan <remote-plan|casting-plan|phone-link-plan|apply-host> | \
+        storage state | storage plan <cleanup-plan|optimize-plan|pool-plan|apply-host> | \
+        advanced state | advanced plan <about-plan|developer-plan|diag-report|scheduler-plan|apply-host> | \
+        fonts-text|colour|speech|remote|storage|advanced set <module:canonical-key|surface.extra> <value> --confirm | \
+        fonts-text|colour|speech|remote|storage|advanced add-lines <module> <key=value[;key=value]> --confirm | \
+        fonts-text|colour|speech|remote|storage|advanced remove-line <module> <key=value> --confirm | \
+        fonts-text|colour|speech|remote|storage|advanced reset --confirm";
     let confirm = args.iter().any(|a| a == "--confirm");
     let args: Vec<&str> = args
         .iter()
@@ -20403,6 +20972,76 @@ fn surfaces_cli(args: &[String]) -> i32 {
             };
             outcome_code(&InputSurface::load().apply(action, true))
         }
+        [group @ ("fonts-text" | "colour" | "speech" | "remote" | "storage" | "advanced"), "state"] =>
+        {
+            let rows = match *group {
+                "fonts-text" => FontsTextSurface::load().state_rows(),
+                "colour" => ColourSurface::load().state_rows(),
+                "speech" => SpeechTypingSurface::load().state_rows(),
+                "remote" => RemoteCastingSurface::load().state_rows(),
+                "storage" => StorageMaintenanceSurface::load().state_rows(),
+                _ => AdvancedSystemSurface::load().state_rows(),
+            };
+            for row in rows {
+                println!("{row}");
+            }
+            0
+        }
+        [group @ ("fonts-text" | "colour" | "speech" | "remote" | "storage" | "advanced"), "plan", what, rest @ ..] =>
+        {
+            let arg = rest.first().copied().unwrap_or("");
+            let rows = match *group {
+                "fonts-text" => FontsTextSurface::load().plan_rows(what, arg),
+                "colour" => ColourSurface::load().plan_rows(what, arg),
+                "speech" => SpeechTypingSurface::load().plan_rows(what, arg),
+                "remote" => RemoteCastingSurface::load().plan_rows(what, arg),
+                "storage" => StorageMaintenanceSurface::load().plan_rows(what, arg),
+                _ => AdvancedSystemSurface::load().plan_rows(what, arg),
+            };
+            let refused = rows.iter().any(|r| r.starts_with("plan_refused:"));
+            for row in rows {
+                println!("{row}");
+            }
+            if refused {
+                1
+            } else {
+                0
+            }
+        }
+        [group @ ("fonts-text" | "colour" | "speech" | "remote" | "storage" | "advanced"), op, rest @ ..] =>
+        {
+            if let Some(code) = need_confirm(group) {
+                return code;
+            }
+            let parsed: Option<(&str, &str, &str)> = match (*op, rest) {
+                ("set", [key, value]) => Some(("set", *key, *value)),
+                ("add-lines", [module, lines]) => Some(("add_lines", *module, *lines)),
+                ("remove-line", [module, line]) => Some(("remove_line", *module, *line)),
+                ("reset", []) => Some(("reset", "", "")),
+                _ => None,
+            };
+            let Some((op2, name, value)) = parsed else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_group21_action(
+                group, op2, name, value,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces {group}: {e}");
+                    return 2;
+                }
+            };
+            match *group {
+                "fonts-text" => outcome_code(&FontsTextSurface::load().apply(action, true)),
+                "colour" => outcome_code(&ColourSurface::load().apply(action, true)),
+                "speech" => outcome_code(&SpeechTypingSurface::load().apply(action, true)),
+                "remote" => outcome_code(&RemoteCastingSurface::load().apply(action, true)),
+                "storage" => outcome_code(&StorageMaintenanceSurface::load().apply(action, true)),
+                _ => outcome_code(&AdvancedSystemSurface::load().apply(action, true)),
+            }
+        }
         _ => {
             eprintln!("{USAGE}");
             2
@@ -21903,10 +22542,12 @@ mod layout_tests {
         // personalization-theme/network-internet/time-language/
         // privacy-security + gaming-captures/
         // accessibility-vision/multitasking-windows/
-        // input-devices + clear history.
+        // input-devices + fonts-text/colour-effects/
+        // speech-typing/remote-casting/storage-maintenance/
+        // advanced-system + clear history.
         assert_eq!(
             rows.len(),
-            ShellAction::all().len() + 31 + shell.profiles.len()
+            ShellAction::all().len() + 37 + shell.profiles.len()
         );
         assert!(rows.iter().all(|r| r.id.starts_with("shell.")));
         assert!(rows.iter().any(|r| r.id == "shell.profiles.__header"));

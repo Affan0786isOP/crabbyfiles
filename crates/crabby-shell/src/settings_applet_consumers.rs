@@ -751,6 +751,28 @@ pub fn sync_consumers(
             );
             Ok(())
         }
+        // Shell-next21 grouped surfaces: state only here; the
+        // surface outcome names the owed host leg. Cleanup,
+        // remote and casting never execute from settings.
+        "storage" => {
+            report.notes.push(
+                "storage prefs stored; cleanup is preview only and nothing was deleted, trimmed or pooled"
+                    .into(),
+            );
+            Ok(())
+        }
+        "fonts_text"
+        | "colour_effects"
+        | "speech_typing"
+        | "remote_casting"
+        | "storage_maintenance"
+        | "advanced_system" => {
+            report.notes.push(
+                "grouped surface prefs stored; host legs not driven from here, nothing was installed, spoken, connected, cast or deleted"
+                    .into(),
+            );
+            Ok(())
+        }
         _ => Ok(()),
     }
 }

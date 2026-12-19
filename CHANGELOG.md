@@ -7,6 +7,69 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Shell fonts/colour/speech/remote/storage/advanced surfaces (2026-12-19)
+- **The remaining applet/registry models are shared surfaces**:
+  a fresh audit of every `settings_*` module found sixteen
+  models with no Settings-card / surfaces-CLI / agent-verb
+  entry point (twelve with no surface reference at all, four
+  only read by the applet-plans preview or for a shared type).
+  They are grouped into six coherent surfaces, every model key
+  reachable via the canonical `<module>:<key>` grammar plus
+  `surface.<extra>` preferences and add-lines/remove-line for
+  list entries, over guarded applet-backend state files
+  (canonicalized, atomic 0600, symlink/corrupt refused, strict
+  parsers refuse unknown/duplicate/non-canonical keys, bounds
+  refuse with out-of-bounds wording, never clamp):
+  Fonts & text (`settings_fonts` + `settings_charmap`; UI/mono/
+  serif families, smoothing/hinting, variable-font axes,
+  fallback order, install/remove preview plans), Colour &
+  effects (`settings_color`; ICC profiles/assignments/intent
+  with a Display link, accent history, transparency/animation/
+  visual effects, cursor theme/size), Speech & typing
+  (`settings_speech`; recognizer profiles, dictation/voice
+  commands, recognition/dictation language, TTS voice/rate
+  with a narrator link, typing suggestions/autocorrect/
+  multilingual/hardware-keyboard suggestions, voice-typing
+  plan, recordings never retained), Remote & casting
+  (`settings_remote` + `settings_phone_modem`; remote desktop
+  enable/port/network-level-auth/allowed users, assistance
+  invitations, casting discoverable/PIN-requirement plan,
+  nearby-sharing link, phone-link/cross-device plan),
+  Storage & maintenance (`settings_storage` +
+  `settings_storage_spaces` + `settings_optimize`; volumes,
+  storage-sense cleanup rules preview that never deletes,
+  save locations, pools, optimize schedule), and Advanced &
+  system (`settings_env`, `settings_config_editor`,
+  `settings_explorer_options`, `settings_scheduler`,
+  `settings_troubleshoot`, `settings_power_plans`, report-only
+  `settings_graphics_diag`; about/device specs read-only and
+  honest, clipboard history/sync, sensor/rotation lock,
+  tablet mode, developer options with tighten-only agent
+  rules). Settings cards "fonts-text" / "colour-effects" /
+  "speech-typing" / "remote-casting" / "storage-maintenance"
+  / "advanced-system" (search/category deep links, chrome
+  i18n en/es/fr/de/ar), CLI `surfaces fonts-text|colour|
+  speech|remote|storage|advanced ...`, and twelve agent verbs
+  `shell.fonts_text_state`/`fonts_text_apply`,
+  `colour_state`/`colour_apply`, `speech_state`/
+  `speech_apply`, `remote_state`/`remote_apply`,
+  `storage_state`/`storage_apply`, `advanced_state`/
+  `advanced_apply` (catalog 775 to 787, measured from the pin
+  test; state sensitive, apply host-confirmation-only,
+  tighten-only: remote/casting/developer-mode/discovery/
+  clipboard-sync/speech/dictation/scheduler/optimize/
+  storage-sense cannot be enabled by an agent, speech
+  protections cannot be weakened, cleanup retention cannot
+  be shortened, env/config values and agent-permission keys
+  are user-only; no credential/unlock/remote-secret/PIN verb
+  exists, credential-shaped keys/names refuse everywhere and
+  env/config/task-arg values are redacted in state rows).
+  Execution is preview plans with honest refusals: nothing
+  installs a font, applies a profile, speaks, records,
+  connects, casts, dials, deletes, trims, pools, runs a task
+  or applies a fix. With this bundle the settings model-only
+  backlog is empty; host backend legs remain owed per surface.
+
 ### Shell gaming/accessibility/multitasking/input surfaces (2026-12-19)
 - **Gaming & captures is a shared surface**: the 4,017-line
   `settings_gaming` model had no shared entry point (verified:

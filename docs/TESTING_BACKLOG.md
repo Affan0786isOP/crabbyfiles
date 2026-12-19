@@ -2522,6 +2522,52 @@ app, the testing still owed before the app can be called done.
       i18n, high-DPI; Windows/macOS/Linux real-host
       equivalents for every leg above. Previews and stored
       prefs here claim none of it.
+## Shell fonts/colour/speech/remote/storage/advanced (2026-12-19, chief/shell-next21)
+- [x] Offline scoped tests + CLI smoke + screenshots
+      (2026-12-19): shell lib filtered (shell_surfaces,
+      agent::, core::, settings_applet_backends,
+      settings_applet_consumers) 93 passed; shell bin 36
+      passed; crabby-agent shell/catalog 13 passed (catalog
+      pin measured 787 = 775 + 12 from the pin test's own
+      left/right output, then updated). New grouped-surface
+      test covers all six groups: tighten-only rules,
+      out-of-bounds wording, add-lines/remove-line list
+      entries, credential-shaped refusals, env/config/arg
+      redaction, 0600 state files, corrupt-state refusal
+      with the bad file preserved. CLI smoke in an isolated
+      HOME for all six surfaces incl. unconfirmed refusal,
+      out-of-bound refusals with friendly wording (cursor
+      size 999, low-space warn 999), credential-name refusal
+      (API_TOKEN), scheduler task add-lines, honest
+      calibration-plan refusal and cleanup-plan preview
+      (never deletes); state files 0600. 18 screenshots
+      (fonts-text/colour-effects/speech-typing/
+      remote-casting/storage-maintenance/advanced-system x
+      Light/Dark/Glass, seeded state) read visually (opaque
+      Glass, no overlap/truncation, seeded state and
+      host-leg notes visible); gallery exact 2292 (header
+      == refs == disk == TOC); 3 pre-existing media-aac
+      sha256 duplicate groups noted, untouched.
+      Pre-existing unrelated crabby-agent lib failures
+      (calculator programmer decimal; live-undo Wi-Fi
+      nmcli/rfkill absent) not chased.
+- [ ] Real-host proof: fontconfig install/remove and text
+      renderer fallback/smoothing/hinting on a real host;
+      colord profile apply and compositor transparency/
+      animation/cursor-theme legs; speech engine
+      recognition/dictation/voice commands, TTS voices and
+      calibration with real voices/microphone, and
+      recordings-never-retained proof end to end; remote
+      desktop/assistance host, casting/projection receiver,
+      phone-link/cross-device and modem legs; storage
+      cleanup/optimize/pool privileged-helper execution
+      (never from settings); environment/config/explorer/
+      scheduler (systemd)/troubleshooter/power-plan/
+      graphics-diagnostic host legs; GUI pointer/keyboard
+      interaction with the six cards; screen-reader pass;
+      native-speaker i18n review (en/es/fr/de/ar chrome);
+      high-DPI rendering; Windows/macOS/Linux real-host
+      runs. No live enforcement is claimed until then.
 ## Shell gaming/accessibility/multitasking/input (2026-12-19, chief/shell-next20)
 - [x] Offline scoped tests + CLI smoke + screenshots
       (2026-12-19): shell lib filtered (shell_surfaces,
