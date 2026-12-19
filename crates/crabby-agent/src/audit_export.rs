@@ -24,12 +24,18 @@
 //! out of ([`ExportOptions::redact_secrets`]); the export
 //! envelope states which mode produced it. Export never
 //! mutates the log, and exporting a persistent log file
-//! verifies its hash chain first ([`export_audit_file`]) so a
+//! verifies its hash chain ([`export_audit_file`]) so a
 //! tampered trail is refused, not laundered into a clean CSV.
 //! Loading a persistent log is bounded and streaming
-//! ([`MAX_AUDIT_LOG_BYTES`]): a non-regular or oversized log
-//! (or anchor) is refused whole, never truncated into a
-//! partial trail presented as complete.
+//! ([`MAX_AUDIT_LOG_BYTES`]): entries are streamed line by
+//! line from a regular-file handle, then the chain is
+//! verified by foundation's streaming
+//! `verify_file_with_limit` (O(1) memory, cap enforced inside
+//! the scan) and cross-checked against what was read. A
+//! non-regular or oversized log (or anchor) is refused
+//! whole, never truncated into a partial trail presented as
+//! complete. Only the parsed entries and the export string
+//! accumulate, both proportional to the capped segment.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -864,25 +870,30 @@ fn export_csv(selected: &[&AuditEntry], options: &ExportOptions) -> String {
 /// exported per rotated segment instead.
 pub const MAX_AUDIT_LOG_BYTES: u64 = 32 * 1024 * 1024;
 
-/// Largest single stored line accepted while streaming. The
+/// Largest single stored line accepted while streaming:
+/// foundation's stored-line cap, shared so the parse pass
+/// and the verification scan refuse the same lines. The
 /// writer caps stored fields (actor/action 256 B, outcome
 /// 64 B, detail 2048 B) and JSON escaping expands a byte to
 /// at most 6, so a genuine line stays far under this; a
 /// longer line is foreign bytes, refused rather than held.
-const MAX_AUDIT_LINE_BYTES: usize = 64 * 1024;
+const MAX_AUDIT_LINE_BYTES: usize = foundation::audit::MAX_STORED_LINE_BYTES;
 
 /// The `.head` anchor is one tiny JSON object (~110 bytes).
 /// It is size-checked before verification so a planted huge
-/// or non-regular anchor is refused instead of being read
-/// whole (or blocking, for a FIFO) inside `verify_file`.
-const MAX_AUDIT_ANCHOR_BYTES: u64 = 4096;
+/// or non-regular anchor is refused early with an
+/// export-specific message; foundation enforces the same
+/// bound (shared constant) inside its bounded anchor read.
+const MAX_AUDIT_ANCHOR_BYTES: u64 = foundation::audit::MAX_ANCHOR_BYTES;
 
 /// Open the log for export: regular file only (never a
 /// symlink, FIFO, device, or directory), at most
 /// [`MAX_AUDIT_LOG_BYTES`], checked from metadata before
 /// opening and again on the opened handle, so an oversized
-/// or swapped-in file is refused before `verify_file` reads
-/// it. `O_NOFOLLOW | O_NONBLOCK` on Unix closes the
+/// or swapped-in file is refused before either pass reads
+/// it; the verification pass re-enforces the same cap inside
+/// its scan for a file swapped in after this open.
+/// `O_NOFOLLOW | O_NONBLOCK` on Unix closes the
 /// check-then-open race for the final component; on
 /// non-Unix the metadata checks are the documented best
 /// effort (same house pattern as the prefs/store readers).
@@ -937,8 +948,10 @@ fn open_audit_log_bounded(path: &Path) -> Result<std::fs::File, String> {
 
 /// Refuse a present-but-implausible anchor (non-regular or
 /// oversized) before verification reads it. A missing anchor
-/// is left to `verify_file`, which knows whether the segment
-/// may legitimately have none (empty log).
+/// is left to verification, which knows whether the segment
+/// may legitimately have none (empty log). An anchor swapped
+/// in after this check is still refused by foundation's own
+/// bounded, non-regular-refusing anchor read.
 fn check_anchor_bounded(anchor: &Path) -> Result<(), String> {
     match std::fs::symlink_metadata(anchor) {
         Ok(meta) if !meta.is_file() => Err(format!(
@@ -955,11 +968,18 @@ fn check_anchor_bounded(anchor: &Path) -> Result<(), String> {
     }
 }
 
-/// The streamed entries must be exactly the segment
-/// `verify_file` verified: same count, same head seq/hash.
-/// An append (or edit) landing between verification and the
-/// streaming read is refused, not silently exported
-/// unverified; the operator retries.
+/// The streamed entries must match the segment verification
+/// vouched for: same count, same first/head seq, same head
+/// hash (which commits to the whole chain). Verification
+/// runs *after* the streaming read, so an append, edit, or
+/// swap landing mid-load is either seen by the verification
+/// scan itself (chain/anchor/cap refusal) or caught here as
+/// a count/head mismatch — never silently exported
+/// unverified; the operator retries. Honest limit: this is
+/// a head/count cross-check between two passes, not a
+/// single-pass proof; a mutation reverted before the
+/// verification pass, leaving count and head intact, is
+/// outside what it can see.
 fn check_matches_verified(
     entries: &[AuditEntry],
     report: &foundation::audit::VerifyReport,
@@ -990,19 +1010,35 @@ fn check_matches_verified(
 
 /// Parse a persistent audit log file (hash-chained JSONL as
 /// written by `foundation::audit`) into entries. The file is
-/// size/type-checked before verification, the chain is
-/// verified, and entries are then streamed line by line
+/// size/type-checked, entries are streamed line by line
 /// under total and per-line caps (cap+1 proof: oversize is
-/// refused, never truncated). A corrupt, truncated, or
-/// oversized log is refused rather than exported.
-/// Read-only: the file is never modified.
+/// refused, never truncated), and the chain is then verified
+/// with foundation's streaming `verify_file_with_limit`
+/// under the same total cap — O(1) memory regardless of
+/// segment size, and a file grown or swapped past the cap
+/// after the pre-checks is refused whole inside the scan,
+/// not scanned unbounded. Verifying after the read (rather
+/// than before) means a mid-load edit is seen by the scan;
+/// the head/count cross-check then ties the entries read to
+/// the segment verified. A corrupt, truncated, or oversized
+/// log is refused rather than exported. Read-only: the file
+/// is never modified.
 pub fn load_audit_file(path: &Path) -> Result<Vec<AuditEntry>, String> {
+    load_audit_file_inner(path, &|| {})
+}
+
+/// `mid_load_hook` runs once between the two passes over the
+/// log; it is a test seam for a concurrent writer striking
+/// mid-load, and a no-op in production.
+fn load_audit_file_inner(path: &Path, mid_load_hook: &dyn Fn()) -> Result<Vec<AuditEntry>, String> {
     let file = open_audit_log_bounded(path)?;
     let anchor = foundation::audit::anchor_path_for(path);
     check_anchor_bounded(&anchor)?;
-    let report = foundation::audit::verify_file(path, Some(&anchor))
-        .map_err(|e| format!("audit log {} failed verification: {e}", path.display()))?;
     let entries = parse_audit_stream(file, MAX_AUDIT_LOG_BYTES, MAX_AUDIT_LINE_BYTES, path)?;
+    mid_load_hook();
+    let report =
+        foundation::audit::verify_file_with_limit(path, Some(&anchor), MAX_AUDIT_LOG_BYTES)
+            .map_err(|e| format!("audit log {} failed verification: {e}", path.display()))?;
     check_matches_verified(&entries, &report, path)?;
     Ok(entries)
 }
@@ -1137,7 +1173,7 @@ fn parse_audit_stream(
     Ok(entries)
 }
 
-/// Verify + load + export a persistent audit log file.
+/// Load (stream + verify) and export a persistent audit log.
 pub fn export_audit_file(
     path: &Path,
     filter: &AuditFilter,
@@ -1321,11 +1357,13 @@ mod tests {
 
     #[test]
     fn oversized_audit_log_refused_by_size_not_loaded() {
-        // Regression: load_audit_file handed the whole file to
-        // verify_file (fs::read) and then read_to_string again,
-        // unbounded — a planted multi-GB "audit log" was loaded
+        // Regression: load_audit_file once handed the whole
+        // file to an unbounded verify and then read it whole
+        // again — a planted multi-GB "audit log" was loaded
         // into memory twice before any refusal. An oversized
-        // log must be refused from its metadata, before verify.
+        // log must be refused from its metadata up front (and
+        // again inside the streaming verification scan if it
+        // grows or is swapped in mid-load).
         let dir = temp_dir("oversized");
         let path = dir.join("audit.jsonl");
         let file = std::fs::File::create(&path).unwrap();
@@ -1392,8 +1430,9 @@ mod tests {
         let dir = temp_dir("anchor");
         let path = write_valid_log(&dir);
         let anchor = foundation::audit::anchor_path_for(&path);
-        // Pad the anchor past its cap: refused by size, not
-        // read whole inside verify_file.
+        // Pad the anchor past its cap: refused by size up
+        // front (foundation's bounded anchor read enforces
+        // the same cap for a mid-load swap).
         let mut text = std::fs::read_to_string(&anchor).unwrap();
         text.push_str(&" ".repeat(MAX_AUDIT_ANCHOR_BYTES as usize));
         std::fs::write(&anchor, text).unwrap();
@@ -1421,15 +1460,17 @@ mod tests {
 
     #[test]
     fn changed_during_export_refused() {
-        // Entries read after verification must match the
+        // Entries read before verification must match the
         // verified count/head exactly; an appended entry in
-        // the verify→read window is refused, not exported
+        // the read→verify window is refused, not exported
         // unverified.
         let dir = temp_dir("changed");
         let path = write_valid_log(&dir);
         let entries = load_audit_file(&path).unwrap();
         let anchor = foundation::audit::anchor_path_for(&path);
-        let report = foundation::audit::verify_file(&path, Some(&anchor)).unwrap();
+        let report =
+            foundation::audit::verify_file_with_limit(&path, Some(&anchor), MAX_AUDIT_LOG_BYTES)
+                .unwrap();
         assert!(check_matches_verified(&entries, &report, &path).is_ok());
         let mut extra = entries.clone();
         let mut appended = entries[1].clone();
@@ -1437,6 +1478,54 @@ mod tests {
         extra.push(appended);
         let err = check_matches_verified(&extra, &report, &path).unwrap_err();
         assert!(err.contains("changed during export"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mid_load_middle_edit_refused() {
+        // A same-length edit to a non-head entry landing
+        // mid-load preserves count, first/head seq, and the
+        // stored head hash, so a head-only cross-check cannot
+        // see it. The exported entries must still be the
+        // verified ones: the edit must be refused, never
+        // exported as if the chain had vouched for it.
+        let dir = temp_dir("mid-edit");
+        let path = write_valid_log(&dir);
+        let hook_path = path.clone();
+        let err = load_audit_file_inner(&path, &move || {
+            let text = std::fs::read_to_string(&hook_path).unwrap();
+            assert!(text.contains("listed"));
+            std::fs::write(&hook_path, text.replacen("listed", "forged", 1)).unwrap();
+        })
+        .unwrap_err();
+        assert!(err.contains("failed verification"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mid_load_oversize_swap_refused_by_verification_limit() {
+        // The pre-checks bound the file as opened, but the
+        // path can be swapped for an oversized file mid-load.
+        // Verification itself must enforce the export cap
+        // (streaming, refused whole from metadata/bytes read),
+        // not scan an unbounded replacement.
+        let dir = temp_dir("mid-swap");
+        let path = write_valid_log(&dir);
+        let hook_dir = dir.clone();
+        let hook_path = path.clone();
+        let err = load_audit_file_inner(&path, &move || {
+            let big = hook_dir.join("big.jsonl");
+            let file = std::fs::File::create(&big).unwrap();
+            file.set_len(MAX_AUDIT_LOG_BYTES + 1).unwrap();
+            drop(file);
+            std::fs::rename(&big, &hook_path).unwrap();
+        })
+        .unwrap_err();
+        assert!(
+            err.contains("verification limit") && err.contains("partial"),
+            "{err}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
