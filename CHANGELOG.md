@@ -65,6 +65,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   fixtures in the checker
   self-test and `test-packaging.py`. Offline only; nothing
   signed, submitted, or published.
+
 ### Family-gate auto-publish (2026-12-18)
 - **Session loop publishes the family-gate seam**:
   `crabby-shell session-services --family-child NAME` now

@@ -1,0 +1,1125 @@
+//! Microsoft Graph calendar client (Leap-21): the honest
+//! Microsoft surface. Microsoft 365 / Outlook.com expose no
+//! CalDAV endpoint, so a Microsoft calendar token minted by
+//! the shared OAuth vault (`crate::oauth_vault`, scope
+//! `https://graph.microsoft.com/Calendars.ReadWrite`) is
+//! spent here against `graph.microsoft.com`, never against a
+//! CalDAV URL that does not exist.
+//!
+//! What is real here: calendar listing, `calendarView`
+//! window reads with `@odata.nextLink` paging, event
+//! create/update/delete request construction, Graph error
+//! parsing (code/message, 401 re-sign-in, 403 scope, 429
+//! `Retry-After` throttling), and merging fetched events
+//! into the local store keyed by Graph id (add/update,
+//! `@removed` deletions, never deleting local-only events).
+//! Transport is injectable; production is HTTPS-only over
+//! the foundation TLS client with the Bearer token in the
+//! `Authorization` header, scrubbed from every error.
+//!
+//! Honest limits: no live Microsoft account has verified
+//! this yet (mock/loopback-shaped fixtures only); recurrence
+//! patterns are mapped for the common daily/weekly/monthly/
+//! yearly shapes and anything unmapped is imported as the
+//! single occurrence Graph returned, labelled in the report
+//! warnings rather than silently approximated; delta sync
+//! (`/me/calendarView/delta`) is parsed when a delta link is
+//! supplied but the GUI window-read path does not persist a
+//! delta token yet, so each Graph sync re-reads its window.
+
+use crate::datetime::{Date, DateTime, TimeOfDay, TimeZone};
+use crate::model::{CalendarStore, Event, EventStatus, Frequency, RecurrenceRule, Reminder};
+
+pub const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
+pub const GRAPH_CALENDAR_SCOPE: &str = "https://graph.microsoft.com/Calendars.ReadWrite";
+/// Hard caps so a hostile/broken endpoint cannot make the
+/// client allocate or page forever.
+pub const MAX_GRAPH_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_GRAPH_PAGES: usize = 50;
+pub const MAX_GRAPH_EVENTS: usize = 5_000;
+
+// ---------------------------------------------------------------- JSON
+
+/// Minimal bounded JSON value (Graph responses only; no new
+/// dependency). Depth and input size are capped.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Json {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<Json>),
+    Obj(Vec<(String, Json)>),
+}
+
+impl Json {
+    pub fn get(&self, key: &str) -> Option<&Json> {
+        match self {
+            Json::Obj(pairs) => pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Json::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+    pub fn as_arr(&self) -> Option<&[Json]> {
+        match self {
+            Json::Arr(a) => Some(a),
+            _ => None,
+        }
+    }
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Json::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Json::Num(n) if n.is_finite() => Some(*n as i64),
+            _ => None,
+        }
+    }
+}
+
+pub fn parse_json(text: &str) -> Result<Json, String> {
+    if text.len() > MAX_GRAPH_RESPONSE_BYTES {
+        return Err("Graph response exceeds the size cap".into());
+    }
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    let value = parse_value(bytes, &mut pos, 0)?;
+    skip_ws(bytes, &mut pos);
+    if pos != bytes.len() {
+        return Err("trailing data after Graph JSON".into());
+    }
+    Ok(value)
+}
+
+fn skip_ws(b: &[u8], pos: &mut usize) {
+    while *pos < b.len() && matches!(b[*pos], b' ' | b'\t' | b'\n' | b'\r') {
+        *pos += 1;
+    }
+}
+
+fn parse_value(b: &[u8], pos: &mut usize, depth: usize) -> Result<Json, String> {
+    if depth > 64 {
+        return Err("Graph JSON nested too deeply".into());
+    }
+    skip_ws(b, pos);
+    match b.get(*pos) {
+        Some(b'{') => {
+            *pos += 1;
+            let mut pairs = Vec::new();
+            skip_ws(b, pos);
+            if b.get(*pos) == Some(&b'}') {
+                *pos += 1;
+                return Ok(Json::Obj(pairs));
+            }
+            loop {
+                skip_ws(b, pos);
+                let key = parse_string(b, pos)?;
+                skip_ws(b, pos);
+                if b.get(*pos) != Some(&b':') {
+                    return Err("expected ':' in Graph JSON object".into());
+                }
+                *pos += 1;
+                let value = parse_value(b, pos, depth + 1)?;
+                pairs.push((key, value));
+                if pairs.len() > 10_000 {
+                    return Err("Graph JSON object too large".into());
+                }
+                skip_ws(b, pos);
+                match b.get(*pos) {
+                    Some(b',') => *pos += 1,
+                    Some(b'}') => {
+                        *pos += 1;
+                        return Ok(Json::Obj(pairs));
+                    }
+                    _ => return Err("expected ',' or '}' in Graph JSON object".into()),
+                }
+            }
+        }
+        Some(b'[') => {
+            *pos += 1;
+            let mut items = Vec::new();
+            skip_ws(b, pos);
+            if b.get(*pos) == Some(&b']') {
+                *pos += 1;
+                return Ok(Json::Arr(items));
+            }
+            loop {
+                items.push(parse_value(b, pos, depth + 1)?);
+                if items.len() > 10_000 {
+                    return Err("Graph JSON array too large".into());
+                }
+                skip_ws(b, pos);
+                match b.get(*pos) {
+                    Some(b',') => *pos += 1,
+                    Some(b']') => {
+                        *pos += 1;
+                        return Ok(Json::Arr(items));
+                    }
+                    _ => return Err("expected ',' or ']' in Graph JSON array".into()),
+                }
+            }
+        }
+        Some(b'"') => Ok(Json::Str(parse_string(b, pos)?)),
+        Some(_) if b[*pos..].starts_with(b"true") => {
+            *pos += 4;
+            Ok(Json::Bool(true))
+        }
+        Some(_) if b[*pos..].starts_with(b"false") => {
+            *pos += 5;
+            Ok(Json::Bool(false))
+        }
+        Some(_) if b[*pos..].starts_with(b"null") => {
+            *pos += 4;
+            Ok(Json::Null)
+        }
+        Some(_) => {
+            let start = *pos;
+            while *pos < b.len()
+                && matches!(b[*pos], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
+            {
+                *pos += 1;
+            }
+            let text = std::str::from_utf8(&b[start..*pos]).unwrap_or("");
+            text.parse::<f64>()
+                .map(Json::Num)
+                .map_err(|_| "bad number in Graph JSON".to_string())
+        }
+        None => Err("unexpected end of Graph JSON".into()),
+    }
+}
+
+fn parse_string(b: &[u8], pos: &mut usize) -> Result<String, String> {
+    if b.get(*pos) != Some(&b'"') {
+        return Err("expected string in Graph JSON".into());
+    }
+    *pos += 1;
+    let mut out = String::new();
+    loop {
+        let Some(&c) = b.get(*pos) else {
+            return Err("unterminated string in Graph JSON".into());
+        };
+        *pos += 1;
+        match c {
+            b'"' => return Ok(out),
+            b'\\' => {
+                let Some(&e) = b.get(*pos) else {
+                    return Err("unterminated escape in Graph JSON".into());
+                };
+                *pos += 1;
+                match e {
+                    b'n' => out.push('\n'),
+                    b't' => out.push('\t'),
+                    b'r' => out.push('\r'),
+                    b'b' => out.push('\u{8}'),
+                    b'f' => out.push('\u{c}'),
+                    b'u' => {
+                        let hex = |b: &[u8], pos: &mut usize| -> Result<u32, String> {
+                            if *pos + 4 > b.len() {
+                                return Err("bad \\u escape in Graph JSON".into());
+                            }
+                            let s = std::str::from_utf8(&b[*pos..*pos + 4]).unwrap_or("");
+                            *pos += 4;
+                            u32::from_str_radix(s, 16)
+                                .map_err(|_| "bad \\u escape in Graph JSON".to_string())
+                        };
+                        let mut code = hex(b, pos)?;
+                        // Surrogate pair.
+                        if (0xD800..0xDC00).contains(&code) && b[*pos..].starts_with(b"\\u") {
+                            *pos += 2;
+                            let low = hex(b, pos)?;
+                            if (0xDC00..0xE000).contains(&low) {
+                                code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                            }
+                        }
+                        out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+                    }
+                    other => out.push(other as char),
+                }
+            }
+            _ => {
+                // Copy the full UTF-8 sequence.
+                let start = *pos - 1;
+                let mut end = *pos;
+                while end < b.len() && (b[end] & 0xC0) == 0x80 {
+                    end += 1;
+                }
+                out.push_str(&String::from_utf8_lossy(&b[start..end]));
+                *pos = end;
+            }
+        }
+        if out.len() > 1024 * 1024 {
+            return Err("Graph JSON string too large".into());
+        }
+    }
+}
+
+pub fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn url_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- transport
+
+#[derive(Clone, Debug)]
+pub struct GraphResponse {
+    pub status: u16,
+    pub body: String,
+    pub retry_after_secs: Option<i64>,
+}
+
+pub trait GraphTransport {
+    fn request(
+        &self,
+        method: &str,
+        url: &str,
+        access_token: &str,
+        json_body: Option<&str>,
+    ) -> Result<GraphResponse, String>;
+}
+
+/// Production transport: HTTPS only, foundation TLS, capped.
+pub struct HttpsGraphTransport;
+
+impl GraphTransport for HttpsGraphTransport {
+    fn request(
+        &self,
+        method: &str,
+        url: &str,
+        access_token: &str,
+        json_body: Option<&str>,
+    ) -> Result<GraphResponse, String> {
+        use std::io::{Read, Write};
+        let (host, port, path) = crate::oauth_vault::parse_https_url(url)?;
+        if host != "graph.microsoft.com" {
+            return Err(format!(
+                "refusing to send a Graph token to non-Graph host {host}"
+            ));
+        }
+        let roots = foundation::tls_client::RootStore::system_cached()
+            .map_err(|e| format!("loading system trust roots: {e}"))?;
+        let mut cfg = foundation::tls_client::TlsConnectConfig::new(roots);
+        cfg.alpn = Vec::new();
+        cfg.timeout = Some(std::time::Duration::from_secs(30));
+        let mut stream = foundation::tls_client::TlsStream::connect(&host, port, &cfg)
+            .map_err(|e| format!("connecting to Microsoft Graph: {e}"))?;
+        let body = json_body.unwrap_or("");
+        let request = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {host}\r\n\
+             Authorization: Bearer {access_token}\r\n\
+             Accept: application/json\r\n\
+             Prefer: outlook.timezone=\"UTC\"\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream
+            .write_all(request.as_bytes())
+            .map_err(|e| format!("sending the Graph request: {e}"))?;
+        stream
+            .flush()
+            .map_err(|e| format!("sending the Graph request: {e}"))?;
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    raw.extend_from_slice(&chunk[..n]);
+                    if raw.len() > MAX_GRAPH_RESPONSE_BYTES {
+                        return Err("Graph response exceeds the size cap".into());
+                    }
+                }
+                Err(e) => return Err(format!("reading the Graph response: {e}")),
+            }
+        }
+        parse_graph_http_response(&raw)
+    }
+}
+
+pub fn parse_graph_http_response(raw: &[u8]) -> Result<GraphResponse, String> {
+    let text = String::from_utf8_lossy(raw);
+    let Some(split) = text.find("\r\n\r\n") else {
+        return Err("Graph returned a malformed HTTP response".into());
+    };
+    let (head, _) = text.split_at(split);
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(|| "Graph returned a malformed status line".to_string())?;
+    let retry_after_secs = head.lines().find_map(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower
+            .strip_prefix("retry-after:")
+            .and_then(|v| v.trim().parse::<i64>().ok())
+    });
+    let body = crate::oauth_vault::parse_http_response(raw)?;
+    Ok(GraphResponse {
+        status,
+        body,
+        retry_after_secs,
+    })
+}
+
+/// Turn a non-2xx Graph response into an honest, token-free
+/// error. 401 = sign in again, 403 = scope/consent, 429 =
+/// throttled with the server's retry delay.
+pub fn graph_error(response: &GraphResponse) -> String {
+    let parsed = parse_json(&response.body).ok();
+    let (code, message) = parsed
+        .as_ref()
+        .and_then(|j| j.get("error"))
+        .map(|e| {
+            (
+                e.get("code")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                e.get("message")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            )
+        })
+        .unwrap_or_default();
+    let detail = if code.is_empty() && message.is_empty() {
+        String::new()
+    } else {
+        format!(" ({code}: {message})")
+    };
+    match response.status {
+        401 => format!(
+            "Microsoft Graph rejected the sign-in token; sign in again in Crabby Mail \
+             granting mail + calendar access{detail}"
+        ),
+        403 => format!(
+            "Microsoft Graph refused calendar access; the grant may lack \
+             Calendars.ReadWrite consent{detail}"
+        ),
+        429 => format!(
+            "Microsoft Graph is throttling requests; retry after {}s{detail}",
+            response.retry_after_secs.unwrap_or(60)
+        ),
+        404 => format!("Microsoft Graph resource not found{detail}"),
+        status => format!("Microsoft Graph request failed with HTTP {status}{detail}"),
+    }
+}
+
+fn expect_ok(response: GraphResponse) -> Result<Json, String> {
+    if (200..300).contains(&response.status) {
+        if response.body.trim().is_empty() {
+            return Ok(Json::Null);
+        }
+        parse_json(&response.body)
+    } else {
+        Err(graph_error(&response))
+    }
+}
+
+// ---------------------------------------------------------------- model mapping
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GraphCalendar {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+    pub can_edit: bool,
+}
+
+pub fn parse_calendars(json: &Json) -> Vec<GraphCalendar> {
+    json.get("value")
+        .and_then(Json::as_arr)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    Some(GraphCalendar {
+                        id: item.get("id")?.as_str()?.to_string(),
+                        name: item
+                            .get("name")
+                            .and_then(Json::as_str)
+                            .unwrap_or("Calendar")
+                            .to_string(),
+                        is_default: item
+                            .get("isDefaultCalendar")
+                            .and_then(Json::as_bool)
+                            .unwrap_or(false),
+                        can_edit: item.get("canEdit").and_then(Json::as_bool).unwrap_or(false),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Parse a Graph `dateTimeTimeZone` ({dateTime, timeZone}).
+/// With `Prefer: outlook.timezone="UTC"` Graph answers in
+/// UTC; a non-UTC zone name is kept as the event timezone
+/// label when it looks like an IANA name, otherwise the wall
+/// time is taken as written (never silently shifted).
+fn parse_graph_datetime(value: Option<&Json>) -> Option<(DateTime, TimeZone)> {
+    let value = value?;
+    let text = value.get("dateTime")?.as_str()?;
+    let zone_name = value
+        .get("timeZone")
+        .and_then(Json::as_str)
+        .unwrap_or("UTC");
+    // 2026-12-18T15:00:00.0000000
+    let (date_part, time_part) = text.split_once('T')?;
+    let mut d = date_part.split('-');
+    let date = Date::new(
+        d.next()?.parse().ok()?,
+        d.next()?.parse().ok()?,
+        d.next()?.parse().ok()?,
+    )?;
+    let time_clean = time_part.trim_end_matches('Z');
+    let mut t = time_clean.split(':');
+    let hour: u32 = t.next()?.parse().ok()?;
+    let minute: u32 = t.next()?.parse().ok()?;
+    let second: u32 = t
+        .next()
+        .map(|s| s.split('.').next().unwrap_or("0").parse().unwrap_or(0))
+        .unwrap_or(0);
+    let dt = DateTime::new(
+        date,
+        TimeOfDay {
+            hour,
+            minute,
+            second,
+        },
+    );
+    let zone = if zone_name.eq_ignore_ascii_case("UTC") {
+        TimeZone::utc()
+    } else if zone_name.contains('/') {
+        TimeZone::named(zone_name)
+    } else {
+        // Windows zone names ("Eastern Standard Time") are
+        // not IANA; keep wall time, labelled floating rather
+        // than pretending a conversion happened.
+        TimeZone::floating()
+    };
+    Some((dt, zone))
+}
+
+fn format_graph_datetime(dt: DateTime) -> String {
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+        dt.date.year, dt.date.month, dt.date.day, dt.time.hour, dt.time.minute, dt.time.second
+    )
+}
+
+/// Map one Graph event JSON object to a local `Event` in
+/// `local_calendar_id`. Returns `None` for `@removed`
+/// tombstones (handled by the caller) and unparseable items.
+pub fn graph_event_to_local(
+    item: &Json,
+    local_calendar_id: &str,
+    warnings: &mut Vec<String>,
+) -> Option<Event> {
+    if item.get("@removed").is_some() {
+        return None;
+    }
+    let graph_id = item.get("id")?.as_str()?;
+    let (start, zone) = parse_graph_datetime(item.get("start"))?;
+    let (end, _) = parse_graph_datetime(item.get("end")).unwrap_or((start, zone.clone()));
+    let all_day = item
+        .get("isAllDay")
+        .and_then(Json::as_bool)
+        .unwrap_or(false);
+    let mut event = Event::new(
+        format!("graph:{graph_id}"),
+        local_calendar_id,
+        item.get("subject")
+            .and_then(Json::as_str)
+            .unwrap_or("(no subject)"),
+        start,
+        end,
+    );
+    event.uid = item
+        .get("iCalUId")
+        .and_then(Json::as_str)
+        .unwrap_or(graph_id)
+        .to_string();
+    event.all_day = all_day;
+    event.timezone = zone;
+    event.description = item
+        .get("bodyPreview")
+        .and_then(Json::as_str)
+        .unwrap_or("")
+        .to_string();
+    event.location = item
+        .get("location")
+        .and_then(|l| l.get("displayName"))
+        .and_then(Json::as_str)
+        .unwrap_or("")
+        .to_string();
+    event.busy = item.get("showAs").and_then(Json::as_str) != Some("free");
+    event.status = if item
+        .get("isCancelled")
+        .and_then(Json::as_bool)
+        .unwrap_or(false)
+    {
+        EventStatus::Cancelled
+    } else {
+        EventStatus::Confirmed
+    };
+    if let Some(attendees) = item.get("attendees").and_then(Json::as_arr) {
+        for attendee in attendees {
+            if let Some(address) = attendee
+                .get("emailAddress")
+                .and_then(|e| e.get("address"))
+                .and_then(Json::as_str)
+            {
+                event.attendees.push(address.to_string());
+                let partstat = match attendee
+                    .get("status")
+                    .and_then(|s| s.get("response"))
+                    .and_then(Json::as_str)
+                {
+                    Some("accepted") => "ACCEPTED",
+                    Some("declined") => "DECLINED",
+                    Some("tentativelyAccepted") => "TENTATIVE",
+                    _ => "NEEDS-ACTION",
+                };
+                event
+                    .attendee_partstats
+                    .push((address.to_string(), partstat.to_string()));
+            }
+        }
+    }
+    if let Some(organizer) = item
+        .get("organizer")
+        .and_then(|o| o.get("emailAddress"))
+        .and_then(|e| e.get("address"))
+        .and_then(Json::as_str)
+    {
+        event.organizer = organizer.to_string();
+    }
+    if let Some(categories) = item.get("categories").and_then(Json::as_arr) {
+        event.categories = categories
+            .iter()
+            .filter_map(|c| c.as_str().map(str::to_string))
+            .collect();
+    }
+    if item
+        .get("isReminderOn")
+        .and_then(Json::as_bool)
+        .unwrap_or(false)
+    {
+        if let Some(minutes) = item
+            .get("reminderMinutesBeforeStart")
+            .and_then(Json::as_i64)
+        {
+            event.reminders.push(Reminder::display(minutes));
+        }
+    }
+    if let Some(recurrence) = item.get("recurrence") {
+        match map_recurrence(recurrence) {
+            Some(rule) => event.recurrence = Some(rule),
+            None => warnings.push(format!(
+                "Graph event '{}' has a recurrence pattern Crabby does not map yet; \
+                 imported as a single occurrence",
+                event.title
+            )),
+        }
+    }
+    Some(event)
+}
+
+fn map_recurrence(recurrence: &Json) -> Option<RecurrenceRule> {
+    let pattern = recurrence.get("pattern")?;
+    let interval = pattern
+        .get("interval")
+        .and_then(Json::as_i64)
+        .unwrap_or(1)
+        .clamp(1, 999) as u32;
+    let frequency = match pattern.get("type").and_then(Json::as_str)? {
+        "daily" => Frequency::Daily,
+        "weekly" => Frequency::Weekly,
+        "absoluteMonthly" | "relativeMonthly" => Frequency::Monthly,
+        "absoluteYearly" | "relativeYearly" => Frequency::Yearly,
+        _ => return None,
+    };
+    let mut rule = RecurrenceRule::every(frequency, interval);
+    if let Some(range) = recurrence.get("range") {
+        match range.get("type").and_then(Json::as_str) {
+            Some("numbered") => {
+                rule.count = range
+                    .get("numberOfOccurrences")
+                    .and_then(Json::as_i64)
+                    .map(|n| n.clamp(1, 10_000) as u32);
+            }
+            Some("endDate") => {
+                if let Some(end) = range.get("endDate").and_then(Json::as_str) {
+                    let mut d = end.split('-');
+                    if let (Some(y), Some(m), Some(day)) = (
+                        d.next().and_then(|v| v.parse().ok()),
+                        d.next().and_then(|v| v.parse().ok()),
+                        d.next().and_then(|v| v.parse().ok()),
+                    ) {
+                        if let Some(date) = Date::new(y, m, day) {
+                            rule.until = Some(DateTime::midnight(date));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(rule)
+}
+
+/// Serialize a local event as a Graph event JSON body
+/// (create/update). Recurrence is written only for the
+/// mapped shapes; the caller surfaces that limit.
+pub fn local_event_to_graph_json(event: &Event) -> String {
+    let zone = if event.timezone.id.contains('/') {
+        event.timezone.id.clone()
+    } else {
+        "UTC".to_string()
+    };
+    let attendees: Vec<String> = event
+        .attendees
+        .iter()
+        .map(|address| {
+            format!(
+                "{{\"emailAddress\":{{\"address\":\"{}\"}},\"type\":\"required\"}}",
+                json_escape(address)
+            )
+        })
+        .collect();
+    let categories: Vec<String> = event
+        .categories
+        .iter()
+        .map(|c| format!("\"{}\"", json_escape(c)))
+        .collect();
+    format!(
+        "{{\"subject\":\"{}\",\"body\":{{\"contentType\":\"text\",\"content\":\"{}\"}},\
+         \"start\":{{\"dateTime\":\"{}\",\"timeZone\":\"{}\"}},\
+         \"end\":{{\"dateTime\":\"{}\",\"timeZone\":\"{}\"}},\
+         \"isAllDay\":{},\"location\":{{\"displayName\":\"{}\"}},\
+         \"attendees\":[{}],\"categories\":[{}],\"showAs\":\"{}\"}}",
+        json_escape(&event.title),
+        json_escape(&event.description),
+        format_graph_datetime(event.start),
+        json_escape(&zone),
+        format_graph_datetime(event.end),
+        json_escape(&zone),
+        event.all_day,
+        json_escape(&event.location),
+        attendees.join(","),
+        categories.join(","),
+        if event.busy { "busy" } else { "free" },
+    )
+}
+
+// ---------------------------------------------------------------- client
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GraphFetch {
+    pub events: Vec<Event>,
+    pub removed_graph_ids: Vec<String>,
+    pub warnings: Vec<String>,
+    pub pages: usize,
+}
+
+pub fn list_calendars(
+    transport: &dyn GraphTransport,
+    access_token: &str,
+) -> Result<Vec<GraphCalendar>, String> {
+    let url = format!("{GRAPH_BASE}/me/calendars?$select=id,name,isDefaultCalendar,canEdit");
+    let json = expect_ok(transport.request("GET", &url, access_token, None)?)?;
+    Ok(parse_calendars(&json))
+}
+
+/// Read one calendar's events in `[start, end)` via
+/// `calendarView`, following `@odata.nextLink` (Graph-host
+/// only) up to the page/event caps.
+pub fn fetch_calendar_view(
+    transport: &dyn GraphTransport,
+    access_token: &str,
+    graph_calendar_id: &str,
+    local_calendar_id: &str,
+    start: DateTime,
+    end: DateTime,
+) -> Result<GraphFetch, String> {
+    let mut url = format!(
+        "{GRAPH_BASE}/me/calendars/{}/calendarView?startDateTime={}&endDateTime={}&$top=250",
+        url_encode(graph_calendar_id),
+        url_encode(&format!("{}Z", format_graph_datetime(start))),
+        url_encode(&format!("{}Z", format_graph_datetime(end))),
+    );
+    let mut fetch = GraphFetch::default();
+    loop {
+        if fetch.pages >= MAX_GRAPH_PAGES {
+            fetch
+                .warnings
+                .push("Graph paging stopped at the page cap; window may be partial".into());
+            break;
+        }
+        let json = expect_ok(transport.request("GET", &url, access_token, None)?)?;
+        fetch.pages += 1;
+        if let Some(items) = json.get("value").and_then(Json::as_arr) {
+            for item in items {
+                if let Some(removed) = item.get("@removed") {
+                    let _ = removed;
+                    if let Some(id) = item.get("id").and_then(Json::as_str) {
+                        fetch.removed_graph_ids.push(id.to_string());
+                    }
+                    continue;
+                }
+                if let Some(event) =
+                    graph_event_to_local(item, local_calendar_id, &mut fetch.warnings)
+                {
+                    fetch.events.push(event);
+                }
+                if fetch.events.len() >= MAX_GRAPH_EVENTS {
+                    fetch
+                        .warnings
+                        .push("Graph event cap reached; window import is partial".into());
+                    return Ok(fetch);
+                }
+            }
+        }
+        match json.get("@odata.nextLink").and_then(Json::as_str) {
+            Some(next) => {
+                if !next.starts_with("https://graph.microsoft.com/") {
+                    return Err(
+                        "Graph paging link pointed off graph.microsoft.com; refusing \
+                         to send the token there"
+                            .into(),
+                    );
+                }
+                url = next.to_string();
+            }
+            None => break,
+        }
+    }
+    Ok(fetch)
+}
+
+pub fn create_event(
+    transport: &dyn GraphTransport,
+    access_token: &str,
+    graph_calendar_id: &str,
+    event: &Event,
+) -> Result<String, String> {
+    let url = format!(
+        "{GRAPH_BASE}/me/calendars/{}/events",
+        url_encode(graph_calendar_id)
+    );
+    let body = local_event_to_graph_json(event);
+    let json = expect_ok(transport.request("POST", &url, access_token, Some(&body))?)?;
+    json.get("id")
+        .and_then(Json::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| "Graph create returned no event id".to_string())
+}
+
+pub fn update_event(
+    transport: &dyn GraphTransport,
+    access_token: &str,
+    graph_event_id: &str,
+    event: &Event,
+) -> Result<(), String> {
+    let url = format!("{GRAPH_BASE}/me/events/{}", url_encode(graph_event_id));
+    let body = local_event_to_graph_json(event);
+    expect_ok(transport.request("PATCH", &url, access_token, Some(&body))?)?;
+    Ok(())
+}
+
+pub fn delete_event(
+    transport: &dyn GraphTransport,
+    access_token: &str,
+    graph_event_id: &str,
+) -> Result<(), String> {
+    let url = format!("{GRAPH_BASE}/me/events/{}", url_encode(graph_event_id));
+    expect_ok(transport.request("DELETE", &url, access_token, None)?)?;
+    Ok(())
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GraphMergeReport {
+    pub added: usize,
+    pub updated: usize,
+    pub unchanged: usize,
+    pub removed: usize,
+    pub warnings: Vec<String>,
+}
+
+impl GraphMergeReport {
+    pub fn summary(&self) -> String {
+        format!(
+            "Microsoft Graph sync: {} added, {} updated, {} unchanged, {} removed",
+            self.added, self.updated, self.unchanged, self.removed
+        )
+    }
+}
+
+/// Merge a Graph fetch into the local store. Graph events
+/// are keyed `graph:<id>`; local-only events are never
+/// touched, and only explicit `@removed` tombstones delete.
+pub fn merge_graph_fetch(store: &mut CalendarStore, fetch: GraphFetch) -> GraphMergeReport {
+    let mut report = GraphMergeReport {
+        warnings: fetch.warnings,
+        ..Default::default()
+    };
+    for event in fetch.events {
+        match store.events.iter_mut().find(|e| e.id == event.id) {
+            Some(existing) => {
+                if *existing == event {
+                    report.unchanged += 1;
+                } else {
+                    *existing = event;
+                    report.updated += 1;
+                }
+            }
+            None => {
+                store.add_event(event);
+                report.added += 1;
+            }
+        }
+    }
+    for graph_id in &fetch.removed_graph_ids {
+        let local_id = format!("graph:{graph_id}");
+        let before = store.events.len();
+        store.events.retain(|e| e.id != local_id);
+        if store.events.len() < before {
+            report.removed += 1;
+        }
+    }
+    report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct ScriptedTransport {
+        responses: Mutex<Vec<GraphResponse>>,
+        requests: Mutex<Vec<(String, String, Option<String>)>>,
+    }
+    impl ScriptedTransport {
+        fn new(responses: Vec<GraphResponse>) -> Self {
+            Self {
+                responses: Mutex::new(responses),
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+    }
+    impl GraphTransport for ScriptedTransport {
+        fn request(
+            &self,
+            method: &str,
+            url: &str,
+            _token: &str,
+            body: Option<&str>,
+        ) -> Result<GraphResponse, String> {
+            self.requests.lock().unwrap().push((
+                method.into(),
+                url.into(),
+                body.map(str::to_string),
+            ));
+            let mut responses = self.responses.lock().unwrap();
+            if responses.is_empty() {
+                return Err("no scripted response".into());
+            }
+            Ok(responses.remove(0))
+        }
+    }
+
+    fn ok(body: &str) -> GraphResponse {
+        GraphResponse {
+            status: 200,
+            body: body.into(),
+            retry_after_secs: None,
+        }
+    }
+
+    const EVENT_JSON: &str = r#"{"id":"AAMk123","iCalUId":"uid-1","subject":"Planning \"sync\"",
+      "bodyPreview":"Agenda","isAllDay":false,"showAs":"busy","isCancelled":false,
+      "start":{"dateTime":"2026-12-19T15:00:00.0000000","timeZone":"UTC"},
+      "end":{"dateTime":"2026-12-19T16:00:00.0000000","timeZone":"UTC"},
+      "location":{"displayName":"Room 1"},
+      "organizer":{"emailAddress":{"address":"ada@outlook.com"}},
+      "attendees":[{"emailAddress":{"address":"bob@example.com"},"status":{"response":"accepted"}}],
+      "categories":["Work"],"isReminderOn":true,"reminderMinutesBeforeStart":15,
+      "recurrence":{"pattern":{"type":"weekly","interval":2},"range":{"type":"numbered","numberOfOccurrences":6}}}"#;
+
+    #[test]
+    fn json_parser_bounds_and_escapes() {
+        let value = parse_json(r#"{"a":[1,true,null,"x\nA"],"b":{"c":-2.5e2}}"#).unwrap();
+        assert_eq!(value.get("a").unwrap().as_arr().unwrap().len(), 4);
+        assert_eq!(
+            value.get("a").unwrap().as_arr().unwrap()[3].as_str(),
+            Some("x\nA")
+        );
+        assert!(parse_json("{").is_err());
+        assert!(parse_json("{} extra").is_err());
+        assert!(parse_json(&"[".repeat(200)).is_err());
+        assert_eq!(json_escape("a\"b\\c\nd"), "a\\\"b\\\\c\\nd");
+    }
+
+    #[test]
+    fn event_mapping_and_round_trip_body() {
+        let item = parse_json(EVENT_JSON).unwrap();
+        let mut warnings = Vec::new();
+        let event = graph_event_to_local(&item, "personal", &mut warnings).unwrap();
+        assert_eq!(event.id, "graph:AAMk123");
+        assert_eq!(event.uid, "uid-1");
+        assert_eq!(event.title, "Planning \"sync\"");
+        assert_eq!(event.attendees, vec!["bob@example.com".to_string()]);
+        assert_eq!(event.attendee_partstats[0].1, "ACCEPTED");
+        assert_eq!(event.reminders.len(), 1);
+        let rule = event.recurrence.as_ref().unwrap();
+        assert_eq!(rule.freq, Frequency::Weekly);
+        assert_eq!(rule.interval, 2);
+        assert_eq!(rule.count, Some(6));
+        assert!(warnings.is_empty());
+        let body = local_event_to_graph_json(&event);
+        let reparsed = parse_json(&body).unwrap();
+        assert_eq!(
+            reparsed.get("subject").unwrap().as_str(),
+            Some("Planning \"sync\"")
+        );
+        assert_eq!(
+            reparsed
+                .get("start")
+                .unwrap()
+                .get("dateTime")
+                .unwrap()
+                .as_str(),
+            Some("2026-12-19T15:00:00")
+        );
+    }
+
+    #[test]
+    fn fetch_pages_merges_and_tombstones() {
+        let page1 = format!(
+            r#"{{"value":[{EVENT_JSON}],"@odata.nextLink":"https://graph.microsoft.com/v1.0/me/calendars/c1/calendarView?$skiptoken=abc"}}"#
+        );
+        let page2 = r#"{"value":[{"id":"gone-1","@removed":{"reason":"deleted"}}]}"#;
+        let transport = ScriptedTransport::new(vec![ok(&page1), ok(page2)]);
+        let start = DateTime::at(Date::new(2026, 12, 18).unwrap(), 0, 0);
+        let end = DateTime::at(Date::new(2027, 3, 18).unwrap(), 0, 0);
+        let fetch = fetch_calendar_view(&transport, "tok", "c1", "personal", start, end).unwrap();
+        assert_eq!(fetch.pages, 2);
+        assert_eq!(fetch.events.len(), 1);
+        assert_eq!(fetch.removed_graph_ids, vec!["gone-1".to_string()]);
+        assert!(transport.requests.lock().unwrap()[0]
+            .1
+            .contains("calendarView?startDateTime=2026-12-18T00%3A00%3A00Z"));
+
+        let mut store = CalendarStore::default();
+        store.add_event(Event::new("graph:gone-1", "personal", "Old", start, end));
+        store.add_event(Event::new("local-1", "personal", "Local", start, end));
+        let report = merge_graph_fetch(&mut store, fetch);
+        assert_eq!(report.added, 1);
+        assert_eq!(report.removed, 1);
+        assert!(
+            store.event("local-1").is_some(),
+            "local-only events survive"
+        );
+        assert!(store.event("graph:gone-1").is_none());
+        assert!(report.summary().contains("1 added"));
+    }
+
+    #[test]
+    fn calendars_and_error_honesty() {
+        let transport = ScriptedTransport::new(vec![ok(
+            r#"{"value":[{"id":"c1","name":"Calendar","isDefaultCalendar":true,"canEdit":true}]}"#,
+        )]);
+        let calendars = list_calendars(&transport, "tok").unwrap();
+        assert_eq!(calendars[0].name, "Calendar");
+        assert!(calendars[0].is_default);
+
+        for (status, needle) in [
+            (401, "sign in again"),
+            (403, "Calendars.ReadWrite"),
+            (429, "retry after 30s"),
+            (500, "HTTP 500"),
+        ] {
+            let response = GraphResponse {
+                status,
+                body: r#"{"error":{"code":"ErrorX","message":"nope"}}"#.into(),
+                retry_after_secs: Some(30),
+            };
+            let err = graph_error(&response);
+            assert!(err.contains(needle), "{status}: {err}");
+            assert!(!err.contains("secret-token-value"));
+        }
+        // Off-host paging links are refused before any request.
+        let transport = ScriptedTransport::new(vec![ok(
+            r#"{"value":[],"@odata.nextLink":"https://evil.example/steal"}"#,
+        )]);
+        let start = DateTime::at(Date::new(2026, 12, 18).unwrap(), 0, 0);
+        let err =
+            fetch_calendar_view(&transport, "tok", "c1", "personal", start, start).unwrap_err();
+        assert!(err.contains("refusing"), "{err}");
+    }
+
+    #[test]
+    fn create_update_delete_requests() {
+        let transport = ScriptedTransport::new(vec![
+            ok(r#"{"id":"new-1"}"#),
+            ok("{}"),
+            GraphResponse {
+                status: 204,
+                body: String::new(),
+                retry_after_secs: None,
+            },
+        ]);
+        let start = DateTime::at(Date::new(2026, 12, 19).unwrap(), 15, 0);
+        let end = DateTime::at(Date::new(2026, 12, 19).unwrap(), 16, 0);
+        let event = Event::new("local", "personal", "Meet", start, end);
+        assert_eq!(
+            create_event(&transport, "tok", "c1", &event).unwrap(),
+            "new-1"
+        );
+        update_event(&transport, "tok", "new-1", &event).unwrap();
+        delete_event(&transport, "tok", "new-1").unwrap();
+        let requests = transport.requests.lock().unwrap();
+        assert_eq!(requests[0].0, "POST");
+        assert_eq!(requests[1].0, "PATCH");
+        assert_eq!(requests[2].0, "DELETE");
+        assert!(requests[0]
+            .2
+            .as_ref()
+            .unwrap()
+            .contains("\"subject\":\"Meet\""));
+    }
+}

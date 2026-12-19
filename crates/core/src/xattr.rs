@@ -56,6 +56,9 @@ pub enum XattrError {
     Refused(String),
     /// The named attribute does not exist on the file.
     NotFound(String),
+    /// The caller's progress callback cancelled the operation;
+    /// nothing was written by the cancelled step.
+    Cancelled,
 }
 
 impl fmt::Display for XattrError {
@@ -65,6 +68,7 @@ impl fmt::Display for XattrError {
             XattrError::Unsupported(why) => write!(f, "extended attributes unsupported: {why}"),
             XattrError::Refused(why) => write!(f, "refused: {why}"),
             XattrError::NotFound(name) => write!(f, "no such extended attribute: {name}"),
+            XattrError::Cancelled => write!(f, "cancelled"),
         }
     }
 }
@@ -1071,8 +1075,35 @@ pub fn batch_edit_tags(
     remove_names: &[String],
     opts: &XattrWriteOptions,
 ) -> Vec<BatchTagReport> {
+    batch_edit_tags_progress(backend, paths, add, remove_names, opts, &mut |_, _| true)
+}
+
+/// [`batch_edit_tags`] with per-file progress + cancellation for
+/// worker-thread callers. `progress(done_files, total_files)` runs
+/// before each file; returning `false` stops the batch: files
+/// already written keep their tags (reported normally), every
+/// remaining file is reported with error `"cancelled"` and is not
+/// touched. The report vector always has one entry per input path.
+pub fn batch_edit_tags_progress(
+    backend: &dyn XattrBackend,
+    paths: &[PathBuf],
+    add: &[FinderTag],
+    remove_names: &[String],
+    opts: &XattrWriteOptions,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> Vec<BatchTagReport> {
     let mut out = Vec::new();
-    for path in paths {
+    for (index, path) in paths.iter().enumerate() {
+        if !progress(index as u64, paths.len() as u64) {
+            for remaining in &paths[index..] {
+                out.push(BatchTagReport {
+                    path: remaining.clone(),
+                    tags_after: Vec::new(),
+                    error: Some("cancelled".to_string()),
+                });
+            }
+            return out;
+        }
         let result = (|| -> XattrResult<Vec<FinderTag>> {
             let snap = snapshot(backend, path).unwrap_or(XattrSnapshot {
                 path: path.clone(),
@@ -1164,6 +1195,7 @@ pub fn batch_edit_tags(
             }),
         }
     }
+    let _ = progress(paths.len() as u64, paths.len() as u64);
     out
 }
 
@@ -1481,7 +1513,20 @@ pub fn stamp_checksum(
     path: &Path,
     opts: &XattrWriteOptions,
 ) -> XattrResult<String> {
-    let digest = crate::sha256::hash_file(path)?;
+    stamp_checksum_progress(backend, path, opts, &mut |_, _| true)
+}
+
+/// [`stamp_checksum`] with hashing progress + cancellation. A
+/// cancel during hashing returns [`XattrError::Cancelled`] and
+/// writes no stamp, so an existing stamp is never replaced by a
+/// digest of a partially-read file.
+pub fn stamp_checksum_progress(
+    backend: &dyn XattrBackend,
+    path: &Path,
+    opts: &XattrWriteOptions,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> XattrResult<String> {
+    let digest = crate::sha256::hash_file_progress(path, progress)?.ok_or(XattrError::Cancelled)?;
     let hex = crate::sha256::to_hex(&digest);
     set_attr(backend, path, names::CHECKSUM_SHA256, hex.as_bytes(), opts)?;
     Ok(hex)
@@ -1496,6 +1541,17 @@ pub enum ChecksumVerdict {
 }
 
 pub fn verify_checksum(backend: &dyn XattrBackend, path: &Path) -> XattrResult<ChecksumVerdict> {
+    verify_checksum_progress(backend, path, &mut |_, _| true)
+}
+
+/// [`verify_checksum`] with hashing progress + cancellation; a
+/// cancel returns [`XattrError::Cancelled`], never a verdict
+/// computed from a partial read.
+pub fn verify_checksum_progress(
+    backend: &dyn XattrBackend,
+    path: &Path,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> XattrResult<ChecksumVerdict> {
     let Some(stored) = backend.get(path, names::CHECKSUM_SHA256)? else {
         return Ok(ChecksumVerdict::NoStamp);
     };
@@ -1503,7 +1559,9 @@ pub fn verify_checksum(backend: &dyn XattrBackend, path: &Path) -> XattrResult<C
     if stored.len() != 64 || !stored.chars().all(|c| c.is_ascii_hexdigit()) {
         return Ok(ChecksumVerdict::MalformedStamp(stored));
     }
-    let actual = crate::sha256::to_hex(&crate::sha256::hash_file(path)?);
+    let actual = crate::sha256::to_hex(
+        &crate::sha256::hash_file_progress(path, progress)?.ok_or(XattrError::Cancelled)?,
+    );
     if actual == stored {
         Ok(ChecksumVerdict::Match)
     } else {
@@ -2257,6 +2315,69 @@ mod tests {
             verify_checksum(&backend, &file).unwrap(),
             ChecksumVerdict::MalformedStamp(_)
         ));
+    }
+
+    #[test]
+    fn checksum_progress_cancel_writes_no_stamp() {
+        let dir = TempDir::new("xattr-sum-cancel");
+        let file = dir.path().join("data.bin");
+        std::fs::write(&file, vec![3u8; 300 * 1024]).unwrap();
+        let backend = MemoryBackend::new();
+        // Cancelled stamp: typed error, and no stamp attribute.
+        let err = stamp_checksum_progress(&backend, &file, &opts(), &mut |_, _| false).unwrap_err();
+        assert!(matches!(err, XattrError::Cancelled), "{err}");
+        assert_eq!(
+            verify_checksum(&backend, &file).unwrap(),
+            ChecksumVerdict::NoStamp
+        );
+        // Progress stamp lands and verifies; cancelled verify is a
+        // typed error, never a verdict from a partial read.
+        let mut last = (0, 0);
+        stamp_checksum_progress(&backend, &file, &opts(), &mut |d, t| {
+            last = (d, t);
+            true
+        })
+        .unwrap();
+        assert_eq!(last, (300 * 1024, 300 * 1024));
+        assert!(matches!(
+            verify_checksum_progress(&backend, &file, &mut |_, _| false).unwrap_err(),
+            XattrError::Cancelled
+        ));
+        assert_eq!(
+            verify_checksum_progress(&backend, &file, &mut |_, _| true).unwrap(),
+            ChecksumVerdict::Match
+        );
+    }
+
+    #[test]
+    fn batch_tags_progress_cancel_reports_remaining_untouched() {
+        let dir = TempDir::new("xattr-batch-cancel");
+        let paths: Vec<PathBuf> = (0..3)
+            .map(|i| {
+                let p = dir.path().join(format!("f{i}.txt"));
+                std::fs::write(&p, b"x").unwrap();
+                p
+            })
+            .collect();
+        let backend = MemoryBackend::new();
+        let add = [FinderTag {
+            name: "Work".into(),
+            color: TagColor::Blue,
+        }];
+        // Allow the first file, cancel before the second.
+        let reports =
+            batch_edit_tags_progress(&backend, &paths, &add, &[], &opts(), &mut |done, total| {
+                assert_eq!(total, 3);
+                done < 1
+            });
+        assert_eq!(reports.len(), 3, "one report per input path");
+        assert!(reports[0].error.is_none(), "{:?}", reports[0].error);
+        assert_eq!(reports[1].error.as_deref(), Some("cancelled"));
+        assert_eq!(reports[2].error.as_deref(), Some("cancelled"));
+        // First file really tagged; cancelled files untouched.
+        assert_eq!(snapshot(&backend, &paths[0]).unwrap().xdg_tags(), ["Work"]);
+        assert!(snapshot(&backend, &paths[1]).unwrap().entries.is_empty());
+        assert!(snapshot(&backend, &paths[2]).unwrap().entries.is_empty());
     }
 
     #[test]

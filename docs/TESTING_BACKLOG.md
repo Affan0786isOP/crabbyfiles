@@ -1112,14 +1112,34 @@ app, the testing still owed before the app can be called done.
       failed job with partition still pending; installer
       210 lib + 17 bin tests, offline. Fixture evidence
       only; real-execution journaling below stays owed
+- [x] Sandbox resume execution (2026-12-18, glint):
+      `execute_sandbox_resume` + helper `--journal PATH
+      --resume` (sandbox-only, strict rc2: `--resume`
+      requires `--execute-sandbox` and `--journal`, no
+      repeats, refused with `--validate`/`--execute`)
+      continue an interrupted journaled sandbox run only
+      on a `Resume` verdict identity-bound to the
+      presented manifest (digest, device/serial, job
+      sequence); missing (`journal-missing`), unreadable
+      (`journal-unreadable`), identity-mismatched
+      (`journal-identity-mismatch`) and not-started /
+      completed / manual-intervention
+      (`journal-not-resumable`) journals refuse untouched;
+      `Done` jobs skipped (GPT not rewritten when
+      `partition` is done), partial target tree accepted
+      only under `--resume`, journal transitions back to
+      running and saves per job start/done/failure to
+      `Completed`. Fixture evidence only, offline; the
+      real-execution item below stays owed
 - [ ] Helper writes the recovery journal during real
-      execution + recovery resume proof: journal placement
-      (target vs live medium) settled, resume after
-      interruption proven on QEMU (gate 3) and real
+      execution + real recovery resume proof: journal
+      placement (target vs live medium) settled, resume
+      after interruption proven on QEMU (gate 3) and real
       hardware (gate 5), incl. power loss mid-destructive-
       job classifying as manual intervention and a swapped
-      disk refusing on identity mismatch (current evidence
-      is fixtures only; execution still gate-refused)
+      disk refusing on identity mismatch (sandbox-form
+      resume above is fixture evidence only; real
+      execution still gate-refused)
 - [x] Helper implementation + security review landed
       (#559-#593): validation/IPC/audit/polkit staging,
       sandbox execution backend, GUI polkit client,

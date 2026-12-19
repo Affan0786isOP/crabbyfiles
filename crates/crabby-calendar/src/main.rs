@@ -1281,13 +1281,19 @@ impl App {
                 .as_ref()
                 .map(|c| (c.username.clone(), c.server_url.clone()))
                 .unwrap_or_default();
-            match CalendarOAuthVault::from_env_for(&username, &server_url) {
+            match CalendarOAuthVault::from_shared_for(
+                &CalendarSystemSecretStore::new(),
+                &username,
+                &server_url,
+            ) {
                 Ok(Some(vault)) => self.caldav_oauth_vault = Some(vault),
                 Ok(None) => {
                     self.open_caldav();
-                    self.status = "Paste an OAuth access token, or configure shared \
-                                   OAuth minting (CRABBY_OAUTH_CLIENT_ID_<PROVIDER> + \
-                                   CRABBY_CALENDAR_OAUTH_REFRESH_TOKEN) and leave it blank."
+                    self.status = "Paste an OAuth access token, or sign in in Crabby Mail \
+                                   (mail + calendar, Remember in keychain) so Calendar can \
+                                   mint from the shared OS-keychain sign-in. Env fallback: \
+                                   CRABBY_OAUTH_CLIENT_ID_<PROVIDER> + \
+                                   CRABBY_CALENDAR_OAUTH_REFRESH_TOKEN."
                         .into();
                     return;
                 }
@@ -1308,6 +1314,14 @@ impl App {
         let mut session = self.caldav_session.clone();
         let password = self.caldav_password.clone();
         let mut vault = self.caldav_oauth_vault.take();
+        // Microsoft accounts sync over Graph, never CalDAV
+        // (Microsoft 365 has no CalDAV endpoint).
+        let is_graph = bearer
+            && meta.caldav.as_ref().is_some_and(|c| {
+                c.server_url.contains("graph.microsoft.com")
+                    || calendar_oauth_provider_for_account(&c.username, &c.server_url)
+                        .is_some_and(|p| p.surface() == CalendarSurface::MicrosoftGraph)
+            });
         let locale = self.locale;
         let (tx, rx) = std::sync::mpsc::channel();
         self.sync_rx = Some(rx);
@@ -1319,34 +1333,59 @@ impl App {
                 .unwrap_or(0);
             // Mint before sync when Bearer has no pasted
             // token; a pasted token still wins (explicit).
+            let mut mint_warning: Option<String> = None;
             let secret = if password.is_empty() {
                 match vault.as_mut() {
-                    Some(vault) => vault.mint(&CalendarHttpsTokenEndpoint, now),
+                    Some(vault) => match vault.mint_persisting(
+                        &CalendarHttpsTokenEndpoint,
+                        &CalendarSystemSecretStore::new(),
+                        now,
+                    ) {
+                        Ok((token, warning)) => {
+                            mint_warning = warning;
+                            Ok(token)
+                        }
+                        Err(e) => Err(e),
+                    },
                     None => Ok(password.clone()),
                 }
             } else {
                 Ok(password.clone())
             };
-            let result = match secret {
-                Err(e) => Err(e),
-                Ok(secret) => match meta.caldav.as_mut() {
-                    Some(caldav_meta) => caldav_sync_once(
-                        &HttpsTransport,
-                        &mut store,
-                        caldav_meta,
-                        &mut session,
-                        &secret,
-                        now,
-                    )
-                    .map(|report| {
-                        let mut summary = report.summary();
-                        if !report.warnings.is_empty() {
-                            summary.push_str(&format!("; {}", report.warnings.join("; ")));
-                        }
-                        summary
-                    }),
-                    None => Err(locale.caldav_not_configured.into()),
-                },
+            let result = if is_graph {
+                match secret {
+                    Err(e) => Err(e),
+                    Ok(token) => {
+                        graph_sync_once(&mut store, &meta, &token, now).map(|mut summary| {
+                            if let Some(warning) = &mint_warning {
+                                summary.push_str(&format!("; {warning}"));
+                            }
+                            summary
+                        })
+                    }
+                }
+            } else {
+                match secret {
+                    Err(e) => Err(e),
+                    Ok(secret) => match meta.caldav.as_mut() {
+                        Some(caldav_meta) => caldav_sync_once(
+                            &HttpsTransport,
+                            &mut store,
+                            caldav_meta,
+                            &mut session,
+                            &secret,
+                            now,
+                        )
+                        .map(|report| {
+                            let mut summary = report.summary();
+                            if !report.warnings.is_empty() {
+                                summary.push_str(&format!("; {}", report.warnings.join("; ")));
+                            }
+                            summary
+                        }),
+                        None => Err(locale.caldav_not_configured.into()),
+                    },
+                }
             };
             let _ = tx.send((store, meta, session, vault, result));
         });
@@ -1363,11 +1402,24 @@ impl App {
                 self.meta = meta;
                 self.caldav_session = session;
                 self.caldav_oauth_vault = vault;
+                let mut keychain_note = String::new();
+                if let Some(vault) = self.caldav_oauth_vault.as_mut() {
+                    let keychain = CalendarSystemSecretStore::new();
+                    if vault.grant_revoked() {
+                        if let Ok(true) = vault.forget_in_keychain(&keychain) {
+                            keychain_note = " Shared sign-in removed from the OS keychain.".into();
+                        }
+                    } else if let Err(e) = vault.persist_rotation(&keychain) {
+                        keychain_note = format!(" {e}");
+                    }
+                }
                 self.status = match result {
-                    Ok(summary) => summary,
-                    Err(e) => self
-                        .locale
-                        .fill(self.locale.caldav_sync_failed_template, &[&e]),
+                    Ok(summary) => format!("{summary}{keychain_note}"),
+                    Err(e) => format!(
+                        "{}{keychain_note}",
+                        self.locale
+                            .fill(self.locale.caldav_sync_failed_template, &[&e])
+                    ),
                 };
                 self.persist();
                 true
@@ -5904,7 +5956,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             text.draw(
                 p,
                 if form.auth_mode.secret_is_token() {
-                    "HTTPS only. Leave token blank to mint from the shared OAuth sign-in."
+                    "HTTPS only. Blank token mints from shared sign-in (CalDAV / Graph)."
                 } else {
                     app.locale.caldav_https_hint
                 },
@@ -5926,7 +5978,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 app.locale.password_label
             };
             let secret_hint = if form.auth_mode.secret_is_token() {
-                "blank = mint + refresh via shared OAuth vault"
+                "blank = mint via shared keychain sign-in"
             } else {
                 app.locale.app_password_hint
             };
@@ -6289,6 +6341,49 @@ impl App {
             )
         };
     }
+}
+
+/// One Microsoft Graph sync round (Leap-21): list calendars,
+/// read the default (or first editable) calendar window via
+/// calendarView, merge into the configured local calendar.
+/// Window re-read each sync (no delta token persisted yet).
+fn graph_sync_once(
+    store: &mut CalendarStore,
+    meta: &StoreMeta,
+    access_token: &str,
+    now_unix: i64,
+) -> Result<String, String> {
+    let local_calendar_id = meta
+        .caldav
+        .as_ref()
+        .map(|c| c.local_calendar_id.clone())
+        .filter(|id| !id.is_empty())
+        .or_else(|| store.calendars.first().map(|c| c.id.clone()))
+        .ok_or_else(|| "no local calendar to sync Graph events into".to_string())?;
+    let transport = HttpsGraphTransport;
+    let calendars = graph_list_calendars(&transport, access_token)?;
+    let calendar = calendars
+        .iter()
+        .find(|c| c.is_default)
+        .or_else(|| calendars.iter().find(|c| c.can_edit))
+        .or_else(|| calendars.first())
+        .ok_or_else(|| "Microsoft Graph returned no calendars for this account".to_string())?;
+    let start = DateTime::from_epoch_seconds_utc(now_unix - 30 * 86_400);
+    let end = DateTime::from_epoch_seconds_utc(now_unix + 90 * 86_400);
+    let fetch = graph_fetch_calendar_view(
+        &transport,
+        access_token,
+        &calendar.id,
+        &local_calendar_id,
+        start,
+        end,
+    )?;
+    let report = merge_graph_fetch(store, fetch);
+    let mut summary = format!("{} ({})", report.summary(), calendar.name);
+    if !report.warnings.is_empty() {
+        summary.push_str(&format!("; {}", report.warnings.join("; ")));
+    }
+    Ok(summary)
 }
 
 // ---------- CLI ----------
@@ -7030,7 +7125,7 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
             field: 0,
             local_calendar_idx: 0,
         }));
-        app.status = "CalDAV Bearer: blank token mints + refreshes via shared OAuth (demo)".into();
+        app.status = "Bearer: blank token mints from shared keychain sign-in (demo)".into();
     }
     if std::env::var("CRABBY_CAL_RENDER_STATE").as_deref() == Ok("a11y-focus") {
         app.status = "Focus: New event (Tab moves)".into();

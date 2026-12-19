@@ -94,7 +94,7 @@ pub const MICROSOFT: OAuthProvider = OAuthProvider {
         "offline_access",
     ],
     calendar_scopes: &[
-        "https://outlook.office.com/Calendars.ReadWrite",
+        "https://graph.microsoft.com/Calendars.ReadWrite",
         "offline_access",
     ],
     caldav_url: None,
@@ -209,6 +209,69 @@ impl OAuthProvider {
                 .iter()
                 .filter(|scope| **scope != "offline_access")
                 .all(|scope| granted.contains(scope))
+    }
+}
+
+/// What one sign-in button press will actually grant and
+/// where the calendar half is spent (Leap-21 combined-scope
+/// button). The dialog renders `button_label`/`notice` from
+/// this so the UI can never promise CalDAV for Microsoft or
+/// a calendar grant for Yahoo.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignInPlan {
+    pub scope_set: ScopeSet,
+    pub scopes: Vec<&'static str>,
+    pub button_label: String,
+    /// Honest one-liner shown under the buttons / in status.
+    pub notice: String,
+    /// True when this grant lets Crabby Calendar mint tokens
+    /// from the shared keychain entry without re-sign-in.
+    pub serves_calendar: bool,
+}
+
+pub fn sign_in_plan(provider: &OAuthProvider, scope_set: ScopeSet) -> Result<SignInPlan, String> {
+    let scopes = provider.scopes_for(scope_set)?;
+    let (button_label, notice, serves_calendar) = match (provider.id, scope_set) {
+        (_, ScopeSet::Mail) => (
+            format!("Sign in: {} mail only", short_provider_name(provider)),
+            "Mail-only grant: Crabby Calendar cannot mint calendar tokens from it;              choose mail + calendar to share one sign-in."
+                .to_string(),
+            false,
+        ),
+        ("microsoft", _) => (
+            "Sign in: mail + calendar (Graph)".to_string(),
+            "Microsoft calendar access is via Microsoft Graph (no CalDAV endpoint exists for Microsoft 365); one grant serves Mail and Calendar."
+                .to_string(),
+            true,
+        ),
+        ("google", _) => (
+            "Sign in: mail + calendar".to_string(),
+            "One Google grant serves Mail (IMAP/SMTP) and Calendar (CalDAV) via the              shared OS-keychain sign-in."
+                .to_string(),
+            true,
+        ),
+        _ => (
+            format!("Sign in: {} mail + calendar", short_provider_name(provider)),
+            "One grant serves Mail and Calendar via the shared OS-keychain sign-in."
+                .to_string(),
+            true,
+        ),
+    };
+    Ok(SignInPlan {
+        scope_set,
+        scopes,
+        button_label,
+        notice,
+        serves_calendar,
+    })
+}
+
+fn short_provider_name(provider: &OAuthProvider) -> &'static str {
+    match provider.id {
+        "google" => "Google",
+        "microsoft" => "Microsoft",
+        "yahoo" => "Yahoo",
+        _ => provider.name,
     }
 }
 
@@ -1368,5 +1431,23 @@ mod tests {
         ));
         assert!(!GOOGLE.granted_covers("https://mail.google.com/", ScopeSet::Calendar));
         assert!(!GOOGLE.granted_covers("", ScopeSet::Mail));
+    }
+    #[test]
+    fn sign_in_plan_labels_are_honest() {
+        let google = sign_in_plan(&GOOGLE, ScopeSet::MailAndCalendar).unwrap();
+        assert!(google.serves_calendar);
+        assert!(google.notice.contains("CalDAV"));
+        assert_eq!(google.scopes.len(), 2);
+        let ms = sign_in_plan(&MICROSOFT, ScopeSet::MailAndCalendar).unwrap();
+        assert!(ms.button_label.contains("Graph"));
+        assert!(ms.notice.contains("no CalDAV"));
+        assert!(ms
+            .scopes
+            .contains(&"https://graph.microsoft.com/Calendars.ReadWrite"));
+        let mail_only = sign_in_plan(&GOOGLE, ScopeSet::Mail).unwrap();
+        assert!(!mail_only.serves_calendar);
+        // Yahoo combined refuses instead of inventing a scope.
+        assert!(sign_in_plan(&YAHOO, ScopeSet::MailAndCalendar).is_err());
+        assert!(sign_in_plan(&YAHOO, ScopeSet::Mail).is_ok());
     }
 }
