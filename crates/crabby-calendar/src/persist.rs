@@ -166,6 +166,9 @@ pub struct CalDavMeta {
     /// Leap-22 serialized `GraphWriteQueue` (pending GUI
     /// create/update/delete writes awaiting replay).
     pub graph_pending_writes: String,
+    /// Leap-27 serialized `ComponentSyncState` (VTODO/
+    /// VJOURNAL href/ETag/hash base + supported set).
+    pub component_sync_state: String,
 }
 
 /// Store-level settings persisted alongside calendars/events:
@@ -196,6 +199,9 @@ pub struct StoreMeta {
     /// Leap-26: VJOURNAL documents as ICS text
     /// (`write_journal_ics`); empty when none.
     pub journal_ics: String,
+    /// Leap-27 serialized `PresencePublishPolicy`; empty =
+    /// publishing off (the default).
+    pub presence_publish: String,
 }
 
 impl Default for StoreMeta {
@@ -209,6 +215,7 @@ impl Default for StoreMeta {
             presence: String::new(),
             tasks_ics: String::new(),
             journal_ics: String::new(),
+            presence_publish: String::new(),
         }
     }
 }
@@ -287,6 +294,12 @@ pub fn serialize_store_with_meta(store: &CalendarStore, meta: &StoreMeta) -> Str
     if !meta.journal_ics.is_empty() {
         out.push_str(&format!("meta-journal\t{}\n", escape(&meta.journal_ics)));
     }
+    if !meta.presence_publish.is_empty() {
+        out.push_str(&format!(
+            "meta-presence-publish\t{}\n",
+            escape(&meta.presence_publish)
+        ));
+    }
     if !meta.reminder_state.is_empty() {
         out.push_str(&format!(
             "meta-reminders\t{}\n",
@@ -330,6 +343,12 @@ pub fn serialize_store_with_meta(store: &CalendarStore, meta: &StoreMeta) -> Str
             out.push_str(&format!(
                 "meta-graph-pending\t{}\n",
                 escape(&c.graph_pending_writes)
+            ));
+        }
+        if !c.component_sync_state.is_empty() {
+            out.push_str(&format!(
+                "meta-caldav-components\t{}\n",
+                escape(&c.component_sync_state)
             ));
         }
     }
@@ -637,6 +656,12 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
             "meta-journal" if fields.len() == 2 => {
                 meta.journal_ics = unescape(fields[1]).map_err(&at)?;
             }
+            "meta-presence-publish" if fields.len() == 2 => {
+                let text = unescape(fields[1]).map_err(&at)?;
+                crate::presence_publish::PresencePublishPolicy::parse(&text)
+                    .map_err(|e| at(fmt_err(format!("bad presence publish record: {e}"))))?;
+                meta.presence_publish = text;
+            }
             "meta-reminders" if fields.len() == 2 => {
                 meta.reminder_state = unescape(fields[1]).map_err(&at)?;
             }
@@ -687,6 +712,17 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                         c.graph_window_end_unix = window_end;
                     }
                     None => return Err(at(fmt_err("graph delta record without account config"))),
+                }
+            }
+            "meta-caldav-components" if fields.len() == 2 => {
+                let state = unescape(fields[1]).map_err(&at)?;
+                match &mut meta.caldav {
+                    Some(c) => c.component_sync_state = state,
+                    None => {
+                        return Err(at(fmt_err(
+                            "caldav components record without caldav config",
+                        )))
+                    }
                 }
             }
             "meta-graph-pending" if fields.len() == 2 => {
@@ -1659,12 +1695,16 @@ mod tests {
                 graph_window_start_unix: 1_797_000_000,
                 graph_window_end_unix: 1_807_000_000,
                 graph_pending_writes: "delete\tgraph:a\ta\tA\n".into(),
+                component_sync_state:
+                    "crabby-caldav-components v1\nsupported\tVEVENT,VTODO\n".into(),
             }),
             availability_ics: "BEGIN:VAVAILABILITY\r\nUID:a1\r\nEND:VAVAILABILITY\r\n".into(),
             shares: "crabby-shares 1\ngrant\tpersonal\tada@example.com\tviewer\t100\t-\n".into(),
             presence: "crabby-presence 1\nweekly|office|home|office|home|office|off|off\n".into(),
             tasks_ics: "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:t1\r\nSUMMARY:Task\r\nEND:VTODO\r\nEND:VCALENDAR\r\n".into(),
             journal_ics: "BEGIN:VCALENDAR\r\nBEGIN:VJOURNAL\r\nUID:j1\r\nSUMMARY:Note\r\nEND:VJOURNAL\r\nEND:VCALENDAR\r\n".into(),
+            presence_publish:
+                "crabby-presence-publish 1\nenabled|1\naudience|team\nlocation|1\nfocus|0\nfocus-labels|0\nooo|0\nooo-message|0\ndelegate|0\nfreebusy|0\nhorizon|14\nexpires|\n".into(),
         };
         let (back, back_meta) =
             deserialize_store_with_meta(&serialize_store_with_meta(&store, &meta)).unwrap();

@@ -312,7 +312,10 @@ fn every_facade_action_registered_exactly_once() {
     // mutations x12; Mail/Calendar chief lane): measured
     // 322. Set equality above still fails only on other
     // lanes' unwired backup/store verbs.
-    assert_eq!(actual.len(), 322);
+    // +3 Leap-27 facade verbs (mail arc_verify, calendar
+    // presence publish preview/export; Mail/Calendar chief
+    // lane): measured 325.
+    assert_eq!(actual.len(), 325);
 }
 
 #[test]

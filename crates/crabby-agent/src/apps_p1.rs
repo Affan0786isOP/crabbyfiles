@@ -363,6 +363,7 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "delete_contact"
                 | "delivery_reports"
                 | "arc_assessment"
+                | "arc_verify"
                 | "carddav_status"
         ) | (
             "calendar",
@@ -422,6 +423,10 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "presence_remove_ooo"
                 | "presence_add_focus"
                 | "presence_remove_focus"
+                // Leap-27 publish preview/export reveal
+                // location/OOO/free-busy to a named audience.
+                | "presence_publish_preview"
+                | "presence_publish_export"
         ) | (
             "notes",
             "read_note"
@@ -544,6 +549,24 @@ fn paths_json(paths: &[PathBuf]) -> Json {
 
 fn strs_json(items: &[String]) -> Json {
     Json::Arr(items.iter().map(Json::s).collect())
+}
+
+fn presence_publish_policy(
+    args: &Json,
+) -> crabby_calendar::presence_publish::PresencePublishPolicy {
+    crabby_calendar::presence_publish::PresencePublishPolicy {
+        enabled: opt_bool(args, "enabled", false),
+        audience: opt_str(args, "audience").unwrap_or_default().to_string(),
+        include_location: opt_bool(args, "include_location", false),
+        include_focus: opt_bool(args, "include_focus", false),
+        include_focus_labels: false,
+        include_ooo: opt_bool(args, "include_ooo", false),
+        include_ooo_message: false,
+        include_delegate: false,
+        include_freebusy: opt_bool(args, "include_freebusy", false),
+        horizon_days: opt_i64(args, "horizon_days").unwrap_or(14).clamp(1, 90),
+        expires_unix: None,
+    }
 }
 
 fn ok_read(result: Json) -> Result<CallOutcome, BusError> {
@@ -3490,6 +3513,18 @@ impl SemanticApp for MailApp {
                 destructive("delete_contact", &[("id", "string", true)]),
                 verb("delivery_reports", false, &[("account_id", "string", true)]),
                 verb("arc_assessment", false, &[("id", "string", true)]),
+                // Leap-27 cryptographic ARC verification over
+                // caller-supplied raw bytes; txt_records are
+                // "name=record" strings, DNS only on request.
+                verb(
+                    "arc_verify",
+                    false,
+                    &[
+                        ("raw_message", "string", true),
+                        ("txt_records", "array", false),
+                        ("fetch_dns", "boolean", false),
+                    ],
+                ),
                 verb("carddav_status", false, &[]),
                 verb(
                     "create_rsvp_draft",
@@ -5803,6 +5838,22 @@ impl SemanticApp for MailApp {
                                         .unwrap_or(Json::Null),
                                 ),
                                 ("last_error", Json::s(&c.last_error)),
+                                (
+                                    "sync_token_stored",
+                                    Json::Bool(
+                                        crabby_mail::CardDavState::parse(&c.state)
+                                            .map(|st| !st.sync_token.is_empty())
+                                            .unwrap_or(false),
+                                    ),
+                                ),
+                                (
+                                    "synced_entries",
+                                    Json::Num(
+                                        crabby_mail::CardDavState::parse(&c.state)
+                                            .map(|st| st.entries.len())
+                                            .unwrap_or(0) as f64,
+                                    ),
+                                ),
                             ]),
                             None => Json::Null,
                         },
@@ -5815,6 +5866,57 @@ impl SemanticApp for MailApp {
                         "note",
                         Json::s(
                             "status only; no password is held or persisted, and live CardDAV sync stays in the GUI Contacts dialog",
+                        ),
+                    ),
+                ]))
+            }
+
+            "arc_verify" => {
+                let raw = arg_str(args, "raw_message")?.as_bytes().to_vec();
+                let mut records = std::collections::BTreeMap::new();
+                if args.get("txt_records").is_some() {
+                    for entry in str_arr(args, "txt_records")? {
+                        let Some((name, record)) = entry.split_once('=') else {
+                            return Err(BusError::InvalidInput {
+                                reason: "txt_records entries must be \"name=record\"".into(),
+                            });
+                        };
+                        records.insert(name.trim().to_ascii_lowercase(), record.trim().to_string());
+                    }
+                }
+                let fetch_dns = opt_bool(args, "fetch_dns", false);
+                let report = self
+                    .api
+                    .arc_verify(&raw, &records, fetch_dns, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("verdict", Json::s(report.verdict.as_str())),
+                    ("summary", Json::s(&report.summary)),
+                    (
+                        "instances",
+                        Json::Arr(
+                            report
+                                .instances
+                                .iter()
+                                .map(|i| {
+                                    Json::obj(vec![
+                                        ("instance", Json::Num(i.instance as f64)),
+                                        ("domain", Json::s(&i.domain)),
+                                        ("selector", Json::s(&i.selector)),
+                                        ("algorithm", Json::s(&i.algorithm)),
+                                        ("checked", Json::s(&i.checked)),
+                                        ("ok", Json::Bool(i.ok)),
+                                        ("detail", Json::s(&i.detail)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("warnings", strs_json(&report.warnings)),
+                    (
+                        "note",
+                        Json::s(
+                            "cryptographic check over caller-supplied raw bytes; DNS is unauthenticated (no DNSSEC) and a pass does not make the sealer trustworthy",
                         ),
                     ),
                 ]))
@@ -6685,6 +6787,36 @@ impl SemanticApp for CalendarApp {
                 ),
                 verb("presence_ooo_conflicts", false, &[]),
                 verb("presence_next_up", false, &[("at_unix", "integer", false)]),
+                // Leap-27 presence publishing gates: preview
+                // is a sensitive read; export is destructive-
+                // class (confirmation) and sends nothing.
+                verb(
+                    "presence_publish_preview",
+                    false,
+                    &[
+                        ("audience", "string", false),
+                        ("enabled", "boolean", false),
+                        ("include_location", "boolean", false),
+                        ("include_focus", "boolean", false),
+                        ("include_ooo", "boolean", false),
+                        ("include_freebusy", "boolean", false),
+                        ("horizon_days", "integer", false),
+                        ("date_unix", "integer", false),
+                    ],
+                ),
+                destructive(
+                    "presence_publish_export",
+                    &[
+                        ("audience", "string", false),
+                        ("enabled", "boolean", false),
+                        ("include_location", "boolean", false),
+                        ("include_focus", "boolean", false),
+                        ("include_ooo", "boolean", false),
+                        ("include_freebusy", "boolean", false),
+                        ("horizon_days", "integer", false),
+                        ("date_unix", "integer", false),
+                    ],
+                ),
                 // Leap-26 tasks / journal / presence mutations.
                 verb("list_tasks", false, &[("at_unix", "integer", false)]),
                 verb(
@@ -8221,6 +8353,55 @@ impl SemanticApp for CalendarApp {
                     ("focus_minutes", Json::Num(brief.focus_minutes as f64)),
                     ("summary", Json::s(&brief.summary)),
                 ]))
+            }
+
+            "presence_publish_preview" => {
+                let policy = presence_publish_policy(args);
+                let date = crabby_calendar::DateTime::from_epoch_seconds_utc(
+                    opt_i64(args, "date_unix").unwrap_or(now),
+                )
+                .date;
+                let plan = self
+                    .api
+                    .presence_publish_preview(&policy, date, "", now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("audience", Json::s(&plan.audience)),
+                    ("publishable", Json::Bool(plan.publishable())),
+                    ("summary", Json::s(plan.summary())),
+                    ("preview_lines", strs_json(&plan.preview_lines)),
+                    ("refusals", strs_json(&plan.refusals)),
+                    ("warnings", strs_json(&plan.warnings)),
+                    (
+                        "note",
+                        Json::s(
+                            "preview only; nothing is sent or exported, and custom location names never leave",
+                        ),
+                    ),
+                ]))
+            }
+            "presence_publish_export" => {
+                let policy = presence_publish_policy(args);
+                let date = crabby_calendar::DateTime::from_epoch_seconds_utc(
+                    opt_i64(args, "date_unix").unwrap_or(now),
+                )
+                .date;
+                let payload = self
+                    .api
+                    .presence_publish_export(&policy, date, "", confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("ics", Json::s(&payload)),
+                        (
+                            "note",
+                            Json::s(
+                                "gated presence payload; share the file yourself - nothing was sent",
+                            ),
+                        ),
+                    ]),
+                    "presence payload exported (nothing sent)",
+                )
             }
             "presence_focus_audit" => {
                 let from = crabby_calendar::DateTime::from_epoch_seconds_utc(

@@ -944,6 +944,7 @@ struct App {
             StoreMeta,
             SyncSession,
             Option<CalendarOAuthVault>,
+            ComponentLists,
             Result<String, String>,
         )>,
     >,
@@ -985,6 +986,8 @@ struct App {
     tasks: Vec<Task>,
     /// Leap-26 VJOURNAL entries (persisted via meta ICS).
     journal: Vec<JournalEntry>,
+    /// Leap-27 presence publishing policy (off by default).
+    presence_publish: PresencePublishPolicy,
 }
 
 impl App {
@@ -1615,6 +1618,11 @@ impl App {
             } else {
                 String::new()
             },
+            component_sync_state: if same_account {
+                previous.component_sync_state
+            } else {
+                String::new()
+            },
         });
         if !same_account {
             self.caldav_session = SyncSession::new();
@@ -1829,6 +1837,12 @@ impl App {
         let mut store = self.store.clone();
         let mut meta = self.meta.clone();
         let mut session = self.caldav_session.clone();
+        // Leap-27: tasks/journal travel with the round so
+        // VTODO/VJOURNAL sync in the same collection.
+        let mut component_lists = ComponentLists {
+            tasks: self.tasks.clone(),
+            journal: self.journal.clone(),
+        };
         let password = self.caldav_password.clone();
         let mut vault = self.caldav_oauth_vault.take();
         // Microsoft accounts sync over Graph, never CalDAV
@@ -1885,26 +1899,60 @@ impl App {
                 match secret {
                     Err(e) => Err(e),
                     Ok(secret) => match meta.caldav.as_mut() {
-                        Some(caldav_meta) => caldav_sync_once(
-                            &HttpsTransport,
-                            &mut store,
-                            caldav_meta,
-                            &mut session,
-                            &secret,
-                            now,
-                        )
-                        .map(|report| {
-                            let mut summary = report.summary();
-                            if !report.warnings.is_empty() {
-                                summary.push_str(&format!("; {}", report.warnings.join("; ")));
-                            }
-                            summary
-                        }),
+                        Some(caldav_meta) => {
+                            let mut comp_state = if caldav_meta
+                                .component_sync_state
+                                .trim()
+                                .is_empty()
+                            {
+                                ComponentSyncState::default()
+                            } else {
+                                match ComponentSyncState::parse(&caldav_meta.component_sync_state) {
+                                    Ok(state) => state,
+                                    Err(e) => {
+                                        return {
+                                            let _ = tx.send((
+                                                store,
+                                                meta,
+                                                session,
+                                                vault,
+                                                component_lists,
+                                                Err(format!("stored component sync state: {e}")),
+                                            ));
+                                        }
+                                    }
+                                }
+                            };
+                            let result = caldav_sync_once_with_components(
+                                &HttpsTransport,
+                                &mut store,
+                                caldav_meta,
+                                &mut session,
+                                &mut component_lists,
+                                &mut comp_state,
+                                &secret,
+                                now,
+                            );
+                            caldav_meta.component_sync_state = comp_state.serialize();
+                            result.map(|report| {
+                                let mut summary = report.summary();
+                                if !report.supported_components.is_empty() {
+                                    summary.push_str(&format!(
+                                        "; server components: {}",
+                                        report.supported_components.join(", ")
+                                    ));
+                                }
+                                if !report.warnings.is_empty() {
+                                    summary.push_str(&format!("; {}", report.warnings.join("; ")));
+                                }
+                                summary
+                            })
+                        }
                         None => Err(locale.caldav_not_configured.into()),
                     },
                 }
             };
-            let _ = tx.send((store, meta, session, vault, result));
+            let _ = tx.send((store, meta, session, vault, component_lists, result));
         });
     }
 
@@ -1913,12 +1961,14 @@ impl App {
             return false;
         };
         match rx.try_recv() {
-            Ok((store, meta, session, vault, result)) => {
+            Ok((store, meta, session, vault, component_lists, result)) => {
                 self.sync_rx = None;
                 self.store = store;
                 self.meta = meta;
                 self.caldav_session = session;
                 self.caldav_oauth_vault = vault;
+                self.tasks = component_lists.tasks;
+                self.journal = component_lists.journal;
                 let mut keychain_note = String::new();
                 if let Some(vault) = self.caldav_oauth_vault.as_mut() {
                     let keychain = CalendarSystemSecretStore::new();
@@ -2075,6 +2125,7 @@ impl App {
         };
         self.meta.reminder_state = self.reminder_engine.serialize();
         self.meta.presence = serialize_presence(&self.presence);
+        self.meta.presence_publish = self.presence_publish.serialize();
         self.meta.tasks_ics = if self.tasks.is_empty() {
             String::new()
         } else {
@@ -2436,7 +2487,8 @@ impl App {
             | "presence:ooo-delegate"
             | "presence:focus-label"
             | "presence:focus-start"
-            | "presence:focus-end" => {
+            | "presence:focus-end"
+            | "presence:publish-audience" => {
                 if let Some(Dialog::Presence(form)) = &mut self.dialog {
                     form.field = match id {
                         "presence:ooo-start" => 0,
@@ -2445,6 +2497,7 @@ impl App {
                         "presence:ooo-delegate" => 3,
                         "presence:focus-label" => 4,
                         "presence:focus-start" => 5,
+                        "presence:publish-audience" => 7,
                         _ => 6,
                     };
                     true
@@ -2812,7 +2865,8 @@ impl App {
             | "presence:ooo-delegate"
             | "presence:focus-label"
             | "presence:focus-start"
-            | "presence:focus-end" => {
+            | "presence:focus-end"
+            | "presence:publish-audience" => {
                 if let Some(Dialog::Presence(form)) = &mut self.dialog {
                     let clean: String =
                         text.chars().filter(|c| !c.is_control()).take(500).collect();
@@ -3730,6 +3784,23 @@ impl App {
             }
             "presence:add-ooo" => self.presence_add_ooo(),
             "presence:add-focus" => self.presence_add_focus(),
+            "presence:publish-page" => {
+                if let Some(Dialog::Presence(form)) = &mut self.dialog {
+                    form.publish_page = !form.publish_page;
+                    form.confirm_export = false;
+                    if form.publish_page {
+                        form.field = 7;
+                    }
+                }
+                self.editing = true;
+            }
+            "presence:publish-enabled" => self.presence_publish_toggle("enabled"),
+            "presence:publish-location" => self.presence_publish_toggle("location"),
+            "presence:publish-focus" => self.presence_publish_toggle("focus"),
+            "presence:publish-ooo" => self.presence_publish_toggle("ooo"),
+            "presence:publish-freebusy" => self.presence_publish_toggle("freebusy"),
+            "presence:publish-preview" => self.presence_publish_preview(),
+            "presence:publish-export" => self.presence_publish_export(),
             "presence:close" => {
                 if matches!(self.dialog, Some(Dialog::Presence(_))) {
                     self.close_dialog();
@@ -6339,6 +6410,10 @@ struct PresenceForm {
     /// 0 Mon-Fri, 1 every day, 2 weekend.
     focus_days: usize,
     notice: String,
+    /// Leap-27 publish-gates page instead of OOO/focus entry.
+    publish_page: bool,
+    audience: String,
+    confirm_export: bool,
 }
 
 /// Tasks dialog form (VTODO list + add fields).
@@ -6402,6 +6477,9 @@ impl App {
             focus_end: "11:00".into(),
             focus_days: 0,
             notice: String::new(),
+            publish_page: false,
+            audience: self.presence_publish.audience.clone(),
+            confirm_export: false,
         })));
     }
 
@@ -6555,6 +6633,115 @@ impl App {
             self.presence.focus.remove(index);
             self.persist();
         }
+    }
+
+    fn presence_publish_sync_audience(&mut self) {
+        if let Some(Dialog::Presence(form)) = &self.dialog {
+            self.presence_publish.audience = form.audience.trim().to_string();
+        }
+    }
+
+    fn presence_publish_toggle(&mut self, what: &str) {
+        self.presence_publish_sync_audience();
+        let policy = &mut self.presence_publish;
+        match what {
+            "enabled" => policy.enabled = !policy.enabled,
+            "location" => policy.include_location = !policy.include_location,
+            "focus" => policy.include_focus = !policy.include_focus,
+            "ooo" => policy.include_ooo = !policy.include_ooo,
+            _ => policy.include_freebusy = !policy.include_freebusy,
+        }
+        if let Some(Dialog::Presence(form)) = &mut self.dialog {
+            form.confirm_export = false;
+        }
+        self.persist();
+        self.editing = false;
+    }
+
+    fn presence_publish_plan(&mut self) -> PresencePublishPlan {
+        self.presence_publish_sync_audience();
+        let owner = self
+            .meta
+            .caldav
+            .as_ref()
+            .map(|c| c.username.clone())
+            .unwrap_or_default();
+        plan_presence_publish(
+            &self.presence,
+            &self.store,
+            &self.presence_publish,
+            self.focus,
+            now_utc().epoch_seconds_as_utc(),
+            &owner,
+        )
+    }
+
+    fn presence_publish_preview(&mut self) {
+        let plan = self.presence_publish_plan();
+        let mut notice = plan.summary();
+        for line in plan.preview_lines.iter().take(3) {
+            notice.push_str(&format!(" | {line}"));
+        }
+        if let Some(Dialog::Presence(form)) = &mut self.dialog {
+            form.notice = notice;
+            form.confirm_export = false;
+        }
+        self.persist();
+    }
+
+    /// Export the gated presence payload to Downloads.
+    /// First click previews + arms; second confirms. The
+    /// file is the publish artifact - nothing is sent.
+    fn presence_publish_export(&mut self) {
+        let armed = matches!(
+            &self.dialog,
+            Some(Dialog::Presence(form)) if form.confirm_export
+        );
+        let plan = self.presence_publish_plan();
+        if !armed {
+            if let Some(Dialog::Presence(form)) = &mut self.dialog {
+                form.notice = if plan.publishable() {
+                    format!(
+                        "{} Click Export again to write crabby-presence.ics to Downloads.",
+                        plan.summary()
+                    )
+                } else {
+                    plan.summary()
+                };
+                form.confirm_export = plan.publishable();
+            }
+            self.persist();
+            return;
+        }
+        match export_presence_payload(&plan, true) {
+            Ok(payload) => {
+                let dir = std::env::var_os("HOME")
+                    .map(|home| std::path::PathBuf::from(home).join("Downloads"))
+                    .unwrap_or_else(|| std::path::PathBuf::from("."));
+                let path = dir.join("crabby-presence.ics");
+                let notice = match std::fs::create_dir_all(&dir)
+                    .and_then(|_| std::fs::write(&path, &payload))
+                {
+                    Ok(()) => format!(
+                        "Presence for {} written to {} (nothing sent; share the file yourself)",
+                        plan.audience,
+                        path.display()
+                    ),
+                    Err(e) => format!("Could not write presence file: {e}"),
+                };
+                if let Some(Dialog::Presence(form)) = &mut self.dialog {
+                    form.notice = notice;
+                    form.confirm_export = false;
+                }
+            }
+            Err(e) => {
+                if let Some(Dialog::Presence(form)) = &mut self.dialog {
+                    form.notice = e;
+                    form.confirm_export = false;
+                }
+            }
+        }
+        self.persist();
     }
 
     fn open_tasks(&mut self) {
@@ -7919,7 +8106,7 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 );
                 text.draw(
                     p,
-                    app.locale.conflicts_hint,
+                    &text.fit(app.locale.components_hint, 12.0, r.width() - 56.0),
                     r.x() + 28.0,
                     r.y() + 424.0,
                     12.0,
@@ -8435,11 +8622,35 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             let counts = app.presence.locations.counts(app.focus, 7);
             text.draw(
                 p,
-                &format!("Next 7 days: {}", counts.summary()),
+                &text.fit(
+                    &format!("Next 7 days: {}", counts.summary()),
+                    12.5,
+                    (x + width - 176.0 - today_r.right() - 28.0).max(40.0),
+                ),
                 today_r.right() + 16.0,
                 today_r.center().y + 4.5,
                 12.5,
                 t.text_muted,
+            );
+            let publish_r = Rect::new(x + width - 176.0, r.y() + 120.0, 176.0, 38.0);
+            app.hits.push_semantic(
+                publish_r,
+                "presence:publish-page",
+                HitMeta::button(app.locale.publish_gates_btn)
+                    .group(app.locale.presence_title)
+                    .disabled(blocked),
+            );
+            button(
+                app,
+                text,
+                p,
+                publish_r,
+                if form.publish_page {
+                    app.locale.presence_title
+                } else {
+                    app.locale.publish_gates_btn
+                },
+                form.publish_page,
             );
             let day_labels = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
             let bw = (width - 6.0 * 8.0) / 7.0;
@@ -8472,209 +8683,389 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     t.text,
                 );
             }
-            // Out of office entry.
-            text.draw(p, "OUT OF OFFICE", x, r.y() + 240.0, 11.0, BRAND);
-            let half = (width - 12.0) / 2.0;
-            for (rect, id, label, value) in [
-                (
-                    Rect::new(x, r.y() + 262.0, half, 38.0),
-                    "presence:ooo-start",
-                    "From (YYYY-MM-DD)",
-                    form.ooo_start.clone(),
-                ),
-                (
-                    Rect::new(x + half + 12.0, r.y() + 262.0, half, 38.0),
-                    "presence:ooo-end",
-                    "Until (YYYY-MM-DD)",
-                    form.ooo_end.clone(),
-                ),
-                (
-                    Rect::new(x, r.y() + 318.0, width, 38.0),
-                    "presence:ooo-message",
-                    "Message",
-                    form.ooo_message.clone(),
-                ),
-                (
-                    Rect::new(x, r.y() + 374.0, half, 38.0),
-                    "presence:ooo-delegate",
-                    "Delegate (optional)",
-                    form.ooo_delegate.clone(),
-                ),
-            ] {
-                text.draw(p, label, rect.x() + 2.0, rect.y() - 6.0, 11.5, t.text_muted);
-                p.rounded_rect(rect, 9.0, t.dialog_card());
-                p.border(rect, 9.0, 1.0, t.border);
+
+            if form.publish_page {
+                // Leap-27 publish gates: opt-ins, audience,
+                // exact preview, confirm-to-export. Nothing
+                // is sent; the ICS file is the artifact.
+                text.draw(p, "PUBLISH GATES", x, r.y() + 240.0, 11.0, BRAND);
+                let audience_r = Rect::new(x, r.y() + 262.0, width, 38.0);
                 text.draw(
                     p,
-                    &text.fit(&value, 13.5, rect.width() - 28.0),
-                    rect.x() + 14.0,
-                    rect.center().y + 5.0,
+                    "Audience (required)",
+                    audience_r.x() + 2.0,
+                    audience_r.y() - 6.0,
+                    11.5,
+                    t.text_muted,
+                );
+                p.rounded_rect(audience_r, 9.0, t.dialog_card());
+                p.border(
+                    audience_r,
+                    9.0,
+                    if form.field == 7 { 1.6 } else { 1.0 },
+                    if form.field == 7 { BRAND } else { t.border },
+                );
+                text.draw(
+                    p,
+                    &text.fit(
+                        if form.audience.is_empty() {
+                            "team"
+                        } else {
+                            &form.audience
+                        },
+                        13.5,
+                        audience_r.width() - 28.0,
+                    ),
+                    audience_r.x() + 14.0,
+                    audience_r.center().y + 5.0,
                     13.5,
-                    t.text,
+                    if form.audience.is_empty() {
+                        t.text_faint
+                    } else {
+                        t.text
+                    },
                 );
                 app.hits.push_semantic(
-                    rect,
-                    id,
-                    HitMeta::button(format!("{label}: {value}"))
+                    audience_r,
+                    "presence:publish-audience",
+                    HitMeta::button(format!("Audience: {}", form.audience))
                         .role(ui::Role::TextField)
+                        .group(app.locale.publish_gates_btn)
+                        .disabled(blocked),
+                );
+                let policy = &app.presence_publish;
+                let toggles: [(&str, String); 5] = [
+                    (
+                        "presence:publish-enabled",
+                        format!("Publishing: {}", if policy.enabled { "On" } else { "Off" }),
+                    ),
+                    (
+                        "presence:publish-location",
+                        format!(
+                            "Location: {}",
+                            if policy.include_location {
+                                "Included"
+                            } else {
+                                "Off"
+                            }
+                        ),
+                    ),
+                    (
+                        "presence:publish-focus",
+                        format!(
+                            "Focus times: {}",
+                            if policy.include_focus {
+                                "Included"
+                            } else {
+                                "Off"
+                            }
+                        ),
+                    ),
+                    (
+                        "presence:publish-ooo",
+                        format!(
+                            "Out of office: {}",
+                            if policy.include_ooo {
+                                "Included"
+                            } else {
+                                "Off"
+                            }
+                        ),
+                    ),
+                    (
+                        "presence:publish-freebusy",
+                        format!(
+                            "Free/busy: {}",
+                            if policy.include_freebusy {
+                                "Included"
+                            } else {
+                                "Off"
+                            }
+                        ),
+                    ),
+                ];
+                let half = (width - 12.0) / 2.0;
+                for (i, (id, label)) in toggles.iter().enumerate() {
+                    let rect = Rect::new(
+                        x + (i % 2) as f32 * (half + 12.0),
+                        r.y() + 322.0 + (i / 2) as f32 * 50.0,
+                        half,
+                        38.0,
+                    );
+                    app.hits.push_semantic(
+                        rect,
+                        *id,
+                        HitMeta::button(label.clone())
+                            .group(app.locale.publish_gates_btn)
+                            .disabled(blocked),
+                    );
+                    button(app, text, p, rect, label, false);
+                }
+                let mut plan_policy = app.presence_publish.clone();
+                plan_policy.audience = form.audience.trim().to_string();
+                let plan = plan_presence_publish(
+                    &app.presence,
+                    &app.store,
+                    &plan_policy,
+                    app.focus,
+                    now_utc().epoch_seconds_as_utc(),
+                    "",
+                );
+                let mut py = r.y() + 492.0;
+                text.draw(
+                    p,
+                    &text.fit(&plan.summary(), 12.5, width),
+                    x,
+                    py,
+                    12.5,
+                    if plan.publishable() { t.text } else { t.danger },
+                );
+                py += 20.0;
+                for line in plan.preview_lines.iter().take(4) {
+                    text.draw(p, &text.fit(line, 12.0, width), x, py, 12.0, t.text_muted);
+                    py += 18.0;
+                }
+                let preview_r = Rect::new(x, r.y() + 592.0, 190.0, 36.0);
+                app.hits.push_semantic(
+                    preview_r,
+                    "presence:publish-preview",
+                    HitMeta::button(app.locale.publish_preview_btn)
+                        .group(app.locale.publish_gates_btn)
+                        .disabled(blocked),
+                );
+                button(
+                    app,
+                    text,
+                    p,
+                    preview_r,
+                    app.locale.publish_preview_btn,
+                    false,
+                );
+                let export_r = Rect::new(x + 202.0, r.y() + 592.0, 240.0, 36.0);
+                app.hits.push_semantic(
+                    export_r,
+                    "presence:publish-export",
+                    HitMeta::button(app.locale.publish_export_btn)
+                        .group(app.locale.publish_gates_btn)
+                        .disabled(blocked),
+                );
+                button(
+                    app,
+                    text,
+                    p,
+                    export_r,
+                    if form.confirm_export {
+                        "Click again to export"
+                    } else {
+                        app.locale.publish_export_btn
+                    },
+                    form.confirm_export,
+                );
+            } else {
+                // Out of office entry.
+                text.draw(p, "OUT OF OFFICE", x, r.y() + 240.0, 11.0, BRAND);
+                let half = (width - 12.0) / 2.0;
+                for (rect, id, label, value) in [
+                    (
+                        Rect::new(x, r.y() + 262.0, half, 38.0),
+                        "presence:ooo-start",
+                        "From (YYYY-MM-DD)",
+                        form.ooo_start.clone(),
+                    ),
+                    (
+                        Rect::new(x + half + 12.0, r.y() + 262.0, half, 38.0),
+                        "presence:ooo-end",
+                        "Until (YYYY-MM-DD)",
+                        form.ooo_end.clone(),
+                    ),
+                    (
+                        Rect::new(x, r.y() + 318.0, width, 38.0),
+                        "presence:ooo-message",
+                        "Message",
+                        form.ooo_message.clone(),
+                    ),
+                    (
+                        Rect::new(x, r.y() + 374.0, half, 38.0),
+                        "presence:ooo-delegate",
+                        "Delegate (optional)",
+                        form.ooo_delegate.clone(),
+                    ),
+                ] {
+                    text.draw(p, label, rect.x() + 2.0, rect.y() - 6.0, 11.5, t.text_muted);
+                    p.rounded_rect(rect, 9.0, t.dialog_card());
+                    p.border(rect, 9.0, 1.0, t.border);
+                    text.draw(
+                        p,
+                        &text.fit(&value, 13.5, rect.width() - 28.0),
+                        rect.x() + 14.0,
+                        rect.center().y + 5.0,
+                        13.5,
+                        t.text,
+                    );
+                    app.hits.push_semantic(
+                        rect,
+                        id,
+                        HitMeta::button(format!("{label}: {value}"))
+                            .role(ui::Role::TextField)
+                            .group(app.locale.presence_title)
+                            .disabled(blocked),
+                    );
+                }
+                let policy_r = Rect::new(x + half + 12.0, r.y() + 374.0, half, 38.0);
+                let policy_label = match form.ooo_policy {
+                    1 => "Decline new and existing (plan only)",
+                    2 => "Notify only, never decline",
+                    _ => "Decline new invitations (plan only)",
+                };
+                app.hits.push_semantic(
+                    policy_r,
+                    "presence:ooo-policy",
+                    HitMeta::button(format!("Out-of-office policy: {policy_label}"))
                         .group(app.locale.presence_title)
                         .disabled(blocked),
                 );
-            }
-            let policy_r = Rect::new(x + half + 12.0, r.y() + 374.0, half, 38.0);
-            let policy_label = match form.ooo_policy {
-                1 => "Decline new and existing (plan only)",
-                2 => "Notify only, never decline",
-                _ => "Decline new invitations (plan only)",
-            };
-            app.hits.push_semantic(
-                policy_r,
-                "presence:ooo-policy",
-                HitMeta::button(format!("Out-of-office policy: {policy_label}"))
-                    .group(app.locale.presence_title)
-                    .disabled(blocked),
-            );
-            button(
-                app,
-                text,
-                p,
-                policy_r,
-                &text.fit(policy_label, 12.5, policy_r.width() - 16.0),
-                false,
-            );
-            let add_ooo_r = Rect::new(x, r.y() + 424.0, 190.0, 36.0);
-            app.hits.push_semantic(
-                add_ooo_r,
-                "presence:add-ooo",
-                HitMeta::button("Add out of office")
-                    .group(app.locale.presence_title)
-                    .disabled(blocked),
-            );
-            button(app, text, p, add_ooo_r, app.locale.add_btn, true);
-            let mut ly = r.y() + 482.0;
-            for (i, block) in app.presence.out_of_office.iter().take(2).enumerate() {
-                let row = Rect::new(x, ly - 14.0, width - 110.0, 26.0);
+                button(
+                    app,
+                    text,
+                    p,
+                    policy_r,
+                    &text.fit(policy_label, 12.5, policy_r.width() - 16.0),
+                    false,
+                );
+                let add_ooo_r = Rect::new(x, r.y() + 424.0, 190.0, 36.0);
+                app.hits.push_semantic(
+                    add_ooo_r,
+                    "presence:add-ooo",
+                    HitMeta::button("Add out of office")
+                        .group(app.locale.presence_title)
+                        .disabled(blocked),
+                );
+                button(app, text, p, add_ooo_r, app.locale.add_btn, true);
+                let mut ly = r.y() + 482.0;
+                for (i, block) in app.presence.out_of_office.iter().take(2).enumerate() {
+                    let row = Rect::new(x, ly - 14.0, width - 110.0, 26.0);
+                    text.draw(
+                        p,
+                        &text.fit(
+                            &format!(
+                                "Away {} to {}{}",
+                                block.start.date.pretty(),
+                                block.end.add_days(-1).date.pretty(),
+                                block
+                                    .delegate
+                                    .as_ref()
+                                    .map(|d| format!(" - delegate {d}"))
+                                    .unwrap_or_default()
+                            ),
+                            12.5,
+                            row.width() - 8.0,
+                        ),
+                        x,
+                        ly + 4.0,
+                        12.5,
+                        t.text,
+                    );
+                    let remove_r = Rect::new(x + width - 100.0, ly - 14.0, 100.0, 26.0);
+                    app.hits.push_semantic(
+                        remove_r,
+                        format!("presence:remove-ooo:{i}"),
+                        HitMeta::button("Remove out-of-office block")
+                            .group(app.locale.presence_title)
+                            .disabled(blocked),
+                    );
+                    button(app, text, p, remove_r, "Remove", false);
+                    ly += 30.0;
+                }
+                // Focus entry.
+                let fy = r.y() + 548.0;
+                text.draw(p, "FOCUS TIME", x, fy, 11.0, BRAND);
+                for (rect, id, label, value) in [
+                    (
+                        Rect::new(x, fy + 22.0, 220.0, 38.0),
+                        "presence:focus-label",
+                        "Label",
+                        form.focus_label.clone(),
+                    ),
+                    (
+                        Rect::new(x + 232.0, fy + 22.0, 110.0, 38.0),
+                        "presence:focus-start",
+                        "From HH:MM",
+                        form.focus_start.clone(),
+                    ),
+                    (
+                        Rect::new(x + 354.0, fy + 22.0, 110.0, 38.0),
+                        "presence:focus-end",
+                        "Until HH:MM",
+                        form.focus_end.clone(),
+                    ),
+                ] {
+                    text.draw(p, label, rect.x() + 2.0, rect.y() - 6.0, 11.5, t.text_muted);
+                    p.rounded_rect(rect, 9.0, t.dialog_card());
+                    p.border(rect, 9.0, 1.0, t.border);
+                    text.draw(
+                        p,
+                        &text.fit(&value, 13.5, rect.width() - 28.0),
+                        rect.x() + 14.0,
+                        rect.center().y + 5.0,
+                        13.5,
+                        t.text,
+                    );
+                    app.hits.push_semantic(
+                        rect,
+                        id,
+                        HitMeta::button(format!("{label}: {value}"))
+                            .role(ui::Role::TextField)
+                            .group(app.locale.presence_title)
+                            .disabled(blocked),
+                    );
+                }
+                let days_r = Rect::new(x + 476.0, fy + 22.0, width - 476.0, 38.0);
+                let days_label = match form.focus_days {
+                    1 => "Every day",
+                    2 => "Weekend",
+                    _ => "Mon-Fri",
+                };
+                app.hits.push_semantic(
+                    days_r,
+                    "presence:focus-days",
+                    HitMeta::button(format!("Focus days: {days_label}"))
+                        .group(app.locale.presence_title)
+                        .disabled(blocked),
+                );
+                button(app, text, p, days_r, days_label, false);
+                let add_focus_r = Rect::new(x, fy + 72.0, 190.0, 36.0);
+                app.hits.push_semantic(
+                    add_focus_r,
+                    "presence:add-focus",
+                    HitMeta::button("Add focus window")
+                        .group(app.locale.presence_title)
+                        .disabled(blocked),
+                );
+                button(app, text, p, add_focus_r, app.locale.add_btn, true);
+                let audit = audit_focus(
+                    &app.store,
+                    &app.presence.focus,
+                    app.focus,
+                    app.focus.add_days(7),
+                );
                 text.draw(
                     p,
                     &text.fit(
                         &format!(
-                            "Away {} to {}{}",
-                            block.start.date.pretty(),
-                            block.end.add_days(-1).date.pretty(),
-                            block
-                                .delegate
-                                .as_ref()
-                                .map(|d| format!(" - delegate {d}"))
-                                .unwrap_or_default()
+                            "{} focus window(s); next 7 days {} planned minute(s), {} intruded",
+                            app.presence.focus.len(),
+                            audit.planned_minutes,
+                            audit.intruded_minutes
                         ),
                         12.5,
-                        row.width() - 8.0,
+                        width - 206.0,
                     ),
-                    x,
-                    ly + 4.0,
+                    add_focus_r.right() + 16.0,
+                    add_focus_r.center().y + 4.5,
                     12.5,
-                    t.text,
-                );
-                let remove_r = Rect::new(x + width - 100.0, ly - 14.0, 100.0, 26.0);
-                app.hits.push_semantic(
-                    remove_r,
-                    format!("presence:remove-ooo:{i}"),
-                    HitMeta::button("Remove out-of-office block")
-                        .group(app.locale.presence_title)
-                        .disabled(blocked),
-                );
-                button(app, text, p, remove_r, "Remove", false);
-                ly += 30.0;
-            }
-            // Focus entry.
-            let fy = r.y() + 548.0;
-            text.draw(p, "FOCUS TIME", x, fy, 11.0, BRAND);
-            for (rect, id, label, value) in [
-                (
-                    Rect::new(x, fy + 22.0, 220.0, 38.0),
-                    "presence:focus-label",
-                    "Label",
-                    form.focus_label.clone(),
-                ),
-                (
-                    Rect::new(x + 232.0, fy + 22.0, 110.0, 38.0),
-                    "presence:focus-start",
-                    "From HH:MM",
-                    form.focus_start.clone(),
-                ),
-                (
-                    Rect::new(x + 354.0, fy + 22.0, 110.0, 38.0),
-                    "presence:focus-end",
-                    "Until HH:MM",
-                    form.focus_end.clone(),
-                ),
-            ] {
-                text.draw(p, label, rect.x() + 2.0, rect.y() - 6.0, 11.5, t.text_muted);
-                p.rounded_rect(rect, 9.0, t.dialog_card());
-                p.border(rect, 9.0, 1.0, t.border);
-                text.draw(
-                    p,
-                    &text.fit(&value, 13.5, rect.width() - 28.0),
-                    rect.x() + 14.0,
-                    rect.center().y + 5.0,
-                    13.5,
-                    t.text,
-                );
-                app.hits.push_semantic(
-                    rect,
-                    id,
-                    HitMeta::button(format!("{label}: {value}"))
-                        .role(ui::Role::TextField)
-                        .group(app.locale.presence_title)
-                        .disabled(blocked),
+                    t.text_muted,
                 );
             }
-            let days_r = Rect::new(x + 476.0, fy + 22.0, width - 476.0, 38.0);
-            let days_label = match form.focus_days {
-                1 => "Every day",
-                2 => "Weekend",
-                _ => "Mon-Fri",
-            };
-            app.hits.push_semantic(
-                days_r,
-                "presence:focus-days",
-                HitMeta::button(format!("Focus days: {days_label}"))
-                    .group(app.locale.presence_title)
-                    .disabled(blocked),
-            );
-            button(app, text, p, days_r, days_label, false);
-            let add_focus_r = Rect::new(x, fy + 72.0, 190.0, 36.0);
-            app.hits.push_semantic(
-                add_focus_r,
-                "presence:add-focus",
-                HitMeta::button("Add focus window")
-                    .group(app.locale.presence_title)
-                    .disabled(blocked),
-            );
-            button(app, text, p, add_focus_r, app.locale.add_btn, true);
-            let audit = audit_focus(
-                &app.store,
-                &app.presence.focus,
-                app.focus,
-                app.focus.add_days(7),
-            );
-            text.draw(
-                p,
-                &text.fit(
-                    &format!(
-                        "{} focus window(s); next 7 days {} planned minute(s), {} intruded",
-                        app.presence.focus.len(),
-                        audit.planned_minutes,
-                        audit.intruded_minutes
-                    ),
-                    12.5,
-                    width - 206.0,
-                ),
-                add_focus_r.right() + 16.0,
-                add_focus_r.center().y + 4.5,
-                12.5,
-                t.text_muted,
-            );
             if !form.notice.is_empty() {
                 text.draw(
                     p,
@@ -9919,6 +10310,11 @@ fn build_app(args: &Args) -> Result<App, String> {
     } else {
         parse_journal(&meta.journal_ics, &default_calendar_id)
     };
+    let initial_presence_publish = if meta.presence_publish.is_empty() {
+        PresencePublishPolicy::default()
+    } else {
+        PresencePublishPolicy::parse(&meta.presence_publish).unwrap_or_default()
+    };
     let initial_shares = if meta.shares.is_empty() {
         ShareList::new()
     } else {
@@ -9998,6 +10394,7 @@ fn build_app(args: &Args) -> Result<App, String> {
         presence: initial_presence,
         tasks: initial_tasks,
         journal: initial_journal,
+        presence_publish: initial_presence_publish,
     };
     if let Some(q) = &args.search {
         app.query = q.clone();
@@ -10361,6 +10758,39 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
         }));
         app.status = "Bearer: blank token mints from shared keychain sign-in (demo)".into();
     }
+    if std::env::var("CRABBY_CAL_RENDER_STATE").as_deref() == Ok("presence-publish") {
+        app.seed_demo_presence();
+        app.presence_publish = PresencePublishPolicy {
+            enabled: true,
+            audience: "team".into(),
+            include_location: true,
+            include_focus: true,
+            include_ooo: true,
+            include_freebusy: true,
+            horizon_days: 14,
+            ..Default::default()
+        };
+        if let Some(Dialog::Presence(form)) = &mut app.dialog {
+            form.publish_page = true;
+            form.audience = "team".into();
+            form.notice = "Publish gates preview (screenshot demo, nothing is sent).".into();
+        }
+        app.status = "Presence publish gates (screenshot demo)".into();
+    }
+    if std::env::var("CRABBY_CAL_RENDER_STATE").as_deref() == Ok("caldav-components") {
+        // CalDAV dialog with tasks/journal component sync
+        // note (Leap-27). Demo values only.
+        app.seed_demo_tasks();
+        app.dialog = Some(Dialog::CalDav(CalDavForm {
+            server_url: "https://dav.example.com/cal/personal/".into(),
+            username: "ada@example.com".into(),
+            password: String::new(),
+            auth_mode: DavAuthMode::Auto,
+            field: 0,
+            local_calendar_idx: 0,
+        }));
+        app.status = "Tasks and journal sync with events when supported (screenshot demo).".into();
+    }
     if std::env::var("CRABBY_CAL_RENDER_STATE").as_deref() == Ok("graph-queue") {
         // Microsoft account with queued GUI writes waiting
         // for the next sync round. Demo values only;
@@ -10637,6 +11067,7 @@ fn main() {
                         3 => form.ooo_delegate.push_str(&filtered),
                         4 => form.focus_label.push_str(&filtered),
                         5 => form.focus_start.push_str(&filtered),
+                        7 => form.audience.push_str(&filtered),
                         _ => form.focus_end.push_str(&filtered),
                     }
                 }
@@ -10750,6 +11181,9 @@ fn main() {
                         }
                         5 => {
                             form.focus_start.pop();
+                        }
+                        7 => {
+                            form.audience.pop();
                         }
                         _ => {
                             form.focus_end.pop();

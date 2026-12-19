@@ -7,6 +7,28 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Mail CardDAV incremental/ARC verify; Calendar CalDAV components/presence publishing (2026-12-19)
+- **CardDAV incremental sync**: stored sync tokens drive
+  RFC 6578 sync-collection rounds (multiget for changed
+  cards, tombstones honoured, expired/unsupported/
+  truncated rounds fall back to a full listing by name,
+  credential refusals never do, token advances only on
+  clean rounds).
+- **ARC cryptographic verification**: RFC 8617 chain
+  signatures (highest AMS + every seal) verify in pure
+  Rust over raw message bytes with caller-supplied or
+  explicitly fetched DNS keys; missing keys are
+  Unverifiable, never a pass, and the stored-mail banner
+  stays structural.
+- **CalDAV tasks/journal sync**: VTODO/VJOURNAL sync in
+  the event collection behind the server's supported-
+  component-set gate, with conflicts reported and deletes
+  propagated only through explicit sync.
+- **Presence publishing gates**: off by default, named
+  audience, per-field opt-ins, custom location names
+  never exported, exact redacted preview, confirm-to-
+  export ICS; nothing is sent.
+
 ### Mail SRV/contacts/CardDAV/delivery; Calendar presence/tasks/journal (2026-12-19)
 - **RFC 6186 SRV autodiscovery**: Find settings now falls
   back to `_imaps`/`_imap`/`_submissions`/`_submission`/

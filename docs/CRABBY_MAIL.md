@@ -336,3 +336,37 @@ JMAP: `crates/crabby-mail/src/jmap.rs` is a bounded RFC 8620/8621 client plannin
   ids only, never addresses. Undo restores via vCard
   snapshot. New chrome en/es/fr/de; detailed notices
   English. Live proof owed in TESTING_BACKLOG.
+
+## Leap-27: CardDAV incremental + ARC verification (2026-12-19)
+
+- **CardDAV incremental sync**: a stored sync token now
+  drives RFC 6578 sync-collection rounds; changed members
+  are fetched with addressbook-multiget (chunked, hrefs
+  collection-pinned), 404 tombstones honour the
+  allow-deletes toggle, and local edits upload conditioned
+  on the base ETag so a racing server edit fails 412.
+  Expired token (403 `valid-sync-token`), unsupported
+  report, or a truncated reply falls back to a full
+  listing by name (`full-fallback` in the notice); bare
+  401/403 credential refusals never fall back. Full rounds
+  read the collection sync-token/CTag before listing so
+  later changes replay. The token advances only when the
+  round applied with no conflicts or per-card failures.
+  `carddav_status` reports `sync_token_stored` (boolean
+  only, never the token) and `synced_entries`.
+- **ARC cryptographic verification** (`src/arc_verify.rs`):
+  RFC 8617 validation over raw RFC 5322 bytes - highest
+  AMS body hash + header signature and every ARC-Seal,
+  DKIM simple/relaxed canonicalization, `rsa-sha256` and
+  `ed25519-sha256` via the foundation pure-Rust verifiers.
+  `rsa-sha1` is refused by name; revoked (`p=` empty) and
+  testing (`t=y`) keys never pass; a missing key or
+  algorithm is `Unverifiable`, never a pass. Keys come
+  from the caller or, only on explicit request, system
+  DNS TXT lookups (unauthenticated, no DNSSEC). Stored
+  mail has no raw bytes, so the reading-pane banner stays
+  structural; a pass means the chain signatures verify,
+  not that any sealer is trustworthy.
+- **Agent facade**: `arc_verify` (sensitive, audited with
+  verdict/counts only; raw message + optional
+  `name=record` TXT records, `fetch_dns` opt-in).

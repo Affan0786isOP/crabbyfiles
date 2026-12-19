@@ -8768,8 +8768,9 @@ impl App {
                     match result {
                         Ok(report) => {
                             state.notice = format!(
-                                "CardDAV {}: {} uploaded, {} downloaded, {} deleted remote, {} deleted local.",
+                                "CardDAV {} ({}): {} uploaded, {} downloaded, {} deleted remote, {} deleted local.",
                                 report.collection_name,
+                                report.mode,
                                 report.uploaded,
                                 report.downloaded,
                                 report.deleted_remote,
@@ -8936,7 +8937,9 @@ impl App {
         if let Some(state) = &mut self.contacts {
             state.carddav_server = "https://dav.example.com".into();
             state.carddav_user = "demo@crabby.local".into();
-            state.notice = "Demo contacts (screenshot demo, nothing is contacted).".into();
+            state.notice =
+                "CardDAV incremental sync ready (sync token stored; screenshot demo, nothing is contacted)."
+                    .into();
         }
         self.status = "Contacts (screenshot demo)".into();
     }

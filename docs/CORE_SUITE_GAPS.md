@@ -8,6 +8,36 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Closed 2026-12-19 (Mail/Calendar Leap-27, chief)
+
+- Mail: CardDAV RFC 6578 sync-token incremental rounds
+  (changed members via addressbook-multiget, 404
+  tombstones, expired-token/unsupported/truncated named
+  full-listing fallback, bare auth failures never fall
+  back, token advances only on clean rounds, base hash
+  tracks the local vCard form); ARC cryptographic
+  verification (`src/arc_verify.rs`, RFC 8617 highest AMS
+  + every AS, DKIM canonicalization, rsa-sha256 +
+  ed25519-sha256 pure Rust, rsa-sha1 refused, revoked/
+  testing keys never pass, missing key = Unverifiable)
+  over caller-supplied raw bytes with caller-supplied or
+  explicitly-fetched DNS TXT keys (no DNSSEC; stored-mail
+  banner stays structural). Calendar: CalDAV VTODO/
+  VJOURNAL component sync in the event collection
+  (supported-component-set gate with named local-only
+  exclusion, three-way upload/download/delete/conflict,
+  unknown components skipped by name, token held on
+  component conflicts/failures); presence publishing
+  gates (off by default, named audience required,
+  per-field opt-ins, custom location names never leave,
+  exact redacted preview, confirm-to-export ICS, no
+  server publish claimed). Three agent verbs
+  (`mail.arc_verify`, `calendar.presence_publish_preview`,
+  `calendar.presence_publish_export`; sensitive, export
+  always confirms; P1 pin 322 -> 325). Still open: live
+  CardDAV/CalDAV/ARC provider proof, presence-publish
+  interop, and real-desktop proof (TESTING_BACKLOG).
+
 ## Closed 2026-12-19 (Mail/Calendar Leap-26, chief)
 
 - Mail: RFC 6186 SRV autodiscovery fallback via a new

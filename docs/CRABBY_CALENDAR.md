@@ -192,3 +192,40 @@ owed (TESTING_BACKLOG Calendar section).
   lists explicitly; the GUI persists its own in meta.
   New chrome en/es/fr/de; detailed notices English.
   Live proof owed in TESTING_BACKLOG.
+
+## Leap-27: CalDAV components + presence publishing (2026-12-19)
+
+- **VTODO/VJOURNAL CalDAV sync**: tasks and journal sync
+  in the same collection as events when the server's
+  supported-calendar-component-set allows them; a kind
+  the collection excludes stays local-only with a named
+  warning and does not block event sync. Full listings
+  query VTODO and VJOURNAL explicitly (a refused query is
+  named, never read as "no tasks"); incremental rounds
+  partition known component hrefs out of the event
+  planner. Three-way per component: conditional upload
+  (If-None-Match/If-Match, 412 = conflict), download via
+  multiget, tombstone/full-absence delete-local (conflict
+  if locally edited), local-delete propagation (the GUI
+  delete was confirmed and sync is explicit; conflict if
+  the server copy moved). Unknown calendar components are
+  skipped by name. Component conflicts/failures hold the
+  sync token for replay. State persists in store meta
+  (`meta-caldav-components`, strict parse).
+- **Presence publishing gates** (`src/presence_publish.rs`
+  + Presence dialog Publish gates page): publishing is
+  off by default, requires a named audience, and each
+  field (location, focus, out of office, free/busy) is a
+  separate opt-in; focus labels, OOO message, and delegate
+  need further opt-ins, and custom location names never
+  leave under any setting. Preview shows exactly what
+  the audience would see (redacted); export needs a
+  confirming second click and writes `crabby-presence.ics`
+  (METHOD:PUBLISH + VFREEBUSY, busy spans only) to
+  Downloads. Nothing is sent and no server publish
+  protocol is claimed. Policy persists in store meta
+  (`meta-presence-publish`, strict parse).
+- **Agent facade**: `presence_publish_preview` (sensitive
+  read, caller-supplied policy) and
+  `presence_publish_export` (sensitive, always confirms,
+  returns the gated ICS; nothing sent).

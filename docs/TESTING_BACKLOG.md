@@ -312,6 +312,19 @@ app, the testing still owed before the app can be called done.
       CalDAV VTODO/VJOURNAL sync and presence publishing
       are not implemented (local persistence only). VM
       proof: unit tests and Light/Dark/Glass screenshots.
+- [ ] Mail/Calendar Leap-27 live proof: CardDAV
+      incremental sync against real servers (token expiry,
+      multiget chunking, tombstones, large books), CalDAV
+      VTODO/VJOURNAL sync against real servers (supported-
+      set variants, component conflicts, delete
+      propagation), ARC verification against chains from
+      real forwarders with live DNS TXT (incl. RSA and
+      Ed25519 sealers, DNSSEC absence noted), presence
+      publish ICS interop with Google/Apple/Outlook
+      import, Publish gates dialog on real Windows/macOS
+      incl. high-DPI, screen reader, es/fr/de native
+      review. VM proof: scripted-transport/unit tests and
+      Light/Dark/Glass screenshots only.
 
 ### Calendar (chief)
 

@@ -109,6 +109,11 @@ pub use presence::{
     LocationCounts, LocationSchedule, OooDeclinePolicy, OutOfOffice, PresenceProfile,
     WorkingLocation, MAX_FOCUS_WINDOWS, MAX_LOCATION_OVERRIDES, MAX_OOO_BLOCKS,
 };
+pub mod presence_publish;
+pub use presence_publish::{
+    export_presence_payload, plan_presence_publish, PresencePublishPlan, PresencePublishPolicy,
+    MAX_PUBLISH_AUDIENCE_CHARS, MAX_PUBLISH_HORIZON_DAYS,
+};
 pub mod reminders;
 pub mod scheduling;
 pub use scheduling::{
@@ -165,15 +170,17 @@ pub use agent::{
     TaskDependencySummary, TaskOccurrenceSummary,
 };
 pub use caldav::{
-    calendar_list_request, calendar_multiget_request, calendar_query_request,
-    calendar_sync_token_request, classify_status, parse_multistatus, plan_sync,
-    sync_collection_request, CalDavRequest, LocalState, MultiStatus, RemoteResource, ResponseClass,
-    ServerUrl, SyncAction,
+    calendar_component_query_request, calendar_list_request, calendar_multiget_request,
+    calendar_props_request, calendar_query_request, calendar_sync_token_request, classify_status,
+    parse_multistatus, plan_sync, sync_collection_request, CalDavRequest, LocalState, MultiStatus,
+    RemoteResource, ResponseClass, ServerUrl, SyncAction,
 };
 pub use caldav_sync::{
-    event_content_hash, events_content_hash, parse_http_response, sync_once as caldav_sync_once,
-    sync_once_with_credential as caldav_sync_once_with_credential, CalDavResponse, CalDavTransport,
-    HttpsTransport, SyncReport as CalDavSyncReport,
+    event_content_hash, events_content_hash, journal_sync_hash, parse_http_response,
+    sync_once as caldav_sync_once, sync_once_with_components as caldav_sync_once_with_components,
+    sync_once_with_credential as caldav_sync_once_with_credential, task_sync_hash, CalDavResponse,
+    CalDavTransport, ComponentEntry, ComponentLists, ComponentSyncState, HttpsTransport,
+    SyncReport as CalDavSyncReport,
 };
 pub use datetime::{
     Date, DateTime, GapPolicy, OverlapPolicy, TimeOfDay, TimeZone, TzKind, Weekday,

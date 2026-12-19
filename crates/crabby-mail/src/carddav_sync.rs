@@ -1,11 +1,19 @@
-//! CardDAV transport + sync orchestration (Leap-26): the
+//! CardDAV transport + sync orchestration (Leap-26/27): the
 //! host half the `carddav` planner was missing. Discovery
-//! (principal -> addressbook-home-set -> collections),
-//! full listing via addressbook-query (address-data inline,
-//! so the three-way planner sees real remote hashes), then
+//! (principal -> addressbook-home-set -> collections), then
+//! either an RFC 6578 sync-collection incremental round
+//! (stored sync token, changed members fetched by
+//! addressbook-multiget, 404 tombstones honoured) or a full
+//! addressbook-query listing (address-data inline, so the
+//! three-way planner sees real remote hashes), then
 //! conditional PUT/DELETE for uploads and local apply for
-//! downloads. Conflicts are reported, never auto-resolved;
-//! deletes only when the caller explicitly allows them.
+//! downloads. An expired token, an unsupported report, or a
+//! truncated reply falls back to a full listing by name;
+//! auth failures never fall back. The token advances only
+//! when the round applied with no conflicts or failures, so
+//! a partial round replays instead of skipping changes.
+//! Conflicts are reported, never auto-resolved; deletes
+//! only when the caller explicitly allows them.
 //!
 //! Security: HTTPS only, every href resolved against and
 //! pinned to the configured server origin (an absolute href
@@ -16,10 +24,11 @@
 //! never persisted or logged, responses are size-capped.
 
 use crate::carddav::{
-    addressbook_home_request, apply_remote_cards, collection_list_request, delete_request,
-    parse_card_listing, parse_discovery, plan_carddav_sync, principal_discovery_request,
-    put_new_request, put_update_request, query_request, CardDavActionKind, CardDavPlanOptions,
-    CardDavState, DavRequest, RemoteCard,
+    addressbook_home_request, apply_remote_cards, collection_list_request,
+    collection_props_request, delete_request, multiget_request, parse_card_listing,
+    parse_discovery, plan_carddav_sync, principal_discovery_request, put_new_request,
+    put_update_request, query_request, sync_collection_request, CardDavActionKind,
+    CardDavPlanOptions, CardDavState, DavRequest, RemoteCard,
 };
 use crate::contacts::AddressBook;
 use crate::jmap_sync::parse_https_url;
@@ -263,6 +272,14 @@ fn basic_auth(username: &str, password: &str) -> String {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CardDavSyncReport {
     pub collection_name: String,
+    /// `incremental` (sync-token), `full`, or `full-fallback`
+    /// (token/report/truncation forced a full listing).
+    pub mode: String,
+    /// Remote members the listing reported changed/deleted
+    /// (incremental rounds; full rounds report the book size).
+    pub changed_remote: usize,
+    /// True when a fresh sync token was stored for next time.
+    pub token_advanced: bool,
     pub uploaded: usize,
     pub downloaded: usize,
     pub deleted_remote: usize,
@@ -279,7 +296,11 @@ struct Session<'a> {
 }
 
 impl Session<'_> {
-    fn send(&self, request: &DavRequest) -> Result<DavResponse, String> {
+    /// Send with only the redirect/origin rules applied; the
+    /// caller classifies the status (sync-collection needs to
+    /// see a 403 valid-sync-token refusal, which is not an
+    /// auth failure).
+    fn send_raw(&self, request: &DavRequest) -> Result<DavResponse, String> {
         let url = resolve_pinned(&self.origin, &request.href)?;
         let response = self
             .transport
@@ -290,6 +311,10 @@ impl Session<'_> {
                 request.method, request.href, response.status
             ));
         }
+        Ok(response)
+    }
+    fn send(&self, request: &DavRequest) -> Result<DavResponse, String> {
+        let response = self.send_raw(request)?;
         if response.status == 401 || response.status == 403 {
             return Err(format!(
                 "CardDAV server refused the credentials (HTTP {})",
@@ -366,10 +391,174 @@ fn discover_collection(
     Ok((collection.href.clone(), collection.display_name.clone()))
 }
 
-/// One full sync round. Mutates `book` and `config` (state,
-/// collection, last sync/error) only with what the server
+/// One round's remote listing plus how it was obtained.
+struct Listing {
+    cards: Vec<RemoteCard>,
+    full_listing: bool,
+    mode: &'static str,
+    new_token: Option<String>,
+    ctag: Option<String>,
+    warnings: Vec<String>,
+}
+
+/// Full addressbook-query listing. The collection sync token
+/// and CTag are read first (best effort) so the next round can
+/// go incremental and anything changing after the capture
+/// replays instead of being skipped.
+fn full_listing(
+    session: &Session,
+    collection_href: &str,
+    mode: &'static str,
+    mut warnings: Vec<String>,
+) -> Result<Listing, String> {
+    let mut token = None;
+    let mut ctag = None;
+    match session.send(&collection_props_request(collection_href).map_err(|e| e.to_string())?) {
+        Ok(resp) if resp.status == 207 || (200..300).contains(&resp.status) => {
+            if let Ok(discovery) = parse_discovery(&resp.body) {
+                let info = discovery
+                    .collections
+                    .iter()
+                    .find(|c| c.href.trim_end_matches('/') == collection_href.trim_end_matches('/'))
+                    .or_else(|| discovery.collections.first());
+                if let Some(info) = info {
+                    if !info.sync_token.is_empty() {
+                        token = Some(info.sync_token.clone());
+                    }
+                    if !info.ctag.is_empty() {
+                        ctag = Some(info.ctag.clone());
+                    }
+                }
+            }
+        }
+        // Best effort: a server without the properties still
+        // gets a correct full listing; auth failures resurface
+        // on the query below. A 401/403 here is NOT swallowed
+        // silently into a fake success - the query re-checks.
+        Ok(_) | Err(_) => {}
+    }
+    let resp = session.send_ok(
+        &query_request(collection_href, None).map_err(|e| e.to_string())?,
+        "CardDAV addressbook query",
+    )?;
+    let listing = parse_card_listing(&resp.body).map_err(|e| e.to_string())?;
+    if listing.truncated {
+        return Err(
+            "CardDAV listing was truncated by the server; refusing to plan against a partial book"
+                .into(),
+        );
+    }
+    if token.is_none() {
+        warnings.push(
+            "server reported no sync token; next sync will list the full address book".into(),
+        );
+    }
+    Ok(Listing {
+        cards: listing.cards,
+        full_listing: true,
+        mode,
+        new_token: token,
+        ctag,
+        warnings,
+    })
+}
+
+/// Obtain this round's listing: incremental sync-collection
+/// when a token is stored, else a full listing. Expired
+/// token / unsupported report / truncated reply fall back to
+/// a full listing by name; bare auth failures never do.
+fn fetch_listing(
+    session: &Session,
+    collection_href: &str,
+    state: &CardDavState,
+) -> Result<Listing, String> {
+    if state.sync_token.trim().is_empty() {
+        return full_listing(session, collection_href, "full", Vec::new());
+    }
+    let request = sync_collection_request(collection_href, &state.sync_token, 0)
+        .map_err(|e| e.to_string())?;
+    let resp = session.send_raw(&request)?;
+    let body_lower = resp.body.to_ascii_lowercase();
+    let fallback = |reason: &str| {
+        full_listing(
+            session,
+            collection_href,
+            "full-fallback",
+            vec![format!(
+                "{reason}; fell back to a full address book listing"
+            )],
+        )
+    };
+    match resp.status {
+        207 => {}
+        403 if body_lower.contains("valid-sync-token") => {
+            return fallback("sync token expired or invalid");
+        }
+        400 | 405 | 501
+            if body_lower.contains("sync-collection")
+                || body_lower.contains("supported-report")
+                || body_lower.contains("not implemented") =>
+        {
+            return fallback("server does not support sync-collection");
+        }
+        401 | 403 => {
+            return Err(format!(
+                "CardDAV server refused the credentials (HTTP {})",
+                resp.status
+            ));
+        }
+        other => {
+            return Err(format!("CardDAV sync-collection failed with HTTP {other}"));
+        }
+    }
+    let listing = parse_card_listing(&resp.body).map_err(|e| e.to_string())?;
+    if listing.truncated {
+        return fallback("sync-collection reply was truncated");
+    }
+    // Fetch changed members' card data by multiget; 404
+    // tombstones pass through untouched.
+    let mut cards: Vec<RemoteCard> = Vec::new();
+    let mut changed_hrefs: Vec<String> = Vec::new();
+    for card in &listing.cards {
+        resolve_pinned(&session.origin, &card.href)?;
+        if card.deleted {
+            cards.push(card.clone());
+        } else if card.vcard.is_some() {
+            cards.push(card.clone());
+        } else {
+            changed_hrefs.push(card.href.clone());
+        }
+    }
+    for chunk in changed_hrefs.chunks(100) {
+        let request = multiget_request(collection_href, chunk).map_err(|e| e.to_string())?;
+        let resp = session.send_ok(&request, "CardDAV addressbook multiget")?;
+        let fetched = parse_card_listing(&resp.body).map_err(|e| e.to_string())?;
+        if fetched.truncated {
+            return fallback("addressbook-multiget reply was truncated");
+        }
+        for card in fetched.cards {
+            resolve_pinned(&session.origin, &card.href)?;
+            cards.push(card);
+        }
+    }
+    Ok(Listing {
+        cards,
+        full_listing: false,
+        mode: "incremental",
+        new_token: if listing.sync_token.is_empty() {
+            None
+        } else {
+            Some(listing.sync_token)
+        },
+        ctag: None,
+        warnings: Vec::new(),
+    })
+}
+
+/// One sync round (incremental when a token is stored).
+/// Mutates `book` and `config` only with what the server
 /// actually confirmed; per-card failures land in warnings
-/// and keep their base state so the next round retries.
+/// and hold the sync token so the next round replays.
 pub fn sync_carddav(
     transport: &dyn DavTransport,
     config: &mut CardDavConfig,
@@ -385,7 +574,7 @@ pub fn sync_carddav(
     let session = Session {
         transport,
         origin,
-        authorization: basic_auth(config.username.trim(), password),
+        authorization: basic_auth(&config.username, password),
     };
     let outcome = sync_inner(&session, config, book, allow_deletes, now_unix);
     match &outcome {
@@ -416,21 +605,9 @@ fn sync_inner(
         CardDavState::parse(&config.state).map_err(|e| format!("stored CardDAV state: {e}"))?
     };
     if state.collection_href != collection_href {
-        // Collection changed: old base hashes describe another
-        // book; start fresh rather than plan against them.
         state = CardDavState::new(&collection_href);
     }
-    let listing_resp = session.send_ok(
-        &query_request(&collection_href, None).map_err(|e| e.to_string())?,
-        "CardDAV addressbook query",
-    )?;
-    let listing = parse_card_listing(&listing_resp.body).map_err(|e| e.to_string())?;
-    if listing.truncated {
-        return Err(
-            "CardDAV listing was truncated by the server; refusing to plan against a partial book"
-                .into(),
-        );
-    }
+    let listing = fetch_listing(session, &collection_href, &state)?;
     // Pin-check every remote href before planning.
     for card in &listing.cards {
         resolve_pinned(&session.origin, &card.href)?;
@@ -441,7 +618,7 @@ fn sync_inner(
         &listing.cards,
         CardDavPlanOptions {
             allow_deletes,
-            full_listing: true,
+            full_listing: listing.full_listing,
         },
     );
     let mut report = CardDavSyncReport {
@@ -450,9 +627,15 @@ fn sync_inner(
         } else {
             collection_name
         },
+        mode: listing.mode.to_string(),
+        changed_remote: listing.cards.len(),
         summary: plan.summary(),
+        warnings: listing.warnings.clone(),
         ..Default::default()
     };
+    // Per-card failures hold the sync token so the next round
+    // replays the same changes instead of skipping past them.
+    let mut failures = 0usize;
     let remote_by_href: std::collections::BTreeMap<&str, &RemoteCard> =
         listing.cards.iter().map(|c| (c.href.as_str(), c)).collect();
     for action in &plan.actions {
@@ -472,18 +655,29 @@ fn sync_inner(
                         report.uploaded += 1;
                         state.record_synced(&action.uid, &request.href, &resp.etag, &request.body);
                     }
-                    Ok(resp) => report.warnings.push(format!(
-                        "upload {} refused with HTTP {} (kept for next sync)",
-                        contact.label(),
-                        resp.status
-                    )),
-                    Err(e) => report
-                        .warnings
-                        .push(format!("upload {} failed: {e}", contact.label())),
+                    Ok(resp) => {
+                        failures += 1;
+                        report.warnings.push(format!(
+                            "upload {} refused with HTTP {} (kept for next sync)",
+                            contact.label(),
+                            resp.status
+                        ));
+                    }
+                    Err(e) => {
+                        failures += 1;
+                        report
+                            .warnings
+                            .push(format!("upload {} failed: {e}", contact.label()));
+                    }
                 }
             }
             CardDavActionKind::DownloadNew | CardDavActionKind::DownloadUpdate => {
                 let Some(card) = remote_by_href.get(action.href.as_str()) else {
+                    failures += 1;
+                    report.warnings.push(format!(
+                        "{}: planned download missing from listing; will retry",
+                        action.uid
+                    ));
                     continue;
                 };
                 let applied = apply_remote_cards(book, std::slice::from_ref(*card), now_unix);
@@ -504,6 +698,9 @@ fn sync_inner(
                         state.record_synced(&action.uid, &card.href, &card.etag, vcard);
                     }
                 }
+                if applied.skipped > 0 {
+                    failures += applied.skipped;
+                }
                 report.warnings.extend(applied.warnings);
             }
             CardDavActionKind::DeleteRemote => {
@@ -521,11 +718,17 @@ fn sync_inner(
                         report.deleted_remote += 1;
                         state.forget(&action.uid);
                     }
-                    Ok(resp) => report.warnings.push(format!(
-                        "delete {} refused with HTTP {}",
-                        action.uid, resp.status
-                    )),
-                    Err(e) => report.warnings.push(format!("delete {}: {e}", action.uid)),
+                    Ok(resp) => {
+                        failures += 1;
+                        report.warnings.push(format!(
+                            "delete {} refused with HTTP {}",
+                            action.uid, resp.status
+                        ));
+                    }
+                    Err(e) => {
+                        failures += 1;
+                        report.warnings.push(format!("delete {}: {e}", action.uid));
+                    }
                 }
             }
             CardDavActionKind::DeleteLocal => {
@@ -546,8 +749,16 @@ fn sync_inner(
             }
             CardDavActionKind::Unchanged => {
                 // Adopt/refresh the base for identical cards.
+                // The base hash describes the local
+                // representation (server-normalized cards would
+                // otherwise look like local edits next round);
+                // server edits still surface via the ETag.
                 if let Some(card) = remote_by_href.get(action.href.as_str()) {
-                    if let Some(vcard) = &card.vcard {
+                    if let Some(contact) = book.contact(&action.uid) {
+                        let local_vcard =
+                            crate::contacts::write_vcards(std::slice::from_ref(contact));
+                        state.record_synced(&action.uid, &card.href, &card.etag, &local_vcard);
+                    } else if let Some(vcard) = &card.vcard {
                         state.record_synced(&action.uid, &card.href, &card.etag, vcard);
                     }
                 } else if book.contact(&action.uid).is_none() {
@@ -555,6 +766,25 @@ fn sync_inner(
                 }
             }
         }
+    }
+    // Advance the sync token only on a clean round; conflicts
+    // or per-card failures hold it so changes replay.
+    if report.conflicts.is_empty() && failures == 0 {
+        if let Some(token) = &listing.new_token {
+            if !token.is_empty() && *token != state.sync_token {
+                state.sync_token = token.clone();
+                report.token_advanced = true;
+            } else if !token.is_empty() {
+                report.token_advanced = true;
+            }
+        }
+        if let Some(ctag) = &listing.ctag {
+            state.ctag = ctag.clone();
+        }
+    } else if listing.new_token.is_some() {
+        report
+            .warnings
+            .push("sync token held (conflicts or failures); changes will replay next sync".into());
     }
     state.collection_href = collection_href;
     config.state = state.serialize();
@@ -602,6 +832,8 @@ mod tests {
     const HOME: &str = r#"<?xml version="1.0"?><D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav"><D:response><D:href>/principals/user/</D:href><D:propstat><D:prop><C:addressbook-home-set><D:href>/books/user/</D:href></C:addressbook-home-set></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#;
     const COLLECTIONS: &str = r#"<?xml version="1.0"?><D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav"><D:response><D:href>/books/user/personal/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/><C:addressbook/></D:resourcetype><D:displayname>Personal</D:displayname></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#;
 
+    const PROPS: &str = r#"<?xml version="1.0"?><D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav" xmlns:CS="http://calendarserver.org/ns/"><D:response><D:href>/books/user/personal/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/><C:addressbook/></D:resourcetype><D:displayname>Personal</D:displayname><CS:getctag>ctag-1</CS:getctag><D:sync-token>tok-1</D:sync-token></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>"#;
+
     fn listing(cards: &[(&str, &str, &str)]) -> String {
         let mut out = String::from(
             r#"<?xml version="1.0"?><D:multistatus xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">"#,
@@ -623,6 +855,7 @@ mod tests {
                 (207, String::new(), PRINCIPAL.into()),
                 (207, String::new(), HOME.into()),
                 (207, String::new(), COLLECTIONS.into()),
+                (207, String::new(), PROPS.into()),
                 (
                     207,
                     String::new(),
@@ -652,27 +885,31 @@ mod tests {
         assert!(seen
             .iter()
             .all(|(_, url, auth)| { url.starts_with("https://dav.example.com") && *auth }));
-        // Second round: everything unchanged, no PUT.
+        assert_eq!(report.mode, "full");
+        assert!(report.token_advanced);
+        assert!(config.state.contains("tok-1"), "{}", config.state);
+        // Second round: stored token drives an incremental
+        // sync-collection; no changes, no PUT, token advances.
         let transport2 = Scripted {
             replies: RefCell::new(vec![(
                 207,
                 String::new(),
-                listing(&[
-                    ("/books/user/personal/remote-1.vcf", "\"e1\"", remote_vcard),
-                    (
-                        "/books/user/personal/local-1.vcf",
-                        "\"e2\"",
-                        &crate::contacts::write_vcards(&[book.contact("local-1").unwrap().clone()]),
-                    ),
-                ]),
+                r#"<?xml version="1.0"?><D:multistatus xmlns:D="DAV:"><D:sync-token>tok-2</D:sync-token></D:multistatus>"#
+                    .into(),
             )]),
             seen: RefCell::new(Vec::new()),
         };
         let report2 =
             sync_carddav(&transport2, &mut config, &mut book, "secret", false, 300).unwrap();
+        assert_eq!(report2.mode, "incremental");
+        assert_eq!(report2.changed_remote, 0);
         assert_eq!(report2.uploaded, 0);
         assert_eq!(report2.downloaded, 0);
         assert!(report2.conflicts.is_empty(), "{:?}", report2.conflicts);
+        assert!(config.state.contains("tok-2"), "{}", config.state);
+        let seen2 = transport2.seen.borrow();
+        assert_eq!(seen2.len(), 1);
+        assert_eq!(seen2[0].0, "REPORT");
     }
 
     #[test]
@@ -695,5 +932,139 @@ mod tests {
         };
         assert!(sync_carddav(&transport, &mut config, &mut book, "secret", false, 1).is_err());
         assert!(transport.seen.borrow().is_empty());
+    }
+
+    fn seeded_config(book: &AddressBook) -> CardDavConfig {
+        let mut state = CardDavState::new("/books/user/personal/");
+        state.sync_token = "tok-1".into();
+        for contact in &book.contacts {
+            let vcard = crate::contacts::write_vcards(std::slice::from_ref(contact));
+            state.record_synced(
+                &contact.id,
+                &format!("/books/user/personal/{}.vcf", contact.id),
+                "\"e1\"",
+                &vcard,
+            );
+        }
+        CardDavConfig {
+            server_url: "https://dav.example.com".into(),
+            username: "user".into(),
+            collection_href: "/books/user/personal/".into(),
+            collection_name: "Personal".into(),
+            state: state.serialize(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn incremental_download_tombstone_and_local_edit_upload() {
+        let mut book = AddressBook::new();
+        book.add(contact("keep-1", "Keep Person", "keep@example.com"), 100)
+            .unwrap();
+        book.add(contact("gone-1", "Gone Person", "gone@example.com"), 100)
+            .unwrap();
+        let mut config = seeded_config(&book);
+        // Local edit to keep-1 after the base was recorded.
+        let mut edited = book.contact("keep-1").unwrap().clone();
+        edited.organization = "New Org".into();
+        book.update(edited, 150).unwrap();
+        let new_vcard = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:new-1\r\nFN:New Person\r\nEMAIL:new@example.com\r\nEND:VCARD";
+        let sync_reply = r#"<?xml version="1.0"?><D:multistatus xmlns:D="DAV:"><D:response><D:href>/books/user/personal/new-1.vcf</D:href><D:propstat><D:prop><D:getetag>"e9"</D:getetag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response><D:response><D:href>/books/user/personal/gone-1.vcf</D:href><D:status>HTTP/1.1 404 Not Found</D:status></D:response><D:sync-token>tok-2</D:sync-token></D:multistatus>"#;
+        let transport = Scripted {
+            replies: RefCell::new(vec![
+                (207, String::new(), sync_reply.into()),
+                (
+                    207,
+                    String::new(),
+                    listing(&[("/books/user/personal/new-1.vcf", "\"e9\"", new_vcard)]),
+                ),
+                (204, "\"e10\"".into(), String::new()), // PUT keep-1
+            ]),
+            seen: RefCell::new(Vec::new()),
+        };
+        // allow_deletes: tombstone removes gone-1 locally.
+        let report = sync_carddav(&transport, &mut config, &mut book, "secret", true, 200).unwrap();
+        assert_eq!(report.mode, "incremental");
+        assert_eq!(report.downloaded, 1);
+        assert_eq!(report.uploaded, 1);
+        assert_eq!(report.deleted_local, 1);
+        assert!(book.contact("new-1").is_some());
+        assert!(book.contact("gone-1").is_none());
+        assert!(config.state.contains("tok-2"));
+        let seen = transport.seen.borrow();
+        assert_eq!(seen.len(), 3);
+        assert_eq!(seen[2].0, "PUT");
+    }
+
+    #[test]
+    fn expired_token_falls_back_to_full_and_auth_never_does() {
+        let mut book = AddressBook::new();
+        book.add(contact("keep-1", "Keep Person", "keep@example.com"), 100)
+            .unwrap();
+        let mut config = seeded_config(&book);
+        let vcard = crate::contacts::write_vcards(&[book.contact("keep-1").unwrap().clone()]);
+        let transport = Scripted {
+            replies: RefCell::new(vec![
+                (
+                    403,
+                    String::new(),
+                    "<D:error xmlns:D=\"DAV:\"><D:valid-sync-token/></D:error>".into(),
+                ),
+                (207, String::new(), PROPS.into()),
+                (
+                    207,
+                    String::new(),
+                    listing(&[("/books/user/personal/keep-1.vcf", "\"e1\"", &vcard)]),
+                ),
+            ]),
+            seen: RefCell::new(Vec::new()),
+        };
+        let report =
+            sync_carddav(&transport, &mut config, &mut book, "secret", false, 200).unwrap();
+        assert_eq!(report.mode, "full-fallback");
+        assert!(report
+            .warnings
+            .iter()
+            .any(|w| w.contains("sync token expired")));
+        // A bare 403 (credentials) must not fall back.
+        let mut config2 = seeded_config(&book);
+        let transport2 = Scripted {
+            replies: RefCell::new(vec![(403, String::new(), "forbidden".into())]),
+            seen: RefCell::new(Vec::new()),
+        };
+        let err =
+            sync_carddav(&transport2, &mut config2, &mut book, "secret", false, 200).unwrap_err();
+        assert!(err.contains("refused the credentials"), "{err}");
+        assert_eq!(transport2.seen.borrow().len(), 1);
+    }
+
+    #[test]
+    fn conflict_holds_the_sync_token() {
+        let mut book = AddressBook::new();
+        book.add(contact("keep-1", "Keep Person", "keep@example.com"), 100)
+            .unwrap();
+        let mut config = seeded_config(&book);
+        let mut edited = book.contact("keep-1").unwrap().clone();
+        edited.organization = "Local Org".into();
+        book.update(edited, 150).unwrap();
+        let remote_vcard = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:keep-1\r\nFN:Keep Person\r\nEMAIL:keep@example.com\r\nORG:Remote Org\r\nEND:VCARD";
+        let sync_reply = r#"<?xml version="1.0"?><D:multistatus xmlns:D="DAV:"><D:response><D:href>/books/user/personal/keep-1.vcf</D:href><D:propstat><D:prop><D:getetag>"e2"</D:getetag></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response><D:sync-token>tok-2</D:sync-token></D:multistatus>"#;
+        let transport = Scripted {
+            replies: RefCell::new(vec![
+                (207, String::new(), sync_reply.into()),
+                (
+                    207,
+                    String::new(),
+                    listing(&[("/books/user/personal/keep-1.vcf", "\"e2\"", remote_vcard)]),
+                ),
+            ]),
+            seen: RefCell::new(Vec::new()),
+        };
+        let report =
+            sync_carddav(&transport, &mut config, &mut book, "secret", false, 200).unwrap();
+        assert_eq!(report.conflicts.len(), 1);
+        assert!(!report.token_advanced);
+        assert!(config.state.contains("tok-1"), "{}", config.state);
+        assert!(!config.state.contains("tok-2"));
     }
 }

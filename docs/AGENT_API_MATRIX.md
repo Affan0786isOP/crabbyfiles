@@ -316,3 +316,17 @@ confirm, sensitive, ICS-snapshot undo), and
 `calendar.presence_remove_focus` (control, removes always
 confirm, sensitive; OOO is planning only). P1 registry
 catalog pin 303 -> 322 (measured: +7 Mail, +12 Calendar).
+
+## Update: ARC verify + presence publishing (2026-12-19)
+
+Three facade verbs joined the bus (Mail/Calendar
+Leap-27): `mail.arc_verify` (read, audited, sensitive;
+cryptographic ARC over caller-supplied raw bytes, TXT
+records caller-supplied or DNS only on explicit
+`fetch_dns`, audit carries verdict/counts only),
+`calendar.presence_publish_preview` (read, audited,
+sensitive; redacted preview/refusals for a named
+audience) and `calendar.presence_publish_export`
+(control, always confirms, sensitive; returns the gated
+ICS payload, nothing sent). P1 registry catalog pin
+322 -> 325 (measured: +1 Mail, +2 Calendar).

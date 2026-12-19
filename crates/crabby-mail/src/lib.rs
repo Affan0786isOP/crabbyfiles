@@ -152,6 +152,11 @@ pub use trust_reporting::{
     MAX_MTA_STS_MX_PATTERNS, MAX_TLS_RPT_ENDPOINTS, MAX_TRUST_RECORD_BYTES,
 };
 pub mod arc;
+pub mod arc_verify;
+pub use arc_verify::{
+    arc_key_names, verify_arc_chain, verify_dkim_signature, ArcCryptoReport, ArcCryptoVerdict,
+    ArcInstanceResult, MAX_ARC_TXT_RECORDS, MAX_ARC_VERIFY_MESSAGE_BYTES,
+};
 pub mod jmap;
 pub mod jmap_sync;
 pub use arc::{
@@ -194,13 +199,13 @@ pub mod carddav;
 pub mod carddav_sync;
 pub use carddav::{
     addressbook_home_request, apply_remote_cards, card_content_hash, collection_list_request,
-    contact_content_hash, delete_request, href_for_uid, href_in_collection, multiget_request,
-    parse_card_listing, parse_discovery, plan_carddav_sync, principal_discovery_request,
-    put_new_request, put_update_request, query_request, sync_collection_request,
-    ApplyReport as CardDavApplyReport, CardDavAction, CardDavActionKind, CardDavError, CardDavPlan,
-    CardDavPlanOptions, CardDavResult, CardDavState, CardListing, CollectionInfo, DavRequest,
-    Discovery as CardDavDiscovery, RemoteCard, SyncEntry as CardDavSyncEntry, MAX_CARDDAV_BYTES,
-    MAX_CARDDAV_RESOURCES,
+    collection_props_request, contact_content_hash, delete_request, href_for_uid,
+    href_in_collection, multiget_request, parse_card_listing, parse_discovery, plan_carddav_sync,
+    principal_discovery_request, put_new_request, put_update_request, query_request,
+    sync_collection_request, ApplyReport as CardDavApplyReport, CardDavAction, CardDavActionKind,
+    CardDavError, CardDavPlan, CardDavPlanOptions, CardDavResult, CardDavState, CardListing,
+    CollectionInfo, DavRequest, Discovery as CardDavDiscovery, RemoteCard,
+    SyncEntry as CardDavSyncEntry, MAX_CARDDAV_BYTES, MAX_CARDDAV_RESOURCES,
 };
 pub mod contacts;
 pub use contacts::{

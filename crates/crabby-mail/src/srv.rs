@@ -21,6 +21,9 @@ use std::time::Duration;
 pub const MAX_SRV_ANSWERS: usize = 32;
 pub const MAX_DNS_PACKET: usize = 4096;
 const TYPE_SRV: u16 = 33;
+pub const TYPE_TXT: u16 = 16;
+pub const MAX_TXT_ANSWERS: usize = 16;
+pub const MAX_TXT_BYTES: usize = 8192;
 const CLASS_IN: u16 = 1;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,16 +83,24 @@ fn encode_name(name: &str, out: &mut Vec<u8>) -> Result<(), String> {
     Ok(())
 }
 
-pub fn build_srv_query(name: &str, txid: u16) -> Result<Vec<u8>, String> {
+pub fn build_dns_query(name: &str, qtype: u16, txid: u16) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(64);
     out.extend_from_slice(&txid.to_be_bytes());
     out.extend_from_slice(&0x0100u16.to_be_bytes()); // RD
     out.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
     out.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // AN/NS/AR
     encode_name(name, &mut out)?;
-    out.extend_from_slice(&TYPE_SRV.to_be_bytes());
+    out.extend_from_slice(&qtype.to_be_bytes());
     out.extend_from_slice(&CLASS_IN.to_be_bytes());
     Ok(out)
+}
+
+pub fn build_srv_query(name: &str, txid: u16) -> Result<Vec<u8>, String> {
+    build_dns_query(name, TYPE_SRV, txid)
+}
+
+pub fn build_txt_query(name: &str, txid: u16) -> Result<Vec<u8>, String> {
+    build_dns_query(name, TYPE_TXT, txid)
 }
 
 /// Decode a (possibly compressed) DNS name at `offset`.
@@ -233,6 +244,142 @@ pub fn parse_srv_response(packet: &[u8], name: &str, txid: u16) -> Result<Vec<Sr
     }
     sort_srv(&mut records);
     Ok(records)
+}
+
+/// Parse and validate a TXT response (Leap-27, for DKIM key
+/// lookup during ARC verification). Character-strings in one
+/// record concatenate (RFC 1035); NXDOMAIN/NODATA are honest
+/// empty answers. No DNSSEC: callers must label results as
+/// unauthenticated DNS.
+pub fn parse_txt_response(packet: &[u8], name: &str, txid: u16) -> Result<Vec<String>, String> {
+    if packet.len() > MAX_DNS_PACKET {
+        return Err("DNS response exceeds the size cap".into());
+    }
+    if packet.len() < 12 {
+        return Err("truncated DNS response".into());
+    }
+    if u16_at(packet, 0)? != txid {
+        return Err("DNS response transaction id mismatch; ignored".into());
+    }
+    let flags = u16_at(packet, 2)?;
+    if flags & 0x8000 == 0 {
+        return Err("DNS packet is not a response".into());
+    }
+    if flags & 0x0200 != 0 {
+        return Err("DNS response truncated (TC); TCP retry not offered".into());
+    }
+    let rcode = flags & 0x000F;
+    if rcode == 3 {
+        return Ok(Vec::new());
+    }
+    if rcode != 0 {
+        return Err(format!("DNS resolver returned rcode {rcode}"));
+    }
+    let qd = u16_at(packet, 4)? as usize;
+    let an = u16_at(packet, 6)? as usize;
+    if qd != 1 {
+        return Err("DNS response question count is not 1".into());
+    }
+    if an > MAX_TXT_ANSWERS * 4 {
+        return Err("DNS response has too many answers".into());
+    }
+    let (qname, mut offset) = decode_name(packet, 12)?;
+    if !qname.eq_ignore_ascii_case(name.trim_end_matches('.')) {
+        return Err("DNS response question does not match the query".into());
+    }
+    if u16_at(packet, offset)? != TYPE_TXT || u16_at(packet, offset + 2)? != CLASS_IN {
+        return Err("DNS response question type/class mismatch".into());
+    }
+    offset += 4;
+    let mut records = Vec::new();
+    for _ in 0..an {
+        let (_owner, after) = decode_name(packet, offset)?;
+        offset = after;
+        let rtype = u16_at(packet, offset)?;
+        let rclass = u16_at(packet, offset + 2)?;
+        let rdlen = u16_at(packet, offset + 8)? as usize;
+        let rdata = offset + 10;
+        if rdata + rdlen > packet.len() {
+            return Err("DNS answer runs past the packet".into());
+        }
+        if rtype == TYPE_TXT && rclass == CLASS_IN {
+            let mut text = Vec::new();
+            let mut pos = rdata;
+            let end = rdata + rdlen;
+            while pos < end {
+                let len = packet[pos] as usize;
+                pos += 1;
+                if pos + len > end {
+                    return Err("malformed TXT character-string".into());
+                }
+                text.extend_from_slice(&packet[pos..pos + len]);
+                pos += len;
+                if text.len() > MAX_TXT_BYTES {
+                    return Err("TXT record exceeds the size cap".into());
+                }
+            }
+            records.push(String::from_utf8_lossy(&text).into_owned());
+            if records.len() > MAX_TXT_ANSWERS {
+                return Err("too many TXT records".into());
+            }
+        }
+        offset = rdata + rdlen;
+    }
+    Ok(records)
+}
+
+/// TXT resolver seam (DKIM keys for ARC verification).
+pub trait TxtResolver {
+    fn lookup_txt(&self, name: &str) -> Result<Vec<String>, String>;
+}
+
+impl TxtResolver for SystemSrvResolver {
+    fn lookup_txt(&self, name: &str) -> Result<Vec<String>, String> {
+        let resolv = std::fs::read_to_string("/etc/resolv.conf").map_err(|_| {
+            "no system DNS resolver configuration found (/etc/resolv.conf); \
+             TXT lookup unavailable on this platform"
+                .to_string()
+        })?;
+        let servers = parse_resolv_conf(&resolv);
+        if servers.is_empty() {
+            return Err("no nameserver in /etc/resolv.conf; TXT lookup unavailable".into());
+        }
+        let txid = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0)
+            ^ (std::process::id() << 11)) as u16;
+        let query = build_txt_query(name, txid)?;
+        let mut last_error = String::new();
+        for server in servers {
+            let bind: SocketAddr = if server.is_ipv6() {
+                "[::]:0".parse().unwrap()
+            } else {
+                "0.0.0.0:0".parse().unwrap()
+            };
+            let socket = match UdpSocket::bind(bind) {
+                Ok(s) => s,
+                Err(e) => {
+                    last_error = format!("binding DNS socket: {e}");
+                    continue;
+                }
+            };
+            let dest = SocketAddr::new(server, 53);
+            if socket.connect(dest).is_err()
+                || socket.set_read_timeout(Some(self.timeout)).is_err()
+                || socket.send(&query).is_err()
+            {
+                last_error = format!("querying DNS resolver {server} failed");
+                continue;
+            }
+            let mut buf = [0u8; MAX_DNS_PACKET];
+            match socket.recv(&mut buf) {
+                Ok(n) => return parse_txt_response(&buf[..n], name, txid),
+                Err(e) => last_error = format!("DNS resolver {server} did not answer: {e}"),
+            }
+        }
+        Err(last_error)
+    }
 }
 
 /// Nameservers from `/etc/resolv.conf` text (pure, testable).
@@ -407,6 +554,37 @@ mod tests {
         evil[qlen] = 0xC0;
         evil[qlen + 1] = qlen as u8;
         assert!(parse_srv_response(&evil, "_imaps._tcp.example.com", 7).is_err());
+    }
+
+    #[test]
+    fn txt_answers_concatenate_character_strings() {
+        let name = "arc._domainkey.example.com";
+        let mut packet = Vec::new();
+        packet.extend_from_slice(&9u16.to_be_bytes());
+        packet.extend_from_slice(&0x8180u16.to_be_bytes());
+        packet.extend_from_slice(&1u16.to_be_bytes());
+        packet.extend_from_slice(&1u16.to_be_bytes());
+        packet.extend_from_slice(&[0, 0, 0, 0]);
+        encode_name(name, &mut packet).unwrap();
+        packet.extend_from_slice(&TYPE_TXT.to_be_bytes());
+        packet.extend_from_slice(&CLASS_IN.to_be_bytes());
+        packet.extend_from_slice(&[0xC0, 0x0C]);
+        packet.extend_from_slice(&TYPE_TXT.to_be_bytes());
+        packet.extend_from_slice(&CLASS_IN.to_be_bytes());
+        packet.extend_from_slice(&3600u32.to_be_bytes());
+        let mut rdata = Vec::new();
+        for chunk in ["v=DKIM1; k=ed25519; ", "p=abc123"] {
+            rdata.push(chunk.len() as u8);
+            rdata.extend_from_slice(chunk.as_bytes());
+        }
+        packet.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        packet.extend_from_slice(&rdata);
+        let records = parse_txt_response(&packet, name, 9).unwrap();
+        assert_eq!(records, ["v=DKIM1; k=ed25519; p=abc123"]);
+        assert!(parse_txt_response(&packet, name, 10).is_err());
+        for cut in 0..packet.len() {
+            let _ = parse_txt_response(&packet[..cut], name, 9);
+        }
     }
 
     #[test]

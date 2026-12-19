@@ -1886,6 +1886,101 @@ impl AgentApi {
         Ok(next_up(&self.store, at))
     }
 
+    /// Presence publishing preview (Leap-27): plan against
+    /// a caller-supplied policy; returns exactly what the
+    /// named audience would see (redacted preview lines,
+    /// refusals, warnings). Read-only; nothing is sent or
+    /// exported. The GUI policy is persisted separately.
+    pub fn presence_publish_preview(
+        &mut self,
+        policy: &crate::presence_publish::PresencePublishPolicy,
+        today: Date,
+        owner_address: &str,
+        now: i64,
+    ) -> Result<crate::presence_publish::PresencePublishPlan, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "presence_publish_preview",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let plan = crate::presence_publish::plan_presence_publish(
+            &self.presence,
+            &self.store,
+            policy,
+            today,
+            now,
+            owner_address,
+        );
+        self.log(
+            now,
+            "presence_publish_preview",
+            format!(
+                "publish preview for audience {:?}: {}",
+                plan.audience,
+                if plan.publishable() {
+                    "publishable"
+                } else {
+                    "refused"
+                }
+            ),
+            true,
+            "read-only; nothing sent",
+        );
+        Ok(plan)
+    }
+
+    /// Presence publishing export (Leap-27): the gated ICS
+    /// payload for the named audience. Requires control
+    /// permission and explicit confirmation; the caller
+    /// shares the file themselves - nothing is sent and no
+    /// server publish is claimed.
+    pub fn presence_publish_export(
+        &mut self,
+        policy: &crate::presence_publish::PresencePublishPolicy,
+        today: Date,
+        owner_address: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.gate_inner("presence_publish_export", confirmed, now, true)?;
+        let plan = crate::presence_publish::plan_presence_publish(
+            &self.presence,
+            &self.store,
+            policy,
+            today,
+            now,
+            owner_address,
+        );
+        let payload =
+            crate::presence_publish::export_presence_payload(&plan, confirmed).map_err(|e| {
+                self.log(
+                    now,
+                    "presence_publish_export",
+                    format!("refused: {e}"),
+                    false,
+                    "no state changed",
+                );
+                e
+            })?;
+        self.log(
+            now,
+            "presence_publish_export",
+            format!(
+                "presence payload exported for audience {:?} ({} bytes)",
+                plan.audience,
+                payload.len()
+            ),
+            true,
+            "export only; nothing sent",
+        );
+        Ok(payload)
+    }
+
     /// Preview VAVAILABILITY documents from ICS text
     /// (Leap-15, RFC 7953): parse bounded, expand AVAILABLE
     /// periods (RRULE/EXDATE/RDATE) to merged free spans in
@@ -2742,6 +2837,20 @@ impl AgentApi {
                 p.can_read,
                 false,
                 read_reason.clone(),
+            ),
+            info(
+                "presence_publish_preview",
+                "Preview gated presence publishing for a named audience (redacted; nothing sent or exported)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "presence_publish_export",
+                "Export the gated presence ICS payload for a named audience (always confirms; nothing sent)",
+                p.can_control,
+                true,
+                control_reason.clone(),
             ),
             info(
                 "list_tasks",
@@ -3929,7 +4038,7 @@ mod tests {
         assert!(
             !find("build_itip_message").allowed && find("build_itip_message").requires_confirmation
         );
-        assert_eq!(actions.len(), 54); // +Leap-26 tasks/journal/presence mutations (12); +Leap-25 sharing/free-busy (4); earlier: Leap-22 JSCalendar, Leap-9 scheduling, Leap-11 conflict, Leap-12 availability, Leap-13 transitions, Leap-14 series split, presence (4), Leap-15 preview/iTIP
+        assert_eq!(actions.len(), 56); // +Leap-27 presence publish preview/export (2); +Leap-26 tasks/journal/presence mutations (12); +Leap-25 sharing/free-busy (4); earlier: Leap-22 JSCalendar, Leap-9 scheduling, Leap-11 conflict, Leap-12 availability, Leap-13 transitions, Leap-14 series split, presence (4), Leap-15 preview/iTIP
     }
 
     #[test]

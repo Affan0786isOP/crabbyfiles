@@ -1986,6 +1986,83 @@ impl AgentApi {
         Ok(assessment)
     }
 
+    /// Cryptographic ARC verification (Leap-27, RFC 8617)
+    /// over caller-supplied raw message bytes. Stored mail
+    /// has no raw bytes, so this never upgrades the
+    /// structural `arc_assessment`. TXT records come from
+    /// the caller, or from system DNS only when
+    /// `fetch_dns` is explicitly set (unauthenticated DNS;
+    /// no DNSSEC). Audit records verdict + counts only,
+    /// never message content.
+    pub fn arc_verify(
+        &mut self,
+        raw_message: &[u8],
+        txt_records: &std::collections::BTreeMap<String, String>,
+        fetch_dns: bool,
+        now: i64,
+    ) -> Result<crate::arc_verify::ArcCryptoReport, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "arc_verify",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        if raw_message.len() > crate::arc_verify::MAX_ARC_VERIFY_MESSAGE_BYTES {
+            let msg = "raw message exceeds the ARC verification size cap".to_string();
+            self.log(
+                now,
+                "arc_verify",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            return Err(msg);
+        }
+        let mut records = txt_records.clone();
+        let mut dns_note = String::new();
+        if fetch_dns {
+            use crate::srv::TxtResolver;
+            let resolver = crate::srv::SystemSrvResolver::default();
+            for name in crate::arc_verify::arc_key_names(raw_message) {
+                if records.contains_key(&name) {
+                    continue;
+                }
+                match resolver.lookup_txt(&name) {
+                    Ok(found) => {
+                        if let Some(record) = found.into_iter().next() {
+                            records.insert(name, record);
+                        }
+                    }
+                    Err(e) => dns_note = format!("; DNS lookup failed: {e}"),
+                }
+            }
+        }
+        let mut report = crate::arc_verify::verify_arc_chain(raw_message, &records);
+        if !dns_note.is_empty() {
+            report
+                .warnings
+                .push(dns_note.trim_start_matches("; ").to_string());
+        }
+        self.log(
+            now,
+            "arc_verify",
+            format!(
+                "ARC verdict {} ({} instance check(s), {} key record(s){})",
+                report.verdict.as_str(),
+                report.instances.len(),
+                records.len(),
+                if fetch_dns { ", DNS fetched" } else { "" }
+            ),
+            true,
+            "read-only",
+        );
+        Ok(report)
+    }
+
     /// CardDAV configuration status (Leap-26). Status only:
     /// this facade holds no password and no transport, so
     /// live sync stays in the GUI Contacts dialog. The
@@ -2423,6 +2500,13 @@ impl AgentApi {
             info(
                 "arc_assessment",
                 "Assess a message's ARC chain structure (signatures not cryptographically verified; never authentication)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "arc_verify",
+                "Verify an ARC chain cryptographically over caller-supplied raw bytes (keys caller-supplied or DNS on request; no DNSSEC; pass is not trust)",
                 p.can_read,
                 false,
                 read_reason.clone(),
