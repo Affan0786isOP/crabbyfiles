@@ -1291,6 +1291,11 @@ impl AgentApi {
         v.last_mut().unwrap().name = "hostlegs7_state";
         v.push(control("Assess a shell-next34 host next4-depth plan (indexer-persist-plan|dbus-introspect-plan|wayland-surface-plan|wasm-bulk-plan|ipp-jobs-plan|logind-inhibit-plan|a11y-component-plan|kiosk-policy-plan; confirmation-gated, host-confirmation-only; plan/assess only — cannot build/query/delete indexes, connect to the bus, bind compositor globals, execute extension code, print/create jobs, take inhibitor locks, lock/unlock sessions, perform accessibility actions, launch kiosk apps or inject input)"));
         v.last_mut().unwrap().name = "hostlegs7_assess";
+        // Shell-next35 next5-depth legs: same assess-only seam.
+        v.push(read("Host next5-depth executor state: journal tails for indexer-query/D-Bus-signal/Wayland-DnD/WASM-SIMD/IPP-template/logind-session/accessibility-hyperlink/kiosk-multi legs (sensitive read; counts and module names only, contents, paths, names and serials never returned)"));
+        v.last_mut().unwrap().name = "hostlegs8_state";
+        v.push(control("Assess a shell-next35 host next5-depth plan (indexer-query-plan|dbus-signal-plan|wayland-dnd-plan|wasm-simd-plan|ipp-template-plan|logind-session-plan|a11y-hyperlink-plan|kiosk-multi-plan; confirmation-gated, host-confirmation-only; plan/assess only — cannot query/build/delete indexes, connect to the bus or emit signals, bind compositor globals or start drags, execute extension code, print/create jobs or subscriptions, create sessions or change power state, follow links or perform accessibility actions, launch kiosk apps or inject input)"));
+        v.last_mut().unwrap().name = "hostlegs8_assess";
         v
     }
 
@@ -5048,6 +5053,47 @@ impl AgentApi {
         Ok(rows)
     }
 
+    pub fn hostlegs8_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("Host next5-depth executor state")?;
+        let dir = crate::settings_applet_backends::default_roots().state_dir;
+        let mut rows = vec![
+            "hostlegs8:8 next5-depth leg(s) execute host-side (indexer query, D-Bus signal, Wayland drag-and-drop, WASM SIMD, IPP template, logind session, accessibility hyperlink, kiosk multi-app); agent seam is assess-only, counts only".to_string(),
+        ];
+        for leg in [
+            "indexer-query",
+            "dbus-signal",
+            "wayland-dnd",
+            "wasm-simd",
+            "ipp-template",
+            "logind-session",
+            "a11y-hyperlink",
+            "kiosk-multi",
+        ] {
+            match crate::host_exec::journal_tail(&dir, leg) {
+                Some(entry) => rows.push(format!("executor:{leg}:last run executed: {entry}")),
+                None => rows.push(format!("executor:{leg}:no run recorded yet")),
+            }
+        }
+        rows.extend(crate::host_next5::indexer_query_counts(&dir));
+        rows.push("privacy:counts and module names only; contents, paths, printer/session/bus names, drag contents and serials never cross the agent seam".into());
+        Ok(rows)
+    }
+    pub fn hostlegs8_assess(
+        &mut self,
+        op: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("hostlegs8_assess", confirmed, now)?;
+        let rows = crate::host_next5::agent_assess8(op).ok_or_else(|| {
+            format!(
+                "hostlegs8 assess refused: {op:?} is not an assess op (indexer-query-plan|dbus-signal-plan|wayland-dnd-plan|wasm-simd-plan|ipp-template-plan|logind-session-plan|a11y-hyperlink-plan|kiosk-multi-plan); execution verbs do not exist for agents"
+            )
+        })??;
+        self.log(now, "hostlegs8_assess", format!("assessed {op} plan only"), true, "execution is host-confirmed CLI/panel only; no index query/build/delete, bus connection or signal emission, compositor binding or drag, extension execution, print/job/subscription creation, session creation or power change, link following or accessibility action, kiosk launch or input injection ran");
+        Ok(rows)
+    }
+
     /// Shared panel op parsing for GUI/CLI/agent (one
     /// grammar). No capture, paste, insert, share-send,
     /// credential, PIN or unlock op exists.
@@ -7720,6 +7766,8 @@ mod tests {
             "hostlegs6_assess",
             "hostlegs7_state",
             "hostlegs7_assess",
+            "hostlegs8_state",
+            "hostlegs8_assess",
         ] {
             assert!(names.contains(&verb), "missing action {verb}");
         }

@@ -7,6 +7,75 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Shell host next5-depth legs: indexer query/D-Bus signal/Wayland DnD/WASM SIMD/IPP template/logind session/a11y hyperlink/kiosk multi (2026-12-19)
+- **Seventh depth layer** over the shell-next28..34 host
+  legs (new `host_next5` module, all eight next5-depth
+  candidates built, no substitution, no new dependency):
+  indexer query depth (phrase/prefix/field query execution
+  over a scoped positional corpus with a fixed grammar and
+  malformed-query refusal, snippet model with offsets/
+  lengths/hash only, index stats, segment merge execution
+  over 0600 segment files with collision resolution,
+  watch-driven incremental update via snapshot diff;
+  document names hashed, contents never stored beyond the
+  scoped corpus, queries never logged); D-Bus depth
+  (signal emission encoder model for allowlisted signals,
+  never sent to a live bus, Properties.Set refusal encoder
+  refusing before any byte exists, peer-to-peer fake-socket
+  roundtrip over a scoped Unix socket, nested variant depth
+  parsing a{sv} holding ao and a nested variant, error-name
+  mapping model with unknown names never echoed; names
+  redacted, no mutating live call); Wayland depth
+  (wl_data_device drag-and-drop model with mime allowlist
+  and drop contents hashed+counted never stored,
+  wl_subsurface stacking model with ancestor-cycle refusal,
+  xdg_popup positioning model with anchor/gravity/constraint
+  flip+slide, keyboard repeat and pointer axis models,
+  fake-compositor depth roundtrip over a scoped Unix
+  socket); extension runtime depth 6 (SIMD v128 subset
+  executed: v128.const, i32x4.splat/add/sub/mul,
+  extract/replace lane, i8x16.shuffle; tail-call
+  return_call subset executed; exception-handling
+  try/catch, threads/atomics prefix and GC prefix refusal
+  depth; audit log 0600; first-party generated modules only
+  by checksum allowlist, third-party refused before any
+  opcode); IPP depth (job template attributes model
+  validated against printer-supported sets, printer
+  defaults negotiation with named substitutions,
+  subscription renewal lease model with create/renew send
+  refusal, scoped fake-server Get-Printer-Attributes
+  typed-groups roundtrip on 127.0.0.1 ephemeral; encoder
+  refuses mutating ops and non-loopback URIs, nothing
+  prints/subscribes/cancels); logind depth (session
+  class/type model with invalid-combination refusal, user
+  runtime dir model with hashed paths, inhibitor who/why
+  redaction model, scheduled power plan assessment only
+  with calendar-spec next-elapse model; no power/lock/
+  switch execution); AT-SPI depth (hyperlink/image/value
+  interface models with contents never stored, document
+  attributes model over an allowlist, focus tracking
+  execution in a fixture tree, announcement dedupe depth
+  with hashed text; fixture-executed); kiosk/IME depth
+  (multi-app session policy execution in a scoped registry
+  with concurrency cap and denied counting, IME language
+  switching model with RTL detection, OSK prediction model
+  with lengths only, lockdown audit export with hash chain
+  to a 0600 counts-only file).
+  Card buttons (Query / D-Bus signal / Wayland DnD / WASM
+  SIMD / IPP template / Session class / A11y links / Kiosk
+  multi; chrome i18n en/es/fr/de/ar), CLI `surfaces hostexec
+  indexer query|query-counts | dbus signal | wayland dnd |
+  wasm simd | ipp template | session class | a11y hyperlink
+  | kiosk multi`, agent verbs `hostlegs8_state` (sensitive,
+  counts/journal tails) and `hostlegs8_assess`
+  (host-confirmation-only, plan/assess only; no credential/
+  unlock/power/print/extension-execute verb or CLI op
+  exists). Catalog 859 to 861 measured from the pin test.
+  24 screenshots (hostnext5 x Light/Dark/Glass). No live
+  enforcement beyond scoped/fixture/loopback/fake-socket
+  execution is claimed; real-host proof owed per
+  TESTING_BACKLOG.
+
 ### Shell host next4-depth legs: indexer persistence/D-Bus introspection/Wayland surface/WASM bulk/IPP jobs/logind inhibitors/a11y component/kiosk policy (2026-12-19)
 - **Sixth depth layer** over the shell-next28..33 host legs
   (new `host_next4` module, all eight next4-depth

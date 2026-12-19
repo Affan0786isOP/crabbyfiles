@@ -2093,6 +2093,57 @@ default-apps registry/xdg-mime, compositor display apply,
 accountsservice/logind), live enforcement and real-host
 proof in TESTING_BACKLOG.
 
+## Closed 2026-12-19 (Shell host next5-depth legs, chief/shell-next35)
+
+Audit of base 5fb65371 (shell-next34 next4-depth legs
+landed; remaining depth was indexer query/segments, D-Bus
+signal emission/nested variants, Wayland drag/subsurfaces/
+popup/input, WASM SIMD/tail-call/proposal refusals, IPP
+job templates/subscriptions, logind session class/runtime
+dir/redaction/scheduling, AT-SPI hyperlink/image/value/
+focus/announcements and kiosk multi-app/IME switching):
+all eight next5-depth candidates built in the new
+`host_next5` module, no substitution, no new dependency
+(own-code wire subsets keep the pure-Rust audited-dep
+policy), existing panels not rebuilt. Executed vs
+modelled/fixture per leg:
+
+| Leg | Executed for real | Modelled / fixture / owed |
+|---|---|---|
+| Indexer query | phrase (hits=1, reversed=0), prefix (hits=2), title/ext field queries over scoped positional corpus, malformed grammar refused 6/6, snippet offsets/hash model, segment merge 3+2 docs -> 4 with 1 collision resolved over 0600 segment files, stats (distinct terms/postings/avg), watch snapshot diff added/changed/removed=1/1/1; names hashed, queries never logged | real-home corpus, live inotify-to-index wiring and query-language interop owed |
+| D-Bus signal | signal emission encoder (type=4 PropertiesChanged, 136 bytes, non-allowlisted refused 2/2), Properties.Set refusal before any byte, nested a{sv} parse (keys=3 ao-paths=2 nested-variants=1 scalars=1), error mapping (unknown never echoed), peer-to-peer fake-socket roundtrip scoped; never sent to a live bus | live session bus absent on this VM; real signal delivery/subscription and Properties.Set against a real service owed (refusal stays); names redacted |
+| Wayland DnD | drag model (offer/enter/accept/drop/finish, mime + unoffered-accept refused, drop hashed+counted), subsurface stacking order [4,2,3] with ancestor-cycle refusal, xdg_popup flip+slide placement in 800x600, keyboard repeat schedule (25 repeats), pointer axis step accumulation with remainder, fake-compositor frame roundtrip (6 frames) scoped | live compositor absent on this VM; real wl_data_device/subsurfaces/popup/input proof owed |
+| Extension WASM SIMD | v128.const + i32x4.add lane2=33, splat/replace/mul lane1=14, i8x16.shuffle lane0=0x04030201, return_call tail-call result=42, exception try/catch + atomics prefix + GC prefix + third-party refusals pre-opcode/distinct, audit 0600; first-party checksum allowlist only | third-party extension execution under sandbox enforcement with cryptographic signature verification owed; FNV-1a checksum, no crypto claim; full SIMD/exceptions/GC/threads proposals not implemented |
+| IPP template | job template validation (unsupported refused 5/5), defaults negotiation (3 substitutions named, negotiated valid), subscription lease states active/renew-soon/expired with create/renew send refusal, fake-server Get-Printer-Attributes typed groups loopback (operation-group=2 printer-group=8 ints=2 bools=2 printer-state=3; text lengths only) | real CUPS/printer proof owed; templates/subscriptions plan-only, never sent; nothing prints |
+| Session logind class | session class/type combos valid 3/3 refused 3/3, runtime dir canonical model with hashed path and non-canonical refusal, inhibitor who/why redaction (lengths+hashes), scheduled power assessment (daily/weekly next-elapse model, malformed refused); scoped state 0600 | real logind sessions/seats/runtime dirs, inhibitor fds, user switching and display-manager lock/unlock owed; no power/lock/switch execution exists |
+| AT-SPI hyperlink | hyperlink scheme allowlist (javascript/data refused, URI hashed), image extents/aspect, value clamp+snap+percent, document attributes allowlist (lengths only), focus tracking in fixture tree (disabled skipped, wrap + previous), announcement dedupe window (delivered=3 suppressed=1); contents never stored | real AT-SPI registry/screen-reader proof owed; fixture-executed |
+| Kiosk multi/IME | multi-app policy in scoped registry (concurrency cap + not-allowed denied counted, confirm-token refusal; nothing launched), IME language cycle/switch with RTL detection and outside-set refusal, OSK prediction lengths only, lockdown audit export hash-chained 0600 counts-only | real kiosk lockdown, live IME engine, OSK surface and physical exit gesture owed |
+
+Safety: scoped dirs only (absolute, no parent
+components, symlinks refused), fixed allowlists,
+caps/timeouts, network limited to the 127.0.0.1
+ephemeral fake IPP server and scoped Unix sockets,
+counts-only journal/agent forms, no credential/unlock/
+power/print/extension-execute verb or CLI op exists
+(asserted in tests). Card buttons run the legs (Query /
+D-Bus signal / Wayland DnD / WASM SIMD / IPP template /
+Session class / A11y links / Kiosk multi; chrome i18n
+en/es/fr/de/ar). Agent verbs `hostlegs8_state`
+(sensitive, counts/journal tails) and `hostlegs8_assess`
+(host-confirmation-only, plan/assess only). Catalog 859
+to 861 measured from the pin test. Remaining shell
+backlog: real-host proof of every leg in TESTING_BACKLOG
+(live session-bus signal delivery/subscription,
+compositor drag/subsurfaces/popup/input, CUPS/IPP job +
+subscription lifecycle, logind sessions/seats/inhibitor
+fds/user-switch/display-manager lock, AT-SPI registry/
+screen reader, kiosk lockdown + IME engine + OSK,
+extension runtime with cryptographic verification and
+fuller WASM proposals, indexer query/segments at
+real-home scale with live inotify wiring). No live
+enforcement beyond the scoped/fixture/loopback/
+fake-socket execution above is claimed.
+
 ## Closed 2026-12-19 (Shell host next4-depth legs, chief/shell-next34)
 
 Audit of base c725b533 (shell-next33 next3-depth legs

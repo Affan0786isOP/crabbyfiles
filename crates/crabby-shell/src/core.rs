@@ -1513,6 +1513,14 @@ pub const CHROME_KEYS: &[&str] = &[
     "inhibit_logind",
     "component_a11y",
     "policy_kiosk",
+    "query_index",
+    "signal_dbus",
+    "dnd_wayland",
+    "simd_wasm",
+    "template_ipp",
+    "class_logind",
+    "hyperlink_a11y",
+    "multi_kiosk",
     "add_tile",
     "remove_tile",
     "reset",
@@ -1691,6 +1699,14 @@ const EN: &[(&str, &str)] = &[
     ("inhibit_logind", "Inhibitors"),
     ("component_a11y", "A11y component"),
     ("policy_kiosk", "Kiosk policy"),
+    ("query_index", "Query"),
+    ("signal_dbus", "D-Bus signal"),
+    ("dnd_wayland", "Wayland DnD"),
+    ("simd_wasm", "WASM SIMD"),
+    ("template_ipp", "IPP template"),
+    ("class_logind", "Session class"),
+    ("hyperlink_a11y", "A11y links"),
+    ("multi_kiosk", "Kiosk multi"),
 ];
 
 const FR: &[(&str, &str)] = &[
@@ -1883,6 +1899,14 @@ const FR: &[(&str, &str)] = &[
     ("inhibit_logind", "Inhibiteurs"),
     ("component_a11y", "Composant accès"),
     ("policy_kiosk", "Politique kiosque"),
+    ("query_index", "Requête"),
+    ("signal_dbus", "D-Bus signal"),
+    ("dnd_wayland", "Wayland DnD"),
+    ("simd_wasm", "WASM SIMD"),
+    ("template_ipp", "IPP modèle"),
+    ("class_logind", "Classe session"),
+    ("hyperlink_a11y", "Liens accès"),
+    ("multi_kiosk", "Kiosque multi"),
 ];
 
 const ES: &[(&str, &str)] = &[
@@ -2072,6 +2096,14 @@ const ES: &[(&str, &str)] = &[
     ("inhibit_logind", "Inhibidores"),
     ("component_a11y", "Componente acceso"),
     ("policy_kiosk", "Política quiosco"),
+    ("query_index", "Consulta"),
+    ("signal_dbus", "D-Bus señal"),
+    ("dnd_wayland", "Wayland DnD"),
+    ("simd_wasm", "WASM SIMD"),
+    ("template_ipp", "IPP plantilla"),
+    ("class_logind", "Clase sesión"),
+    ("hyperlink_a11y", "Enlaces acceso"),
+    ("multi_kiosk", "Quiosco multi"),
 ];
 
 const DE: &[(&str, &str)] = &[
@@ -2262,6 +2294,14 @@ const DE: &[(&str, &str)] = &[
     ("inhibit_logind", "Inhibitoren"),
     ("component_a11y", "A11y-Komponente"),
     ("policy_kiosk", "Kiosk-Richtlinie"),
+    ("query_index", "Abfrage"),
+    ("signal_dbus", "D-Bus-Signal"),
+    ("dnd_wayland", "Wayland-DnD"),
+    ("simd_wasm", "WASM-SIMD"),
+    ("template_ipp", "IPP-Vorlage"),
+    ("class_logind", "Sitzungsklasse"),
+    ("hyperlink_a11y", "A11y-Links"),
+    ("multi_kiosk", "Kiosk-Multi"),
 ];
 
 const AR: &[(&str, &str)] = &[
@@ -2426,6 +2466,14 @@ const AR: &[(&str, &str)] = &[
     ("inhibit_logind", "المثبطات العميقة"),
     ("component_a11y", "مكون الوصول"),
     ("policy_kiosk", "سياسة الكشك"),
+    ("query_index", "استعلام"),
+    ("signal_dbus", "إشارة D-Bus"),
+    ("dnd_wayland", "سحب Wayland"),
+    ("simd_wasm", "WASM SIMD"),
+    ("template_ipp", "قالب IPP"),
+    ("class_logind", "فئة الجلسة"),
+    ("hyperlink_a11y", "روابط الوصول"),
+    ("multi_kiosk", "كشك متعدد"),
 ];
 
 // ---------- shell accessibility tree ----------

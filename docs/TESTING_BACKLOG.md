@@ -2522,6 +2522,72 @@ app, the testing still owed before the app can be called done.
       i18n, high-DPI; Windows/macOS/Linux real-host
       equivalents for every leg above. Previews and stored
       prefs here claim none of it.
+## Shell host next5-depth legs indexer-query/D-Bus-signal/Wayland-DnD/WASM-SIMD/IPP-template/logind-session/a11y-hyperlink/kiosk-multi (2026-12-19, chief/shell-next35)
+- [x] Offline scoped tests + CLI smoke + screenshots
+      (2026-12-19): shell lib filtered host_next 45 passed
+      (incl. 8 new shell_next35 tests: indexer phrase/
+      prefix/field/merge/watch + 0600; D-Bus signal encode/
+      Set refusal/nested variant/error mapping + fake-peer
+      roundtrip; Wayland drag/stacking/popup/repeat/axis +
+      fake-compositor roundtrip; WASM SIMD exact lane
+      results, tail-call, exceptions/atomics/GC/third-party
+      refusals, audit 0600; IPP template/negotiation/lease
+      + loopback typed-groups roundtrip; logind class/
+      runtime/redaction/schedule exact elapses; AT-SPI
+      hyperlink/value/focus/dedupe; kiosk multi-app/IME/
+      prediction/audit 0600 + agent assess8 plan-only with
+      execute-shaped ops refused); shell bin 36 passed;
+      crabby-agent shell 11 + catalog_pin 1 passed (catalog
+      pin measured 861 = 859 + 2 from the pin test failure
+      output left: 861, then updated and re-run green);
+      i18n parity 0 errors (40 pre-existing unused-key
+      warnings). Re-runs disclosed: catalog_pin first run
+      failed at the old 859 pin by design (measurement),
+      re-run 1/1 after the pin update; screenshot render
+      first attempt wrote nothing (tilde not expanded in
+      env assignment), re-run 24/24. CLI smoke in an
+      isolated HOME only: indexer query + query-counts,
+      dbus signal, wayland dnd, wasm simd, ipp template,
+      session class, a11y hyperlink, kiosk multi all exit 0
+      with executed rows; assess *-plan (8) exit 0, assess
+      ipp-print/poweroff exit 1, ipp print/kiosk exit/bogus
+      exit 2 usage; segment/audit/state/registry/journal
+      files 0600. What was really executed: everything
+      above inside isolated test HOME / explicitly scoped
+      state dirs, scoped fake-peer/fake-compositor Unix
+      sockets, and the 127.0.0.1 ephemeral fake IPP server;
+      what is modelled/fixture: see CORE_SUITE_GAPS
+      shell-next35 table (no session bus/compositor/CUPS/
+      AT-SPI service on this VM, no third-party code, no
+      power/print/compositor/session/kiosk execution).
+      24 screenshots (hostnext5 indexer-query/dbus-signal/
+      wayland-dnd/wasm-simd/ipp-template/logind-session/
+      a11y-hyperlink/kiosk-multi x Light/Dark/Glass, real
+      executor results from an isolated HOME via
+      CRABBY_HOSTEXEC_CARD) read visually (samples across
+      themes incl. Glass; opaque Glass, no overlap/tofu
+      beyond the card renderer's standard row/button
+      ellipsis); gallery header == refs == disk == 2556
+      (2541 ### headings, 15 pre-existing grouped entries
+      untouched, no missing/unindexed/duplicate refs).
+      Pre-existing warnings documented, not chased: unused
+      imports/dead code in earlier host modules and shell
+      settings, one bin warning.
+- [ ] Real-host proof owed (shell-next35 legs): indexer
+      query/segment merge over a real-home corpus with live
+      inotify wiring; live session-bus signal delivery/
+      subscription; real compositor wl_data_device drag,
+      subsurfaces, xdg_popup and input repeat/axis;
+      third-party WASM under sandbox enforcement with
+      cryptographic verification (full SIMD/exceptions/GC/
+      threads proposals unimplemented); real CUPS job
+      template/subscription lifecycle; real logind
+      sessions/seats/runtime dirs/inhibitor fds/user-switch/
+      display-manager lock; real AT-SPI registry/screen
+      reader; real kiosk lockdown + IME engine + OSK +
+      exit gesture. No live enforcement beyond scoped/
+      fixture/loopback/fake-socket execution is claimed.
+
 ## Shell host next4-depth legs indexer-persist/D-Bus-introspect/Wayland-surface/WASM-bulk/IPP-jobs/logind-inhibit/a11y-component/kiosk-policy (2026-12-19, chief/shell-next34)
 - [x] Offline scoped tests + CLI smoke + screenshots
       (2026-12-19): shell lib filtered host_next 37 passed
