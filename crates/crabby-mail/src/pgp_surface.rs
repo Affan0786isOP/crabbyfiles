@@ -1305,9 +1305,15 @@ impl VerifyCeremony {
                     None
                 } else if typed_clean.len() < start + 4 {
                     // Partial chunk: matches so far or not.
-                    Some(chunk.starts_with(&typed_clean[start..]))
+                    // Pasted text may be multibyte; never slice
+                    // at a non-boundary offset.
+                    Some(
+                        typed_clean
+                            .get(start..)
+                            .is_some_and(|rest| chunk.starts_with(rest)),
+                    )
                 } else {
-                    Some(&typed_clean[start..start + 4] == chunk.as_str())
+                    Some(typed_clean.get(start..start + 4) == Some(chunk.as_str()))
                 }
             })
             .collect()
@@ -1689,7 +1695,9 @@ fn percent_decode(value: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         let decoded = if bytes[i] == b'%' && i + 2 < bytes.len() {
-            u8::from_str_radix(&value[i + 1..i + 3], 16).ok()
+            value
+                .get(i + 1..i + 3)
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
         } else {
             None
         };
@@ -1934,7 +1942,10 @@ impl HarvestWatermark {
                     }
                     let bytes: Option<Vec<u8>> = (0..hex.len())
                         .step_by(2)
-                        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
+                        .map(|i| {
+                            hex.get(i..i + 2)
+                                .and_then(|h| u8::from_str_radix(h, 16).ok())
+                        })
                         .collect();
                     if let Some(id) = bytes.and_then(|b| String::from_utf8(b).ok()) {
                         if wm.entries.len() < MAX_HARVEST_WATERMARK {
@@ -2455,11 +2466,20 @@ pub fn parse_key_https_url(url: &str) -> Result<(String, u16, String), String> {
         ),
         None => (authority.to_string(), 443),
     };
-    if host.is_empty()
-        || !host.contains('.')
-        || host
-            .chars()
-            .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '.')))
+    // DNS label rules, not just a character whitelist: "..",
+    // "-x.example", "x-.example", and over-long labels are
+    // not hosts a key lookup should ever dial. One trailing
+    // dot (FQDN root) is legitimate and kept.
+    let labels: Vec<&str> = host.strip_suffix('.').unwrap_or(&host).split('.').collect();
+    if host.len() > 253
+        || labels.len() < 2
+        || labels.iter().any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
     {
         return Err(format!("{host:?} is not a valid key lookup host"));
     }
