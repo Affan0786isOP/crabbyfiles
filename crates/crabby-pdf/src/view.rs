@@ -19,7 +19,12 @@ impl ZoomMode {
             ZoomMode::FitPage => "fit-page".into(),
             ZoomMode::FitWidth => "fit-width".into(),
             ZoomMode::ActualSize => "actual".into(),
-            ZoomMode::Custom(s) => format!("custom:{s}"),
+            // An invalid custom scale (non-finite/non-positive,
+            // reachable via the public variant) encodes as
+            // actual size, which decode accepts, instead of a
+            // string decode would reject and silently drop.
+            ZoomMode::Custom(s) if s.is_finite() && *s > 0.0 => format!("custom:{s}"),
+            ZoomMode::Custom(_) => "actual".into(),
         }
     }
     pub fn decode(s: &str) -> Option<ZoomMode> {
@@ -39,7 +44,10 @@ impl ZoomMode {
             ZoomMode::FitPage => "Fit page".into(),
             ZoomMode::FitWidth => "Fit width".into(),
             ZoomMode::ActualSize => "100%".into(),
-            ZoomMode::Custom(s) => format!("{}%", (s * 100.0).round() as i32),
+            ZoomMode::Custom(s) if s.is_finite() && *s > 0.0 => {
+                format!("{}%", (s * 100.0).round() as i32)
+            }
+            ZoomMode::Custom(_) => "100%".into(),
         }
     }
 }
@@ -130,16 +138,28 @@ impl ViewState {
         Some(self.goto((n - 1) as usize))
     }
 
+    /// View rotation is a right angle; a planted/restored
+    /// non-right-angle value normalises to 0 rather than
+    /// rotating geometry by a lie.
+    pub fn normalized_rotation(&self) -> u16 {
+        let r = self.rotation % 360;
+        if r % 90 == 0 {
+            r
+        } else {
+            0
+        }
+    }
+
     pub fn rotate_clockwise(&mut self) {
-        self.rotation = (self.rotation + 90) % 360;
+        self.rotation = (self.normalized_rotation() + 90) % 360;
     }
     pub fn rotate_counter_clockwise(&mut self) {
-        self.rotation = (self.rotation + 270) % 360;
+        self.rotation = (self.normalized_rotation() + 270) % 360;
     }
 
     /// Page size with view rotation applied.
     pub fn rotated_size(&self, page_w: f32, page_h: f32) -> (f32, f32) {
-        if self.rotation % 180 == 0 {
+        if self.normalized_rotation() % 180 == 0 {
             (page_w, page_h)
         } else {
             (page_h, page_w)
@@ -158,7 +178,17 @@ impl ViewState {
         padding: f32,
     ) -> f32 {
         let (pw, ph) = self.rotated_size(page_w, page_h);
-        if pw <= 0.0 || ph <= 0.0 {
+        // Non-finite geometry (hostile page box / viewport)
+        // must not poison the scale with NaN: `pw <= 0.0` is
+        // false for NaN, and NaN survives `clamp`.
+        if !pw.is_finite()
+            || !ph.is_finite()
+            || pw <= 0.0
+            || ph <= 0.0
+            || !viewport_w.is_finite()
+            || !viewport_h.is_finite()
+            || !padding.is_finite()
+        {
             return 1.0;
         }
         let avail_w = (viewport_w - padding).max(10.0);
@@ -167,13 +197,25 @@ impl ViewState {
             ZoomMode::FitPage => (avail_w / pw).min(avail_h / ph),
             ZoomMode::FitWidth => avail_w / pw,
             ZoomMode::ActualSize => 1.0,
-            ZoomMode::Custom(s) => s,
+            ZoomMode::Custom(s) if s.is_finite() && s > 0.0 => s,
+            ZoomMode::Custom(_) => 1.0,
         };
-        scale.clamp(MIN_SCALE, MAX_SCALE)
+        if scale.is_finite() {
+            scale.clamp(MIN_SCALE, MAX_SCALE)
+        } else {
+            1.0
+        }
     }
 
     /// Zoom in one ladder step from the current effective scale.
     pub fn zoom_in(&mut self, current_scale: f32) {
+        // A non-finite current scale steps from 100%, not
+        // to the ladder extreme every comparison misses.
+        let current_scale = if current_scale.is_finite() && current_scale > 0.0 {
+            current_scale
+        } else {
+            1.0
+        };
         let next = LADDER
             .iter()
             .copied()
@@ -183,6 +225,11 @@ impl ViewState {
     }
 
     pub fn zoom_out(&mut self, current_scale: f32) {
+        let current_scale = if current_scale.is_finite() && current_scale > 0.0 {
+            current_scale
+        } else {
+            1.0
+        };
         let next = LADDER
             .iter()
             .copied()
@@ -207,8 +254,26 @@ impl ViewState {
         content_w: f32,
         content_h: f32,
     ) {
-        self.scroll_x = self.scroll_x.clamp(0.0, (content_w - viewport_w).max(0.0));
-        self.scroll_y = self.scroll_y.clamp(0.0, (content_h - viewport_h).max(0.0));
+        // NaN scroll/geometry sanitises to 0; NaN would
+        // otherwise survive `clamp` and poison rendering.
+        let range = |content: f32, viewport: f32| {
+            let r = content - viewport;
+            if r.is_finite() {
+                r.max(0.0)
+            } else {
+                0.0
+            }
+        };
+        self.scroll_x = if self.scroll_x.is_finite() {
+            self.scroll_x.clamp(0.0, range(content_w, viewport_w))
+        } else {
+            0.0
+        };
+        self.scroll_y = if self.scroll_y.is_finite() {
+            self.scroll_y.clamp(0.0, range(content_h, viewport_h))
+        } else {
+            0.0
+        };
     }
 
     /// "Page 2 of 12" status text.
@@ -273,6 +338,52 @@ mod tests {
         assert_eq!(v.rotated_size(612.0, 792.0), (792.0, 612.0));
         v.rotate_counter_clockwise();
         assert_eq!(v.rotation, 0);
+    }
+
+    #[test]
+    fn proof4_non_finite_view_inputs_never_poison_state() {
+        let mut v = ViewState::new(1);
+        // NaN/inf geometry falls back to a finite scale.
+        for scale in [
+            v.effective_scale(f32::NAN, 600.0, 612.0, 792.0, 40.0),
+            v.effective_scale(800.0, 600.0, f32::NAN, 792.0, 40.0),
+            v.effective_scale(800.0, f32::INFINITY, 612.0, 792.0, 40.0),
+            v.effective_scale(800.0, 600.0, 612.0, 792.0, f32::NAN),
+        ] {
+            assert!(scale.is_finite() && scale > 0.0, "{scale}");
+        }
+        v.zoom = ZoomMode::Custom(f32::NAN);
+        assert!(v
+            .effective_scale(800.0, 600.0, 612.0, 792.0, 40.0)
+            .is_finite());
+        assert_eq!(v.zoom.label(), "100%");
+        // Encoding an invalid custom zoom round-trips to a
+        // usable mode instead of a string decode rejects.
+        assert_eq!(
+            ZoomMode::decode(&v.zoom.encode()),
+            Some(ZoomMode::ActualSize)
+        );
+        // Ladder steps from a non-finite current scale step
+        // from 100%, not to the ladder extremes.
+        v.zoom_in(f32::NAN);
+        assert_eq!(v.zoom, ZoomMode::Custom(1.25));
+        v.zoom_out(f32::INFINITY);
+        assert_eq!(v.zoom, ZoomMode::Custom(0.75));
+        // Scroll clamping sanitises non-finite state.
+        v.scroll_x = f32::NAN;
+        v.scroll_y = f32::INFINITY;
+        v.clamp_scroll(800.0, 600.0, 1000.0, 500.0);
+        assert_eq!((v.scroll_x, v.scroll_y), (0.0, 0.0));
+        v.scroll_x = 50.0;
+        v.clamp_scroll(f32::NAN, 600.0, f32::NAN, 500.0);
+        assert!(v.scroll_x.is_finite());
+        // A planted non-right-angle rotation is not a view
+        // rotation: size stays unrotated, stepping lands on
+        // a right angle.
+        v.rotation = 45;
+        assert_eq!(v.rotated_size(612.0, 792.0), (612.0, 792.0));
+        v.rotate_clockwise();
+        assert_eq!(v.rotation % 90, 0);
     }
 
     #[test]

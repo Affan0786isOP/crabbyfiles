@@ -30,6 +30,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use crate::transport_security::HstsStore;
 use crate::public_suffix::{is_public_suffix, site_of_host};
 use crate::url::{parse_absolute, ParsedUrl};
 
@@ -1302,8 +1303,13 @@ fn decode_entry(data: &[u8]) -> Option<CacheEntry> {
 pub struct NetState {
     pub cookies: CookieJar,
     pub cache: HttpCache,
+    /// Known-host HSTS policies (see
+    /// [`crate::transport_security`]); persisted as
+    /// `hsts.txt` beside `cookies.txt` when opened on disk.
+    pub hsts: HstsStore,
     pub block_third_party_cookies: bool,
     cookie_file: Option<PathBuf>,
+    hsts_file: Option<PathBuf>,
 }
 
 impl NetState {
@@ -1326,11 +1332,17 @@ impl NetState {
             .unwrap_or_default();
         let mut cache = HttpCache::default();
         cache.open_disk(&canon.join("cache"))?;
+        let hsts_file = canon.join("hsts.txt");
+        let hsts = std::fs::read_to_string(&hsts_file)
+            .map(|text| HstsStore::deserialize(&text, now_unix()))
+            .unwrap_or_default();
         Ok(NetState {
             cookies,
             cache,
+            hsts,
             block_third_party_cookies: true,
             cookie_file: Some(cookie_file),
+            hsts_file: Some(hsts_file),
         })
     }
 
@@ -1341,6 +1353,19 @@ impl NetState {
             if let Some(parent) = path.parent() {
                 let tmp = parent.join(format!(".cookies.tmp{}", std::process::id()));
                 if std::fs::write(&tmp, self.cookies.serialize(now_unix())).is_ok() {
+                    let _ = std::fs::rename(&tmp, path);
+                }
+            }
+        }
+    }
+
+    /// Persist HSTS pins if a file is attached (same
+    /// write-temp-then-rename discipline as cookies).
+    pub fn save_hsts(&self) {
+        if let Some(path) = &self.hsts_file {
+            if let Some(parent) = path.parent() {
+                let tmp = parent.join(format!(".hsts.tmp{}", std::process::id()));
+                if std::fs::write(&tmp, self.hsts.serialize(now_unix())).is_ok() {
                     let _ = std::fs::rename(&tmp, path);
                 }
             }

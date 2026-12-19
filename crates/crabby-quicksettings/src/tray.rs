@@ -16,10 +16,14 @@
 //! - Legacy XEmbed tray icons are explicitly out of scope.
 //!
 //! This crate ships the registry model + overflow/attention
-//! logic and the GUI preview. The D-Bus watcher/host transport
-//! is the integration step for crabby-shell (it already has a
-//! dbus client in the platform crate); nothing here pretends a
-//! live bus connection exists.
+//! logic, the GUI, and the D-Bus watcher/host transport
+//! (`tray_dbus`, over the platform crate's D-Bus client): in
+//! live mode it owns the watcher name when free (serving
+//! Register calls itself) or registers as a host with the
+//! existing watcher, fetches item properties and dbusmenu
+//! layouts, and sends Activate/ContextMenu/Scroll/menu clicks
+//! for real. Demo mode uses the labelled demo registry and
+//! never touches the bus.
 
 pub const WATCHER_SERVICE: &str = "org.kde.StatusNotifierWatcher";
 pub const WATCHER_PATH: &str = "/StatusNotifierWatcher";
@@ -129,12 +133,41 @@ pub struct TrayItem {
     /// transport concern, not modelled here.
     pub icon_name: String,
     pub tooltip: String,
+    /// dbusmenu object path (SNI `Menu` property); empty when
+    /// the item exposes no menu.
+    pub menu_path: String,
+    /// Flattened dbusmenu entries (submenu children indented
+    /// in `label`), fetched by the transport.
+    pub menu_entries: Vec<TrayMenuEntry>,
+    /// Labels only, kept in sync with `menu_entries` for
+    /// display/search consumers.
     pub menu_items: Vec<String>,
     /// User-pinned to the bar: pinned items are never pushed
     /// into overflow (same guarantee as NeedsAttention).
     pub pinned: bool,
     /// Registration order (stable tie-breaker).
     pub seq: u64,
+}
+
+/// One dbusmenu entry. `id` is the com.canonical.dbusmenu
+/// item id sent back with the `clicked` event; separators and
+/// disabled/invisible entries are kept (labelled) so the menu
+/// shape stays honest, but only enabled visible non-separator
+/// entries are clickable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrayMenuEntry {
+    pub id: i32,
+    pub label: String,
+    pub enabled: bool,
+    pub visible: bool,
+    pub separator: bool,
+    pub depth: u8,
+}
+
+impl TrayMenuEntry {
+    pub fn clickable(&self) -> bool {
+        self.enabled && self.visible && !self.separator
+    }
 }
 
 /// Caps applied to app-supplied strings at registration, so a
@@ -217,6 +250,35 @@ impl TrayItem {
         }
         self.icon_name = sanitize_text(&self.icon_name, MAX_ID_CHARS);
         self.tooltip = sanitize_text(&self.tooltip, MAX_TOOLTIP_CHARS);
+        if !self.menu_path.is_empty() {
+            self.menu_path = validate_identity(&self.menu_path, "menu path")?;
+            if !self.menu_path.starts_with('/') {
+                return Err("tray item menu path is not an object path".into());
+            }
+        }
+        self.menu_entries = self
+            .menu_entries
+            .iter()
+            .take(MAX_MENU_ITEMS * 4)
+            .map(|e| TrayMenuEntry {
+                id: e.id,
+                label: sanitize_text(&e.label, MAX_MENU_ITEM_CHARS),
+                enabled: e.enabled,
+                visible: e.visible,
+                separator: e.separator,
+                depth: e.depth.min(8),
+            })
+            .filter(|e| e.separator || !e.label.is_empty())
+            .take(MAX_MENU_ITEMS)
+            .collect();
+        if !self.menu_entries.is_empty() {
+            self.menu_items = self
+                .menu_entries
+                .iter()
+                .filter(|e| e.visible && !e.separator)
+                .map(|e| e.label.clone())
+                .collect();
+        }
         self.menu_items = self
             .menu_items
             .iter()
@@ -500,6 +562,19 @@ pub fn demo_registry() -> TrayRegistry {
         status,
         icon_name: icon.into(),
         tooltip: tip.into(),
+        menu_path: "/MenuBar".into(),
+        menu_entries: menu
+            .iter()
+            .enumerate()
+            .map(|(i, s)| TrayMenuEntry {
+                id: i as i32 + 1,
+                label: s.to_string(),
+                enabled: true,
+                visible: true,
+                separator: false,
+                depth: 0,
+            })
+            .collect(),
         menu_items: menu.iter().map(|s| s.to_string()).collect(),
         pinned: false,
         seq: 0,
@@ -594,6 +669,8 @@ mod tests {
             status,
             icon_name: "app".into(),
             tooltip: String::new(),
+            menu_path: String::new(),
+            menu_entries: vec![],
             menu_items: vec![],
             pinned: false,
             seq: 0,

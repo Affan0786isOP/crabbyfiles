@@ -245,6 +245,11 @@ fn decode_apng(data: &[u8]) -> Option<Animation> {
     // (as opposed to the default-image first frame, fed by IDAT).
     let mut fdat_open = false;
     let mut default_is_first_frame = false;
+    let mut seen_iend = false;
+    // Header chunks are copied into every rebuilt frame PNG:
+    // an unbounded pile of tiny pre-IDAT chunks times the
+    // frame count is quadratic copy work from a small file.
+    let mut header_bytes = 0usize;
 
     while pos + 8 <= data.len() {
         let len = u32::from_be_bytes(data[pos..pos + 4].try_into().ok()?) as usize;
@@ -273,8 +278,12 @@ fn decode_apng(data: &[u8]) -> Option<Animation> {
                 ihdr = Some(chunk);
             }
             b"acTL" => {
-                // Must precede IDAT and appear once.
-                if seen_actl || seen_idat || len != 8 {
+                // Must follow IHDR, precede IDAT, appear once.
+                // (Before IHDR the canvas is still 0x0, so the
+                // composited-pixel cap below would pass any
+                // frame count and the later canvas allocation
+                // would be attacker-sized.)
+                if ihdr.is_none() || seen_actl || seen_idat || len != 8 {
                     return None;
                 }
                 seen_actl = true;
@@ -352,9 +361,16 @@ fn decode_apng(data: &[u8]) -> Option<Animation> {
                 next_seq += 1;
                 specs.last_mut()?.data.extend_from_slice(&chunk[4..]);
             }
-            b"IEND" => break,
+            b"IEND" => {
+                seen_iend = true;
+                break;
+            }
             _ => {
                 if !seen_idat {
+                    header_bytes += end - pos;
+                    if header_bytes > 1024 * 1024 || header_chunks.len() >= 256 {
+                        return None;
+                    }
                     header_chunks.push(&data[pos..end]);
                 }
             }
@@ -362,7 +378,15 @@ fn decode_apng(data: &[u8]) -> Option<Animation> {
         pos = end;
     }
     let ihdr = ihdr?;
-    if !seen_actl || specs.len() < 2 || specs.len() as u32 != num_frames {
+    // A missing IEND means the file was truncated mid-stream;
+    // playing it as a complete animation is false-ready.
+    if !seen_iend || !seen_actl || specs.len() < 2 || specs.len() as u32 != num_frames {
+        return None;
+    }
+    // Re-check the composited budget against the final canvas
+    // before allocating it, whatever order chunks arrived in.
+    let canvas_pixels = canvas.0 as u64 * canvas.1 as u64;
+    if canvas_pixels.checked_mul(specs.len() as u64)? > APNG_MAX_COMPOSITED_PIXELS {
         return None;
     }
     if specs.iter().any(|f| f.data.is_empty()) {
@@ -514,7 +538,15 @@ impl Player {
     }
 
     pub fn current_image(&self) -> &Image {
-        &self.anim.frames[self.frame].image
+        // Animation/Player fields are pub: an empty frame list
+        // or an out-of-range frame index (set by a caller)
+        // must not panic the chrome. Fall back to a 1x1
+        // transparent placeholder for the empty case.
+        if self.anim.frames.is_empty() {
+            static PLACEHOLDER: std::sync::OnceLock<Image> = std::sync::OnceLock::new();
+            return PLACEHOLDER.get_or_init(|| Image::new(1, 1, vec![0]));
+        }
+        &self.anim.frames[self.frame.min(self.anim.frames.len() - 1)].image
     }
 
     pub fn toggle_play(&mut self) {
@@ -544,7 +576,9 @@ impl Player {
         self.playing = false;
         self.finished = false;
         self.carry_ms = 0;
-        self.frame = (self.frame as i32 + delta).rem_euclid(n as i32) as usize;
+        // i64 math: frame/n as i32 truncates for huge values.
+        let cur = self.frame.min(n - 1) as i64;
+        self.frame = (cur + delta as i64).rem_euclid(n as i64) as usize;
         self.frame
     }
 
@@ -553,12 +587,15 @@ impl Player {
     /// Large elapsed values skip whole passes arithmetically
     /// instead of iterating frame by frame.
     pub fn advance(&mut self, elapsed_ms: u64) -> bool {
+        if !self.anim.frames.is_empty() {
+            self.frame = self.frame.min(self.anim.frames.len() - 1);
+        }
         if !self.playing || self.finished || self.anim.frames.len() < 2 {
             return false;
         }
         let before = (self.frame, self.finished, self.passes_done);
         let pass_ms = self.anim.pass_duration_ms().max(1);
-        let mut budget = self.carry_ms + elapsed_ms;
+        let mut budget = self.carry_ms.saturating_add(elapsed_ms);
         // Skip whole passes when looping forever or when enough
         // passes remain; never skip past a finite end.
         if budget >= pass_ms {
@@ -573,7 +610,11 @@ impl Player {
                 }
             };
             if skip > 0 {
-                self.passes_done = self.passes_done.saturating_add(skip as u32);
+                // skip can exceed u32 for absurd elapsed values;
+                // saturate instead of truncating the cast.
+                self.passes_done = self
+                    .passes_done
+                    .saturating_add(skip.min(u32::MAX as u64) as u32);
                 budget -= skip * pass_ms;
             }
         }
@@ -587,7 +628,7 @@ impl Player {
                 self.frame += 1;
             } else {
                 // End of a pass.
-                self.passes_done += 1;
+                self.passes_done = self.passes_done.saturating_add(1);
                 if let Some(total) = self.anim.loop_count {
                     if self.passes_done >= total {
                         self.finished = true;
@@ -926,5 +967,68 @@ mod tests {
         assert_eq!(player.step_frame(-1), 0);
         assert_eq!(player.step_frame(-1), 2, "wraps backward");
         assert_eq!(player.step_frame(1), 0, "wraps forward");
+    }
+}
+
+#[cfg(test)]
+mod chunk4_tests {
+    use super::*;
+
+    #[test]
+    fn apng_actl_before_ihdr_cannot_bypass_pixel_cap() {
+        // acTL first (canvas still 0x0), then a huge IHDR:
+        // the composited-pixel cap must still refuse this
+        // instead of allocating an attacker-sized canvas.
+        let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        let mut actl = Vec::new();
+        actl.extend_from_slice(&2u32.to_be_bytes());
+        actl.extend_from_slice(&0u32.to_be_bytes());
+        push_png_chunk(&mut png, b"acTL", &actl);
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&100_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&100_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        push_png_chunk(&mut png, b"IHDR", &ihdr);
+        push_png_chunk(&mut png, b"IEND", &[]);
+        assert!(decode_animation(&png).is_none());
+    }
+
+    #[test]
+    fn apng_without_iend_is_not_complete() {
+        let apng = crate::hostile::seed_apng();
+        assert!(decode_animation(&apng).is_some());
+        let truncated = &apng[..apng.len() - 12];
+        assert!(decode_animation(truncated).is_none());
+    }
+
+    #[test]
+    fn player_tolerates_empty_and_out_of_range_state() {
+        let empty = Animation {
+            kind: AnimKind::Gif,
+            width: 0,
+            height: 0,
+            frames: Vec::new(),
+            loop_count: None,
+        };
+        let mut player = Player::new(empty);
+        assert_eq!(player.current_image().width, 1, "placeholder, no panic");
+        assert!(!player.advance(u64::MAX));
+        assert_eq!(player.step_frame(1), 0);
+
+        let frames = vec![AnimFrame {
+            image: Image::new(1, 1, vec![0xff00_0000]),
+            delay_ms: 100,
+        }];
+        let mut player = Player::new(Animation {
+            kind: AnimKind::Gif,
+            width: 1,
+            height: 1,
+            frames,
+            loop_count: None,
+        });
+        player.frame = 999;
+        let _ = player.current_image();
+        player.advance(u64::MAX);
+        assert!(player.frame < 1);
     }
 }

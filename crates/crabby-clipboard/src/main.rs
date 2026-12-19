@@ -38,6 +38,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use chrome::{Btn, Hits, Pal, Text, CRAB};
+use crabby_clipboard::agent::{inventory_census_history, InventoryKind};
 use crabby_clipboard::exchange::{export_history, import_into, ExportFormat, MAX_IMPORT_BYTES};
 use crabby_clipboard::i18n::{self, t, tf, Locale};
 use crabby_clipboard::model::{
@@ -2504,6 +2505,7 @@ struct Args {
     export: Option<ExportFormat>,
     import: Option<PathBuf>,
     import_format: Option<ExportFormat>,
+    census: Option<InventoryKind>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -2517,6 +2519,7 @@ fn parse_args() -> Result<Args, String> {
         export: None,
         import: None,
         import_format: None,
+        census: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -2568,6 +2571,25 @@ fn parse_args() -> Result<Args, String> {
                         .ok_or_else(|| format!("unknown import format {v:?} (json|csv|text)"))?,
                 );
             }
+            "--census" => {
+                let v = value(&mut it, "--census")?;
+                a.census = Some(InventoryKind::from_token(&v).ok_or_else(|| {
+                    format!(
+                        "unknown census kind {v:?} (one of: {})",
+                        InventoryKind::ALL
+                            .iter()
+                            .map(|kind| kind.token())
+                            .collect::<Vec<_>>()
+                            .join("|")
+                    )
+                })?);
+                if a.census == Some(InventoryKind::Schema) {
+                    return Err(
+                        "--census schema needs a schema text; use the agent inventory_schema_census verb"
+                            .into(),
+                    );
+                }
+            }
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
     }
@@ -2583,6 +2605,7 @@ Usage: crabby-clipboard [--theme light|dark|glass] [--demo]
        crabby-clipboard --store PATH --export json|csv|text
        crabby-clipboard --store PATH --import FILE
                         [--import-format json|csv|text]
+       crabby-clipboard --store PATH --census KIND
 
   --theme <name>   Start in Light, Dark or Glass (default: light;
                    env CRABBY_CLIPBOARD_THEME works too)
@@ -2601,6 +2624,19 @@ Usage: crabby-clipboard [--theme light|dark|glass] [--demo]
                    history, save, and exit; format is
                    sniffed unless --import-format is given;
                    sensitive-looking entries are refused
+  --census <kind>  Print a content-free Leap-17..23
+                   inventory census over the --store
+                   history (or --demo data) and exit;
+                   sensitive entries are excluded and
+                   never counted. Kinds: numeric,
+                   identifier, network, geo, env, sql,
+                   patch, http, json-schema, path, css,
+                   regex, manifest, ngram, fence,
+                   shortcut, git-log, docker, semver,
+                   spdx, svg, bib, qr, systemd, crontab,
+                   csv, email, ini, make, zone, graphql,
+                   proto, prom, openapi, k8s, tf, nginx,
+                   pgn, subtitle
   --locale <tag>   UI chrome language en/fr/de/es (regional
                    tags ok; unsupported exits 2; env
                    CRABBY_CLIPBOARD_LOCALE / CRABBY_LOCALE /
@@ -2752,10 +2788,39 @@ fn run_exchange(args: &Args) -> Result<String, String> {
     if args.export.is_some() && args.import.is_some() {
         return Err("--export and --import cannot be combined".into());
     }
+    if args.census.is_some() && (args.export.is_some() || args.import.is_some()) {
+        return Err("--census cannot be combined with --export/--import".into());
+    }
     let store = args
         .store
         .clone()
         .or_else(|| std::env::var_os("CRABBY_CLIPBOARD_STORE").map(PathBuf::from));
+    if let Some(kind) = args.census {
+        let history = if args.demo {
+            demo_history(DEMO_NOW_UNIX)
+        } else {
+            let Some(path) = &store else {
+                return Err("--census needs --store PATH (or --demo)".into());
+            };
+            match load_history_for_session(path) {
+                SessionLoad::Loaded(report) => report.history,
+                SessionLoad::Fresh => History::default(),
+                SessionLoad::Unreadable(e) => {
+                    return Err(format!(
+                        "history store {} could not be read ({e}); no census run",
+                        path.display()
+                    ))
+                }
+            }
+        };
+        // Census dispatch excludes sensitive entries before
+        // scanning and never counts them; output is counts
+        // and entry ids only.
+        let census = inventory_census_history(&history, kind, 50)?;
+        let mut text = census.summary_lines().join("\n");
+        text.push('\n');
+        return Ok(text);
+    }
     if let Some(format) = args.export {
         let history = if args.demo {
             demo_history(DEMO_NOW_UNIX)
@@ -2861,7 +2926,7 @@ fn main() {
         print!("{HELP}");
         return;
     }
-    if args.export.is_some() || args.import.is_some() {
+    if args.export.is_some() || args.import.is_some() || args.census.is_some() {
         match run_exchange(&args) {
             Ok(output) => print!("{output}"),
             Err(e) => {
@@ -3650,6 +3715,7 @@ mod gui_wiring_tests {
             export,
             import,
             import_format,
+            census: None,
         };
         // Export: secret never reaches stdout.
         let exported = run_exchange(&args(Some(ExportFormat::Json), None, None)).unwrap();
@@ -3678,6 +3744,16 @@ mod gui_wiring_tests {
         demo_args.demo = true;
         assert!(run_exchange(&demo_args).is_err());
         assert!(run_exchange(&args(None, Some(dir.join("nope.json")), None)).is_err());
+        // Census: content-free, sensitive entry never counted.
+        let mut census_args = args(None, None, None);
+        census_args.census = Some(InventoryKind::Numeric);
+        let census = run_exchange(&census_args).unwrap();
+        assert!(census.contains("numeric:"), "{census}");
+        assert!(!census.contains("ghp_"), "{census}");
+        assert!(!census.contains("export me"), "{census}");
+        let mut combined = args(Some(ExportFormat::Json), None, None);
+        combined.census = Some(InventoryKind::Sql);
+        assert!(run_exchange(&combined).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

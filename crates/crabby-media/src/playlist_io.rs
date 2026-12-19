@@ -413,16 +413,32 @@ pub struct ImportReport {
     pub missing_paths: Vec<PathBuf>,
     /// Remote locations, preserved by name, never fetched.
     pub remote_locations: Vec<String>,
+    /// The parse hit a cap: entries are a prefix, not the
+    /// complete playlist (carried from the parsed model so
+    /// summaries cannot present a partial import as whole).
+    pub truncated: bool,
+    /// Malformed/overlong lines skipped while parsing.
+    pub skipped_lines: usize,
 }
 
 impl ImportReport {
     pub fn summary(&self) -> String {
-        format!(
+        let mut out = format!(
             "{} tracks matched, {} missing, {} remote (not fetched)",
             self.track_ids.len(),
             self.missing_paths.len(),
             self.remote_locations.len()
-        )
+        );
+        if self.skipped_lines > 0 {
+            out.push_str(&format!(
+                "; {} malformed/overlong line(s) skipped",
+                self.skipped_lines
+            ));
+        }
+        if self.truncated {
+            out.push_str("; playlist truncated at cap (incomplete)");
+        }
+        out
     }
 }
 
@@ -435,7 +451,11 @@ pub fn resolve_import(parsed: &ParsedPlaylist, base_dir: &Path, library: &Librar
     for track in library.tracks() {
         by_path.insert(normalize_path(&track.path), track.id);
     }
-    let mut report = ImportReport::default();
+    let mut report = ImportReport {
+        truncated: parsed.truncated,
+        skipped_lines: parsed.skipped_lines,
+        ..Default::default()
+    };
     for entry in &parsed.entries {
         match entry.local_path(base_dir) {
             None => report.remote_locations.push(entry.location.clone()),
@@ -924,6 +944,34 @@ mod tests {
         let parsed = parse_pls(&pls.text);
         assert_eq!(parsed.entries.len(), 2);
         assert_eq!(parsed.entries[0].location, "/music/rock/a.mp3");
+    }
+
+    #[test]
+    fn proof4_import_summary_names_truncation_and_skipped() {
+        let (lib, _ids) = library_with(&["/music/a.mp3"]);
+        let long = "x".repeat(MAX_ENTRY_CHARS + 1);
+        let parsed = parse_m3u(&format!("#EXTM3U\na.mp3\n{long}\n"));
+        assert_eq!(parsed.skipped_lines, 1);
+        let report = resolve_import(&parsed, Path::new("/music"), &lib);
+        assert_eq!(report.skipped_lines, 1);
+        assert!(!report.truncated);
+        let summary = report.summary();
+        assert!(summary.contains("1 malformed"), "{summary}");
+        // A truncated parse must not summarise as complete.
+        let mut parsed = parse_m3u("#EXTM3U\na.mp3\n");
+        parsed.truncated = true;
+        let report = resolve_import(&parsed, Path::new("/music"), &lib);
+        assert!(report.truncated);
+        assert!(
+            report.summary().contains("truncated"),
+            "{}",
+            report.summary()
+        );
+        // Clean import: no truncation/skipped noise.
+        let parsed = parse_m3u("#EXTM3U\na.mp3\n");
+        let report = resolve_import(&parsed, Path::new("/music"), &lib);
+        assert!(!report.summary().contains("truncated"));
+        assert!(!report.summary().contains("malformed"));
     }
 
     #[test]

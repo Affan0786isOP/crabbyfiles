@@ -756,6 +756,117 @@ pub fn numeric_summary_lines(report: &NumericReport) -> Vec<String> {
     ]
 }
 
+/// Short human summary lines for an identifier report.
+/// Counts and kinds only: identifier values (even masked
+/// ones) never appear in a summary line.
+pub fn identifier_summary_lines(report: &IdentifierReport) -> Vec<String> {
+    if report.total_found == 0 {
+        return vec!["no identifiers found".to_string()];
+    }
+    let kinds = report
+        .by_kind
+        .iter()
+        .map(|(kind, count)| format!("{} x{count}", kind.label()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    vec![
+        format!(
+            "{} identifier(s), {} distinct, {} invalid checksum",
+            report.total_found, report.unique, report.invalid_checksum
+        ),
+        format!("kinds: {kinds}"),
+    ]
+}
+
+/// Short human summary lines for a network report. Counts
+/// and scopes only; masked addresses stay in the typed
+/// report, not in summary text.
+pub fn network_summary_lines(report: &NetworkReport) -> Vec<String> {
+    if report.total_found == 0 {
+        return vec!["no network addresses found".to_string()];
+    }
+    vec![format!(
+        "{} address(es), {} distinct, {} local-scope, {} invalid candidate(s)",
+        report.total_found, report.unique, report.local_count, report.invalid_candidates
+    )]
+}
+
+/// Short human summary lines for a geo report. Aggregate
+/// shape only: no coordinates, not even rounded ones.
+pub fn geo_summary_lines(report: &GeoReport) -> Vec<String> {
+    if report.total_points == 0 {
+        return vec!["no coordinates found".to_string()];
+    }
+    vec![
+        format!(
+            "{} point(s): {} northern, {} southern, {} eastern, {} western",
+            report.total_points, report.northern, report.southern, report.eastern, report.western
+        ),
+        format!(
+            "path {:.1} km, span {:.1} km{}",
+            report.path_length_km,
+            report.span_km,
+            if report.crosses_antimeridian {
+                ", crosses antimeridian"
+            } else {
+                ""
+            }
+        ),
+    ]
+}
+
+/// Short human summary lines for an env lint report.
+/// Counts and issue kinds only: key names never appear.
+pub fn env_summary_lines(report: &EnvReport) -> Vec<String> {
+    if report.assignments == 0 {
+        return vec!["no env assignments found".to_string()];
+    }
+    let mut lines = vec![format!(
+        "{} assignment(s) over {} line(s), {} duplicate key(s), {} malformed line(s)",
+        report.assignments,
+        report.lines,
+        report.duplicate_keys.len(),
+        report.malformed_lines
+    )];
+    if !report.issue_counts.is_empty() {
+        let issues = report
+            .issue_counts
+            .iter()
+            .map(|(kind, count)| format!("{} x{count}", kind.label()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!("issues: {issues}"));
+    }
+    lines
+}
+
+/// Short human summary lines for a SQL report. Counts and
+/// statement kinds only: table names never appear.
+pub fn sql_summary_lines(report: &SqlReport) -> Vec<String> {
+    if report.total_statements == 0 {
+        return vec!["no SQL statements found".to_string()];
+    }
+    let mut kinds: Vec<(SqlStatementKind, usize)> = Vec::new();
+    for statement in &report.statements {
+        match kinds.iter_mut().find(|(kind, _)| *kind == statement.kind) {
+            Some((_, count)) => *count += 1,
+            None => kinds.push((statement.kind, 1)),
+        }
+    }
+    let kinds = kinds
+        .iter()
+        .map(|(kind, count)| format!("{} x{count}", kind.label()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    vec![
+        format!(
+            "{} statement(s), {} destructive-shaped",
+            report.total_statements, report.destructive_statements
+        ),
+        format!("kinds: {kinds}"),
+    ]
+}
+
 // =====================================================================
 // 2. Identifier inventory with checksum validation
 // =====================================================================

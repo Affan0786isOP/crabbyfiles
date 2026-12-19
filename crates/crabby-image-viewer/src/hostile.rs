@@ -1,0 +1,3035 @@
+//! Hostile-input / false-ready audit depth for the image
+//! viewer (chunk-4).
+//!
+//! The decoders in [`crate::formats`], [`crate::tiff`],
+//! [`crate::anim`], [`crate::exif`], [`crate::metadata`] and
+//! [`crate::color`] are tolerant readers: they extract what
+//! they can and name what they cannot. Tolerance has a shadow
+//! side — a file can be *accepted* while being truncated,
+//! internally inconsistent, or carrying metadata the UI then
+//! reports as fact ("GPS: 999.0, 0.0", "sRGB, shown as-is" for
+//! a wide-gamut profile, a "stripped" JPEG still carrying an
+//! appended EXIF block). This module is the strict counterpart:
+//!
+//! - [`audit_image`] and the per-format `audit_*` functions do
+//!   structural validation only — container walks, CRCs,
+//!   declared-size vs actual-size, offset/cycle checks,
+//!   dimension-vs-body plausibility — and return named
+//!   [`Finding`]s. They never decode pixels and never allocate
+//!   proportionally to a forged header field, so auditing a
+//!   hostile file is cheap and bounded.
+//! - [`Rng`], [`mutate`], [`seed_corpus`], [`corpus_sweep`],
+//!   [`truncation_sweep`] and [`byte_mutation_sweep`] are the
+//!   corpus harness: deterministic seeded mutations of small
+//!   *valid* seeds, fed through every untrusted-bytes entry
+//!   point, with invariant checks on whatever comes back
+//!   (decoded geometry matches its pixel buffer, metadata
+//!   fields stay capped, a stripped file re-strips clean).
+//!   A panic anywhere fails the calling test; an
+//!   `invariant_violations` entry means a parser returned
+//!   something self-contradictory instead of an error.
+//!
+//! Honest limits: the audit is structural, not a decoder. A
+//! clean audit does not prove the entropy-coded data decodes
+//! (JPEG scan data, PNG IDAT inflate, GIF LZW payloads are
+//! walked for framing, not decoded), and a finding does not
+//! prove a tolerant decoder will reject the file — several
+//! findings (trailing bytes, duplicate tags) are things real
+//! writers produce and the viewer deliberately tolerates.
+//! Severity says which is which: `Error` = the file contradicts
+//! itself or the format; `Warning` = tolerated oddity worth
+//! knowing about; `Info` = metadata presence a privacy UI may
+//! want to surface.
+
+use std::collections::HashSet;
+use std::ops::Range;
+
+/// Cap on findings per audit: a hostile file with a million
+/// tiny broken chunks must not produce a million findings.
+pub const MAX_FINDINGS: usize = 128;
+/// Pixel ceiling used by the audit's plausibility checks,
+/// matching the still decoders' spirit (100 Mpx).
+pub const AUDIT_MAX_PIXELS: u64 = 100_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Severity {
+    Info,
+    Warning,
+    Error,
+}
+
+impl Severity {
+    pub fn label(self) -> &'static str {
+        match self {
+            Severity::Info => "info",
+            Severity::Warning => "warning",
+            Severity::Error => "error",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Finding {
+    pub severity: Severity,
+    /// Stable machine-readable code, e.g. `"png-crc-mismatch"`.
+    pub code: &'static str,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AuditReport {
+    pub format: &'static str,
+    pub findings: Vec<Finding>,
+}
+
+impl AuditReport {
+    pub fn new(format: &'static str) -> Self {
+        AuditReport {
+            format,
+            findings: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, severity: Severity, code: &'static str, message: String) {
+        if self.findings.len() < MAX_FINDINGS {
+            self.findings.push(Finding {
+                severity,
+                code,
+                message,
+            });
+        }
+    }
+
+    pub fn error(&mut self, code: &'static str, message: impl Into<String>) {
+        self.push(Severity::Error, code, message.into());
+    }
+
+    pub fn warning(&mut self, code: &'static str, message: impl Into<String>) {
+        self.push(Severity::Warning, code, message.into());
+    }
+
+    pub fn info(&mut self, code: &'static str, message: impl Into<String>) {
+        self.push(Severity::Info, code, message.into());
+    }
+
+    pub fn is_clean(&self) -> bool {
+        self.findings.is_empty()
+    }
+
+    pub fn has_errors(&self) -> bool {
+        self.findings.iter().any(|f| f.severity == Severity::Error)
+    }
+
+    pub fn error_count(&self) -> usize {
+        self.findings
+            .iter()
+            .filter(|f| f.severity == Severity::Error)
+            .count()
+    }
+
+    pub fn warning_count(&self) -> usize {
+        self.findings
+            .iter()
+            .filter(|f| f.severity == Severity::Warning)
+            .count()
+    }
+
+    pub fn codes(&self) -> Vec<&'static str> {
+        self.findings.iter().map(|f| f.code).collect()
+    }
+
+    pub fn has_code(&self, code: &str) -> bool {
+        self.findings.iter().any(|f| f.code == code)
+    }
+
+    /// One-line summary for info panels / agent reports. Says
+    /// "no structural findings", never "valid": see module docs.
+    pub fn summary(&self) -> String {
+        if self.findings.is_empty() {
+            format!("{}: no structural findings", self.format)
+        } else {
+            format!(
+                "{}: {} error(s), {} warning(s), {} info",
+                self.format,
+                self.error_count(),
+                self.warning_count(),
+                self.findings.len() - self.error_count() - self.warning_count()
+            )
+        }
+    }
+}
+
+// ------------------------------------------------------- checked math
+
+/// Checked pixel-buffer byte size: `w*h*channels*bytes_per`
+/// with every multiplication checked and a hard cap. `None`
+/// on zero dimensions, overflow, or exceeding `max_bytes`.
+/// This is the arithmetic every decoder preflight should do
+/// before `Vec::with_capacity` on attacker-declared geometry.
+pub fn checked_pixel_bytes(
+    width: u64,
+    height: u64,
+    channels: u64,
+    bytes_per_sample: u64,
+    max_bytes: u64,
+) -> Option<u64> {
+    if width == 0 || height == 0 || channels == 0 || bytes_per_sample == 0 {
+        return None;
+    }
+    let bytes = width
+        .checked_mul(height)?
+        .checked_mul(channels)?
+        .checked_mul(bytes_per_sample)?;
+    (bytes <= max_bytes).then_some(bytes)
+}
+
+/// Checked row stride in bytes for `width` pixels of
+/// `bits_per_pixel`, padded up to `align` bytes (BMP/ICO rows
+/// pad to 4). `None` on overflow or a non-power-of-two align.
+pub fn checked_stride(width: u64, bits_per_pixel: u64, align: u64) -> Option<u64> {
+    if width == 0 || bits_per_pixel == 0 || !align.is_power_of_two() {
+        return None;
+    }
+    let bits = width.checked_mul(bits_per_pixel)?;
+    let bytes = bits.checked_add(7)? / 8;
+    bytes.checked_add(align - 1).map(|v| v & !(align - 1))
+}
+
+/// True when `offset..offset+len` lies inside a buffer of
+/// `total` bytes, without overflow.
+pub fn range_within(offset: u64, len: u64, total: u64) -> bool {
+    offset.checked_add(len).is_some_and(|end| end <= total)
+}
+
+fn be_u16(data: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_be_bytes([*data.get(at)?, *data.get(at + 1)?]))
+}
+
+fn be_u32(data: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?))
+}
+
+fn le_u16(data: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes([*data.get(at)?, *data.get(at + 1)?]))
+}
+
+fn le_u32(data: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?))
+}
+
+/// CRC-32 (PNG polynomial), bitwise. Audit inputs are walked
+/// chunk by chunk; the bitwise loop is fast enough for the
+/// bounded files the viewer opens and keeps this module
+/// dependency-free like the rest of the crate.
+pub fn crc32(kind_and_data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &byte in kind_and_data {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn check_pixel_claim(report: &mut AuditReport, what: &str, w: u64, h: u64) {
+    if w == 0 || h == 0 {
+        report.error(
+            "zero-dimension",
+            format!("{what} declares a zero dimension ({w}x{h})"),
+        );
+    } else if w.checked_mul(h).is_none_or(|n| n > AUDIT_MAX_PIXELS) {
+        report.error(
+            "pixel-claim-over-cap",
+            format!("{what} claims {w}x{h}, over the {AUDIT_MAX_PIXELS}-pixel audit cap"),
+        );
+    }
+}
+
+// ------------------------------------------------------------- dispatch
+
+/// Audit any supported container by magic bytes. Unknown data
+/// gets an `unknown-format` error finding rather than a clean
+/// report — absence of evidence is not evidence of validity.
+pub fn audit_image(data: &[u8]) -> AuditReport {
+    if data.starts_with(&[0xFF, 0xD8]) {
+        audit_jpeg(data)
+    } else if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
+        audit_png(data)
+    } else if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        audit_webp(data)
+    } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        audit_gif(data)
+    } else if data.starts_with(b"BM") {
+        audit_bmp(data)
+    } else if crate::tiff::is_tiff(data) {
+        audit_tiff(data)
+    } else if crate::formats::is_qoi(data) {
+        audit_qoi(data)
+    } else if crate::formats::is_ico(data) {
+        audit_ico(data)
+    } else if crate::formats::is_pam(data) {
+        audit_pam(data)
+    } else if crate::formats::is_pfm(data) {
+        audit_pfm(data)
+    } else if crate::formats::is_farbfeld(data) {
+        audit_farbfeld(data)
+    } else if crate::formats::is_pcx(data) {
+        audit_pcx(data)
+    } else if crate::formats::is_tga(data) {
+        audit_tga(data)
+    } else if data.starts_with(b"<?xpacket") || data.starts_with(b"<x:xmpmeta") {
+        audit_xmp_packet(&String::from_utf8_lossy(
+            &data[..data.len().min(crate::metadata::MAX_XMP_BYTES)],
+        ))
+    } else if data.first() == Some(&0x1C) {
+        audit_iptc_stream(data)
+    } else {
+        let mut report = AuditReport::new("unknown");
+        report.error(
+            "unknown-format",
+            "no supported image signature; structural audit not possible",
+        );
+        report
+    }
+}
+
+// ---------------------------------------------------------------- JPEG
+
+/// One JPEG segment located by [`jpeg_segments`]: marker code
+/// and the byte range of its payload (length field excluded).
+/// Standalone markers and SOS entropy data are not segments.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JpegSegment {
+    pub marker: u8,
+    pub payload: Range<usize>,
+}
+
+/// Walk JPEG markers strictly: fill bytes skipped, standalone
+/// markers (TEM/RSTn) carry no length, segment lengths are
+/// bounds-checked, SOS entropy data is scanned for the next
+/// real marker (progressive files interleave segments between
+/// scans). Returns the segments plus findings; the walk stops
+/// at EOI or at the first structural break.
+pub fn jpeg_segments(data: &[u8]) -> (Vec<JpegSegment>, AuditReport) {
+    let mut report = AuditReport::new("JPEG");
+    let mut segments = Vec::new();
+    if !data.starts_with(&[0xFF, 0xD8]) {
+        report.error("jpeg-missing-soi", "does not start with FF D8 (SOI)");
+        return (segments, report);
+    }
+    let mut pos = 2usize;
+    let mut seen_sof = false;
+    let mut seen_sos = false;
+    let mut seen_eoi = false;
+    loop {
+        if pos >= data.len() {
+            report.error("jpeg-truncated", "file ends before EOI");
+            break;
+        }
+        if data[pos] != 0xFF {
+            report.error(
+                "jpeg-expected-marker",
+                format!("byte {pos} is not a marker prefix"),
+            );
+            break;
+        }
+        let mut marker_at = pos + 1;
+        while data.get(marker_at) == Some(&0xFF) {
+            marker_at += 1;
+        }
+        let Some(&marker) = data.get(marker_at) else {
+            report.error("jpeg-truncated", "file ends inside a marker");
+            break;
+        };
+        if marker == 0x00 {
+            report.error(
+                "jpeg-stuffed-byte-outside-scan",
+                "FF 00 stuffed byte outside entropy data",
+            );
+            break;
+        }
+        if marker == 0xD9 {
+            seen_eoi = true;
+            if marker_at + 1 < data.len() {
+                report.warning(
+                    "jpeg-trailing-after-eoi",
+                    format!(
+                        "{} byte(s) after EOI are not image data (appended metadata?)",
+                        data.len() - marker_at - 1
+                    ),
+                );
+            }
+            break;
+        }
+        if marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            pos = marker_at + 1;
+            continue;
+        }
+        if marker == 0xD8 {
+            report.error("jpeg-nested-soi", "second SOI inside the stream");
+            break;
+        }
+        let len_at = marker_at + 1;
+        let Some(len) = be_u16(data, len_at).map(|v| v as usize) else {
+            report.error("jpeg-truncated", "file ends inside a segment length");
+            break;
+        };
+        if len < 2 {
+            report.error(
+                "jpeg-bad-segment-length",
+                format!("marker FF{marker:02X} declares length {len}"),
+            );
+            break;
+        }
+        let payload = len_at + 2..len_at + len;
+        if payload.end > data.len() {
+            report.error(
+                "jpeg-segment-overruns-file",
+                format!(
+                    "marker FF{marker:02X} segment ends at {}, file is {} bytes",
+                    payload.end,
+                    data.len()
+                ),
+            );
+            break;
+        }
+        match marker {
+            0xC0..=0xCF if !matches!(marker, 0xC4 | 0xC8 | 0xCC) => {
+                seen_sof = true;
+                let body = &data[payload.clone()];
+                if body.len() >= 5 {
+                    let h = u16::from_be_bytes([body[1], body[2]]) as u64;
+                    let w = u16::from_be_bytes([body[3], body[4]]) as u64;
+                    check_pixel_claim(&mut report, "JPEG SOF", w, h);
+                } else {
+                    report.error("jpeg-short-sof", "SOF segment too short for dimensions");
+                }
+            }
+            0xE1 => {
+                let body = &data[payload.clone()];
+                if body.starts_with(b"Exif\0\0") {
+                    report.info("jpeg-exif-present", "EXIF APP1 segment present");
+                } else if body.starts_with(b"http://ns.adobe.com/xap/1.0/") {
+                    report.info("jpeg-xmp-present", "XMP APP1 segment present");
+                }
+            }
+            0xED => report.info("jpeg-iptc-present", "Photoshop APP13 segment present"),
+            0xFE => report.info("jpeg-comment-present", "COM segment present"),
+            _ => {}
+        }
+        segments.push(JpegSegment {
+            marker,
+            payload: payload.clone(),
+        });
+        pos = payload.end;
+        if marker == 0xDA {
+            seen_sos = true;
+            // Scan entropy data to the next real marker.
+            let mut i = pos;
+            while i + 1 < data.len() {
+                if data[i] == 0xFF {
+                    match data[i + 1] {
+                        0x00 | 0xD0..=0xD7 => i += 2,
+                        0xFF => i += 1,
+                        _ => break,
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            if i + 1 >= data.len() {
+                report.error("jpeg-truncated", "entropy data runs to EOF without EOI");
+                break;
+            }
+            pos = i;
+        }
+        if segments.len() > 4096 {
+            report.warning(
+                "jpeg-many-segments",
+                "over 4096 segments; audit walk stopped early",
+            );
+            break;
+        }
+    }
+    if seen_eoi && !seen_sof {
+        report.error("jpeg-missing-sof", "EOI reached with no SOF (no frame)");
+    }
+    if seen_eoi && !seen_sos {
+        report.error("jpeg-missing-sos", "EOI reached with no SOS (no scan data)");
+    }
+    (segments, report)
+}
+
+pub fn audit_jpeg(data: &[u8]) -> AuditReport {
+    jpeg_segments(data).1
+}
+
+// ----------------------------------------------------------------- PNG
+
+/// One PNG chunk located by [`png_chunks`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PngChunk {
+    pub kind: [u8; 4],
+    pub data: Range<usize>,
+    pub crc_ok: bool,
+}
+
+/// Walk PNG chunks strictly: IHDR first and unique, lengths
+/// within the PNG 2^31-1 limit, CRCs verified, IDAT present,
+/// PLTE present for palette images, acTL/fcTL counts
+/// consistent, IEND last with nothing after it.
+pub fn png_chunks(data: &[u8]) -> (Vec<PngChunk>, AuditReport) {
+    let mut report = AuditReport::new("PNG");
+    let mut chunks = Vec::new();
+    if !data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
+        report.error("png-bad-signature", "missing PNG signature");
+        return (chunks, report);
+    }
+    let mut pos = 8usize;
+    let mut seen_ihdr = false;
+    let mut seen_idat = false;
+    let mut seen_iend = false;
+    let mut seen_plte = false;
+    let mut color_type = 0u8;
+    let mut actl_frames: Option<u32> = None;
+    let mut fctl_count = 0u32;
+    let mut seq_expected = 0u32;
+    while pos + 8 <= data.len() {
+        let Some(len) = be_u32(data, pos) else { break };
+        let kind: [u8; 4] = data[pos + 4..pos + 8].try_into().unwrap();
+        if len > 0x7fff_ffff {
+            report.error(
+                "png-chunk-too-large",
+                format!(
+                    "chunk {} declares {len} bytes (PNG limit is 2^31-1)",
+                    String::from_utf8_lossy(&kind)
+                ),
+            );
+            break;
+        }
+        let len = len as usize;
+        let end = pos + 12 + len;
+        if end > data.len() {
+            report.error(
+                "png-chunk-overruns-file",
+                format!(
+                    "chunk {} ends at {end}, file is {} bytes",
+                    String::from_utf8_lossy(&kind),
+                    data.len()
+                ),
+            );
+            break;
+        }
+        let body = &data[pos + 8..pos + 8 + len];
+        let stored = be_u32(data, pos + 8 + len).unwrap_or(0);
+        let crc_ok = crc32(&data[pos + 4..pos + 8 + len]) == stored;
+        if !crc_ok {
+            report.error(
+                "png-crc-mismatch",
+                format!(
+                    "chunk {} CRC does not verify",
+                    String::from_utf8_lossy(&kind)
+                ),
+            );
+        }
+        if chunks.is_empty() && &kind != b"IHDR" {
+            report.error(
+                "png-ihdr-not-first",
+                format!(
+                    "first chunk is {}, not IHDR",
+                    String::from_utf8_lossy(&kind)
+                ),
+            );
+        }
+        match &kind {
+            b"IHDR" => {
+                if seen_ihdr {
+                    report.error("png-duplicate-ihdr", "second IHDR chunk");
+                }
+                seen_ihdr = true;
+                if len != 13 {
+                    report.error(
+                        "png-bad-ihdr-length",
+                        format!("IHDR is {len} bytes, not 13"),
+                    );
+                } else {
+                    let w = be_u32(body, 0).unwrap_or(0) as u64;
+                    let h = be_u32(body, 4).unwrap_or(0) as u64;
+                    check_pixel_claim(&mut report, "PNG IHDR", w, h);
+                    let depth = body[8];
+                    color_type = body[9];
+                    let depth_ok = match color_type {
+                        0 => matches!(depth, 1 | 2 | 4 | 8 | 16),
+                        2 | 4 | 6 => matches!(depth, 8 | 16),
+                        3 => matches!(depth, 1 | 2 | 4 | 8),
+                        _ => false,
+                    };
+                    if !depth_ok {
+                        report.error(
+                            "png-bad-ihdr-format",
+                            format!(
+                                "bit depth {depth} / color type {color_type} is not a PNG format"
+                            ),
+                        );
+                    }
+                    if body[10] != 0 || body[11] != 0 || body[12] > 1 {
+                        report.error(
+                            "png-bad-ihdr-methods",
+                            "compression/filter/interlace method bytes are invalid",
+                        );
+                    }
+                }
+            }
+            b"PLTE" => {
+                seen_plte = true;
+                if len % 3 != 0 || len == 0 || len > 768 {
+                    report.error("png-bad-plte", format!("PLTE is {len} bytes"));
+                }
+                if seen_idat {
+                    report.error("png-plte-after-idat", "PLTE appears after IDAT");
+                }
+            }
+            b"IDAT" => seen_idat = true,
+            b"IEND" => {
+                seen_iend = true;
+                if len != 0 {
+                    report.warning("png-nonempty-iend", "IEND carries data");
+                }
+            }
+            b"acTL" => {
+                if seen_idat {
+                    report.error("png-actl-after-idat", "acTL must precede IDAT");
+                }
+                if len == 8 {
+                    actl_frames = be_u32(body, 0);
+                    if actl_frames == Some(0) {
+                        report.error("png-actl-zero-frames", "acTL declares zero frames");
+                    }
+                } else {
+                    report.error("png-bad-actl-length", format!("acTL is {len} bytes, not 8"));
+                }
+            }
+            b"fcTL" => {
+                fctl_count += 1;
+                if len == 26 {
+                    let seq = be_u32(body, 0).unwrap_or(0);
+                    if seq != seq_expected {
+                        report.error(
+                            "png-apng-sequence-gap",
+                            format!("fcTL sequence {seq}, expected {seq_expected}"),
+                        );
+                    }
+                    seq_expected = seq.wrapping_add(1);
+                    let (w, h) = (be_u32(body, 4).unwrap_or(0), be_u32(body, 8).unwrap_or(0));
+                    if w == 0 || h == 0 {
+                        report.error("png-apng-zero-frame", "fcTL frame has a zero dimension");
+                    }
+                    if body[24] > 2 || body[25] > 1 {
+                        report.error(
+                            "png-apng-bad-ops",
+                            format!("dispose {} / blend {} out of range", body[24], body[25]),
+                        );
+                    }
+                } else {
+                    report.error(
+                        "png-bad-fctl-length",
+                        format!("fcTL is {len} bytes, not 26"),
+                    );
+                }
+            }
+            b"fdAT" => {
+                if len < 4 {
+                    report.error("png-bad-fdat", "fdAT too short for its sequence number");
+                } else {
+                    let seq = be_u32(body, 0).unwrap_or(0);
+                    if seq != seq_expected {
+                        report.error(
+                            "png-apng-sequence-gap",
+                            format!("fdAT sequence {seq}, expected {seq_expected}"),
+                        );
+                    }
+                    seq_expected = seq.wrapping_add(1);
+                }
+            }
+            b"eXIf" => report.info("png-exif-present", "eXIf chunk present"),
+            b"iTXt" | b"tEXt" | b"zTXt" => {
+                report.info("png-text-present", "text chunk present (may carry XMP)")
+            }
+            b"iCCP" => report.info("png-icc-present", "iCCP chunk present"),
+            _ => {
+                // Unknown critical chunk (uppercase first letter)
+                // is a hard error per PNG spec.
+                if kind[0].is_ascii_uppercase() {
+                    report.error(
+                        "png-unknown-critical-chunk",
+                        format!("unknown critical chunk {}", String::from_utf8_lossy(&kind)),
+                    );
+                }
+            }
+        }
+        chunks.push(PngChunk {
+            kind,
+            data: pos + 8..pos + 8 + len,
+            crc_ok,
+        });
+        pos = end;
+        if seen_iend {
+            break;
+        }
+        if chunks.len() > 100_000 {
+            report.warning("png-many-chunks", "over 100000 chunks; audit walk stopped");
+            break;
+        }
+    }
+    if !seen_ihdr {
+        report.error("png-missing-ihdr", "no IHDR chunk");
+    }
+    if color_type == 3 && !seen_plte {
+        report.error("png-missing-plte", "palette image without PLTE");
+    }
+    if !seen_idat {
+        report.error("png-missing-idat", "no IDAT chunk (no pixel data)");
+    }
+    if !seen_iend {
+        report.error("png-missing-iend", "no IEND chunk (truncated?)");
+    } else if pos < data.len() {
+        report.warning(
+            "png-trailing-after-iend",
+            format!("{} byte(s) after IEND", data.len() - pos),
+        );
+    }
+    if let Some(frames) = actl_frames {
+        if frames != fctl_count {
+            report.error(
+                "png-apng-frame-count-mismatch",
+                format!("acTL declares {frames} frames, {fctl_count} fcTL present"),
+            );
+        }
+    }
+    (chunks, report)
+}
+
+pub fn audit_png(data: &[u8]) -> AuditReport {
+    png_chunks(data).1
+}
+
+// ---------------------------------------------------------------- WebP
+
+/// Strict WebP container walk: RIFF declared size vs actual,
+/// chunk bounds and even-padding, VP8X feature flags vs the
+/// chunks actually present (a flag claiming EXIF/XMP/ICC/
+/// animation with no such chunk — or the reverse — is exactly
+/// the false-ready shape a privacy UI must not trust).
+pub fn audit_webp(data: &[u8]) -> AuditReport {
+    let mut report = AuditReport::new("WebP");
+    if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"WEBP" {
+        report.error("webp-bad-riff", "missing RIFF/WEBP header");
+        return report;
+    }
+    let riff_size = le_u32(data, 4).unwrap_or(0) as u64;
+    if riff_size + 8 != data.len() as u64 {
+        report.warning(
+            "webp-riff-size-mismatch",
+            format!(
+                "RIFF size field implies {} bytes, file is {}",
+                riff_size + 8,
+                data.len()
+            ),
+        );
+    }
+    let mut pos = 12usize;
+    let mut vp8x_flags: Option<u8> = None;
+    let mut have = HashSet::new();
+    let mut first = true;
+    while pos + 8 <= data.len() {
+        let kind: [u8; 4] = data[pos..pos + 4].try_into().unwrap();
+        let len = le_u32(data, pos + 4).unwrap_or(0) as usize;
+        let end = pos + 8 + len + (len & 1);
+        if end > data.len() {
+            report.error(
+                "webp-chunk-overruns-file",
+                format!(
+                    "chunk {} ends at {end}, file is {} bytes",
+                    String::from_utf8_lossy(&kind),
+                    data.len()
+                ),
+            );
+            break;
+        }
+        let body = &data[pos + 8..pos + 8 + len];
+        if first && !matches!(&kind, b"VP8 " | b"VP8L" | b"VP8X") {
+            report.error(
+                "webp-bad-first-chunk",
+                format!(
+                    "first chunk is {}, not VP8/VP8L/VP8X",
+                    String::from_utf8_lossy(&kind)
+                ),
+            );
+        }
+        first = false;
+        match &kind {
+            b"VP8X" => {
+                if len != 10 {
+                    report.error(
+                        "webp-bad-vp8x-length",
+                        format!("VP8X is {len} bytes, not 10"),
+                    );
+                } else {
+                    vp8x_flags = Some(body[0]);
+                    let w = (body[4] as u64 | (body[5] as u64) << 8 | (body[6] as u64) << 16) + 1;
+                    let h = (body[7] as u64 | (body[8] as u64) << 8 | (body[9] as u64) << 16) + 1;
+                    check_pixel_claim(&mut report, "WebP VP8X canvas", w, h);
+                    if body[0] & 0b1100_0001 != 0 {
+                        report.warning(
+                            "webp-vp8x-reserved-flags",
+                            format!("VP8X reserved flag bits set: {:#010b}", body[0]),
+                        );
+                    }
+                }
+            }
+            b"EXIF" => report.info("webp-exif-present", "EXIF chunk present"),
+            b"XMP " => report.info("webp-xmp-present", "XMP chunk present"),
+            b"ICCP" => report.info("webp-icc-present", "ICCP chunk present"),
+            _ => {}
+        }
+        have.insert(kind);
+        pos = end;
+    }
+    if pos != data.len() {
+        report.warning(
+            "webp-trailing-bytes",
+            format!("{} unparsed byte(s) at end of RIFF", data.len() - pos),
+        );
+    }
+    if let Some(flags) = vp8x_flags {
+        // VP8X flags: ICC 0x20, alpha 0x10, EXIF 0x08,
+        // XMP 0x04, animation 0x02.
+        for (bit, kind, name) in [
+            (0x20u8, *b"ICCP", "ICC"),
+            (0x08, *b"EXIF", "EXIF"),
+            (0x04, *b"XMP ", "XMP"),
+            (0x02, *b"ANIM", "animation"),
+        ] {
+            let claimed = flags & bit != 0;
+            let present = have.contains(&kind);
+            if claimed && !present {
+                report.error(
+                    "webp-vp8x-flag-without-chunk",
+                    format!(
+                        "VP8X claims {name} but no {} chunk is present",
+                        String::from_utf8_lossy(&kind)
+                    ),
+                );
+            }
+            if present && !claimed {
+                report.warning(
+                    "webp-chunk-without-vp8x-flag",
+                    format!(
+                        "{} chunk present but VP8X {name} flag is clear",
+                        String::from_utf8_lossy(&kind)
+                    ),
+                );
+            }
+        }
+    }
+    report
+}
+
+// ----------------------------------------------------------------- GIF
+
+fn gif_sub_blocks(data: &[u8], mut pos: usize, report: &mut AuditReport) -> Option<usize> {
+    loop {
+        let Some(&n) = data.get(pos) else {
+            report.error("gif-truncated-sub-blocks", "sub-block chain runs to EOF");
+            return None;
+        };
+        pos += 1;
+        if n == 0 {
+            return Some(pos);
+        }
+        pos += n as usize;
+        if pos > data.len() {
+            report.error("gif-sub-block-overruns-file", "sub-block past EOF");
+            return None;
+        }
+    }
+}
+
+/// Strict GIF block walk: header, logical screen, global
+/// colour table size, extension/image sub-block framing,
+/// trailer presence and trailing bytes.
+pub fn audit_gif(data: &[u8]) -> AuditReport {
+    let mut report = AuditReport::new("GIF");
+    if !(data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a")) || data.len() < 13 {
+        report.error("gif-bad-header", "missing GIF87a/GIF89a header");
+        return report;
+    }
+    let w = le_u16(data, 6).unwrap_or(0) as u64;
+    let h = le_u16(data, 8).unwrap_or(0) as u64;
+    check_pixel_claim(&mut report, "GIF logical screen", w, h);
+    let packed = data[10];
+    let mut pos = 13usize;
+    if packed & 0x80 != 0 {
+        pos += 3 * (1usize << ((packed & 0x07) + 1));
+        if pos > data.len() {
+            report.error("gif-truncated-gct", "global colour table past EOF");
+            return report;
+        }
+    }
+    let mut images = 0usize;
+    let mut trailer = false;
+    while pos < data.len() {
+        match data[pos] {
+            0x3B => {
+                trailer = true;
+                pos += 1;
+                break;
+            }
+            0x21 => {
+                // Extension: label byte, then sub-blocks. The
+                // graphic control extension is a fixed 4-byte
+                // block; framing is the same sub-block shape.
+                let Some(&label) = data.get(pos + 1) else {
+                    report.error("gif-truncated-extension", "extension label missing");
+                    break;
+                };
+                if label == 0xFE {
+                    report.info("gif-comment-present", "comment extension present");
+                }
+                match gif_sub_blocks(data, pos + 2, &mut report) {
+                    Some(next) => pos = next,
+                    None => break,
+                }
+            }
+            0x2C => {
+                images += 1;
+                if pos + 10 > data.len() {
+                    report.error(
+                        "gif-truncated-image-descriptor",
+                        "image descriptor past EOF",
+                    );
+                    break;
+                }
+                let iw = le_u16(data, pos + 5).unwrap_or(0) as u64;
+                let ih = le_u16(data, pos + 7).unwrap_or(0) as u64;
+                check_pixel_claim(&mut report, "GIF image", iw, ih);
+                let ipacked = data[pos + 9];
+                pos += 10;
+                if ipacked & 0x80 != 0 {
+                    pos += 3 * (1usize << ((ipacked & 0x07) + 1));
+                    if pos > data.len() {
+                        report.error("gif-truncated-lct", "local colour table past EOF");
+                        break;
+                    }
+                }
+                let Some(&min_code) = data.get(pos) else {
+                    report.error("gif-truncated-image-data", "LZW minimum code size missing");
+                    break;
+                };
+                if !(2..=8).contains(&min_code) {
+                    report.error(
+                        "gif-bad-lzw-min-code",
+                        format!("LZW minimum code size {min_code}"),
+                    );
+                }
+                match gif_sub_blocks(data, pos + 1, &mut report) {
+                    Some(next) => pos = next,
+                    None => break,
+                }
+            }
+            other => {
+                report.error(
+                    "gif-unknown-block",
+                    format!("byte {pos} is {other:#04x}, not a GIF block introducer"),
+                );
+                break;
+            }
+        }
+        if images > 100_000 {
+            report.warning("gif-many-images", "over 100000 images; audit walk stopped");
+            break;
+        }
+    }
+    if images == 0 {
+        report.error("gif-no-images", "no image descriptor in file");
+    }
+    if !trailer {
+        report.error("gif-missing-trailer", "no 0x3B trailer (truncated?)");
+    } else if pos < data.len() {
+        report.warning(
+            "gif-trailing-after-trailer",
+            format!("{} byte(s) after trailer", data.len() - pos),
+        );
+    }
+    report
+}
+
+// ----------------------------------------------------------------- BMP
+
+/// Strict BMP header audit: declared file size, DIB header,
+/// planes/bpp/compression, and pixel-array bounds computed
+/// with checked stride math (the classic BMP overflow shape
+/// is `stride * height` wrapping past the file end).
+pub fn audit_bmp(data: &[u8]) -> AuditReport {
+    let mut report = AuditReport::new("BMP");
+    if data.len() < 18 || !data.starts_with(b"BM") {
+        report.error("bmp-bad-header", "missing BM header");
+        return report;
+    }
+    let declared = le_u32(data, 2).unwrap_or(0) as u64;
+    if declared != 0 && declared != data.len() as u64 {
+        report.warning(
+            "bmp-size-field-mismatch",
+            format!("header declares {declared} bytes, file is {}", data.len()),
+        );
+    }
+    let pixel_offset = le_u32(data, 10).unwrap_or(0) as u64;
+    let dib_size = le_u32(data, 14).unwrap_or(0);
+    if dib_size < 40 {
+        report.error(
+            "bmp-unsupported-dib",
+            format!("DIB header size {dib_size} (only BITMAPINFOHEADER+ audited)"),
+        );
+        return report;
+    }
+    if data.len() < 14 + dib_size as usize {
+        report.error("bmp-truncated-dib", "DIB header past EOF");
+        return report;
+    }
+    let width = le_u32(data, 18).unwrap_or(0) as i32;
+    let height = le_u32(data, 22).unwrap_or(0) as i32;
+    let planes = le_u16(data, 26).unwrap_or(0);
+    let bpp = le_u16(data, 28).unwrap_or(0);
+    let compression = le_u32(data, 30).unwrap_or(0);
+    if width <= 0 || height == 0 || height == i32::MIN {
+        report.error("bmp-bad-dimensions", format!("dimensions {width}x{height}"));
+        return report;
+    }
+    check_pixel_claim(
+        &mut report,
+        "BMP",
+        width as u64,
+        height.unsigned_abs() as u64,
+    );
+    if planes != 1 {
+        report.error("bmp-bad-planes", format!("planes {planes}, not 1"));
+    }
+    if !matches!(bpp, 1 | 4 | 8 | 16 | 24 | 32) {
+        report.error("bmp-bad-bpp", format!("bits per pixel {bpp}"));
+    }
+    if compression != 0 && compression != 3 {
+        report.warning(
+            "bmp-compressed",
+            format!("compression {compression} (not audited further)"),
+        );
+        return report;
+    }
+    match checked_stride(width as u64, bpp as u64, 4)
+        .and_then(|stride| stride.checked_mul(height.unsigned_abs() as u64))
+    {
+        Some(need) => {
+            if !range_within(pixel_offset, need, data.len() as u64) {
+                report.error(
+                    "bmp-pixel-array-overruns-file",
+                    format!(
+                        "pixel array at {pixel_offset} needs {need} bytes, file is {}",
+                        data.len()
+                    ),
+                );
+            }
+        }
+        None => report.error("bmp-stride-overflow", "stride*height overflows u64"),
+    }
+    report
+}
+
+// ---------------------------------------------------------- TIFF / EXIF
+
+struct TiffAudit<'a> {
+    data: &'a [u8],
+    le: bool,
+    big: bool,
+}
+
+impl TiffAudit<'_> {
+    fn u16(&self, at: usize) -> Option<u16> {
+        let b = self.data.get(at..at + 2)?;
+        Some(if self.le {
+            u16::from_le_bytes([b[0], b[1]])
+        } else {
+            u16::from_be_bytes([b[0], b[1]])
+        })
+    }
+    fn u32(&self, at: usize) -> Option<u32> {
+        let b = self.data.get(at..at + 4)?;
+        Some(if self.le {
+            u32::from_le_bytes(b.try_into().ok()?)
+        } else {
+            u32::from_be_bytes(b.try_into().ok()?)
+        })
+    }
+    fn u64(&self, at: usize) -> Option<u64> {
+        let b = self.data.get(at..at + 8)?;
+        Some(if self.le {
+            u64::from_le_bytes(b.try_into().ok()?)
+        } else {
+            u64::from_be_bytes(b.try_into().ok()?)
+        })
+    }
+    fn type_size(typ: u16) -> Option<u64> {
+        Some(match typ {
+            1 | 2 | 6 | 7 => 1,
+            3 | 8 => 2,
+            4 | 9 | 11 | 13 => 4,
+            5 | 10 | 12 | 16 | 17 | 18 => 8,
+            _ => return None,
+        })
+    }
+
+    /// Audit one IFD; returns (next_ifd, sub_ifd_pointers).
+    /// `visited` is shared across the whole walk so cycles
+    /// through next-pointers *or* sub-IFD pointers are caught.
+    fn audit_ifd(
+        &self,
+        report: &mut AuditReport,
+        at: usize,
+        visited: &mut HashSet<usize>,
+        depth: usize,
+    ) -> (usize, Vec<usize>) {
+        let mut sub_ifds = Vec::new();
+        if at == 0 {
+            return (0, sub_ifds);
+        }
+        if !visited.insert(at) {
+            report.error(
+                "tiff-ifd-cycle",
+                format!("IFD offset {at} visited twice (cycle)"),
+            );
+            return (0, sub_ifds);
+        }
+        if depth > 8 {
+            report.error("tiff-ifd-nesting-too-deep", "sub-IFD nesting past depth 8");
+            return (0, sub_ifds);
+        }
+        let (count, entry_size, header_size, inline_cap) = if self.big {
+            match self.u64(at) {
+                Some(c) if c <= 512 => (c as usize, 20usize, 8usize, 8u64),
+                Some(c) => {
+                    report.error(
+                        "tiff-ifd-too-many-entries",
+                        format!("IFD at {at} claims {c} entries"),
+                    );
+                    return (0, sub_ifds);
+                }
+                None => {
+                    report.error("tiff-ifd-truncated", format!("IFD at {at} is truncated"));
+                    return (0, sub_ifds);
+                }
+            }
+        } else {
+            match self.u16(at) {
+                Some(c) if c <= 512 => (c as usize, 12usize, 2usize, 4u64),
+                Some(c) => {
+                    report.error(
+                        "tiff-ifd-too-many-entries",
+                        format!("IFD at {at} claims {c} entries"),
+                    );
+                    return (0, sub_ifds);
+                }
+                None => {
+                    report.error("tiff-ifd-truncated", format!("IFD at {at} is truncated"));
+                    return (0, sub_ifds);
+                }
+            }
+        };
+        let entries_end = at + header_size + count * entry_size;
+        if entries_end > self.data.len() {
+            report.error(
+                "tiff-ifd-entries-overrun-file",
+                format!(
+                    "IFD at {at} entries end at {entries_end}, file is {}",
+                    self.data.len()
+                ),
+            );
+            return (0, sub_ifds);
+        }
+        let mut seen_tags = HashSet::new();
+        let mut prev_tag = 0u16;
+        for i in 0..count {
+            let e = at + header_size + i * entry_size;
+            let (Some(tag), Some(typ)) = (self.u16(e), self.u16(e + 2)) else {
+                continue;
+            };
+            if !seen_tags.insert(tag) {
+                report.warning(
+                    "tiff-duplicate-tag",
+                    format!("tag {tag} appears twice in IFD at {at}; readers take the first"),
+                );
+            }
+            if tag < prev_tag {
+                report.warning(
+                    "tiff-tags-out-of-order",
+                    "IFD entries are not in ascending tag order (spec requires it)",
+                );
+            }
+            prev_tag = tag;
+            let n = if self.big {
+                self.u64(e + 4).unwrap_or(0)
+            } else {
+                self.u32(e + 4).unwrap_or(0) as u64
+            };
+            let Some(unit) = Self::type_size(typ) else {
+                report.warning(
+                    "tiff-unknown-field-type",
+                    format!("tag {tag} has unknown type {typ}"),
+                );
+                continue;
+            };
+            let total = unit.saturating_mul(n);
+            let value_field = e + if self.big { 12 } else { 8 };
+            if total > inline_cap {
+                let offset = if self.big {
+                    self.u64(value_field).unwrap_or(0)
+                } else {
+                    self.u32(value_field).unwrap_or(0) as u64
+                };
+                if !range_within(offset, total, self.data.len() as u64) {
+                    report.error(
+                        "tiff-value-overruns-file",
+                        format!(
+                            "tag {tag} value at {offset} ({total} bytes) outside {}-byte file",
+                            self.data.len()
+                        ),
+                    );
+                }
+                // A value array pointing back into its own IFD
+                // header is a classic parser-confusion shape.
+                if (offset as usize) >= at && (offset as usize) < entries_end {
+                    report.warning(
+                        "tiff-value-overlaps-ifd",
+                        format!("tag {tag} value overlaps its own IFD"),
+                    );
+                }
+            }
+            // Sub-IFD pointers: Exif (34665), GPS (34853),
+            // Interoperability (40965), SubIFDs (330).
+            if matches!(tag, 34665 | 34853 | 40965) && n >= 1 {
+                let ptr = if self.big {
+                    self.u64(value_field).unwrap_or(0)
+                } else {
+                    self.u32(value_field).unwrap_or(0) as u64
+                };
+                if ptr != 0 {
+                    sub_ifds.push(ptr as usize);
+                }
+            }
+            if tag == 274 {
+                // Orientation must be 1..=8 when present.
+                let v = self.u16(value_field).unwrap_or(0);
+                if !(1..=8).contains(&v) {
+                    report.warning(
+                        "exif-orientation-out-of-range",
+                        format!("orientation tag value {v}"),
+                    );
+                }
+            }
+        }
+        let next = if self.big {
+            self.u64(entries_end).unwrap_or(0) as usize
+        } else {
+            self.u32(entries_end).unwrap_or(0) as usize
+        };
+        (next, sub_ifds)
+    }
+}
+
+fn audit_tiff_like(data: &[u8], format: &'static str) -> AuditReport {
+    let mut report = AuditReport::new(format);
+    let le = if data.starts_with(b"II") {
+        true
+    } else if data.starts_with(b"MM") {
+        false
+    } else {
+        report.error("tiff-bad-byte-order", "missing II/MM byte-order mark");
+        return report;
+    };
+    let mut t = TiffAudit {
+        data,
+        le,
+        big: false,
+    };
+    let ifd0 = match t.u16(2) {
+        Some(42) => t.u32(4).unwrap_or(0) as usize,
+        Some(43) => {
+            t.big = true;
+            if t.u16(4) != Some(8) {
+                report.error("bigtiff-bad-offset-size", "BigTIFF offset size is not 8");
+                return report;
+            }
+            t.u64(8).unwrap_or(0) as usize
+        }
+        other => {
+            report.error(
+                "tiff-bad-magic",
+                format!("magic {other:?}, not 42 (TIFF) or 43 (BigTIFF)"),
+            );
+            return report;
+        }
+    };
+    if ifd0 == 0 {
+        report.error("tiff-no-ifd", "first IFD offset is zero");
+        return report;
+    }
+    if ifd0 >= data.len() {
+        report.error(
+            "tiff-ifd-outside-file",
+            format!("first IFD at {ifd0}, file is {} bytes", data.len()),
+        );
+        return report;
+    }
+    if ifd0 % 2 != 0 {
+        report.warning("tiff-ifd-odd-offset", "IFD offset is not word-aligned");
+    }
+    let mut visited = HashSet::new();
+    let mut queue = vec![(ifd0, 0usize)];
+    let mut pages = 0usize;
+    while let Some((at, depth)) = queue.pop() {
+        let (next, subs) = t.audit_ifd(&mut report, at, &mut visited, depth);
+        for sub in subs {
+            queue.push((sub, depth + 1));
+        }
+        if next != 0 {
+            pages += 1;
+            if pages > 1024 {
+                report.error("tiff-too-many-pages", "IFD chain past 1024 pages");
+                break;
+            }
+            queue.push((next, depth));
+        }
+    }
+    report
+}
+
+/// Strict TIFF/BigTIFF structural audit: IFD chain and
+/// sub-IFD cycles, entry/value bounds, duplicate and
+/// out-of-order tags.
+pub fn audit_tiff(data: &[u8]) -> AuditReport {
+    audit_tiff_like(data, "TIFF")
+}
+
+/// Audit a raw EXIF TIFF blob (the payload after `Exif\0\0`,
+/// or a PNG `eXIf` / WebP `EXIF` chunk body) with the same
+/// IFD walk, labelled for metadata reporting.
+pub fn audit_exif_tiff(data: &[u8]) -> AuditReport {
+    audit_tiff_like(data, "EXIF")
+}
+
+// ------------------------------------------------------------- XMP/IPTC
+
+/// Strict XMP packet audit. The tolerant extractor in
+/// [`crate::metadata`] reads fields from almost anything;
+/// this checks the packet is what it claims: bounded size,
+/// no DOCTYPE/ENTITY declarations (entity-expansion shape),
+/// balanced `rdf:Description`, and a rating in range.
+pub fn audit_xmp_packet(xml: &str) -> AuditReport {
+    let mut report = AuditReport::new("XMP");
+    if xml.len() > crate::metadata::MAX_XMP_BYTES {
+        report.error(
+            "xmp-over-size-cap",
+            format!(
+                "packet is {} bytes, cap is {}",
+                xml.len(),
+                crate::metadata::MAX_XMP_BYTES
+            ),
+        );
+    }
+    let lower = xml.to_ascii_lowercase();
+    if lower.contains("<!doctype") || lower.contains("<!entity") {
+        report.error(
+            "xmp-doctype-entity",
+            "DOCTYPE/ENTITY declaration in XMP packet (entity-expansion shape)",
+        );
+    }
+    if !xml.contains("xmpmeta") && !xml.contains("rdf:RDF") && !xml.contains("rdf:Description") {
+        report.warning(
+            "xmp-no-rdf-structure",
+            "packet has no xmpmeta/RDF structure; fields may be lookalikes",
+        );
+    }
+    // Entity density: a packet that is mostly `&...;` is an
+    // expansion attempt, not metadata.
+    let entities = xml.matches('&').count();
+    if entities > 4096 {
+        report.warning(
+            "xmp-entity-dense",
+            format!("{entities} entity references in packet"),
+        );
+    }
+    let meta = crate::metadata::parse_xmp(xml);
+    if meta.is_empty() {
+        report.info(
+            "xmp-no-known-fields",
+            "no title/description/keywords/rating parsed",
+        );
+    }
+    // Unclosed known elements: the extractor returns None for
+    // these, which a UI might read as "field absent" when the
+    // packet actually tried (and failed) to state it.
+    for tag in [
+        "dc:title",
+        "dc:description",
+        "dc:subject",
+        "dc:creator",
+        "xmp:Rating",
+    ] {
+        let open = format!("<{tag}");
+        let close = format!("</{tag}>");
+        if xml.contains(&open) && !xml.contains(&close) && !xml.contains(&format!("<{tag}/>")) {
+            report.warning(
+                "xmp-unclosed-element",
+                format!("<{tag}> has no closing tag"),
+            );
+        }
+    }
+    report
+}
+
+/// Strict IPTC-IIM stream audit: record framing, extended
+/// lengths, truncation, duplicate singleton datasets, and
+/// calendar validity of the date dataset.
+pub fn audit_iptc_stream(data: &[u8]) -> AuditReport {
+    let mut report = AuditReport::new("IPTC");
+    let mut pos = 0usize;
+    let mut seen_singletons = HashSet::new();
+    let mut records = 0usize;
+    while pos < data.len() {
+        if data[pos] != 0x1C {
+            report.error(
+                "iptc-bad-record-tag",
+                format!("byte {pos} is {:#04x}, not the 0x1C record tag", data[pos]),
+            );
+            break;
+        }
+        if pos + 5 > data.len() {
+            report.error("iptc-truncated-header", "dataset header runs to EOF");
+            break;
+        }
+        let record = data[pos + 1];
+        let dataset = data[pos + 2];
+        let raw_len = u16::from_be_bytes([data[pos + 3], data[pos + 4]]) as usize;
+        pos += 5;
+        let len = if raw_len & 0x8000 != 0 {
+            let len_bytes = raw_len & 0x7fff;
+            if len_bytes == 0 || len_bytes > 4 || pos + len_bytes > data.len() {
+                report.error(
+                    "iptc-bad-extended-length",
+                    format!("extended length uses {len_bytes} byte(s)"),
+                );
+                break;
+            }
+            let mut value = 0usize;
+            for &b in &data[pos..pos + len_bytes] {
+                value = (value << 8) | b as usize;
+            }
+            pos += len_bytes;
+            value
+        } else {
+            raw_len
+        };
+        if pos + len > data.len() {
+            report.error(
+                "iptc-dataset-overruns-stream",
+                format!(
+                    "record {record} dataset {dataset} claims {len} bytes at {pos}, stream is {}",
+                    data.len()
+                ),
+            );
+            break;
+        }
+        let value = &data[pos..pos + len];
+        records += 1;
+        if record == 2 {
+            // Singletons: everything except keywords (25).
+            if dataset != 25 && !seen_singletons.insert(dataset) {
+                report.warning(
+                    "iptc-duplicate-dataset",
+                    format!("dataset 2:{dataset} appears twice; readers take the last"),
+                );
+            }
+            if dataset == 55 {
+                let text = String::from_utf8_lossy(value);
+                let text = text.trim();
+                let valid = text.len() == 8
+                    && text.bytes().all(|b| b.is_ascii_digit())
+                    && (1..=12).contains(&text[4..6].parse::<u32>().unwrap_or(0))
+                    && (1..=31).contains(&text[6..8].parse::<u32>().unwrap_or(0));
+                if !valid {
+                    report.warning(
+                        "iptc-bad-date",
+                        format!("date-created {text:?} is not a CCYYMMDD date"),
+                    );
+                }
+            }
+            if len > 8192 {
+                report.warning(
+                    "iptc-oversized-dataset",
+                    format!("dataset 2:{dataset} is {len} bytes"),
+                );
+            }
+        }
+        pos += len;
+        if records > 100_000 {
+            report.warning(
+                "iptc-many-records",
+                "over 100000 datasets; audit walk stopped",
+            );
+            break;
+        }
+    }
+    if records == 0 && report.findings.is_empty() {
+        report.warning("iptc-empty", "no datasets in stream");
+    }
+    report
+}
+
+// ------------------------------------------------------ still formats
+
+/// QOI audit without decoding: header sanity, end marker,
+/// and an op-stream walk that counts pixels (never storing
+/// them) to prove the stream produces exactly `w*h` pixels
+/// and consumes the body exactly.
+pub fn audit_qoi(data: &[u8]) -> AuditReport {
+    let mut report = AuditReport::new("QOI");
+    if data.len() < 22 || !data.starts_with(b"qoif") {
+        report.error(
+            "qoi-truncated-header",
+            "missing qoif header / end marker room",
+        );
+        return report;
+    }
+    let w = be_u32(data, 4).unwrap_or(0) as u64;
+    let h = be_u32(data, 8).unwrap_or(0) as u64;
+    check_pixel_claim(&mut report, "QOI", w, h);
+    let channels = data[12];
+    if channels != 3 && channels != 4 {
+        report.error("qoi-bad-channels", format!("channel count {channels}"));
+    }
+    if data[13] > 1 {
+        report.error(
+            "qoi-bad-colorspace",
+            format!("colorspace byte {}", data[13]),
+        );
+    }
+    if data[data.len() - 8..] != [0, 0, 0, 0, 0, 0, 0, 1] {
+        report.error(
+            "qoi-missing-end-marker",
+            "last 8 bytes are not the QOI end marker",
+        );
+        return report;
+    }
+    let body = &data[14..data.len() - 8];
+    let want = w.saturating_mul(h);
+    if want > body.len() as u64 * 62 {
+        report.error(
+            "qoi-body-too-small",
+            format!(
+                "{want} pixels cannot come from a {}-byte op stream",
+                body.len()
+            ),
+        );
+        return report;
+    }
+    let mut produced = 0u64;
+    let mut i = 0usize;
+    while produced < want {
+        let Some(&op) = body.get(i) else {
+            report.error(
+                "qoi-op-stream-ended-early",
+                format!("{produced} of {want} pixels"),
+            );
+            return report;
+        };
+        i += 1;
+        let run = match op {
+            0xFE => {
+                i += 3;
+                1
+            }
+            0xFF => {
+                if channels == 3 {
+                    report.warning("qoi-rgba-op-in-rgb-stream", "RGBA op in a 3-channel stream");
+                }
+                i += 4;
+                1
+            }
+            _ if op & 0xC0 == 0x80 => {
+                i += 1;
+                1
+            }
+            _ if op & 0xC0 == 0xC0 => (op & 0x3F) as u64 + 1,
+            _ => 1,
+        };
+        if i > body.len() {
+            report.error("qoi-truncated-op", "op payload runs past the body");
+            return report;
+        }
+        produced += run;
+        if produced > want {
+            report.error(
+                "qoi-run-overruns-image",
+                format!("op stream produces more than {want} pixels"),
+            );
+            return report;
+        }
+    }
+    if i != body.len() {
+        report.warning(
+            "qoi-trailing-ops",
+            format!("{} unused op byte(s) after the last pixel", body.len() - i),
+        );
+    }
+    report
+}
+
+/// TGA audit: header consistency (via the decoder's own
+/// conservative sniff), colormap bounds, and pixel-data
+/// plausibility against the bytes present.
+pub fn audit_tga(data: &[u8]) -> AuditReport {
+    let mut report = AuditReport::new("TGA");
+    if data.len() < 18 {
+        report.error("tga-truncated-header", "shorter than the 18-byte header");
+        return report;
+    }
+    if !crate::formats::is_tga(data) {
+        report.error(
+            "tga-header-inconsistent",
+            "header fields do not form a supported TGA variant",
+        );
+        return report;
+    }
+    let id_len = data[0] as usize;
+    let cmap_type = data[1];
+    let img_type = data[2];
+    let cmap_len = le_u16(data, 5).unwrap_or(0) as usize;
+    let cmap_depth = data[7] as usize;
+    let w = le_u16(data, 12).unwrap_or(0) as u64;
+    let h = le_u16(data, 14).unwrap_or(0) as u64;
+    let depth = data[16] as usize;
+    check_pixel_claim(&mut report, "TGA", w, h);
+    let cmap_bytes = if cmap_type == 1 {
+        cmap_len * cmap_depth.div_ceil(8)
+    } else {
+        0
+    };
+    let pixel_at = 18 + id_len + cmap_bytes;
+    if pixel_at >= data.len() {
+        report.error("tga-no-pixel-data", "colormap/id field consumes the file");
+        return report;
+    }
+    let remaining = data.len() - pixel_at;
+    let bytes = depth.div_ceil(8);
+    let n = w.saturating_mul(h);
+    let plausible = if matches!(img_type, 9 | 10 | 11) {
+        n <= remaining as u64 * 128 / (1 + bytes as u64)
+    } else {
+        n.saturating_mul(bytes as u64) <= remaining as u64
+    };
+    if !plausible {
+        report.error(
+            "tga-pixel-claim-exceeds-data",
+            format!("{n} pixels claimed, {remaining} byte(s) of pixel data present"),
+        );
+    }
+    // TGA 2.0 footer signature, when present, must be exact.
+    if data.len() >= 26 && &data[data.len() - 18..data.len() - 1] == b"TRUEVISION-XFILE" {
+        if data[data.len() - 1] != 0 {
+            report.warning("tga-bad-footer", "footer signature not NUL-terminated");
+        }
+    }
+    report
+}
+
+/// ICO/CUR audit: directory bounds, entry ranges (including
+/// entries pointing back into the directory), DIB geometry
+/// vs directory geometry, palette-index range for indexed
+/// entries.
+pub fn audit_ico(data: &[u8]) -> AuditReport {
+    let mut report = AuditReport::new("ICO");
+    if !crate::formats::is_ico(data) {
+        report.error("ico-bad-header", "missing ICO/CUR header");
+        return report;
+    }
+    let count = le_u16(data, 4).unwrap_or(0) as usize;
+    if count > 256 {
+        report.error("ico-implausible-count", format!("{count} entries claimed"));
+        return report;
+    }
+    let dir_end = 6 + count * 16;
+    if dir_end > data.len() {
+        report.error("ico-truncated-directory", "directory entries past EOF");
+        return report;
+    }
+    for i in 0..count {
+        let e = 6 + i * 16;
+        let entry = &data[e..e + 16];
+        let w = if entry[0] == 0 { 256 } else { entry[0] as u32 };
+        let h = if entry[1] == 0 { 256 } else { entry[1] as u32 };
+        let len = le_u32(entry, 8).unwrap_or(0) as usize;
+        let offset = le_u32(entry, 12).unwrap_or(0) as usize;
+        if len == 0 || offset.checked_add(len).is_none_or(|end| end > data.len()) {
+            report.error(
+                "ico-entry-outside-file",
+                format!(
+                    "entry {i} at {offset} ({len} bytes) outside {}-byte file",
+                    data.len()
+                ),
+            );
+            continue;
+        }
+        if offset < dir_end {
+            report.warning(
+                "ico-entry-overlaps-directory",
+                format!("entry {i} data overlaps the directory"),
+            );
+        }
+        let body = &data[offset..offset + len];
+        if body.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
+            let sub = audit_png(body);
+            if sub.has_errors() {
+                report.warning(
+                    "ico-png-entry-findings",
+                    format!("entry {i} PNG: {}", sub.summary()),
+                );
+            }
+            continue;
+        }
+        if body.len() < 40 {
+            report.error(
+                "ico-truncated-dib",
+                format!("entry {i} DIB header truncated"),
+            );
+            continue;
+        }
+        let dib_w = le_u32(body, 4).unwrap_or(0) as i32;
+        let dib_h2 = le_u32(body, 8).unwrap_or(0) as i32;
+        let bpp = le_u16(body, 14).unwrap_or(0);
+        if dib_w != w as i32 || dib_h2 != (h as i32) * 2 {
+            report.error(
+                "ico-dib-directory-mismatch",
+                format!("entry {i}: DIB {dib_w}x{} vs directory {w}x{h}", dib_h2 / 2),
+            );
+        }
+        if !matches!(bpp, 1 | 4 | 8 | 24 | 32) {
+            report.error("ico-bad-bpp", format!("entry {i} bit depth {bpp}"));
+        }
+    }
+    report
+}
+
+/// PAM audit: header fields, duplicate keys, TUPLTYPE/DEPTH
+/// agreement, exact body size.
+pub fn audit_pam(data: &[u8]) -> AuditReport {
+    let mut report = AuditReport::new("PAM");
+    if !crate::formats::is_pam(data) {
+        report.error("pam-bad-magic", "missing P7 magic");
+        return report;
+    }
+    let head_len = data[..data.len().min(4096)]
+        .windows(6)
+        .position(|w| w == b"ENDHDR")
+        .map(|at| at + 6);
+    let Some(head_len) = head_len else {
+        report.error("pam-missing-endhdr", "no ENDHDR in the first 4 KiB");
+        return report;
+    };
+    let Ok(text) = std::str::from_utf8(&data[..head_len]) else {
+        report.error("pam-header-not-text", "header is not UTF-8");
+        return report;
+    };
+    let (mut w, mut h, mut depth, mut maxval) = (0u64, 0u64, 0u64, 0u64);
+    let mut tupl = "";
+    let mut seen = HashSet::new();
+    for line in text.lines() {
+        let line = line.trim();
+        let mut parts = line.split_whitespace();
+        let (key, value) = (parts.next(), parts.next());
+        if let Some(key) = key {
+            if matches!(key, "WIDTH" | "HEIGHT" | "DEPTH" | "MAXVAL" | "TUPLTYPE")
+                && !seen.insert(key)
+            {
+                report.error("pam-duplicate-key", format!("duplicate {key}"));
+            }
+            if parts.next().is_some() && matches!(key, "WIDTH" | "HEIGHT" | "DEPTH" | "MAXVAL") {
+                report.warning("pam-extra-tokens", format!("extra tokens on {key} line"));
+            }
+        }
+        match (key, value) {
+            (Some("WIDTH"), Some(v)) => w = v.parse().unwrap_or(0),
+            (Some("HEIGHT"), Some(v)) => h = v.parse().unwrap_or(0),
+            (Some("DEPTH"), Some(v)) => depth = v.parse().unwrap_or(0),
+            (Some("MAXVAL"), Some(v)) => maxval = v.parse().unwrap_or(0),
+            (Some("TUPLTYPE"), Some(v)) => tupl = v,
+            _ => {}
+        }
+    }
+    check_pixel_claim(&mut report, "PAM", w, h);
+    if !(1..=4).contains(&depth) || maxval == 0 || maxval > 65535 {
+        report.error(
+            "pam-bad-depth-maxval",
+            format!("DEPTH {depth} / MAXVAL {maxval}"),
+        );
+        return report;
+    }
+    if !tupl.is_empty() {
+        let want = match tupl {
+            "BLACKANDWHITE" | "GRAYSCALE" => 1,
+            "BLACKANDWHITE_ALPHA" | "GRAYSCALE_ALPHA" => 2,
+            "RGB" => 3,
+            "RGB_ALPHA" => 4,
+            _ => 0,
+        };
+        if want == 0 {
+            report.error("pam-unknown-tupltype", format!("TUPLTYPE {tupl}"));
+        } else if want != depth {
+            report.error(
+                "pam-tupltype-depth-mismatch",
+                format!("TUPLTYPE {tupl} implies DEPTH {want}, header says {depth}"),
+            );
+        }
+        if tupl.starts_with("BLACKANDWHITE") && maxval != 1 {
+            report.warning(
+                "pam-blackandwhite-maxval",
+                format!("BLACKANDWHITE with MAXVAL {maxval} (spec: 1)"),
+            );
+        }
+    }
+    let mut body_at = head_len;
+    if data.get(body_at) == Some(&b'\r') {
+        body_at += 1;
+    }
+    if data.get(body_at) == Some(&b'\n') {
+        body_at += 1;
+    }
+    let bytes_per = if maxval > 255 { 2 } else { 1 };
+    let need = w.saturating_mul(h).saturating_mul(depth) * bytes_per;
+    let have = data.len().saturating_sub(body_at) as u64;
+    if have < need {
+        report.error(
+            "pam-truncated-body",
+            format!("body is {have} bytes, header needs {need}"),
+        );
+    } else if have > need {
+        report.warning(
+            "pam-trailing-bytes",
+            format!("{} trailing byte(s) after body", have - need),
+        );
+    }
+    report
+}
+
+/// PFM audit: header tokens, scale sanity, exact body size.
+pub fn audit_pfm(data: &[u8]) -> AuditReport {
+    let mut report = AuditReport::new("PFM");
+    if !crate::formats::is_pfm(data) {
+        report.error("pfm-bad-magic", "missing PF/Pf magic");
+        return report;
+    }
+    let color = data[1] == b'F';
+    let mut pos = 2usize;
+    let mut tokens: Vec<&str> = Vec::new();
+    while tokens.len() < 3 {
+        while pos < data.len() && data[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos < data.len() && data[pos] == b'#' {
+            while pos < data.len() && data[pos] != b'\n' {
+                pos += 1;
+            }
+            continue;
+        }
+        let start = pos;
+        while pos < data.len() && !data[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if start == pos {
+            report.error("pfm-truncated-header", "header tokens missing");
+            return report;
+        }
+        if pos - start > 64 {
+            report.error("pfm-token-too-long", "header token over 64 bytes");
+            return report;
+        }
+        match std::str::from_utf8(&data[start..pos]) {
+            Ok(t) => tokens.push(t),
+            Err(_) => {
+                report.error("pfm-header-not-text", "header token is not UTF-8");
+                return report;
+            }
+        }
+    }
+    if data.get(pos) == Some(&b'\r') && data.get(pos + 1) == Some(&b'\n') {
+        pos += 2;
+    } else {
+        pos += 1;
+    }
+    let w: u64 = tokens[0].parse().unwrap_or(0);
+    let h: u64 = tokens[1].parse().unwrap_or(0);
+    let scale: f32 = tokens[2].parse().unwrap_or(0.0);
+    check_pixel_claim(&mut report, "PFM", w, h);
+    if scale == 0.0 || !scale.is_finite() {
+        report.error("pfm-bad-scale", format!("scale {scale}"));
+    }
+    let channels = if color { 3 } else { 1 };
+    let need = w.saturating_mul(h).saturating_mul(channels) * 4;
+    let have = data.len().saturating_sub(pos) as u64;
+    if have < need {
+        report.error(
+            "pfm-truncated-body",
+            format!("body is {have} bytes, header needs {need}"),
+        );
+    } else if have > need {
+        report.warning(
+            "pfm-trailing-bytes",
+            format!("{} trailing byte(s) after body", have - need),
+        );
+    }
+    report
+}
+
+/// farbfeld audit: dimensions and exact body size.
+pub fn audit_farbfeld(data: &[u8]) -> AuditReport {
+    let mut report = AuditReport::new("farbfeld");
+    if data.len() < 16 || !data.starts_with(b"farbfeld") {
+        report.error("farbfeld-truncated-header", "missing farbfeld header");
+        return report;
+    }
+    let w = be_u32(data, 8).unwrap_or(0) as u64;
+    let h = be_u32(data, 12).unwrap_or(0) as u64;
+    check_pixel_claim(&mut report, "farbfeld", w, h);
+    let need = w.saturating_mul(h).saturating_mul(8);
+    let have = (data.len() - 16) as u64;
+    if have < need {
+        report.error(
+            "farbfeld-truncated-body",
+            format!("body is {have} bytes, header needs {need}"),
+        );
+    } else if have > need {
+        report.warning(
+            "farbfeld-trailing-bytes",
+            format!("{} trailing byte(s) after body", have - need),
+        );
+    }
+    report
+}
+
+/// PCX audit: header consistency, RLE scanline simulation
+/// (counting only, no pixel allocation) proving every row
+/// fills exactly, and trailer-palette presence for indexed
+/// images.
+pub fn audit_pcx(data: &[u8]) -> AuditReport {
+    let mut report = AuditReport::new("PCX");
+    if !crate::formats::is_pcx(data) {
+        report.error("pcx-header-inconsistent", "header fields do not form a PCX");
+        return report;
+    }
+    let bpp = data[3] as usize;
+    let planes = data[65] as usize;
+    let xmin = le_u16(data, 4).unwrap_or(0) as u64;
+    let ymin = le_u16(data, 6).unwrap_or(0) as u64;
+    let xmax = le_u16(data, 8).unwrap_or(0) as u64;
+    let ymax = le_u16(data, 10).unwrap_or(0) as u64;
+    let (w, h) = (xmax - xmin + 1, ymax - ymin + 1);
+    check_pixel_claim(&mut report, "PCX", w, h);
+    let bpl = le_u16(data, 66).unwrap_or(0) as usize;
+    let row_bytes = bpl * planes;
+    // Simulate RLE row filling without materialising pixels.
+    let mut pos = 128usize;
+    for row in 0..h {
+        let mut filled = 0usize;
+        while filled < row_bytes {
+            let Some(&byte) = data.get(pos) else {
+                report.error(
+                    "pcx-truncated-scanlines",
+                    format!("row {row} of {h} runs to EOF"),
+                );
+                return report;
+            };
+            pos += 1;
+            if byte >= 0xC0 {
+                let count = (byte & 0x3F) as usize;
+                if data.get(pos).is_none() {
+                    report.error("pcx-truncated-run", "RLE run value missing");
+                    return report;
+                }
+                pos += 1;
+                if count == 0 || filled + count > row_bytes {
+                    report.error(
+                        "pcx-run-overruns-scanline",
+                        format!("row {row}: run of {count} at {filled}/{row_bytes}"),
+                    );
+                    return report;
+                }
+                filled += count;
+            } else {
+                filled += 1;
+            }
+        }
+    }
+    if bpp == 8 && planes == 1 {
+        let has_trailer = data.len() >= 769 && data[data.len() - 769] == 0x0C;
+        if !has_trailer {
+            report.warning(
+                "pcx-missing-trailer-palette",
+                "256-colour PCX without the 0x0C trailer palette",
+            );
+        }
+    }
+    if pos < data.len() {
+        let trailer = if bpp == 8 && planes == 1 { 769 } else { 0 };
+        if data.len() - pos > trailer {
+            report.warning(
+                "pcx-trailing-bytes",
+                format!("{} byte(s) after scanline data", data.len() - pos - trailer),
+            );
+        }
+    }
+    report
+}
+
+// -------------------------------------------------------- corpus harness
+
+/// Deterministic xorshift64* RNG for corpus mutation. Same
+/// seed, same corpus, on every machine — a failing case is
+/// reproducible from its seed alone.
+#[derive(Clone, Debug)]
+pub struct Rng(u64);
+
+impl Rng {
+    pub fn new(seed: u64) -> Self {
+        // xorshift cannot start from zero.
+        Rng(if seed == 0 {
+            0x9E37_79B9_7F4A_7C15
+        } else {
+            seed
+        })
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    pub fn next_u32(&mut self) -> u32 {
+        (self.next_u64() >> 32) as u32
+    }
+
+    /// Uniform-ish value in `0..n` (`n` must be non-zero).
+    pub fn below(&mut self, n: usize) -> usize {
+        debug_assert!(n > 0);
+        (self.next_u64() % n as u64) as usize
+    }
+
+    pub fn byte(&mut self) -> u8 {
+        self.next_u64() as u8
+    }
+}
+
+/// Mutate `data` with `rounds` seeded operations chosen from
+/// the shapes that historically break image parsers: byte
+/// flips, zero/0xFF fills, truncation, extension with garbage,
+/// chunk duplication, and — most importantly — overwriting
+/// aligned u16/u32 fields with extreme values (0, 1, 0x7FFF,
+/// 0xFFFF, 0x7FFF_FFFF, 0xFFFF_FFFF) to forge dimensions,
+/// lengths and offsets.
+pub fn mutate(data: &[u8], rng: &mut Rng, rounds: usize) -> Vec<u8> {
+    let mut out = data.to_vec();
+    for _ in 0..rounds {
+        if out.is_empty() {
+            out.push(rng.byte());
+            continue;
+        }
+        match rng.below(8) {
+            0 => {
+                let at = rng.below(out.len());
+                out[at] ^= 1 << rng.below(8);
+            }
+            1 => {
+                let at = rng.below(out.len());
+                out[at] = if rng.below(2) == 0 { 0 } else { 0xFF };
+            }
+            2 => {
+                // Forge an aligned u16 field.
+                if out.len() >= 2 {
+                    let at = rng.below(out.len() - 1);
+                    let v = [0u16, 1, 0x7FFF, 0x8000, 0xFFFF][rng.below(5)];
+                    let bytes = if rng.below(2) == 0 {
+                        v.to_le_bytes()
+                    } else {
+                        v.to_be_bytes()
+                    };
+                    out[at..at + 2].copy_from_slice(&bytes);
+                }
+            }
+            3 => {
+                // Forge an aligned u32 field.
+                if out.len() >= 4 {
+                    let at = rng.below(out.len() - 3);
+                    let v =
+                        [0u32, 1, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFF, 100_000_000][rng.below(6)];
+                    let bytes = if rng.below(2) == 0 {
+                        v.to_le_bytes()
+                    } else {
+                        v.to_be_bytes()
+                    };
+                    out[at..at + 4].copy_from_slice(&bytes);
+                }
+            }
+            4 => {
+                let cut = rng.below(out.len());
+                out.truncate(cut);
+            }
+            5 => {
+                let extra = rng.below(64);
+                for _ in 0..extra {
+                    out.push(rng.byte());
+                }
+            }
+            6 => {
+                // Duplicate a slice (chunk/segment replay).
+                let start = rng.below(out.len());
+                let len = (1 + rng.below(64)).min(out.len() - start);
+                let slice: Vec<u8> = out[start..start + len].to_vec();
+                let at = rng.below(out.len());
+                for (i, b) in slice.into_iter().enumerate() {
+                    out.insert(at + i, b);
+                }
+            }
+            _ => {
+                // Zero or 0xFF a run.
+                let start = rng.below(out.len());
+                let len = (1 + rng.below(32)).min(out.len() - start);
+                let v = if rng.below(2) == 0 { 0 } else { 0xFF };
+                out[start..start + len].fill(v);
+            }
+        }
+        // Keep mutated cases bounded so a sweep stays fast and
+        // a single case cannot grow without limit.
+        if out.len() > 1_000_000 {
+            out.truncate(1_000_000);
+        }
+    }
+    out
+}
+
+/// What one pass over every untrusted-bytes entry point did,
+/// plus any invariant violations found in the results.
+#[derive(Clone, Debug, Default)]
+pub struct ParserOutcomes {
+    pub decoded_still: bool,
+    pub decoded_animation: bool,
+    pub exif_fields: usize,
+    pub xmp_empty: bool,
+    pub iptc_empty: bool,
+    pub audit_errors: usize,
+    pub invariant_violations: Vec<String>,
+}
+
+/// Run every parser the viewer applies to untrusted bytes and
+/// check the results for self-contradiction:
+///
+/// - a decoded still's pixel buffer matches its geometry and
+///   respects the pixel cap;
+/// - animation frames match the canvas geometry;
+/// - EXIF/XMP/IPTC fields respect their documented caps;
+/// - a successful metadata strip re-strips to a no-op (the
+///   stripped output carries nothing left to remove — the
+///   privacy claim the strip report makes).
+///
+/// Errors and `None`s are fine. Panics are not: they fail the
+/// caller, which is the point of the harness.
+pub fn run_parsers(data: &[u8]) -> ParserOutcomes {
+    let mut out = ParserOutcomes::default();
+    let mut violate = |msg: String| {
+        if out.invariant_violations.len() < 16 {
+            out.invariant_violations.push(msg);
+        }
+    };
+    match crate::decode_still(data) {
+        Ok(img) => {
+            out.decoded_still = true;
+            if img.pixels.len() as u64 != img.width as u64 * img.height as u64 {
+                violate(format!(
+                    "still {}x{} has {} pixels",
+                    img.width,
+                    img.height,
+                    img.pixels.len()
+                ));
+            }
+            if img.width as u64 * img.height as u64 > AUDIT_MAX_PIXELS {
+                violate(format!("still {}x{} over pixel cap", img.width, img.height));
+            }
+            if img.width == 0 || img.height == 0 {
+                violate("still decoded with a zero dimension".into());
+            }
+        }
+        Err(_) => {}
+    }
+    let _ = crate::decode_still_page(data, 1);
+    if let Some(anim) = crate::decode_animation(data) {
+        out.decoded_animation = true;
+        if anim.frames.len() < 2 {
+            violate(format!("animation with {} frame(s)", anim.frames.len()));
+        }
+        for (i, frame) in anim.frames.iter().enumerate() {
+            if frame.image.width != anim.width || frame.image.height != anim.height {
+                violate(format!(
+                    "animation frame {i} is {}x{}, canvas {}x{}",
+                    frame.image.width, frame.image.height, anim.width, anim.height
+                ));
+            }
+            if frame.image.pixels.len() as u64
+                != frame.image.width as u64 * frame.image.height as u64
+            {
+                violate(format!("animation frame {i} pixel buffer mismatch"));
+            }
+        }
+        // Player invariants under absurd elapsed values.
+        let mut player = crate::anim::Player::new(anim);
+        player.advance(u64::MAX);
+        player.advance(1_000_000);
+        let _ = player.current_image();
+        player.step_frame(i32::MIN);
+        player.step_frame(i32::MAX);
+        let _ = player.current_image();
+    }
+    let fields = crate::parse_exif_fields(data);
+    out.exif_fields = fields.len();
+    for (label, value) in &fields {
+        if value.chars().count() > 512 {
+            violate(format!("EXIF field {label} exceeds 512 chars"));
+        }
+    }
+    if let Some(o) = crate::parse_orientation(data) {
+        if !(1..=8).contains(&o) {
+            violate(format!("orientation {o} out of range"));
+        }
+    }
+    let xmp = crate::xmp_metadata(data);
+    out.xmp_empty = xmp.is_empty();
+    if xmp.keywords.len() > 64 {
+        violate(format!("XMP keywords {} over cap", xmp.keywords.len()));
+    }
+    if let Some(rating) = xmp.rating {
+        if !(-1..=5).contains(&rating) {
+            violate(format!("XMP rating {rating} out of range"));
+        }
+    }
+    let iptc = crate::iptc_metadata(data);
+    out.iptc_empty = iptc.is_empty();
+    if iptc.keywords.len() > 64 {
+        violate(format!("IPTC keywords {} over cap", iptc.keywords.len()));
+    }
+    let _ = crate::color_info(data);
+    let _ = crate::tiff_info(data);
+    let _ = crate::exif::format_name(data);
+    let audit = audit_image(data);
+    out.audit_errors = audit.error_count();
+    if audit.findings.len() > MAX_FINDINGS {
+        violate("audit findings over cap".into());
+    }
+    // Strip honesty: whatever strip_metadata claims to have
+    // removed must actually be gone — re-stripping its output
+    // removes nothing further.
+    if let Ok((clean, _)) = crate::strip_metadata(data, true) {
+        match crate::strip_metadata(&clean, true) {
+            Ok((_, second)) => {
+                if !second.removed.is_empty() {
+                    violate(format!(
+                        "strip output still carries removable metadata: {:?}",
+                        second.removed
+                    ));
+                }
+            }
+            Err(e) => violate(format!("strip output does not re-strip: {e}")),
+        }
+    }
+    out
+}
+
+/// Aggregate statistics from a corpus sweep.
+#[derive(Clone, Debug, Default)]
+pub struct CorpusStats {
+    pub cases: usize,
+    pub decoded_stills: usize,
+    pub decoded_animations: usize,
+    pub cases_with_exif: usize,
+    pub cases_with_audit_errors: usize,
+    pub invariant_violations: Vec<String>,
+}
+
+impl CorpusStats {
+    fn absorb(&mut self, outcomes: ParserOutcomes) {
+        self.cases += 1;
+        self.decoded_stills += outcomes.decoded_still as usize;
+        self.decoded_animations += outcomes.decoded_animation as usize;
+        self.cases_with_exif += (outcomes.exif_fields > 0) as usize;
+        self.cases_with_audit_errors += (outcomes.audit_errors > 0) as usize;
+        for v in outcomes.invariant_violations {
+            if self.invariant_violations.len() < 32 {
+                self.invariant_violations.push(v);
+            }
+        }
+    }
+
+    pub fn merge(&mut self, other: CorpusStats) {
+        self.cases += other.cases;
+        self.decoded_stills += other.decoded_stills;
+        self.decoded_animations += other.decoded_animations;
+        self.cases_with_exif += other.cases_with_exif;
+        self.cases_with_audit_errors += other.cases_with_audit_errors;
+        for v in other.invariant_violations {
+            if self.invariant_violations.len() < 32 {
+                self.invariant_violations.push(v);
+            }
+        }
+    }
+}
+
+/// Seeded mutation sweep: `iterations` mutations per seed,
+/// 1-8 mutation rounds each, all through [`run_parsers`].
+pub fn corpus_sweep(seeds: &[Vec<u8>], iterations: usize, seed: u64) -> CorpusStats {
+    let mut rng = Rng::new(seed);
+    let mut stats = CorpusStats::default();
+    for base in seeds {
+        for _ in 0..iterations {
+            let rounds = 1 + rng.below(8);
+            let case = mutate(base, &mut rng, rounds);
+            stats.absorb(run_parsers(&case));
+        }
+    }
+    stats
+}
+
+/// Every truncation of `seed` (0..len) through the parsers.
+pub fn truncation_sweep(seed: &[u8]) -> CorpusStats {
+    let mut stats = CorpusStats::default();
+    for cut in 0..seed.len() {
+        stats.absorb(run_parsers(&seed[..cut]));
+    }
+    stats
+}
+
+/// Every-byte mutation (zero / 0xFF / flip) at `stride`
+/// intervals through the parsers.
+pub fn byte_mutation_sweep(seed: &[u8], stride: usize) -> CorpusStats {
+    let mut stats = CorpusStats::default();
+    let stride = stride.max(1);
+    for at in (0..seed.len()).step_by(stride) {
+        for value in [0u8, 0xFF, seed[at] ^ 0xFF] {
+            if value == seed[at] {
+                continue;
+            }
+            let mut case = seed.to_vec();
+            case[at] = value;
+            stats.absorb(run_parsers(&case));
+        }
+    }
+    stats
+}
+
+// ------------------------------------------------------------ seed corpus
+
+fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
+    out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(body);
+    let mut crc_input = kind.to_vec();
+    crc_input.extend_from_slice(body);
+    out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
+}
+
+fn zlib_stored(raw: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x78, 0x01];
+    for (i, block) in raw.chunks(65_535).enumerate() {
+        let last = (i + 1) * 65_535 >= raw.len();
+        out.push(last as u8);
+        out.extend_from_slice(&(block.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(!(block.len() as u16)).to_le_bytes());
+        out.extend_from_slice(block);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in raw {
+        a = (a + byte as u32) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    out.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    out
+}
+
+/// Small valid PNG (RGBA8, stored zlib) with optional EXIF
+/// and XMP chunks, for corpus seeding.
+pub fn seed_png(width: u32, height: u32, with_metadata: bool) -> Vec<u8> {
+    let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    png_chunk(&mut png, b"IHDR", &ihdr);
+    if with_metadata {
+        png_chunk(&mut png, b"eXIf", &seed_exif_tiff());
+        let mut itxt = b"XML:com.adobe.xmp\0".to_vec();
+        itxt.extend([0, 0, 0, 0]);
+        itxt.extend_from_slice(seed_xmp_packet().as_bytes());
+        png_chunk(&mut png, b"iTXt", &itxt);
+    }
+    let mut raw = Vec::new();
+    for y in 0..height {
+        raw.push(0);
+        for x in 0..width {
+            raw.extend_from_slice(&[(x * 40) as u8, (y * 40) as u8, 128, 255]);
+        }
+    }
+    png_chunk(&mut png, b"IDAT", &zlib_stored(&raw));
+    png_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+/// Minimal valid APNG (2 frames, default image is frame 1).
+pub fn seed_apng() -> Vec<u8> {
+    let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&2u32.to_be_bytes());
+    ihdr.extend_from_slice(&2u32.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    png_chunk(&mut png, b"IHDR", &ihdr);
+    let mut actl = Vec::new();
+    actl.extend_from_slice(&2u32.to_be_bytes());
+    actl.extend_from_slice(&0u32.to_be_bytes());
+    png_chunk(&mut png, b"acTL", &actl);
+    let fctl = |seq: u32| {
+        let mut d = Vec::new();
+        for v in [seq, 2u32, 2, 0, 0] {
+            d.extend_from_slice(&v.to_be_bytes());
+        }
+        d.extend_from_slice(&1u16.to_be_bytes());
+        d.extend_from_slice(&10u16.to_be_bytes());
+        d.extend([0, 0]);
+        d
+    };
+    let frame = |rgba: [u8; 4]| {
+        let mut raw = Vec::new();
+        for _ in 0..2 {
+            raw.push(0);
+            raw.extend_from_slice(&rgba);
+            raw.extend_from_slice(&rgba);
+        }
+        zlib_stored(&raw)
+    };
+    png_chunk(&mut png, b"fcTL", &fctl(0));
+    png_chunk(&mut png, b"IDAT", &frame([255, 0, 0, 255]));
+    png_chunk(&mut png, b"fcTL", &fctl(1));
+    let mut fdat = 2u32.to_be_bytes().to_vec();
+    fdat.extend_from_slice(&frame([0, 255, 0, 255]));
+    png_chunk(&mut png, b"fdAT", &fdat);
+    png_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+/// Little-endian EXIF TIFF blob: IFD0 (make, orientation,
+/// ExifIFD + GPS pointers), ExifIFD (ISO, shutter), GPS IFD
+/// (valid DMS coordinates). Layout computed as built.
+pub fn seed_exif_tiff() -> Vec<u8> {
+    let mut t: Vec<u8> = Vec::new();
+    let u16le = |t: &mut Vec<u8>, v: u16| t.extend_from_slice(&v.to_le_bytes());
+    let u32le = |t: &mut Vec<u8>, v: u32| t.extend_from_slice(&v.to_le_bytes());
+    t.extend_from_slice(b"II");
+    u16le(&mut t, 42);
+    u32le(&mut t, 8);
+    // IFD0: 4 entries = 2 + 48 + 4 = 54 bytes, at 8..62.
+    // Strings at 62, ExifIFD after, GPS after, rationals last.
+    let make = b"CrabbyCam\0";
+    let strings_at = 62usize;
+    let exif_at = strings_at + make.len();
+    // ExifIFD: 2 entries = 2 + 24 + 4 = 30 bytes.
+    let gps_at = exif_at + 30;
+    // GPS: 4 entries = 2 + 48 + 4 = 54 bytes.
+    let rationals_at = gps_at + 54;
+    u16le(&mut t, 4);
+    // Make
+    u16le(&mut t, 0x010F);
+    u16le(&mut t, 2);
+    u32le(&mut t, make.len() as u32);
+    u32le(&mut t, strings_at as u32);
+    // Orientation = 6 (SHORT inline)
+    u16le(&mut t, 0x0112);
+    u16le(&mut t, 3);
+    u32le(&mut t, 1);
+    u16le(&mut t, 6);
+    u16le(&mut t, 0);
+    // ExifIFD pointer
+    u16le(&mut t, 0x8769);
+    u16le(&mut t, 4);
+    u32le(&mut t, 1);
+    u32le(&mut t, exif_at as u32);
+    // GPS pointer
+    u16le(&mut t, 0x8825);
+    u16le(&mut t, 4);
+    u32le(&mut t, 1);
+    u32le(&mut t, gps_at as u32);
+    u32le(&mut t, 0);
+    debug_assert_eq!(t.len(), strings_at);
+    t.extend_from_slice(make);
+    debug_assert_eq!(t.len(), exif_at);
+    u16le(&mut t, 2);
+    // Shutter 1/250 (rational at rationals_at)
+    u16le(&mut t, 0x829A);
+    u16le(&mut t, 5);
+    u32le(&mut t, 1);
+    u32le(&mut t, rationals_at as u32);
+    // ISO 400 inline
+    u16le(&mut t, 0x8827);
+    u16le(&mut t, 3);
+    u32le(&mut t, 1);
+    u16le(&mut t, 400);
+    u16le(&mut t, 0);
+    u32le(&mut t, 0);
+    debug_assert_eq!(t.len(), gps_at);
+    u16le(&mut t, 4);
+    // LatRef "N", Lat 51/1 30/1 0/1, LonRef "W", Lon 0/1 7/1 30/1
+    u16le(&mut t, 1);
+    u16le(&mut t, 2);
+    u32le(&mut t, 2);
+    t.extend_from_slice(b"N\0\0\0");
+    u16le(&mut t, 2);
+    u16le(&mut t, 5);
+    u32le(&mut t, 3);
+    u32le(&mut t, (rationals_at + 8) as u32);
+    u16le(&mut t, 3);
+    u16le(&mut t, 2);
+    u32le(&mut t, 2);
+    t.extend_from_slice(b"W\0\0\0");
+    u16le(&mut t, 4);
+    u16le(&mut t, 5);
+    u32le(&mut t, 3);
+    u32le(&mut t, (rationals_at + 32) as u32);
+    u32le(&mut t, 0);
+    debug_assert_eq!(t.len(), rationals_at);
+    for (n, d) in [
+        (1u32, 250u32),
+        (51, 1),
+        (30, 1),
+        (0, 1),
+        (0, 1),
+        (7, 1),
+        (30, 1),
+    ] {
+        u32le(&mut t, n);
+        u32le(&mut t, d);
+    }
+    t
+}
+
+/// JPEG carrying the seed EXIF blob in APP1, built from the
+/// crate's own encoder output with the segment spliced after
+/// SOI.
+pub fn seed_jpeg_with_exif() -> Vec<u8> {
+    let img = crate::synthetic_photo(3, 16, 12);
+    let jpeg = crate::encode_jpeg(&img, 85);
+    let mut payload = b"Exif\0\0".to_vec();
+    payload.extend_from_slice(&seed_exif_tiff());
+    let mut out = vec![0xFF, 0xD8, 0xFF, 0xE1];
+    out.extend_from_slice(&((payload.len() + 2) as u16).to_be_bytes());
+    out.extend_from_slice(&payload);
+    out.extend_from_slice(&jpeg[2..]);
+    out
+}
+
+/// Minimal uncompressed RGB TIFF (2x2), little-endian.
+pub fn seed_tiff() -> Vec<u8> {
+    // Tags: width, height, bits(8,8,8), compression, photo,
+    // strip offset, spp, rows/strip, strip byte counts.
+    let pixels: [u8; 12] = [255, 0, 0, 0, 255, 0, 0, 0, 255, 10, 20, 30];
+    let entries: [(u16, u16, u32, [u8; 4]); 9] = [
+        (256, 4, 1, 2u32.to_le_bytes()),
+        (257, 4, 1, 2u32.to_le_bytes()),
+        (258, 3, 3, [0; 4]), // patched below: points at bits array
+        (259, 3, 1, [1, 0, 0, 0]),
+        (262, 3, 1, [2, 0, 0, 0]),
+        (273, 4, 1, [0; 4]), // patched: strip offset
+        (277, 3, 1, [3, 0, 0, 0]),
+        (278, 4, 1, 2u32.to_le_bytes()),
+        (279, 4, 1, 12u32.to_le_bytes()),
+    ];
+    let ifd_at = 8usize;
+    let ifd_len = 2 + entries.len() * 12 + 4;
+    let bits_at = ifd_at + ifd_len;
+    let strip_at = bits_at + 6;
+    let mut out = Vec::new();
+    out.extend_from_slice(b"II");
+    out.extend_from_slice(&42u16.to_le_bytes());
+    out.extend_from_slice(&(ifd_at as u32).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    for (tag, typ, count, mut value) in entries {
+        if tag == 258 {
+            value = (bits_at as u32).to_le_bytes();
+        }
+        if tag == 273 {
+            value = (strip_at as u32).to_le_bytes();
+        }
+        out.extend_from_slice(&tag.to_le_bytes());
+        out.extend_from_slice(&typ.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&value);
+    }
+    out.extend_from_slice(&0u32.to_le_bytes());
+    for _ in 0..3 {
+        out.extend_from_slice(&8u16.to_le_bytes());
+    }
+    out.extend_from_slice(&pixels);
+    out
+}
+
+/// XMP packet with title/keywords/rating, via the crate's
+/// own packet builder.
+pub fn seed_xmp_packet() -> String {
+    crate::build_xmp_packet(&crate::XmpMetadata {
+        title: Some("Harbour at dusk".into()),
+        description: Some("Seed packet".into()),
+        creator: Some("Remy".into()),
+        keywords: vec!["harbour".into(), "dusk".into()],
+        rating: Some(4),
+        ..Default::default()
+    })
+    .expect("seed XMP packet builds")
+}
+
+/// Raw IPTC-IIM stream: headline, two keywords, date, byline.
+pub fn seed_iptc_stream() -> Vec<u8> {
+    let mut out = Vec::new();
+    for (dataset, text) in [
+        (5u8, "Harbour at dusk"),
+        (25, "harbour"),
+        (25, "dusk"),
+        (55, "20261219"),
+        (80, "Remy"),
+        (120, "Caption text"),
+    ] {
+        out.extend([0x1C, 2, dataset]);
+        out.extend_from_slice(&(text.len() as u16).to_be_bytes());
+        out.extend_from_slice(text.as_bytes());
+    }
+    out
+}
+
+/// Extended WebP container (VP8X + EXIF + XMP + VP8 stub).
+/// Structurally valid for audit purposes; the VP8 payload is
+/// a stub, so this seed is *not* claimed to decode.
+pub fn seed_webp_container() -> Vec<u8> {
+    let chunk = |kind: &[u8; 4], body: &[u8]| {
+        let mut v = kind.to_vec();
+        v.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        v.extend_from_slice(body);
+        if body.len() % 2 == 1 {
+            v.push(0);
+        }
+        v
+    };
+    let mut body = b"WEBP".to_vec();
+    // VP8X flags: EXIF | XMP; canvas 16x12 (stored minus one).
+    body.extend(chunk(b"VP8X", &[0x0C, 0, 0, 0, 15, 0, 0, 11, 0, 0]));
+    body.extend(chunk(b"EXIF", &seed_exif_tiff()));
+    body.extend(chunk(b"XMP ", seed_xmp_packet().as_bytes()));
+    body.extend(chunk(
+        b"VP8 ",
+        &[0x10, 0x02, 0x00, 0x9D, 0x01, 0x2A, 16, 0, 12, 0],
+    ));
+    let mut out = b"RIFF".to_vec();
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&body);
+    out
+}
+
+/// The standard corpus: one small valid seed per format the
+/// viewer parses, built by the crate's own encoders where
+/// they exist so seeds cannot drift from the writers.
+pub fn seed_corpus() -> Vec<(&'static str, Vec<u8>)> {
+    let img = crate::synthetic_photo(1, 16, 12);
+    let mut pam =
+        b"P7\nWIDTH 2\nHEIGHT 2\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n".to_vec();
+    pam.extend([255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 255, 9, 9, 9, 255]);
+    let mut pfm = b"PF\n2 2\n-1.0\n".to_vec();
+    for v in [0.0f32, 0.5, 1.0, 0.25] {
+        for _ in 0..3 {
+            pfm.extend(v.to_le_bytes());
+        }
+    }
+    let mut ff = b"farbfeld".to_vec();
+    ff.extend(2u32.to_be_bytes());
+    ff.extend(1u32.to_be_bytes());
+    ff.extend([0xFF; 16]);
+    // 2x2 32bpp ICO/DIB with AND mask.
+    let mut dib = Vec::new();
+    dib.extend(40u32.to_le_bytes());
+    dib.extend(2i32.to_le_bytes());
+    dib.extend(4i32.to_le_bytes());
+    dib.extend(1u16.to_le_bytes());
+    dib.extend(32u16.to_le_bytes());
+    dib.extend([0u8; 24]);
+    dib.extend([255, 0, 0, 255, 255, 255, 255, 255]);
+    dib.extend([0, 0, 255, 255, 0, 255, 0, 255]);
+    dib.extend([0u8; 8]);
+    let mut ico = vec![0, 0, 1, 0, 1, 0, 2, 2, 0, 0];
+    ico.extend(1u16.to_le_bytes());
+    ico.extend(32u16.to_le_bytes());
+    ico.extend((dib.len() as u32).to_le_bytes());
+    ico.extend(22u32.to_le_bytes());
+    ico.extend(&dib);
+    vec![
+        ("jpeg", crate::encode_jpeg(&img, 85)),
+        ("jpeg-exif", seed_jpeg_with_exif()),
+        ("png", seed_png(8, 6, false)),
+        ("png-metadata", seed_png(8, 6, true)),
+        ("apng", seed_apng()),
+        ("gif", crate::encode_gif(&img)),
+        ("webp-container", seed_webp_container()),
+        ("tiff", seed_tiff()),
+        ("exif-tiff", seed_exif_tiff()),
+        ("qoi", crate::encode_qoi(&img)),
+        ("tga", crate::encode_tga(&img)),
+        ("pcx", crate::encode_pcx(&img)),
+        ("ico", ico),
+        ("pam", pam),
+        ("pfm", pfm),
+        ("farbfeld", ff),
+        ("xmp", seed_xmp_packet().into_bytes()),
+        ("iptc", seed_iptc_stream()),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checked_math_rejects_overflow_and_over_cap() {
+        assert_eq!(checked_pixel_bytes(100, 100, 4, 1, 1_000_000), Some(40_000));
+        assert_eq!(checked_pixel_bytes(0, 100, 4, 1, 1_000_000), None);
+        assert_eq!(checked_pixel_bytes(u64::MAX, 2, 1, 1, u64::MAX), None);
+        assert_eq!(checked_pixel_bytes(10_000, 10_000, 4, 1, 1_000_000), None);
+        assert_eq!(checked_stride(3, 24, 4), Some(12));
+        assert_eq!(checked_stride(1, 1, 4), Some(4));
+        assert_eq!(
+            checked_stride(10, 8, 3),
+            None,
+            "align must be a power of two"
+        );
+        assert_eq!(checked_stride(u64::MAX, 32, 4), None);
+        assert!(range_within(10, 5, 15));
+        assert!(!range_within(10, 6, 15));
+        assert!(!range_within(u64::MAX - 1, 4, u64::MAX));
+        assert_eq!(crc32(b"IEND"), 0xAE42_6082);
+    }
+
+    #[test]
+    fn seeds_audit_without_errors_and_decode_where_claimed() {
+        for (name, seed) in seed_corpus() {
+            let report = audit_image(&seed);
+            assert!(
+                !report.has_errors(),
+                "seed {name} audits with errors: {:?}",
+                report.findings
+            );
+            let outcomes = run_parsers(&seed);
+            assert!(
+                outcomes.invariant_violations.is_empty(),
+                "seed {name}: {:?}",
+                outcomes.invariant_violations
+            );
+        }
+        // The still seeds really decode (webp-container and
+        // metadata-only seeds are audit fixtures, not claimed
+        // decodable).
+        for name in [
+            "jpeg", "png", "gif", "tiff", "qoi", "tga", "pcx", "ico", "pam", "pfm", "farbfeld",
+        ] {
+            let seed = &seed_corpus()
+                .into_iter()
+                .find(|(n, _)| *n == name)
+                .unwrap()
+                .1;
+            assert!(crate::decode_still(seed).is_ok(), "seed {name} decodes");
+        }
+        let apng = seed_apng();
+        assert!(crate::decode_animation(&apng).is_some());
+    }
+
+    #[test]
+    fn jpeg_audit_catches_trailing_and_truncation() {
+        let mut jpeg = seed_jpeg_with_exif();
+        assert!(audit_jpeg(&jpeg).has_code("jpeg-exif-present"));
+        jpeg.extend_from_slice(b"Exif\0\0appended-gps");
+        let report = audit_jpeg(&jpeg);
+        assert!(report.has_code("jpeg-trailing-after-eoi"), "{report:?}");
+        let truncated = &seed_jpeg_with_exif()[..40];
+        assert!(audit_jpeg(truncated).has_errors());
+        // Segment length forged past EOF.
+        let mut forged = seed_jpeg_with_exif();
+        forged[4] = 0xFF;
+        forged[5] = 0xFF;
+        assert!(audit_jpeg(&forged).has_code("jpeg-segment-overruns-file"));
+        let (segments, _) = jpeg_segments(&seed_jpeg_with_exif());
+        assert!(segments.iter().any(|s| s.marker == 0xE1));
+        assert!(segments.iter().any(|s| s.marker == 0xDA));
+    }
+
+    #[test]
+    fn png_audit_catches_crc_iend_and_apng_counts() {
+        let png = seed_png(4, 4, true);
+        let report = audit_png(&png);
+        assert!(!report.has_errors(), "{report:?}");
+        assert!(report.has_code("png-exif-present"));
+        // Flip a byte inside IDAT data: CRC must catch it.
+        let mut bad = png.clone();
+        let idat = bad.windows(4).position(|w| w == b"IDAT").unwrap();
+        bad[idat + 6] ^= 0xFF;
+        assert!(audit_png(&bad).has_code("png-crc-mismatch"));
+        // Drop IEND.
+        let no_iend = &png[..png.len() - 12];
+        assert!(audit_png(no_iend).has_code("png-missing-iend"));
+        // Trailing garbage.
+        let mut trailing = png.clone();
+        trailing.extend_from_slice(b"junk");
+        assert!(audit_png(&trailing).has_code("png-trailing-after-iend"));
+        // APNG frame count lie.
+        let mut apng = seed_apng();
+        let actl = apng.windows(4).position(|w| w == b"acTL").unwrap();
+        apng[actl + 7] = 9; // num_frames low byte
+                            // Fix the CRC so only the count is wrong.
+        let body_at = actl + 4;
+        let mut crc_input = b"acTL".to_vec();
+        crc_input.extend_from_slice(&apng[body_at..body_at + 8]);
+        let crc = crc32(&crc_input);
+        apng[body_at + 8..body_at + 12].copy_from_slice(&crc.to_be_bytes());
+        assert!(audit_png(&apng).has_code("png-apng-frame-count-mismatch"));
+        let (chunks, _) = png_chunks(&png);
+        assert!(chunks.iter().all(|c| c.crc_ok));
+    }
+
+    #[test]
+    fn webp_audit_catches_flag_lies_and_riff_size() {
+        let webp = seed_webp_container();
+        let report = audit_webp(&webp);
+        assert!(!report.has_errors(), "{report:?}");
+        assert!(report.has_code("webp-exif-present"));
+        // Clear the VP8X EXIF flag: chunk present, flag clear.
+        let mut lying = webp.clone();
+        lying[20] &= !0x08;
+        assert!(audit_webp(&lying).has_code("webp-chunk-without-vp8x-flag"));
+        // Claim ICC with no ICCP chunk.
+        let mut claiming = webp.clone();
+        claiming[20] |= 0x20;
+        assert!(audit_webp(&claiming).has_code("webp-vp8x-flag-without-chunk"));
+        // RIFF size lie.
+        let mut sized = webp.clone();
+        sized[4] = 0xFF;
+        assert!(audit_webp(&sized).has_code("webp-riff-size-mismatch"));
+    }
+
+    #[test]
+    fn gif_bmp_audits() {
+        let img = crate::synthetic_photo(1, 16, 12);
+        let gif = crate::encode_gif(&img);
+        assert!(!audit_gif(&gif).has_errors());
+        let mut no_trailer = gif.clone();
+        no_trailer.pop();
+        assert!(audit_gif(&no_trailer).has_errors());
+        let mut trailing = gif.clone();
+        trailing.extend_from_slice(b"junk");
+        assert!(audit_gif(&trailing).has_code("gif-trailing-after-trailer"));
+
+        // 2x2 24bpp BMP, stride 8, bottom-up.
+        let mut bmp = Vec::new();
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&70u32.to_le_bytes());
+        bmp.extend([0; 4]);
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&2i32.to_le_bytes());
+        bmp.extend_from_slice(&2i32.to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&24u16.to_le_bytes());
+        bmp.extend([0; 24]);
+        bmp.extend([0u8; 16]);
+        assert_eq!(bmp.len(), 70);
+        assert!(!audit_bmp(&bmp).has_errors(), "{:?}", audit_bmp(&bmp));
+        // Forged height: pixel array overruns the file.
+        let mut forged = bmp.clone();
+        forged[22..26].copy_from_slice(&100_000i32.to_le_bytes());
+        assert!(audit_bmp(&forged).has_code("bmp-pixel-array-overruns-file"));
+    }
+
+    #[test]
+    fn tiff_audit_catches_cycles_and_value_overruns() {
+        let tiff = seed_tiff();
+        assert!(!audit_tiff(&tiff).has_errors(), "{:?}", audit_tiff(&tiff));
+        // Next-IFD pointer back to IFD0: cycle.
+        let mut cyclic = tiff.clone();
+        let next_at = 8 + 2 + 9 * 12;
+        cyclic[next_at..next_at + 4].copy_from_slice(&8u32.to_le_bytes());
+        assert!(audit_tiff(&cyclic).has_code("tiff-ifd-cycle"));
+        // Strip offset forged past EOF (tag 273 value).
+        let mut forged = tiff.clone();
+        let strip_entry = 8 + 2 + 5 * 12;
+        forged[strip_entry + 8..strip_entry + 12].copy_from_slice(&0xFFFF_FF00u32.to_le_bytes());
+        // The value itself is inline (a LONG), so the audit
+        // does not flag it; the decoder must name the error.
+        assert!(crate::decode_tiff(&forged).is_err());
+        // EXIF blob: sub-IFD cycle via GPS pointer -> IFD0.
+        let exif = seed_exif_tiff();
+        assert!(
+            !audit_exif_tiff(&exif).has_errors(),
+            "{:?}",
+            audit_exif_tiff(&exif)
+        );
+        let mut exif_cycle = exif.clone();
+        // GPS pointer entry is IFD0 entry 3 (value at +8).
+        let gps_entry = 8 + 2 + 3 * 12;
+        exif_cycle[gps_entry + 8..gps_entry + 12].copy_from_slice(&8u32.to_le_bytes());
+        assert!(audit_exif_tiff(&exif_cycle).has_code("tiff-ifd-cycle"));
+    }
+
+    #[test]
+    fn xmp_iptc_audits() {
+        assert!(!audit_xmp_packet(&seed_xmp_packet()).has_errors());
+        let xxe = "<x:xmpmeta><!DOCTYPE rdf [<!ENTITY x \"y\">]></x:xmpmeta>";
+        assert!(audit_xmp_packet(xxe).has_code("xmp-doctype-entity"));
+        let unclosed = "<x:xmpmeta><dc:title>Hi</x:xmpmeta>";
+        assert!(audit_xmp_packet(unclosed).has_code("xmp-unclosed-element"));
+
+        assert!(!audit_iptc_stream(&seed_iptc_stream()).has_errors());
+        let mut truncated = seed_iptc_stream();
+        truncated.truncate(10);
+        assert!(audit_iptc_stream(&truncated).has_errors());
+        let mut bad_date = Vec::new();
+        bad_date.extend([0x1C, 2, 55]);
+        bad_date.extend_from_slice(&8u16.to_be_bytes());
+        bad_date.extend_from_slice(b"99999999");
+        assert!(audit_iptc_stream(&bad_date).has_code("iptc-bad-date"));
+    }
+
+    #[test]
+    fn still_format_audits_catch_forged_headers() {
+        // QOI: claim 10000x10000 in a tiny file.
+        let mut qoi = b"qoif".to_vec();
+        qoi.extend(10_000u32.to_be_bytes());
+        qoi.extend(10_000u32.to_be_bytes());
+        qoi.extend([3, 0]);
+        qoi.extend([0xC0]);
+        qoi.extend([0, 0, 0, 0, 0, 0, 0, 1]);
+        assert!(audit_qoi(&qoi).has_code("qoi-body-too-small"));
+
+        // farbfeld / PFM / PAM trailing + truncated.
+        let mut ff = b"farbfeld".to_vec();
+        ff.extend(4u32.to_be_bytes());
+        ff.extend(4u32.to_be_bytes());
+        assert!(audit_farbfeld(&ff).has_code("farbfeld-truncated-body"));
+        let pfm = b"PF\n2 2\n-1.0\nshort";
+        assert!(audit_pfm(pfm).has_code("pfm-truncated-body"));
+        let pam = b"P7\nWIDTH 2\nWIDTH 2\nHEIGHT 1\nDEPTH 3\nMAXVAL 255\nENDHDR\n123456";
+        assert!(audit_pam(pam).has_code("pam-duplicate-key"));
+
+        // PCX claiming rows the body cannot fill.
+        let img = crate::synthetic_photo(1, 16, 12);
+        let mut pcx = crate::encode_pcx(&img);
+        assert!(!audit_pcx(&pcx).has_errors());
+        pcx[10] = 0xFF;
+        pcx[11] = 0xFF; // ymax forged
+        assert!(audit_pcx(&pcx).has_errors());
+
+        // TGA / ICO seeds audit clean; forged ICO entry does not.
+        assert!(!audit_tga(&crate::encode_tga(&img)).has_errors());
+        let ico = seed_corpus()
+            .into_iter()
+            .find(|(n, _)| *n == "ico")
+            .unwrap()
+            .1;
+        assert!(!audit_ico(&ico).has_errors());
+        let mut forged_ico = ico.clone();
+        forged_ico[18] = 0xFF; // entry length low byte
+        forged_ico[19] = 0xFF;
+        assert!(audit_ico(&forged_ico).has_errors());
+    }
+
+    #[test]
+    fn unknown_data_is_not_clean() {
+        let report = audit_image(b"definitely not an image");
+        assert!(report.has_code("unknown-format"));
+        assert!(!report.is_clean());
+        assert!(report.summary().contains("error"));
+        assert_eq!(Severity::Error.label(), "error");
+    }
+
+    #[test]
+    fn rng_and_mutate_are_deterministic() {
+        let seed = seed_png(4, 4, true);
+        let a = mutate(&seed, &mut Rng::new(42), 8);
+        let b = mutate(&seed, &mut Rng::new(42), 8);
+        assert_eq!(a, b);
+        let c = mutate(&seed, &mut Rng::new(43), 8);
+        assert_ne!(a, c);
+        let mut rng = Rng::new(0);
+        assert_ne!(rng.next_u64(), rng.next_u64());
+    }
+
+    #[test]
+    fn corpus_sweep_holds_invariants() {
+        let seeds: Vec<Vec<u8>> = seed_corpus().into_iter().map(|(_, s)| s).collect();
+        let stats = corpus_sweep(&seeds, 300, 0xC0FFEE);
+        assert_eq!(stats.cases, seeds.len() * 300);
+        assert!(
+            stats.invariant_violations.is_empty(),
+            "{:?}",
+            stats.invariant_violations
+        );
+        // The sweep must actually exercise both outcomes.
+        assert!(stats.decoded_stills > 0);
+        assert!(stats.cases_with_audit_errors > 0);
+    }
+
+    #[test]
+    fn truncation_and_byte_mutation_sweeps_hold_invariants() {
+        for (name, seed) in seed_corpus() {
+            // Keep the sweep bounded: full truncation for all,
+            // byte mutation at a stride for the larger seeds.
+            let stats = truncation_sweep(&seed);
+            assert!(
+                stats.invariant_violations.is_empty(),
+                "truncation {name}: {:?}",
+                stats.invariant_violations
+            );
+            let stride = if seed.len() > 600 { 7 } else { 1 };
+            let stats = byte_mutation_sweep(&seed, stride);
+            assert!(
+                stats.invariant_violations.is_empty(),
+                "byte-mutation {name}: {:?}",
+                stats.invariant_violations
+            );
+        }
+    }
+
+    #[test]
+    fn merge_combines_stats() {
+        let mut a = CorpusStats::default();
+        a.merge(corpus_sweep(&[seed_png(2, 2, false)], 4, 7));
+        assert_eq!(a.cases, 4);
+    }
+}

@@ -124,8 +124,10 @@ impl Document {
     /// walks outward and a selection that already equals a
     /// unit moves to the next one. Returns false when the
     /// whole document is already selected (or it is empty).
-    /// Honest limit: there is no shrink-selection — the editor
-    /// does not keep a selection history, so Esc/click resets.
+    /// Each step is remembered for [`Document::shrink_selection`]
+    /// (Shift+Alt+Left), keyed to the text it was computed on:
+    /// editing the text or moving the selection off the ladder
+    /// makes shrink refuse rather than guess.
     /// Bracket/string detection is lexical (the highlighter's
     /// tokenisation masks strings/comments), not a parser;
     /// mismatched closers are ignored, never guessed at.
@@ -203,6 +205,23 @@ impl Document {
             .min_by_key(|&(s, e)| (e - s, usize::MAX - s));
         match best {
             Some((s, e)) => {
+                // Remember the step for shrink-selection. A
+                // ladder whose top no longer matches the
+                // current selection (the user clicked or
+                // typed between expansions) restarts here
+                // instead of stacking unrelated steps.
+                let hash = selection_text_hash(&self.text);
+                if self
+                    .selection_history
+                    .last()
+                    .is_some_and(|&(_, expanded, h)| expanded != (a, b) || h != hash)
+                {
+                    self.selection_history.clear();
+                }
+                self.selection_history.push(((a, b), (s, e), hash));
+                if self.selection_history.len() > 64 {
+                    self.selection_history.remove(0);
+                }
                 self.anchor = s;
                 self.cursor = e;
                 self.break_coalesce();
@@ -211,6 +230,40 @@ impl Document {
             }
             None => false,
         }
+    }
+
+    /// Shift+Alt+Left: walk the expand-selection ladder back
+    /// down one step, restoring the exact selection the last
+    /// expansion grew from. Returns false (and clears the
+    /// ladder) when there is nothing to shrink, when the
+    /// current selection is not the ladder's top step (the
+    /// user moved it since), or when the text changed since
+    /// the expansion — stale offsets are never selected.
+    pub fn shrink_selection(&mut self) -> bool {
+        let Some(&(previous, expanded, hash)) = self.selection_history.last() else {
+            return false;
+        };
+        if self.selection() != expanded || selection_text_hash(&self.text) != hash {
+            self.selection_history.clear();
+            return false;
+        }
+        self.selection_history.pop();
+        let (s, e) = previous;
+        // The hash guarantees the text is the one the offsets
+        // were computed on; clamp anyway so no caller-visible
+        // state can ever sit off a char boundary.
+        let clamp = |offset: usize| {
+            let mut offset = offset.min(self.text.len());
+            while !self.text.is_char_boundary(offset) {
+                offset -= 1;
+            }
+            offset
+        };
+        self.anchor = clamp(s);
+        self.cursor = clamp(e).max(self.anchor);
+        self.break_coalesce();
+        self.goal_col = None;
+        true
     }
 
     /// Byte range of the blank-line-delimited block containing
@@ -479,6 +532,16 @@ impl Document {
 /// that does not match the innermost opener is ignored
 /// (recovery), so hostile/mismatched text yields the pairs
 /// that are unambiguous and nothing invented.
+/// Hash of the document text a selection-ladder step was
+/// computed on (see `Document::shrink_selection`).
+fn selection_text_hash(text: &str) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
 fn bracket_pairs(text: &str, masked: &[bool]) -> Vec<(usize, usize)> {
     let mut stack: Vec<(char, usize)> = Vec::new();
     let mut pairs = Vec::new();
@@ -796,6 +859,54 @@ mod tests {
             "let x = f(alpha + beta);\nsecond line\n\nnext para\n"
         );
         assert!(!d.expand_selection());
+    }
+
+    #[test]
+    fn shrink_walks_the_expand_ladder_back_down() {
+        let mut d = doc("let x = f(alpha + beta);\nsecond line\n");
+        caret(&mut d, 10);
+        // Nothing expanded yet: shrink is an honest no-op.
+        assert!(!d.shrink_selection());
+        let mut seen = Vec::new();
+        while d.expand_selection() {
+            seen.push(d.selection());
+        }
+        assert!(seen.len() >= 3);
+        // Shrink restores each previous selection exactly,
+        // ending back at the original caret.
+        for expected in seen.iter().rev().skip(1) {
+            assert!(d.shrink_selection());
+            assert_eq!(d.selection(), *expected);
+        }
+        assert!(d.shrink_selection());
+        assert_eq!(d.selection(), (10, 10));
+        assert!(!d.shrink_selection());
+        // Re-expanding after shrinking starts a fresh ladder
+        // that shrinks again.
+        assert!(d.expand_selection());
+        assert_eq!(d.selected_text(), "alpha");
+        assert!(d.shrink_selection());
+        assert_eq!(d.selection(), (10, 10));
+    }
+
+    #[test]
+    fn shrink_refuses_after_edit_or_manual_move() {
+        // Editing between expand and shrink invalidates the
+        // ladder: stale offsets are never selected.
+        let mut d = doc("alpha beta\n");
+        caret(&mut d, 1);
+        assert!(d.expand_selection());
+        assert_eq!(d.selected_text(), "alpha");
+        d.insert("x"); // replaces the selection, text changes
+        assert!(!d.shrink_selection());
+        // Moving the selection off the ladder also refuses,
+        // and clears it so a later shrink cannot resurrect it.
+        let mut d = doc("alpha beta\n");
+        caret(&mut d, 1);
+        assert!(d.expand_selection());
+        caret(&mut d, 8);
+        assert!(!d.shrink_selection());
+        assert!(!d.shrink_selection());
     }
 
     #[test]

@@ -741,6 +741,17 @@ impl HostColors {
         }
     }
 
+    /// Correct the default foreground/background (window
+    /// scheme) without dropping program-set dynamic colours
+    /// or palette overrides.
+    pub fn set_defaults(&mut self, foreground: Rgb, background: Rgb) {
+        self.defaults[0] = foreground;
+        self.defaults[1] = background;
+        self.defaults[2] = foreground;
+        self.defaults[3] = background;
+        self.defaults[4] = foreground;
+    }
+
     fn slot_index(slot: ColorSlot) -> Option<usize> {
         Some(match slot {
             ColorSlot::Foreground => 0,

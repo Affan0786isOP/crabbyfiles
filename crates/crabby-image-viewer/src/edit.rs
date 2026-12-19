@@ -981,6 +981,9 @@ pub enum ExportFormat {
     Gif,
     Tga,
     Pcx,
+    Farbfeld,
+    Pam,
+    Tiff,
 }
 
 impl ExportFormat {
@@ -994,7 +997,10 @@ impl ExportFormat {
             ExportFormat::Qoi => ExportFormat::Gif,
             ExportFormat::Gif => ExportFormat::Tga,
             ExportFormat::Tga => ExportFormat::Pcx,
-            ExportFormat::Pcx => ExportFormat::Png,
+            ExportFormat::Pcx => ExportFormat::Farbfeld,
+            ExportFormat::Farbfeld => ExportFormat::Pam,
+            ExportFormat::Pam => ExportFormat::Tiff,
+            ExportFormat::Tiff => ExportFormat::Png,
         }
     }
 }
@@ -1010,6 +1016,9 @@ impl ExportFormat {
             ExportFormat::Gif => "gif",
             ExportFormat::Tga => "tga",
             ExportFormat::Pcx => "pcx",
+            ExportFormat::Farbfeld => "ff",
+            ExportFormat::Pam => "pam",
+            ExportFormat::Tiff => "tiff",
         }
     }
 
@@ -1042,6 +1051,10 @@ impl ExportFormat {
             ExportFormat::Tga => crate::formats::encode_tga(img),
             // PCX is 24-bit planar, alpha flattened on white.
             ExportFormat::Pcx => crate::formats::encode_pcx(img),
+            // farbfeld/PAM/TIFF are lossless with alpha.
+            ExportFormat::Farbfeld => crate::formats::encode_farbfeld(img),
+            ExportFormat::Pam => crate::formats::encode_pam(img),
+            ExportFormat::Tiff => crate::tiff::encode_tiff(img),
         }
     }
 }
@@ -1409,7 +1422,10 @@ mod tests {
         assert_eq!(ExportFormat::Qoi.next(), ExportFormat::Gif);
         assert_eq!(ExportFormat::Gif.next(), ExportFormat::Tga);
         assert_eq!(ExportFormat::Tga.next(), ExportFormat::Pcx);
-        assert_eq!(ExportFormat::Pcx.next(), ExportFormat::Png);
+        assert_eq!(ExportFormat::Pcx.next(), ExportFormat::Farbfeld);
+        assert_eq!(ExportFormat::Farbfeld.next(), ExportFormat::Pam);
+        assert_eq!(ExportFormat::Pam.next(), ExportFormat::Tiff);
+        assert_eq!(ExportFormat::Tiff.next(), ExportFormat::Png);
         let pcx = ExportFormat::Pcx.encode(&src);
         assert_eq!(crate::formats::decode_pcx(&pcx).unwrap().pixels, src.pixels);
         let qoi = ExportFormat::Qoi.encode(&src);
@@ -1419,6 +1435,19 @@ mod tests {
         assert_eq!(render::decode_image(&gif).unwrap().pixels.len(), 21);
         let tga = ExportFormat::Tga.encode(&src);
         assert_eq!(crate::formats::decode_tga(&tga).unwrap().pixels, src.pixels);
+        // farbfeld/PAM/TIFF round-trip losslessly incl. alpha
+        // (src carries a translucent pixel).
+        let ff = ExportFormat::Farbfeld.encode(&src);
+        assert_eq!(ExportFormat::Farbfeld.extension(), "ff");
+        assert_eq!(
+            crate::formats::decode_farbfeld(&ff).unwrap().pixels,
+            src.pixels
+        );
+        let pam = ExportFormat::Pam.encode(&src);
+        assert_eq!(crate::formats::decode_pam(&pam).unwrap().pixels, src.pixels);
+        let tiff = ExportFormat::Tiff.encode(&src);
+        assert_eq!(crate::tiff::decode_tiff(&tiff).unwrap().pixels, src.pixels);
+        assert_eq!(crate::decode_still(&tiff).unwrap().pixels, src.pixels);
     }
     #[test]
     fn export_write_never_overwrites_existing_copy() {

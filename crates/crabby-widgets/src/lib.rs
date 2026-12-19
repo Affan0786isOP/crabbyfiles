@@ -2,16 +2,21 @@
 //! calendar, weather, system, notes/to-do, media, battery,
 //! network), grid packing, shell focus/accessibility/layout
 //! diagnostics, JSON persistence, real Linux
-//! `/proc` + `/sys` readouts, live MPRIS media provider, honest stub providers for
-//! weather and media, and a semantic agent API with
+//! `/proc` + `/sys` readouts, Open-Meteo weather (no API
+//! key, foundation TLS + bounded HTTP), live MPRIS media
+//! over the D-Bus session bus (plus an honest stub media
+//! provider), and a semantic agent API with
 //! deny-by-default permissions, confirmation and audit.
 //!
 //! Pure Rust, no new dependencies. The GUI binary (`main.rs`)
 //! is a widget board window on the shared Crabby UI engine.
 //!
-//! Honest limits: weather and media have no provider/session
-//! backend connected yet and say so in-product rather than
-//! showing invented data; system/battery/network readouts are
+//! Honest limits: weather is current conditions only (no
+//! hourly forecast/alerts fetched; stale cache is labelled
+//! stale, failures show the reason); media is MPRIS on
+//! Linux only (Windows SMTC / macOS MediaRemote not
+//! implemented, labelled as such); system/battery/network
+//! readouts are
 //! real on Linux and labelled unavailable elsewhere; times
 //! use a fixed UTC offset (no timezone database / DST); the
 //! agent API is a library facade, not a network endpoint.
@@ -32,8 +37,9 @@ pub use agent::{
     ActionInfo, AgentApi, AgentPermissions, AuditEntry, ConfigPatch, MAX_AUDIT_ENTRIES,
 };
 pub use media::{
-    format_track_time, send_transport, MediaProvider, MediaSession, MediaState,
-    MprisMediaProvider, PlaybackState, StubMediaProvider, TransportAction,
+    format_track_time, player_names_from_list_names, sanitize_media_text, select_session,
+    send_transport, session_from_properties, MediaCommand, MediaProvider, MediaSession, MediaState,
+    MprisMediaProvider, MprisProvider, PlaybackState, StubMediaProvider, TransportAction,
 };
 pub use model::{
     Board, Placement, RefreshState, TodoItem, WidgetConfig, WidgetInstance, WidgetKind, WidgetSize,
@@ -67,7 +73,9 @@ pub use time::{
     unix_from_civil, Civil, OffsetSource,
 };
 pub use weather::{
-    format_temp, StubWeatherProvider, WeatherProvider, WeatherReading, WeatherState,
+    forecast_path, format_temp, geocode_path, parse_forecast, parse_geocode, parse_http_response,
+    percent_encode, redirect_path, sanitize_weather_text, wmo_condition, GeoPlace, HttpResponse,
+    OpenMeteoProvider, WeatherProvider, WeatherReading, WeatherState,
 };
 
 /// Wall-clock Unix seconds.

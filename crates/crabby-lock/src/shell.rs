@@ -11,7 +11,7 @@
 //! reports media as playing/paused with no track metadata, and
 //! reports the network kind with no SSID.
 //!
-//! SECURITY: the tree describes the preview only. The
+//! SECURITY: the tree is a read-only description only. The
 //! credential node reports "empty" / "entered", never the exact
 //! entry length, and no node offers an unlock, credential,
 //! user-switch or policy action to an agent.
@@ -204,7 +204,7 @@ pub fn accessibility_tree(
 ) -> Vec<AccessNode> {
     let feedback = controller.feedback(now_unix);
     let locked_out = matches!(feedback, EntryFeedback::LockedOut { .. });
-    let unlocked = controller.phase == LockPhase::UnlockedDemo;
+    let unlocked = controller.phase != LockPhase::Locked;
     let mut nodes = vec![node(
         "status:lock".into(),
         AccessRole::Status,
@@ -316,9 +316,10 @@ pub fn accessibility_tree(
         "status:battery".into(),
         AccessRole::Status,
         "Battery".into(),
-        match battery.state {
-            BatteryState::NoBattery => "AC power".into(),
-            _ => format!("{} percent", battery.percent.min(100)),
+        match (battery.state, battery.percent) {
+            (BatteryState::NoBattery, _) => "No battery, AC power".into(),
+            (_, Some(p)) => format!("{} percent", p.min(100)),
+            (_, None) => "Battery unknown".into(),
         },
         if battery.is_low() {
             "Battery is low".into()
@@ -542,7 +543,7 @@ pub fn diagnose(
             "Notification content is shown on the lock screen".into(),
         ));
     }
-    if battery.percent > 100 {
+    if battery.percent.map(|p| p > 100).unwrap_or(false) {
         out.push(diag(
             DiagnosticSeverity::Warning,
             "battery-percent-out-of-range",
@@ -576,7 +577,7 @@ pub fn diagnose(
         if media.duration_secs < 0
             || media.position_secs < 0
             || (media.duration_secs > 0 && media.position_secs > media.duration_secs)
-            || media.volume > 100
+            || media.volume.map(|v| v > 100).unwrap_or(false)
         {
             out.push(diag(
                 DiagnosticSeverity::Warning,
@@ -630,9 +631,10 @@ mod tests {
             state: PlaybackState::Playing,
             position_secs: 10,
             duration_secs: 200,
-            volume: 50,
+            volume: Some(50),
             can_next: true,
             can_previous: true,
+            can_play_pause: true,
         }
     }
 
@@ -769,7 +771,7 @@ mod tests {
             ..AutoLockPolicy::default()
         };
         let bad_battery = BatteryStatus {
-            percent: 150,
+            percent: Some(150),
             state: BatteryState::Discharging,
             minutes_remaining: Some(-5),
         };
