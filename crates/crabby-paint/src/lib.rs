@@ -160,6 +160,23 @@
 //! cells, barycentric gradient-mesh rendering, IDW
 //! scattered interpolation, `triangulate`). All
 //! library/agent-API only; GUI wiring is owed integration.
+//!
+//! Leap-13 depth: dense optical flow (Lucas–Kanade,
+//! Horn–Schunck, block matching, flow warping/frame
+//! interpolation, forward–backward occlusion, divergence/
+//! curl, `optical_flow`), restoration (PSF models,
+//! Richardson–Lucy and Wiener deconvolution, non-local
+//! means, TV denoise, adaptive median, Immerkäer noise
+//! estimation, `restore`), multi-frame fusion (Mertens
+//! exposure fusion, focus stacking with depth map, Debevec
+//! HDR merge/render, median/sigma-clipped stacking,
+//! `fusion`), Hough geometry (line/circle detection,
+//! segment extraction, vanishing point + RANSAC, mirror
+//! symmetry axis, dominant orientations, `hough`), and
+//! patch-based tools (PatchMatch nearest-neighbour fields,
+//! vote reconstruction, texture synthesis, Criminisi
+//! exemplar inpainting, `patchmatch`). All library/agent-
+//! API only; GUI wiring is owed integration.
 
 pub mod access;
 pub mod agent;
@@ -176,11 +193,15 @@ pub mod effects;
 pub mod filters;
 pub mod font_picker;
 pub mod frequency;
+pub mod fusion;
+pub mod hough;
 pub mod imaging;
 pub mod lut3d;
 pub mod morphology;
+pub mod optical_flow;
 pub mod paint_ops;
 pub mod palette;
+pub mod patchmatch;
 pub mod poisson;
 pub mod pro_tools;
 pub mod procedural;
@@ -189,6 +210,7 @@ pub mod pyramid;
 pub mod quantize;
 pub mod raster;
 pub mod register;
+pub mod restore;
 pub mod seam_carve;
 pub mod segment;
 pub mod selection_mask;
@@ -426,4 +448,31 @@ pub use triangulate::{
     barycentric, delaunay, nearest_point, render_gradient_mesh, sample_barycentric, sample_idw,
     voronoi_cells, Triangle, Triangulation, VoronoiCell, MAX_MESH_PIXELS, MAX_POINT_COORD,
     MAX_TRIANGULATION_POINTS,
+};
+
+pub use fusion::{
+    exposure_weight_map, focus_measure, focus_stack, fuse_exposures, mean_stack, median_stack,
+    merge_hdr, render_hdr, sigma_clipped_stack, stack_report, FocusMeasure, FusionWeights,
+    HdrImage, StackReport, MAX_FUSION_FRAMES, MAX_FUSION_LEVELS, MAX_FUSION_PIXELS,
+};
+pub use hough::{
+    dominant_orientations, edge_points, hough_circles, hough_lines, hough_lines_from_edges,
+    line_report, line_segments, symmetry_axis, vanishing_point, vanishing_point_ransac, EdgePoint,
+    HoughCircle, HoughLine, LineReport, LineSegment, SymmetryReport, MAX_CIRCLE_RADIUS,
+    MAX_DETECTIONS, MAX_HOUGH_PIXELS, MAX_RADIUS_STEPS, MAX_THETA_STEPS,
+};
+pub use optical_flow::{
+    block_matching, curl, divergence, flow_to_canvas, forward_backward_error, horn_schunck,
+    interpolate_frames, lucas_kanade, occlusion_mask, smooth_flow, warp_by_flow, FlowField,
+    FlowStats, MotionVector, MAX_BLOCK_SIDE, MAX_FLOW_ITERATIONS, MAX_FLOW_MAGNITUDE,
+    MAX_FLOW_PIXELS, MAX_FLOW_WINDOW, MAX_SEARCH_RADIUS,
+};
+pub use patchmatch::{
+    exemplar_inpaint, nearest_patch, patch_distance, patchmatch, reconstruct, synthesize_texture,
+    Nnf, MAX_PATCH_ITERATIONS, MAX_PATCH_PIXELS, MAX_PATCH_RADIUS,
+};
+pub use restore::{
+    adaptive_median, convolve_psf, estimate_noise_sigma, mean_squared_error, non_local_means,
+    richardson_lucy, sharpness, tv_denoise, wiener_deconvolve, Psf, MAX_NLM_PATCH, MAX_NLM_SEARCH,
+    MAX_PSF_SIDE, MAX_RESTORE_PIXELS, MAX_RL_ITERATIONS, MAX_TV_ITERATIONS,
 };
