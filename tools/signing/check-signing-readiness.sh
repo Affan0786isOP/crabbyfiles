@@ -37,6 +37,20 @@ grep_bounded() { # $1=pattern $2=file $3=cap-bytes
   head -c "$3" "$2" 2>/dev/null | grep -Eq "$1"
 }
 
+# Count lines matching a pattern in a bounded regular file.
+# Echoes the count; returns 2 when unusable (same rails as
+# grep_bounded). grep -c exits 1 on zero matches -- that is a
+# count of 0, not an error.
+count_bounded() { # $1=pattern $2=file $3=cap-bytes
+  [ -f "$2" ] || return 2
+  _size=$(wc -c < "$2" 2>/dev/null | tr -d ' \t')
+  case "$_size" in ''|*[!0-9]*) return 2 ;; esac
+  [ "$_size" -le "$3" ] || return 2
+  _n=$(head -c "$3" "$2" 2>/dev/null | grep -Ec "$1")
+  case "$_n" in ''|*[!0-9]*) return 2 ;; esac
+  printf '%s' "$_n"
+}
+
 # A variable counts as set only when it holds a non-whitespace
 # character: a blank/whitespace value (a common CI secret mistake)
 # must never read as [ready].
@@ -59,9 +73,12 @@ say "1. Ed25519 update/store manifest signing (offline seed)"
 # Some([...]); None, a missing/renamed file, or any other shape is
 # missing -- never infer "ready" from a failed grep.
 check_key() { # $1=file $2=const $3=label $4=seed-kind
-  if grep_bounded "$2: Option<\[u8; 32\]> = Some\(\[" "$1" 1048576; then
+  # Anchored to a non-comment declaration at line start: a
+  # commented-out `// pub const ... = Some([...])` (or a doc
+  # mention) must never read as pinned.
+  if grep_bounded "^[[:space:]]*(pub[[:space:]]+)?const[[:space:]]+$2:[[:space:]]*Option<\[u8; 32\]>[[:space:]]*=[[:space:]]*Some\(\[" "$1" 1048576; then
     ok "$3 $2 is pinned"
-  elif grep_bounded "$2: Option<\[u8; 32\]> = None;" "$1" 1048576; then
+  elif grep_bounded "^[[:space:]]*(pub[[:space:]]+)?const[[:space:]]+$2:[[:space:]]*Option<\[u8; 32\]>[[:space:]]*=[[:space:]]*None;" "$1" 1048576; then
     no "$3 $2 is None (no $4 seed generated/pinned)"
   else
     no "$3 $2 declaration not found in ${1#"$repo_root"/} (missing/renamed file, not a regular file, over 1048576 bytes, or unexpected shape; treating as unpinned)"
@@ -145,10 +162,23 @@ done
 if [ -z "$installer_yaml" ] || [ -z "$locale_yaml" ] || [ -z "$version_yaml" ]; then
   winget_problem="incomplete 3-file set (need version + installer + locale YAML)"
 elif [ -z "$winget_problem" ]; then
-  if ! grep_bounded '^[[:space:]]*(-[[:space:]]*)?InstallerSha256:[[:space:]]*"?[0-9A-Fa-f]{64}"?[[:space:]]*$' "$installer_yaml" 262144; then
+  # Exactly one InstallerSha256 and one InstallerUrl line: a
+  # second (valid-looking) entry must not mask a first bad one
+  # or vice versa, whichever a parser happens to pick.
+  sha_lines=$(count_bounded '^[[:space:]]*(-[[:space:]]*)?InstallerSha256:' "$installer_yaml" 262144) || sha_lines=bad
+  url_lines=$(count_bounded '^[[:space:]]*(-[[:space:]]*)?InstallerUrl:' "$installer_yaml" 262144) || url_lines=bad
+  if [ "$sha_lines" != "1" ]; then
+    winget_problem="expected exactly one InstallerSha256 line, found $sha_lines"
+  elif [ "$url_lines" != "1" ]; then
+    winget_problem="expected exactly one InstallerUrl line, found $url_lines"
+  elif grep_bounded '^[[:space:]]*(-[[:space:]]*)?InstallerSha256:[[:space:]]*['"'"'"]?0{64}['"'"'"]?[[:space:]]*$' "$installer_yaml" 262144; then
+    winget_problem="InstallerSha256 is the all-zero placeholder digest"
+  elif ! grep_bounded '^[[:space:]]*(-[[:space:]]*)?InstallerSha256:[[:space:]]*['"'"'"]?[0-9A-Fa-f]{64}['"'"'"]?[[:space:]]*$' "$installer_yaml" 262144; then
     winget_problem="InstallerSha256 is not a real 64-hex digest"
-  elif ! grep_bounded '^[[:space:]]*(-[[:space:]]*)?InstallerUrl:[[:space:]]*"?https://[^[:space:]"]*-setup\.exe"?[[:space:]]*$' "$installer_yaml" 262144; then
-    winget_problem="InstallerUrl is not an https setup.exe URL"
+  elif grep_bounded '^[[:space:]]*(-[[:space:]]*)?InstallerUrl:[[:space:]]*['"'"'"]?https://[^/@[:space:]'"'"'"]*@' "$installer_yaml" 262144; then
+    winget_problem="InstallerUrl carries userinfo/credentials"
+  elif ! grep_bounded '^[[:space:]]*(-[[:space:]]*)?InstallerUrl:[[:space:]]*['"'"'"]?https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~+-]+)*-setup\.exe['"'"'"]?[[:space:]]*$' "$installer_yaml" 262144; then
+    winget_problem="InstallerUrl is not a plain https setup.exe URL (no userinfo/query/fragment)"
   fi
 fi
 if [ -z "$winget_problem" ]; then

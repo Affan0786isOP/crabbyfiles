@@ -7,7 +7,7 @@
 //!
 //! * URL tracking-parameter stripping (`utm_*`, click ids,
 //!   share tokens) plus redirect unwrapping
-//!   (`?url=`/`?u=`/`?redirect=` wrappers, one level,
+//!   (`?url=`/`?u=`/`?redirect=` wrappers, depth-capped,
 //!   scheme-checked so a wrapper cannot smuggle
 //!   `javascript:` out);
 //! * code dedent (common-indent removal, tab-aware) and
@@ -35,6 +35,11 @@ pub const MAX_SMART_INPUT_BYTES: usize = 512 * 1024;
 pub const MAX_SMART_LINES: usize = 20_000;
 /// Pipeline steps.
 pub const MAX_PIPELINE_STEPS: usize = 16;
+/// Redirect-unwrap depth cap. One layer is the norm;
+/// a small explicit cap stops nested `?url=` chains from
+/// recursing without bound (stack overflow on hostile
+/// input) while tolerating double-wrapped share links.
+pub const MAX_REDIRECT_DEPTH: usize = 3;
 /// Wrap width bounds.
 pub const MIN_WRAP_WIDTH: usize = 20;
 pub const MAX_WRAP_WIDTH: usize = 200;
@@ -45,6 +50,17 @@ fn guard(input: &str) -> Result<(), String> {
     }
     if looks_sensitive(input) {
         return Err("sensitive content is refused".into());
+    }
+    Ok(())
+}
+
+/// Line-based transforms refuse over-cap line counts
+/// outright: silently truncating at the cap would lose
+/// every line past it while reporting success.
+fn guard_lines(input: &str) -> Result<(), String> {
+    // Byte cap already bounds this scan.
+    if input.lines().count() > MAX_SMART_LINES {
+        return Err("input exceeds smart-paste line cap".into());
     }
     Ok(())
 }
@@ -153,9 +169,14 @@ fn percent_decode(input: &str, plus_as_space: bool) -> String {
 }
 
 /// Clean one URL: strip tracking params and userinfo,
-/// unwrap one redirect layer. Non-URL input is an error;
+/// unwrap redirect layers up to `MAX_REDIRECT_DEPTH`.
+/// Non-URL input is an error;
 /// only http/https survive unwrapping.
 pub fn clean_url(input: &str) -> Result<CleanedUrl, String> {
+    clean_url_depth(input, 0)
+}
+
+fn clean_url_depth(input: &str, depth: usize) -> Result<CleanedUrl, String> {
     if input.len() > MAX_SMART_INPUT_BYTES {
         return Err("input exceeds smart-paste byte cap".into());
     }
@@ -201,7 +222,10 @@ pub fn clean_url(input: &str) -> Result<CleanedUrl, String> {
                 let decoded = percent_decode(value, false);
                 let lower = decoded.to_ascii_lowercase();
                 if lower.starts_with("http://") || lower.starts_with("https://") {
-                    let inner = clean_url(&decoded)?;
+                    if depth >= MAX_REDIRECT_DEPTH {
+                        return Err("redirect nesting exceeds depth cap".into());
+                    }
+                    let inner = clean_url_depth(&decoded, depth + 1)?;
                     return Ok(CleanedUrl {
                         url: inner.url,
                         removed_params: inner.removed_params + 1,
@@ -285,13 +309,24 @@ pub fn clean_urls_in_text(input: &str) -> Result<(String, usize), String> {
         let suffix = &token[trimmed.len()..];
         let lower = trimmed.to_ascii_lowercase();
         if lower.starts_with("http://") || lower.starts_with("https://") {
-            if let Ok(cleaned) = clean_url(trimmed) {
-                if cleaned.url != trimmed {
-                    changed += 1;
+            match clean_url(trimmed) {
+                Ok(cleaned) => {
+                    if cleaned.url != trimmed {
+                        changed += 1;
+                    }
+                    out.push_str(&cleaned.url);
+                    out.push_str(suffix);
+                    continue;
                 }
-                out.push_str(&cleaned.url);
-                out.push_str(suffix);
-                continue;
+                Err(_) => {
+                    // Never pass a refused URL through
+                    // verbatim: it may carry userinfo or a
+                    // sensitive kept parameter. Redact it.
+                    changed += 1;
+                    out.push_str("[url-redacted]");
+                    out.push_str(suffix);
+                    continue;
+                }
             }
         }
         out.push_str(token);
@@ -352,6 +387,7 @@ pub struct IndentReport {
 
 pub fn indent_report(input: &str) -> Result<IndentReport, String> {
     guard(input)?;
+    guard_lines(input)?;
     let mut report = IndentReport {
         lines: 0,
         common_indent: usize::MAX,
@@ -359,7 +395,7 @@ pub fn indent_report(input: &str) -> Result<IndentReport, String> {
         space_indented: 0,
         mixed: false,
     };
-    for line in input.lines().take(MAX_SMART_LINES) {
+    for line in input.lines() {
         if line.trim().is_empty() {
             continue;
         }
@@ -385,13 +421,14 @@ pub fn indent_report(input: &str) -> Result<IndentReport, String> {
 /// non-blank line. Returns (text, columns removed).
 pub fn dedent(input: &str) -> Result<(String, usize), String> {
     guard(input)?;
+    guard_lines(input)?;
     let report = indent_report(input)?;
     let common = report.common_indent;
     if common == 0 {
         return Ok((input.to_string(), 0));
     }
     let mut out = String::with_capacity(input.len());
-    for (i, line) in input.lines().take(MAX_SMART_LINES).enumerate() {
+    for (i, line) in input.lines().enumerate() {
         if i > 0 {
             out.push('\n');
         }
@@ -434,12 +471,13 @@ pub fn reindent(
     use_tabs: bool,
 ) -> Result<String, String> {
     guard(input)?;
+    guard_lines(input)?;
     if !(1..=16).contains(&to_width) {
         return Err("target indent width out of range".into());
     }
     let from = if from_width == 0 {
         let mut smallest = usize::MAX;
-        for line in input.lines().take(MAX_SMART_LINES) {
+        for line in input.lines() {
             if line.trim().is_empty() {
                 continue;
             }
@@ -459,7 +497,7 @@ pub fn reindent(
         return Err("source indent width out of range".into());
     };
     let mut out = String::with_capacity(input.len());
-    for (i, line) in input.lines().take(MAX_SMART_LINES).enumerate() {
+    for (i, line) in input.lines().enumerate() {
         if i > 0 {
             out.push('\n');
         }
@@ -508,10 +546,11 @@ fn looks_like_list_or_code(line: &str) -> bool {
 /// break paragraphs and pass through untouched.
 pub fn unwrap_paragraphs(input: &str) -> Result<(String, usize), String> {
     guard(input)?;
+    guard_lines(input)?;
     let mut out: Vec<String> = Vec::new();
     let mut joins = 0usize;
     let mut in_fence = false;
-    for line in input.lines().take(MAX_SMART_LINES) {
+    for line in input.lines() {
         if line.trim_start().starts_with("```") {
             in_fence = !in_fence;
             out.push(line.to_string());
@@ -551,11 +590,12 @@ pub fn unwrap_paragraphs(input: &str) -> Result<(String, usize), String> {
 /// through. Width is in characters, not bytes.
 pub fn wrap_paragraphs(input: &str, width: usize) -> Result<String, String> {
     guard(input)?;
+    guard_lines(input)?;
     if !(MIN_WRAP_WIDTH..=MAX_WRAP_WIDTH).contains(&width) {
         return Err("wrap width out of range".into());
     }
     let mut out: Vec<String> = Vec::new();
-    for line in input.lines().take(MAX_SMART_LINES) {
+    for line in input.lines() {
         if line.trim().is_empty() || looks_like_list_or_code(line) {
             out.push(line.to_string());
             continue;
@@ -733,6 +773,7 @@ impl SmartStep {
             SmartStep::AsciiPunctuation => ascii_punctuation(input),
             SmartStep::SmartPunctuation => smart_punctuation(input),
             SmartStep::TrimTrailingWhitespace => {
+                guard_lines(input)?;
                 let mut changed = 0usize;
                 let lines: Vec<&str> = input
                     .lines()
@@ -929,5 +970,89 @@ mod tests {
             let _ = smart_punctuation(s);
             let _ = run_pipeline(s, &[SmartStep::CleanUrls, SmartStep::Unwrap]);
         }
+    }
+
+    #[test]
+    fn nested_redirect_depth_capped() {
+        // Percent-encode a wrapper layer by layer: without a
+        // depth cap this recurses once per layer.
+        let encode = |u: &str| {
+            u.replace('%', "%25")
+                .replace(':', "%3A")
+                .replace('/', "%2F")
+                .replace('?', "%3F")
+                .replace('=', "%3D")
+                .replace('&', "%26")
+        };
+        let mut url = "https://real.example.com/a".to_string();
+        for _ in 0..MAX_REDIRECT_DEPTH {
+            url = format!("https://l.example.com/?url={}", encode(&url));
+        }
+        // Exactly at the cap: unwraps fully.
+        let c = clean_url(&url).unwrap();
+        assert_eq!(c.url, "https://real.example.com/a");
+        assert!(c.unwrapped_redirect);
+        // Far past the cap: refused, not a stack overflow.
+        let mut deep = "https://real.example.com/a".to_string();
+        for _ in 0..200 {
+            deep = format!("https://l.example.com/?url={}", encode(&deep));
+        }
+        assert!(clean_url(&deep).is_err());
+    }
+
+    #[test]
+    fn over_line_cap_refused_not_truncated() {
+        let many = "x\n".repeat(MAX_SMART_LINES + 1);
+        assert!(dedent(&many).is_err());
+        assert!(reindent(&many, 0, 4, false).is_err());
+        assert!(unwrap_paragraphs(&many).is_err());
+        assert!(wrap_paragraphs(&many, 72).is_err());
+        assert!(indent_report(&many).is_err());
+        assert!(run_pipeline(&many, &[SmartStep::TrimTrailingWhitespace]).is_err());
+        // Exactly at the cap still works and loses nothing.
+        let at_cap = "x\n".repeat(MAX_SMART_LINES);
+        let (out, _) = unwrap_paragraphs(&at_cap).unwrap();
+        assert_eq!(out.lines().count(), 1); // joined, not dropped
+        let (out2, _) = dedent(&at_cap).unwrap();
+        assert_eq!(out2.lines().count(), MAX_SMART_LINES);
+    }
+
+    #[test]
+    fn refused_url_in_text_redacted_not_passed_through() {
+        // Sensitive kept parameter: clean_url refuses, and
+        // the original token must not survive in the text.
+        let secret = "ghp_1234567890abcdefghij";
+        let text = format!("see https://example.com/?x={secret} end");
+        // Whole-input guard may refuse outright; either way
+        // the secret never comes back.
+        match clean_urls_in_text(&text) {
+            Ok((out, n)) => {
+                assert!(!out.contains(secret));
+                assert!(out.contains("[url-redacted]"));
+                assert_eq!(n, 1);
+            }
+            Err(_) => {}
+        }
+        // Malformed URL token: redacted, not passed through.
+        let (out, n) = clean_urls_in_text("go https://?a=b now").unwrap();
+        assert!(!out.contains("?a=b"));
+        assert!(out.contains("[url-redacted]"));
+        assert_eq!(n, 1);
+        // Over-depth nested redirect in prose: redacted.
+        let encode = |u: &str| {
+            u.replace('%', "%25")
+                .replace(':', "%3A")
+                .replace('/', "%2F")
+                .replace('?', "%3F")
+                .replace('=', "%3D")
+        };
+        let mut deep = "https://real.example.com/a".to_string();
+        for _ in 0..10 {
+            deep = format!("https://l.example.com/?url={}", encode(&deep));
+        }
+        let (out2, n2) = clean_urls_in_text(&format!("see {deep} end")).unwrap();
+        assert!(out2.contains("[url-redacted]"));
+        assert!(!out2.contains("l.example.com"));
+        assert_eq!(n2, 1);
     }
 }

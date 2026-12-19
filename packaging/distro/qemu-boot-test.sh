@@ -98,6 +98,21 @@ if [ -e "$LOG" ] && [ ! -f "$LOG" ]; then
   echo "FAIL: serial log exists and is not a regular file: $LOG" >&2; exit 2
 fi
 
+# ISO path injection guard: a leading dash would be parsed as a
+# qemu option value shape and a comma/control char breaks the
+# -drive/-serial option grammar the path is interpolated near.
+# Refuse both (rc2) before any tool or boot work.
+check_iso_path() { # iso
+  case "$1" in
+    ''|-*|*,*)
+      echo "FAIL: unsafe ISO path (empty, leading dash or comma): $1" >&2
+      exit 2 ;;
+  esac
+  if printf '%s' "$1" | LC_ALL=C grep -q '[[:cntrl:]]'; then
+    echo "FAIL: ISO path contains control characters: $1" >&2; exit 2
+  fi
+}
+check_iso_path "$ISO"
 [ -f "$ISO" ] || { echo "FAIL: ISO not found: $ISO" >&2; exit 1; }
 command -v qemu-system-x86_64 >/dev/null || {
   echo "FAIL: qemu-system-x86_64 not installed" >&2; exit 1; }

@@ -14,7 +14,7 @@
 //! 2 successes" is the whole reasoning, shown to the user.
 
 use crate::detection::{RuntimeInstall, RuntimeKind};
-use crate::textfmt::{open_store_file, refuse_symlinked_store_parent};
+use crate::textfmt::{esc, open_store_file, refuse_symlinked_store_parent, unesc};
 
 pub const MAX_RECORDS: usize = 512;
 
@@ -24,6 +24,11 @@ pub const MAX_RECORDS: usize = 512;
 pub const MAX_STORE_BYTES: u64 = 1024 * 1024;
 /// Same-kind failures on one runtime before it is avoided.
 pub const AVOID_AFTER: u32 = 2;
+
+/// Cap on a normalized stderr signature's length in bytes, as
+/// enforced by [`normalize_signature`]. A longer stored signature
+/// was not written by this code (hand-edited or merged store).
+pub const MAX_SIGNATURE_LEN: usize = 120;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FailureKind {
@@ -191,7 +196,7 @@ pub fn normalize_signature(stderr_tail: &str) -> String {
         } else {
             out.push(ch.to_ascii_lowercase());
         }
-        if out.len() >= 120 {
+        if out.len() >= MAX_SIGNATURE_LEN {
             break;
         }
     }
@@ -384,6 +389,14 @@ impl FailureStore {
         stderr_tail: &str,
         at_unix: i64,
     ) -> Option<FailureKind> {
+        // A runtime id is an identifier, never free text: control
+        // characters (newline/tab above all) in it could forge
+        // store lines downstream, so refuse to record it at all.
+        // Persistence escaping below is the second line of defence
+        // for program names, which legitimately may contain them.
+        if runtime_id.chars().any(char::is_control) {
+            return None;
+        }
         if !self.recording_allowed(program) {
             return None;
         }
@@ -404,6 +417,9 @@ impl FailureStore {
 
     /// Record a success if consent allows; false when not recorded.
     pub fn record_success(&mut self, program: &std::path::Path, runtime_id: &str) -> bool {
+        if runtime_id.chars().any(char::is_control) {
+            return false;
+        }
         if !self.recording_allowed(program) {
             return false;
         }
@@ -624,28 +640,47 @@ impl FailureStore {
     }
 
     // -------------------------------------------------- persistence
-    // One record per line, tab-separated, signature last (it may
-    // contain spaces but never tabs/newlines after normalization).
+    // One record per line, tab-separated, signature last.
     // `S\tprogram\truntime\tcount` for successes.
+    //
+    // Every free-text field (program, runtime, exclusion,
+    // signature) is escaped with `textfmt::esc` on write and
+    // `textfmt::unesc` on read, so a newline/tab/backslash in a
+    // program name or runtime id can never forge a consent (`C`),
+    // exclusion (`X`), or record (`F`/`S`) line. The remaining
+    // fields are fixed tokens/numbers from enums and integers and
+    // need no escaping.
+    //
+    // Backward compatibility: pre-escaping files stored these
+    // fields raw. `unesc` is tolerant of legacy plain values —
+    // a value with no backslash escapes passes through unchanged,
+    // which covers every program/runtime/signature the old writer
+    // could produce from normal names. The one unavoidable
+    // ambiguity: a legacy value containing a literal `\t`, `\n`,
+    // `\r`, or `\\` sequence now decodes as the escaped character
+    // (and a lone legacy backslash before another character is
+    // dropped by `unesc`). Such values could only come from a
+    // program name or runtime id containing a backslash, and the
+    // decoded form is then re-escaped losslessly on the next save.
 
     pub fn to_text(&self) -> String {
         let mut out = String::from("# crabby-compat failure learning v1\n");
         out.push_str(&format!("C\t{}\n", self.consent.as_str()));
         for key in &self.excluded {
-            out.push_str(&format!("X\t{key}\n"));
+            out.push_str(&format!("X\t{}\n", esc(key)));
         }
         for r in &self.records {
             out.push_str(&format!(
                 "F\t{}\t{}\t{}\t{}\t{}\n",
-                r.program,
-                r.runtime_id,
+                esc(&r.program),
+                esc(&r.runtime_id),
                 r.kind.as_str(),
                 r.at_unix,
-                r.signature.replace(['\t', '\n'], " ")
+                esc(&r.signature)
             ));
         }
         for (p, r, n) in &self.successes {
-            out.push_str(&format!("S\t{p}\t{r}\t{n}\n"));
+            out.push_str(&format!("S\t{}\t{}\t{n}\n", esc(p), esc(r)));
         }
         out
     }
@@ -669,26 +704,25 @@ impl FailureStore {
                     None => skipped += 1,
                 },
                 ["X", program] => {
-                    if !store.excluded.iter().any(|k| k == program) {
-                        store.excluded.push(program.to_string());
+                    let program = unesc(program);
+                    if !store.excluded.contains(&program) {
+                        store.excluded.push(program);
                     }
                 }
                 ["F", program, runtime, kind, at, signature] => {
                     match (FailureKind::from_str(kind), at.parse::<i64>()) {
                         (Some(kind), Ok(at_unix)) => store.records.push(FailureRecord {
-                            program: program.to_string(),
-                            runtime_id: runtime.to_string(),
+                            program: unesc(program),
+                            runtime_id: unesc(runtime),
                             kind,
-                            signature: signature.to_string(),
+                            signature: unesc(signature),
                             at_unix,
                         }),
                         _ => skipped += 1,
                     }
                 }
                 ["S", program, runtime, count] => match count.parse::<u32>() {
-                    Ok(n) => store
-                        .successes
-                        .push((program.to_string(), runtime.to_string(), n)),
+                    Ok(n) => store.successes.push((unesc(program), unesc(runtime), n)),
                     Err(_) => skipped += 1,
                 },
                 _ => skipped += 1,
@@ -708,6 +742,14 @@ impl FailureStore {
     /// Number of (program, runtime) success-count entries.
     pub fn success_entries(&self) -> usize {
         self.successes.len()
+    }
+
+    /// The (program, runtime_id, count) success entries, in
+    /// stored order. Recording merges repeat successes into one
+    /// entry, so duplicate pairs here mean a hand-edited or
+    /// merged store (see `learn_status`).
+    pub fn successes(&self) -> &[(String, String, u32)] {
+        &self.successes
     }
 }
 
@@ -1090,5 +1132,50 @@ mod tests {
         // Directory target refused.
         assert!(save_store_file(&dir, &store).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hostile_fields_cannot_forge_consent_or_records() {
+        // A program name carrying a forged consent + exclusion
+        // payload: escaped on write, exact on read, and the real
+        // consent (off) is not overridden by the forgery.
+        let hostile = Path::new("/games/evil\nC\ton\nX\tvictim.exe");
+        let mut store = FailureStore::new();
+        assert!(store.exclude_program(hostile));
+        let text = store.to_text();
+        assert_eq!(text.lines().filter(|l| l.starts_with("C\t")).count(), 1);
+        assert_eq!(text.lines().filter(|l| l.starts_with("X\t")).count(), 1);
+        let (back, skipped) = FailureStore::parse(&text);
+        assert_eq!(skipped, 0);
+        assert_eq!(back.consent(), LearningConsent::Off);
+        assert_eq!(back.excluded_programs(), store.excluded_programs());
+        assert!(!back.is_excluded(Path::new("victim.exe")));
+
+        // Tab/newline/backslash in program + success/failure
+        // fields round-trip exactly instead of splitting fields.
+        let prog = Path::new("/games/a\tb\\c.exe");
+        let mut store = FailureStore::with_consent(LearningConsent::On);
+        store.record_failure(prog, "proton:P\\9", Some(1), "Library A.dll not found", 5);
+        store.record_success(prog, "wine:wine");
+        let (back, skipped) = FailureStore::parse(&store.to_text());
+        assert_eq!(skipped, 0);
+        assert_eq!(back.records(), store.records());
+        assert_eq!(back.successes(), store.successes());
+    }
+
+    #[test]
+    fn control_chars_in_runtime_id_are_not_recorded() {
+        let prog = Path::new("Game.exe");
+        let mut store = FailureStore::with_consent(LearningConsent::On);
+        for bad in ["wine\nC\ton", "wine\twine", "wine\rx", "wine\u{7}"] {
+            assert_eq!(
+                store.record_failure(prog, bad, Some(1), "Library A.dll not found", 1),
+                None,
+                "{bad:?}"
+            );
+            assert!(!store.record_success(prog, bad), "{bad:?}");
+        }
+        assert!(store.records().is_empty());
+        assert_eq!(store.success_entries(), 0);
     }
 }

@@ -1,5 +1,5 @@
 #!/bin/sh
-# QEMU two-boot persistence test for the Crabby Linux prototype
+# QEMU three-boot persistence test for the Crabby Linux prototype
 # ISO (packaging/distro/PERSISTENCE.md, test plan item 2).
 #
 # Builds a blank ext4 image labelled `persistence` containing
@@ -135,16 +135,33 @@ check_image_dest() { # dest
 # A caller-supplied dry-run work dir receives the image (and
 # the LUKS plan); refuse system/spelled paths and symlinked
 # components before mkdir creates anything through a link.
-check_work_dir() { # work-dir
+check_work_dir() { # work-dir (refusals are usage-class rc2)
   case "$1" in
     /dev|/dev/*|/proc|/proc/*|/sys|/sys/*)
-      die "refusing system path for dry-run work dir: $1" ;;
+      echo "FAIL: refusing system path for dry-run work dir: $1" >&2; exit 2 ;;
     *//*|..|../*|*/..|*/../*)
-      die "refusing spelled path for dry-run work dir: $1" ;;
+      echo "FAIL: refusing spelled path for dry-run work dir: $1" >&2; exit 2 ;;
   esac
-  refuse_symlink_components "$1"
+  # Symlinked components refuse rc2 too (not die rc1): log/work
+  # dir spelling is caller input, same class as ISO injection.
+  _rest="$1"; _acc=""
+  case "$_rest" in /*) _acc="/"; _rest="${_rest#/}" ;; esac
+  while [ -n "$_rest" ]; do
+    case "$_rest" in
+      */*) _comp="${_rest%%/*}"; _rest="${_rest#*/}" ;;
+      *) _comp="$_rest"; _rest="" ;;
+    esac
+    case "$_comp" in ''|.) continue ;; esac
+    if [ "$_acc" = "/" ]; then _acc="/$_comp"
+    elif [ -n "$_acc" ]; then _acc="$_acc/$_comp"
+    else _acc="$_comp"; fi
+    if [ -L "$_acc" ]; then
+      echo "FAIL: refusing symlinked path component: $_acc (in $1)" >&2
+      exit 2
+    fi
+  done
   if [ -e "$1" ] && [ ! -d "$1" ]; then
-    die "dry-run work dir is not a directory: $1"
+    echo "FAIL: dry-run work dir is not a directory: $1" >&2; exit 2
   fi
 }
 
@@ -173,29 +190,50 @@ make_image() { # dest
   verify_image "$dest"
 }
 
-verify_image() { # image: label + conf read back, when tools exist
+verify_image() { # image: label + conf read back; tools required
   img="$1"
-  if command -v dumpe2fs >/dev/null; then
-    label=$(dumpe2fs -h "$img" 2>/dev/null \
-      | sed -n 's/^Filesystem volume name:[[:space:]]*//p')
-    [ "$label" = "persistence" ] \
-      || die "persistence image label is '$label', want 'persistence'"
-  fi
-  if command -v debugfs >/dev/null; then
-    conf=$(debugfs -R 'cat persistence.conf' "$img" 2>/dev/null)
-    [ "$conf" = "/home/crabby union" ] \
-      || die "persistence.conf in image is '$conf', want '/home/crabby union'"
-  fi
+  # Missing verification tools FAIL, never skip: an unverified
+  # image must not report OK (dumpe2fs/debugfs ship with the
+  # e2fsprogs that provides mke2fs, already required above).
+  command -v dumpe2fs >/dev/null \
+    || die "dumpe2fs not installed (cannot verify persistence image label; not a pass)"
+  command -v debugfs >/dev/null \
+    || die "debugfs not installed (cannot verify persistence.conf in image; not a pass)"
+  label=$(dumpe2fs -h "$img" 2>/dev/null \
+    | sed -n 's/^Filesystem volume name:[[:space:]]*//p')
+  [ "$label" = "persistence" ] \
+    || die "persistence image label is '$label', want 'persistence'"
+  conf=$(debugfs -R 'cat persistence.conf' "$img" 2>/dev/null)
+  [ "$conf" = "/home/crabby union" ] \
+    || die "persistence.conf in image is '$conf', want '/home/crabby union'"
   echo "persistence image OK: $img (${IMAGE_MB}MB ext4, label persistence, home-only conf)"
+}
+
+# LUKS construction cleanup: a failure/signal between cryptsetup
+# open and close must not leave the mapper open or the stage dir
+# behind. Globals are registered as construction proceeds; the
+# trap chains the real-mode work-dir cleanup.
+LUKS_MAPPER=""; LUKS_STAGE=""; WORK_DIR=""
+cleanup_all() {
+  if [ -n "$LUKS_MAPPER" ]; then
+    cryptsetup close "$LUKS_MAPPER" 2>/dev/null || true
+    LUKS_MAPPER=""
+  fi
+  if [ -n "$LUKS_STAGE" ]; then rm -rf "$LUKS_STAGE"; LUKS_STAGE=""; fi
+  if [ "${KEEP_WORK:-0}" != "1" ] && [ -n "$WORK_DIR" ]; then
+    rm -rf "$WORK_DIR"
+  fi
 }
 
 make_luks_image() { # dest passphrase: LUKS2 container, ext4 inside
   dest="$1"; pass="$2"
+  trap cleanup_all EXIT
+  trap 'cleanup_all; exit 130' INT TERM
   check_image_dest "$dest"
   [ -f "$FIXTURE_CONF" ] || die "fixture conf missing: $FIXTURE_CONF"
   python3 "$DISTRO/check-persistence.py" "$FIXTURE_CONF" >/dev/null \
     || die "fixture persistence.conf rejected by check-persistence.py"
-  stage=$(mktemp -d)
+  stage=$(mktemp -d); LUKS_STAGE="$stage"
   cp "$FIXTURE_CONF" "$stage/persistence.conf"
   truncate -s "${IMAGE_MB}M" "$dest" 2>/dev/null \
     || dd if=/dev/zero of="$dest" bs=1M count="$IMAGE_MB" 2>/dev/null
@@ -205,7 +243,7 @@ make_luks_image() { # dest passphrase: LUKS2 container, ext4 inside
     || { rm -rf "$stage"; die "cryptsetup luksFormat failed on $dest"; }
   cryptsetup isLuks "$dest" \
     || { rm -rf "$stage"; die "$dest is not a LUKS container after luksFormat"; }
-  mapper="crabby-persistence-$$"
+  mapper="crabby-persistence-$$"; LUKS_MAPPER="$mapper"
   printf '%s' "$pass" | cryptsetup open --key-file - "$dest" "$mapper" \
     || { rm -rf "$stage"; die "cryptsetup open failed on $dest"; }
   if ! mke2fs -q -t ext4 -L persistence -d "$stage" -F \
@@ -217,7 +255,8 @@ make_luks_image() { # dest passphrase: LUKS2 container, ext4 inside
   verify_image "/dev/mapper/$mapper"
   cryptsetup close "$mapper" \
     || die "cryptsetup close failed for $mapper (mapper left open)"
-  rm -rf "$stage"
+  LUKS_MAPPER=""
+  rm -rf "$stage"; LUKS_STAGE=""
   echo "LUKS persistence image OK: $dest (${IMAGE_MB}MB LUKS2, ext4 label persistence inside)"
 }
 
@@ -290,6 +329,25 @@ if [ "${1:-}" = "--luks" ]; then LUKS=1; shift; fi
 case "$1" in --*) usage_die "qemu-persistence-test.sh [--luks] <iso> [log-dir]" ;; esac
 ISO="$1"
 LOG_DIR="${2:-}"
+
+# ISO path injection guard: a leading dash would be parsed as a
+# qemu option value shape and a comma/control char breaks the
+# -drive/-serial option grammar the path is interpolated near.
+# Refuse both (rc2) before any tool or boot work.
+check_iso_path() { # iso
+  case "$1" in
+    ''|-*|*,*)
+      echo "FAIL: unsafe ISO path (empty, leading dash or comma): $1" >&2
+      exit 2 ;;
+  esac
+  if printf '%s' "$1" | LC_ALL=C grep -q '[[:cntrl:]]'; then
+    echo "FAIL: ISO path contains control characters: $1" >&2; exit 2
+  fi
+}
+
+check_iso_path "$ISO"
+# Log dir gets the work-dir treatment (mirror powerloss).
+[ -z "$LOG_DIR" ] || check_work_dir "$LOG_DIR"
 [ -f "$ISO" ] || die "ISO not found: $ISO"
 command -v qemu-system-x86_64 >/dev/null \
   || die "qemu-system-x86_64 not installed"
@@ -307,12 +365,13 @@ case "$TOKEN" in
   ''|*[!A-Za-z0-9-]*) die "PERSIST_TOKEN must match [A-Za-z0-9-]+" ;;
 esac
 
-WORK=$(mktemp -d)
+WORK=$(mktemp -d); WORK_DIR="$WORK"
 if [ "${KEEP_WORK:-0}" = "1" ]; then
   echo "work dir kept: $WORK"
-else
-  trap 'rm -rf "$WORK"' EXIT INT TERM
 fi
+# One cleanup trap: LUKS mapper/stage + work dir (unless kept).
+trap cleanup_all EXIT
+trap 'cleanup_all; exit 130' INT TERM
 [ -n "$LOG_DIR" ] && mkdir -p "$LOG_DIR"
 
 # Extract kernel/initrd exactly as qemu-boot-test.sh does.

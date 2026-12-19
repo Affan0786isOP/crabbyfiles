@@ -125,7 +125,15 @@ def workspace_binaries(root):
             names.append(pkg.group(1))
         names += [p.stem for p in sorted(crate.glob("src/bin/*.rs"))]
         for name in names:
-            binaries.setdefault(name, (crate, pkg.group(1) if pkg else None))
+            # Two crates producing the same binary name: the
+            # catalog/installer can only ship one, so the second
+            # must surface instead of setdefault hiding it.
+            if name in binaries and binaries[name][0] != crate:
+                binaries[name] = (binaries[name][0],
+                                  binaries[name][1], crate)
+            else:
+                binaries.setdefault(
+                    name, (crate, pkg.group(1) if pkg else None))
     return binaries
 
 class _Once(argparse.Action):
@@ -182,6 +190,9 @@ def main() -> int:
          terminal) in rows:
         if not re.fullmatch(r"[a-z0-9-]+", app_id):
             err(f"{app_id}: id must be a lowercase slug")
+        if not re.fullmatch(r"[a-z0-9-]+", _bin):
+            err(f"{app_id}: binary {_bin!r} must be a lowercase "
+                "slug (it becomes an installer/desktop file name)")
         if group not in GROUPS:
             err(f"{app_id}: unknown group {group!r}")
         if not categories.endswith(";"):
@@ -205,6 +216,12 @@ def main() -> int:
 
     # Catalog <-> workspace binary crates, both directions.
     ws_binaries = workspace_binaries(root)
+    for binary, entry in sorted(ws_binaries.items()):
+        if len(entry) > 2:
+            err(f"{binary}: binary target produced by both "
+                f"{entry[0].relative_to(root)} and "
+                f"{entry[2].relative_to(root)}; catalog can "
+                "only ship one")
     for row in rows:
         binary, package = row[1], row[11]
         if binary not in ws_binaries:
@@ -251,7 +268,18 @@ def main() -> int:
                 rf'Name: "{re.escape(component)}";[^\n]*Types: full\b',
                 iss):
             err(f"crabbyfiles.iss: {component} must be Types: full")
-    components_section = iss.split("[Components]", 1)[1].split("[", 1)[0]
+    # Anchored to a section-header line: a comment mentioning
+    # [Components] must not stand in for the section (and the
+    # unanchored split crashed with IndexError when the
+    # section was renamed away entirely).
+    components_match = re.search(r"^\[Components\][ \t]*$",
+                                 iss, re.M)
+    if components_match is None:
+        err("crabbyfiles.iss: missing [Components] section")
+        components_section = ""
+    else:
+        components_section = iss[components_match.end():].split(
+            "[", 1)[0]
     for name in re.findall(r'Name:\s*"([^"]+)"', components_section):
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(\\[A-Za-z_][A-Za-z0-9_]*)*", name):
             err(f"crabbyfiles.iss: component name {name!r} is not "
@@ -354,12 +382,19 @@ def main() -> int:
         row = by_binary[name]
         entry = {}
         section = None
-        for line in (suite_dir / f"{name}.desktop").read_text(
-                ).splitlines():
+        # Bounded read: a line-split unbounded read evaded
+        # the bounded-helper pin in test-packaging.py, so a fifo or
+        # oversized .desktop hung/loaded whole here.
+        for line in read_text_bounded(
+                suite_dir / f"{name}.desktop").splitlines():
             if line.startswith("["):
                 section = line
             elif section == "[Desktop Entry]" and "=" in line:
                 key, value = line.split("=", 1)
+                if key in entry:
+                    err(f"packaging/linux/suite/{name}.desktop "
+                        f"duplicate key {key} (first value "
+                        "checked, parsers may take the last)")
                 entry.setdefault(key, value)
         want = {"Categories": row[4],
                 "Exec": (row[1] + " " + row[10]).strip(),

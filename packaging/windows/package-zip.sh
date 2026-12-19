@@ -11,17 +11,26 @@
 # On Windows itself, use package-zip.ps1 instead.
 #
 # Env: VERSION overrides the version in crates/app/Cargo.toml;
-#      SKIP_BUILD=1 packages existing build outputs.
+#      SKIP_BUILD=1 packages existing build outputs;
+#      CRABBY_ALLOW_STUB_BINARIES=1 (dry-run/tests ONLY) permits
+#      packaging stub binaries: without it a
+#      .crabby-stub-binaries marker in the release dir, or an
+#      exe/DLL that is not a PE32+ x86-64 image, refuses.
 set -euo pipefail
 
 if [ "$#" -ne 0 ]; then
-    echo "usage: package-zip.sh  (no arguments; env: VERSION, SKIP_BUILD)" >&2
+    echo "usage: package-zip.sh  (no arguments; env: VERSION, SKIP_BUILD, CRABBY_ALLOW_STUB_BINARIES)" >&2
     exit 2
 fi
 case "${SKIP_BUILD:-0}" in
     0|1) ;;
     *) echo "SKIP_BUILD must be unset, 0, or 1" >&2; exit 2 ;;
 esac
+case "${CRABBY_ALLOW_STUB_BINARIES:-0}" in
+    0|1) ;;
+    *) echo "CRABBY_ALLOW_STUB_BINARIES must be unset, 0, or 1" >&2; exit 2 ;;
+esac
+ALLOW_STUB="${CRABBY_ALLOW_STUB_BINARIES:-0}"
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 target="x86_64-pc-windows-gnu"
@@ -85,6 +94,19 @@ for file in LICENSE README.md docs/USER_GUIDE.md \
     fi
 done
 
+# A .crabby-stub-binaries marker (build-installer.ps1 stub mode)
+# means the release dir holds where.exe copies: zipping those as
+# a release would ship stubs under a publishable name. Refuse
+# unless the caller explicitly opted into stub packaging
+# (release dry-run / tests). Checked before building.
+if [ "$ALLOW_STUB" != "1" ] && [ -e "$release_dir/.crabby-stub-binaries" ]; then
+    echo "refusing to package: $release_dir/.crabby-stub-binaries exists (stub binaries, not a release; rebuild real binaries and delete the marker, or set CRABBY_ALLOW_STUB_BINARIES=1 for a dry-run)" >&2
+    exit 1
+fi
+if [ "$ALLOW_STUB" = "1" ]; then
+    echo "warning: CRABBY_ALLOW_STUB_BINARIES=1: stub/format checks skipped; this zip is NOT a release" >&2
+fi
+
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
     (cd "$repo_root" && cargo build --release --target "$target" \
         -p crabbyfiles -p crabby-shell-dll)
@@ -97,10 +119,55 @@ for file in crabbyfiles.exe crabby_shell.dll; do
         exit 1
     fi
 done
+# PE32+ x86-64 gate: MZ magic, PE signature at e_lfanew, and
+# COFF machine 0x8664. A text/script/ARM/wrong-format file named
+# .exe/.dll must not ship in a windows-x64 zip. Bounded header
+# reads only. Skipped only under the stub escape above.
+check_pe_x64() { # path
+    _path=$1
+    _hdr=$(od -An -v -tu1 -N 64 "$_path" 2>/dev/null) || return 1
+    # shellcheck disable=SC2086
+    set -- $_hdr
+    [ "$#" -ge 64 ] || return 1
+    [ "$1" = 77 ] && [ "$2" = 90 ] || return 1
+    eval "_b1=\${61} _b2=\${62} _b3=\${63} _b4=\${64}"
+    _off=$((_b1 + _b2 * 256 + _b3 * 65536 + _b4 * 16777216))
+    [ "$_off" -ge 64 ] && [ "$_off" -le 1048576 ] || return 1
+    _pe=$(dd if="$_path" bs=1 skip="$_off" count=6 2>/dev/null \
+        | od -An -v -tu1) || return 1
+    # shellcheck disable=SC2086
+    set -- $_pe
+    [ "$#" -eq 6 ] || return 1
+    [ "$1" = 80 ] && [ "$2" = 69 ] && [ "$3" = 0 ] && [ "$4" = 0 ] || return 1
+    [ "$5" = 100 ] && [ "$6" = 134 ]
+}
+if [ "$ALLOW_STUB" != "1" ]; then
+    for file in crabbyfiles.exe crabby_shell.dll; do
+        if ! check_pe_x64 "$release_dir/$file"; then
+            echo "refusing to package: $release_dir/$file is not a PE32+ x86-64 image (stub or wrong-arch binary?)" >&2
+            exit 1
+        fi
+    done
+fi
 command -v zip >/dev/null || { echo "zip not found in PATH" >&2; exit 1; }
 
 stage_dir="$dist_dir/$stage_name"
+# Stage cleanup on failure: once this run has removed/recreated
+# the stage dir, any later failure (cp, zip, signal) must not
+# leave it in dist/, where verify-release.sh reads it as an
+# unlisted asset. Armed only after our own rm -rf so preflight
+# refusals leave a pre-existing stage dir untouched.
+stage_created=0
+cleanup_stage() {
+    _rc=$?
+    if [ "$stage_created" = 1 ]; then rm -rf "$stage_dir"; fi
+    exit "$_rc"
+}
+trap cleanup_stage EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 rm -rf "$stage_dir"
+stage_created=1
 mkdir -p "$stage_dir/docs"
 
 cp "$release_dir/crabbyfiles.exe" "$stage_dir/"
@@ -117,6 +184,7 @@ rm -f "$zip_path"
 # the release directory verify-release.sh checks, and a
 # leftover stage dir reads as an unlisted asset there.
 rm -rf "$stage_dir"
+stage_created=0
 
 echo "Wrote $zip_path"
 echo "Contents: crabbyfiles.exe, crabby_shell.dll (keep them side by side), LICENSE, README.md, docs/"
