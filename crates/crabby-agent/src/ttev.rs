@@ -688,6 +688,10 @@ impl SemanticApp for TaskManagerApp {
                 ("limit", "integer", false),
             ]))),
             "history_series" => Some(read(schema(&[("limit", "integer", false)]))),
+            "process_report" => Some(read(schema(&[
+                ("pid", "integer", true),
+                ("include_paths", "boolean", false),
+            ]))),
             "read_cmdline" => Some(sensitive_read(schema(&[("pid", "integer", true)]))),
             "refresh" => Some(control(schema(&[("dt_secs", "number", false)]))),
             "kill_process" => Some(destructive(schema(&[
@@ -750,6 +754,15 @@ impl SemanticApp for TaskManagerApp {
                 arg_i64(args, "nice")?
             ),
             "read_cmdline" => format!("Read command line of pid {}", arg_u64(args, "pid")?),
+            "process_report" => format!(
+                "Build {} diagnostic report for pid {} (read-only)",
+                if opt_bool(args, "include_paths", false) {
+                    "unredacted (paths/cmdline; needs cmdline capability, audited)"
+                } else {
+                    "redacted"
+                },
+                arg_u64(args, "pid")?
+            ),
             "health" => "Evaluate threshold health findings (read-only)".into(),
             "process_tree" => {
                 format!("Read subtree rollup for pid {}", arg_u64(args, "pid")?)
@@ -988,6 +1001,24 @@ impl SemanticApp for TaskManagerApp {
                                 .collect(),
                         ),
                     ),
+                ])))
+            }
+            "process_report" => {
+                let report = self
+                    .api
+                    .process_report(
+                        arg_u64(args, "pid")? as u32,
+                        opt_bool(args, "include_paths", false),
+                        now,
+                    )
+                    .map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![
+                    ("pid", Json::Num(report.pid as f64)),
+                    ("name", Json::s(&report.name)),
+                    ("redacted", Json::Bool(report.redacted)),
+                    ("truncated", Json::Bool(report.truncated)),
+                    ("findings", Json::Num(report.findings as f64)),
+                    ("report", Json::s(&report.text)),
                 ])))
             }
             "resource_summary" => {

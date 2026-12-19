@@ -224,10 +224,10 @@ pub use checksum::{
 };
 pub use cleanup::{
     classify_file as cleanup_classify_file, execute_cleanup, format_cleanup_report,
-    is_protected_path as cleanup_is_protected_path, scan_cleanup, scan_cleanup_with,
-    CategoryTotal as CleanupCategoryTotal, CleanupCandidate, CleanupCategory, CleanupEntryError,
-    CleanupError, CleanupExecution, CleanupOptions, CleanupOutcome, CleanupPlan, CleanupReport,
-    DEFAULT_LARGE_BYTES as CLEANUP_DEFAULT_LARGE_BYTES,
+    is_protected_path as cleanup_is_protected_path, scan_cleanup, scan_cleanup_filtered,
+    scan_cleanup_with, CategoryTotal as CleanupCategoryTotal, CleanupCandidate, CleanupCategory,
+    CleanupEntryError, CleanupError, CleanupExecution, CleanupOptions, CleanupOutcome, CleanupPlan,
+    CleanupReport, DEFAULT_LARGE_BYTES as CLEANUP_DEFAULT_LARGE_BYTES,
     DEFAULT_LOG_AFTER_SECS as CLEANUP_DEFAULT_LOG_AFTER_SECS,
     DEFAULT_MAX_DEPTH as CLEANUP_DEFAULT_MAX_DEPTH,
     DEFAULT_MAX_ENTRIES as CLEANUP_DEFAULT_MAX_ENTRIES,

@@ -424,6 +424,30 @@ pub enum AgentRequest {
         bandwidth_bps: Option<u64>,
         limit: Option<usize>,
     },
+    /// Plan a cleanup under a folder (read-only preview over
+    /// `crate::cleanup`): temporary/cache/old-log/installer/
+    /// old-large/empty/broken-link candidates with honest
+    /// hard-link reclaimable accounting and a report
+    /// fingerprint a host can bind confirmation to. Nothing
+    /// is trashed; execution stays with the host/GUI plan
+    /// executor, or with the individual trash verb (separate
+    /// grant, undoable), so there is still no bulk-delete
+    /// verb. `categories` optionally restricts the returned
+    /// candidates/totals to those categories (empty = all).
+    /// Credential-named, denied-subtree, Windows-unsafe, and
+    /// (unless asked) hidden entries are excluded during the
+    /// walk and counted only, never named; a symlink whose
+    /// target escapes the grant, lands in a denied subtree,
+    /// or is credential-named is excluded entirely, and a
+    /// broken link is shown only when its lexical target
+    /// stays inside the grant. `limit` caps listed candidates
+    /// (totals stay complete for the scanned portion).
+    CleanupPlan {
+        path: PathBuf,
+        include_hidden: bool,
+        categories: Vec<crate::cleanup::CleanupCategory>,
+        limit: Option<usize>,
+    },
     /// Move to the agent trash. Needs the trash grant. Undoable.
     Trash { path: PathBuf },
     /// Undo the most recent mutation by this agent.
@@ -454,6 +478,7 @@ impl AgentRequest {
             AgentRequest::StorageAnalyze { .. } => "storage_analyze",
             AgentRequest::OrganizePlan { .. } => "organize_plan",
             AgentRequest::TransferPlan { .. } => "transfer_plan",
+            AgentRequest::CleanupPlan { .. } => "cleanup_plan",
             AgentRequest::Trash { .. } => "trash",
             AgentRequest::Undo => "undo",
             AgentRequest::Redo => "redo",
@@ -476,6 +501,7 @@ impl AgentRequest {
                 | AgentRequest::StorageAnalyze { .. }
                 | AgentRequest::OrganizePlan { .. }
                 | AgentRequest::TransferPlan { .. }
+                | AgentRequest::CleanupPlan { .. }
                 | AgentRequest::BatchRenamePlan { .. }
         )
     }
@@ -494,6 +520,7 @@ impl AgentRequest {
             | AgentRequest::DuplicatesDetectPlan { path, .. }
             | AgentRequest::StorageAnalyze { path, .. }
             | AgentRequest::OrganizePlan { path, .. }
+            | AgentRequest::CleanupPlan { path, .. }
             | AgentRequest::Trash { path } => vec![path.clone()],
             AgentRequest::TransferPlan { path, dest, .. } => {
                 vec![path.clone(), dest.clone()]
@@ -758,6 +785,30 @@ pub enum AgentResponse {
         /// Walk or plan hit a bound: results may be incomplete.
         truncated: bool,
     },
+    /// Outcome of `CleanupPlan` (read-only preview). Totals
+    /// are complete for the scanned portion even when the
+    /// candidate list is capped; excluded entries are a count
+    /// only, never named. `plan_fingerprint` binds a host
+    /// confirmation to this exact reviewed set.
+    CleanupPlanned {
+        root: PathBuf,
+        visited: usize,
+        files: u64,
+        dirs: u64,
+        symlinks: u64,
+        candidates: Vec<crate::cleanup::CleanupCandidate>,
+        totals: Vec<crate::cleanup::CategoryTotal>,
+        /// Reclaimable across the returned categories.
+        reclaimable_bytes: u64,
+        /// Reclaimable from preselected categories only
+        /// (installers/old-large never preselect).
+        preselected_bytes: u64,
+        excluded_entries: u64,
+        skipped_hidden: u64,
+        error_count: u64,
+        truncated: bool,
+        plan_fingerprint: String,
+    },
     Trashed {
         original: PathBuf,
         trashed: PathBuf,
@@ -924,6 +975,12 @@ enum Validated {
         bandwidth_bps: Option<u64>,
         limit: usize,
     },
+    CleanupPlan {
+        root: PathBuf,
+        include_hidden: bool,
+        categories: Vec<crate::cleanup::CleanupCategory>,
+        limit: usize,
+    },
     Trash {
         path: PathBuf,
     },
@@ -1045,6 +1102,21 @@ impl Validated {
                     conflict.label()
                 ),
                 vec![root.clone(), dest.clone()],
+            ),
+            Validated::CleanupPlan {
+                root, categories, ..
+            } => (
+                format!(
+                    "Plan cleanup under {} ({} categor{}, read-only preview)",
+                    root.display(),
+                    if categories.is_empty() {
+                        "all".to_string()
+                    } else {
+                        categories.len().to_string()
+                    },
+                    if categories.len() == 1 { "y" } else { "ies" }
+                ),
+                vec![root.clone()],
             ),
             Validated::Trash { path } => (
                 format!("Move {} to trash", path.display()),
@@ -1544,6 +1616,16 @@ impl Agent {
                         plan.summary.actionable,
                         plan.summary.blocked,
                         plan.summary.bytes_to_write
+                    ),
+                    AgentResponse::CleanupPlanned {
+                        root,
+                        candidates,
+                        reclaimable_bytes,
+                        ..
+                    } => format!(
+                        "Plan cleanup under {} ({} candidates listed, {reclaimable_bytes} bytes reclaimable, read-only)",
+                        root.display(),
+                        candidates.len()
                     ),
                     AgentResponse::Trashed { original, trashed } => {
                         format!("Trash {} -> {}", original.display(), trashed.display())
@@ -2408,6 +2490,42 @@ impl Agent {
                     limit: self.cap(*limit),
                 })
             }
+            AgentRequest::CleanupPlan {
+                path,
+                include_hidden,
+                categories,
+                limit,
+            } => {
+                let root = self.resolve_existing(path, Access::ReadOnly)?;
+                self.check_not_sensitive(&root)?;
+                if !root.is_dir() {
+                    return Err(AgentError::InvalidInput {
+                        reason: format!("not a directory: {}", root.display()),
+                    });
+                }
+                if crate::cleanup::is_protected_path(&root) {
+                    return Err(AgentError::InvalidInput {
+                        reason: format!(
+                            "refusing cleanup scan of protected location: {}",
+                            root.display()
+                        ),
+                    });
+                }
+                if *limit == Some(0) {
+                    return Err(AgentError::InvalidInput {
+                        reason: "limit must be at least 1".to_string(),
+                    });
+                }
+                let mut categories = categories.clone();
+                categories.sort();
+                categories.dedup();
+                Ok(Validated::CleanupPlan {
+                    root,
+                    include_hidden: *include_hidden,
+                    categories,
+                    limit: self.cap(*limit),
+                })
+            }
             AgentRequest::Trash { path } => {
                 if !self.policy.allow_trash {
                     return Err(AgentError::PermissionDenied {
@@ -2674,6 +2792,12 @@ impl Agent {
                 bandwidth_bps,
                 limit,
             )),
+            Validated::CleanupPlan {
+                root,
+                include_hidden,
+                categories,
+                limit,
+            } => Ok(self.run_cleanup_plan(root, include_hidden, &categories, limit)),
             Validated::Trash { path } => {
                 let trashed = self.move_into_trash(&path)?;
                 self.push_record(Record::Trash {
@@ -3128,6 +3252,154 @@ impl Agent {
             files_scanned: visited,
             excluded_copies,
             truncated,
+        }
+    }
+
+    /// Bounded metadata-only cleanup scan feeding the
+    /// read-only `CleanupPlan` preview. Policy filtering
+    /// happens during the walk via
+    /// `cleanup::scan_cleanup_filtered`: denied subtrees are
+    /// not descended, credential-named / Windows-unsafe
+    /// entries are excluded and counted only, and a symlink
+    /// is judged by its target (escaping, denied, or
+    /// credential-named targets exclude the link entirely; a
+    /// broken link is visible only when its lexical target
+    /// stays inside the grant and is not credential-named).
+    /// No file content is read and nothing is trashed.
+    fn run_cleanup_plan(
+        &self,
+        root: PathBuf,
+        include_hidden: bool,
+        categories: &[crate::cleanup::CleanupCategory],
+        limit: usize,
+    ) -> AgentResponse {
+        let options = crate::cleanup::CleanupOptions {
+            max_entries: self.policy.max_search_visited,
+            max_per_category: limit,
+            include_hidden,
+            ..crate::cleanup::CleanupOptions::default()
+        };
+        let exclude = |path: &Path| -> bool {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if !self
+                .access_for(path)
+                .is_some_and(|a| a.allows(Access::ReadOnly))
+                || (!self.policy.allow_sensitive_read
+                    && crabby_agent_types::is_sensitive_file_name(&name))
+                || crabby_agent_types::windows_unsafe_name_reason(&name).is_some()
+            {
+                return true;
+            }
+            let is_symlink = fs::symlink_metadata(path)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false);
+            if !is_symlink {
+                return false;
+            }
+            match fs::canonicalize(path) {
+                Ok(target) => {
+                    !(self
+                        .access_for(&target)
+                        .is_some_and(|a| a.allows(Access::ReadOnly))
+                        && self.check_not_sensitive(&target).is_ok())
+                }
+                Err(_) => {
+                    // Broken link: judge the lexical target.
+                    // It is shown only when it resolves (without
+                    // touching the disk) inside the grant and
+                    // no component is credential-named.
+                    let Ok(raw) = fs::read_link(path) else {
+                        return true;
+                    };
+                    let joined = if raw.is_absolute() {
+                        raw
+                    } else {
+                        match path.parent() {
+                            Some(parent) => parent.join(raw),
+                            None => return true,
+                        }
+                    };
+                    let mut normalized = PathBuf::new();
+                    for component in joined.components() {
+                        match component {
+                            std::path::Component::ParentDir => {
+                                normalized.pop();
+                            }
+                            std::path::Component::CurDir => {}
+                            other => normalized.push(other.as_os_str()),
+                        }
+                    }
+                    !(self
+                        .access_for(&normalized)
+                        .is_some_and(|a| a.allows(Access::ReadOnly))
+                        && self.check_not_sensitive(&normalized).is_ok())
+                }
+            }
+        };
+        let report = match crate::cleanup::scan_cleanup_filtered(&root, &options, &exclude) {
+            Ok(report) => report,
+            Err(_) => {
+                // Root was validated; a scan error here is a
+                // race (root vanished/protected). Report an
+                // honest empty, truncated preview rather than
+                // inventing candidates.
+                return AgentResponse::CleanupPlanned {
+                    root,
+                    visited: 0,
+                    files: 0,
+                    dirs: 0,
+                    symlinks: 0,
+                    candidates: Vec::new(),
+                    totals: Vec::new(),
+                    reclaimable_bytes: 0,
+                    preselected_bytes: 0,
+                    excluded_entries: 0,
+                    skipped_hidden: 0,
+                    error_count: 1,
+                    truncated: true,
+                    plan_fingerprint: String::new(),
+                };
+            }
+        };
+        let wanted =
+            |c: crate::cleanup::CleanupCategory| categories.is_empty() || categories.contains(&c);
+        let totals: Vec<crate::cleanup::CategoryTotal> = report
+            .totals
+            .iter()
+            .copied()
+            .filter(|t| wanted(t.category))
+            .collect();
+        let mut candidates: Vec<crate::cleanup::CleanupCandidate> = report
+            .candidates
+            .iter()
+            .filter(|c| wanted(c.category))
+            .cloned()
+            .collect();
+        let listed_truncated =
+            candidates.len() > limit || totals.iter().any(|t| t.listed < t.items as usize);
+        candidates.truncate(limit);
+        AgentResponse::CleanupPlanned {
+            reclaimable_bytes: totals.iter().map(|t| t.reclaimable_bytes).sum(),
+            preselected_bytes: totals
+                .iter()
+                .filter(|t| t.category.preselected())
+                .map(|t| t.reclaimable_bytes)
+                .sum(),
+            root,
+            visited: report.visited,
+            files: report.files,
+            dirs: report.dirs,
+            symlinks: report.symlinks,
+            candidates,
+            totals,
+            excluded_entries: report.skipped_excluded,
+            skipped_hidden: report.skipped_hidden,
+            error_count: report.error_count,
+            truncated: report.truncated || report.cancelled || listed_truncated,
+            plan_fingerprint: report.fingerprint(),
         }
     }
 
@@ -5820,6 +6092,133 @@ mod tests {
         }
         // Read-only analysis wrote nothing.
         assert!(f.root.join("vault/big.bin").exists());
+    }
+
+    #[test]
+    fn cleanup_plan_is_read_only_and_policy_filtered() {
+        use crate::cleanup::CleanupCategory;
+        let f = fixture("agent-cleanup");
+        fs::write(f.root.join("a.tmp"), vec![1u8; 100]).unwrap();
+        fs::create_dir(f.root.join("Downloads")).unwrap();
+        fs::write(f.root.join("Downloads/setup.msi"), vec![2u8; 200]).unwrap();
+        fs::create_dir(f.root.join("hollow")).unwrap();
+        // Credential-named, denied-subtree, and escaping-link
+        // candidates must never be named or counted in totals.
+        fs::write(f.root.join(".env.tmp"), vec![3u8; 10_000]).unwrap();
+        fs::create_dir(f.root.join("vault")).unwrap();
+        fs::write(f.root.join("vault/inner.tmp"), vec![4u8; 20_000]).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(f.outside.join("gone"), f.root.join("escape-link")).unwrap();
+            std::os::unix::fs::symlink(f.root.join("gone-inside"), f.root.join("broken-link"))
+                .unwrap();
+        }
+        let policy = AgentPolicy::read_only(&f.root).grant(f.root.join("vault"), Access::Deny);
+        let mut agent = Agent::new("test-agent", policy, &f.trash).unwrap();
+        let request = AgentRequest::CleanupPlan {
+            path: f.root.clone(),
+            include_hidden: true,
+            categories: Vec::new(),
+            limit: None,
+        };
+        assert!(!request.is_mutation());
+        assert_eq!(request.kind(), "cleanup_plan");
+        let plan = agent.plan(&request).unwrap();
+        assert!(!plan.mutates && !plan.requires_confirmation);
+        match agent.execute(request).unwrap() {
+            AgentResponse::CleanupPlanned {
+                candidates,
+                totals,
+                reclaimable_bytes,
+                preselected_bytes,
+                excluded_entries,
+                truncated,
+                plan_fingerprint,
+                ..
+            } => {
+                let names: Vec<String> = candidates
+                    .iter()
+                    .map(|c| c.path.to_string_lossy().into_owned())
+                    .collect();
+                assert!(names.iter().any(|n| n.ends_with("a.tmp")), "{names:?}");
+                assert!(names.iter().any(|n| n.ends_with("setup.msi")), "{names:?}");
+                assert!(names.iter().any(|n| n.ends_with("hollow")), "{names:?}");
+                #[cfg(unix)]
+                assert!(
+                    names.iter().any(|n| n.ends_with("broken-link")),
+                    "{names:?}"
+                );
+                assert!(
+                    names.iter().all(|n| !n.contains("vault")
+                        && !n.contains(".env")
+                        && !n.contains("escape-link")),
+                    "{names:?}"
+                );
+                let total = |cat: CleanupCategory| {
+                    totals.iter().find(|t| t.category == cat).copied().unwrap()
+                };
+                assert_eq!(total(CleanupCategory::Temporary).items, 1);
+                assert_eq!(total(CleanupCategory::Installers).items, 1);
+                // Installers never preselect.
+                assert_eq!(preselected_bytes, reclaimable_bytes - 200);
+                assert!(excluded_entries >= 2, "{excluded_entries}");
+                assert!(!truncated);
+                assert_eq!(plan_fingerprint.len(), 64);
+            }
+            other => panic!("{other:?}"),
+        }
+        // Category restriction narrows candidates and totals.
+        match agent
+            .execute(AgentRequest::CleanupPlan {
+                path: f.root.clone(),
+                include_hidden: true,
+                categories: vec![CleanupCategory::Temporary],
+                limit: Some(1),
+            })
+            .unwrap()
+        {
+            AgentResponse::CleanupPlanned {
+                candidates,
+                totals,
+                reclaimable_bytes,
+                ..
+            } => {
+                assert_eq!(totals.len(), 1);
+                assert_eq!(candidates.len(), 1);
+                assert_eq!(reclaimable_bytes, 100);
+            }
+            other => panic!("{other:?}"),
+        }
+        // Audit detail carries no excluded names.
+        let audit = agent.audit_jsonl();
+        assert!(audit.contains("cleanup_plan"), "{audit}");
+        assert!(!audit.contains(".env"), "{audit}");
+        assert!(!audit.contains("vault"), "{audit}");
+        // Bad roots/knobs are refused; nothing was trashed.
+        for bad in [
+            AgentRequest::CleanupPlan {
+                path: f.outside.clone(),
+                include_hidden: false,
+                categories: Vec::new(),
+                limit: None,
+            },
+            AgentRequest::CleanupPlan {
+                path: f.root.join("a.tmp"),
+                include_hidden: false,
+                categories: Vec::new(),
+                limit: None,
+            },
+            AgentRequest::CleanupPlan {
+                path: f.root.clone(),
+                include_hidden: false,
+                categories: Vec::new(),
+                limit: Some(0),
+            },
+        ] {
+            assert!(agent.execute(bad).is_err());
+        }
+        assert!(f.root.join("a.tmp").exists());
+        assert!(f.root.join("vault/inner.tmp").exists());
     }
 
     #[test]

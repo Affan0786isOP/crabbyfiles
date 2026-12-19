@@ -337,6 +337,35 @@ impl FilesApp {
                 stale_days: opt_u64(args, "stale_days").map(|n| n as u32),
                 limit: opt_u64(args, "limit").map(|n| n as usize),
             },
+            // Cleanup recommendations preview (read-only):
+            // candidates/totals/fingerprint only; nothing is
+            // trashed by this verb. Descriptor/catalog wiring
+            // is integrator-owned (see chunk report).
+            "cleanup_plan" => AgentRequest::CleanupPlan {
+                path: path("path")?,
+                include_hidden: opt_bool(args, "include_hidden", false),
+                categories: match args.get("categories") {
+                    Some(Json::Arr(rows)) => rows
+                        .iter()
+                        .map(|row| {
+                            let tag = row.as_str().ok_or_else(|| BusError::InvalidInput {
+                                reason: "categories rows must be strings".into(),
+                            })?;
+                            crabby_core::cleanup::CleanupCategory::parse_tag(tag).ok_or_else(|| {
+                                BusError::InvalidInput {
+                                    reason: format!(
+                                        "unknown cleanup category {tag:?} \
+                                         (temporary|cache|logs|installers|old-large|\
+                                         empty-files|empty-folders|broken-symlinks)"
+                                    ),
+                                }
+                            })
+                        })
+                        .collect::<Result<Vec<_>, BusError>>()?,
+                    _ => Vec::new(),
+                },
+                limit: opt_u64(args, "limit").map(|n| n as usize),
+            },
             "trash" => AgentRequest::Trash {
                 path: path("path")?,
             },
@@ -1376,6 +1405,85 @@ fn response_json(r: &AgentResponse) -> Json {
                 ),
             ])
         }
+        AgentResponse::CleanupPlanned {
+            root,
+            visited,
+            files,
+            dirs,
+            symlinks,
+            candidates,
+            totals,
+            reclaimable_bytes,
+            preselected_bytes,
+            excluded_entries,
+            skipped_hidden,
+            error_count,
+            truncated,
+            plan_fingerprint,
+        } => Json::obj(vec![
+            ("root", Json::s(root.to_string_lossy())),
+            ("visited", Json::Num(*visited as f64)),
+            ("files", Json::Num(*files as f64)),
+            ("dirs", Json::Num(*dirs as f64)),
+            ("symlinks", Json::Num(*symlinks as f64)),
+            (
+                "candidates",
+                Json::Arr(
+                    candidates
+                        .iter()
+                        .map(|c| {
+                            Json::obj(vec![
+                                ("path", Json::s(c.path.to_string_lossy())),
+                                ("category", Json::s(c.category.tag())),
+                                ("size", Json::Num(c.size as f64)),
+                                (
+                                    "reclaimable_bytes",
+                                    Json::Num(c.reclaimable_bytes as f64),
+                                ),
+                                ("modified_unix", Json::Num(c.modified_unix as f64)),
+                                ("is_dir", Json::Bool(c.is_dir)),
+                                ("is_symlink", Json::Bool(c.is_symlink)),
+                                ("link_count", Json::Num(c.link_count as f64)),
+                                ("preselected", Json::Bool(c.preselected)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "totals",
+                Json::Arr(
+                    totals
+                        .iter()
+                        .map(|t| {
+                            Json::obj(vec![
+                                ("category", Json::s(t.category.tag())),
+                                ("items", Json::Num(t.items as f64)),
+                                ("logical_bytes", Json::Num(t.logical_bytes as f64)),
+                                (
+                                    "reclaimable_bytes",
+                                    Json::Num(t.reclaimable_bytes as f64),
+                                ),
+                                ("listed", Json::Num(t.listed as f64)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            ("reclaimable_bytes", Json::Num(*reclaimable_bytes as f64)),
+            ("preselected_bytes", Json::Num(*preselected_bytes as f64)),
+            ("excluded_entries", Json::Num(*excluded_entries as f64)),
+            ("skipped_hidden", Json::Num(*skipped_hidden as f64)),
+            ("error_count", Json::Num(*error_count as f64)),
+            ("truncated", Json::Bool(*truncated)),
+            ("plan_fingerprint", Json::s(plan_fingerprint)),
+            (
+                "note",
+                Json::s(
+                    "read-only cleanup preview; nothing trashed, execution stays with the host/GUI or the individual trash verb",
+                ),
+            ),
+        ]),
         AgentResponse::Trashed { original, trashed } => Json::obj(vec![
             ("original", Json::s(original.to_string_lossy())),
             ("trashed", Json::s(trashed.to_string_lossy())),
@@ -1552,6 +1660,19 @@ impl SemanticApp for FilesApp {
                     ("path", "string", true),
                     ("include_hidden", "boolean", false),
                     ("stale_days", "integer", false),
+                    ("limit", "integer", false),
+                ]),
+            ),
+            desc(
+                "files",
+                "cleanup_plan",
+                "Cleanup recommendations preview for a folder (temporary/cache/old-log/installer/old-large/empty/broken-link candidates, per-category totals, honest hard-link reclaimable bytes, plan fingerprint); read-only, nothing trashed, sensitive/denied/hidden excluded during the walk and counted only (categories: temporary|cache|logs|installers|old-large|empty-files|empty-folders|broken-symlinks)",
+                false,
+                false,
+                p(&[
+                    ("path", "string", true),
+                    ("include_hidden", "boolean", false),
+                    ("categories", "array", false),
                     ("limit", "integer", false),
                 ]),
             ),

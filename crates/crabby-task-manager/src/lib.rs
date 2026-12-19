@@ -31,6 +31,7 @@ pub mod bounded;
 pub mod history;
 pub mod insights;
 pub mod inspector;
+pub mod report;
 pub mod resource;
 pub mod startup;
 
@@ -97,6 +98,11 @@ pub use agent::{
     AuditEntry as AgentAuditEntry, EfficiencyChange, HistorySummary, InspectorSummary,
     PriorityChange, PriorityStep, ProcessSummary, ProcessTreeSummary, ResourceSummary,
     StartupSummary, SystemSummary,
+};
+
+pub use report::{
+    build_process_report, ProcessReport, ReportOptions, MAX_REPORT_CHARS, MAX_REPORT_FDS,
+    MAX_REPORT_THREADS,
 };
 
 pub use startup::{
