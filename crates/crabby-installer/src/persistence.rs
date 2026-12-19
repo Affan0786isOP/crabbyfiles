@@ -181,7 +181,14 @@ impl PersistencePlan {
                 self.size_gib, RECOMMENDED_GIB
             ));
         }
-        if facts.available_gib > 0 && self.size_gib > facts.available_gib {
+        if facts.available_gib == 0 {
+            // Unknown space (device not probed / not found)
+            // must fail closed, not skip the size gate.
+            r.errors.push(format!(
+                "available space on {} is unknown; refusing to size persistence blind",
+                self.device
+            ));
+        } else if self.size_gib > facts.available_gib {
             r.errors.push(format!(
                 "requested {} GiB but only {} GiB is available on {}",
                 self.size_gib, facts.available_gib, self.device
@@ -456,6 +463,22 @@ pub enum PersistenceStatus {
     /// carrying persistence params, unknown encryption value):
     /// report, never guess.
     Inconsistent(String),
+}
+
+/// Status when the fact reads themselves may have failed:
+/// unreadable cmdline/mounts is INCONSISTENT (unknown), never
+/// the empty-facts "not active" a defaulted read produced.
+pub fn status_from_reads(
+    cmdline: std::io::Result<String>,
+    mounts: std::io::Result<String>,
+    label_present: bool,
+) -> PersistenceStatus {
+    match (cmdline, mounts) {
+        (Ok(c), Ok(m)) => status_from_facts(&c, &m, label_present),
+        _ => PersistenceStatus::Inconsistent(
+            "could not read /proc/cmdline or /proc/mounts; persistence state unknown".into(),
+        ),
+    }
 }
 
 pub fn status_from_facts(cmdline: &str, mounts: &str, label_present: bool) -> PersistenceStatus {
@@ -832,5 +855,37 @@ mod tests {
         // A directory is refused, never read.
         assert!(read_conf_file(&dir).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unknown_available_space_fails_closed() {
+        let plan = PersistencePlan {
+            confirmed_device: Some("/dev/sdb".into()),
+            ..Default::default()
+        };
+        let mut facts = ok_facts();
+        facts.available_gib = 0;
+        let report = plan.validate(facts);
+        assert!(
+            report.errors.iter().any(|e| e.contains("unknown")),
+            "{report:?}"
+        );
+    }
+
+    #[test]
+    fn status_read_failure_is_inconsistent_not_inactive() {
+        let err = || std::io::Error::new(std::io::ErrorKind::PermissionDenied, "no");
+        assert!(matches!(
+            status_from_reads(Err(err()), Ok(String::new()), false),
+            PersistenceStatus::Inconsistent(_)
+        ));
+        assert!(matches!(
+            status_from_reads(Ok(String::new()), Err(err()), true),
+            PersistenceStatus::Inconsistent(_)
+        ));
+        assert_eq!(
+            status_from_reads(Ok("boot=live".into()), Ok(String::new()), false),
+            PersistenceStatus::NotActive
+        );
     }
 }

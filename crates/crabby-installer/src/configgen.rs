@@ -129,7 +129,9 @@ impl DetailedPartition {
 
 impl DetailedPartition {
     pub fn end_mib(&self) -> Option<u64> {
-        self.start_mib.map(|s| s + self.size_mib)
+        // Saturating: a hostile start+size must read as
+        // beyond-disk, never wrap back inside it.
+        self.start_mib.map(|s| s.saturating_add(self.size_mib))
     }
 }
 
@@ -201,7 +203,7 @@ pub fn detailed_partitions(state: &InstallerState) -> Vec<DetailedPartition> {
             .filter_map(|part| existing_partition_number(&part.name))
             .max()
             .unwrap_or(0)
-            + 1
+            .saturating_add(1)
     } else {
         1
     };
@@ -231,12 +233,12 @@ pub fn detailed_partitions(state: &InstallerState) -> Vec<DetailedPartition> {
         let start_mib = match state.mode {
             PartitionMode::EraseDisk => {
                 let start = cursor;
-                cursor += size_mib;
+                cursor = cursor.saturating_add(size_mib);
                 Some(start)
             }
             PartitionMode::Alongside if existing_device.is_none() => {
                 let start = alongside_cursor;
-                alongside_cursor += size_mib;
+                alongside_cursor = alongside_cursor.saturating_add(size_mib);
                 Some(start)
             }
             _ => None,
@@ -252,7 +254,7 @@ pub fn detailed_partitions(state: &InstallerState) -> Vec<DetailedPartition> {
             ),
             None => {
                 let number = next_created_number;
-                next_created_number += 1;
+                next_created_number = next_created_number.saturating_add(1);
                 (number, partition_node(&disk.device, number))
             }
         };
@@ -268,7 +270,7 @@ pub fn detailed_partitions(state: &InstallerState) -> Vec<DetailedPartition> {
             uuid_placeholder: placeholder_uuid(number),
             inner_uuid_placeholder: if role == "luks" {
                 // Distinct layer, distinct placeholder space.
-                Some(placeholder_uuid(1000 + number))
+                Some(placeholder_uuid(number.saturating_add(1000)))
             } else {
                 None
             },
@@ -533,7 +535,9 @@ pub fn validate_partition_plan(
             }
         }
     }
-    let total_mib: u64 = parts.iter().map(|p| p.size_mib).sum();
+    let total_mib: u64 = parts
+        .iter()
+        .fold(0u64, |acc, p| acc.saturating_add(p.size_mib));
     if state.mode == PartitionMode::EraseDisk && total_mib > disk_mib {
         r.issues.push(Issue::err(
             "plan-exceeds-disk",
@@ -1782,5 +1786,23 @@ mod tests {
             .errors()
             .iter()
             .any(|i| i.code == "bios-grub-on-uefi"));
+    }
+
+    #[test]
+    fn hostile_geometry_saturates_instead_of_wrapping() {
+        let mut part = detailed_partitions(&ready()).remove(0);
+        part.start_mib = Some(u64::MAX - 1);
+        part.size_mib = u64::MAX;
+        assert_eq!(part.end_mib(), Some(u64::MAX));
+        let report = validate_partition_plan(&ready(), &[part]);
+        assert!(report.errors().iter().any(|i| i.code == "beyond-disk"));
+        // Existing partition numbered u32::MAX in alongside
+        // mode: next created number saturates, never wraps
+        // to a colliding 0.
+        let mut s = ready();
+        s.mode = crate::model::PartitionMode::Alongside;
+        s.disks[0].partitions[0].name = "/dev/nvme0n1p4294967295".into();
+        let parts = detailed_partitions(&s);
+        assert!(parts.iter().all(|p| p.number >= 1), "{parts:?}");
     }
 }

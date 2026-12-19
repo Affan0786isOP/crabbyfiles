@@ -266,10 +266,36 @@ pub fn inventory(devices: &[PciFacts]) -> Vec<Inventoried> {
         .collect()
 }
 
-/// Parse a sysfs hex value (`0x8086\n`) into u32.
+/// Parse a sysfs hex value (`0x8086\n`) into u32. At most
+/// eight hex digits: a wider spelling is not a sysfs u32
+/// attribute, however small its value.
 pub fn parse_sysfs_hex(text: &str) -> Option<u32> {
     let t = text.trim().strip_prefix("0x")?;
+    if t.is_empty() || t.len() > 8 || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     u32::from_str_radix(t, 16).ok()
+}
+
+/// PCI facts from sysfs attribute texts, or `None` when any
+/// value is out of its field's range: vendor/device are u16
+/// and class is 24-bit, so `0x18086` must refuse rather than
+/// truncate into a guessed Intel `0x8086` (the modalias
+/// parser already refuses exactly this).
+pub fn pci_facts_from_texts(
+    address: String,
+    vendor: &str,
+    device: &str,
+    class: &str,
+    driver: Option<String>,
+) -> Option<PciFacts> {
+    Some(PciFacts {
+        address,
+        vendor: u16::try_from(parse_sysfs_hex(vendor)?).ok()?,
+        device: u16::try_from(parse_sysfs_hex(device)?).ok()?,
+        class: parse_sysfs_hex(class).filter(|c| *c <= 0x00ff_ffff)?,
+        driver,
+    })
 }
 
 /// Firmware facts for the boot story: UEFI vs BIOS and
@@ -376,23 +402,18 @@ pub fn probe_hardware() -> HardwareReport {
                     )
                     .unwrap_or_default()
                 };
-                let (Some(vendor), Some(device), Some(class)) = (
-                    parse_sysfs_hex(&read("vendor")),
-                    parse_sysfs_hex(&read("device")),
-                    parse_sysfs_hex(&read("class")),
-                ) else {
-                    continue;
-                };
                 let driver = std::fs::read_link(format!("{base}/driver"))
                     .ok()
                     .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
-                facts.push(PciFacts {
+                if let Some(fact) = pci_facts_from_texts(
                     address,
-                    vendor: vendor as u16,
-                    device: device as u16,
-                    class,
+                    &read("vendor"),
+                    &read("device"),
+                    &read("class"),
                     driver,
-                });
+                ) {
+                    facts.push(fact);
+                }
             }
         }
         facts.sort_by(|a, b| a.address.cmp(&b.address));
@@ -406,8 +427,10 @@ pub fn probe_hardware() -> HardwareReport {
         let firmware = FirmwareFacts {
             uefi: std::path::Path::new("/sys/firmware/efi").is_dir(),
             secure_boot_var_present: sb_path.is_some(),
+            // Non-blocking regular-file open: a fifo planted
+            // at the efivar path refuses, never blocks.
             secure_boot_enabled: sb_path
-                .and_then(|p| std::fs::File::open(p).ok())
+                .and_then(|p| crate::open_regular_file(&p).ok())
                 .and_then(read_efivar_bool),
             tpm_major: crate::read_bounded_text_capped(
                 std::path::Path::new("/sys/class/tpm/tpm0/tpm_version_major"),
@@ -514,6 +537,28 @@ mod tests {
         assert_eq!(parse_sysfs_hex("8086"), None);
         assert_eq!(parse_sysfs_hex("0xzz"), None);
         assert_eq!(parse_sysfs_hex(""), None);
+        assert_eq!(parse_sysfs_hex("0x0000000008086"), None);
+        // Out-of-field values refuse whole, never truncate:
+        // 0x18086 is not Intel, 0x1010802 is not NVMe class.
+        let ok = pci_facts_from_texts(
+            "0000:00:02.0".into(),
+            "0x8086\n",
+            "0x2723\n",
+            "0x028000\n",
+            None,
+        )
+        .unwrap();
+        assert_eq!((ok.vendor, ok.device, ok.class), (0x8086, 0x2723, 0x028000));
+        for (v, d, c) in [
+            ("0x18086", "0x2723", "0x028000"),
+            ("0x8086", "0x12723", "0x028000"),
+            ("0x8086", "0x2723", "0x1028000"),
+        ] {
+            assert!(
+                pci_facts_from_texts("a".into(), v, d, c, None).is_none(),
+                "{v} {d} {c}"
+            );
+        }
     }
 
     #[test]

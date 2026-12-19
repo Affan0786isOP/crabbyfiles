@@ -287,6 +287,16 @@ fn utf8_args<I: Iterator<Item = std::ffi::OsString>>(args: I) -> Result<Vec<Stri
     .collect()
 }
 
+/// `--request <file>`: the named file itself, never a
+/// symlink target, fifo, or device. The privileged helper
+/// must not block on a planted fifo or read a swapped-in
+/// link; stdin/socket request paths are unaffected.
+fn read_request_file(path: &std::path::Path) -> Result<String, String> {
+    let file = crabby_installer::open_nofollow_regular_file(path)
+        .map_err(|e| format!("request file {}: {e}", path.display()))?;
+    read_bounded(file)
+}
+
 fn read_bounded<R: Read>(reader: R) -> Result<String, String> {
     let mut buf = Vec::new();
     reader
@@ -560,10 +570,7 @@ fn run(args: Args) -> (String, u8) {
             }
         }
     } else if let Some(file) = &args.request {
-        match std::fs::File::open(file)
-            .map_err(|e| format!("request file {}: {e}", file.display()))
-            .and_then(read_bounded)
-        {
+        match read_request_file(file) {
             Ok(text) => text,
             Err(e) => {
                 events.push_str(&event_line("refused", &[("code", "request-read")]));
@@ -1182,5 +1189,31 @@ mod tests {
             "t"
         ]))
         .is_err());
+    }
+
+    #[test]
+    fn request_file_refuses_symlink_and_fifo() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-helper-request-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("request.txt");
+        std::fs::write(&real, "hello\n").unwrap();
+        assert_eq!(read_request_file(&real).unwrap(), "hello\n");
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.txt");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert!(read_request_file(&link).is_err());
+            let fifo = dir.join("fifo");
+            assert!(std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success());
+            // Must refuse promptly, never block on open.
+            assert!(read_request_file(&fifo).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

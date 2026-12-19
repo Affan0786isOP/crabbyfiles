@@ -121,9 +121,18 @@ fn decode_mount_field(field: &str) -> PathBuf {
                 .iter()
                 .all(|b| (b'0'..=b'7').contains(b))
         {
-            let v = (bytes[i + 1] - b'0') * 64 + (bytes[i + 2] - b'0') * 8 + (bytes[i + 3] - b'0');
-            out.push(v);
-            i += 4;
+            // u32 math + range check: \777 is 511, which
+            // overflowed u8 (panic/wrap) before.
+            let v = u32::from(bytes[i + 1] - b'0') * 64
+                + u32::from(bytes[i + 2] - b'0') * 8
+                + u32::from(bytes[i + 3] - b'0');
+            if v < 256 {
+                out.push(v as u8);
+                i += 4;
+                continue;
+            }
+            out.push(bytes[i]);
+            i += 1;
         } else {
             out.push(bytes[i]);
             i += 1;
@@ -242,7 +251,7 @@ pub fn execute_sandbox_with_mounts(
     if let Some(bundle) = &bundle {
         for p in &bundle.partitions {
             match p.end_mib() {
-                Some(end) => required_bytes = required_bytes.max(end * MIB),
+                Some(end) => required_bytes = required_bytes.max(end.saturating_mul(MIB)),
                 None => refusals.push(refusal(
                     "layout-unmodelled",
                     format!(
@@ -521,12 +530,12 @@ pub fn execute_sandbox_with_mounts(
             format!("size_mib={}", p.size_mib),
             format!("uuid=placeholder:{}", p.uuid_placeholder),
         ];
-        write_block(start_mib * MIB, &lines)?;
+        write_block(start_mib.saturating_mul(MIB), &lines)?;
         blocks += 1;
         actions.push(format!(
             "wrote partition {} header at offset {} ({} MiB, {}, mount {})",
             p.number,
-            start_mib * MIB,
+            start_mib.saturating_mul(MIB),
             p.size_mib,
             p.fs,
             p.mount
@@ -773,5 +782,19 @@ mod tests {
         let err = execute_sandbox_with_mounts(&state, &"0".repeat(64), &img, "").unwrap_err();
         assert!(!err.is_empty(), "{err:?}");
         std::fs::remove_dir_all(img.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn mount_field_octal_overflow_stays_literal() {
+        // \777 = 511 > u8: stays literal, never panics/wraps;
+        // a real escape still decodes.
+        assert_eq!(
+            decode_mount_field("/mnt/\\777x"),
+            PathBuf::from("/mnt/\\777x")
+        );
+        assert_eq!(
+            decode_mount_field("/mnt/My\\040USB"),
+            PathBuf::from("/mnt/My USB")
+        );
     }
 }

@@ -87,6 +87,17 @@ pub struct JournalPlacement {
 /// `state_dir`, or inside [`CANONICAL_STATE_DIR`] when no
 /// relocation is given. A relocated state directory must
 /// be non-empty and absolute; a trailing slash is fine.
+/// Control characters in a journal path would forge extra
+/// lines in every log/notice that prints the path verbatim.
+fn refuse_control_chars(what: &str, value: &str) -> Result<(), String> {
+    if value.chars().any(|c| c.is_control()) {
+        return Err(format!(
+            "journal-placement: {what} contains control characters; refusing"
+        ));
+    }
+    Ok(())
+}
+
 pub fn canonical_journal_path(state_dir: Option<&str>) -> Result<PathBuf, String> {
     let dir = match state_dir {
         None => CANONICAL_STATE_DIR,
@@ -96,6 +107,7 @@ pub fn canonical_journal_path(state_dir: Option<&str>) -> Result<PathBuf, String
                     "journal-placement: {STATE_DIR_ENV} is empty; refusing to guess a state directory"
                 ));
             }
+            refuse_control_chars(STATE_DIR_ENV, dir)?;
             if !Path::new(dir).is_absolute() {
                 return Err(format!(
                     "journal-placement: {STATE_DIR_ENV} {dir:?} is relative; canonical placement must not depend on the working directory"
@@ -120,6 +132,7 @@ pub fn discover_journal_path(
     env_state_dir: Option<&str>,
 ) -> Result<JournalPlacement, String> {
     if let Some(path) = explicit {
+        refuse_control_chars("explicit journal path", path)?;
         if path.trim().is_empty() {
             return Err(
                 "journal-placement: explicit journal path is empty; refusing to fall back"
@@ -132,6 +145,7 @@ pub fn discover_journal_path(
         });
     }
     if let Some(path) = env_journal {
+        refuse_control_chars(JOURNAL_ENV, path)?;
         if path.trim().is_empty() {
             return Err(format!(
                 "journal-placement: {JOURNAL_ENV} is empty; refusing to fall back to canonical placement"
@@ -519,5 +533,13 @@ mod tests {
         assert!(warning.contains("not guaranteed"), "{warning}");
         assert_eq!(persistence_warning(JournalSource::Explicit), None);
         assert_eq!(persistence_warning(JournalSource::Environment), None);
+    }
+
+    #[test]
+    fn control_characters_in_journal_paths_refuse() {
+        assert!(discover_journal_path(Some("/tmp/a\nforged"), None, None).is_err());
+        assert!(discover_journal_path(None, Some("/tmp/a\tb"), None).is_err());
+        assert!(canonical_journal_path(Some("/var/lib/a\nb")).is_err());
+        assert!(discover_journal_path(Some("/tmp/plain"), None, None).is_ok());
     }
 }

@@ -304,7 +304,13 @@ impl InstallManifest {
     }
 
     pub fn short_digest(&self) -> &str {
-        &self.digest_hex[..self.digest_hex.len().min(12)]
+        // Char-boundary safe: digest_hex is a pub field, a
+        // hostile multibyte value must not panic the slice.
+        let mut end = self.digest_hex.len().min(12);
+        while end > 0 && !self.digest_hex.is_char_boundary(end) {
+            end -= 1;
+        }
+        &self.digest_hex[..end]
     }
 
     pub fn render_json(&self) -> String {
@@ -708,5 +714,20 @@ mod tests {
             err.contains("refused") && err.contains("prototype-build"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn short_digest_multibyte_hostile_value_does_not_panic() {
+        let mut s = InstallerState::demo();
+        s.erase_acknowledged = true;
+        let mut m = build_manifest(&s).unwrap();
+        m.digest_hex = "\u{1f600}".repeat(10);
+        // 12 bytes lands inside the 4th emoji; backs off to
+        // the previous boundary (3 emoji = 12 bytes exactly,
+        // so use a 3-byte char to force the backoff).
+        m.digest_hex = "\u{20ac}".repeat(10);
+        assert_eq!(m.short_digest(), "\u{20ac}\u{20ac}\u{20ac}\u{20ac}");
+        m.digest_hex = "a\u{20ac}".repeat(10);
+        assert!(m.short_digest().len() <= 12);
     }
 }
