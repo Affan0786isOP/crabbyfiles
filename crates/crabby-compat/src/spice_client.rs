@@ -158,6 +158,75 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+/// Shared socket-path validator for plan and spawn: the path
+/// rides inside `spice+unix://<path>`, so URI metacharacters
+/// (`# ? % @` and friends) would let the client parse a
+/// different authority/query/fragment than the socket named.
+/// Absolute, UTF-8, at most 107 bytes, names a file, and free
+/// of comma/whitespace/control/URI-metacharacters.
+fn validate_spice_socket_path(socket: &Path) -> Vec<String> {
+    let mut errors = Vec::new();
+    let shown = socket.display().to_string();
+    if !socket.is_absolute() {
+        errors.push(format!("spice socket {shown} is not absolute"));
+    }
+    if socket.to_str().is_none() {
+        errors.push("spice socket path must be valid UTF-8".into());
+    }
+    if shown.len() > MAX_SOCKET_PATH_BYTES {
+        errors.push(format!(
+            "spice socket {shown} is {} bytes, over the {MAX_SOCKET_PATH_BYTES}-byte \
+             unix socket path limit",
+            shown.len()
+        ));
+    }
+    if socket.file_name().is_none() {
+        errors.push(format!("spice socket {shown} names no file"));
+    }
+    if shown.contains(',') {
+        errors.push(format!(
+            "spice socket {shown} contains a comma, which option parsing would split on"
+        ));
+    }
+    if shown.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        errors.push(
+            "spice socket path contains whitespace or control characters (the URI must \
+             stay unambiguous)"
+                .into(),
+        );
+    }
+    if let Some(meta) = shown.chars().find(|c| {
+        matches!(
+            c,
+            '#' | '?'
+                | '%'
+                | '@'
+                | '&'
+                | ';'
+                | '='
+                | '+'
+                | '\\'
+                | '<'
+                | '>'
+                | '"'
+                | '\''
+                | '`'
+                | '^'
+                | '|'
+                | '{'
+                | '}'
+                | '['
+                | ']'
+        )
+    }) {
+        errors.push(format!(
+            "spice socket {shown} contains URI metacharacter {meta:?}; \
+             refusing a path the client would parse as a different URI"
+        ));
+    }
+    errors
+}
+
 /// Plan a SPICE client spawn, spawning nothing. All problems
 /// are collected and returned together.
 ///
@@ -184,38 +253,9 @@ pub fn plan_spice_client(
     client_bin: Option<&Path>,
     path_dirs: &[PathBuf],
 ) -> Result<SpiceClientPlan, Vec<String>> {
-    let mut errors = Vec::new();
+    let mut errors = validate_spice_socket_path(socket);
     let mut warnings = Vec::new();
     let shown = socket.display().to_string();
-
-    if !socket.is_absolute() {
-        errors.push(format!("spice socket {shown} is not absolute"));
-    }
-    if shown.contains(',') {
-        errors.push(format!(
-            "spice socket {shown} contains a comma, which option parsing would split on"
-        ));
-    }
-    if shown.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        errors.push(
-            "spice socket path contains whitespace or control characters (the URI must \
-             stay unambiguous)"
-                .into(),
-        );
-    }
-    if socket.to_str().is_none() {
-        errors.push("spice socket path must be valid UTF-8".into());
-    }
-    if shown.len() > MAX_SOCKET_PATH_BYTES {
-        errors.push(format!(
-            "spice socket {shown} is {} bytes, over the {MAX_SOCKET_PATH_BYTES}-byte \
-             unix socket path limit",
-            shown.len()
-        ));
-    }
-    if socket.file_name().is_none() {
-        errors.push(format!("spice socket {shown} names no file"));
-    }
 
     match probe_spice_socket(socket) {
         SpiceSocketProbe::Present => {}
@@ -319,6 +359,64 @@ pub fn spawn_spice_client(
     plan: &SpiceClientPlan,
     timeout: std::time::Duration,
 ) -> Result<SpiceClientOutcome, Vec<String>> {
+    // Deadline first, checked and capped: an overflowing
+    // timeout must refuse before spawning, not panic after.
+    const MAX_CLIENT_TIMEOUT: std::time::Duration =
+        std::time::Duration::from_secs(7 * 24 * 60 * 60);
+    if timeout > MAX_CLIENT_TIMEOUT {
+        return Err(vec![format!(
+            "spice client timeout {timeout:?} exceeds the {MAX_CLIENT_TIMEOUT:?} cap"
+        )]);
+    }
+    let deadline = std::time::Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| {
+            vec![format!(
+                "spice client timeout {timeout:?} overflows the clock"
+            )]
+        })?;
+    // Revalidate the socket path shape at spawn (plan fields are
+    // pub and may be hand-built): absolute, length, URI
+    // metacharacters — the same validator the planner uses.
+    let path_errors = validate_spice_socket_path(&plan.socket_path);
+    if !path_errors.is_empty() {
+        return Err(path_errors);
+    }
+    // Parent must be a plain directory path (no symlinked
+    // component redirecting to a different socket) and not
+    // group/world accessible: whoever can reach the socket can
+    // drive the guest display.
+    if let Some(parent) = plan
+        .socket_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        if let Err(e) =
+            crate::detection::refuse_symlinked_dir_components(parent, "spice socket parent")
+        {
+            return Err(vec![e]);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            match std::fs::symlink_metadata(parent) {
+                Ok(meta) if meta.permissions().mode() & 0o077 != 0 => {
+                    return Err(vec![format!(
+                        "spice socket parent {} is group/world accessible; \
+                         chmod 700 it first",
+                        parent.display()
+                    )]);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    return Err(vec![format!(
+                        "cannot inspect spice socket parent {}: {e}",
+                        parent.display()
+                    )]);
+                }
+            }
+        }
+    }
     if plan.argv.len() != 2 {
         return Err(vec![format!(
             "spice client plan argv must hold exactly the binary and the URI argument, \
@@ -401,7 +499,6 @@ pub fn spawn_spice_client(
         });
     }
     drop(tx);
-    let deadline = std::time::Instant::now() + timeout;
     let (exit_code, timed_out) = loop {
         match child.try_wait() {
             Ok(Some(status)) => break (status.code(), false),
@@ -420,7 +517,9 @@ pub fn spawn_spice_client(
     let mut stderr = String::new();
     let mut stdout_truncated = false;
     let mut stderr_truncated = false;
-    let grace = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let grace = std::time::Instant::now()
+        .checked_add(std::time::Duration::from_secs(2))
+        .unwrap_or_else(std::time::Instant::now);
     for _ in 0..2 {
         let wait = grace.saturating_duration_since(std::time::Instant::now());
         match rx.recv_timeout(wait) {
@@ -708,6 +807,11 @@ mod tests {
     #[test]
     fn spawn_fake_client_outcome() {
         let dir = test_dir("spawn-ok");
+        // Socket parent must not be group/world accessible at spawn.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         let bin_dir = dir.join("bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
         write_executable(
@@ -732,6 +836,11 @@ mod tests {
     #[test]
     fn spawn_timeout_kills_client() {
         let dir = test_dir("spawn-timeout");
+        // Socket parent must not be group/world accessible at spawn.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         write_executable(&dir.join("spicy"), "#!/bin/sh\nsleep 30\n");
         let socket = dir.join("vm.spice");
         let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
@@ -751,6 +860,11 @@ mod tests {
     #[test]
     fn spawn_refuses_absent_socket_and_bad_plan_shape() {
         let dir = test_dir("spawn-refused");
+        // Socket parent must not be group/world accessible at spawn.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         write_executable(&dir.join("remote-viewer"), "#!/bin/sh\nexit 0\n");
         let socket = dir.join("vm.spice");
         // Planning against an absent socket warns; spawning refuses.
@@ -781,6 +895,11 @@ mod tests {
     #[test]
     fn spawn_env_is_allowlisted() {
         let dir = test_dir("spawn-env");
+        // Socket parent must not be group/world accessible at spawn.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         write_executable(
             &dir.join("remote-viewer"),
             "#!/bin/sh\necho \"secret=${CRABBY_SPICE_TEST_SECRET:-unset}\"\necho \"home=${HOME:-unset}\"\n",
@@ -811,6 +930,67 @@ mod tests {
                 outcome.stdout
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn uri_metachars_refused_at_plan_and_spawn_and_parent_checked() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_dir("spawn-metachars");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        write_executable(&dir.join("remote-viewer"), "#!/bin/sh\nexit 0\n");
+        for name in [
+            "vm#x.spice",
+            "vm?x.spice",
+            "vm%x.spice",
+            "vm@x.spice",
+            "vm&x.spice",
+        ] {
+            let socket = dir.join(name);
+            let errors =
+                plan_spice_client(&socket, SpiceClientKind::RemoteViewer, None, &[dir.clone()])
+                    .unwrap_err();
+            assert!(
+                errors.iter().any(|e| e.contains("metacharacter")),
+                "{name}: {errors:?}"
+            );
+            // Hand-built plan with a real socket at a metachar
+            // path still refuses at spawn.
+            let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            let uri = format!("spice+unix://{}", socket.display());
+            let plan = SpiceClientPlan {
+                kind: SpiceClientKind::RemoteViewer,
+                socket_path: socket.clone(),
+                argv: vec![dir.join("remote-viewer").display().to_string(), uri.clone()],
+                uri,
+                warnings: Vec::new(),
+            };
+            let errors = spawn_spice_client(&plan, std::time::Duration::from_secs(1)).unwrap_err();
+            assert!(
+                errors.iter().any(|e| e.contains("metacharacter")),
+                "{name}: {errors:?}"
+            );
+            let _ = std::fs::remove_file(&socket);
+        }
+        // Relative / overlong hand-built socket paths refuse at spawn.
+        let socket = dir.join("vm.spice");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let plan = plan_spice_client(&socket, SpiceClientKind::RemoteViewer, None, &[dir.clone()])
+            .unwrap();
+        // Group/world-accessible parent refuses at spawn.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let errors = spawn_spice_client(&plan, std::time::Duration::from_secs(1)).unwrap_err();
+        assert!(
+            errors.iter().any(|e| e.contains("group/world accessible")),
+            "{errors:?}"
+        );
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Overflowing timeout refuses before spawn.
+        let errors = spawn_spice_client(&plan, std::time::Duration::MAX).unwrap_err();
+        assert!(errors.iter().any(|e| e.contains("cap")), "{errors:?}");
+        // Clean spawn still works.
+        let outcome = spawn_spice_client(&plan, std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!(outcome.exit_code, Some(0));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

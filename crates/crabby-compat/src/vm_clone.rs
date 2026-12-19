@@ -55,6 +55,27 @@ fn unique_resources(source: &SeamlessVmSpec) -> Vec<&'static str> {
     present
 }
 
+/// True when both paths exist and are the same file by
+/// device+inode (hardlinks included, which canonical-path
+/// equality misses). Falls back to canonical equality off Unix.
+fn same_existing_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata(a), std::fs::metadata(b)) {
+            (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match (a.canonicalize(), b.canonicalize()) {
+            (Ok(ca), Ok(cb)) => ca == cb,
+            _ => false,
+        }
+    }
+}
+
 /// Plan a clone of `source` registered as `new_name` pointing
 /// at `new_disk`. Pure planning plus metadata probes of
 /// `new_disk` (existence/type only; nothing is read, written,
@@ -102,19 +123,16 @@ pub fn plan_vm_clone(
         ));
     }
     // Same file reached by a different spelling (symlink, `..`,
-    // bind mount alias): canonicalize is a metadata probe only;
-    // nothing is opened or followed for writing.
-    if let (Ok(new_canon), Ok(source_canon)) =
-        (new_disk.canonicalize(), source.disk_path.canonicalize())
-    {
-        if new_canon == source_canon {
-            return Err(format!(
-                "clone disk {} resolves to the source VM's disk image {}; \
+    // bind mount alias) or by a hardlink — different canonical
+    // path, same device+inode. Metadata probes only; nothing
+    // is opened or followed for writing.
+    if same_existing_file(new_disk, &source.disk_path) {
+        return Err(format!(
+            "clone disk {} resolves to the source VM's disk image {}; \
                  two VMs must not share one image — pick a different disk path",
-                escape(&new_disk.display().to_string()),
-                escape(&source.disk_path.display().to_string())
-            ));
-        }
+            escape(&new_disk.display().to_string()),
+            escape(&source.disk_path.display().to_string())
+        ));
     }
     let new_disk_missing = match new_disk.symlink_metadata() {
         Ok(meta) => {
@@ -224,7 +242,7 @@ fn escape(text: &str) -> String {
     for c in text.chars() {
         if c == '\\' {
             out.push_str("\\\\");
-        } else if c.is_control() {
+        } else if c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
             out.push_str(&format!("\\u{{{:x}}}", c as u32));
         } else {
             out.push(c);
@@ -492,5 +510,19 @@ mod tests {
             assert!(err.contains("cloned spec is invalid"), "{err}");
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clone_disk_hardlink_to_source_refused() {
+        let dir = temp_dir("hardlink");
+        let spec = source(&dir);
+        std::fs::write(&spec.disk_path, b"disk").unwrap();
+        let alias = dir.join("alias.qcow2");
+        std::fs::hard_link(&spec.disk_path, &alias).unwrap();
+        let err = plan_vm_clone(&spec, "clone-vm", &alias, true).unwrap_err();
+        assert!(err.contains("resolves to the source"), "{err}");
+        assert_eq!(std::fs::read(&spec.disk_path).unwrap(), b"disk");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

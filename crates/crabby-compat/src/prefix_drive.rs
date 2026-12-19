@@ -11,6 +11,7 @@
 //! recreate silently.
 
 use crate::prefix::{PrefixInspection, PrefixRegistry};
+use crate::textfmt::esc_display;
 use std::path::PathBuf;
 
 /// A registry entry resolved to a verified on-disk directory.
@@ -30,7 +31,10 @@ pub fn resolve_managed_prefix(
     id: &str,
 ) -> Result<ManagedDriveTarget, String> {
     let entry = registry.get(id).ok_or_else(|| {
-        format!("unknown prefix id {id:?}: run `prefix registry list` to see registered prefixes")
+        format!(
+            "unknown prefix id {:?}: run `prefix registry list` to see registered prefixes",
+            esc_display(id)
+        )
     })?;
     // symlink_metadata, never metadata: a symlinked registered
     // path must be seen as a link and refused, not followed into
@@ -39,30 +43,35 @@ pub fn resolve_managed_prefix(
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(format!(
-                "prefix {id:?} is registered at {} but that path is missing: \
+                "prefix {:?} is registered at {} but that path is missing: \
                  run `prefix registry orphans` to review orphaned entries, or \
                  `prefix registry remove` to unregister it",
-                entry.path.display()
+                esc_display(id),
+                esc_display(&entry.path.to_string_lossy())
             ));
         }
         Err(e) => {
             return Err(format!(
-                "cannot inspect registered path {} for prefix {id:?}: {e}",
-                entry.path.display()
+                "cannot inspect registered path {} for prefix {:?}: {}",
+                esc_display(&entry.path.to_string_lossy()),
+                esc_display(id),
+                esc_display(&e.to_string())
             ));
         }
     };
     if meta.file_type().is_symlink() {
         return Err(format!(
-            "refusing prefix {id:?}: registered path {} is a symlink; \
+            "refusing prefix {:?}: registered path {} is a symlink; \
              the link target was not followed or touched",
-            entry.path.display()
+            esc_display(id),
+            esc_display(&entry.path.to_string_lossy())
         ));
     }
     if !meta.is_dir() {
         return Err(format!(
-            "prefix {id:?} is registered at {} but that path is not a directory",
-            entry.path.display()
+            "prefix {:?} is registered at {} but that path is not a directory",
+            esc_display(id),
+            esc_display(&entry.path.to_string_lossy())
         ));
     }
     Ok(ManagedDriveTarget {
@@ -78,17 +87,23 @@ pub fn render_managed_drive_list(
     inspection: &PrefixInspection,
 ) -> String {
     let mut out = String::new();
+    // Stored/observed strings are esc_display-escaped so a
+    // newline/ESC/bidi control in an id, path, target, or warning
+    // cannot forge extra lines.
     out.push_str(&format!(
         "prefix: {} ({})\n",
-        target.id,
-        target.path.display()
+        esc_display(&target.id),
+        esc_display(&target.path.to_string_lossy())
     ));
-    out.push_str(&format!("health: {}\n", inspection.health.label()));
+    out.push_str(&format!(
+        "health: {}\n",
+        esc_display(&inspection.health.label())
+    ));
     for mapping in &inspection.drive_mappings {
         out.push_str(&format!(
             "drive {}: -> {}{}\n",
             mapping.letter,
-            mapping.target.display(),
+            esc_display(&mapping.target.to_string_lossy()),
             if mapping.target_exists {
                 ""
             } else {
@@ -101,7 +116,7 @@ pub fn render_managed_drive_list(
         inspection.drive_mappings.len()
     ));
     for warning in &inspection.warnings {
-        out.push_str(&format!("warning: {warning}\n"));
+        out.push_str(&format!("warning: {}\n", esc_display(warning)));
     }
     out
 }
@@ -255,5 +270,40 @@ mod tests {
              2 drive mapping(s)\n\
              warning: dosdevices/z: points at /\n"
         );
+    }
+
+    #[test]
+    fn render_escapes_stored_text() {
+        let evil = "evil\nwarning: forged\u{1b}[2K\u{202e}\u{2029}drive z: -> /";
+        let target = ManagedDriveTarget {
+            id: evil.to_string(),
+            path: PathBuf::from(format!("/tmp/{evil}")),
+        };
+        let inspection = PrefixInspection {
+            path: target.path.clone(),
+            kind: Some(PrefixKind::Wine),
+            health: PrefixHealth::Initialized,
+            arch: None,
+            windows_version: None,
+            proton_version: None,
+            drive_mappings: vec![DriveMapping {
+                letter: 'd',
+                target: PathBuf::from(format!("/tmp/{evil}")),
+                target_exists: false,
+            }],
+            size_bytes: 0,
+            size_truncated: false,
+            warnings: vec![evil.to_string()],
+        };
+        let rendered = render_managed_drive_list(&target, &inspection);
+        assert!(!rendered.contains('\u{1b}'), "{rendered:?}");
+        assert!(!rendered.contains('\u{202e}'), "{rendered:?}");
+        assert!(!rendered.contains('\u{2029}'), "{rendered:?}");
+        assert!(
+            !rendered.lines().any(|line| line == "warning: forged"),
+            "forged warning line: {rendered:?}"
+        );
+        assert!(rendered.contains("\\u{202e}"), "{rendered:?}");
+        assert!(rendered.contains("1 drive mapping(s)\n"), "{rendered:?}");
     }
 }

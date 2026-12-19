@@ -48,12 +48,43 @@
 use crate::file_transfer::{FileReceiver, FileSender};
 use crate::guest_agent::{
     caps, decode_frame, encode_message, AgentMessage, AgentSession, FileTransferPolicy,
-    SessionState, MAX_FRAME_BYTES,
+    SessionState, MAX_FRAME_BYTES, MAX_TITLE_BYTES,
 };
 use crate::vm::ClipboardPolicy;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{Read, Write};
 use std::path::PathBuf;
+
+/// An abort/error reason safe to put on the wire, shared by
+/// the host transport, the guest client, and the guest
+/// daemon: control/bidi/format characters (which the
+/// protocol refuses in text fields, and which a configured
+/// path could contain) are replaced with spaces, and the
+/// result is truncated by *bytes* on a char boundary to the
+/// protocol text cap ([`MAX_TITLE_BYTES`]) — truncating by
+/// char count would let multibyte text exceed the byte cap
+/// and fail encoding, so reporting a failure could itself
+/// fail. Reporting a failure must never itself fail.
+pub(crate) fn sanitize_wire_reason(reason: &str) -> String {
+    let mut out = String::new();
+    for c in reason.chars() {
+        let c = if c.is_control()
+            || matches!(
+                c,
+                '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                    | '\u{feff}'
+            ) {
+            ' '
+        } else {
+            c
+        };
+        if out.len() + c.len_utf8() > MAX_TITLE_BYTES {
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
 
 /// Default per-session inbound message cap. At the 1 MiB
 /// frame cap this still bounds total inbound bytes; callers
@@ -447,7 +478,7 @@ fn serve_session_impl<R: Read, W: Write>(
                 writer,
                 &AgentMessage::Error {
                     code: 1,
-                    message: reason.chars().take(200).collect(),
+                    message: sanitize_wire_reason(&reason),
                 },
             );
             Err(reason)
@@ -900,7 +931,7 @@ fn serve_loop_inner<R: Read, W: Write>(
                             state.files_aborted += 1;
                             AgentMessage::FileAbort {
                                 transfer_id: *transfer_id,
-                                reason: reason.chars().take(200).collect(),
+                                reason: sanitize_wire_reason(&reason),
                             }
                         }
                     },
@@ -935,7 +966,7 @@ fn serve_loop_inner<R: Read, W: Write>(
                             writer,
                             &AgentMessage::FileAbort {
                                 transfer_id: *transfer_id,
-                                reason: reason.chars().take(200).collect(),
+                                reason: sanitize_wire_reason(&reason),
                             },
                         )?;
                     }
@@ -963,7 +994,7 @@ fn serve_loop_inner<R: Read, W: Write>(
                             state.files_aborted += 1;
                             AgentMessage::FileAbort {
                                 transfer_id: *transfer_id,
-                                reason: reason.chars().take(200).collect(),
+                                reason: sanitize_wire_reason(&reason),
                             }
                         }
                     };
@@ -1003,7 +1034,7 @@ fn serve_loop_inner<R: Read, W: Write>(
                                     writer,
                                     &AgentMessage::FileAbort {
                                         transfer_id: *transfer_id,
-                                        reason: reason.chars().take(200).collect(),
+                                        reason: sanitize_wire_reason(&reason),
                                     },
                                 );
                                 return Err(format!(
