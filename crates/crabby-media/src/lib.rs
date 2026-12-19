@@ -206,8 +206,8 @@ pub use decoder::{
     DecodeResult, Decoder,
 };
 pub use dsp::{
-    crossfade_gains, crossfade_mix, normalize_gain, sleep_fade_gain, varispeed, Equalizer,
-    EQ_BANDS_HZ,
+    crossfade_gains, crossfade_mix, normalize_gain, sleep_fade_gain, varispeed, DspConfig,
+    Equalizer, EQ_BANDS_HZ,
 };
 pub use h264::{
     parse_annex_b_access_units, parse_avcc, parse_cabac_b_slice, parse_cabac_i_slice,

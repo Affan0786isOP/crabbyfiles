@@ -14,6 +14,7 @@
 
 use crate::library::Library;
 use crate::playlist::RecentlyPlayed;
+use crate::dsp::DspConfig;
 use crate::settings::MediaSettings;
 use crate::subtitles::SubtitleSelection;
 use crate::track::Track;
@@ -82,6 +83,19 @@ pub trait AudioOutput {
     }
     fn volume(&self) -> f32 {
         0.0
+    }
+    /// Push live DSP settings (EQ/normalize/speed/crossfade/
+    /// gapless/sleep fade) to the output chain.
+    fn set_dsp(&mut self, _config: &DspConfig) {}
+    /// Arm (or clear) the next track for gapless/crossfade
+    /// transition. The backend pre-opens it; on transition
+    /// [`Self::take_advanced`] reports true once.
+    fn preload_next(&mut self, _track: Option<&Track>) {}
+    /// True once after the backend auto-advanced into the
+    /// preloaded track (gapless/crossfade), so the player
+    /// can move its cursor without restarting output.
+    fn take_advanced(&mut self) -> bool {
+        false
     }
 }
 
@@ -170,6 +184,24 @@ impl AudioOutput for OutputBackend {
             OutputBackend::Engine(o) => o.volume(),
         }
     }
+    fn set_dsp(&mut self, config: &DspConfig) {
+        match self {
+            OutputBackend::Stub(o) => o.set_dsp(config),
+            OutputBackend::Engine(o) => o.set_dsp(config),
+        }
+    }
+    fn preload_next(&mut self, track: Option<&Track>) {
+        match self {
+            OutputBackend::Stub(o) => o.preload_next(track),
+            OutputBackend::Engine(o) => o.preload_next(track),
+        }
+    }
+    fn take_advanced(&mut self) -> bool {
+        match self {
+            OutputBackend::Stub(o) => o.take_advanced(),
+            OutputBackend::Engine(o) => o.take_advanced(),
+        }
+    }
 }
 
 /// P1 output: records commands, produces no sound. Never presented
@@ -180,6 +212,8 @@ pub struct StubOutput {
     pub seeks: Vec<f64>,
     pub volume: f32,
     pub playing: bool,
+    pub dsp: DspConfig,
+    pub preloaded_next: Option<u64>,
 }
 
 impl AudioOutput for StubOutput {
@@ -210,6 +244,12 @@ impl AudioOutput for StubOutput {
     }
     fn volume(&self) -> f32 {
         self.volume
+    }
+    fn set_dsp(&mut self, config: &DspConfig) {
+        self.dsp = *config;
+    }
+    fn preload_next(&mut self, track: Option<&Track>) {
+        self.preloaded_next = track.map(|t| t.id);
     }
 }
 
@@ -480,11 +520,13 @@ impl Player {
                 self.ab_loop = None;
                 self.state = PlaybackState::Playing;
                 self.output.start(track);
+                self.push_dsp();
                 self.subtitles = self.pick_subtitles(track);
                 if self.history.last() != Some(&id) {
                     self.history.push(id);
                 }
                 recent.record(id, now_secs);
+                self.arm_next(library);
                 return true;
             }
             // Unresolvable: advance or stop.
@@ -497,6 +539,93 @@ impl Player {
         self.position_secs = 0.0;
         self.output.stop();
         false
+    }
+
+    fn dsp_config(&self) -> DspConfig {
+        DspConfig {
+            eq_enabled: self.settings.eq_enabled,
+            eq_gains_db: if self.settings.eq_preset == crate::settings::EqPreset::Custom {
+                self.settings.eq_gains_db
+            } else {
+                self.settings.eq_preset.gains_db()
+            },
+            normalize: self.settings.normalize,
+            normalize_preamp_db: self.settings.normalize_preamp_db,
+            speed: self.settings.playback_speed,
+            crossfade_secs: self.settings.crossfade_secs,
+            gapless: self.settings.gapless,
+            sleep_remaining_secs: self.sleep_remaining_secs,
+        }
+    }
+
+    fn push_dsp(&mut self) {
+        let config = self.dsp_config();
+        self.output.set_dsp(&config);
+    }
+
+    /// Id the transport will move to at end-of-track.
+    fn next_id(&self) -> Option<u64> {
+        if self.repeat == RepeatMode::One {
+            return self.current_id();
+        }
+        let cursor = self.cursor?;
+        if cursor + 1 < self.order.len() {
+            return self
+                .order
+                .get(cursor + 1)
+                .and_then(|qi| self.queue.get(*qi))
+                .copied();
+        }
+        if self.repeat == RepeatMode::All && !self.order.is_empty() {
+            return self
+                .order
+                .first()
+                .and_then(|qi| self.queue.get(*qi))
+                .copied();
+        }
+        None
+    }
+
+    /// Arm the backend's gapless/crossfade preload with the
+    /// next track (or clear it when neither is enabled).
+    fn arm_next(&mut self, library: &Library) {
+        let armed = if self.settings.gapless || self.settings.crossfade_secs > 0.0 {
+            self.next_id().and_then(|id| library.get(id))
+        } else {
+            None
+        };
+        self.output.preload_next(armed);
+    }
+
+    /// Backend auto-advanced into the preloaded track:
+    /// move the cursor to match without restarting output.
+    fn handle_backend_advanced(
+        &mut self,
+        library: &Library,
+        recent: &mut RecentlyPlayed,
+        now_secs: u64,
+    ) -> bool {
+        if self.repeat != RepeatMode::One {
+            match self.cursor {
+                Some(c) if c + 1 < self.order.len() => self.cursor = Some(c + 1),
+                _ if self.repeat == RepeatMode::All && !self.order.is_empty() => {
+                    self.cursor = Some(0)
+                }
+                _ => return false,
+            }
+        }
+        self.ab_loop = None;
+        self.state = PlaybackState::Playing;
+        if let Some(track) = self.current(library).cloned() {
+            self.subtitles = self.pick_subtitles(&track);
+            if self.history.last() != Some(&track.id) {
+                self.history.push(track.id);
+            }
+            recent.record(track.id, now_secs);
+        }
+        self.position_secs = self.output.position_secs().unwrap_or(0.0);
+        self.arm_next(library);
+        true
     }
 
     fn pick_subtitles(&self, track: &Track) -> SubtitleSelection {
@@ -527,6 +656,8 @@ impl Player {
             self.history.push(track.id);
         }
         recent.record(track.id, now_secs);
+        self.push_dsp();
+        self.arm_next(library);
         true
     }
 
@@ -581,6 +712,9 @@ impl Player {
             0.0
         };
         self.output.seek(self.position_secs);
+        // Seek cancels any in-progress crossfade in the
+        // backend; re-arm the gapless/crossfade preload.
+        self.arm_next(library);
     }
 
     pub fn seek_by(&mut self, library: &Library, delta_secs: f64) {
@@ -665,6 +799,11 @@ impl Player {
                 }
                 self.sleep_remaining_secs = Some(left);
             }
+        }
+        // Gapless/crossfade: the backend already switched
+        // into the preloaded track; sync the cursor.
+        if self.output.take_advanced() {
+            return self.handle_backend_advanced(library, recent, now_secs);
         }
         // Backend error (e.g. Opus not synthesized, device failure):
         // stop rather than churn through the queue.
@@ -771,11 +910,14 @@ impl Player {
         if let Some(track) = self.current(library).cloned() {
             self.subtitles = self.pick_subtitles(&track);
         }
+        self.push_dsp();
+        self.arm_next(library);
     }
 
     pub fn set_speed(&mut self, speed: f32) {
         self.settings.playback_speed = speed;
         self.settings = self.settings.clone().validated();
+        self.push_dsp();
     }
 
     /// Set/clear the A-B loop. Invalid ranges (non-finite,

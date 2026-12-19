@@ -24,7 +24,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::decoder::{open_decoder, waveform_peaks, AudioFormat, Decoder};
+use crate::decoder::{open_decoder, waveform_peaks_with_loudness, AudioFormat, Decoder};
+use crate::dsp::{
+    crossfade_mix, normalize_gain, sleep_fade_gain, varispeed, DspConfig, Equalizer,
+    NORMALIZE_TARGET_DBFS, SLEEP_FADE_SECS,
+};
+use crate::settings::NormalizeMode;
 use crate::player::AudioOutput;
 use crate::resample::Resampler;
 use crate::track::Track;
@@ -824,7 +829,23 @@ enum Command {
     Stop,
     Seek(f64),
     SetVolume(f32),
+    SetDsp(DspConfig),
+    PreloadNext(Option<PathBuf>),
     Shutdown,
+}
+
+/// Pre-opened next track for gapless/crossfade.
+struct Preloaded {
+    path: PathBuf,
+    decoder: Box<dyn Decoder>,
+}
+
+/// In-progress crossfade into the preloaded track.
+struct Crossfade {
+    path: PathBuf,
+    decoder: Box<dyn Decoder>,
+    total_frames: u64,
+    done_frames: u64,
 }
 
 #[derive(Default)]
@@ -839,6 +860,12 @@ struct Shared {
     waveform: Mutex<Option<Vec<(f32, f32)>>>,
     codec: Mutex<String>,
     load_generation: AtomicU64,
+    /// Engine auto-advanced into the preloaded track.
+    advanced: AtomicBool,
+    /// Whole-track peak/RMS (f32 bits; 0 = not measured yet)
+    /// from the waveform analysis pass, for normalization.
+    loud_peak_bits: AtomicU32,
+    loud_rms_bits: AtomicU32,
 }
 
 type SinkFactory = Box<dyn FnMut(AudioFormat) -> Box<dyn PcmSink> + Send>;
@@ -910,6 +937,15 @@ impl Engine {
     }
     pub fn set_volume(&self, volume: f32) {
         self.send(Command::SetVolume(volume));
+    }
+    pub fn set_dsp(&self, config: &DspConfig) {
+        self.send(Command::SetDsp(*config));
+    }
+    pub fn preload_next(&self, path: Option<PathBuf>) {
+        self.send(Command::PreloadNext(path));
+    }
+    pub fn take_advanced(&self) -> bool {
+        self.shared.advanced.swap(false, Ordering::Relaxed)
     }
     pub fn position_secs(&self) -> Option<f64> {
         let rate = self.shared.sample_rate.load(Ordering::Relaxed);
@@ -995,14 +1031,47 @@ fn open_sink_ladder(
     }
 }
 
+/// Waveform + loudness analysis on its own thread; the
+/// generation guard drops stale results on track switch.
+/// Loudness feeds normalization gain in the engine loop.
+fn spawn_analysis(shared: &Arc<Shared>, path: PathBuf) {
+    shared.loud_peak_bits.store(0, Ordering::Relaxed);
+    shared.loud_rms_bits.store(0, Ordering::Relaxed);
+    let generation = shared.load_generation.fetch_add(1, Ordering::Relaxed) + 1;
+    let wave_shared = shared.clone();
+    std::thread::Builder::new()
+        .name("crabby-media-waveform".into())
+        .spawn(move || {
+            if let Ok((peaks, _, _, peak, rms)) =
+                waveform_peaks_with_loudness(&path, 240)
+            {
+                if wave_shared.load_generation.load(Ordering::Relaxed) == generation {
+                    *wave_shared.waveform.lock().unwrap() = Some(peaks);
+                    wave_shared
+                        .loud_peak_bits
+                        .store(peak.to_bits(), Ordering::Relaxed);
+                    wave_shared
+                        .loud_rms_bits
+                        .store(rms.to_bits(), Ordering::Relaxed);
+                }
+            }
+        })
+        .ok();
+}
+
 fn engine_loop(rx: mpsc::Receiver<Command>, shared: Arc<Shared>, mut factory: SinkFactory) {
     let mut decoder: Option<Box<dyn Decoder>> = None;
     let mut sink: Option<Box<dyn PcmSink>> = None;
     let mut playing = false;
     let mut volume: f32 = 0.8;
     let mut base_frames: u64 = 0; // decoder frame at last seek/load
-    let mut written_frames: u64 = 0; // accepted by sink since base
+    let mut written_frames: u64 = 0; // source frames played since base
     let mut chunk: Vec<f32> = Vec::new();
+    let mut dsp = DspConfig::default();
+    let mut eq: Option<Equalizer> = None;
+    let mut eq_key: Option<(u32, u16, [u32; 5], bool)> = None;
+    let mut next_track: Option<Preloaded> = None;
+    let mut crossfade: Option<Crossfade> = None;
 
     let publish_position =
         |shared: &Shared, sink: &mut Option<Box<dyn PcmSink>>, base: u64, written: u64| {
@@ -1042,6 +1111,9 @@ fn engine_loop(rx: mpsc::Receiver<Command>, shared: Arc<Shared>, mut factory: Si
                     }
                     sink = None;
                     decoder = None;
+                    next_track = None;
+                    crossfade = None;
+                    shared.advanced.store(false, Ordering::Relaxed);
                     shared.finished.store(false, Ordering::Relaxed);
                     *shared.error.lock().unwrap() = None;
                     *shared.waveform.lock().unwrap() = None;
@@ -1056,28 +1128,10 @@ fn engine_loop(rx: mpsc::Receiver<Command>, shared: Arc<Shared>, mut factory: Si
                                 .total_frames
                                 .store(dec.total_frames().unwrap_or(0), Ordering::Relaxed);
                             *shared.codec.lock().unwrap() = dec.codec_name().to_string();
-                            // Waveform from real decoded peaks, on
-                            // its own thread so playback starts
-                            // immediately; index-only codecs (MP3,
-                            // Ogg Opus) yield None honestly. Generation
-                            // guard drops stale results on track
-                            // switch.
-                            let generation =
-                                shared.load_generation.fetch_add(1, Ordering::Relaxed) + 1;
-                            let wave_shared = shared.clone();
-                            let wave_path = path.clone();
-                            std::thread::Builder::new()
-                                .name("crabby-media-waveform".into())
-                                .spawn(move || {
-                                    if let Ok((peaks, _, _)) = waveform_peaks(&wave_path, 240) {
-                                        if wave_shared.load_generation.load(Ordering::Relaxed)
-                                            == generation
-                                        {
-                                            *wave_shared.waveform.lock().unwrap() = Some(peaks);
-                                        }
-                                    }
-                                })
-                                .ok();
+                            // Waveform + loudness from real
+                            // decoded samples, on its own thread
+                            // so playback starts immediately.
+                            spawn_analysis(&shared, path.clone());
                             // Sink ladder: native rate first; if
                             // the device rejects it (e.g. ALSA
                             // hardware without 22050 Hz), retry
@@ -1147,6 +1201,8 @@ fn engine_loop(rx: mpsc::Receiver<Command>, shared: Arc<Shared>, mut factory: Si
                 }
                 Command::Stop => {
                     playing = false;
+                    next_track = None;
+                    crossfade = None;
                     if let Some(s) = &mut sink {
                         s.flush();
                     }
@@ -1159,6 +1215,7 @@ fn engine_loop(rx: mpsc::Receiver<Command>, shared: Arc<Shared>, mut factory: Si
                     shared.finished.store(false, Ordering::Relaxed);
                 }
                 Command::Seek(secs) => {
+                    crossfade = None;
                     if let Some(dec) = &mut decoder {
                         let format = dec.format();
                         let target = format.secs_to_frames(secs);
@@ -1179,6 +1236,16 @@ fn engine_loop(rx: mpsc::Receiver<Command>, shared: Arc<Shared>, mut factory: Si
                 Command::SetVolume(v) => {
                     volume = v.clamp(0.0, 1.0);
                 }
+                Command::SetDsp(config) => {
+                    dsp = config;
+                }
+                Command::PreloadNext(path) => {
+                    next_track = path.and_then(|path| {
+                        open_decoder(&path)
+                            .ok()
+                            .map(|decoder| Preloaded { path, decoder })
+                    });
+                }
             }
             continue;
         }
@@ -1189,30 +1256,218 @@ fn engine_loop(rx: mpsc::Receiver<Command>, shared: Arc<Shared>, mut factory: Si
             continue;
         };
         let format = dec.format();
+        let channels = format.channels.max(1) as usize;
         chunk.clear();
         let started = Instant::now();
-        match dec.read_frames(&mut chunk, 2048) {
-            Ok(0) => {
-                playing = false;
-                snk.finish(); // resampler tail, not clipped
-                shared.finished.store(true, Ordering::Relaxed);
-                let delay = snk.delay_frames();
-                shared.position_frames.store(
-                    base_frames + written_frames.saturating_sub(delay),
-                    Ordering::Relaxed,
-                );
+        // Cap the chunk at crossfade boundaries so the fade
+        // starts/ends on exact frames instead of swallowing
+        // a whole short track in one chunk.
+        let mut read_amount = 2048usize;
+        if dsp.crossfade_secs > 0.0 && (next_track.is_some() || crossfade.is_some()) {
+            let total = shared.total_frames.load(Ordering::Relaxed);
+            let fade_frames =
+                (dsp.crossfade_secs * format.sample_rate as f32) as u64;
+            if total > 0 && fade_frames > 0 {
+                let pos = base_frames + written_frames;
+                let boundary = if crossfade.is_some() {
+                    total
+                } else {
+                    total.saturating_sub(fade_frames)
+                };
+                if pos < boundary {
+                    read_amount = read_amount.min((boundary - pos) as usize);
+                }
             }
-            Ok(frames) => {
-                if volume != 1.0 {
-                    for s in &mut chunk {
-                        *s *= volume;
+        }
+        match dec.read_frames(&mut chunk, read_amount.max(1)) {
+            Ok(0) => {
+                // End of track: gapless/crossfade switch into
+                // the preloaded track when armed, else finish.
+                let incoming = if let Some(fade) = crossfade.take() {
+                    Some((fade.path, fade.decoder, fade.done_frames))
+                } else if dsp.gapless || dsp.crossfade_secs > 0.0 {
+                    next_track
+                        .take()
+                        .map(|next| (next.path, next.decoder, 0))
+                } else {
+                    None
+                };
+                match incoming {
+                    Some((path, new_dec, already)) => {
+                        let new_format = new_dec.format();
+                        if new_format != format {
+                            // Format change: reopen the sink
+                            // ladder for the new track.
+                            snk.terminate();
+                            match open_sink_ladder(&mut factory, new_format) {
+                                Ok(new_sink) => {
+                                    *snk = new_sink;
+                                }
+                                Err(e) => {
+                                    let mut null = NullSink {
+                                        label: format!("Decode only - {e}"),
+                                    };
+                                    let _ = null.open(new_format);
+                                    *snk = Box::new(null);
+                                }
+                            }
+                            shared
+                                .is_real
+                                .store(snk.is_real(), Ordering::Relaxed);
+                        }
+                        *shared.label.lock().unwrap() =
+                            format!("{} via {}", new_dec.codec_name(), snk.label());
+                        shared
+                            .sample_rate
+                            .store(new_format.sample_rate, Ordering::Relaxed);
+                        shared.total_frames.store(
+                            new_dec.total_frames().unwrap_or(0),
+                            Ordering::Relaxed,
+                        );
+                        *shared.codec.lock().unwrap() =
+                            new_dec.codec_name().to_string();
+                        *shared.waveform.lock().unwrap() = None;
+                        spawn_analysis(&shared, path);
+                        *dec = new_dec;
+                        base_frames = already;
+                        written_frames = 0;
+                        shared
+                            .position_frames
+                            .store(already, Ordering::Relaxed);
+                        shared.finished.store(false, Ordering::Relaxed);
+                        shared.advanced.store(true, Ordering::Relaxed);
+                        // playing stays true: no gap inserted.
+                    }
+                    None => {
+                        playing = false;
+                        snk.finish(); // resampler tail, not clipped
+                        shared.finished.store(true, Ordering::Relaxed);
+                        let delay = snk.delay_frames();
+                        shared.position_frames.store(
+                            base_frames + written_frames.saturating_sub(delay),
+                            Ordering::Relaxed,
+                        );
                     }
                 }
-                let channels = format.channels.max(1) as usize;
+            }
+            Ok(frames) => {
+                // Crossfade: start mixing the preloaded track
+                // over the tail when formats match exactly.
+                if crossfade.is_none()
+                    && dsp.crossfade_secs > 0.0
+                    && next_track.is_some()
+                {
+                    let total = shared.total_frames.load(Ordering::Relaxed);
+                    let fade_frames =
+                        (dsp.crossfade_secs * format.sample_rate as f32) as u64;
+                    // Chunk start position: the read cap
+                    // lands chunks exactly on the fade
+                    // boundary, so mixing begins with the
+                    // chunk that starts there.
+                    let pos = base_frames + written_frames;
+                    if total > 0
+                        && fade_frames > 0
+                        && pos + fade_frames >= total
+                        && next_track
+                            .as_ref()
+                            .map(|n| n.decoder.format())
+                            == Some(format)
+                    {
+                        let next = next_track.take().unwrap();
+                        crossfade = Some(Crossfade {
+                            path: next.path,
+                            decoder: next.decoder,
+                            total_frames: fade_frames,
+                            done_frames: 0,
+                        });
+                    }
+                }
+                if let Some(fade) = &mut crossfade {
+                    let mut incoming: Vec<f32> = Vec::new();
+                    let got = fade
+                        .decoder
+                        .read_frames(&mut incoming, frames)
+                        .unwrap_or(0);
+                    incoming.resize(frames * channels, 0.0);
+                    let _ = got;
+                    crossfade_mix(
+                        &mut chunk,
+                        &incoming,
+                        0.0,
+                        (fade.total_frames as usize) * channels,
+                        (fade.done_frames as usize) * channels,
+                    );
+                    fade.done_frames += frames as u64;
+                }
+                // EQ (rebuilt when format/gains change).
+                let key = (
+                    format.sample_rate,
+                    format.channels,
+                    dsp.eq_gains_db.map(f32::to_bits),
+                    dsp.eq_enabled,
+                );
+                if eq_key != Some(key) {
+                    eq = Some(Equalizer::new(
+                        format.sample_rate,
+                        channels,
+                        dsp.eq_gains_db,
+                        dsp.eq_enabled,
+                    ));
+                    eq_key = Some(key);
+                }
+                if let Some(eq) = &mut eq {
+                    eq.process_interleaved(&mut chunk);
+                }
+                // Gain: volume x normalization x sleep fade.
+                let mut gain = volume;
+                if dsp.normalize != NormalizeMode::Off {
+                    let peak = f32::from_bits(
+                        shared.loud_peak_bits.load(Ordering::Relaxed),
+                    );
+                    let rms = f32::from_bits(
+                        shared.loud_rms_bits.load(Ordering::Relaxed),
+                    );
+                    if rms > 0.0 {
+                        gain *= normalize_gain(
+                            peak,
+                            rms,
+                            NORMALIZE_TARGET_DBFS,
+                            dsp.normalize_preamp_db,
+                        );
+                    }
+                }
+                if let Some(remaining) = dsp.sleep_remaining_secs {
+                    gain *= sleep_fade_gain(remaining, SLEEP_FADE_SECS);
+                    let played =
+                        frames as f64 / format.sample_rate.max(1) as f64;
+                    dsp.sleep_remaining_secs =
+                        Some((remaining - played).max(0.0));
+                }
+                if gain != 1.0 {
+                    for s in &mut chunk {
+                        *s = (*s * gain).clamp(-1.0, 1.0);
+                    }
+                }
+                // Varispeed: resample the chunk; position
+                // accounting stays in source frames.
+                let speed = if dsp.speed.is_finite() {
+                    dsp.speed.clamp(0.25, 3.0)
+                } else {
+                    1.0
+                };
+                let out_chunk;
+                let out_frames;
+                if (speed - 1.0).abs() > 1e-6 {
+                    out_chunk = varispeed(&chunk, channels, speed);
+                    out_frames = out_chunk.len() / channels;
+                } else {
+                    out_chunk = std::mem::take(&mut chunk);
+                    out_frames = frames;
+                }
                 let mut offset = 0usize;
                 let mut failed: Option<String> = None;
-                while offset < frames {
-                    match snk.write_frames(&chunk[offset * channels..], channels) {
+                while offset < out_frames {
+                    match snk.write_frames(&out_chunk[offset * channels..], channels) {
                         Ok(0) => std::thread::sleep(Duration::from_millis(1)),
                         Ok(n) => offset += n,
                         Err(e) => {
@@ -1221,7 +1476,7 @@ fn engine_loop(rx: mpsc::Receiver<Command>, shared: Arc<Shared>, mut factory: Si
                         }
                     }
                 }
-                written_frames += offset as u64;
+                written_frames += frames as u64;
                 let delay = snk.delay_frames();
                 shared.position_frames.store(
                     base_frames + written_frames.saturating_sub(delay),
@@ -1232,9 +1487,11 @@ fn engine_loop(rx: mpsc::Receiver<Command>, shared: Arc<Shared>, mut factory: Si
                     set_error(&shared, format!("Output failed: {e}"));
                 } else if snk.paces_realtime() {
                     // Decode-only: hold realtime so position/seek
-                    // behave like playback.
-                    let want =
-                        Duration::from_secs_f64(frames as f64 / format.sample_rate.max(1) as f64);
+                    // behave like playback (varispeed shortens
+                    // or lengthens the chunk's duration).
+                    let want = Duration::from_secs_f64(
+                        out_frames as f64 / format.sample_rate.max(1) as f64,
+                    );
                     let elapsed = started.elapsed();
                     if want > elapsed {
                         std::thread::sleep(want - elapsed);
@@ -1333,6 +1590,15 @@ impl AudioOutput for EngineOutput {
     }
     fn volume(&self) -> f32 {
         self.volume.get()
+    }
+    fn set_dsp(&mut self, config: &DspConfig) {
+        self.engine.set_dsp(config);
+    }
+    fn preload_next(&mut self, track: Option<&Track>) {
+        self.engine.preload_next(track.map(|t| t.path.clone()));
+    }
+    fn take_advanced(&mut self) -> bool {
+        self.engine.take_advanced()
     }
 }
 
@@ -1435,6 +1701,121 @@ mod tests {
         };
         let expected = samples[800] as f32 / 32768.0 * 0.5;
         assert!((first - expected).abs() < 1e-6);
+    }
+
+
+    fn recording_engine() -> (Engine, Arc<StdMutex<VecSink>>) {
+        let recorded = Arc::new(StdMutex::new(VecSink::default()));
+        let recorded2 = recorded.clone();
+        struct Forward(Arc<StdMutex<VecSink>>);
+        impl PcmSink for Forward {
+            fn label(&self) -> &str {
+                "Recording sink (test)"
+            }
+            fn is_real(&self) -> bool {
+                false
+            }
+            fn open(&mut self, format: AudioFormat) -> Result<(), String> {
+                self.0.lock().unwrap().open(format)
+            }
+            fn write_frames(
+                &mut self,
+                interleaved: &[f32],
+                channels: usize,
+            ) -> Result<usize, String> {
+                self.0.lock().unwrap().write_frames(interleaved, channels)
+            }
+            fn flush(&mut self) {
+                self.0.lock().unwrap().flush()
+            }
+        }
+        let engine = Engine::with_factory(Box::new(move |_| {
+            Box::new(Forward(recorded2.clone())) as Box<dyn PcmSink>
+        }));
+        (engine, recorded)
+    }
+
+    fn wait_finished(engine: &Engine) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !engine.finished() {
+            assert!(Instant::now() < deadline, "engine never finished");
+            assert!(engine.error().is_none(), "{:?}", engine.error());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn engine_gapless_advances_into_preloaded_track() {
+        let a = temp_wav("gap-a.wav", &vec![10000i16; 800], 8000, 1);
+        let b = temp_wav("gap-b.wav", &vec![-10000i16; 800], 8000, 1);
+        let (engine, recorded) = recording_engine();
+        engine.set_volume(1.0);
+        engine.set_dsp(&DspConfig {
+            gapless: true,
+            ..DspConfig::default()
+        });
+        engine.load_and_play(a);
+        engine.preload_next(Some(b));
+        wait_finished(&engine);
+        assert!(engine.take_advanced(), "gapless advance not reported");
+        let rec = recorded.lock().unwrap();
+        assert_eq!(rec.samples.len(), 1600);
+        assert!(rec.samples[..800].iter().all(|s| *s > 0.3));
+        assert!(rec.samples[800..].iter().all(|s| *s < -0.3));
+    }
+
+    #[test]
+    fn engine_crossfade_mixes_tail_and_advances() {
+        // 0.2s each at 8000 Hz mono; 0.1s crossfade.
+        let a = temp_wav("xf-a.wav", &vec![16000i16; 1600], 8000, 1);
+        let b = temp_wav("xf-b.wav", &vec![-16000i16; 1600], 8000, 1);
+        let (engine, recorded) = recording_engine();
+        engine.set_volume(1.0);
+        engine.set_dsp(&DspConfig {
+            gapless: false,
+            crossfade_secs: 0.1,
+            ..DspConfig::default()
+        });
+        engine.load_and_play(a);
+        engine.preload_next(Some(b));
+        wait_finished(&engine);
+        assert!(engine.take_advanced());
+        let rec = recorded.lock().unwrap();
+        // 1600 + (1600 - 800 faded) = 2400 frames, give or
+        // take one chunk of fade-start granularity.
+        assert!(
+            (2300..=2500).contains(&rec.samples.len()),
+            "crossfade length {}",
+            rec.samples.len()
+        );
+        // Head is pure A, tail is pure B, middle is mixed
+        // (between the two levels).
+        assert!(rec.samples[0] > 0.4);
+        assert!(*rec.samples.last().unwrap() < -0.4);
+        assert!(rec.samples.iter().any(|s| s.abs() < 0.2));
+    }
+
+    #[test]
+    fn engine_varispeed_and_sleep_fade_apply() {
+        let a = temp_wav("vs.wav", &vec![16000i16; 1600], 8000, 1);
+        let (engine, recorded) = recording_engine();
+        engine.set_volume(1.0);
+        engine.set_dsp(&DspConfig {
+            speed: 2.0,
+            sleep_remaining_secs: Some(0.05),
+            ..DspConfig::default()
+        });
+        engine.load_and_play(a);
+        wait_finished(&engine);
+        let rec = recorded.lock().unwrap();
+        // 2x varispeed halves the frame count.
+        assert!(
+            (700..=900).contains(&rec.samples.len()),
+            "varispeed frames {}",
+            rec.samples.len()
+        );
+        // Sleep fade (30s window, 0.05s left) crushes gain.
+        assert!(rec.samples.iter().all(|s| s.abs() < 0.01));
     }
 
     #[test]
