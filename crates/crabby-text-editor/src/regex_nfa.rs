@@ -23,6 +23,11 @@ pub const MAX_PATTERN_BYTES: usize = 16_384;
 pub const MAX_INSTRUCTIONS: usize = 65_536;
 pub const MAX_GROUPS: usize = 64;
 pub const MAX_REPEAT: usize = 1_000;
+/// Compile-work budget: repeat expansion of nodes that emit no
+/// instructions (empty groups) never trips MAX_INSTRUCTIONS, so
+/// nested empty repeats like `(?:(?:(?:){1000}){1000}){1000}`
+/// would loop ~1e9 times. Every compile() visit charges one step.
+pub const MAX_COMPILE_STEPS: usize = 4 * MAX_INSTRUCTIONS;
 pub const MAX_INPUT_BYTES: usize = 4_000_000;
 pub const MAX_MATCHES: usize = 100_000;
 
@@ -433,6 +438,7 @@ enum Inst {
 
 struct Compiler {
     prog: Vec<Inst>,
+    steps: usize,
 }
 
 impl Compiler {
@@ -445,6 +451,10 @@ impl Compiler {
     }
 
     fn compile(&mut self, ast: &Ast) -> Result<(), String> {
+        self.steps += 1;
+        if self.steps > MAX_COMPILE_STEPS {
+            return Err("compiled program too large (compile-step budget)".to_string());
+        }
         match ast {
             Ast::Empty => Ok(()),
             Ast::Pred(p) => {
@@ -635,7 +645,10 @@ impl Regex {
         if parser.pos != parser.chars.len() {
             return Err(parser.err("unexpected trailing characters (unbalanced ')'?)"));
         }
-        let mut compiler = Compiler { prog: Vec::new() };
+        let mut compiler = Compiler {
+            prog: Vec::new(),
+            steps: 0,
+        };
         compiler.emit(Inst::Save(0))?;
         compiler.compile(&ast)?;
         compiler.emit(Inst::Save(1))?;
@@ -1058,6 +1071,17 @@ mod tests {
         assert_eq!(find("x{0}", "abc"), Some((0, 0)));
         // Not a quantifier: literal braces.
         assert_eq!(find("a{b}", "a{b}"), Some((0, 4)));
+    }
+
+    #[test]
+    fn nested_empty_repeats_hit_compile_budget() {
+        // Chief repro: empty nodes emit nothing, so the instruction
+        // cap alone never trips and expansion is ~1e9 iterations.
+        assert!(Regex::new("(?:(?:(?:){1000}){1000}){1000}").is_err());
+        assert!(Regex::new("(?:(?:){1000}){1000}").is_err());
+        // Legit large-but-emitting expansion still compiles.
+        assert!(Regex::new("a{1000}").is_ok());
+        assert_eq!(find("(?:){1000}", "abc"), Some((0, 0)));
     }
 
     #[test]
