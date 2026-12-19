@@ -71,7 +71,19 @@
 //! linear codes, Reed–Solomon erasure + Welch–Berlekamp
 //! decoding, channel capacity, packing bounds), and
 //! approximation (Chebyshev fit/Clenshaw/calculus/
-//! conversions, Padé, Bernstein/de Casteljau).
+//! conversions, Padé, Bernstein/de Casteljau). Leap-12
+//! adds `leap12`: arbitrary-precision signed integers
+//! (exact factorial/binomial, modular powers, probable
+//! primes), PDE finite differences (heat
+//! explicit/Crank–Nicolson, wave, upwind advection, 2-D
+//! Poisson/Laplace SOR), hidden Markov models
+//! (forward/backward/posterior, Viterbi, Baum–Welch),
+//! seeded global optimisation (simulated annealing,
+//! differential evolution, particle swarm, genetic
+//! algorithm), and time-series depth (ACF/PACF,
+//! Yule–Walker/OLS autoregression, Ljung–Box,
+//! Holt–Winters, GARCH(1,1), EWMA volatility, seasonal
+//! decomposition).
 //!
 //! Honest limits: there is no currency conversion (no live
 //! rates without a network service), and the agent API is a
@@ -86,6 +98,7 @@ pub mod engine;
 pub mod graph;
 pub mod leap10;
 pub mod leap11;
+pub mod leap12;
 pub mod leap7;
 pub mod leap8;
 pub mod leap9;
@@ -283,4 +296,19 @@ pub use leap11::{
     ZeroSum2x2, MAX_BANZHAF_VOTERS, MAX_CHEB_DEGREE, MAX_CONTROL_ORDER, MAX_CONTROL_POINTS,
     MAX_GAME_DIM, MAX_INTERLEAVE_BYTES, MAX_ITER_DIM, MAX_ITER_SOLVER_ITERATIONS,
     MAX_LINEAR_CODE_ENUM, MAX_RS_LEN, MAX_SHAPLEY_PLAYERS, MAX_SOLVER_WORK, MAX_SURVIVAL_N,
+};
+
+pub use leap12::{
+    acf, advection_upwind, ar_forecast, ar_ols_fit, bigint_binomial, bigint_factorial,
+    bigint_next_prime, courant_number, difference, differential_evolution, discrete_l2_norm,
+    ewma_volatility, garch11_forecast, garch11_log_likelihood, garch11_variances,
+    genetic_algorithm, heat_crank_nicolson, heat_explicit, heat_stability_limit,
+    holt_winters_additive, laplace_2d, ljung_box, pacf, particle_swarm, poisson_2d_sor,
+    seasonal_decompose_additive, simulated_annealing, total_variation, wave_explicit,
+    yule_walker_ar, ArFit, BigInt, Boundary, ForwardResult, GlobalOptimum, Hmm, HoltWinters,
+    PdeSolution, SeasonalDecomposition, MAX_AR_ORDER, MAX_BIGINT_DIGITS, MAX_BIGINT_EXPONENT,
+    MAX_BIGINT_FACTORIAL_N, MAX_BIGINT_LIMBS, MAX_FORECAST_HORIZON, MAX_GLOBAL_OPT_DIM,
+    MAX_GLOBAL_OPT_EVALUATIONS, MAX_HMM_EM_ITERATIONS, MAX_HMM_OBSERVATIONS, MAX_HMM_STATES,
+    MAX_HMM_SYMBOLS, MAX_LEAP12_WORK, MAX_PDE_GRID_DIM, MAX_PDE_POINTS, MAX_PDE_STEPS,
+    MAX_SEASONAL_PERIOD, MAX_TS_LAG, MAX_TS_LEN,
 };
