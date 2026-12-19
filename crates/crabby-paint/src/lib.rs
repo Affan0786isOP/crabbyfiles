@@ -141,6 +141,25 @@
 //! watershed, adaptive region growing, `superpixels`).
 //! All library/agent-API only; GUI wiring is owed
 //! integration.
+//!
+//! Leap-12 depth: 3D colour LUTs (`.cube` parse/export,
+//! trilinear/tetrahedral sampling, composition, strength
+//! blending, pre-flight displacement report, `lut3d`), tone
+//! curves (monotone-cubic Fritsch–Carlson control points,
+//! master/per-channel stacks, histogram matching, grey-
+//! world/white-patch/shades-of-grey white balance, Reinhard
+//! colour transfer, exposure/Reinhard/ACES tone mapping,
+//! `tone_curve`), Poisson blending (seamless clone with
+//! imported/mixed gradients, harmonic membrane fill,
+//! trimap alpha matting with decontaminated compositing,
+//! `poisson`), iso-contours and polygon offsetting
+//! (marching squares with asymptotic decider, chained
+//! polylines, nesting analysis, miter/bevel/round offset
+//! joins, `contour`), and Delaunay/Voronoi geometry
+//! (Bowyer–Watson triangulation, bisector-clipped Voronoi
+//! cells, barycentric gradient-mesh rendering, IDW
+//! scattered interpolation, `triangulate`). All
+//! library/agent-API only; GUI wiring is owed integration.
 
 pub mod access;
 pub mod agent;
@@ -151,15 +170,18 @@ pub mod canvas;
 pub mod cmyk;
 pub mod codecs;
 pub mod color_mgmt;
+pub mod contour;
 pub mod document;
 pub mod effects;
 pub mod filters;
 pub mod font_picker;
 pub mod frequency;
 pub mod imaging;
+pub mod lut3d;
 pub mod morphology;
 pub mod paint_ops;
 pub mod palette;
+pub mod poisson;
 pub mod pro_tools;
 pub mod procedural;
 pub mod project;
@@ -177,6 +199,8 @@ pub mod surface_maps;
 pub mod svg;
 pub mod text_layout;
 pub mod text_tool;
+pub mod tone_curve;
+pub mod triangulate;
 pub mod vector_path;
 pub mod warp_mesh;
 pub use crabby_suite_ui::png;
@@ -378,4 +402,28 @@ pub use text_layout::{
     measure_word, monospace_advance, raggedness, truncate_to_width, wrap_greedy, wrap_optimal,
     BlockLayout, BlockSpec, LineBox, PlacedLine, TextAlign, WrapOptions, MAX_LAYOUT_CHARS,
     MAX_LAYOUT_LINES, MAX_LAYOUT_SIZE, MAX_LAYOUT_WORDS,
+};
+
+pub use contour::{
+    canvas_contours, contour_report, luma_field, marching_squares, marching_squares_segments,
+    polygon_offset, polygon_signed_area as contour_signed_area, Contour, ContourReport, JoinStyle,
+    MAX_CONTOUR_SAMPLES, MAX_CONTOUR_SEGMENTS, MAX_OFFSET_DISTANCE, MAX_OFFSET_POINTS,
+};
+pub use lut3d::{
+    parse_cube, Lut3d, LutMethod, LutReport, MAX_CUBE_BYTES, MAX_LUT_PIXELS, MAX_LUT_SIZE,
+    MAX_LUT_TITLE_CHARS,
+};
+pub use poisson::{
+    alpha_matte, composite_matte, membrane_fill, seamless_clone, PoissonMode, PoissonReport,
+    Trimap, MAX_POISSON_ITERATIONS, MAX_POISSON_PIXELS, MAX_POISSON_WORK,
+};
+pub use tone_curve::{
+    apply_channel_luts, apply_gains, estimate_white_balance, histogram_match_luts, match_histogram,
+    tone_map_canvas, tone_map_rgb, transfer_color, ChannelCurves, ToneCurve, ToneMapOperator,
+    WhiteBalanceMethod, MAX_CURVE_POINTS, MAX_TONE_PIXELS, MAX_WB_GAIN,
+};
+pub use triangulate::{
+    barycentric, delaunay, nearest_point, render_gradient_mesh, sample_barycentric, sample_idw,
+    voronoi_cells, Triangle, Triangulation, VoronoiCell, MAX_MESH_PIXELS, MAX_POINT_COORD,
+    MAX_TRIANGULATION_POINTS,
 };
