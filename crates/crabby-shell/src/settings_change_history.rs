@@ -327,13 +327,64 @@ impl SettingsJournal {
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        use std::io::Write;
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
         }
-        std::fs::write(path, self.to_text())
+        // Unique create_new temp + rename, owner-only on Unix:
+        // a predictable temp name would let a pre-planted
+        // symlink redirect the truncate onto another file, and
+        // the journal names every changed key.
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = path.with_extension(format!("txt.tmp-{}-{nonce}", std::process::id()));
+        let write_tmp = |tmp: &Path| -> std::io::Result<()> {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(tmp)?;
+            f.write_all(self.to_text().as_bytes())?;
+            f.sync_all()
+        };
+        if let Err(e) = write_tmp(&tmp) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(e)
+            }
+        }
     }
     pub fn load_from(path: &Path) -> SettingsJournal {
-        std::fs::read_to_string(path)
+        // Bounded: MAX_JOURNAL entries of capped fields fit in
+        // ~1 MiB; a planted oversized file is refused whole
+        // rather than slurped.
+        use std::io::Read;
+        const MAX_JOURNAL_BYTES: u64 = 2 * 1024 * 1024;
+        let Ok(mut f) = std::fs::File::open(path) else {
+            return SettingsJournal::default();
+        };
+        let mut buf = Vec::new();
+        if f.by_ref()
+            .take(MAX_JOURNAL_BYTES + 1)
+            .read_to_end(&mut buf)
+            .is_err()
+            || buf.len() as u64 > MAX_JOURNAL_BYTES
+        {
+            return SettingsJournal::default();
+        }
+        String::from_utf8(buf)
             .map(|t| SettingsJournal::from_text(&t))
             .unwrap_or_default()
     }

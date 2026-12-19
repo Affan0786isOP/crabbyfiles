@@ -790,11 +790,29 @@ impl Settings {
     }
 }
 
+/// Hard cap for the settings document on every read path.
+/// The checked variant refuses whole-document writes past it;
+/// the lenient loader treats an oversized file as corrupt.
+pub const MAX_SETTINGS_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Bounded file read: `None` when missing, unreadable, not
+/// UTF-8, or larger than `cap` (a planted multi-GB settings
+/// file must not be slurped whole on every settings open).
+fn read_text_bounded(path: &Path, cap: u64) -> Option<String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    f.by_ref().take(cap + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > cap {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
 /// The on-disk settings document, or an empty config when the file
-/// is missing/corrupt (never a startup failure).
+/// is missing/corrupt/oversized (never a startup failure).
 pub fn load_config_file() -> Config {
-    std::fs::read_to_string(Settings::file_path())
-        .ok()
+    read_text_bounded(&Settings::file_path(), MAX_SETTINGS_BYTES)
         .and_then(|t| Config::parse(&t).ok())
         .unwrap_or_default()
 }
@@ -807,7 +825,6 @@ pub fn load_config_file() -> Config {
 /// original. Bounded read for the same reason.
 pub fn load_config_file_checked() -> Result<Config, String> {
     use std::io::Read;
-    const MAX_SETTINGS_BYTES: u64 = 2 * 1024 * 1024;
     let path = Settings::file_path();
     let mut f = match std::fs::File::open(&path) {
         Ok(f) => f,
@@ -6417,6 +6434,26 @@ mod tests {
         assert_eq!((removed, freed), (2, 11));
         assert!(trash.exists() && std::fs::read_dir(&trash).unwrap().next().is_none());
         assert!(empty_dir_contents(Path::new("/")).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bounded_config_read_rejects_oversized_and_non_utf8() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-settings-bounded-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let path = base.join("settings.toml");
+        std::fs::write(&path, b"theme = \"dark\"\n").unwrap();
+        assert_eq!(
+            read_text_bounded(&path, 64).as_deref(),
+            Some("theme = \"dark\"\n")
+        );
+        // One byte over the cap: refused, not truncated-parsed.
+        std::fs::write(&path, vec![b'x'; 65]).unwrap();
+        assert_eq!(read_text_bounded(&path, 64), None);
+        std::fs::write(&path, [0xff, 0xfe]).unwrap();
+        assert_eq!(read_text_bounded(&path, 64), None);
+        assert_eq!(read_text_bounded(&base.join("missing.toml"), 64), None);
         let _ = std::fs::remove_dir_all(&base);
     }
 

@@ -2328,3 +2328,18 @@ app, the testing still owed before the app can be called done.
 - [ ] Full `cargo test -p crabby-shell` suite at end gate
       (targeted settings_registry/settings_apply_engine
       subsets run offline this cycle)
+
+## Shell/Settings/Search depth: journal + deep links (2026-12-19, chief lane 5)
+- [ ] Undo/redo from the Settings GUI surface (keyboard +
+      button) with Light/Dark/Glass status lines; journal
+      restore is library-wired and unit-tested, no GUI
+      affordance yet
+- [ ] Real-host proof: undo on a host-module page re-applies
+      through the executor on GNOME/Windows/macOS;
+      backend-write row undo stored-only copy verified in
+      the GUI
+- [ ] Full `cargo test -p crabby-shell` suite at end gate
+      (targeted settings subsets run offline this cycle;
+      one pre-existing failure in
+      `config_change_batch_dry_run_and_journal` from the
+      round-2 batch mapping was fixed this cycle)

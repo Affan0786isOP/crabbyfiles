@@ -7,6 +7,34 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Shell/Settings/Search depth: journal undo, deep-link hardening (2026-12-19)
+- **Settings change journal wired**: confirmed extension
+  writes and override clears now journal their old-to-new
+  transition to `settings-journal.txt` (sensitive values
+  dropped, owner-only atomic save, bounded load), and
+  `undo_last_ext_write` / `redo_last_ext_write` restore the
+  previous override — host-module pages re-apply through
+  their executor, backend-write rows restore stored-only
+  and say so. A planted journal naming a core key is
+  refused; undo can only touch extension overrides. The
+  journal model previously had no writer.
+- **Batch double-apply fixed**: a config key with a precise
+  core plan (`power.sleep_min`, `bluetooth.discoverable`,
+  `sound.system_sounds`, ...) no longer also triggers the
+  whole-page host executor in profile/bundle batches
+  (round-2 mapping had introduced the overlap; the failing
+  `config_change_batch_dry_run_and_journal` test caught it).
+- **Deep links unified and hardened**: registry
+  `deep_link` uses the canonical slug table
+  `--open-settings` resolves; both parsers accept
+  `settings://`, `crabby-settings://` and `settings:` in
+  any scheme case, and reject over-long, whitespace/control,
+  query/fragment/userinfo, extra-segment and
+  non-identifier row-id links instead of guessing.
+- **Bounded settings load**: the lenient config loader now
+  shares the checked loader's 2 MiB cap instead of slurping
+  an arbitrarily large planted file.
+
 ### Settings round-2 host-executor registry wiring (2026-12-19)
 - **All twenty host surfaces wired end to end**: the twelve
   round-2 executors (notifications, power, devices, gaming,

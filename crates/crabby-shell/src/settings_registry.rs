@@ -28,7 +28,11 @@
 //! confirmation-gated by the shell, and confirmed writes persist
 //! as `ext.<module>.<row-id>` overrides in the shared settings
 //! file via the merge-save in [`crate::settings`], never by
-//! truncating it. Dispatched rows share the core backend; the
+//! truncating it. Confirmed writes and clears are journaled
+//! (`settings-journal.txt`, sensitive values dropped) so
+//! [`undo_last_ext_write`] / [`redo_last_ext_write`] can
+//! restore the previous override. Dispatched rows share the
+//! core backend; the
 //! 16 text-form Control Panel applet modules sync into guarded
 //! backend state files (plus environment.d / fontconfig /
 //! systemd user units where a real consumer exists) via
@@ -1205,27 +1209,73 @@ pub fn search(query: &str, all: &[(Category, Row)]) -> Vec<SearchHit> {
 }
 
 /// Deep-link for a row: `settings://<category-slug>/<row-id>`.
+/// The slug is the canonical one from
+/// [`crate::settings_deeplink::category_slug`] (the same table
+/// `--open-settings` resolves), never re-derived from the
+/// display label, so the two parsers cannot drift apart.
 pub fn deep_link(cat: Category, row_id: &str) -> String {
-    let slug = cat
-        .label()
-        .to_ascii_lowercase()
-        .replace(" & ", "-")
-        .replace(' ', "-");
-    format!("settings://{slug}/{row_id}")
+    format!(
+        "settings://{}/{row_id}",
+        crate::settings_deeplink::category_slug(cat)
+    )
 }
 
 /// Parse `settings://display/display.brightness`,
-/// `display/display.brightness`, or a bare row id (category is
-/// then resolved by the caller against the registry).
+/// `crabby-settings://display/display.brightness`,
+/// `display/display.brightness`, `<module>/<native-id>`, or a
+/// bare row id (category is then resolved by the caller
+/// against the registry).
+///
+/// Hostile input is rejected, never guessed: over-long links,
+/// whitespace/control characters, query/fragment/userinfo
+/// markers, extra path segments, and row ids that are not
+/// plain identifiers (`..`, leading/trailing dots, `%`-escapes)
+/// all return `None`. A row id is only ever matched against
+/// the registry by the caller; it is never used as a path.
 pub fn parse_deep_link(link: &str) -> Option<(Option<Category>, String)> {
-    let rest = link
-        .trim()
-        .strip_prefix("settings://")
-        .unwrap_or(link.trim());
-    if rest.is_empty() {
+    let text = link.trim();
+    if text.is_empty()
+        || text.chars().count() > crate::settings_deeplink::MAX_DEEPLINK_CHARS
+        || text.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
         return None;
     }
+    let lower = text.to_ascii_lowercase();
+    let rest = ["crabby-settings://", "settings://", "settings:"]
+        .iter()
+        .find(|scheme| lower.starts_with(**scheme))
+        .map(|scheme| &text[scheme.len()..])
+        .unwrap_or(text);
+    if rest.is_empty() || rest.contains(['?', '#', '\\', '@']) {
+        return None;
+    }
+    // Registry row ids run a little longer than the CLI
+    // deeplink cap (ext.<module>.<native>); 128 still bounds
+    // an agent-supplied id well past every real row.
+    let valid_id = |id: &str| {
+        !id.is_empty()
+            && id.chars().count() <= 128
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            && !id.starts_with('.')
+            && !id.ends_with('.')
+            && !id.contains("..")
+    };
     if let Some((head, tail)) = rest.split_once('/') {
+        // Head is a category slug/alias or module slug: plain
+        // identifier characters only, so punctuation-smuggled
+        // spellings cannot alias-resolve through from_name's
+        // punctuation filtering.
+        if head.is_empty()
+            || head.chars().count() > 64
+            || !head
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            || !valid_id(tail)
+        {
+            return None;
+        }
         if let Some(cat) = Category::from_name(head) {
             return Some((Some(cat), tail.to_string()));
         }
@@ -1233,8 +1283,11 @@ pub fn parse_deep_link(link: &str) -> Option<(Option<Category>, String)> {
         if let Some(page) = page_for_module(head) {
             return Some((Some(page.category), format!("ext.{head}.{tail}")));
         }
+        // A slashed link whose head is neither a category nor
+        // a module is not a bare row id either.
+        return None;
     }
-    Some((None, rest.to_string()))
+    valid_id(rest).then(|| (None, rest.to_string()))
 }
 
 /// Category owning an extension row id, if registered.
@@ -3540,10 +3593,19 @@ pub fn apply_write(
         (RowKind::Button { .. }, Action::Press) => "requested".into(),
         _ => return Err(format!("{} is read-only", row.label)),
     };
+    let old_value = settings::load_config_file()
+        .get_string(&override_key(&row.id))
+        .map(str::to_string);
     let mut owned = Config::new();
     owned.set(&override_key(&row.id), ConfigValue::String(value.clone()));
     settings::write_config_merged(&owned).map_err(|e| e.to_string())?;
     let _ = crate::settings_bundle::record_history(&row.id, &value);
+    record_journal(
+        &row.id,
+        old_value.as_deref(),
+        Some(&value),
+        crate::settings_change_history::ChangeSource::User,
+    );
     // Applet modules with a file backend: sync the module's
     // full override set into its backend state (and external
     // consumers where they exist). A sync failure never undoes
@@ -3634,12 +3696,129 @@ pub fn clear_override(row_id: &str) -> Result<bool, String> {
         return Err(format!("{row_id} is not an extension row"));
     }
     let mut cfg = settings::load_config_file_checked()?;
+    let old_value = cfg.get_string(&override_key(row_id)).map(str::to_string);
     if !cfg.remove(&override_key(row_id)) {
         return Ok(false);
     }
     settings::write_config_document(&cfg).map_err(|e| e.to_string())?;
     let _ = crate::settings_bundle::record_history(row_id, "<reset to default>");
+    record_journal(
+        row_id,
+        old_value.as_deref(),
+        None,
+        crate::settings_change_history::ChangeSource::Reset,
+    );
     Ok(true)
+}
+
+// ---------- change journal wiring (undo/redo) ----------
+//
+// `settings_change_history` was a tested model with no writer:
+// confirmed extension writes recorded only the append-only
+// bundle history, so nothing could be undone. Every confirmed
+// stored-override write and clear now also journals its
+// old -> new transition (sensitive values dropped by the
+// journal itself), and undo/redo restore the stored override.
+// Host-module pages re-apply through their executor after a
+// restore; backend-write rows (network radios, sound
+// enhancements, ...) restore the stored preference only and
+// say so — the next confirmed write re-runs their backend.
+
+fn journal_file() -> std::path::PathBuf {
+    let mut p = settings::Settings::file_path();
+    p.set_file_name("settings-journal.txt");
+    p
+}
+
+/// Best-effort journal append: history must never block or
+/// undo a settings write that already persisted.
+fn record_journal(
+    key: &str,
+    old: Option<&str>,
+    new: Option<&str>,
+    source: crate::settings_change_history::ChangeSource,
+) {
+    let path = journal_file();
+    let mut journal = crate::settings_change_history::SettingsJournal::load_from(&path);
+    let at_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    if journal.record(key, old, new, source, at_unix).is_ok() {
+        let _ = journal.save_to(&path);
+    }
+}
+
+/// Pure restore step: set or remove one extension override in
+/// `cfg`. Refuses non-extension keys, so a planted journal
+/// cannot rewrite core settings through undo.
+fn apply_journal_restore(cfg: &mut Config, key: &str, value: Option<&str>) -> Result<(), String> {
+    if !is_ext_id(key) {
+        return Err(format!("{key} is not an extension row; not restored"));
+    }
+    match value {
+        Some(v) => cfg.set(&override_key(key), ConfigValue::String(v.to_string())),
+        None => {
+            cfg.remove(&override_key(key));
+        }
+    }
+    Ok(())
+}
+
+fn journal_step(undo: bool) -> Result<String, String> {
+    let path = journal_file();
+    let mut journal = crate::settings_change_history::SettingsJournal::load_from(&path);
+    let step = if undo { journal.undo() } else { journal.redo() };
+    let Some((key, value)) = step else {
+        return Err(if undo {
+            "nothing to undo".into()
+        } else {
+            "nothing to redo".into()
+        });
+    };
+    // Persist the cursor move first: if the config write then
+    // fails, the opposite step can re-apply, and a planted
+    // entry is not retried forever.
+    journal
+        .save_to(&path)
+        .map_err(|e| format!("journal save failed: {e}"))?;
+    let mut cfg = settings::load_config_file_checked()?;
+    apply_journal_restore(&mut cfg, &key, value.as_deref())?;
+    settings::write_config_document(&cfg).map_err(|e| e.to_string())?;
+    let _ = crate::settings_bundle::record_history(
+        &key,
+        value.as_deref().unwrap_or("<reset to default>"),
+    );
+    let verb = if undo { "Undid" } else { "Redid" };
+    let mut message = format!(
+        "{verb} {key}: stored override {}",
+        match &value {
+            Some(v) => format!("restored to {v}"),
+            None => "cleared to the model default".to_string(),
+        }
+    );
+    if let Some(module) = applet_module_of(&key) {
+        if is_host_module(module) && module != "apps" {
+            if let Some(suffix) = host_write_suffix(module) {
+                message.push_str(&suffix);
+                return Ok(message);
+            }
+        }
+    }
+    if is_backend_write(&key) {
+        message.push_str(" (stored only; its backend re-runs on the next confirmed write)");
+    }
+    Ok(message)
+}
+
+/// Undo the most recent journaled extension write/clear.
+pub fn undo_last_ext_write() -> Result<String, String> {
+    journal_step(true)
+}
+
+/// Redo the most recently undone extension write/clear.
+pub fn redo_last_ext_write() -> Result<String, String> {
+    journal_step(false)
 }
 
 #[cfg(test)]
@@ -3780,6 +3959,67 @@ mod tests {
             Some(Category::Accessibility)
         );
         assert!(parse_deep_link("").is_none());
+        // Canonical slug table shared with --open-settings:
+        // every category round-trips through both parsers.
+        for cat in Category::ALL {
+            let link = deep_link(cat, "probe.row");
+            let (parsed_cat, id) = parse_deep_link(&link).unwrap();
+            assert_eq!(parsed_cat, Some(cat), "{link}");
+            assert_eq!(id, "probe.row");
+            let cli = crate::settings_deeplink::parse_settings_deeplink(&link).unwrap();
+            assert_eq!(cli.category, cat, "{link}");
+            assert_eq!(cli.row.as_deref(), Some("probe.row"));
+        }
+        // Hostile links are rejected, never guessed into a row.
+        for bad in [
+            "settings://display/../../etc/passwd",
+            "settings://display/a/b",
+            "settings://display/display.brightness?x=1",
+            "settings://display/display.brightness#frag",
+            "settings://display/%2e%2e",
+            "settings://display/.hidden",
+            "settings://display/trail.",
+            "settings://nope/display.brightness",
+            "https://example.com/display",
+            "display brightness",
+            "settings://display\\brightness",
+        ] {
+            assert!(parse_deep_link(bad).is_none(), "{bad:?} must fail");
+        }
+        assert!(parse_deep_link(&"x".repeat(300)).is_none());
+        assert!(parse_deep_link(&format!("settings://display/{}", "a".repeat(129))).is_none());
+    }
+
+    #[test]
+    fn journal_restore_undo_redo_and_planted_key_refusal() {
+        use crate::settings_change_history::{ChangeSource, SettingsJournal};
+        let mut cfg = Config::new();
+        let mut journal = SettingsJournal::new();
+        // Confirmed write, then clear, journaled like apply_write
+        // and clear_override do.
+        journal
+            .record("ext.gaming.mode", None, Some("on"), ChangeSource::User, 10)
+            .unwrap();
+        apply_journal_restore(&mut cfg, "ext.gaming.mode", Some("on")).unwrap();
+        journal
+            .record("ext.gaming.mode", Some("on"), None, ChangeSource::Reset, 11)
+            .unwrap();
+        apply_journal_restore(&mut cfg, "ext.gaming.mode", None).unwrap();
+        assert_eq!(cfg.get_string("ext.gaming.mode"), None);
+        // Undo the clear, then the write, then redo the write.
+        let (key, value) = journal.undo().unwrap();
+        apply_journal_restore(&mut cfg, &key, value.as_deref()).unwrap();
+        assert_eq!(cfg.get_string("ext.gaming.mode"), Some("on"));
+        let (key, value) = journal.undo().unwrap();
+        apply_journal_restore(&mut cfg, &key, value.as_deref()).unwrap();
+        assert_eq!(cfg.get_string("ext.gaming.mode"), None);
+        let (key, value) = journal.redo().unwrap();
+        apply_journal_restore(&mut cfg, &key, value.as_deref()).unwrap();
+        assert_eq!(cfg.get_string("ext.gaming.mode"), Some("on"));
+        // A planted journal entry naming a core key is refused:
+        // undo can only ever touch extension overrides.
+        assert!(apply_journal_restore(&mut cfg, "personalization.theme", Some("dark")).is_err());
+        assert_eq!(cfg.get_string("personalization.theme"), None);
     }
 
     #[test]
@@ -3990,8 +4230,10 @@ mod tests {
             assert_eq!(conf.confirm_label, "Apply");
         }
         // Non-dispatched rows keep the stored-only honesty copy.
+        // (Gaming is a round-2 host surface now, so use network,
+        // which has no host executor.)
         let stored = Row {
-            id: "ext.gaming.mode".into(),
+            id: "ext.network.mode".into(),
             label: "Mode".into(),
             desc: String::new(),
             kind: RowKind::Toggle {

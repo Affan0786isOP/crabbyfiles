@@ -1674,8 +1674,19 @@ pub fn run_config_change_batch_with_cfg(
     // Host-executor surfaces: one step per surface whose keys
     // changed. Confirmation-gated like every host write; a
     // partial outcome is reported as partial, never upgraded.
+    // A key with a precise core plan above (power.sleep_min,
+    // bluetooth.discoverable, sound.system_sounds, ...) must
+    // not ALSO trigger the whole-page host executor: that
+    // would double-apply the same preference, re-apply
+    // unrelated stored page preferences the document never
+    // asked to change, and bypass the core step's inverse.
+    // The host step still runs when another key of the same
+    // surface without a core plan changed.
     let mut host_modules: Vec<&'static str> = Vec::new();
     for key in changed_keys {
+        if row_id_for_config_key(key).is_some() {
+            continue;
+        }
         if let Some(module) = host_module_for_config_key(key) {
             if !host_modules.contains(&module) {
                 host_modules.push(module);
@@ -2456,6 +2467,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(report.steps.len(), 2);
+        // power.sleep_min has a precise core plan, so it must
+        // not also trigger the whole-page host.power executor.
+        assert!(
+            report.steps.iter().all(|s| s.id != "host.power"),
+            "core-planned key double-applied via host page: {:?}",
+            report.steps.iter().map(|s| s.id).collect::<Vec<_>>()
+        );
+        // A same-surface key without a core plan still runs
+        // the host executor exactly once.
+        let report = run_config_change_batch(
+            &runner,
+            &snap,
+            &old,
+            &new,
+            &[
+                "power.sleep_min".to_string(),
+                "power.plan".to_string(),
+                "power.plan".to_string(),
+            ],
+            BatchOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            report.steps.iter().filter(|s| s.id == "host.power").count(),
+            1
+        );
         assert!(report.summary().contains("Dry run"));
         assert!(runner.calls().is_empty(), "dry run executes nothing");
         // Journal round-trips through disk shape.
