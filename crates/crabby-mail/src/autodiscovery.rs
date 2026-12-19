@@ -31,12 +31,15 @@
 //! POP3 servers are likewise recorded and named unsupported
 //! (Crabby has no POP3 client) instead of silently dropped.
 //!
-//! SRV records (`_imaps._tcp` etc., RFC 6186) are listed in
-//! the plan for honesty but not queried: the foundation has
-//! no DNS SRV resolver yet, and pretending otherwise would
-//! be a fake. That gap is recorded in TESTING_BACKLOG.
+//! Leap-26: RFC 6186 SRV records (`_imaps._tcp` etc.) are
+//! queried through the pure-Rust DNS wire client in
+//! [`crate::srv`] when the HTTPS documents yield nothing
+//! usable. Only the service name is sent (never the address
+//! or a credential); answers are unauthenticated DNS (no
+//! DNSSEC), so the GUI shows the hosts for confirmation.
 
 use crate::jmap_sync::{parse_https_url, JmapHttpRequest, JmapTransport};
+use crate::srv::SrvResolver;
 use crate::{is_valid_email, TlsMode};
 
 /// Caps: a hostile or broken discovery document cannot grow
@@ -162,6 +165,8 @@ impl DiscoveredServer {
 pub enum DiscoverySource {
     Autoconfig,
     Autodiscover,
+    /// RFC 6186 SRV records via DNS (Leap-26).
+    Srv,
 }
 
 impl DiscoverySource {
@@ -169,6 +174,7 @@ impl DiscoverySource {
         match self {
             DiscoverySource::Autoconfig => "Mozilla autoconfig",
             DiscoverySource::Autodiscover => "Microsoft Autodiscover",
+            DiscoverySource::Srv => "DNS SRV records (RFC 6186)",
         }
     }
 }
@@ -228,14 +234,14 @@ pub struct DiscoveryCandidate {
 }
 
 /// The ordered, HTTPS-only, host-pinned candidate list for
-/// an address, plus the RFC 6186 SRV names that are *not*
-/// queried yet (no DNS SRV resolver in the foundation).
+/// an address, plus the RFC 6186 SRV names queried (via
+/// [`crate::srv`]) when the documents yield nothing usable.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiscoveryPlan {
     pub email: String,
     pub domain: String,
     pub candidates: Vec<DiscoveryCandidate>,
-    pub srv_names_not_queried: Vec<String>,
+    pub srv_names: Vec<String>,
 }
 
 fn discovery_domain(email: &str) -> Result<(String, String), String> {
@@ -316,7 +322,7 @@ pub fn plan_discovery(email: &str) -> Result<DiscoveryPlan, String> {
     ];
     Ok(DiscoveryPlan {
         email,
-        srv_names_not_queried: vec![
+        srv_names: vec![
             format!("_imaps._tcp.{domain}"),
             format!("_imap._tcp.{domain}"),
             format!("_submission._tcp.{domain}"),
@@ -1103,9 +1109,28 @@ fn fetch_candidate(
 /// named in the error so the dialog can show exactly what
 /// was tried. One Autodiscover redirectAddr/redirectUrl hop
 /// is followed when it stays host-pinned.
+/// HTTPS documents only (no DNS): kept for callers/tests
+/// that must not touch the resolver.
 pub fn discover_account_settings(
     email: &str,
     transport: &dyn JmapTransport,
+) -> Result<DiscoveryResult, String> {
+    discover_account_settings_with_srv(email, transport, None)
+}
+
+/// Full discovery: autoconfig + Autodiscover over pinned
+/// HTTPS first (richer documents), then RFC 6186 SRV via
+/// `srv` when supplied and the documents yielded nothing
+/// usable. SRV hosts are *not* host-pinned to the mail
+/// domain - delegation to a provider host is the point of
+/// SRV - but they must be plausible hostnames, the service
+/// must be a TLS one (`_imaps`, `_submissions`, `_imap` and
+/// `_submission` as STARTTLS; `_pop3s` recorded unsupported),
+/// and a `.` target is honoured as "not offered".
+pub fn discover_account_settings_with_srv(
+    email: &str,
+    transport: &dyn JmapTransport,
+    srv: Option<&dyn SrvResolver>,
 ) -> Result<DiscoveryResult, String> {
     let plan = plan_discovery(email)?;
     let mut failures: Vec<String> = Vec::new();
@@ -1129,6 +1154,9 @@ pub fn discover_account_settings(
         let parsed = match candidate.source {
             DiscoverySource::Autoconfig => parse_autoconfig(&body, &addr, &final_url).map(Ok),
             DiscoverySource::Autodiscover => parse_autodiscover(&body, &addr, &final_url),
+            // SRV candidates are never HTTPS documents; the
+            // queue only carries autoconfig/Autodiscover.
+            DiscoverySource::Srv => Err("SRV is not an HTTPS discovery document".into()),
         };
         match parsed {
             Ok(Ok(result)) => {
@@ -1206,12 +1234,119 @@ pub fn discover_account_settings(
             Err(e) => failures.push(format!("{}: {e}", candidate.source.label())),
         }
     }
+    if let Some(resolver) = srv {
+        match discover_via_srv(&plan, resolver) {
+            Ok(mut result) => {
+                if !failures.is_empty() {
+                    result.warnings.push(format!(
+                        "HTTPS discovery documents failed first: {}",
+                        failures.join("; ")
+                    ));
+                }
+                return Ok(result);
+            }
+            Err(e) => failures.push(format!("SRV: {e}")),
+        }
+    }
     Err(format!(
-        "No settings found for {} - tried autoconfig and Autodiscover over HTTPS ({}). \
-         SRV records are not queried yet. Enter the servers manually.",
+        "No settings found for {} - tried autoconfig and Autodiscover over HTTPS{}. Enter the servers manually.",
         plan.email,
-        failures.join("; ")
-    ))
+        if srv.is_some() {
+            " and RFC 6186 SRV records"
+        } else {
+            ""
+        },
+    ) + &format!(" ({})", failures.join("; ")))
+}
+
+/// RFC 6186 mapping: service label -> (kind, TLS mode).
+fn srv_service(name: &str) -> Option<(DiscoveredKind, TlsMode)> {
+    let label = name.split('.').next().unwrap_or("");
+    match label {
+        "_imaps" => Some((DiscoveredKind::Imap, TlsMode::ImplicitTls)),
+        "_imap" => Some((DiscoveredKind::Imap, TlsMode::StartTls)),
+        "_submissions" => Some((DiscoveredKind::Smtp, TlsMode::ImplicitTls)),
+        "_submission" => Some((DiscoveredKind::Smtp, TlsMode::StartTls)),
+        "_pop3s" => Some((DiscoveredKind::Pop3, TlsMode::ImplicitTls)),
+        _ => None,
+    }
+}
+
+fn plausible_srv_host(host: &str) -> bool {
+    host.len() <= 253
+        && host.contains('.')
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        })
+}
+
+pub fn discover_via_srv(
+    plan: &DiscoveryPlan,
+    resolver: &dyn SrvResolver,
+) -> Result<DiscoveryResult, String> {
+    let mut servers = Vec::new();
+    let mut warnings = Vec::new();
+    let mut failures = Vec::new();
+    for name in &plan.srv_names {
+        let Some((kind, tls)) = srv_service(name) else {
+            continue;
+        };
+        match resolver.lookup_srv(name) {
+            Ok(records) => {
+                for record in records {
+                    if !record.offered() {
+                        warnings.push(format!(
+                            "{name}: domain declares this service not offered (target .)"
+                        ));
+                        continue;
+                    }
+                    if !plausible_srv_host(&record.target) {
+                        warnings.push(format!(
+                            "{name}: ignoring implausible target {:?}",
+                            record.target
+                        ));
+                        continue;
+                    }
+                    if servers.len() >= MAX_DISCOVERED_SERVERS {
+                        break;
+                    }
+                    servers.push(DiscoveredServer {
+                        kind,
+                        host: record.target,
+                        port: record.port,
+                        tls,
+                        auth: Vec::new(),
+                        username: plan.email.clone(),
+                    });
+                }
+            }
+            Err(e) => failures.push(format!("{name}: {e}")),
+        }
+    }
+    let result = DiscoveryResult {
+        source: DiscoverySource::Srv,
+        source_url: format!("dns SRV for {}", plan.domain),
+        provider_id: plan.domain.clone(),
+        provider_name: String::new(),
+        servers,
+        warnings,
+    };
+    if result.best(DiscoveredKind::Imap).is_some() || result.best(DiscoveredKind::Smtp).is_some() {
+        Ok(result)
+    } else {
+        Err(format!(
+            "no usable IMAP/SMTP SRV record{}",
+            if failures.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", failures.join("; "))
+            }
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -1315,7 +1450,7 @@ mod tests {
         assert!(plan.candidates[0]
             .url
             .contains("emailaddress=user%40example.com"));
-        assert_eq!(plan.srv_names_not_queried.len(), 5);
+        assert_eq!(plan.srv_names.len(), 5);
         assert!(plan_discovery("not-an-address").is_err());
         assert!(plan_discovery("user@localhost").is_err());
         assert!(plan_discovery("user@127.0.0.1").is_err());
@@ -1408,7 +1543,7 @@ mod tests {
         };
         let err = discover_account_settings("user@example.com", &transport).unwrap_err();
         assert!(err.contains("host pinning"), "{err}");
-        assert!(err.contains("SRV records are not queried yet"), "{err}");
+        assert!(err.contains("No settings found"), "{err}");
     }
 
     #[test]
@@ -1467,5 +1602,48 @@ mod tests {
             parse_autoconfig(b"<clientConfig><emailProvider>", "user@example.com", "u").is_err()
         );
         assert!(parse_autoconfig(b"<html/>", "user@example.com", "u").is_err());
+    }
+
+    #[test]
+    fn srv_fallback_maps_services_and_honours_dot() {
+        use crate::srv::SrvRecord;
+        struct Fake;
+        impl SrvResolver for Fake {
+            fn lookup_srv(&self, name: &str) -> Result<Vec<SrvRecord>, String> {
+                Ok(match name {
+                    n if n.starts_with("_imaps.") => vec![SrvRecord {
+                        priority: 0,
+                        weight: 0,
+                        port: 993,
+                        target: "imap.provider.example".into(),
+                    }],
+                    n if n.starts_with("_submission.") => vec![SrvRecord {
+                        priority: 0,
+                        weight: 0,
+                        port: 587,
+                        target: "smtp.provider.example".into(),
+                    }],
+                    n if n.starts_with("_pop3s.") => vec![SrvRecord {
+                        priority: 0,
+                        weight: 0,
+                        port: 0,
+                        target: String::new(),
+                    }],
+                    _ => Vec::new(),
+                })
+            }
+        }
+        let plan = plan_discovery("user@example.com").unwrap();
+        let result = discover_via_srv(&plan, &Fake).unwrap();
+        assert_eq!(result.source, DiscoverySource::Srv);
+        assert_eq!(
+            result.best(DiscoveredKind::Imap).unwrap().host,
+            "imap.provider.example"
+        );
+        assert_eq!(
+            result.best(DiscoveredKind::Smtp).unwrap().tls,
+            TlsMode::StartTls
+        );
+        assert!(result.warnings.iter().any(|w| w.contains("not offered")));
     }
 }

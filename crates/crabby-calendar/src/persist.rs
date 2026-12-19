@@ -187,6 +187,15 @@ pub struct StoreMeta {
     /// grants decide what this client shows/exports; server
     /// ACL enforcement is not claimed.
     pub shares: String,
+    /// Leap-26: serialized presence profile
+    /// (`serialize_presence`); empty = defaults.
+    pub presence: String,
+    /// Leap-26: VTODO documents as ICS text
+    /// (`write_tasks_ics`); empty when none.
+    pub tasks_ics: String,
+    /// Leap-26: VJOURNAL documents as ICS text
+    /// (`write_journal_ics`); empty when none.
+    pub journal_ics: String,
 }
 
 impl Default for StoreMeta {
@@ -197,6 +206,9 @@ impl Default for StoreMeta {
             caldav: None,
             availability_ics: String::new(),
             shares: String::new(),
+            presence: String::new(),
+            tasks_ics: String::new(),
+            journal_ics: String::new(),
         }
     }
 }
@@ -265,6 +277,15 @@ pub fn serialize_store_with_meta(store: &CalendarStore, meta: &StoreMeta) -> Str
     }
     if !meta.shares.is_empty() {
         out.push_str(&format!("meta-shares\t{}\n", escape(&meta.shares)));
+    }
+    if !meta.presence.is_empty() {
+        out.push_str(&format!("meta-presence\t{}\n", escape(&meta.presence)));
+    }
+    if !meta.tasks_ics.is_empty() {
+        out.push_str(&format!("meta-tasks\t{}\n", escape(&meta.tasks_ics)));
+    }
+    if !meta.journal_ics.is_empty() {
+        out.push_str(&format!("meta-journal\t{}\n", escape(&meta.journal_ics)));
     }
     if !meta.reminder_state.is_empty() {
         out.push_str(&format!(
@@ -603,6 +624,18 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                 crate::sharing::ShareList::from_text(&text)
                     .map_err(|e| at(fmt_err(format!("bad shares record: {e}"))))?;
                 meta.shares = text;
+            }
+            "meta-presence" if fields.len() == 2 => {
+                let text = unescape(fields[1]).map_err(&at)?;
+                crate::presence::parse_presence(&text)
+                    .map_err(|e| at(fmt_err(format!("bad presence record: {e}"))))?;
+                meta.presence = text;
+            }
+            "meta-tasks" if fields.len() == 2 => {
+                meta.tasks_ics = unescape(fields[1]).map_err(&at)?;
+            }
+            "meta-journal" if fields.len() == 2 => {
+                meta.journal_ics = unescape(fields[1]).map_err(&at)?;
             }
             "meta-reminders" if fields.len() == 2 => {
                 meta.reminder_state = unescape(fields[1]).map_err(&at)?;
@@ -1629,6 +1662,9 @@ mod tests {
             }),
             availability_ics: "BEGIN:VAVAILABILITY\r\nUID:a1\r\nEND:VAVAILABILITY\r\n".into(),
             shares: "crabby-shares 1\ngrant\tpersonal\tada@example.com\tviewer\t100\t-\n".into(),
+            presence: "crabby-presence 1\nweekly|office|home|office|home|office|off|off\n".into(),
+            tasks_ics: "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:t1\r\nSUMMARY:Task\r\nEND:VTODO\r\nEND:VCALENDAR\r\n".into(),
+            journal_ics: "BEGIN:VCALENDAR\r\nBEGIN:VJOURNAL\r\nUID:j1\r\nSUMMARY:Note\r\nEND:VJOURNAL\r\nEND:VCALENDAR\r\n".into(),
         };
         let (back, back_meta) =
             deserialize_store_with_meta(&serialize_store_with_meta(&store, &meta)).unwrap();

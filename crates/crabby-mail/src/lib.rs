@@ -103,11 +103,13 @@ pub use wiring::{
 
 pub mod agent;
 pub mod autodiscovery;
+pub mod srv;
 pub use autodiscovery::{
-    autodiscover_request_body, discover_account_settings, parse_autoconfig, parse_autodiscover,
-    plan_discovery, AutodiscoverRedirect, DiscoveredAuth, DiscoveredKind, DiscoveredServer,
-    DiscoveryCandidate, DiscoveryPlan, DiscoveryResult, DiscoverySource, MAX_DISCOVERED_SERVERS,
-    MAX_DISCOVERY_BYTES, MAX_DISCOVERY_REDIRECTS,
+    autodiscover_request_body, discover_account_settings, discover_account_settings_with_srv,
+    discover_via_srv, parse_autoconfig, parse_autodiscover, plan_discovery, AutodiscoverRedirect,
+    DiscoveredAuth, DiscoveredKind, DiscoveredServer, DiscoveryCandidate, DiscoveryPlan,
+    DiscoveryResult, DiscoverySource, MAX_DISCOVERED_SERVERS, MAX_DISCOVERY_BYTES,
+    MAX_DISCOVERY_REDIRECTS,
 };
 pub mod authentication;
 pub use authentication::{
@@ -180,6 +182,7 @@ pub use jmap_sync::{
     JmapTransport, JmapWatchOutcome, SseEvent, JMAP_SYNC_LIMIT_PER_MAILBOX,
     JMAP_SYNC_MAX_PER_MAILBOX, MAX_JMAP_RESPONSE_BYTES,
 };
+pub mod delivery;
 pub mod dsn;
 pub use dsn::{
     parse_delivery_status, parse_disposition_notification, plan_dsn_follow_up, DeliveryStatus,
@@ -188,6 +191,7 @@ pub use dsn::{
     MAX_DSN_FIELD_BYTES, MAX_DSN_RECIPIENTS,
 };
 pub mod carddav;
+pub mod carddav_sync;
 pub use carddav::{
     addressbook_home_request, apply_remote_cards, card_content_hash, collection_list_request,
     contact_content_hash, delete_request, href_for_uid, href_in_collection, multiget_request,
@@ -1571,6 +1575,16 @@ pub struct Message {
     /// Raw `Autocrypt-Gossip:` header values (bounded count),
     /// for Cc'd peers' keys on encrypted mail.
     pub autocrypt_gossip: Vec<String>,
+    /// Leap-26: raw ARC header lines (`ARC-Seal: ...` etc.),
+    /// bounded, kept so the reading pane can validate the
+    /// chain structure later. Presence is not trust: no
+    /// cryptographic verification is claimed.
+    pub arc_headers: Vec<String>,
+    /// Leap-26: machine-readable report part
+    /// (`message/delivery-status` or
+    /// `message/disposition-notification`), bounded, when
+    /// the message carried one.
+    pub report_body: Option<String>,
 }
 
 impl Message {
@@ -1872,6 +1886,10 @@ pub struct MailStore {
     /// Leap-25 user-saved searches (smart folders beyond
     /// the builtins). Absent in older stores: none saved.
     pub saved_searches: Vec<SavedSearch>,
+    /// Leap-26 contacts (persisted as vCard text) and the
+    /// CardDAV account config/state (never the password).
+    pub address_book: AddressBook,
+    pub carddav: Option<crate::carddav_sync::CardDavConfig>,
     next_id: u64,
 }
 
@@ -3599,6 +3617,16 @@ pub struct ParsedMessage {
     pub authentication: Option<SenderAuthentication>,
     pub autocrypt: Option<String>,
     pub autocrypt_gossip: Vec<String>,
+    /// Leap-26: raw ARC header lines (`ARC-Seal: ...` etc.),
+    /// bounded, kept so the reading pane can validate the
+    /// chain structure later. Presence is not trust: no
+    /// cryptographic verification is claimed.
+    pub arc_headers: Vec<String>,
+    /// Leap-26: machine-readable report part
+    /// (`message/delivery-status` or
+    /// `message/disposition-notification`), bounded, when
+    /// the message carried one.
+    pub report_body: Option<String>,
 }
 
 fn decode_transfer(body: &str, encoding: Option<&str>) -> Vec<u8> {
@@ -3681,6 +3709,7 @@ fn collect_parts(
     body: &str,
     text: &mut Option<String>,
     html: &mut Option<String>,
+    report: &mut Option<String>,
     attachments: &mut Vec<Attachment>,
     depth: usize,
     section: &str,
@@ -3727,6 +3756,7 @@ fn collect_parts(
                     pbody,
                     text,
                     html,
+                    report,
                     attachments,
                     depth + 1,
                     &child,
@@ -3757,6 +3787,7 @@ fn collect_parts(
             pbody.to_string(),
             text,
             html,
+            report,
             attachments,
             depth + 1,
             section,
@@ -3765,6 +3796,16 @@ fn collect_parts(
         return;
     }
 
+    // Leap-26: delivery/disposition report parts are kept
+    // verbatim (bounded) for the delivery center instead of
+    // being flattened into body text or an attachment.
+    if (ctype == "message/delivery-status" || ctype == "message/disposition-notification")
+        && report.is_none()
+    {
+        let (bytes, _) = decode_transfer_capped(body, encoding, crate::dsn::MAX_DSN_BYTES);
+        *report = Some(String::from_utf8_lossy(&bytes).trim().to_string());
+        return;
+    }
     // Calendar invites keep their bytes as an attachment so
     // the reading pane can parse the VEVENT and build an RSVP
     // reply; as plain text the invite would be flattened and
@@ -3826,6 +3867,7 @@ fn collect_parts_owned(
     body: String,
     text: &mut Option<String>,
     html: &mut Option<String>,
+    report: &mut Option<String>,
     attachments: &mut Vec<Attachment>,
     depth: usize,
     section: &str,
@@ -3836,6 +3878,7 @@ fn collect_parts_owned(
         &body,
         text,
         html,
+        report,
         attachments,
         depth,
         section,
@@ -3852,6 +3895,7 @@ pub fn parse_mime_message(raw: &str) -> ParsedMessage {
         parse_content_type(get_header(&headers, "content-type").unwrap_or("text/plain"));
     let mut text = None;
     let mut html = None;
+    let mut report = None;
     let mut attachments = Vec::new();
     let mut budget = MimeBudget::default();
     collect_parts(
@@ -3859,6 +3903,7 @@ pub fn parse_mime_message(raw: &str) -> ParsedMessage {
         body,
         &mut text,
         &mut html,
+        &mut report,
         &mut attachments,
         0,
         "",
@@ -3920,6 +3965,26 @@ pub fn parse_mime_message(raw: &str) -> ParsedMessage {
             .filter(|v| !v.is_empty() && v.len() <= 16_384)
             .take(8)
             .collect(),
+        arc_headers: headers
+            .iter()
+            .filter(|h| {
+                matches!(
+                    h.name.as_str(),
+                    "arc-seal" | "arc-message-signature" | "arc-authentication-results"
+                )
+            })
+            .take(crate::arc::MAX_ARC_HEADERS)
+            .map(|h| {
+                let name = match h.name.as_str() {
+                    "arc-seal" => "ARC-Seal",
+                    "arc-message-signature" => "ARC-Message-Signature",
+                    _ => "ARC-Authentication-Results",
+                };
+                format!("{name}: {}", h.value.trim())
+            })
+            .filter(|line| line.len() <= crate::arc::MAX_ARC_HEADER_BYTES)
+            .collect(),
+        report_body: report,
         headers,
     }
 }
@@ -3960,6 +4025,8 @@ impl ParsedMessage {
             authentication: self.authentication,
             autocrypt: self.autocrypt,
             autocrypt_gossip: self.autocrypt_gossip,
+            arc_headers: self.arc_headers,
+            report_body: self.report_body,
         }
     }
 }
@@ -4228,6 +4295,8 @@ impl ComposeDraft {
             authentication: None,
             autocrypt: None,
             autocrypt_gossip: Vec::new(),
+            arc_headers: Vec::new(),
+            report_body: None,
         }
     }
 
@@ -4608,6 +4677,8 @@ fn demo_msg(
         authentication: None,
         autocrypt: None,
         autocrypt_gossip: Vec::new(),
+        arc_headers: Vec::new(),
+        report_body: None,
     }
 }
 
@@ -5728,6 +5799,11 @@ impl MailStore {
                                     m.autocrypt.clone().map(Json::Str).unwrap_or(Json::Null),
                                 ),
                                 ("autocrypt_gossip".into(), strings_json(&m.autocrypt_gossip)),
+                                ("arc_headers".into(), strings_json(&m.arc_headers)),
+                                (
+                                    "report_body".into(),
+                                    m.report_body.clone().map(Json::Str).unwrap_or(Json::Null),
+                                ),
                             ])
                         })
                         .collect(),
@@ -5827,6 +5903,38 @@ impl MailStore {
             (
                 "saved_searches".into(),
                 Json::Str(SavedSearch::list_to_text(&self.saved_searches)),
+            ),
+            (
+                "address_book".into(),
+                Json::Str(write_vcards(&self.address_book.contacts)),
+            ),
+            (
+                "carddav".into(),
+                self.carddav
+                    .as_ref()
+                    .map(|c| {
+                        Json::Obj(vec![
+                            ("server_url".into(), Json::Str(c.server_url.clone())),
+                            ("username".into(), Json::Str(c.username.clone())),
+                            (
+                                "collection_href".into(),
+                                Json::Str(c.collection_href.clone()),
+                            ),
+                            (
+                                "collection_name".into(),
+                                Json::Str(c.collection_name.clone()),
+                            ),
+                            (
+                                "last_sync_unix".into(),
+                                c.last_sync_unix
+                                    .map(|t| Json::Num(t as f64))
+                                    .unwrap_or(Json::Null),
+                            ),
+                            ("last_error".into(), Json::Str(c.last_error.clone())),
+                            ("state".into(), Json::Str(c.state.clone())),
+                        ])
+                    })
+                    .unwrap_or(Json::Null),
             ),
             (
                 "rules".into(),
@@ -6196,6 +6304,16 @@ impl MailStore {
                     .filter(|v| v.len() <= 16_384)
                     .take(8)
                     .collect(),
+                arc_headers: strings_from_json(m.get("arc_headers"))
+                    .into_iter()
+                    .filter(|v| v.len() <= crate::arc::MAX_ARC_HEADER_BYTES)
+                    .take(crate::arc::MAX_ARC_HEADERS)
+                    .collect(),
+                report_body: m
+                    .get("report_body")
+                    .and_then(Json::as_str)
+                    .map(str::to_string)
+                    .filter(|v| v.len() <= crate::dsn::MAX_DSN_BYTES),
             });
         }
         for d in j.get("drafts").and_then(Json::as_arr).unwrap_or(&[]) {
@@ -6270,6 +6388,27 @@ impl MailStore {
             // searches rather than inventing some (the rest
             // of the mailbox still loads).
             store.saved_searches = SavedSearch::list_from_text(text).unwrap_or_default();
+        }
+        if let Some(text) = j.get("address_book").and_then(Json::as_str) {
+            let (contacts, _report) = parse_vcards(text);
+            for contact in contacts {
+                // Duplicate-email cards in a hand-edited store
+                // are skipped, never merged silently.
+                let _ = store.address_book.add(contact, 0);
+            }
+        }
+        if let Some(c) = j.get("carddav") {
+            if c.get("server_url").is_some() {
+                store.carddav = Some(crate::carddav_sync::CardDavConfig {
+                    server_url: c.str_or("server_url", ""),
+                    username: c.str_or("username", ""),
+                    collection_href: c.str_or("collection_href", ""),
+                    collection_name: c.str_or("collection_name", ""),
+                    last_sync_unix: c.get("last_sync_unix").and_then(Json::as_i64),
+                    last_error: c.str_or("last_error", ""),
+                    state: c.str_or("state", ""),
+                });
+            }
         }
         for r in j.get("rules").and_then(Json::as_arr).unwrap_or(&[]) {
             store.rules.push(Rule {
@@ -6803,6 +6942,12 @@ pub enum ViewChoice {
     /// Rules manager dialog (Leap-25; render/demo shows
     /// the demo rules, nothing contacted).
     Rules,
+    /// Contacts dialog (Leap-26; render/demo seeds demo
+    /// contacts, nothing contacted).
+    Contacts,
+    /// Delivery center dialog (Leap-26; render/demo seeds
+    /// a DSN/MDN, nothing contacted).
+    Delivery,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -6883,9 +7028,11 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     "vacation" => ViewChoice::Vacation,
                     "autodiscover" => ViewChoice::Autodiscover,
                     "rules" => ViewChoice::Rules,
+                    "contacts" => ViewChoice::Contacts,
+                    "delivery" => ViewChoice::Delivery,
                     _ => {
                         return Err(format!(
-                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules)"
+                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery)"
                     ))
                     }
                 };
@@ -6923,9 +7070,11 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     "vacation" => ViewChoice::Vacation,
                     "autodiscover" => ViewChoice::Autodiscover,
                     "rules" => ViewChoice::Rules,
+                    "contacts" => ViewChoice::Contacts,
+                    "delivery" => ViewChoice::Delivery,
                     _ => {
                         return Err(format!(
-                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules)"
+                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery)"
                     ))
                     }
                 };

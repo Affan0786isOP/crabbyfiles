@@ -307,7 +307,12 @@ fn every_facade_action_registered_exactly_once() {
     // +6 Leap-25 facade verbs (mail autodiscovery x2,
     // calendar sharing/free-busy x4; Mail/Calendar chief
     // lane): measured 303.
-    assert_eq!(actual.len(), 303);
+    // +19 Leap-26 facade verbs (mail contacts/delivery/
+    // ARC/CardDAV x7, calendar tasks/journal/presence
+    // mutations x12; Mail/Calendar chief lane): measured
+    // 322. Set equality above still fails only on other
+    // lanes' unwired backup/store verbs.
+    assert_eq!(actual.len(), 322);
 }
 
 #[test]

@@ -8,6 +8,33 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Closed 2026-12-19 (Mail/Calendar Leap-26, chief)
+
+- Mail: RFC 6186 SRV autodiscovery fallback via a new
+  pure-Rust bounded DNS wire client (`src/srv.rs`, system
+  resolver config only, UDP, no DNSSEC, TC refused, `.`
+  honoured, no credential/address local-part sent);
+  persisted address book + Contacts dialog (search/edit/
+  confirm-delete/write/import vCard+CSV/export vCard/
+  reviewed suggestions) and HTTPS CardDAV transport+sync
+  (`src/carddav_sync.rs`, origin-pinned hrefs, no
+  authenticated redirects, session-only password,
+  conflicts reported, deletes opt-in, full listing);
+  DSN/MDN + ARC capture at MIME import, Delivery center
+  dialog (Sent-matched, unmatched flagged, confirm-draft
+  never auto-resend, MDN = display evidence only) and
+  reading-pane report/ARC banners (ARC structural only,
+  never authentication). Calendar: Presence dialog +
+  persistence (location pattern/overrides, OOO planning
+  only, focus windows/audit, day brief), Tasks (VTODO)
+  and Journal (VJOURNAL) dialogs + store-meta ICS
+  persistence. Nineteen agent verbs (Mail 7, Calendar 12;
+  sensitive, confirm-gated, undo; P1 pin 303 -> 322).
+  Still open: live SRV/CardDAV/DSN provider proof, ARC
+  cryptographic verification + DNS, CardDAV incremental
+  sync-token use, CalDAV VTODO/VJOURNAL sync, presence
+  publishing, and real-desktop proof (TESTING_BACKLOG).
+
 ## Closed 2026-12-19 (Mail/Calendar Leap-25, chief)
 
 - Mail account setup, rules, search, attachments: Mozilla

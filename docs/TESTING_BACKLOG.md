@@ -291,6 +291,27 @@ app, the testing still owed before the app can be called done.
       high-DPI, screen reader, and es/fr/de native review.
       VM proof: unit/GUI tests and Light/Dark/Glass
       screenshots only.
+- [ ] Mail Leap-26 live proof: RFC 6186 SRV discovery
+      against real providers (incl. `.` not-offered,
+      cross-host delegation, truncated/TC answers, no
+      resolv.conf), CardDAV sync against real servers
+      (Radicale/Baikal/Nextcloud/iCloud: discovery,
+      conditional PUT/DELETE, ETag-less responses,
+      conflicts, large books, full-listing cost), DSN/MDN
+      samples from real providers, ARC chains from real
+      forwarders (structural banner only; cryptographic
+      verification + DNS still unimplemented), Contacts/
+      Delivery dialogs on real Windows/macOS incl.
+      high-DPI, screen reader, es/fr/de native review.
+      VM proof: scripted-transport/unit tests and
+      Light/Dark/Glass screenshots only.
+- [ ] Calendar Leap-26 live proof: Presence/Tasks/Journal
+      dialogs on real Windows/macOS incl. high-DPI,
+      screen reader, es/fr/de native review; tasks/journal
+      ICS round-trip against Google/Apple/Outlook files.
+      CalDAV VTODO/VJOURNAL sync and presence publishing
+      are not implemented (local persistence only). VM
+      proof: unit tests and Light/Dark/Glass screenshots.
 
 ### Calendar (chief)
 

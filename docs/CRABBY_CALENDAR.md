@@ -150,3 +150,45 @@ owed (TESTING_BACKLOG Calendar section).
   dialog notices remain English. Live CalDAV/Graph sharing,
   free-busy interop, and real-desktop proof are owed in
   TESTING_BACKLOG.
+
+## Leap-26: presence, tasks, journal GUI + persistence (2026-12-19)
+
+- **Presence dialog**: sidebar Presence opens an opaque
+  modal with the day brief, working-location cycle for
+  the focus date plus the Mon-Sun weekly pattern (each
+  day cycles Office/Home/Off), next-7-days location
+  counts, out-of-office entry (dates, message, delegate,
+  decline-new/decline-all/notify-only policy) with the
+  overlapping-meetings count stated and nothing declined
+  or sent, OOO block removal, and focus-window entry
+  (label, HH:MM range, Mon-Fri/daily/weekend) with a
+  next-7-days planned/intruded audit. The profile
+  persists in store meta (`meta-presence`, strict parse
+  on load). Local presence only: nothing is published to
+  any server and no auto-reply is sent.
+- **Tasks dialog**: sidebar Tasks lists VTODO tasks
+  sorted overdue-first with due/priority/status/
+  recurring labels, paging, add (title, due date,
+  priority cycle), complete/reopen (recurring tasks
+  advance to the next occurrence), confirm-delete, and
+  overdue count. Tasks persist in store meta as ICS
+  (`meta-tasks`).
+- **Journal dialog**: VJOURNAL entries newest-first with
+  search, excerpt/status, add draft (title + text),
+  publish (FINAL), confirm-delete, entry count and day
+  streak. Entries persist in store meta as ICS
+  (`meta-journal`). No CalDAV VTODO/VJOURNAL sync is
+  claimed; that transport is still owed.
+- **Agent facade**: `list_tasks` (descriptions only with
+  the details grant), `add_task`, `complete_task`,
+  `delete_task` (always confirms), `add_journal_entry`,
+  `publish_journal_entry`, `delete_journal_entry`
+  (always confirms), `presence_set_location`,
+  `presence_add_ooo`, `presence_remove_ooo` (always
+  confirms), `presence_add_focus`,
+  `presence_remove_focus` (always confirms). All
+  sensitive at the bus; undo restores ICS/field
+  snapshots. The facade owns tasks/journal/presence
+  lists explicitly; the GUI persists its own in meta.
+  New chrome en/es/fr/de; detailed notices English.
+  Live proof owed in TESTING_BACKLOG.

@@ -353,6 +353,17 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // provider hosts and the suggested usernames.
                 | "autodiscovery_plan"
                 | "parse_discovery_document"
+                // Leap-26: contact names/addresses/phones,
+                // delivery recipient lines, ARC sealers and
+                // CardDAV server/username are personal data;
+                // mutation arguments name contacts too.
+                | "search_contacts"
+                | "add_contact"
+                | "update_contact"
+                | "delete_contact"
+                | "delivery_reports"
+                | "arc_assessment"
+                | "carddav_status"
         ) | (
             "calendar",
             "get_event"
@@ -397,6 +408,20 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "grant_share"
                 | "revoke_share"
                 | "export_freebusy"
+                // Leap-26: task/journal titles and presence
+                // mutations reveal schedule and location.
+                | "list_tasks"
+                | "add_task"
+                | "complete_task"
+                | "delete_task"
+                | "add_journal_entry"
+                | "publish_journal_entry"
+                | "delete_journal_entry"
+                | "presence_set_location"
+                | "presence_add_ooo"
+                | "presence_remove_ooo"
+                | "presence_add_focus"
+                | "presence_remove_focus"
         ) | (
             "notes",
             "read_note"
@@ -3212,6 +3237,93 @@ fn address_json(a: &crabby_mail::Address) -> Json {
     ])
 }
 
+fn contact_json(c: &crabby_mail::Contact) -> Json {
+    Json::obj(vec![
+        ("id", Json::s(&c.id)),
+        ("name", Json::s(c.label())),
+        ("display_name", Json::s(&c.display_name)),
+        (
+            "emails",
+            Json::Arr(
+                c.emails
+                    .iter()
+                    .map(|e| {
+                        Json::obj(vec![
+                            ("address", Json::s(&e.address)),
+                            ("kind", Json::s(e.kind.label())),
+                            ("preferred", Json::Bool(e.preferred)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        (
+            "phones",
+            Json::Arr(
+                c.phones
+                    .iter()
+                    .map(|p| {
+                        Json::obj(vec![
+                            ("number", Json::s(&p.number)),
+                            ("kind", Json::s(p.kind.label())),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        ("organization", Json::s(&c.organization)),
+        ("title", Json::s(&c.title)),
+        ("groups", strs_json(&c.groups)),
+        ("favorite", Json::Bool(c.favorite)),
+    ])
+}
+
+/// Build/edit a contact from bus args. With `base`, fields
+/// not supplied keep their existing values (update); without,
+/// a fresh contact is built (add).
+fn contact_from_args(args: &Json, base: Option<crabby_mail::Contact>) -> crabby_mail::Contact {
+    let mut contact = base.unwrap_or_default();
+    if let Some(name) = opt_str(args, "name") {
+        contact.display_name = name.to_string();
+    }
+    if let Some(email) = opt_str(args, "email") {
+        if email.trim().is_empty() {
+            contact.emails.clear();
+        } else if let Some(first) = contact.emails.first_mut() {
+            first.address = email.trim().to_string();
+            first.preferred = true;
+        } else {
+            contact.emails.push(crabby_mail::ContactEmail {
+                address: email.trim().to_string(),
+                kind: crabby_mail::EmailKind::Home,
+                preferred: true,
+            });
+        }
+    }
+    if let Some(phone) = opt_str(args, "phone") {
+        if phone.trim().is_empty() {
+            contact.phones.clear();
+        } else if let Some(first) = contact.phones.first_mut() {
+            first.number = phone.trim().to_string();
+        } else {
+            contact.phones.push(crabby_mail::ContactPhone {
+                number: phone.trim().to_string(),
+                kind: crabby_mail::EmailKind::Home,
+            });
+        }
+    }
+    if let Some(org) = opt_str(args, "organization") {
+        contact.organization = org.to_string();
+    }
+    if args.get("groups").is_some() {
+        contact.groups = str_arr(args, "groups").unwrap_or_default();
+    }
+    if args.get("favorite").is_some() {
+        contact.favorite = opt_bool(args, "favorite", false);
+    }
+    contact
+}
+
 impl SemanticApp for MailApp {
     fn app_id(&self) -> &'static str {
         "mail"
@@ -3348,6 +3460,37 @@ impl SemanticApp for MailApp {
                         ("document", "string", true),
                     ],
                 ),
+                // Leap-26 contacts / delivery / ARC / CardDAV.
+                verb("search_contacts", false, &[("query", "string", false)]),
+                verb(
+                    "add_contact",
+                    true,
+                    &[
+                        ("name", "string", false),
+                        ("email", "string", false),
+                        ("phone", "string", false),
+                        ("organization", "string", false),
+                        ("groups", "array", false),
+                        ("favorite", "boolean", false),
+                    ],
+                ),
+                verb(
+                    "update_contact",
+                    true,
+                    &[
+                        ("id", "string", true),
+                        ("name", "string", false),
+                        ("email", "string", false),
+                        ("phone", "string", false),
+                        ("organization", "string", false),
+                        ("groups", "array", false),
+                        ("favorite", "boolean", false),
+                    ],
+                ),
+                destructive("delete_contact", &[("id", "string", true)]),
+                verb("delivery_reports", false, &[("account_id", "string", true)]),
+                verb("arc_assessment", false, &[("id", "string", true)]),
+                verb("carddav_status", false, &[]),
                 verb(
                     "create_rsvp_draft",
                     true,
@@ -5416,9 +5559,9 @@ impl SemanticApp for MailApp {
                         ),
                     ),
                     (
-                        "srv_names_not_queried",
+                        "srv_names",
                         Json::Arr(
-                            plan.srv_names_not_queried
+                            plan.srv_names
                                 .iter()
                                 .map(Json::s)
                                 .collect(),
@@ -5427,7 +5570,7 @@ impl SemanticApp for MailApp {
                     (
                         "note",
                         Json::s(
-                            "HTTPS only, hosts pinned to the domain or its subdomains; no credential is ever sent; SRV records are listed but not queried (no DNS resolver yet)",
+                            "HTTPS only, hosts pinned to the domain or its subdomains; no credential is ever sent; SRV names are listed here; live RFC 6186 SRV lookup runs in the GUI Find-settings flow, never with a credential",
                         ),
                     ),
                 ]))
@@ -5485,6 +5628,195 @@ impl SemanticApp for MailApp {
                         Json::Arr(result.warnings.iter().map(Json::s).collect()),
                     ),
                     ("summary", Json::s(result.summary())),
+                ]))
+            }
+            // Leap-26 contacts / delivery / ARC / CardDAV.
+            "search_contacts" => {
+                let contacts = self
+                    .api
+                    .search_contacts(opt_str(args, "query").unwrap_or(""), now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("count", Json::Num(contacts.len() as f64)),
+                    (
+                        "contacts",
+                        Json::Arr(contacts.iter().map(contact_json).collect()),
+                    ),
+                ]))
+            }
+            "add_contact" => {
+                let contact = contact_from_args(args, None);
+                let stored = self
+                    .api
+                    .add_contact(contact, confirmed, now)
+                    .map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![("contact", contact_json(&stored))]),
+                    "Delete the added contact".into(),
+                    Json::obj(vec![
+                        ("op", Json::s("delete_contact")),
+                        ("id", Json::s(&stored.id)),
+                    ]),
+                )
+            }
+            "update_contact" => {
+                let id = arg_str(args, "id")?.to_string();
+                let base = self.api.store.address_book.contact(&id).cloned();
+                let Some(base) = base else {
+                    return Err(BusError::Failed {
+                        reason: format!("no contact {id}"),
+                    });
+                };
+                let edited = contact_from_args(args, Some(base));
+                let previous = self
+                    .api
+                    .update_contact(edited, confirmed, now)
+                    .map_err(classify)?;
+                let current = self.api.store.address_book.contact(&id).cloned();
+                ok_undoable(
+                    Json::obj(vec![
+                        (
+                            "contact",
+                            current.as_ref().map(contact_json).unwrap_or(Json::Null),
+                        ),
+                        ("previous", contact_json(&previous)),
+                    ]),
+                    "Restore the previous contact".into(),
+                    Json::obj(vec![
+                        ("op", Json::s("restore_contact")),
+                        (
+                            "vcard",
+                            Json::s(crabby_mail::write_vcards(std::slice::from_ref(&previous))),
+                        ),
+                    ]),
+                )
+            }
+            "delete_contact" => {
+                let id = arg_str(args, "id")?.to_string();
+                let deleted = self
+                    .api
+                    .delete_contact(&id, confirmed, now)
+                    .map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![("deleted", contact_json(&deleted))]),
+                    "Restore the deleted contact".into(),
+                    Json::obj(vec![
+                        ("op", Json::s("restore_contact")),
+                        (
+                            "vcard",
+                            Json::s(crabby_mail::write_vcards(std::slice::from_ref(&deleted))),
+                        ),
+                    ]),
+                )
+            }
+            "delivery_reports" => {
+                let account_id = arg_str(args, "account_id")?.to_string();
+                let reports = self
+                    .api
+                    .delivery_reports(&account_id, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("count", Json::Num(reports.len() as f64)),
+                    (
+                        "reports",
+                        Json::Arr(
+                            reports
+                                .iter()
+                                .map(|r| {
+                                    Json::obj(vec![
+                                        ("message_id", Json::s(&r.message_id)),
+                                        ("subject", Json::s(&r.subject)),
+                                        ("from", Json::s(&r.from)),
+                                        ("date_unix", Json::Num(r.date_unix as f64)),
+                                        (
+                                            "kind",
+                                            Json::s(match r.kind {
+                                                crabby_mail::delivery::ReportKind::DeliveryStatus => {
+                                                    "delivery-status"
+                                                }
+                                                crabby_mail::delivery::ReportKind::Disposition => {
+                                                    "disposition"
+                                                }
+                                            }),
+                                        ),
+                                        ("summary", Json::s(&r.summary)),
+                                        ("lines", strs_json(&r.lines)),
+                                        ("hard_bounces", Json::Num(r.hard_bounces as f64)),
+                                        ("unmatched", Json::Num(r.unmatched as f64)),
+                                        (
+                                            "failed_addresses",
+                                            strs_json(&r.failed_addresses),
+                                        ),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "note",
+                        Json::s(
+                            "read-only; nothing is resent automatically, and a displayed MDN is not proof of reading",
+                        ),
+                    ),
+                ]))
+            }
+            "arc_assessment" => {
+                let id = arg_str(args, "id")?.to_string();
+                let assessment = self.api.arc_assessment(&id, now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("message_id", Json::s(id)),
+                    (
+                        "assessment",
+                        match &assessment {
+                            Some(a) => Json::obj(vec![
+                                ("summary", Json::s(&a.summary)),
+                                ("lines", strs_json(&a.lines)),
+                                ("structurally_valid", Json::Bool(a.structurally_valid)),
+                            ]),
+                            None => Json::Null,
+                        },
+                    ),
+                    (
+                        "note",
+                        Json::s(
+                            "structural check only; ARC signatures are not cryptographically verified, so this is not authentication",
+                        ),
+                    ),
+                ]))
+            }
+            "carddav_status" => {
+                let config = self.api.carddav_status(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("configured", Json::Bool(config.is_some())),
+                    (
+                        "config",
+                        match &config {
+                            Some(c) => Json::obj(vec![
+                                ("server_url", Json::s(&c.server_url)),
+                                ("username", Json::s(&c.username)),
+                                ("collection_href", Json::s(&c.collection_href)),
+                                ("collection_name", Json::s(&c.collection_name)),
+                                (
+                                    "last_sync_unix",
+                                    c.last_sync_unix
+                                        .map(|t| Json::Num(t as f64))
+                                        .unwrap_or(Json::Null),
+                                ),
+                                ("last_error", Json::s(&c.last_error)),
+                            ]),
+                            None => Json::Null,
+                        },
+                    ),
+                    (
+                        "contacts",
+                        Json::Num(self.api.store.address_book.contacts.len() as f64),
+                    ),
+                    (
+                        "note",
+                        Json::s(
+                            "status only; no password is held or persisted, and live CardDAV sync stays in the GUI Contacts dialog",
+                        ),
+                    ),
                 ]))
             }
             "schedule_deferral" => {
@@ -5753,6 +6085,33 @@ impl SemanticApp for MailApp {
                     ]))
                 }
             }
+            Some("delete_contact") => {
+                let deleted = self.api.delete_contact(&id, true, now).map_err(classify)?;
+                Ok(Json::obj(vec![("deleted", contact_json(&deleted))]))
+            }
+            Some("restore_contact") => {
+                let vcard = token
+                    .payload
+                    .get("vcard")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let (contacts, _report) = crabby_mail::parse_vcards(&vcard);
+                let Some(contact) = contacts.into_iter().next() else {
+                    return Err(BusError::Failed {
+                        reason: "contact snapshot is unreadable".into(),
+                    });
+                };
+                let id = contact.id.clone();
+                if self.api.store.address_book.contact(&id).is_some() {
+                    self.api
+                        .update_contact(contact, true, now)
+                        .map_err(classify)?;
+                } else {
+                    self.api.add_contact(contact, true, now).map_err(classify)?;
+                }
+                Ok(Json::obj(vec![("restored", Json::s(id))]))
+            }
             Some("cancel_deferral") => {
                 let kind = defer_kind(&token.payload)?;
                 let target_id = token
@@ -5973,6 +6332,103 @@ fn attendee_arg(item: &Json) -> Result<crabby_calendar::AttendeeAvailability, Bu
         }
     }
     Ok(attendee)
+}
+
+fn task_json(t: &crabby_calendar::Task) -> Json {
+    Json::obj(vec![
+        ("uid", Json::s(&t.uid)),
+        ("calendar_id", Json::s(&t.calendar_id)),
+        ("summary", Json::s(&t.summary)),
+        ("description", Json::s(&t.description)),
+        ("location", Json::s(&t.location)),
+        ("status", Json::s(t.status.ics_name())),
+        ("priority", Json::Num(f64::from(t.priority))),
+        ("percent_complete", Json::Num(f64::from(t.percent_complete))),
+        ("due", t.due.map(dt_json).unwrap_or(Json::Null)),
+        ("due_all_day", Json::Bool(t.due_all_day)),
+        ("starts", t.starts.map(dt_json).unwrap_or(Json::Null)),
+        (
+            "completed_at",
+            t.completed_at.map(dt_json).unwrap_or(Json::Null),
+        ),
+        ("categories", strs_json(&t.categories)),
+        ("recurring", Json::Bool(t.recurrence.is_some())),
+    ])
+}
+
+fn journal_json(e: &crabby_calendar::JournalEntry) -> Json {
+    Json::obj(vec![
+        ("uid", Json::s(&e.uid)),
+        ("calendar_id", Json::s(&e.calendar_id)),
+        ("summary", Json::s(&e.summary)),
+        ("status", Json::s(e.status.ics_name())),
+        ("starts", e.starts.map(dt_json).unwrap_or(Json::Null)),
+        ("categories", strs_json(&e.categories)),
+        ("excerpt", Json::s(e.excerpt(160))),
+        ("word_count", Json::Num(e.word_count() as f64)),
+    ])
+}
+
+fn ooo_json(b: &crabby_calendar::OutOfOffice) -> Json {
+    Json::obj(vec![
+        ("start", dt_json(b.start)),
+        ("end", dt_json(b.end)),
+        ("message", Json::s(&b.message)),
+        (
+            "delegate",
+            b.delegate.as_ref().map(Json::s).unwrap_or(Json::Null),
+        ),
+        (
+            "policy",
+            Json::s(match b.policy {
+                crabby_calendar::OooDeclinePolicy::DeclineNew => "decline-new",
+                crabby_calendar::OooDeclinePolicy::DeclineAll => "decline-all",
+                crabby_calendar::OooDeclinePolicy::NotifyOnly => "notify-only",
+            }),
+        ),
+    ])
+}
+
+fn focus_json(w: &crabby_calendar::FocusWindow) -> Json {
+    Json::obj(vec![
+        (
+            "weekdays",
+            Json::Arr(
+                w.weekdays
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, on)| **on)
+                    .map(|(i, _)| Json::Num(i as f64))
+                    .collect(),
+            ),
+        ),
+        ("start_minute", Json::Num(f64::from(w.start_minute))),
+        ("end_minute", Json::Num(f64::from(w.end_minute))),
+        ("label", Json::s(&w.label)),
+    ])
+}
+
+fn location_from_args(args: &Json) -> Result<crabby_calendar::WorkingLocation, BusError> {
+    match opt_str(args, "location").unwrap_or("office") {
+        "home" => Ok(crabby_calendar::WorkingLocation::Home),
+        "office" => Ok(crabby_calendar::WorkingLocation::Office),
+        "off" => Ok(crabby_calendar::WorkingLocation::Off),
+        "custom" => Ok(crabby_calendar::WorkingLocation::Custom(
+            opt_str(args, "custom_name").unwrap_or("Custom").to_string(),
+        )),
+        other => Err(BusError::InvalidInput {
+            reason: format!("location must be home, office, off, or custom (got {other:?})"),
+        }),
+    }
+}
+
+fn location_payload(loc: &crabby_calendar::WorkingLocation) -> (String, String) {
+    match loc {
+        crabby_calendar::WorkingLocation::Home => ("home".into(), String::new()),
+        crabby_calendar::WorkingLocation::Office => ("office".into(), String::new()),
+        crabby_calendar::WorkingLocation::Off => ("off".into(), String::new()),
+        crabby_calendar::WorkingLocation::Custom(name) => ("custom".into(), name.clone()),
+    }
 }
 
 impl SemanticApp for CalendarApp {
@@ -6229,6 +6685,77 @@ impl SemanticApp for CalendarApp {
                 ),
                 verb("presence_ooo_conflicts", false, &[]),
                 verb("presence_next_up", false, &[("at_unix", "integer", false)]),
+                // Leap-26 tasks / journal / presence mutations.
+                verb("list_tasks", false, &[("at_unix", "integer", false)]),
+                verb(
+                    "add_task",
+                    true,
+                    &[
+                        ("calendar_id", "string", true),
+                        ("summary", "string", true),
+                        ("description", "string", false),
+                        ("due_unix", "integer", false),
+                        ("priority", "integer", false),
+                    ],
+                ),
+                verb(
+                    "complete_task",
+                    true,
+                    &[
+                        ("uid", "string", true),
+                        ("completed", "boolean", false),
+                        ("at_unix", "integer", false),
+                    ],
+                ),
+                destructive("delete_task", &[("uid", "string", true)]),
+                verb(
+                    "add_journal_entry",
+                    true,
+                    &[
+                        ("calendar_id", "string", true),
+                        ("summary", "string", true),
+                        ("body", "string", false),
+                        ("starts_unix", "integer", false),
+                    ],
+                ),
+                verb(
+                    "publish_journal_entry",
+                    true,
+                    &[("uid", "string", true), ("at_unix", "integer", false)],
+                ),
+                destructive("delete_journal_entry", &[("uid", "string", true)]),
+                verb(
+                    "presence_set_location",
+                    true,
+                    &[
+                        ("date_unix", "integer", false),
+                        ("location", "string", true),
+                        ("custom_name", "string", false),
+                    ],
+                ),
+                verb(
+                    "presence_add_ooo",
+                    true,
+                    &[
+                        ("start_unix", "integer", true),
+                        ("end_unix", "integer", true),
+                        ("message", "string", false),
+                        ("delegate", "string", false),
+                        ("policy", "string", false),
+                    ],
+                ),
+                destructive("presence_remove_ooo", &[("index", "integer", true)]),
+                verb(
+                    "presence_add_focus",
+                    true,
+                    &[
+                        ("weekdays", "array", false),
+                        ("start_minute", "integer", false),
+                        ("end_minute", "integer", false),
+                        ("label", "string", false),
+                    ],
+                ),
+                destructive("presence_remove_focus", &[("index", "integer", true)]),
                 verb(
                     "upcoming_reminders",
                     false,
@@ -7768,6 +8295,379 @@ impl SemanticApp for CalendarApp {
                     },
                 )]))
             }
+            // Leap-26 tasks / journal / presence mutations.
+            "list_tasks" => {
+                let at = crabby_calendar::DateTime::from_epoch_seconds_utc(
+                    opt_i64(args, "at_unix").unwrap_or(now),
+                );
+                let tasks = self.api.list_tasks(at, now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("count", Json::Num(tasks.len() as f64)),
+                    ("tasks", Json::Arr(tasks.iter().map(task_json).collect())),
+                    (
+                        "descriptions_included",
+                        Json::Bool(self.api.permissions.can_read_details),
+                    ),
+                ]))
+            }
+            "add_task" => {
+                let calendar_id = arg_str(args, "calendar_id")?.to_string();
+                let due = opt_i64(args, "due_unix")
+                    .map(crabby_calendar::DateTime::from_epoch_seconds_utc);
+                let priority = opt_i64(args, "priority").unwrap_or(0);
+                if !(0..=9).contains(&priority) {
+                    return Err(BusError::InvalidInput {
+                        reason: "priority must be 0..=9".into(),
+                    });
+                }
+                let task = self
+                    .api
+                    .add_task(
+                        &calendar_id,
+                        arg_str(args, "summary")?,
+                        opt_str(args, "description").unwrap_or(""),
+                        due,
+                        priority as u8,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![("task", task_json(&task))]),
+                    "Delete the added task".into(),
+                    Json::obj(vec![
+                        ("op", Json::s("delete_task")),
+                        ("uid", Json::s(&task.uid)),
+                    ]),
+                )
+            }
+            "complete_task" => {
+                let uid = arg_str(args, "uid")?.to_string();
+                let completed = opt_bool(args, "completed", true);
+                let at = crabby_calendar::DateTime::from_epoch_seconds_utc(
+                    opt_i64(args, "at_unix").unwrap_or(now),
+                );
+                let previous = self
+                    .api
+                    .complete_task(&uid, completed, at, confirmed, now)
+                    .map_err(classify)?;
+                let current = self.api.tasks.iter().find(|t| t.uid == uid).cloned();
+                ok_undoable(
+                    Json::obj(vec![
+                        (
+                            "task",
+                            current.as_ref().map(task_json).unwrap_or(Json::Null),
+                        ),
+                        ("previous", task_json(&previous)),
+                    ]),
+                    "Restore the previous task state".into(),
+                    Json::obj(vec![
+                        ("op", Json::s("restore_task")),
+                        (
+                            "ics",
+                            Json::s(crabby_calendar::write_tasks_ics(std::slice::from_ref(
+                                &previous,
+                            ))),
+                        ),
+                    ]),
+                )
+            }
+            "delete_task" => {
+                let uid = arg_str(args, "uid")?.to_string();
+                let deleted = self
+                    .api
+                    .delete_task(&uid, confirmed, now)
+                    .map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![("deleted", task_json(&deleted))]),
+                    "Restore the deleted task".into(),
+                    Json::obj(vec![
+                        ("op", Json::s("restore_task")),
+                        (
+                            "ics",
+                            Json::s(crabby_calendar::write_tasks_ics(std::slice::from_ref(
+                                &deleted,
+                            ))),
+                        ),
+                    ]),
+                )
+            }
+            "add_journal_entry" => {
+                let calendar_id = arg_str(args, "calendar_id")?.to_string();
+                let starts = crabby_calendar::DateTime::from_epoch_seconds_utc(
+                    opt_i64(args, "starts_unix").unwrap_or(now),
+                );
+                let entry = self
+                    .api
+                    .add_journal_entry(
+                        &calendar_id,
+                        arg_str(args, "summary")?,
+                        opt_str(args, "body").unwrap_or(""),
+                        starts,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![("entry", journal_json(&entry))]),
+                    "Delete the added journal entry".into(),
+                    Json::obj(vec![
+                        ("op", Json::s("delete_journal_entry")),
+                        ("uid", Json::s(&entry.uid)),
+                    ]),
+                )
+            }
+            "publish_journal_entry" => {
+                let uid = arg_str(args, "uid")?.to_string();
+                let at = crabby_calendar::DateTime::from_epoch_seconds_utc(
+                    opt_i64(args, "at_unix").unwrap_or(now),
+                );
+                let previous = self
+                    .api
+                    .publish_journal_entry(&uid, at, confirmed, now)
+                    .map_err(classify)?;
+                let current = self.api.journal.iter().find(|e| e.uid == uid).cloned();
+                ok_undoable(
+                    Json::obj(vec![
+                        (
+                            "entry",
+                            current.as_ref().map(journal_json).unwrap_or(Json::Null),
+                        ),
+                        ("previous", journal_json(&previous)),
+                    ]),
+                    "Restore the previous journal entry".into(),
+                    Json::obj(vec![
+                        ("op", Json::s("restore_journal_entry")),
+                        (
+                            "ics",
+                            Json::s(crabby_calendar::write_journal_ics(
+                                std::slice::from_ref(&previous),
+                                at,
+                            )),
+                        ),
+                    ]),
+                )
+            }
+            "delete_journal_entry" => {
+                let uid = arg_str(args, "uid")?.to_string();
+                let deleted = self
+                    .api
+                    .delete_journal_entry(&uid, confirmed, now)
+                    .map_err(classify)?;
+                let at = crabby_calendar::DateTime::from_epoch_seconds_utc(now);
+                ok_undoable(
+                    Json::obj(vec![("deleted", journal_json(&deleted))]),
+                    "Restore the deleted journal entry".into(),
+                    Json::obj(vec![
+                        ("op", Json::s("restore_journal_entry")),
+                        (
+                            "ics",
+                            Json::s(crabby_calendar::write_journal_ics(
+                                std::slice::from_ref(&deleted),
+                                at,
+                            )),
+                        ),
+                    ]),
+                )
+            }
+            "presence_set_location" => {
+                let date = crabby_calendar::DateTime::from_epoch_seconds_utc(
+                    opt_i64(args, "date_unix").unwrap_or(now),
+                )
+                .date;
+                let location = location_from_args(args)?;
+                let previous = self
+                    .api
+                    .presence_set_location(date, location.clone(), confirmed, now)
+                    .map_err(classify)?;
+                let (prev_code, prev_custom) = location_payload(&previous);
+                ok_undoable(
+                    Json::obj(vec![
+                        ("date", Json::s(date.iso())),
+                        ("location", Json::s(location.label())),
+                        ("previous", Json::s(previous.label())),
+                        (
+                            "note",
+                            Json::s("local presence only; nothing published anywhere"),
+                        ),
+                    ]),
+                    "Restore the previous working location".into(),
+                    Json::obj(vec![
+                        ("op", Json::s("restore_location")),
+                        (
+                            "date_unix",
+                            Json::Num(
+                                crabby_calendar::DateTime::midnight(date).epoch_seconds_as_utc()
+                                    as f64,
+                            ),
+                        ),
+                        ("location", Json::s(prev_code)),
+                        ("custom_name", Json::s(prev_custom)),
+                    ]),
+                )
+            }
+            "presence_add_ooo" => {
+                let block = crabby_calendar::OutOfOffice {
+                    start: crabby_calendar::DateTime::from_epoch_seconds_utc(arg_i64(
+                        args,
+                        "start_unix",
+                    )?),
+                    end: crabby_calendar::DateTime::from_epoch_seconds_utc(arg_i64(
+                        args, "end_unix",
+                    )?),
+                    message: opt_str(args, "message").unwrap_or("").to_string(),
+                    delegate: opt_str(args, "delegate")
+                        .filter(|d| !d.trim().is_empty())
+                        .map(str::to_string),
+                    policy: match opt_str(args, "policy").unwrap_or("decline-new") {
+                        "decline-new" => crabby_calendar::OooDeclinePolicy::DeclineNew,
+                        "decline-all" => crabby_calendar::OooDeclinePolicy::DeclineAll,
+                        "notify-only" => crabby_calendar::OooDeclinePolicy::NotifyOnly,
+                        other => {
+                            return Err(BusError::InvalidInput {
+                                reason: format!(
+                                    "policy must be decline-new, decline-all, or notify-only (got {other:?})"
+                                ),
+                            });
+                        }
+                    },
+                };
+                let conflicts = self
+                    .api
+                    .presence_add_ooo(block.clone(), confirmed, now)
+                    .map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![
+                        ("block", ooo_json(&block)),
+                        ("conflicts", strs_json(&conflicts)),
+                        (
+                            "note",
+                            Json::s(
+                                "planning only; nothing was declined and no auto-reply was sent",
+                            ),
+                        ),
+                    ]),
+                    "Remove the added out-of-office block".into(),
+                    Json::obj(vec![
+                        ("op", Json::s("remove_ooo_matching")),
+                        (
+                            "start_unix",
+                            Json::Num(block.start.epoch_seconds_as_utc() as f64),
+                        ),
+                        (
+                            "end_unix",
+                            Json::Num(block.end.epoch_seconds_as_utc() as f64),
+                        ),
+                        ("message", Json::s(&block.message)),
+                    ]),
+                )
+            }
+            "presence_remove_ooo" => {
+                let index = arg_i64(args, "index")?;
+                if index < 0 {
+                    return Err(BusError::InvalidInput {
+                        reason: "index must not be negative".into(),
+                    });
+                }
+                let removed = self
+                    .api
+                    .presence_remove_ooo(index as usize, confirmed, now)
+                    .map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![("removed", ooo_json(&removed))]),
+                    "Restore the removed out-of-office block".into(),
+                    Json::obj(vec![
+                        ("op", Json::s("restore_ooo")),
+                        (
+                            "start_unix",
+                            Json::Num(removed.start.epoch_seconds_as_utc() as f64),
+                        ),
+                        (
+                            "end_unix",
+                            Json::Num(removed.end.epoch_seconds_as_utc() as f64),
+                        ),
+                        ("message", Json::s(&removed.message)),
+                        (
+                            "delegate",
+                            removed.delegate.as_ref().map(Json::s).unwrap_or(Json::Null),
+                        ),
+                        (
+                            "policy",
+                            Json::s(match removed.policy {
+                                crabby_calendar::OooDeclinePolicy::DeclineNew => "decline-new",
+                                crabby_calendar::OooDeclinePolicy::DeclineAll => "decline-all",
+                                crabby_calendar::OooDeclinePolicy::NotifyOnly => "notify-only",
+                            }),
+                        ),
+                    ]),
+                )
+            }
+            "presence_add_focus" => {
+                let mut weekdays = [false; 7];
+                match opt_u64_arr(args, "weekdays") {
+                    Some(days) => {
+                        for day in days {
+                            if day < 7 {
+                                weekdays[day] = true;
+                            }
+                        }
+                    }
+                    None => weekdays = [true, true, true, true, true, false, false],
+                }
+                let window = crabby_calendar::FocusWindow {
+                    weekdays,
+                    start_minute: opt_i64(args, "start_minute").unwrap_or(540).max(0) as u32,
+                    end_minute: opt_i64(args, "end_minute").unwrap_or(660).max(0) as u32,
+                    label: opt_str(args, "label").unwrap_or("Focus").to_string(),
+                };
+                self.api
+                    .presence_add_focus(window.clone(), confirmed, now)
+                    .map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![("window", focus_json(&window))]),
+                    "Remove the added focus window".into(),
+                    Json::obj(vec![
+                        ("op", Json::s("remove_focus_matching")),
+                        ("label", Json::s(&window.label)),
+                        ("start_minute", Json::Num(f64::from(window.start_minute))),
+                        ("end_minute", Json::Num(f64::from(window.end_minute))),
+                    ]),
+                )
+            }
+            "presence_remove_focus" => {
+                let index = arg_i64(args, "index")?;
+                if index < 0 {
+                    return Err(BusError::InvalidInput {
+                        reason: "index must not be negative".into(),
+                    });
+                }
+                let removed = self
+                    .api
+                    .presence_remove_focus(index as usize, confirmed, now)
+                    .map_err(classify)?;
+                ok_undoable(
+                    Json::obj(vec![("removed", focus_json(&removed))]),
+                    "Restore the removed focus window".into(),
+                    Json::obj(vec![
+                        ("op", Json::s("restore_focus")),
+                        (
+                            "weekdays",
+                            Json::Arr(
+                                removed
+                                    .weekdays
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, on)| **on)
+                                    .map(|(i, _)| Json::Num(i as f64))
+                                    .collect(),
+                            ),
+                        ),
+                        ("start_minute", Json::Num(f64::from(removed.start_minute))),
+                        ("end_minute", Json::Num(f64::from(removed.end_minute))),
+                        ("label", Json::s(&removed.label)),
+                    ]),
+                )
+            }
             "upcoming_reminders" => {
                 let from = match opt_i64(args, "from_unix") {
                     Some(secs) => crabby_calendar::DateTime::from_epoch_seconds_utc(secs),
@@ -8266,6 +9166,230 @@ impl SemanticApp for CalendarApp {
                         Ok(Json::obj(vec![("revoked", Json::s(grantee))]))
                     }
                 }
+            }
+            Some("delete_task") => {
+                let uid = token
+                    .payload
+                    .get("uid")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let deleted = self.api.delete_task(&uid, true, now).map_err(classify)?;
+                Ok(Json::obj(vec![("deleted", task_json(&deleted))]))
+            }
+            Some("restore_task") => {
+                let ics = token
+                    .payload
+                    .get("ics")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let tasks = crabby_calendar::parse_tasks(&ics, "");
+                let Some(task) = tasks.into_iter().next() else {
+                    return Err(BusError::Failed {
+                        reason: "task snapshot is unreadable".into(),
+                    });
+                };
+                let uid = task.uid.clone();
+                if let Some(existing) = self.api.tasks.iter_mut().find(|t| t.uid == uid) {
+                    *existing = task;
+                } else {
+                    self.api.tasks.push(task);
+                }
+                Ok(Json::obj(vec![("restored", Json::s(uid))]))
+            }
+            Some("delete_journal_entry") => {
+                let uid = token
+                    .payload
+                    .get("uid")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let deleted = self
+                    .api
+                    .delete_journal_entry(&uid, true, now)
+                    .map_err(classify)?;
+                Ok(Json::obj(vec![("deleted", journal_json(&deleted))]))
+            }
+            Some("restore_journal_entry") => {
+                let ics = token
+                    .payload
+                    .get("ics")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let entries = crabby_calendar::parse_journal(&ics, "");
+                let Some(entry) = entries.into_iter().next() else {
+                    return Err(BusError::Failed {
+                        reason: "journal snapshot is unreadable".into(),
+                    });
+                };
+                let uid = entry.uid.clone();
+                if let Some(existing) = self.api.journal.iter_mut().find(|e| e.uid == uid) {
+                    *existing = entry;
+                } else {
+                    self.api.journal.push(entry);
+                }
+                Ok(Json::obj(vec![("restored", Json::s(uid))]))
+            }
+            Some("restore_location") => {
+                let date = crabby_calendar::DateTime::from_epoch_seconds_utc(
+                    token
+                        .payload
+                        .get("date_unix")
+                        .and_then(Json::as_i64)
+                        .unwrap_or(now),
+                )
+                .date;
+                let location = location_from_args(&token.payload)?;
+                self.api
+                    .presence_set_location(date, location.clone(), true, now)
+                    .map_err(classify)?;
+                Ok(Json::obj(vec![
+                    ("date", Json::s(date.iso())),
+                    ("location", Json::s(location.label())),
+                ]))
+            }
+            Some("remove_ooo_matching") => {
+                let start = token
+                    .payload
+                    .get("start_unix")
+                    .and_then(Json::as_i64)
+                    .unwrap_or(0);
+                let end = token
+                    .payload
+                    .get("end_unix")
+                    .and_then(Json::as_i64)
+                    .unwrap_or(0);
+                let message = token
+                    .payload
+                    .get("message")
+                    .and_then(Json::as_str)
+                    .unwrap_or("");
+                let index = self
+                    .api
+                    .presence
+                    .out_of_office
+                    .iter()
+                    .position(|b| {
+                        b.start.epoch_seconds_as_utc() == start
+                            && b.end.epoch_seconds_as_utc() == end
+                            && b.message == message
+                    })
+                    .ok_or_else(|| BusError::Failed {
+                        reason: "out-of-office block is already gone".into(),
+                    })?;
+                let removed = self
+                    .api
+                    .presence_remove_ooo(index, true, now)
+                    .map_err(classify)?;
+                Ok(Json::obj(vec![("removed", ooo_json(&removed))]))
+            }
+            Some("restore_ooo") => {
+                let block = crabby_calendar::OutOfOffice {
+                    start: crabby_calendar::DateTime::from_epoch_seconds_utc(
+                        token
+                            .payload
+                            .get("start_unix")
+                            .and_then(Json::as_i64)
+                            .unwrap_or(now),
+                    ),
+                    end: crabby_calendar::DateTime::from_epoch_seconds_utc(
+                        token
+                            .payload
+                            .get("end_unix")
+                            .and_then(Json::as_i64)
+                            .unwrap_or(now),
+                    ),
+                    message: token
+                        .payload
+                        .get("message")
+                        .and_then(Json::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    delegate: token
+                        .payload
+                        .get("delegate")
+                        .and_then(Json::as_str)
+                        .map(str::to_string),
+                    policy: match token.payload.get("policy").and_then(Json::as_str) {
+                        Some("decline-all") => crabby_calendar::OooDeclinePolicy::DeclineAll,
+                        Some("notify-only") => crabby_calendar::OooDeclinePolicy::NotifyOnly,
+                        _ => crabby_calendar::OooDeclinePolicy::DeclineNew,
+                    },
+                };
+                self.api
+                    .presence_add_ooo(block.clone(), true, now)
+                    .map_err(classify)?;
+                Ok(Json::obj(vec![("restored", ooo_json(&block))]))
+            }
+            Some("remove_focus_matching") => {
+                let label = token
+                    .payload
+                    .get("label")
+                    .and_then(Json::as_str)
+                    .unwrap_or("");
+                let start = token
+                    .payload
+                    .get("start_minute")
+                    .and_then(Json::as_i64)
+                    .unwrap_or(0) as u32;
+                let end = token
+                    .payload
+                    .get("end_minute")
+                    .and_then(Json::as_i64)
+                    .unwrap_or(0) as u32;
+                let index = self
+                    .api
+                    .presence
+                    .focus
+                    .iter()
+                    .rposition(|w| {
+                        w.label == label && w.start_minute == start && w.end_minute == end
+                    })
+                    .ok_or_else(|| BusError::Failed {
+                        reason: "focus window is already gone".into(),
+                    })?;
+                let removed = self
+                    .api
+                    .presence_remove_focus(index, true, now)
+                    .map_err(classify)?;
+                Ok(Json::obj(vec![("removed", focus_json(&removed))]))
+            }
+            Some("restore_focus") => {
+                let mut weekdays = [false; 7];
+                if let Some(days) = opt_u64_arr(&token.payload, "weekdays") {
+                    for day in days {
+                        if day < 7 {
+                            weekdays[day] = true;
+                        }
+                    }
+                }
+                let window = crabby_calendar::FocusWindow {
+                    weekdays,
+                    start_minute: token
+                        .payload
+                        .get("start_minute")
+                        .and_then(Json::as_i64)
+                        .unwrap_or(540)
+                        .max(0) as u32,
+                    end_minute: token
+                        .payload
+                        .get("end_minute")
+                        .and_then(Json::as_i64)
+                        .unwrap_or(660)
+                        .max(0) as u32,
+                    label: token
+                        .payload
+                        .get("label")
+                        .and_then(Json::as_str)
+                        .unwrap_or("Focus")
+                        .to_string(),
+                };
+                self.api
+                    .presence_add_focus(window.clone(), true, now)
+                    .map_err(classify)?;
+                Ok(Json::obj(vec![("restored", focus_json(&window))]))
             }
             Some("release_hold") => {
                 let id = token

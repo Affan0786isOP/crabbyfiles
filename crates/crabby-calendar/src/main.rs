@@ -826,6 +826,9 @@ enum Dialog {
     New(Box<NewEventForm>),
     Calendar(Box<CalendarForm>),
     Sharing(Box<SharingForm>),
+    Presence(Box<PresenceForm>),
+    Tasks(Box<TasksForm>),
+    Journal(Box<JournalForm>),
     Detail {
         event_id: String,
         occurrence_start: DateTime,
@@ -976,6 +979,12 @@ struct App {
     /// Leap-25 series-split arm: (event id, occurrence)
     /// awaiting the confirming second click.
     split_armed: Option<(String, DateTime)>,
+    /// Leap-26 presence profile (persisted via meta).
+    presence: PresenceProfile,
+    /// Leap-26 VTODO tasks (persisted via meta ICS).
+    tasks: Vec<Task>,
+    /// Leap-26 VJOURNAL entries (persisted via meta ICS).
+    journal: Vec<JournalEntry>,
 }
 
 impl App {
@@ -2065,6 +2074,17 @@ impl App {
             self.shares.to_text()
         };
         self.meta.reminder_state = self.reminder_engine.serialize();
+        self.meta.presence = serialize_presence(&self.presence);
+        self.meta.tasks_ics = if self.tasks.is_empty() {
+            String::new()
+        } else {
+            write_tasks_ics(&self.tasks)
+        };
+        self.meta.journal_ics = if self.journal.is_empty() {
+            String::new()
+        } else {
+            write_journal_ics(&self.journal, now_utc())
+        };
         if let Some(caldav) = &mut self.meta.caldav {
             caldav.sync_session = self.caldav_session.serialize();
         }
@@ -2410,6 +2430,48 @@ impl App {
             }
             "calform:name" => matches!(self.dialog, Some(Dialog::Calendar(_))),
             "sharing:grantee" => matches!(self.dialog, Some(Dialog::Sharing(_))),
+            "presence:ooo-start"
+            | "presence:ooo-end"
+            | "presence:ooo-message"
+            | "presence:ooo-delegate"
+            | "presence:focus-label"
+            | "presence:focus-start"
+            | "presence:focus-end" => {
+                if let Some(Dialog::Presence(form)) = &mut self.dialog {
+                    form.field = match id {
+                        "presence:ooo-start" => 0,
+                        "presence:ooo-end" => 1,
+                        "presence:ooo-message" => 2,
+                        "presence:ooo-delegate" => 3,
+                        "presence:focus-label" => 4,
+                        "presence:focus-start" => 5,
+                        _ => 6,
+                    };
+                    true
+                } else {
+                    false
+                }
+            }
+            "tasks:title" | "tasks:due" => {
+                if let Some(Dialog::Tasks(form)) = &mut self.dialog {
+                    form.field = if id == "tasks:title" { 0 } else { 1 };
+                    true
+                } else {
+                    false
+                }
+            }
+            "journal:search" | "journal:title" | "journal:body" => {
+                if let Some(Dialog::Journal(form)) = &mut self.dialog {
+                    form.field = match id {
+                        "journal:search" => 0,
+                        "journal:title" => 1,
+                        _ => 2,
+                    };
+                    true
+                } else {
+                    false
+                }
+            }
             "caldav:server" => {
                 if let Some(Dialog::CalDav(form)) = &mut self.dialog {
                     form.field = 0;
@@ -2744,6 +2806,89 @@ impl App {
                     self.editing = true;
                 }
             }
+            "presence:ooo-start"
+            | "presence:ooo-end"
+            | "presence:ooo-message"
+            | "presence:ooo-delegate"
+            | "presence:focus-label"
+            | "presence:focus-start"
+            | "presence:focus-end" => {
+                if let Some(Dialog::Presence(form)) = &mut self.dialog {
+                    let clean: String =
+                        text.chars().filter(|c| !c.is_control()).take(500).collect();
+                    match action_id {
+                        "presence:ooo-start" => {
+                            form.ooo_start = clean;
+                            form.field = 0;
+                        }
+                        "presence:ooo-end" => {
+                            form.ooo_end = clean;
+                            form.field = 1;
+                        }
+                        "presence:ooo-message" => {
+                            form.ooo_message = clean;
+                            form.field = 2;
+                        }
+                        "presence:ooo-delegate" => {
+                            form.ooo_delegate = clean;
+                            form.field = 3;
+                        }
+                        "presence:focus-label" => {
+                            form.focus_label = clean;
+                            form.field = 4;
+                        }
+                        "presence:focus-start" => {
+                            form.focus_start = clean;
+                            form.field = 5;
+                        }
+                        _ => {
+                            form.focus_end = clean;
+                            form.field = 6;
+                        }
+                    }
+                    self.editing = true;
+                }
+            }
+            "tasks:title" | "tasks:due" => {
+                if let Some(Dialog::Tasks(form)) = &mut self.dialog {
+                    let clean: String =
+                        text.chars().filter(|c| !c.is_control()).take(500).collect();
+                    if action_id == "tasks:title" {
+                        form.title = clean;
+                        form.field = 0;
+                    } else {
+                        form.due = clean;
+                        form.field = 1;
+                    }
+                    self.editing = true;
+                }
+            }
+            "journal:search" | "journal:title" | "journal:body" => {
+                if let Some(Dialog::Journal(form)) = &mut self.dialog {
+                    let clean: String = text
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(2000)
+                        .collect();
+                    match action_id {
+                        "journal:search" => {
+                            form.search = clean;
+                            form.field = 0;
+                            form.page = 0;
+                            form.selected = 0;
+                        }
+                        "journal:title" => {
+                            form.title = clean;
+                            form.field = 1;
+                        }
+                        _ => {
+                            form.body = clean;
+                            form.field = 2;
+                        }
+                    }
+                    self.editing = true;
+                }
+            }
             "caldav:server" => {
                 if let Some(Dialog::CalDav(form)) = &mut self.dialog {
                     form.server_url = text.chars().filter(|c| !c.is_control()).collect();
@@ -2934,6 +3079,47 @@ impl App {
     }
 
     fn activate(&mut self, id: &str) {
+        if let Some(rest) = id.strip_prefix("presence:weekday:") {
+            if let Ok(index) = rest.parse::<usize>() {
+                self.presence_cycle_weekday(index);
+            }
+            self.editing = false;
+            return;
+        }
+        if let Some(rest) = id.strip_prefix("presence:remove-ooo:") {
+            if let Ok(index) = rest.parse::<usize>() {
+                self.presence_remove_ooo(index);
+            }
+            self.editing = false;
+            return;
+        }
+        if let Some(rest) = id.strip_prefix("presence:remove-focus:") {
+            if let Ok(index) = rest.parse::<usize>() {
+                self.presence_remove_focus(index);
+            }
+            self.editing = false;
+            return;
+        }
+        if let Some(rest) = id.strip_prefix("tasks:row:") {
+            if let Ok(index) = rest.parse::<usize>() {
+                if let Some(Dialog::Tasks(form)) = &mut self.dialog {
+                    form.selected = index;
+                    form.confirm_delete = false;
+                }
+            }
+            self.editing = false;
+            return;
+        }
+        if let Some(rest) = id.strip_prefix("journal:row:") {
+            if let Ok(index) = rest.parse::<usize>() {
+                if let Some(Dialog::Journal(form)) = &mut self.dialog {
+                    form.selected = index;
+                    form.confirm_delete = false;
+                }
+            }
+            self.editing = false;
+            return;
+        }
         if let Some(rest) = id.strip_prefix("sharing:grant-row:") {
             if let Ok(index) = rest.parse::<usize>() {
                 if let Some(Dialog::Sharing(form)) = &mut self.dialog {
@@ -3511,6 +3697,106 @@ impl App {
                     self.close_dialog();
                 }
             }
+            "presence-open" if self.dialog.is_none() => {
+                self.open_presence();
+                self.editing = true;
+                self.pending_focus = Some("presence:ooo-start".into());
+            }
+            "tasks-open" if self.dialog.is_none() => {
+                self.open_tasks();
+                self.editing = true;
+                self.pending_focus = Some("tasks:title".into());
+            }
+            "journal-open" if self.dialog.is_none() => {
+                self.open_journal();
+                self.editing = true;
+                self.pending_focus = Some("journal:search".into());
+            }
+            "presence:today" => {
+                self.presence_cycle_today();
+                self.editing = false;
+            }
+            "presence:ooo-policy" => {
+                if let Some(Dialog::Presence(form)) = &mut self.dialog {
+                    form.ooo_policy = (form.ooo_policy + 1) % 3;
+                }
+                self.editing = false;
+            }
+            "presence:focus-days" => {
+                if let Some(Dialog::Presence(form)) = &mut self.dialog {
+                    form.focus_days = (form.focus_days + 1) % 3;
+                }
+                self.editing = false;
+            }
+            "presence:add-ooo" => self.presence_add_ooo(),
+            "presence:add-focus" => self.presence_add_focus(),
+            "presence:close" => {
+                if matches!(self.dialog, Some(Dialog::Presence(_))) {
+                    self.close_dialog();
+                }
+            }
+            "tasks:priority" => {
+                if let Some(Dialog::Tasks(form)) = &mut self.dialog {
+                    form.priority = (form.priority + 1) % 4;
+                }
+                self.editing = false;
+            }
+            "tasks:page-prev" | "tasks:page-next" => {
+                let pages = self.tasks.len().div_ceil(7).max(1);
+                if let Some(Dialog::Tasks(form)) = &mut self.dialog {
+                    let delta = if id == "tasks:page-prev" { -1 } else { 1 };
+                    form.page = (form.page as i32 + delta).clamp(0, pages as i32 - 1) as usize;
+                    form.confirm_delete = false;
+                }
+                self.editing = false;
+            }
+            "tasks:add" => self.tasks_add(),
+            "tasks:toggle" => self.tasks_toggle(),
+            "tasks:delete" => self.tasks_delete(),
+            "tasks:close" => {
+                if matches!(self.dialog, Some(Dialog::Tasks(_))) {
+                    self.close_dialog();
+                }
+            }
+            "tasks:open" => {
+                self.open_tasks();
+                self.editing = true;
+                self.pending_focus = Some("tasks:title".into());
+            }
+            "journal:page-prev" | "journal:page-next" => {
+                let pages = self.visible_journal_uids().len().div_ceil(6).max(1);
+                if let Some(Dialog::Journal(form)) = &mut self.dialog {
+                    let delta = if id == "journal:page-prev" { -1 } else { 1 };
+                    form.page = (form.page as i32 + delta).clamp(0, pages as i32 - 1) as usize;
+                    form.confirm_delete = false;
+                }
+                self.editing = false;
+            }
+            "journal:add" => self.journal_add(),
+            "journal:publish" => self.journal_publish(),
+            "journal:delete" => self.journal_delete(),
+            "journal:close" => {
+                if matches!(self.dialog, Some(Dialog::Journal(_))) {
+                    self.close_dialog();
+                }
+            }
+            "journal:open" => {
+                self.open_journal();
+                self.editing = true;
+                self.pending_focus = Some("journal:search".into());
+            }
+            "presence:ooo-start"
+            | "presence:ooo-end"
+            | "presence:ooo-message"
+            | "presence:ooo-delegate"
+            | "presence:focus-label"
+            | "presence:focus-start"
+            | "presence:focus-end"
+            | "tasks:title"
+            | "tasks:due"
+            | "journal:search"
+            | "journal:title"
+            | "journal:body" => self.sync_edit_focus(id),
             // ---- calendar management ----
             "calendar-new" if self.dialog.is_none() => {
                 self.open_new_calendar();
@@ -3731,6 +4017,8 @@ fn dialog_rect(w: f32, h: f32, app: &App) -> Rect {
         Some(Dialog::CalDav(_)) => (560.0, 584.0),
         Some(Dialog::Calendar(_)) => (480.0, 440.0),
         Some(Dialog::Sharing(_)) => (640.0, 680.0),
+        Some(Dialog::Presence(_)) => (700.0, 720.0),
+        Some(Dialog::Tasks(_)) | Some(Dialog::Journal(_)) => (680.0, 680.0),
         _ => (520.0, 500.0),
     };
     Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
@@ -4855,6 +5143,51 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout) {
                     .role(ui::Role::ListItem)
                     .group(app.locale.upcoming_reminders)
                     .disabled(true),
+                );
+            }
+        }
+    }
+
+    // Leap-26 entry points above the sync card.
+    {
+        let row = Rect::new(sb.x() + 12.0, sb.bottom() - 220.0, sb.width() - 24.0, 36.0);
+        let bw = (row.width() - 16.0) / 3.0;
+        for (i, (id, label, count)) in [
+            (
+                "presence-open",
+                app.locale.presence_btn,
+                app.presence.focus.len() + app.presence.out_of_office.len(),
+            ),
+            ("tasks-open", app.locale.tasks_btn, app.tasks.len()),
+            ("journal-open", app.locale.journal_title, app.journal.len()),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let rect = Rect::new(row.x() + i as f32 * (bw + 8.0), row.y(), bw, 36.0);
+            p.rounded_rect(rect, 9.0, Color::WHITE.with_alpha(20));
+            p.border(rect, 9.0, 1.0, Color::WHITE.with_alpha(36));
+            text.draw_center(
+                p,
+                &text.fit(label, 12.0, bw - 10.0),
+                rect.center().x,
+                rect.y() + 15.0,
+                12.0,
+                fg,
+            );
+            text.draw_center(
+                p,
+                &count.to_string(),
+                rect.center().x,
+                rect.y() + 29.0,
+                11.0,
+                faint,
+            );
+            if !modal {
+                app.hits.push_semantic(
+                    rect,
+                    *id,
+                    HitMeta::button(format!("{label} ({count})")).disabled(blocked),
                 );
             }
         }
@@ -5988,6 +6321,562 @@ fn dialog_button_rects(r: Rect) -> (Rect, Rect) {
     )
 }
 
+// ---------- Leap-26 presence / tasks / journal ----------
+
+/// Presence dialog form: OOO + focus entry fields; the
+/// profile itself lives on the App and persists in meta.
+struct PresenceForm {
+    field: usize,
+    ooo_start: String,
+    ooo_end: String,
+    ooo_message: String,
+    ooo_delegate: String,
+    /// 0 decline-new, 1 decline-all, 2 notify-only.
+    ooo_policy: usize,
+    focus_label: String,
+    focus_start: String,
+    focus_end: String,
+    /// 0 Mon-Fri, 1 every day, 2 weekend.
+    focus_days: usize,
+    notice: String,
+}
+
+/// Tasks dialog form (VTODO list + add fields).
+struct TasksForm {
+    field: usize,
+    title: String,
+    due: String,
+    /// 0 none, 1 high, 2 normal, 3 low.
+    priority: usize,
+    selected: usize,
+    page: usize,
+    confirm_delete: bool,
+    notice: String,
+}
+
+/// Journal dialog form (VJOURNAL list + add fields).
+struct JournalForm {
+    field: usize,
+    title: String,
+    body: String,
+    search: String,
+    selected: usize,
+    page: usize,
+    confirm_delete: bool,
+    notice: String,
+}
+
+fn parse_date_field(value: &str) -> Option<Date> {
+    let parts: Vec<&str> = value.trim().split('-').collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    Date::new(
+        parts[0].parse().ok()?,
+        parts[1].parse().ok()?,
+        parts[2].parse().ok()?,
+    )
+}
+
+fn parse_time_field(value: &str) -> Option<u32> {
+    let (h, m) = value.trim().split_once(':')?;
+    let h: u32 = h.parse().ok()?;
+    let m: u32 = m.parse().ok()?;
+    if h > 23 || m > 59 {
+        return None;
+    }
+    Some(h * 60 + m)
+}
+
+impl App {
+    fn open_presence(&mut self) {
+        self.dialog = Some(Dialog::Presence(Box::new(PresenceForm {
+            field: 0,
+            ooo_start: self.focus.iso(),
+            ooo_end: self.focus.add_days(7).iso(),
+            ooo_message: String::new(),
+            ooo_delegate: String::new(),
+            ooo_policy: 0,
+            focus_label: "Focus".into(),
+            focus_start: "09:00".into(),
+            focus_end: "11:00".into(),
+            focus_days: 0,
+            notice: String::new(),
+        })));
+    }
+
+    fn presence_cycle_today(&mut self) {
+        let current = self.presence.locations.location_on(self.focus);
+        let next = match current {
+            WorkingLocation::Office => WorkingLocation::Home,
+            WorkingLocation::Home => WorkingLocation::Custom("Client site".into()),
+            WorkingLocation::Custom(_) => WorkingLocation::Off,
+            WorkingLocation::Off => WorkingLocation::Office,
+        };
+        if self
+            .presence
+            .locations
+            .set_override(self.focus, next.clone())
+        {
+            self.status = format!("{}: {}", self.focus.pretty(), next.label());
+            self.persist();
+        }
+    }
+
+    fn presence_cycle_weekday(&mut self, index: usize) {
+        if index >= 7 {
+            return;
+        }
+        let next = match &self.presence.locations.weekly[index] {
+            WorkingLocation::Office => WorkingLocation::Home,
+            WorkingLocation::Home => WorkingLocation::Off,
+            _ => WorkingLocation::Office,
+        };
+        self.presence.locations.weekly[index] = next;
+        self.persist();
+    }
+
+    fn presence_add_ooo(&mut self) {
+        let Some(Dialog::Presence(form)) = &self.dialog else {
+            return;
+        };
+        let (start_s, end_s, message, delegate, policy_idx) = (
+            form.ooo_start.clone(),
+            form.ooo_end.clone(),
+            form.ooo_message.clone(),
+            form.ooo_delegate.clone(),
+            form.ooo_policy,
+        );
+        let (Some(start), Some(end)) = (parse_date_field(&start_s), parse_date_field(&end_s))
+        else {
+            if let Some(Dialog::Presence(form)) = &mut self.dialog {
+                form.notice = "Out-of-office dates must be YYYY-MM-DD.".into();
+            }
+            return;
+        };
+        let block = OutOfOffice {
+            start: DateTime::midnight(start),
+            end: DateTime::midnight(end.add_days(1)),
+            message,
+            delegate: if delegate.trim().is_empty() {
+                None
+            } else {
+                Some(delegate.trim().to_string())
+            },
+            policy: match policy_idx {
+                1 => OooDeclinePolicy::DeclineAll,
+                2 => OooDeclinePolicy::NotifyOnly,
+                _ => OooDeclinePolicy::DeclineNew,
+            },
+        };
+        if let Err(e) = block.validate() {
+            if let Some(Dialog::Presence(form)) = &mut self.dialog {
+                form.notice = e;
+            }
+            return;
+        }
+        if self.presence.out_of_office.len() >= 128 {
+            if let Some(Dialog::Presence(form)) = &mut self.dialog {
+                form.notice = "Out-of-office list is full.".into();
+            }
+            return;
+        }
+        let conflicts = ooo_conflicts(&self.store, std::slice::from_ref(&block));
+        self.presence.out_of_office.push(block);
+        self.presence.out_of_office.sort_by_key(|b| b.start);
+        self.persist();
+        if let Some(Dialog::Presence(form)) = &mut self.dialog {
+            form.notice = format!(
+                "Out of office saved. {} existing meeting(s) overlap - nothing was declined or sent; review them yourself.",
+                conflicts.len()
+            );
+        }
+    }
+
+    fn presence_remove_ooo(&mut self, index: usize) {
+        if index < self.presence.out_of_office.len() {
+            self.presence.out_of_office.remove(index);
+            self.persist();
+        }
+    }
+
+    fn presence_add_focus(&mut self) {
+        let Some(Dialog::Presence(form)) = &self.dialog else {
+            return;
+        };
+        let (label, start_s, end_s, days_idx) = (
+            form.focus_label.clone(),
+            form.focus_start.clone(),
+            form.focus_end.clone(),
+            form.focus_days,
+        );
+        let (Some(start), Some(end)) = (parse_time_field(&start_s), parse_time_field(&end_s))
+        else {
+            if let Some(Dialog::Presence(form)) = &mut self.dialog {
+                form.notice = "Focus times must be HH:MM.".into();
+            }
+            return;
+        };
+        let window = FocusWindow {
+            weekdays: match days_idx {
+                1 => [true; 7],
+                2 => [false, false, false, false, false, true, true],
+                _ => [true, true, true, true, true, false, false],
+            },
+            start_minute: start,
+            end_minute: end,
+            label: if label.trim().is_empty() {
+                "Focus".into()
+            } else {
+                label.trim().to_string()
+            },
+        };
+        if let Err(e) = window.validate() {
+            if let Some(Dialog::Presence(form)) = &mut self.dialog {
+                form.notice = e;
+            }
+            return;
+        }
+        if self.presence.focus.len() >= 64 {
+            if let Some(Dialog::Presence(form)) = &mut self.dialog {
+                form.notice = "Focus window list is full.".into();
+            }
+            return;
+        }
+        self.presence.focus.push(window);
+        self.persist();
+        if let Some(Dialog::Presence(form)) = &mut self.dialog {
+            form.notice = "Focus window saved.".into();
+        }
+    }
+
+    fn presence_remove_focus(&mut self, index: usize) {
+        if index < self.presence.focus.len() {
+            self.presence.focus.remove(index);
+            self.persist();
+        }
+    }
+
+    fn open_tasks(&mut self) {
+        self.dialog = Some(Dialog::Tasks(Box::new(TasksForm {
+            field: 0,
+            title: String::new(),
+            due: self.focus.iso(),
+            priority: 0,
+            selected: 0,
+            page: 0,
+            confirm_delete: false,
+            notice: String::new(),
+        })));
+    }
+
+    fn sorted_task_uids(&self) -> Vec<String> {
+        sorted_tasks(&self.tasks, now_utc())
+            .iter()
+            .map(|t| t.uid.clone())
+            .collect()
+    }
+
+    fn tasks_add(&mut self) {
+        let Some(Dialog::Tasks(form)) = &self.dialog else {
+            return;
+        };
+        let (title, due_s, priority_idx) = (
+            form.title.trim().to_string(),
+            form.due.clone(),
+            form.priority,
+        );
+        if title.is_empty() {
+            if let Some(Dialog::Tasks(form)) = &mut self.dialog {
+                form.notice = "Give the task a title.".into();
+            }
+            return;
+        }
+        let due = if due_s.trim().is_empty() {
+            None
+        } else {
+            match parse_date_field(&due_s) {
+                Some(date) => Some(DateTime::midnight(date)),
+                None => {
+                    if let Some(Dialog::Tasks(form)) = &mut self.dialog {
+                        form.notice = "Due date must be YYYY-MM-DD (or blank).".into();
+                    }
+                    return;
+                }
+            }
+        };
+        self.next_id += 1;
+        let calendar_id = self
+            .store
+            .calendars
+            .first()
+            .map(|c| c.id.clone())
+            .unwrap_or_default();
+        let mut task = Task::new(
+            format!("task-{}@crabby-calendar", self.next_id),
+            calendar_id,
+            title.clone(),
+        );
+        task.due = due;
+        task.due_all_day = due.is_some();
+        task.priority = match priority_idx {
+            1 => 1,
+            2 => 5,
+            3 => 9,
+            _ => 0,
+        };
+        self.tasks.push(task);
+        self.persist();
+        self.status = format!("Task \"{title}\" added");
+        if let Some(Dialog::Tasks(form)) = &mut self.dialog {
+            form.title.clear();
+            form.notice = self.status.clone();
+            form.confirm_delete = false;
+        }
+    }
+
+    fn tasks_toggle(&mut self) {
+        let Some(Dialog::Tasks(form)) = &self.dialog else {
+            return;
+        };
+        let uids = self.sorted_task_uids();
+        let Some(uid) = uids.get(form.selected).cloned() else {
+            return;
+        };
+        if let Some(task) = self.tasks.iter_mut().find(|t| t.uid == uid) {
+            if task.status == TaskStatus::Completed {
+                task.reopen();
+                self.status = format!("Task \"{}\" reopened", task.summary);
+            } else if task.recurrence.is_some() {
+                // Completing a recurring instance advances it.
+                if let Some(next) = task.complete_recurring(now_utc()) {
+                    *task = next;
+                    self.status =
+                        format!("Task \"{}\" advanced to its next occurrence", task.summary);
+                } else {
+                    task.complete(now_utc());
+                    self.status = format!("Task \"{}\" completed", task.summary);
+                }
+            } else {
+                task.complete(now_utc());
+                self.status = format!("Task \"{}\" completed", task.summary);
+            }
+        }
+        self.persist();
+        if let Some(Dialog::Tasks(form)) = &mut self.dialog {
+            form.notice = self.status.clone();
+            form.confirm_delete = false;
+        }
+    }
+
+    fn tasks_delete(&mut self) {
+        let Some(Dialog::Tasks(form)) = &mut self.dialog else {
+            return;
+        };
+        if !form.confirm_delete {
+            form.confirm_delete = true;
+            form.notice = "Delete the selected task? Click Delete again to confirm.".into();
+            return;
+        }
+        let selected = form.selected;
+        let uids = self.sorted_task_uids();
+        let Some(uid) = uids.get(selected).cloned() else {
+            return;
+        };
+        self.tasks.retain(|t| t.uid != uid);
+        self.persist();
+        self.status = "Task deleted".into();
+        if let Some(Dialog::Tasks(form)) = &mut self.dialog {
+            form.confirm_delete = false;
+            form.selected = 0;
+            form.page = 0;
+            form.notice = self.status.clone();
+        }
+    }
+
+    fn open_journal(&mut self) {
+        self.dialog = Some(Dialog::Journal(Box::new(JournalForm {
+            field: 0,
+            title: String::new(),
+            body: String::new(),
+            search: String::new(),
+            selected: 0,
+            page: 0,
+            confirm_delete: false,
+            notice: String::new(),
+        })));
+    }
+
+    fn visible_journal_uids(&self) -> Vec<String> {
+        let query = if let Some(Dialog::Journal(form)) = &self.dialog {
+            form.search.clone()
+        } else {
+            String::new()
+        };
+        if query.trim().is_empty() {
+            sorted_journal(&self.journal, false)
+                .iter()
+                .map(|e| e.uid.clone())
+                .collect()
+        } else {
+            search_journal(&self.journal, &query)
+                .iter()
+                .map(|e| e.uid.clone())
+                .collect()
+        }
+    }
+
+    fn journal_add(&mut self) {
+        let Some(Dialog::Journal(form)) = &self.dialog else {
+            return;
+        };
+        let (title, body) = (form.title.trim().to_string(), form.body.clone());
+        if title.is_empty() {
+            if let Some(Dialog::Journal(form)) = &mut self.dialog {
+                form.notice = "Give the journal entry a title.".into();
+            }
+            return;
+        }
+        self.next_id += 1;
+        let calendar_id = self
+            .store
+            .calendars
+            .first()
+            .map(|c| c.id.clone())
+            .unwrap_or_default();
+        let mut entry = JournalEntry::new(
+            format!("journal-{}@crabby-calendar", self.next_id),
+            calendar_id,
+            title.clone(),
+            now_utc(),
+        );
+        entry.created = Some(now_utc());
+        if !body.trim().is_empty() {
+            entry.add_description(&body);
+        }
+        self.journal.push(entry);
+        self.persist();
+        self.status = format!("Journal entry \"{title}\" added as a draft");
+        if let Some(Dialog::Journal(form)) = &mut self.dialog {
+            form.title.clear();
+            form.body.clear();
+            form.notice = self.status.clone();
+            form.confirm_delete = false;
+        }
+    }
+
+    fn journal_publish(&mut self) {
+        let Some(Dialog::Journal(form)) = &self.dialog else {
+            return;
+        };
+        let uids = self.visible_journal_uids();
+        let Some(uid) = uids.get(form.selected).cloned() else {
+            return;
+        };
+        if let Some(entry) = self.journal.iter_mut().find(|e| e.uid == uid) {
+            entry.publish(now_utc());
+            self.status = format!("Journal entry \"{}\" published (final)", entry.summary);
+        }
+        self.persist();
+        if let Some(Dialog::Journal(form)) = &mut self.dialog {
+            form.notice = self.status.clone();
+        }
+    }
+
+    fn journal_delete(&mut self) {
+        let Some(Dialog::Journal(form)) = &mut self.dialog else {
+            return;
+        };
+        if !form.confirm_delete {
+            form.confirm_delete = true;
+            form.notice =
+                "Delete the selected journal entry? Click Delete again to confirm.".into();
+            return;
+        }
+        let selected = form.selected;
+        let uids = self.visible_journal_uids();
+        let Some(uid) = uids.get(selected).cloned() else {
+            return;
+        };
+        self.journal.retain(|e| e.uid != uid);
+        self.persist();
+        self.status = "Journal entry deleted".into();
+        if let Some(Dialog::Journal(form)) = &mut self.dialog {
+            form.confirm_delete = false;
+            form.selected = 0;
+            form.page = 0;
+            form.notice = self.status.clone();
+        }
+    }
+
+    /// Screenshot seeds (Leap-26): presence profile, tasks
+    /// and journal entries in memory only.
+    fn seed_demo_presence(&mut self) {
+        self.presence.locations.weekly = [
+            WorkingLocation::Office,
+            WorkingLocation::Home,
+            WorkingLocation::Office,
+            WorkingLocation::Home,
+            WorkingLocation::Office,
+            WorkingLocation::Off,
+            WorkingLocation::Off,
+        ];
+        self.presence.focus.push(FocusWindow {
+            weekdays: [true, true, true, true, true, false, false],
+            start_minute: 9 * 60,
+            end_minute: 11 * 60,
+            label: "Deep work".into(),
+        });
+        self.presence.out_of_office.push(OutOfOffice {
+            start: DateTime::midnight(self.focus.add_days(14)),
+            end: DateTime::midnight(self.focus.add_days(21)),
+            message: "On leave; back the following Monday.".into(),
+            delegate: Some("maya@example.com".into()),
+            policy: OooDeclinePolicy::DeclineNew,
+        });
+        self.open_presence();
+        self.status = "Screenshot demo: presence, nothing sent anywhere".into();
+    }
+
+    fn seed_demo_tasks(&mut self) {
+        let calendar_id = self
+            .store
+            .calendars
+            .first()
+            .map(|c| c.id.clone())
+            .unwrap_or_default();
+        for (uid, title, due_offset, priority, done) in [
+            ("demo-task-1", "Review suite screenshots", 0, 1, false),
+            ("demo-task-2", "Book dentist", 2, 5, false),
+            ("demo-task-3", "Water the plants", -1, 9, false),
+            ("demo-task-4", "Ship calendar build", -2, 5, true),
+            ("demo-task-5", "Prepare release notes", 4, 5, false),
+            ("demo-task-6", "Call the venue", 6, 9, false),
+            ("demo-task-7", "Archive old exports", 9, 0, false),
+        ] {
+            let mut task = Task::new(uid, &calendar_id, title);
+            task.due = Some(DateTime::midnight(self.focus.add_days(due_offset)));
+            task.due_all_day = true;
+            task.priority = priority;
+            if done {
+                task.complete(now_utc());
+            }
+            self.tasks.push(task);
+        }
+        let mut entry = JournalEntry::new(
+            "demo-journal-1",
+            &calendar_id,
+            "Design review notes",
+            now_utc(),
+        );
+        entry.add_description("Agreed the three-pane layout; glass stays on chrome only.");
+        entry.publish(now_utc());
+        self.journal.push(entry);
+        self.open_tasks();
+        self.status = "Screenshot demo: tasks and journal, nothing sent anywhere".into();
+    }
+}
+
 fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let t = app.theme;
     // Scrim + opaque card. Glass applies to chrome only; dialog
@@ -6017,6 +6906,9 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             Some(Dialog::CalDav(_)) => app.locale.caldav_sync_dialog,
             Some(Dialog::Calendar(_)) => app.locale.calendar_dialog,
             Some(Dialog::Sharing(_)) => app.locale.sharing_dialog,
+            Some(Dialog::Presence(_)) => app.locale.presence_title,
+            Some(Dialog::Tasks(_)) => app.locale.tasks_title,
+            Some(Dialog::Journal(_)) => app.locale.journal_title,
             None => app.locale.dialog_word,
         })
         .role(ui::Role::Dialog)
@@ -7486,6 +8378,803 @@ fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             button(app, text, p, primary, app.locale.close, true);
             let _ = cancel;
         }
+        Some(Dialog::Presence(form)) => {
+            text.draw(
+                p,
+                app.locale.presence_title,
+                r.x() + 28.0,
+                r.y() + 44.0,
+                20.0,
+                t.text,
+            );
+            let mut hy = r.y() + 66.0;
+            for line in text
+                .wrap(app.locale.presence_hint, 12.5, r.width() - 56.0)
+                .iter()
+                .take(2)
+            {
+                text.draw(p, line, r.x() + 28.0, hy, 12.5, t.text_muted);
+                hy += 18.0;
+            }
+            let x = r.x() + 28.0;
+            let width = r.width() - 56.0;
+            let brief = day_brief(&app.store, &app.presence, app.focus);
+            text.draw(
+                p,
+                &text.fit(&format!("Day brief: {}", brief.summary), 12.5, width),
+                x,
+                r.y() + 108.0,
+                12.5,
+                t.text,
+            );
+            // Today location cycle + weekly pattern.
+            let today_r = Rect::new(x, r.y() + 120.0, 300.0, 38.0);
+            app.hits.push_semantic(
+                today_r,
+                "presence:today",
+                HitMeta::button(format!(
+                    "Working location on {}: {}",
+                    app.focus.pretty(),
+                    app.presence.locations.location_on(app.focus).label()
+                ))
+                .group(app.locale.presence_title)
+                .disabled(blocked),
+            );
+            button(
+                app,
+                text,
+                p,
+                today_r,
+                &format!(
+                    "{}: {}",
+                    app.focus.pretty(),
+                    app.presence.locations.location_on(app.focus).label()
+                ),
+                false,
+            );
+            let counts = app.presence.locations.counts(app.focus, 7);
+            text.draw(
+                p,
+                &format!("Next 7 days: {}", counts.summary()),
+                today_r.right() + 16.0,
+                today_r.center().y + 4.5,
+                12.5,
+                t.text_muted,
+            );
+            let day_labels = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+            let bw = (width - 6.0 * 8.0) / 7.0;
+            for i in 0..7 {
+                let rect = Rect::new(x + i as f32 * (bw + 8.0), r.y() + 172.0, bw, 40.0);
+                let loc = app.presence.locations.weekly[i].label();
+                app.hits.push_semantic(
+                    rect,
+                    format!("presence:weekday:{i}"),
+                    HitMeta::button(format!("{} working location: {}", day_labels[i], loc))
+                        .group(app.locale.presence_title)
+                        .disabled(blocked),
+                );
+                p.rounded_rect(rect, 9.0, t.dialog_card());
+                p.border(rect, 9.0, 1.0, t.border);
+                text.draw_center(
+                    p,
+                    day_labels[i],
+                    rect.center().x,
+                    rect.y() + 16.0,
+                    11.5,
+                    t.text_muted,
+                );
+                text.draw_center(
+                    p,
+                    &text.fit(&loc, 12.0, bw - 8.0),
+                    rect.center().x,
+                    rect.y() + 32.0,
+                    12.0,
+                    t.text,
+                );
+            }
+            // Out of office entry.
+            text.draw(p, "OUT OF OFFICE", x, r.y() + 240.0, 11.0, BRAND);
+            let half = (width - 12.0) / 2.0;
+            for (rect, id, label, value) in [
+                (
+                    Rect::new(x, r.y() + 262.0, half, 38.0),
+                    "presence:ooo-start",
+                    "From (YYYY-MM-DD)",
+                    form.ooo_start.clone(),
+                ),
+                (
+                    Rect::new(x + half + 12.0, r.y() + 262.0, half, 38.0),
+                    "presence:ooo-end",
+                    "Until (YYYY-MM-DD)",
+                    form.ooo_end.clone(),
+                ),
+                (
+                    Rect::new(x, r.y() + 318.0, width, 38.0),
+                    "presence:ooo-message",
+                    "Message",
+                    form.ooo_message.clone(),
+                ),
+                (
+                    Rect::new(x, r.y() + 374.0, half, 38.0),
+                    "presence:ooo-delegate",
+                    "Delegate (optional)",
+                    form.ooo_delegate.clone(),
+                ),
+            ] {
+                text.draw(p, label, rect.x() + 2.0, rect.y() - 6.0, 11.5, t.text_muted);
+                p.rounded_rect(rect, 9.0, t.dialog_card());
+                p.border(rect, 9.0, 1.0, t.border);
+                text.draw(
+                    p,
+                    &text.fit(&value, 13.5, rect.width() - 28.0),
+                    rect.x() + 14.0,
+                    rect.center().y + 5.0,
+                    13.5,
+                    t.text,
+                );
+                app.hits.push_semantic(
+                    rect,
+                    id,
+                    HitMeta::button(format!("{label}: {value}"))
+                        .role(ui::Role::TextField)
+                        .group(app.locale.presence_title)
+                        .disabled(blocked),
+                );
+            }
+            let policy_r = Rect::new(x + half + 12.0, r.y() + 374.0, half, 38.0);
+            let policy_label = match form.ooo_policy {
+                1 => "Decline new and existing (plan only)",
+                2 => "Notify only, never decline",
+                _ => "Decline new invitations (plan only)",
+            };
+            app.hits.push_semantic(
+                policy_r,
+                "presence:ooo-policy",
+                HitMeta::button(format!("Out-of-office policy: {policy_label}"))
+                    .group(app.locale.presence_title)
+                    .disabled(blocked),
+            );
+            button(
+                app,
+                text,
+                p,
+                policy_r,
+                &text.fit(policy_label, 12.5, policy_r.width() - 16.0),
+                false,
+            );
+            let add_ooo_r = Rect::new(x, r.y() + 424.0, 190.0, 36.0);
+            app.hits.push_semantic(
+                add_ooo_r,
+                "presence:add-ooo",
+                HitMeta::button("Add out of office")
+                    .group(app.locale.presence_title)
+                    .disabled(blocked),
+            );
+            button(app, text, p, add_ooo_r, app.locale.add_btn, true);
+            let mut ly = r.y() + 482.0;
+            for (i, block) in app.presence.out_of_office.iter().take(2).enumerate() {
+                let row = Rect::new(x, ly - 14.0, width - 110.0, 26.0);
+                text.draw(
+                    p,
+                    &text.fit(
+                        &format!(
+                            "Away {} to {}{}",
+                            block.start.date.pretty(),
+                            block.end.add_days(-1).date.pretty(),
+                            block
+                                .delegate
+                                .as_ref()
+                                .map(|d| format!(" - delegate {d}"))
+                                .unwrap_or_default()
+                        ),
+                        12.5,
+                        row.width() - 8.0,
+                    ),
+                    x,
+                    ly + 4.0,
+                    12.5,
+                    t.text,
+                );
+                let remove_r = Rect::new(x + width - 100.0, ly - 14.0, 100.0, 26.0);
+                app.hits.push_semantic(
+                    remove_r,
+                    format!("presence:remove-ooo:{i}"),
+                    HitMeta::button("Remove out-of-office block")
+                        .group(app.locale.presence_title)
+                        .disabled(blocked),
+                );
+                button(app, text, p, remove_r, "Remove", false);
+                ly += 30.0;
+            }
+            // Focus entry.
+            let fy = r.y() + 548.0;
+            text.draw(p, "FOCUS TIME", x, fy, 11.0, BRAND);
+            for (rect, id, label, value) in [
+                (
+                    Rect::new(x, fy + 22.0, 220.0, 38.0),
+                    "presence:focus-label",
+                    "Label",
+                    form.focus_label.clone(),
+                ),
+                (
+                    Rect::new(x + 232.0, fy + 22.0, 110.0, 38.0),
+                    "presence:focus-start",
+                    "From HH:MM",
+                    form.focus_start.clone(),
+                ),
+                (
+                    Rect::new(x + 354.0, fy + 22.0, 110.0, 38.0),
+                    "presence:focus-end",
+                    "Until HH:MM",
+                    form.focus_end.clone(),
+                ),
+            ] {
+                text.draw(p, label, rect.x() + 2.0, rect.y() - 6.0, 11.5, t.text_muted);
+                p.rounded_rect(rect, 9.0, t.dialog_card());
+                p.border(rect, 9.0, 1.0, t.border);
+                text.draw(
+                    p,
+                    &text.fit(&value, 13.5, rect.width() - 28.0),
+                    rect.x() + 14.0,
+                    rect.center().y + 5.0,
+                    13.5,
+                    t.text,
+                );
+                app.hits.push_semantic(
+                    rect,
+                    id,
+                    HitMeta::button(format!("{label}: {value}"))
+                        .role(ui::Role::TextField)
+                        .group(app.locale.presence_title)
+                        .disabled(blocked),
+                );
+            }
+            let days_r = Rect::new(x + 476.0, fy + 22.0, width - 476.0, 38.0);
+            let days_label = match form.focus_days {
+                1 => "Every day",
+                2 => "Weekend",
+                _ => "Mon-Fri",
+            };
+            app.hits.push_semantic(
+                days_r,
+                "presence:focus-days",
+                HitMeta::button(format!("Focus days: {days_label}"))
+                    .group(app.locale.presence_title)
+                    .disabled(blocked),
+            );
+            button(app, text, p, days_r, days_label, false);
+            let add_focus_r = Rect::new(x, fy + 72.0, 190.0, 36.0);
+            app.hits.push_semantic(
+                add_focus_r,
+                "presence:add-focus",
+                HitMeta::button("Add focus window")
+                    .group(app.locale.presence_title)
+                    .disabled(blocked),
+            );
+            button(app, text, p, add_focus_r, app.locale.add_btn, true);
+            let audit = audit_focus(
+                &app.store,
+                &app.presence.focus,
+                app.focus,
+                app.focus.add_days(7),
+            );
+            text.draw(
+                p,
+                &text.fit(
+                    &format!(
+                        "{} focus window(s); next 7 days {} planned minute(s), {} intruded",
+                        app.presence.focus.len(),
+                        audit.planned_minutes,
+                        audit.intruded_minutes
+                    ),
+                    12.5,
+                    width - 206.0,
+                ),
+                add_focus_r.right() + 16.0,
+                add_focus_r.center().y + 4.5,
+                12.5,
+                t.text_muted,
+            );
+            if !form.notice.is_empty() {
+                text.draw(
+                    p,
+                    &text.fit(&form.notice, 12.5, width),
+                    x,
+                    r.bottom() - 76.0,
+                    12.5,
+                    t.text_muted,
+                );
+            }
+            app.hits.push_semantic(
+                primary,
+                "presence:close",
+                HitMeta::button(app.locale.close)
+                    .group(app.locale.presence_title)
+                    .access_key('c')
+                    .disabled(blocked),
+            );
+            button(app, text, p, primary, app.locale.close, true);
+            let _ = cancel;
+        }
+        Some(Dialog::Tasks(form)) => {
+            text.draw(
+                p,
+                app.locale.tasks_title,
+                r.x() + 28.0,
+                r.y() + 44.0,
+                20.0,
+                t.text,
+            );
+            let mut hy = r.y() + 66.0;
+            for line in text
+                .wrap(app.locale.tasks_hint, 12.5, r.width() - 56.0)
+                .iter()
+                .take(2)
+            {
+                text.draw(p, line, r.x() + 28.0, hy, 12.5, t.text_muted);
+                hy += 18.0;
+            }
+            let x = r.x() + 28.0;
+            let width = r.width() - 56.0;
+            let uids = app.sorted_task_uids();
+            let pages = uids.len().div_ceil(7).max(1);
+            let page = form.page.min(pages - 1);
+            if uids.is_empty() {
+                text.draw(p, app.locale.no_tasks, x, r.y() + 124.0, 13.0, t.text_muted);
+            }
+            for (slot, uid) in uids.iter().skip(page * 7).take(7).enumerate() {
+                let i = page * 7 + slot;
+                let Some(task) = app.tasks.iter().find(|t| &t.uid == uid) else {
+                    continue;
+                };
+                let row = Rect::new(x, r.y() + 104.0 + slot as f32 * 44.0, width, 38.0);
+                let selected = i == form.selected;
+                p.rounded_rect(row, 9.0, if selected { t.control } else { t.dialog_card() });
+                p.border(
+                    row,
+                    9.0,
+                    if selected { 1.6 } else { 1.0 },
+                    if selected { BRAND } else { t.border },
+                );
+                let done = task.status == TaskStatus::Completed;
+                text.draw(
+                    p,
+                    &text.fit(&task.summary, 13.5, width - 240.0),
+                    row.x() + 14.0,
+                    row.y() + 17.0,
+                    13.5,
+                    if done { t.text_faint } else { t.text },
+                );
+                let due_label = task
+                    .due
+                    .map(|d| format!("due {}", d.date.pretty()))
+                    .unwrap_or_else(|| "no due date".into());
+                let prio = match task.priority {
+                    1..=4 => "high",
+                    5 => "normal",
+                    6..=9 => "low",
+                    _ => "none",
+                };
+                text.draw(
+                    p,
+                    &format!(
+                        "{} - {} priority{}",
+                        due_label,
+                        prio,
+                        if task.recurrence.is_some() {
+                            " - recurring"
+                        } else {
+                            ""
+                        }
+                    ),
+                    row.x() + 14.0,
+                    row.y() + 32.0,
+                    11.5,
+                    t.text_muted,
+                );
+                text.draw_right(
+                    p,
+                    if done {
+                        app.locale.task_completed
+                    } else {
+                        task.status.ics_name()
+                    },
+                    row.right() - 14.0,
+                    row.y() + 17.0,
+                    12.0,
+                    if done { BRAND } else { t.text_faint },
+                );
+                app.hits.push_semantic(
+                    row,
+                    format!("tasks:row:{i}"),
+                    HitMeta::button(format!("Task {} {}", task.summary, due_label))
+                        .role(ui::Role::ListItem)
+                        .group(app.locale.tasks_title)
+                        .selected(selected)
+                        .disabled(blocked),
+                );
+            }
+            let page_y = r.y() + 420.0;
+            for (rect, id, label) in [
+                (
+                    Rect::new(x, page_y, 150.0, 34.0),
+                    "tasks:page-prev",
+                    format!("Previous ({}/{pages})", page + 1),
+                ),
+                (
+                    Rect::new(x + 162.0, page_y, 120.0, 34.0),
+                    "tasks:page-next",
+                    "Next page".to_string(),
+                ),
+            ] {
+                app.hits.push_semantic(
+                    rect,
+                    id,
+                    HitMeta::button(label.clone())
+                        .group(app.locale.tasks_title)
+                        .disabled(blocked || pages <= 1),
+                );
+                button(app, text, p, rect, &label, false);
+            }
+            let overdue = overdue_tasks(&app.tasks, now_utc()).len();
+            text.draw(
+                p,
+                &format!("{} task(s), {} overdue", app.tasks.len(), overdue),
+                x + 298.0,
+                page_y + 22.0,
+                12.5,
+                t.text_muted,
+            );
+            // Add fields.
+            let fy = r.y() + 472.0;
+            for (rect, id, label, value) in [
+                (
+                    Rect::new(x, fy, width - 292.0, 38.0),
+                    "tasks:title",
+                    "New task",
+                    form.title.clone(),
+                ),
+                (
+                    Rect::new(x + width - 280.0, fy, 140.0, 38.0),
+                    "tasks:due",
+                    "Due YYYY-MM-DD",
+                    form.due.clone(),
+                ),
+            ] {
+                text.draw(p, label, rect.x() + 2.0, rect.y() - 6.0, 11.5, t.text_muted);
+                p.rounded_rect(rect, 9.0, t.dialog_card());
+                p.border(rect, 9.0, 1.0, t.border);
+                text.draw(
+                    p,
+                    &text.fit(&value, 13.5, rect.width() - 28.0),
+                    rect.x() + 14.0,
+                    rect.center().y + 5.0,
+                    13.5,
+                    t.text,
+                );
+                app.hits.push_semantic(
+                    rect,
+                    id,
+                    HitMeta::button(format!("{label}: {value}"))
+                        .role(ui::Role::TextField)
+                        .group(app.locale.tasks_title)
+                        .disabled(blocked),
+                );
+            }
+            let prio_r = Rect::new(x + width - 128.0, fy, 128.0, 38.0);
+            let prio_label = match form.priority {
+                1 => "High",
+                2 => "Normal",
+                3 => "Low",
+                _ => "No priority",
+            };
+            app.hits.push_semantic(
+                prio_r,
+                "tasks:priority",
+                HitMeta::button(format!("Priority: {prio_label}"))
+                    .group(app.locale.tasks_title)
+                    .disabled(blocked),
+            );
+            button(app, text, p, prio_r, prio_label, false);
+            let by = fy + 52.0;
+            for (rect, id, label, primary_btn) in [
+                (
+                    Rect::new(x, by, 140.0, 38.0),
+                    "tasks:add",
+                    app.locale.add_btn.to_string(),
+                    true,
+                ),
+                (
+                    Rect::new(x + 152.0, by, 170.0, 38.0),
+                    "tasks:toggle",
+                    app.locale.complete_btn.to_string(),
+                    false,
+                ),
+                (
+                    Rect::new(x + 334.0, by, 190.0, 38.0),
+                    "tasks:delete",
+                    if form.confirm_delete {
+                        "Confirm delete?".to_string()
+                    } else {
+                        "Delete task".to_string()
+                    },
+                    false,
+                ),
+                (
+                    Rect::new(x + 536.0, by, 120.0, 38.0),
+                    "journal:open",
+                    app.locale.journal_title.to_string(),
+                    false,
+                ),
+            ] {
+                app.hits.push_semantic(
+                    rect,
+                    id,
+                    HitMeta::button(label.clone())
+                        .group(app.locale.tasks_title)
+                        .disabled(blocked),
+                );
+                button(app, text, p, rect, &label, primary_btn);
+            }
+            if !form.notice.is_empty() {
+                text.draw(
+                    p,
+                    &text.fit(&form.notice, 12.5, width),
+                    x,
+                    r.bottom() - 76.0,
+                    12.5,
+                    t.text_muted,
+                );
+            }
+            app.hits.push_semantic(
+                primary,
+                "tasks:close",
+                HitMeta::button(app.locale.close)
+                    .group(app.locale.tasks_title)
+                    .access_key('c')
+                    .disabled(blocked),
+            );
+            button(app, text, p, primary, app.locale.close, true);
+            let _ = cancel;
+        }
+        Some(Dialog::Journal(form)) => {
+            text.draw(
+                p,
+                app.locale.journal_title,
+                r.x() + 28.0,
+                r.y() + 44.0,
+                20.0,
+                t.text,
+            );
+            let mut hy = r.y() + 66.0;
+            for line in text
+                .wrap(app.locale.tasks_hint, 12.5, r.width() - 56.0)
+                .iter()
+                .take(2)
+            {
+                text.draw(p, line, r.x() + 28.0, hy, 12.5, t.text_muted);
+                hy += 18.0;
+            }
+            let x = r.x() + 28.0;
+            let width = r.width() - 56.0;
+            let search_r = Rect::new(x, r.y() + 96.0, width, 38.0);
+            text.draw(
+                p,
+                "Search journal",
+                search_r.x() + 2.0,
+                search_r.y() - 6.0,
+                11.5,
+                t.text_muted,
+            );
+            p.rounded_rect(search_r, 9.0, t.dialog_card());
+            p.border(search_r, 9.0, 1.0, t.border);
+            text.draw(
+                p,
+                &text.fit(&form.search, 13.5, width - 28.0),
+                search_r.x() + 14.0,
+                search_r.center().y + 5.0,
+                13.5,
+                t.text,
+            );
+            app.hits.push_semantic(
+                search_r,
+                "journal:search",
+                HitMeta::button(format!("Search journal: {}", form.search))
+                    .role(ui::Role::TextField)
+                    .group(app.locale.journal_title)
+                    .disabled(blocked),
+            );
+            let uids = app.visible_journal_uids();
+            let pages = uids.len().div_ceil(6).max(1);
+            let page = form.page.min(pages - 1);
+            if uids.is_empty() {
+                text.draw(
+                    p,
+                    "No journal entries yet.",
+                    x,
+                    r.y() + 164.0,
+                    13.0,
+                    t.text_muted,
+                );
+            }
+            for (slot, uid) in uids.iter().skip(page * 6).take(6).enumerate() {
+                let i = page * 6 + slot;
+                let Some(entry) = app.journal.iter().find(|e| &e.uid == uid) else {
+                    continue;
+                };
+                let row = Rect::new(x, r.y() + 148.0 + slot as f32 * 44.0, width, 38.0);
+                let selected = i == form.selected;
+                p.rounded_rect(row, 9.0, if selected { t.control } else { t.dialog_card() });
+                p.border(
+                    row,
+                    9.0,
+                    if selected { 1.6 } else { 1.0 },
+                    if selected { BRAND } else { t.border },
+                );
+                text.draw(
+                    p,
+                    &text.fit(&entry.summary, 13.5, width - 200.0),
+                    row.x() + 14.0,
+                    row.y() + 17.0,
+                    13.5,
+                    t.text,
+                );
+                text.draw(
+                    p,
+                    &text.fit(&entry.excerpt(80), 11.5, width - 28.0),
+                    row.x() + 14.0,
+                    row.y() + 32.0,
+                    11.5,
+                    t.text_muted,
+                );
+                text.draw_right(
+                    p,
+                    entry.status.ics_name(),
+                    row.right() - 14.0,
+                    row.y() + 17.0,
+                    12.0,
+                    t.text_faint,
+                );
+                app.hits.push_semantic(
+                    row,
+                    format!("journal:row:{i}"),
+                    HitMeta::button(format!("Journal entry {}", entry.summary))
+                        .role(ui::Role::ListItem)
+                        .group(app.locale.journal_title)
+                        .selected(selected)
+                        .disabled(blocked),
+                );
+            }
+            let page_y = r.y() + 424.0;
+            for (rect, id, label) in [
+                (
+                    Rect::new(x, page_y, 150.0, 34.0),
+                    "journal:page-prev",
+                    format!("Previous ({}/{pages})", page + 1),
+                ),
+                (
+                    Rect::new(x + 162.0, page_y, 120.0, 34.0),
+                    "journal:page-next",
+                    "Next page".to_string(),
+                ),
+            ] {
+                app.hits.push_semantic(
+                    rect,
+                    id,
+                    HitMeta::button(label.clone())
+                        .group(app.locale.journal_title)
+                        .disabled(blocked || pages <= 1),
+                );
+                button(app, text, p, rect, &label, false);
+            }
+            text.draw(
+                p,
+                &format!(
+                    "{} entr(ies), {} day streak",
+                    app.journal.len(),
+                    journal_streak_days(&app.journal, app.today)
+                ),
+                x + 298.0,
+                page_y + 22.0,
+                12.5,
+                t.text_muted,
+            );
+            let fy = r.y() + 476.0;
+            for (rect, id, label, value) in [
+                (
+                    Rect::new(x, fy, width, 38.0),
+                    "journal:title",
+                    "New entry title",
+                    form.title.clone(),
+                ),
+                (
+                    Rect::new(x, fy + 54.0, width, 38.0),
+                    "journal:body",
+                    "Entry text",
+                    form.body.clone(),
+                ),
+            ] {
+                text.draw(p, label, rect.x() + 2.0, rect.y() - 6.0, 11.5, t.text_muted);
+                p.rounded_rect(rect, 9.0, t.dialog_card());
+                p.border(rect, 9.0, 1.0, t.border);
+                text.draw(
+                    p,
+                    &text.fit(&value, 13.5, rect.width() - 28.0),
+                    rect.x() + 14.0,
+                    rect.center().y + 5.0,
+                    13.5,
+                    t.text,
+                );
+                app.hits.push_semantic(
+                    rect,
+                    id,
+                    HitMeta::button(format!("{label}: {value}"))
+                        .role(ui::Role::TextField)
+                        .group(app.locale.journal_title)
+                        .disabled(blocked),
+                );
+            }
+            let by = fy + 106.0;
+            for (rect, id, label, primary_btn) in [
+                (
+                    Rect::new(x, by, 140.0, 38.0),
+                    "journal:add",
+                    app.locale.add_btn.to_string(),
+                    true,
+                ),
+                (
+                    Rect::new(x + 152.0, by, 150.0, 38.0),
+                    "journal:publish",
+                    app.locale.publish_btn.to_string(),
+                    false,
+                ),
+                (
+                    Rect::new(x + 314.0, by, 190.0, 38.0),
+                    "journal:delete",
+                    if form.confirm_delete {
+                        "Confirm delete?".to_string()
+                    } else {
+                        "Delete entry".to_string()
+                    },
+                    false,
+                ),
+                (
+                    Rect::new(x + 516.0, by, 140.0, 38.0),
+                    "tasks:open",
+                    app.locale.tasks_btn.to_string(),
+                    false,
+                ),
+            ] {
+                app.hits.push_semantic(
+                    rect,
+                    id,
+                    HitMeta::button(label.clone())
+                        .group(app.locale.journal_title)
+                        .disabled(blocked),
+                );
+                button(app, text, p, rect, &label, primary_btn);
+            }
+            if !form.notice.is_empty() {
+                text.draw(
+                    p,
+                    &text.fit(&form.notice, 12.5, width),
+                    x,
+                    r.bottom() - 76.0,
+                    12.5,
+                    t.text_muted,
+                );
+            }
+            app.hits.push_semantic(
+                primary,
+                "journal:close",
+                HitMeta::button(app.locale.close)
+                    .group(app.locale.journal_title)
+                    .access_key('c')
+                    .disabled(blocked),
+            );
+            button(app, text, p, primary, app.locale.close, true);
+            let _ = cancel;
+        }
         None => {}
     }
 }
@@ -8210,6 +9899,26 @@ fn build_app(args: &Args) -> Result<App, String> {
     } else {
         ReminderEngine::deserialize(&meta.reminder_state).unwrap_or_default()
     };
+    let initial_presence = if meta.presence.is_empty() {
+        PresenceProfile::default()
+    } else {
+        parse_presence(&meta.presence).unwrap_or_default()
+    };
+    let default_calendar_id = store
+        .calendars
+        .first()
+        .map(|c| c.id.clone())
+        .unwrap_or_default();
+    let initial_tasks = if meta.tasks_ics.is_empty() {
+        Vec::new()
+    } else {
+        parse_tasks(&meta.tasks_ics, &default_calendar_id)
+    };
+    let initial_journal = if meta.journal_ics.is_empty() {
+        Vec::new()
+    } else {
+        parse_journal(&meta.journal_ics, &default_calendar_id)
+    };
     let initial_shares = if meta.shares.is_empty() {
         ShareList::new()
     } else {
@@ -8286,6 +9995,9 @@ fn build_app(args: &Args) -> Result<App, String> {
         timeline_geom: None,
         shares: initial_shares,
         split_armed: None,
+        presence: initial_presence,
+        tasks: initial_tasks,
+        journal: initial_journal,
     };
     if let Some(q) = &args.search {
         app.query = q.clone();
@@ -8313,6 +10025,12 @@ fn build_app(args: &Args) -> Result<App, String> {
                 form.permission = SharePermission::Viewer;
             }
             app.status = "Screenshot demo: sharing, nothing shared anywhere".into();
+        }
+        Some("presence") => app.seed_demo_presence(),
+        Some("tasks") => app.seed_demo_tasks(),
+        Some("journal") => {
+            app.seed_demo_tasks();
+            app.open_journal();
         }
         Some("caldav") => app.open_caldav(),
         Some("reminder") => {
@@ -8466,7 +10184,7 @@ fn build_app(args: &Args) -> Result<App, String> {
         }
         Some(other) => {
             return Err(format!(
-                "unknown --dialog {other:?} (want new|detail|edit|repeat|absolute|weekno|byhour|caldav|reminder|calendar|sharing)"
+                "unknown --dialog {other:?} (want new|detail|edit|repeat|absolute|weekno|byhour|caldav|reminder|calendar|sharing|presence|tasks|journal)"
             ))
         }
         None => {}
@@ -8910,6 +10628,38 @@ fn main() {
                     form.grantee
                         .push_str(&s.chars().filter(|c| !c.is_control()).collect::<String>());
                 }
+                Some(Dialog::Presence(form)) => {
+                    let filtered: String = s.chars().filter(|c| !c.is_control()).collect();
+                    match form.field {
+                        0 => form.ooo_start.push_str(&filtered),
+                        1 => form.ooo_end.push_str(&filtered),
+                        2 => form.ooo_message.push_str(&filtered),
+                        3 => form.ooo_delegate.push_str(&filtered),
+                        4 => form.focus_label.push_str(&filtered),
+                        5 => form.focus_start.push_str(&filtered),
+                        _ => form.focus_end.push_str(&filtered),
+                    }
+                }
+                Some(Dialog::Tasks(form)) => {
+                    let filtered: String = s.chars().filter(|c| !c.is_control()).collect();
+                    if form.field == 0 {
+                        form.title.push_str(&filtered);
+                    } else {
+                        form.due.push_str(&filtered);
+                    }
+                }
+                Some(Dialog::Journal(form)) => {
+                    let filtered: String = s.chars().filter(|c| !c.is_control()).collect();
+                    match form.field {
+                        0 => {
+                            form.search.push_str(&filtered);
+                            form.page = 0;
+                            form.selected = 0;
+                        }
+                        1 => form.title.push_str(&filtered),
+                        _ => form.body.push_str(&filtered),
+                    }
+                }
                 Some(Dialog::Calendar(form)) => {
                     form.name
                         .push_str(&s.chars().filter(|c| !c.is_control()).collect::<String>());
@@ -8982,6 +10732,49 @@ fn main() {
                     Some(Dialog::Sharing(form)) => {
                         form.grantee.pop();
                     }
+                    Some(Dialog::Presence(form)) => match form.field {
+                        0 => {
+                            form.ooo_start.pop();
+                        }
+                        1 => {
+                            form.ooo_end.pop();
+                        }
+                        2 => {
+                            form.ooo_message.pop();
+                        }
+                        3 => {
+                            form.ooo_delegate.pop();
+                        }
+                        4 => {
+                            form.focus_label.pop();
+                        }
+                        5 => {
+                            form.focus_start.pop();
+                        }
+                        _ => {
+                            form.focus_end.pop();
+                        }
+                    },
+                    Some(Dialog::Tasks(form)) => {
+                        if form.field == 0 {
+                            form.title.pop();
+                        } else {
+                            form.due.pop();
+                        }
+                    }
+                    Some(Dialog::Journal(form)) => match form.field {
+                        0 => {
+                            form.search.pop();
+                            form.page = 0;
+                            form.selected = 0;
+                        }
+                        1 => {
+                            form.title.pop();
+                        }
+                        _ => {
+                            form.body.pop();
+                        }
+                    },
                     Some(Dialog::Calendar(form)) => {
                         form.name.pop();
                     }
@@ -9003,6 +10796,15 @@ fn main() {
                 Key::Tab => match &mut app.dialog {
                     Some(Dialog::New(form)) => {
                         form.field = (form.field + 1) % 9;
+                    }
+                    Some(Dialog::Presence(form)) => {
+                        form.field = (form.field + 1) % 7;
+                    }
+                    Some(Dialog::Tasks(form)) => {
+                        form.field = (form.field + 1) % 2;
+                    }
+                    Some(Dialog::Journal(form)) => {
+                        form.field = (form.field + 1) % 3;
                     }
                     Some(Dialog::CalDav(form)) => {
                         // Text fields only: server -> username
@@ -9036,6 +10838,12 @@ fn main() {
                             app.pending_focus = Some("sync-configure".into());
                             app.start_caldav_sync();
                         }
+                    } else if matches!(app.dialog, Some(Dialog::Tasks(_))) {
+                        app.tasks_add();
+                    } else if matches!(app.dialog, Some(Dialog::Journal(_))) {
+                        app.journal_add();
+                    } else if matches!(app.dialog, Some(Dialog::Presence(_))) {
+                        app.presence_add_ooo();
                     } else if app.dialog.is_some() {
                         app.close_dialog();
                     } else if let Some((_, _, Some(start))) = app.search_hits().into_iter().next() {

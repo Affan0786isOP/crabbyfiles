@@ -2794,6 +2794,8 @@ mod tests {
             authentication: None,
             autocrypt,
             autocrypt_gossip: gossip,
+            arc_headers: Vec::new(),
+            report_body: None,
         }
     }
 

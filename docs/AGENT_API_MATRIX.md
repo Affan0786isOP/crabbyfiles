@@ -279,7 +279,7 @@ registry set-equality test still names only the backup
 Six facade verbs joined the bus (Mail/Calendar Leap-25):
 `mail.autodiscovery_plan` (read, audited, sensitive;
 stateless HTTPS/domain-pinned candidate plan, SRV names
-listed not queried), `mail.parse_discovery_document`
+listed; live SRV lookup is GUI-only), `mail.parse_discovery_document`
 (read, audited, sensitive; supplied autoconfig/Autodiscover
 document parsed with bounded entity-safe XML, redirects
 named not followed), `calendar.list_shares` (details
@@ -293,3 +293,26 @@ VFREEBUSY busy spans only). P1 registry catalog pin
 Calendar facades remain registered exactly once in full;
 the registry set-equality test still names only other
 lanes' unwired verbs.
+
+## Update: mail contacts/delivery + calendar tasks/journal/presence (2026-12-19)
+
+Nineteen facade verbs joined the bus (Mail/Calendar
+Leap-26): `mail.search_contacts`, `mail.add_contact`,
+`mail.update_contact`, `mail.delete_contact` (control,
+delete always confirms, sensitive, vCard-snapshot undo),
+`mail.delivery_reports` and `mail.arc_assessment` (read,
+audited, sensitive; nothing resent, ARC structural only),
+`mail.carddav_status` (read, audited, sensitive; status
+only, no password/transport), `calendar.list_tasks`
+(read, audited, sensitive; descriptions details-gated),
+`calendar.add_task`, `calendar.complete_task`,
+`calendar.delete_task`, `calendar.add_journal_entry`,
+`calendar.publish_journal_entry`,
+`calendar.delete_journal_entry` (control, deletes always
+confirm, sensitive, ICS-snapshot undo), and
+`calendar.presence_set_location`,
+`calendar.presence_add_ooo`, `calendar.presence_remove_ooo`,
+`calendar.presence_add_focus`,
+`calendar.presence_remove_focus` (control, removes always
+confirm, sensitive; OOO is planning only). P1 registry
+catalog pin 303 -> 322 (measured: +7 Mail, +12 Calendar).

@@ -230,7 +230,7 @@ JMAP: `crates/crabby-mail/src/jmap.rs` is a bounded RFC 8620/8621 client plannin
   warnings but never selected. Best IMAP (993 implicit TLS
   preferred) and SMTP (587 STARTTLS preferred) fill the
   form; OAuth2-only results warn. RFC 6186 SRV names are
-  listed in the plan but not queried (no DNS resolver yet).
+  listed in the plan (queried live since Leap-26, below).
   Agent facade: `autodiscovery_plan` and
   `parse_discovery_document` are stateless, read-gated,
   audited, sensitive reads; live discovery stays GUI-only.
@@ -267,3 +267,72 @@ JMAP: `crates/crabby-mail/src/jmap.rs` is a bounded RFC 8620/8621 client plannin
   dialog notices remain English, consistent with existing
   partial-catalog practice. Live provider/desktop proof is
   owed in TESTING_BACKLOG.
+
+## Leap-26: SRV, contacts/CardDAV, delivery/ARC (2026-12-19)
+
+- **SRV autodiscovery** (`src/srv.rs`): when HTTPS
+  documents yield nothing usable, Find settings queries
+  `_imaps`/`_imap`/`_submissions`/`_submission`/`_pop3s`
+  SRV records through a pure-Rust bounded DNS wire client
+  using the nameservers in `/etc/resolv.conf` (named
+  refusal when none; no guessed public resolver). UDP
+  only, 3s timeout, max 32 answers, transaction/question
+  validation, compression-loop protection, TC truncation
+  refused by name (no silent TCP retry), NXDOMAIN = no
+  records. No DNSSEC validation: answers are
+  unauthenticated DNS, so hosts fill the form for user
+  confirmation. SRV delegation means hosts are not pinned
+  to the mail domain, but must be plausible hostnames;
+  `.` means not offered; `_pop3s` is recorded unsupported
+  (no POP3 client). Only the service name leaves the
+  machine - never the address local-part or a credential.
+- **Contacts** (persisted in the mailbox JSON as vCard
+  text): sidebar Contacts opens an opaque modal with
+  search, paging, editor (name/e-mail/phone/organization/
+  groups/favorite; extra addresses and unmodelled vCard
+  lines preserved), confirm-delete, Write (compose),
+  vCard export to Downloads, vCard/CSV import by typed
+  path (32 MiB cap, duplicate/invalid skipped and
+  counted), and history suggestions loaded as a draft
+  for review, never auto-added. Duplicate e-mail is
+  refused, never silently merged.
+- **CardDAV** (`src/carddav_sync.rs`): HTTPS only.
+  Discovery principal -> addressbook-home-set ->
+  collections; every href (discovered or listed) must
+  resolve to the configured origin or sync refuses by
+  name, so a hostile listing cannot redirect the
+  credential. Authenticated redirects are not followed.
+  The password is typed per sync, held only in dialog
+  state and the worker, and never persisted or logged;
+  config (server/username/collection/last sync/error/
+  sync state) persists without it. Sync is a full
+  addressbook-query listing into the existing three-way
+  planner: uploads use conditional PUT, downloads apply
+  locally, conflicts are reported and left untouched,
+  deletes happen only with the explicit allow-deletes
+  toggle, per-card failures warn and keep base state for
+  retry. Incremental sync-token/CTag use is not wired;
+  large-book cost is owed proof.
+- **Delivery center + ARC** (`src/delivery.rs`): MIME
+  import captures bounded `message/delivery-status` /
+  `message/disposition-notification` parts and ARC header
+  lines into the store (older stores default empty).
+  Sidebar Delivery lists reports newest-first, matched
+  against Sent recipients: delivered / delayed /
+  fix-or-remove / review-before-resend / unmatched
+  (possible forged or mismatched). Draft-to-failed needs
+  a confirming second click and only opens compose;
+  nothing auto-resends. MDN displayed is labeled display
+  evidence, not proof of reading. Reading-pane banners
+  summarize the report and the ARC chain structure
+  (valid/broken/unparseable, sealers named); signatures
+  are not cryptographically verified and a valid chain
+  is never presented as authentication.
+- **Agent facade**: `search_contacts`, `add_contact`,
+  `update_contact`, `delete_contact` (always confirms),
+  `delivery_reports`, `arc_assessment`, `carddav_status`
+  (status only - no password/transport in the facade).
+  All sensitive at the bus; audit details carry counts/
+  ids only, never addresses. Undo restores via vCard
+  snapshot. New chrome en/es/fr/de; detailed notices
+  English. Live proof owed in TESTING_BACKLOG.

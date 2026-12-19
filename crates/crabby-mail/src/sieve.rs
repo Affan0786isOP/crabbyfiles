@@ -3015,6 +3015,8 @@ mod tests {
             authentication: None,
             autocrypt: None,
             autocrypt_gossip: Vec::new(),
+            arc_headers: Vec::new(),
+            report_body: None,
         }
     }
 

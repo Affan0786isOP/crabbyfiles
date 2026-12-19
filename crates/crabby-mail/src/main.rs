@@ -13,7 +13,7 @@
 //! data, and composed mail is never shown as sent before the
 //! server accepts it. HTML-only mail shows as safe text.
 //!
-//!   crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de] [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules]
+//!   crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de] [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery]
 //!   crabby-mail --render out.png   (headless screenshot, demo data)
 //!   crabby-mail --once             (text summary, then exit)
 
@@ -1006,6 +1006,18 @@ struct App {
     rules: Option<RulesState>,
     /// Saved-search name armed for confirming delete.
     saved_search_delete_armed: Option<String>,
+    /// Leap-26 contacts dialog, when open.
+    contacts: Option<ContactsState>,
+    /// Leap-26 delivery center dialog, when open.
+    delivery: Option<DeliveryState>,
+    /// Background CardDAV sync result: updated store +
+    /// report (the password never comes back).
+    carddav_rx: Option<
+        Receiver<(
+            MailStore,
+            Result<crabby_mail::carddav_sync::CardDavSyncReport, String>,
+        )>,
+    >,
 }
 
 impl App {
@@ -1142,6 +1154,9 @@ impl App {
             discovery_rx: None,
             rules: None,
             saved_search_delete_armed: None,
+            contacts: None,
+            delivery: None,
+            carddav_rx: None,
         }
     }
 
@@ -1208,12 +1223,16 @@ impl App {
         }
         state.form.errors.clear();
         state.form.notice =
-            "Finding settings over HTTPS (autoconfig / Autodiscover). Your password is not sent."
+            "Finding settings (autoconfig / Autodiscover over HTTPS, then DNS SRV). Your password is not sent."
                 .into();
         let (tx, rx) = channel();
         self.discovery_rx = Some(rx);
         std::thread::spawn(move || {
-            let result = discover_account_settings(&email, &HttpsJmapTransport);
+            let result = discover_account_settings_with_srv(
+                &email,
+                &HttpsJmapTransport,
+                Some(&crabby_mail::srv::SystemSrvResolver::default()),
+            );
             let _ = tx.send(result);
         });
     }
@@ -4610,6 +4629,22 @@ fn handoff_btn_rect(app: &App, l: &Layout) -> Rect {
     Rect::new(keys.x(), keys.bottom() + 8.0, keys.width(), 40.0)
 }
 
+/// Leap-26 Contacts / Delivery doors, side by side below
+/// Scheduling replies.
+fn contacts_btn_rect(app: &App, l: &Layout) -> Rect {
+    let handoff = handoff_btn_rect(app, l);
+    Rect::new(
+        handoff.x(),
+        handoff.bottom() + 8.0,
+        (handoff.width() - 8.0) / 2.0,
+        40.0,
+    )
+}
+fn delivery_btn_rect(app: &App, l: &Layout) -> Rect {
+    let contacts = contacts_btn_rect(app, l);
+    Rect::new(contacts.right() + 8.0, contacts.y(), contacts.width(), 40.0)
+}
+
 fn attachment_rects(app: &App, l: &Layout) -> Vec<Rect> {
     let Some(msg) = app.selected_message() else {
         return Vec::new();
@@ -5116,6 +5151,12 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     if app.rules.is_some() {
         draw_rules_dialog(app, text, &mut p, w, h);
     }
+    if app.contacts.is_some() {
+        draw_contacts_dialog(app, text, &mut p, w, h);
+    }
+    if app.delivery.is_some() {
+        draw_delivery_dialog(app, text, &mut p, w, h);
+    }
     // Keyboard focus ring from the shared a11y wiring (only
     // visible for keyboard modality / always-visible setting).
     app.a11y.draw_focus_ring(&mut p, &suite::palette(t.kind));
@@ -5586,32 +5627,71 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         NAVY_MUTED,
     );
 
-    // Rules + store summary pinned to the bottom of the pane.
-    let info_y = l.sidebar.bottom() - 74.0;
+    // Leap-26: Contacts + Delivery doors.
+    for (btn, key, count) in [
+        (
+            contacts_btn_rect(app, l),
+            "contacts",
+            app.store.address_book.contacts.len(),
+        ),
+        (
+            delivery_btn_rect(app, l),
+            "delivery",
+            app.delivery_reports().len(),
+        ),
+    ] {
+        p.rounded_rect(
+            btn,
+            11.0,
+            if btn.contains(app.hover) {
+                Color::WHITE.with_alpha(30)
+            } else {
+                Color::WHITE.with_alpha(16)
+            },
+        );
+        p.border(btn, 11.0, 1.0, Color::WHITE.with_alpha(36));
+        text.draw_bold(
+            p,
+            &text.fit(app.t(key), 13.0, btn.width() - 44.0),
+            btn.x() + 14.0,
+            btn.center().y + 5.0,
+            13.0,
+            NAVY_TEXT,
+        );
+        text.draw_right(
+            p,
+            &format!("{count}"),
+            btn.right() - 12.0,
+            btn.center().y + 4.5,
+            11.5,
+            NAVY_MUTED,
+        );
+    }
+
+    // Rules + queue summary pinned to the bottom of the
+    // pane (one line since Leap-26 added the Contacts /
+    // Delivery row above it).
+    let info_y = l.sidebar.bottom() - 34.0;
     p.line(
         Point::new(l.sidebar.x() + 20.0, info_y),
         Point::new(l.sidebar.right() - 20.0, info_y),
         1.0,
         Color::WHITE.with_alpha(36),
     );
-    text.draw(
-        p,
-        &format!(
-            "{} rules active",
-            app.store.rules.iter().filter(|r| r.enabled).count()
-        ),
-        l.sidebar.x() + 24.0,
-        info_y + 24.0,
-        12.5,
-        NAVY_MUTED,
-    );
     let queue_label =
         QueueStatus::summarize(&app.store, &app.account_id, now_unix()).label(now_unix());
     text.draw(
         p,
-        &text.fit(&queue_label, 12.5, l.sidebar.width() - 48.0),
+        &text.fit(
+            &format!(
+                "{} rules active - {queue_label}",
+                app.store.rules.iter().filter(|r| r.enabled).count()
+            ),
+            12.5,
+            l.sidebar.width() - 48.0,
+        ),
         l.sidebar.x() + 24.0,
-        info_y + 44.0,
+        info_y + 22.0,
         12.5,
         NAVY_MUTED,
     );
@@ -6265,6 +6345,76 @@ fn draw_reading(app: &App, text: &Text, p: &mut Painter, l: &Layout, _now: i64) 
             &text.fit(&auth.summary_line(), 11.5, content_w - 24.0),
             note.x() + 12.0,
             ly + 2.0,
+            11.5,
+            t.text_muted,
+        );
+        body_top = note.bottom() + 14.0;
+    }
+
+    // Leap-26 delivery report + ARC banners. Report mail
+    // points at the Delivery center (matched follow-up
+    // plan); ARC is structural only, never authentication.
+    if msg.report_body.is_some() {
+        let sent = crabby_mail::delivery::sent_addresses(&app.store, &app.account_id);
+        let sent_refs: Vec<&str> = sent.iter().map(|s| s.as_str()).collect();
+        if let Some(report) = crabby_mail::delivery::assess_report(&msg, &sent_refs) {
+            let note = Rect::new(x, body_top - 4.0, content_w, 50.0);
+            p.rounded_rect(note, 8.0, t.control);
+            p.border(
+                note,
+                8.0,
+                1.0,
+                if report.hard_bounces > 0 {
+                    BRAND
+                } else {
+                    t.border
+                },
+            );
+            text.draw_bold(
+                p,
+                &text.fit(app.t("report_banner"), 12.5, content_w - 24.0),
+                note.x() + 12.0,
+                note.y() + 20.0,
+                12.5,
+                t.text,
+            );
+            text.draw(
+                p,
+                &text.fit(&report.summary, 11.5, content_w - 24.0),
+                note.x() + 12.0,
+                note.y() + 38.0,
+                11.5,
+                t.text_muted,
+            );
+            body_top = note.bottom() + 14.0;
+        }
+    }
+    if let Some(arc) = crabby_mail::delivery::assess_arc(&msg) {
+        let note = Rect::new(x, body_top - 4.0, content_w, 50.0);
+        p.rounded_rect(note, 8.0, t.control);
+        p.border(
+            note,
+            8.0,
+            1.0,
+            if arc.structurally_valid {
+                t.border
+            } else {
+                BRAND
+            },
+        );
+        text.draw_bold(
+            p,
+            &text.fit(app.t("arc_banner"), 12.5, content_w - 24.0),
+            note.x() + 12.0,
+            note.y() + 20.0,
+            12.5,
+            t.text,
+        );
+        text.draw(
+            p,
+            &text.fit(&arc.summary, 11.5, content_w - 24.0),
+            note.x() + 12.0,
+            note.y() + 38.0,
             11.5,
             t.text_muted,
         );
@@ -8159,6 +8309,1277 @@ fn draw_smart_panel(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     );
 }
 
+// ---------- Leap-26 contacts + CardDAV dialog ----------
+
+/// Contacts dialog state. The book itself lives in the
+/// store (persisted as vCards); this is editor/search/
+/// CardDAV form state. The CardDAV password is held only
+/// here, only until sync, and never persisted or logged.
+struct ContactsState {
+    search: String,
+    page: usize,
+    selected_id: Option<String>,
+    editing_id: Option<String>,
+    name: String,
+    email: String,
+    organization: String,
+    phone: String,
+    groups: String,
+    favorite: bool,
+    /// Focused field: 0 search, 1 name, 2 email, 3 org,
+    /// 4 phone, 5 groups, 6 import path, 7 CardDAV server,
+    /// 8 CardDAV username, 9 CardDAV password.
+    field: usize,
+    confirm_delete: bool,
+    allow_deletes: bool,
+    import_path: String,
+    carddav_server: String,
+    carddav_user: String,
+    carddav_password: String,
+    notice: String,
+    lines: Vec<String>,
+}
+
+impl ContactsState {
+    fn blank(store: &MailStore) -> ContactsState {
+        let (server, user) = store
+            .carddav
+            .as_ref()
+            .map(|c| (c.server_url.clone(), c.username.clone()))
+            .unwrap_or_default();
+        ContactsState {
+            search: String::new(),
+            page: 0,
+            selected_id: None,
+            editing_id: None,
+            name: String::new(),
+            email: String::new(),
+            organization: String::new(),
+            phone: String::new(),
+            groups: String::new(),
+            favorite: false,
+            field: 0,
+            confirm_delete: false,
+            allow_deletes: false,
+            import_path: String::new(),
+            carddav_server: server,
+            carddav_user: user,
+            carddav_password: String::new(),
+            notice: String::new(),
+            lines: Vec::new(),
+        }
+    }
+    fn field_mut(&mut self) -> &mut String {
+        match self.field {
+            0 => &mut self.search,
+            1 => &mut self.name,
+            2 => &mut self.email,
+            3 => &mut self.organization,
+            4 => &mut self.phone,
+            5 => &mut self.groups,
+            6 => &mut self.import_path,
+            7 => &mut self.carddav_server,
+            8 => &mut self.carddav_user,
+            _ => &mut self.carddav_password,
+        }
+    }
+    fn load(&mut self, contact: &Contact) {
+        self.selected_id = Some(contact.id.clone());
+        self.editing_id = Some(contact.id.clone());
+        self.name = contact.label();
+        self.email = contact
+            .preferred_email()
+            .map(|e| e.address.clone())
+            .unwrap_or_default();
+        self.organization = contact.organization.clone();
+        self.phone = contact
+            .phones
+            .first()
+            .map(|p| p.number.clone())
+            .unwrap_or_default();
+        self.groups = contact.groups.join(", ");
+        self.favorite = contact.favorite;
+        self.confirm_delete = false;
+        let extra = contact.emails.len().saturating_sub(1)
+            + contact.phones.len().saturating_sub(1)
+            + contact.extra_vcard_lines.len();
+        self.notice = if extra > 0 {
+            format!("Editing first e-mail/phone; {extra} extra field(s) are preserved.")
+        } else {
+            String::new()
+        };
+    }
+}
+
+/// Leap-26 delivery center dialog state.
+struct DeliveryState {
+    selected: usize,
+    page: usize,
+    confirm_draft: bool,
+    notice: String,
+}
+
+impl App {
+    fn open_contacts(&mut self) {
+        let mut state = ContactsState::blank(&self.store);
+        if let Some(contact) = self.store.address_book.search("").first().cloned() {
+            state.load(&contact);
+        }
+        let dupes = self.store.address_book.duplicate_candidates();
+        if !dupes.is_empty() {
+            state.lines = dupes
+                .iter()
+                .take(3)
+                .map(|(a, b, why)| format!("Possible duplicate: {a} / {b} ({why})"))
+                .collect();
+        }
+        self.contacts = Some(state);
+        self.delivery = None;
+    }
+
+    fn contacts_visible(&self) -> Vec<Contact> {
+        let query = self
+            .contacts
+            .as_ref()
+            .map(|s| s.search.clone())
+            .unwrap_or_default();
+        self.store
+            .address_book
+            .search(&query)
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
+    fn contacts_select(&mut self, index: usize) {
+        let visible = self.contacts_visible();
+        if let Some(contact) = visible.get(index).cloned() {
+            if let Some(state) = &mut self.contacts {
+                state.page = index / 7;
+                state.load(&contact);
+            }
+        }
+    }
+
+    fn contacts_new(&mut self) {
+        if let Some(state) = &mut self.contacts {
+            let (search, page, server, user) = (
+                state.search.clone(),
+                state.page,
+                state.carddav_server.clone(),
+                state.carddav_user.clone(),
+            );
+            *state = ContactsState::blank(&self.store);
+            state.search = search;
+            state.page = page;
+            state.carddav_server = server;
+            state.carddav_user = user;
+            state.field = 1;
+            state.notice = "New contact: name and e-mail, then save.".into();
+        }
+    }
+
+    fn contacts_save(&mut self) {
+        let Some(state) = &self.contacts else { return };
+        let (editing_id, name, email, org, phone, groups, favorite) = (
+            state.editing_id.clone(),
+            state.name.trim().to_string(),
+            state.email.trim().to_string(),
+            state.organization.trim().to_string(),
+            state.phone.trim().to_string(),
+            state.groups.clone(),
+            state.favorite,
+        );
+        if name.is_empty() && email.is_empty() {
+            if let Some(state) = &mut self.contacts {
+                state.notice = "Give the contact a name or an e-mail address.".into();
+            }
+            return;
+        }
+        let now = now_unix();
+        let mut contact = editing_id
+            .as_deref()
+            .and_then(|id| self.store.address_book.contact(id).cloned())
+            .unwrap_or_else(|| Contact::new("", &name));
+        contact.display_name = name.clone();
+        if email.is_empty() {
+            contact.emails.clear();
+        } else if let Some(first) = contact.emails.first_mut() {
+            first.address = email.clone();
+            first.preferred = true;
+        } else {
+            contact.emails.push(ContactEmail {
+                address: email.clone(),
+                kind: EmailKind::Home,
+                preferred: true,
+            });
+        }
+        contact.organization = org;
+        if phone.is_empty() {
+            contact.phones.clear();
+        } else if let Some(first) = contact.phones.first_mut() {
+            first.number = phone;
+        } else {
+            contact.phones.push(ContactPhone {
+                number: phone,
+                kind: EmailKind::Home,
+            });
+        }
+        contact.groups = groups
+            .split(',')
+            .map(|g| g.trim().to_string())
+            .filter(|g| !g.is_empty())
+            .collect();
+        contact.favorite = favorite;
+        let result = if editing_id.is_some() {
+            let id = contact.id.clone();
+            self.store.address_book.update(contact, now).map(|()| id)
+        } else {
+            self.store.address_book.add(contact, now)
+        };
+        match result {
+            Ok(id) => {
+                self.status = format!("Contact \"{name}\" saved");
+                self.save();
+                if let Some(saved) = self.store.address_book.contact(&id).cloned() {
+                    if let Some(state) = &mut self.contacts {
+                        state.load(&saved);
+                        state.notice = "Saved locally (vCard in the mailbox store).".into();
+                    }
+                }
+            }
+            Err(e) => {
+                if let Some(state) = &mut self.contacts {
+                    state.notice = format!("Not saved: {e}");
+                }
+            }
+        }
+    }
+
+    fn contacts_delete(&mut self) {
+        let Some(state) = &mut self.contacts else {
+            return;
+        };
+        if !state.confirm_delete {
+            state.confirm_delete = true;
+            state.notice =
+                "Delete this contact? Click Confirm delete. CardDAV deletes need the allow-deletes toggle at sync time.".into();
+            return;
+        }
+        let Some(id) = state.editing_id.clone() else {
+            state.notice = "Nothing to delete: this draft was never saved.".into();
+            state.confirm_delete = false;
+            return;
+        };
+        if self.store.address_book.remove(&id) {
+            self.status = "Contact deleted".into();
+            self.save();
+            let mut fresh = ContactsState::blank(&self.store);
+            if let Some(contact) = self.store.address_book.search("").first().cloned() {
+                fresh.load(&contact);
+            }
+            fresh.notice = "Contact deleted.".into();
+            self.contacts = Some(fresh);
+        }
+    }
+
+    fn contacts_write(&mut self) {
+        let Some(state) = &self.contacts else { return };
+        let email = state.email.trim().to_string();
+        let name = state.name.trim().to_string();
+        if email.is_empty() {
+            if let Some(state) = &mut self.contacts {
+                state.notice = "This contact has no e-mail address to write to.".into();
+            }
+            return;
+        }
+        self.contacts = None;
+        let mut draft = ComposeDraft::new(
+            &format!("draft-{}", now_unix()),
+            &self.account_id,
+            now_unix(),
+        );
+        draft.to = vec![if name.is_empty() {
+            email
+        } else {
+            format!("{name} <{email}>")
+        }];
+        draft.body = format!("\n\n{}", self.signature().apply(""));
+        self.open_compose(draft, 3);
+    }
+
+    fn contacts_export(&mut self) {
+        let text = write_vcards(&self.store.address_book.contacts);
+        match Self::write_attachment_file("crabby-contacts.vcf", text.as_bytes()) {
+            Ok(path) => {
+                if let Some(state) = &mut self.contacts {
+                    state.notice = format!(
+                        "Exported {} contact(s) to {}",
+                        self.store.address_book.contacts.len(),
+                        path.display()
+                    );
+                }
+            }
+            Err(e) => {
+                if let Some(state) = &mut self.contacts {
+                    state.notice = format!("Export failed: {e}");
+                }
+            }
+        }
+    }
+
+    fn contacts_import(&mut self) {
+        let Some(state) = &self.contacts else { return };
+        let path = state.import_path.trim().to_string();
+        if path.is_empty() {
+            if let Some(state) = &mut self.contacts {
+                state.notice = "Type a .vcf or .csv path to import.".into();
+            }
+            return;
+        }
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) if text.len() <= 32 * 1024 * 1024 => text,
+            Ok(_) => {
+                if let Some(state) = &mut self.contacts {
+                    state.notice = "Import file exceeds the 32 MiB cap.".into();
+                }
+                return;
+            }
+            Err(e) => {
+                if let Some(state) = &mut self.contacts {
+                    state.notice = format!("Cannot read {path}: {e}");
+                }
+                return;
+            }
+        };
+        let (contacts, report) = if path.to_ascii_lowercase().ends_with(".csv") {
+            parse_contacts_csv(&text)
+        } else {
+            parse_vcards(&text)
+        };
+        let now = now_unix();
+        let (mut added, mut skipped) = (0usize, 0usize);
+        for contact in contacts {
+            match self.store.address_book.add(contact, now) {
+                Ok(_) => added += 1,
+                Err(_) => skipped += 1,
+            }
+        }
+        self.save();
+        if let Some(state) = &mut self.contacts {
+            state.notice = format!(
+                "Imported {added} contact(s), skipped {skipped} (duplicate/invalid). {}",
+                report.warnings.join("; ")
+            );
+            state.page = 0;
+        }
+    }
+
+    fn contacts_suggest(&mut self) {
+        let own: Vec<&str> = self
+            .store
+            .accounts
+            .iter()
+            .map(|a| a.email.as_str())
+            .collect();
+        let suggestions = suggest_contacts(&self.store.address_book, &self.store.messages, &own);
+        if let Some(state) = &mut self.contacts {
+            if suggestions.is_empty() {
+                state.notice = "No suggestions: everyone you mail is already a contact.".into();
+                state.lines.clear();
+            } else {
+                state.lines = suggestions
+                    .iter()
+                    .take(4)
+                    .map(|s| {
+                        format!(
+                            "Suggest: {} <{}> ({} message(s)) - New contact, type it, save",
+                            s.name, s.email, s.message_count
+                        )
+                    })
+                    .collect();
+                if let Some(first) = suggestions.first() {
+                    state.name = first.name.clone();
+                    state.email = first.email.clone();
+                    state.editing_id = None;
+                    state.selected_id = None;
+                    state.notice =
+                        "First suggestion loaded as a draft; review and save to add it.".into();
+                }
+            }
+        }
+    }
+
+    /// CardDAV sync on a background thread (store + config
+    /// travel like the vacation worker; the password moves
+    /// into the worker and is dropped there).
+    fn contacts_carddav_sync(&mut self) {
+        if self.carddav_rx.is_some() {
+            return;
+        }
+        let Some(state) = &mut self.contacts else {
+            return;
+        };
+        let server = state.carddav_server.trim().to_string();
+        let user = state.carddav_user.trim().to_string();
+        let password = std::mem::take(&mut state.carddav_password);
+        let allow_deletes = state.allow_deletes;
+        if server.is_empty() || user.is_empty() || password.is_empty() {
+            state.notice =
+                "Enter the CardDAV server (https), username and password. The password is never stored.".into();
+            return;
+        }
+        let mut config = self.store.carddav.clone().unwrap_or_default();
+        if config.server_url != server || config.username != user {
+            // New server/account: discovered collection and
+            // base state belong to the old one.
+            config = crabby_mail::carddav_sync::CardDavConfig::default();
+        }
+        config.server_url = server;
+        config.username = user;
+        state.notice = "Syncing contacts over HTTPS (host-pinned)...".into();
+        let mut store = self.store.clone();
+        let (tx, rx) = channel();
+        self.carddav_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = crabby_mail::carddav_sync::sync_carddav(
+                &crabby_mail::carddav_sync::HttpsDavTransport,
+                &mut config,
+                &mut store.address_book,
+                &password,
+                allow_deletes,
+                now_unix(),
+            );
+            store.carddav = Some(config);
+            let _ = tx.send((store, result));
+        });
+    }
+
+    fn poll_carddav(&mut self) -> bool {
+        let Some(rx) = &self.carddav_rx else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok((store, result)) => {
+                self.carddav_rx = None;
+                self.store = store;
+                self.save();
+                if let Some(state) = &mut self.contacts {
+                    match result {
+                        Ok(report) => {
+                            state.notice = format!(
+                                "CardDAV {}: {} uploaded, {} downloaded, {} deleted remote, {} deleted local.",
+                                report.collection_name,
+                                report.uploaded,
+                                report.downloaded,
+                                report.deleted_remote,
+                                report.deleted_local
+                            );
+                            state.lines = report
+                                .conflicts
+                                .iter()
+                                .map(|c| format!("Conflict (not auto-resolved): {c}"))
+                                .chain(report.warnings.iter().cloned())
+                                .take(4)
+                                .collect();
+                        }
+                        Err(e) => state.notice = format!("CardDAV sync failed: {e}"),
+                    }
+                }
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.carddav_rx = None;
+                if let Some(state) = &mut self.contacts {
+                    state.notice = "CardDAV sync stopped unexpectedly.".into();
+                }
+                true
+            }
+        }
+    }
+
+    fn open_delivery(&mut self) {
+        self.delivery = Some(DeliveryState {
+            selected: 0,
+            page: 0,
+            confirm_draft: false,
+            notice: String::new(),
+        });
+        self.contacts = None;
+    }
+
+    fn delivery_reports(&self) -> Vec<crabby_mail::delivery::DeliveryReport> {
+        crabby_mail::delivery::delivery_reports(&self.store, &self.account_id)
+    }
+
+    fn delivery_open_message(&mut self) {
+        let reports = self.delivery_reports();
+        let Some(state) = &self.delivery else { return };
+        let Some(report) = reports.get(state.selected) else {
+            return;
+        };
+        if let Some(message) = self.store.message(&report.message_id).cloned() {
+            self.folder_id = message.folder_id.clone();
+            self.selected = Some(message.id.clone());
+            self.delivery = None;
+            self.status = "Opened the report message".into();
+        }
+    }
+
+    fn delivery_draft(&mut self) {
+        let reports = self.delivery_reports();
+        let Some(state) = &mut self.delivery else {
+            return;
+        };
+        let Some(report) = reports.get(state.selected).cloned() else {
+            state.notice = "No report selected.".into();
+            return;
+        };
+        let Some(address) = report.failed_addresses.first().cloned() else {
+            state.notice =
+                "No failed address to draft to (delivered, delayed, or unmatched report).".into();
+            return;
+        };
+        if !state.confirm_draft {
+            state.confirm_draft = true;
+            state.notice = format!(
+                "Draft a new message to {address}? Nothing is resent automatically; click again to open the draft."
+            );
+            return;
+        }
+        self.delivery = None;
+        let mut draft = ComposeDraft::new(
+            &format!("draft-{}", now_unix()),
+            &self.account_id,
+            now_unix(),
+        );
+        draft.to = vec![address];
+        draft.subject = "Following up".into();
+        draft.body = format!(
+            "Hi,\n\nMy earlier message could not be delivered to this address, so I am writing again.\n\n{}",
+            self.signature().apply("")
+        );
+        self.open_compose(draft, 4);
+    }
+
+    /// Screenshot-only contacts seed (Leap-26).
+    fn seed_demo_contacts(&mut self) {
+        let now = now_unix();
+        for (id, name, email, org, groups, favorite) in [
+            (
+                "c-maya",
+                "Maya Chen",
+                "maya@example.com",
+                "Crabby",
+                "Team",
+                true,
+            ),
+            (
+                "c-alex",
+                "Alex Rivera",
+                "alex@example.com",
+                "",
+                "Team",
+                false,
+            ),
+            (
+                "c-priya",
+                "Priya Nair",
+                "priya@example.com",
+                "Example Health",
+                "Family",
+                false,
+            ),
+            ("c-jonas", "Jonas Weber", "jonas@example.com", "", "", false),
+            (
+                "c-sam",
+                "Sam Okafor",
+                "sam@example.com",
+                "Crabby",
+                "Team",
+                false,
+            ),
+            (
+                "c-lena",
+                "Lena Fischer",
+                "lena@example.com",
+                "",
+                "Family",
+                true,
+            ),
+            (
+                "c-omar",
+                "Omar Haddad",
+                "omar@example.com",
+                "Example Labs",
+                "",
+                false,
+            ),
+        ] {
+            let mut contact = Contact::new(id, name);
+            contact.emails.push(ContactEmail {
+                address: email.into(),
+                kind: EmailKind::Work,
+                preferred: true,
+            });
+            contact.organization = org.into();
+            contact.groups = groups
+                .split(',')
+                .map(|g| g.trim().to_string())
+                .filter(|g| !g.is_empty())
+                .collect();
+            contact.favorite = favorite;
+            let _ = self.store.address_book.add(contact, now);
+        }
+        self.open_contacts();
+        if let Some(state) = &mut self.contacts {
+            state.carddav_server = "https://dav.example.com".into();
+            state.carddav_user = "demo@crabby.local".into();
+            state.notice = "Demo contacts (screenshot demo, nothing is contacted).".into();
+        }
+        self.status = "Contacts (screenshot demo)".into();
+    }
+
+    /// Screenshot-only delivery seed (Leap-26): a sent
+    /// message, its DSN bounce, an MDN, and ARC headers.
+    fn seed_demo_delivery(&mut self) {
+        let account_id = self.account_id.clone();
+        let inbox = self
+            .store
+            .system_folder(&account_id, FolderKind::Inbox)
+            .map(|f| f.id.clone())
+            .unwrap_or_default();
+        let sent = self
+            .store
+            .system_folder(&account_id, FolderKind::Sent)
+            .map(|f| f.id.clone())
+            .unwrap_or_default();
+        let now = now_unix();
+        let mut outgoing = demo_seed_message(
+            &account_id,
+            &sent,
+            "demo@crabby.local",
+            "gone@example.com",
+            "Quarterly update",
+            now - 7200,
+        );
+        outgoing.id = "demo-sent-gone".into();
+        self.store.add_message(outgoing);
+        let mut dsn = demo_seed_message(
+            &account_id,
+            &inbox,
+            "mailer-daemon@example.com",
+            "demo@crabby.local",
+            "Delivery failure: Quarterly update",
+            now - 3600,
+        );
+        dsn.id = "demo-dsn".into();
+        dsn.report_body = Some(
+            "Reporting-MTA: dns; mx.example.com\n\nFinal-Recipient: rfc822; gone@example.com\nAction: failed\nStatus: 5.1.1\nDiagnostic-Code: smtp; 550 user unknown\n\nFinal-Recipient: rfc822; stranger@example.com\nAction: failed\nStatus: 5.0.0\n"
+                .into(),
+        );
+        dsn.arc_headers = vec![
+            "ARC-Authentication-Results: i=1; mx.example.com; dmarc=pass header.from=example.com"
+                .into(),
+            "ARC-Message-Signature: i=1; a=rsa-sha256; d=example.com; s=arc; bh=abc; b=def".into(),
+            "ARC-Seal: i=1; a=rsa-sha256; d=example.com; s=arc; cv=none; b=ghi".into(),
+        ];
+        self.store.add_message(dsn);
+        let mut mdn = demo_seed_message(
+            &account_id,
+            &inbox,
+            "maya@example.com",
+            "demo@crabby.local",
+            "Read: suite design review",
+            now - 1800,
+        );
+        mdn.id = "demo-mdn".into();
+        mdn.report_body = Some(
+            "Reporting-UA: mail.example.com\nFinal-Recipient: rfc822; maya@example.com\nOriginal-Message-ID: <suite-review-1@example.com>\nDisposition: manual-action/MDN-sent-manually; displayed\n"
+                .into(),
+        );
+        self.store.add_message(mdn);
+        for (id, from, subject, offset, body) in [
+            (
+                "demo-dsn-delayed",
+                "mailer-daemon@example.com",
+                "Delivery delayed: Release notes",
+                5400,
+                "Reporting-MTA: dns; mx.example.com\n\nFinal-Recipient: rfc822; gone@example.com\nAction: delayed\nStatus: 4.2.0\n",
+            ),
+            (
+                "demo-dsn-ok",
+                "mailer-daemon@example.com",
+                "Delivered: Welcome pack",
+                9000,
+                "Reporting-MTA: dns; mx.example.com\n\nFinal-Recipient: rfc822; gone@example.com\nAction: delivered\nStatus: 2.0.0\n",
+            ),
+            (
+                "demo-mdn-2",
+                "alex@example.com",
+                "Read: Budget draft",
+                12600,
+                "Reporting-UA: mail.example.com\nFinal-Recipient: rfc822; alex@example.com\nDisposition: automatic-action/MDN-sent-automatically; displayed\n",
+            ),
+        ] {
+            let mut report = demo_seed_message(
+                &account_id,
+                &inbox,
+                from,
+                "demo@crabby.local",
+                subject,
+                now - offset,
+            );
+            report.id = id.into();
+            report.report_body = Some(body.into());
+            self.store.add_message(report);
+        }
+        self.open_delivery();
+        self.status = "Delivery reports (screenshot demo, nothing is contacted)".into();
+    }
+}
+
+fn demo_seed_message(
+    account_id: &str,
+    folder_id: &str,
+    from: &str,
+    to: &str,
+    subject: &str,
+    date_unix: i64,
+) -> Message {
+    Message {
+        id: String::new(),
+        account_id: account_id.to_string(),
+        folder_id: folder_id.to_string(),
+        message_id_header: None,
+        in_reply_to: None,
+        references: Vec::new(),
+        from: Address::new(None, from),
+        to: vec![Address::new(None, to)],
+        cc: Vec::new(),
+        bcc: Vec::new(),
+        subject: subject.to_string(),
+        date_unix,
+        body_text: String::new(),
+        body_html: None,
+        flags: Flags::default(),
+        attachments: Vec::new(),
+        labels: Vec::new(),
+        modseq: None,
+        list_unsubscribe: None,
+        list_unsubscribe_post: false,
+        list_id: None,
+        auto_submitted: None,
+        authentication: None,
+        autocrypt: None,
+        autocrypt_gossip: Vec::new(),
+        arc_headers: Vec::new(),
+        report_body: None,
+    }
+}
+
+fn contacts_card(w: f32, h: f32) -> Rect {
+    let cw = 920.0f32.min(w - 48.0);
+    let ch = 700.0f32.min(h - 48.0);
+    Rect::new((w - cw) / 2.0, (h - ch) / 2.0, cw, ch)
+}
+
+/// (rows, fields [search,name,email,org,phone,groups,
+/// import,server,user,password], toggles [favorite,
+/// allow-deletes], footer [new,suggest,import,export,
+/// delete,write,sync,save,close])
+fn contacts_rects(card: Rect, visible: usize) -> (Vec<Rect>, [Rect; 10], [Rect; 2], [Rect; 9]) {
+    let x = card.x() + 28.0;
+    let width = card.width() - 56.0;
+    let list_w = 300.0;
+    let rows = (0..visible.min(7))
+        .map(|i| Rect::new(x, card.y() + 138.0 + i as f32 * 42.0, list_w, 36.0))
+        .collect();
+    let ex = x + list_w + 20.0;
+    let ew = width - list_w - 20.0;
+    let half = (ew - 12.0) / 2.0;
+    let fields = [
+        Rect::new(x, card.y() + 96.0, list_w, 38.0),
+        Rect::new(ex, card.y() + 96.0, ew, 38.0),
+        Rect::new(ex, card.y() + 152.0, ew, 38.0),
+        Rect::new(ex, card.y() + 208.0, half, 38.0),
+        Rect::new(ex + half + 12.0, card.y() + 208.0, half, 38.0),
+        Rect::new(ex, card.y() + 264.0, ew, 38.0),
+        Rect::new(x, card.y() + 456.0, list_w, 38.0),
+        Rect::new(ex, card.y() + 372.0, ew, 38.0),
+        Rect::new(ex, card.y() + 428.0, half, 38.0),
+        Rect::new(ex + half + 12.0, card.y() + 428.0, half, 38.0),
+    ];
+    let toggles = [
+        Rect::new(ex, card.y() + 316.0, half, 36.0),
+        Rect::new(ex + half + 12.0, card.y() + 316.0, half, 36.0),
+    ];
+    let bw = (width - 8.0 * 8.0) / 9.0;
+    let footer = std::array::from_fn(|i| {
+        Rect::new(x + i as f32 * (bw + 8.0), card.bottom() - 62.0, bw, 38.0)
+    });
+    (rows, fields, toggles, footer)
+}
+
+fn contacts_page_rects(card: Rect) -> [Rect; 2] {
+    let x = card.x() + 28.0;
+    [
+        Rect::new(x, card.y() + 502.0, 144.0, 34.0),
+        Rect::new(x + 156.0, card.y() + 502.0, 144.0, 34.0),
+    ]
+}
+
+fn draw_contacts_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let t = &app.theme;
+    let Some(state) = &app.contacts else { return };
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let card = contacts_card(w, h);
+    p.shadow(
+        card,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    p.rounded_rect(card, 16.0, t.dialog_surface());
+    p.border(card, 16.0, 1.0, t.border);
+    crab_mark(p, card.x() + 36.0, card.y() + 36.0, 11.0);
+    text.draw_bold(
+        p,
+        app.t("contacts_title"),
+        card.x() + 58.0,
+        card.y() + 42.0,
+        18.0,
+        t.text,
+    );
+    text.draw(
+        p,
+        &text.fit(app.t("contacts_hint"), 12.5, card.width() - 56.0),
+        card.x() + 28.0,
+        card.y() + 68.0,
+        12.5,
+        t.text_muted,
+    );
+    text.draw_right(
+        p,
+        &format!("{} contact(s)", app.store.address_book.contacts.len()),
+        card.right() - 28.0,
+        card.y() + 42.0,
+        12.5,
+        t.text_muted,
+    );
+    let visible = app.contacts_visible();
+    let (rows, fields, toggles, footer) = contacts_rects(card, visible.len());
+    if visible.is_empty() {
+        text.draw(
+            p,
+            "No contacts match. New contact, import a .vcf, or sync CardDAV.",
+            card.x() + 28.0,
+            card.y() + 164.0,
+            13.0,
+            t.text_muted,
+        );
+    }
+    for (slot, row) in rows.iter().enumerate() {
+        let i = state.page * 7 + slot;
+        let Some(contact) = visible.get(i) else { break };
+        let selected = state.selected_id.as_deref() == Some(contact.id.as_str());
+        p.rounded_rect(
+            *row,
+            10.0,
+            if selected { t.control } else { t.dialog_card() },
+        );
+        p.border(
+            *row,
+            10.0,
+            if selected { 1.6 } else { 1.0 },
+            if selected { BRAND } else { t.border },
+        );
+        text.draw_bold(
+            p,
+            &text.fit(&contact.label(), 13.5, row.width() - 70.0),
+            row.x() + 14.0,
+            row.y() + 17.0,
+            13.5,
+            t.text,
+        );
+        text.draw(
+            p,
+            &text.fit(
+                contact
+                    .preferred_email()
+                    .map(|e| e.address.as_str())
+                    .unwrap_or("no e-mail"),
+                11.5,
+                row.width() - 28.0,
+            ),
+            row.x() + 14.0,
+            row.y() + 32.0,
+            11.5,
+            t.text_muted,
+        );
+        if contact.favorite {
+            text.draw_right(p, "Fav", row.right() - 14.0, row.y() + 17.0, 12.0, BRAND);
+        }
+    }
+    let page_rects = contacts_page_rects(card);
+    let pages = visible.len().div_ceil(7).max(1);
+    button(
+        text,
+        p,
+        page_rects[0],
+        &format!("Previous ({}/{pages})", state.page + 1),
+        suite::Btn::Normal,
+        app.hover,
+        app.theme.kind,
+    );
+    button(
+        text,
+        p,
+        page_rects[1],
+        "Next page",
+        suite::Btn::Normal,
+        app.hover,
+        app.theme.kind,
+    );
+    let labels = [
+        "Search contacts",
+        "Name",
+        "E-mail",
+        "Organization",
+        "Phone",
+        "Groups (comma separated)",
+        "Import .vcf/.csv path",
+        "CardDAV server (https)",
+        "CardDAV username",
+        "CardDAV password (never stored)",
+    ];
+    let values: Vec<String> = vec![
+        state.search.clone(),
+        state.name.clone(),
+        state.email.clone(),
+        state.organization.clone(),
+        state.phone.clone(),
+        state.groups.clone(),
+        state.import_path.clone(),
+        state.carddav_server.clone(),
+        state.carddav_user.clone(),
+        "*".repeat(state.carddav_password.chars().count().min(24)),
+    ];
+    for (i, r) in fields.iter().enumerate() {
+        text.draw(p, labels[i], r.x() + 2.0, r.y() - 8.0, 12.0, t.text_muted);
+        p.rounded_rect(*r, 10.0, t.dialog_card());
+        p.border(
+            *r,
+            10.0,
+            if state.field == i { 1.6 } else { 1.0 },
+            if state.field == i { BRAND } else { t.border },
+        );
+        let shown = if values[i].is_empty() {
+            labels[i].to_string()
+        } else {
+            text.fit(&values[i], 13.5, r.width() - 28.0)
+        };
+        text.draw(
+            p,
+            &shown,
+            r.x() + 14.0,
+            r.center().y + 5.0,
+            13.5,
+            if values[i].is_empty() {
+                t.text_faint
+            } else {
+                t.text
+            },
+        );
+    }
+    let toggle_labels = [
+        if state.favorite {
+            "Favorite: On".to_string()
+        } else {
+            "Favorite: Off".to_string()
+        },
+        if state.allow_deletes {
+            "CardDAV deletes: Allowed".to_string()
+        } else {
+            "CardDAV deletes: Off".to_string()
+        },
+    ];
+    for (r, label) in toggles.iter().zip(toggle_labels.iter()) {
+        button(
+            text,
+            p,
+            *r,
+            &text.fit(label, 12.5, r.width() - 16.0),
+            suite::Btn::Normal,
+            app.hover,
+            app.theme.kind,
+        );
+    }
+    let mut ly = card.bottom() - 158.0;
+    if !state.notice.is_empty() {
+        for line in text
+            .wrap(&state.notice, 12.5, card.width() - 56.0)
+            .iter()
+            .take(2)
+        {
+            text.draw(p, line, card.x() + 28.0, ly, 12.5, t.text_muted);
+            ly += 18.0;
+        }
+    }
+    for line in state.lines.iter().take(4) {
+        text.draw(
+            p,
+            &text.fit(line, 12.5, card.width() - 56.0),
+            card.x() + 28.0,
+            ly,
+            12.5,
+            t.text,
+        );
+        ly += 18.0;
+    }
+    let footer_labels = [
+        app.t("contacts_new").to_string(),
+        app.t("contacts_suggest").to_string(),
+        app.t("contacts_import").to_string(),
+        app.t("contacts_export").to_string(),
+        if state.confirm_delete {
+            app.t("rules_confirm_delete").to_string()
+        } else {
+            app.t("contacts_delete").to_string()
+        },
+        app.t("contacts_write").to_string(),
+        app.t("carddav_sync").to_string(),
+        app.t("contacts_save").to_string(),
+        app.t("close").to_string(),
+    ];
+    for (i, r) in footer.iter().enumerate() {
+        button(
+            text,
+            p,
+            *r,
+            &text.fit(&footer_labels[i], 12.0, r.width() - 8.0),
+            if i == 7 {
+                suite::Btn::Accent
+            } else {
+                suite::Btn::Normal
+            },
+            app.hover,
+            app.theme.kind,
+        );
+    }
+}
+
+fn delivery_card(w: f32, h: f32) -> Rect {
+    let cw = 920.0f32.min(w - 48.0);
+    let ch = 660.0f32.min(h - 48.0);
+    Rect::new((w - cw) / 2.0, (h - ch) / 2.0, cw, ch)
+}
+
+/// (rows, page [prev,next], footer [open, draft, close])
+fn delivery_rects(card: Rect, visible: usize) -> (Vec<Rect>, [Rect; 2], [Rect; 3]) {
+    let x = card.x() + 28.0;
+    let width = card.width() - 56.0;
+    let rows = (0..visible.min(7))
+        .map(|i| Rect::new(x, card.y() + 96.0 + i as f32 * 48.0, width, 42.0))
+        .collect();
+    let page = [
+        Rect::new(x, card.y() + 442.0, 144.0, 34.0),
+        Rect::new(x + 156.0, card.y() + 442.0, 144.0, 34.0),
+    ];
+    let bw = (width - 2.0 * 10.0) / 3.0;
+    let footer = std::array::from_fn(|i| {
+        Rect::new(x + i as f32 * (bw + 10.0), card.bottom() - 62.0, bw, 38.0)
+    });
+    (rows, page, footer)
+}
+
+fn draw_delivery_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let t = &app.theme;
+    let Some(state) = &app.delivery else { return };
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let card = delivery_card(w, h);
+    p.shadow(
+        card,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    p.rounded_rect(card, 16.0, t.dialog_surface());
+    p.border(card, 16.0, 1.0, t.border);
+    crab_mark(p, card.x() + 36.0, card.y() + 36.0, 11.0);
+    text.draw_bold(
+        p,
+        app.t("delivery_title"),
+        card.x() + 58.0,
+        card.y() + 42.0,
+        18.0,
+        t.text,
+    );
+    text.draw(
+        p,
+        &text.fit(app.t("delivery_hint"), 12.5, card.width() - 56.0),
+        card.x() + 28.0,
+        card.y() + 68.0,
+        12.5,
+        t.text_muted,
+    );
+    let reports = app.delivery_reports();
+    text.draw_right(
+        p,
+        &format!("{} report(s)", reports.len()),
+        card.right() - 28.0,
+        card.y() + 42.0,
+        12.5,
+        t.text_muted,
+    );
+    let (rows, page_rects, footer) = delivery_rects(card, reports.len());
+    if reports.is_empty() {
+        text.draw(
+            p,
+            "No delivery or receipt reports on this account yet.",
+            card.x() + 28.0,
+            card.y() + 120.0,
+            13.0,
+            t.text_muted,
+        );
+    }
+    for (slot, row) in rows.iter().enumerate() {
+        let i = state.page * 7 + slot;
+        let Some(report) = reports.get(i) else { break };
+        let selected = i == state.selected;
+        p.rounded_rect(
+            *row,
+            10.0,
+            if selected { t.control } else { t.dialog_card() },
+        );
+        p.border(
+            *row,
+            10.0,
+            if selected { 1.6 } else { 1.0 },
+            if selected { BRAND } else { t.border },
+        );
+        let kind = match report.kind {
+            crabby_mail::delivery::ReportKind::DeliveryStatus => "Delivery",
+            crabby_mail::delivery::ReportKind::Disposition => "Receipt",
+        };
+        text.draw_bold(
+            p,
+            &text.fit(
+                &format!("{kind}: {}", report.subject),
+                13.5,
+                row.width() - 220.0,
+            ),
+            row.x() + 14.0,
+            row.y() + 18.0,
+            13.5,
+            t.text,
+        );
+        text.draw(
+            p,
+            &text.fit(
+                &format!("{} - {}", report.from, report.summary),
+                11.5,
+                row.width() - 28.0,
+            ),
+            row.x() + 14.0,
+            row.y() + 34.0,
+            11.5,
+            t.text_muted,
+        );
+        if report.hard_bounces > 0 {
+            text.draw_right(
+                p,
+                &format!("{} failed", report.hard_bounces),
+                row.right() - 14.0,
+                row.y() + 18.0,
+                12.0,
+                BRAND,
+            );
+        }
+        if report.unmatched > 0 {
+            text.draw_right(
+                p,
+                &format!("{} unmatched", report.unmatched),
+                row.right() - 14.0,
+                row.y() + 34.0,
+                12.0,
+                t.text_faint,
+            );
+        }
+    }
+    let pages = reports.len().div_ceil(7).max(1);
+    button(
+        text,
+        p,
+        page_rects[0],
+        &format!("Previous ({}/{pages})", state.page + 1),
+        suite::Btn::Normal,
+        app.hover,
+        app.theme.kind,
+    );
+    button(
+        text,
+        p,
+        page_rects[1],
+        "Next page",
+        suite::Btn::Normal,
+        app.hover,
+        app.theme.kind,
+    );
+    // Selected report detail lines.
+    let mut ly = card.y() + 492.0;
+    if let Some(report) = reports.get(state.selected) {
+        for line in report.lines.iter().take(4) {
+            text.draw(
+                p,
+                &text.fit(line, 12.5, card.width() - 56.0),
+                card.x() + 28.0,
+                ly,
+                12.5,
+                t.text,
+            );
+            ly += 18.0;
+        }
+    }
+    if !state.notice.is_empty() {
+        for line in text
+            .wrap(&state.notice, 12.5, card.width() - 56.0)
+            .iter()
+            .take(2)
+        {
+            text.draw(p, line, card.x() + 28.0, ly, 12.5, t.text_muted);
+            ly += 18.0;
+        }
+    }
+    let footer_labels = [
+        app.t("delivery_open").to_string(),
+        if state.confirm_draft {
+            "Confirm draft?".to_string()
+        } else {
+            app.t("delivery_draft").to_string()
+        },
+        app.t("close").to_string(),
+    ];
+    for (i, r) in footer.iter().enumerate() {
+        button(
+            text,
+            p,
+            *r,
+            &text.fit(&footer_labels[i], 12.5, r.width() - 10.0),
+            if i == 1 {
+                suite::Btn::Accent
+            } else {
+                suite::Btn::Normal
+            },
+            app.hover,
+            app.theme.kind,
+        );
+    }
+}
+
 // ---------- Leap-25 rules manager dialog ----------
 
 fn rules_card(w: f32, h: f32) -> Rect {
@@ -9696,6 +11117,73 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
         );
         return hits;
     }
+    if app.contacts.is_some() {
+        let card = contacts_card(w, h);
+        let visible = app.contacts_visible();
+        let (rows, fields, toggles, footer) = contacts_rects(card, visible.len());
+        let page = app.contacts.as_ref().map(|state| state.page).unwrap_or(0);
+        for (slot, r) in rows.iter().enumerate() {
+            if let Some(contact) = visible.get(page * 7 + slot) {
+                hits.push_semantic(
+                    *r,
+                    format!("contact-{}", contact.id),
+                    HitMeta::button(format!("Contact {}", contact.label()))
+                        .role(Role::ListItem)
+                        .group("contacts"),
+                );
+            }
+        }
+        for (i, r) in fields.iter().enumerate() {
+            hits.push_semantic(
+                *r,
+                format!("contacts-field-{i}"),
+                HitMeta::button(format!("Contacts field {}", i + 1)).role(Role::TextField),
+            );
+        }
+        for (i, r) in toggles.iter().enumerate() {
+            btn(
+                &mut hits,
+                *r,
+                format!("contacts-toggle-{i}"),
+                "Contacts toggle".into(),
+            );
+        }
+        for (i, r) in footer.iter().enumerate() {
+            btn(
+                &mut hits,
+                *r,
+                format!("contacts-btn-{i}"),
+                format!("Contacts action {}", i + 1),
+            );
+        }
+        return hits;
+    }
+    if app.delivery.is_some() {
+        let card = delivery_card(w, h);
+        let reports = app.delivery_reports();
+        let (rows, _page, footer) = delivery_rects(card, reports.len());
+        let page = app.delivery.as_ref().map(|state| state.page).unwrap_or(0);
+        for (slot, r) in rows.iter().enumerate() {
+            if let Some(report) = reports.get(page * 7 + slot) {
+                hits.push_semantic(
+                    *r,
+                    format!("report-{}", report.message_id),
+                    HitMeta::button(format!("Report {}: {}", report.subject, report.summary))
+                        .role(Role::ListItem)
+                        .group("delivery"),
+                );
+            }
+        }
+        for (i, r) in footer.iter().enumerate() {
+            btn(
+                &mut hits,
+                *r,
+                format!("delivery-btn-{i}"),
+                format!("Delivery action {}", i + 1),
+            );
+        }
+        return hits;
+    }
     if app.smart_open {
         let card = smart_card(w, h);
         for (search, r) in all_saved_searches(app)
@@ -9887,6 +11375,18 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
         "handoff".into(),
         "Scheduling replies".into(),
     );
+    btn(
+        &mut hits,
+        contacts_btn_rect(app, &l),
+        "contacts".into(),
+        app.t("contacts").into(),
+    );
+    btn(
+        &mut hits,
+        delivery_btn_rect(app, &l),
+        "delivery".into(),
+        app.t("delivery").into(),
+    );
     if let Some(card) = rules_card_rect(app, &l) {
         for (i, rule) in app.store.rules.iter().enumerate() {
             let row = Rect::new(
@@ -10047,6 +11547,110 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     let pt = Point::new(x, y);
     let l = layout(w, h);
 
+    if app.contacts.is_some() {
+        let card = contacts_card(w, h);
+        let visible = app.contacts_visible();
+        let (rows, fields, toggles, footer) = contacts_rects(card, visible.len());
+        let page = app.contacts.as_ref().map(|state| state.page).unwrap_or(0);
+        for (slot, r) in rows.iter().enumerate() {
+            if r.contains(pt) {
+                app.contacts_select(page * 7 + slot);
+                return;
+            }
+        }
+        let page_rects = contacts_page_rects(card);
+        for (i, r) in page_rects.iter().enumerate() {
+            if r.contains(pt) {
+                let pages = visible.len().div_ceil(7).max(1);
+                if let Some(state) = &mut app.contacts {
+                    let next = (state.page as i32 + if i == 0 { -1 } else { 1 })
+                        .clamp(0, pages as i32 - 1);
+                    state.page = next as usize;
+                }
+                return;
+            }
+        }
+        for (i, r) in fields.iter().enumerate() {
+            if r.contains(pt) {
+                if let Some(state) = &mut app.contacts {
+                    state.field = i;
+                }
+                return;
+            }
+        }
+        for (i, r) in toggles.iter().enumerate() {
+            if r.contains(pt) {
+                if let Some(state) = &mut app.contacts {
+                    if i == 0 {
+                        state.favorite = !state.favorite;
+                    } else {
+                        state.allow_deletes = !state.allow_deletes;
+                        state.notice = if state.allow_deletes {
+                            "CardDAV deletes allowed for the next sync (both directions).".into()
+                        } else {
+                            "CardDAV deletes off: sync only adds and updates.".into()
+                        };
+                    }
+                }
+                return;
+            }
+        }
+        for (i, r) in footer.iter().enumerate() {
+            if r.contains(pt) {
+                match i {
+                    0 => app.contacts_new(),
+                    1 => app.contacts_suggest(),
+                    2 => app.contacts_import(),
+                    3 => app.contacts_export(),
+                    4 => app.contacts_delete(),
+                    5 => app.contacts_write(),
+                    6 => app.contacts_carddav_sync(),
+                    7 => app.contacts_save(),
+                    _ => app.contacts = None,
+                }
+                return;
+            }
+        }
+        return;
+    }
+    if app.delivery.is_some() {
+        let card = delivery_card(w, h);
+        let reports = app.delivery_reports();
+        let (rows, page_rects, footer) = delivery_rects(card, reports.len());
+        let page = app.delivery.as_ref().map(|state| state.page).unwrap_or(0);
+        for (slot, r) in rows.iter().enumerate() {
+            if r.contains(pt) {
+                if let Some(state) = &mut app.delivery {
+                    state.selected = page * 7 + slot;
+                    state.confirm_draft = false;
+                    state.notice.clear();
+                }
+                return;
+            }
+        }
+        for (i, r) in page_rects.iter().enumerate() {
+            if r.contains(pt) {
+                let pages = reports.len().div_ceil(7).max(1);
+                if let Some(state) = &mut app.delivery {
+                    let next = (state.page as i32 + if i == 0 { -1 } else { 1 })
+                        .clamp(0, pages as i32 - 1);
+                    state.page = next as usize;
+                }
+                return;
+            }
+        }
+        for (i, r) in footer.iter().enumerate() {
+            if r.contains(pt) {
+                match i {
+                    0 => app.delivery_open_message(),
+                    1 => app.delivery_draft(),
+                    _ => app.delivery = None,
+                }
+                return;
+            }
+        }
+        return;
+    }
     if app.rules.is_some() {
         let card = rules_card(w, h);
         let (rows, cycles, fields, footer) = rules_rects(card, app.store.rules.len());
@@ -10765,6 +12369,14 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         app.open_handoff_dialog();
         return;
     }
+    if contacts_btn_rect(app, &l).contains(pt) {
+        app.open_contacts();
+        return;
+    }
+    if delivery_btn_rect(app, &l).contains(pt) {
+        app.open_delivery();
+        return;
+    }
     if let Some(card) = rules_card_rect(app, &l) {
         for i in 0..app.store.rules.len() {
             let row = Rect::new(
@@ -10890,7 +12502,16 @@ fn compose_edit(app: &mut App, edit: impl FnOnce(&mut ComposeDraft)) {
 }
 
 fn handle_text(app: &mut App, s: &str) {
-    if app.rules.is_some() {
+    if app.contacts.is_some() {
+        let filtered: String = s.chars().filter(|c| !c.is_control()).collect();
+        if let Some(state) = &mut app.contacts {
+            state.field_mut().push_str(&filtered);
+            if state.field == 0 {
+                state.page = 0;
+            }
+            state.confirm_delete = false;
+        }
+    } else if app.rules.is_some() {
         let filtered: String = s.chars().filter(|c| !c.is_control()).collect();
         if let Some(state) = &mut app.rules {
             state.field_mut().push_str(&filtered);
@@ -10973,7 +12594,14 @@ fn handle_text(app: &mut App, s: &str) {
 }
 
 fn handle_backspace(app: &mut App) {
-    if app.rules.is_some() {
+    if app.contacts.is_some() {
+        if let Some(state) = &mut app.contacts {
+            state.field_mut().pop();
+            if state.field == 0 {
+                state.page = 0;
+            }
+        }
+    } else if app.rules.is_some() {
         if let Some(state) = &mut app.rules {
             state.field_mut().pop();
         }
@@ -11236,6 +12864,12 @@ fn main() {
             app.open_rules();
             app.rules_dry_run();
             app.status = "Screenshot demo: rules manager, no server contacted".into();
+        }
+        if args.view == ViewChoice::Contacts {
+            app.seed_demo_contacts();
+        }
+        if args.view == ViewChoice::Delivery {
+            app.seed_demo_delivery();
         }
         if args.view == ViewChoice::Invite {
             // Select the demo calendar invite so the RSVP card
@@ -11520,6 +13154,7 @@ fn main() {
             || app.poll_oauth()
             || app.poll_vacation_refresh()
             || app.poll_discovery()
+            || app.poll_carddav()
             || app.poll_productivity()
             || app.is_syncing()
             || !app.pending_sends.is_empty();
@@ -11559,7 +13194,11 @@ fn main() {
                 modifiers,
             }) => match key {
                 Key::Escape => {
-                    if app.rules.is_some() {
+                    if app.contacts.is_some() {
+                        app.contacts = None;
+                    } else if app.delivery.is_some() {
+                        app.delivery = None;
+                    } else if app.rules.is_some() {
                         app.rules = None;
                     } else if app.vacation.is_some() {
                         app.vacation = None;
@@ -11592,7 +13231,9 @@ fn main() {
                 }
                 Key::Backspace => handle_backspace(&mut app),
                 Key::Tab => {
-                    if let Some(state) = &mut app.rules {
+                    if let Some(state) = &mut app.contacts {
+                        state.field = (state.field + 1) % 10;
+                    } else if let Some(state) = &mut app.rules {
                         state.field = (state.field + 1) % 3;
                     } else if let Some(state) = &mut app.vacation {
                         state.field = (state.field + 1) % 4;
@@ -11613,7 +13254,11 @@ fn main() {
                     }
                 }
                 Key::Enter => {
-                    if app.rules.is_some() {
+                    if app.contacts.is_some() {
+                        app.contacts_save();
+                    } else if app.delivery.is_some() {
+                        app.delivery_open_message();
+                    } else if app.rules.is_some() {
                         app.rules_save();
                     } else if app.vacation.is_some() {
                         if app.vacation.as_ref().is_some_and(|v| v.field == 1) {

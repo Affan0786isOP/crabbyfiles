@@ -66,6 +66,7 @@ use crate::scheduling::{
 };
 use crate::series_split::{plan_series_split, split_series, SeriesSplit, SeriesSplitPlan};
 use crate::sharing::{write_freebusy, ShareGrant, ShareList, SharePermission};
+use crate::tasks::Task;
 use crate::transition_planner::{
     plan_transitions, transition_events_from_store, TransitionConfig, TransitionPlan,
 };
@@ -303,6 +304,10 @@ pub struct AgentApi {
     /// store does not carry them yet, so the facade owns the
     /// list explicitly rather than pretending they are events.
     pub journal: Vec<JournalEntry>,
+    /// Leap-26 VTODO tasks held by the host (the GUI
+    /// persists them in store meta as ICS; this facade owns
+    /// the list explicitly, like `journal`).
+    pub tasks: Vec<Task>,
     /// Presence profile (working location, out-of-office,
     /// focus windows) held by the host; the store file does
     /// not persist it yet, so the facade owns it explicitly.
@@ -323,6 +328,7 @@ impl AgentApi {
             store,
             holds: HoldBook::new(),
             journal: Vec::new(),
+            tasks: Vec::new(),
             presence: PresenceProfile::default(),
             shares: ShareList::new(),
             permissions,
@@ -1943,6 +1949,487 @@ impl AgentApi {
         Ok(out)
     }
 
+    // ---------- Leap-26 tasks / journal / presence mutations ----------
+
+    /// List persisted VTODO tasks (Leap-26), sorted with
+    /// overdue first. Titles are schedule metadata: read-gated
+    /// and audited with counts only. Descriptions are withheld
+    /// unless the details grant is held.
+    pub fn list_tasks(&mut self, at: DateTime, now: i64) -> Result<Vec<Task>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "list_tasks",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let details = self.permissions.can_read_details;
+        let out: Vec<Task> = crate::tasks::sorted_tasks(&self.tasks, at)
+            .into_iter()
+            .take(MAX_RESULTS)
+            .map(|t| {
+                let mut task = t.clone();
+                if !details {
+                    task.description.clear();
+                }
+                task
+            })
+            .collect();
+        self.log(
+            now,
+            "list_tasks",
+            format!("{} task(s) listed", out.len()),
+            true,
+            "read-only",
+        );
+        Ok(out)
+    }
+
+    /// Add a VTODO task (control-gated). The uid is allocated
+    /// here and never overwrites. Returns the stored task so
+    /// the host can undo by deleting it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_task(
+        &mut self,
+        calendar_id: &str,
+        summary: &str,
+        description: &str,
+        due: Option<DateTime>,
+        priority: u8,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Task, String> {
+        self.gate("add_task", confirmed, now)?;
+        let refuse = |api: &mut Self, msg: String| {
+            api.log(
+                now,
+                "add_task",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            msg
+        };
+        if self.store.calendar(calendar_id).is_none() {
+            return Err(refuse(self, format!("no calendar with id {calendar_id}")));
+        }
+        if summary.trim().is_empty() || summary.chars().count() > MAX_EVENT_TITLE_CHARS {
+            return Err(refuse(self, "task summary is empty or too long".into()));
+        }
+        if description.chars().count() > MAX_EVENT_DESCRIPTION_CHARS {
+            return Err(refuse(self, "task description too long".into()));
+        }
+        if priority > 9 {
+            return Err(refuse(self, "task priority must be 0..=9".into()));
+        }
+        self.next_id += 1;
+        let uid = format!("task-{}@crabby-calendar", self.next_id);
+        let mut task = Task::new(uid, calendar_id, summary.trim());
+        task.description = description.to_string();
+        task.due = due;
+        task.due_all_day = due.is_some();
+        task.priority = priority;
+        let problems = task.validate();
+        if !problems.is_empty() {
+            return Err(refuse(self, problems.join("; ")));
+        }
+        self.tasks.push(task.clone());
+        self.log(
+            now,
+            "add_task",
+            format!("task {} added to {calendar_id}", task.uid),
+            true,
+            "delete the task to undo",
+        );
+        Ok(task)
+    }
+
+    /// Complete (or reopen) a task. Completing a recurring
+    /// task advances it to its next occurrence. Returns the
+    /// previous task for undo.
+    pub fn complete_task(
+        &mut self,
+        uid: &str,
+        completed: bool,
+        at: DateTime,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Task, String> {
+        self.gate("complete_task", confirmed, now)?;
+        let Some(index) = self.tasks.iter().position(|t| t.uid == uid) else {
+            let msg = format!("no task with uid {uid}");
+            self.log(
+                now,
+                "complete_task",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            return Err(msg);
+        };
+        let previous = self.tasks[index].clone();
+        if completed {
+            if self.tasks[index].recurrence.is_some() {
+                if let Some(next) = self.tasks[index].complete_recurring(at) {
+                    self.tasks[index] = next;
+                } else {
+                    self.tasks[index].complete(at);
+                }
+            } else {
+                self.tasks[index].complete(at);
+            }
+        } else {
+            self.tasks[index].reopen();
+        }
+        self.log(
+            now,
+            "complete_task",
+            format!(
+                "task {uid} {}",
+                if completed { "completed" } else { "reopened" }
+            ),
+            true,
+            "restore the previous task state to undo",
+        );
+        Ok(previous)
+    }
+
+    /// Delete a task. Always confirms. Returns the deleted
+    /// task for undo.
+    pub fn delete_task(&mut self, uid: &str, confirmed: bool, now: i64) -> Result<Task, String> {
+        self.gate_inner("delete_task", confirmed, now, true)?;
+        let Some(index) = self.tasks.iter().position(|t| t.uid == uid) else {
+            let msg = format!("no task with uid {uid}");
+            self.log(
+                now,
+                "delete_task",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            return Err(msg);
+        };
+        let deleted = self.tasks.remove(index);
+        self.log(
+            now,
+            "delete_task",
+            format!("task {uid} deleted"),
+            true,
+            "re-add the returned task to undo",
+        );
+        Ok(deleted)
+    }
+
+    /// Add a VJOURNAL entry as a draft (control-gated).
+    /// Returns the stored entry for undo-by-delete.
+    pub fn add_journal_entry(
+        &mut self,
+        calendar_id: &str,
+        summary: &str,
+        body: &str,
+        starts: DateTime,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<JournalEntry, String> {
+        self.gate("add_journal_entry", confirmed, now)?;
+        let refuse = |api: &mut Self, msg: String| {
+            api.log(
+                now,
+                "add_journal_entry",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            msg
+        };
+        if self.store.calendar(calendar_id).is_none() {
+            return Err(refuse(self, format!("no calendar with id {calendar_id}")));
+        }
+        if summary.trim().is_empty() || summary.chars().count() > MAX_EVENT_TITLE_CHARS {
+            return Err(refuse(self, "journal summary is empty or too long".into()));
+        }
+        if body.chars().count() > MAX_EVENT_DESCRIPTION_CHARS {
+            return Err(refuse(self, "journal body too long".into()));
+        }
+        self.next_id += 1;
+        let uid = format!("journal-{}@crabby-calendar", self.next_id);
+        let mut entry = JournalEntry::new(uid, calendar_id, summary.trim(), starts);
+        entry.created = Some(starts);
+        if !body.trim().is_empty() {
+            entry.add_description(body);
+        }
+        let problems = entry.validate();
+        if !problems.is_empty() {
+            return Err(refuse(self, problems.join("; ")));
+        }
+        self.journal.push(entry.clone());
+        self.log(
+            now,
+            "add_journal_entry",
+            format!("journal entry {} added as draft", entry.uid),
+            true,
+            "delete the entry to undo",
+        );
+        Ok(entry)
+    }
+
+    /// Publish a journal draft (status FINAL). Returns the
+    /// previous entry for undo.
+    pub fn publish_journal_entry(
+        &mut self,
+        uid: &str,
+        at: DateTime,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<JournalEntry, String> {
+        self.gate("publish_journal_entry", confirmed, now)?;
+        let Some(index) = self.journal.iter().position(|e| e.uid == uid) else {
+            let msg = format!("no journal entry with uid {uid}");
+            self.log(
+                now,
+                "publish_journal_entry",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            return Err(msg);
+        };
+        let previous = self.journal[index].clone();
+        self.journal[index].publish(at);
+        self.log(
+            now,
+            "publish_journal_entry",
+            format!("journal entry {uid} published"),
+            true,
+            "restore the previous entry to undo",
+        );
+        Ok(previous)
+    }
+
+    /// Delete a journal entry. Always confirms. Returns the
+    /// deleted entry for undo.
+    pub fn delete_journal_entry(
+        &mut self,
+        uid: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<JournalEntry, String> {
+        self.gate_inner("delete_journal_entry", confirmed, now, true)?;
+        let Some(index) = self.journal.iter().position(|e| e.uid == uid) else {
+            let msg = format!("no journal entry with uid {uid}");
+            self.log(
+                now,
+                "delete_journal_entry",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            return Err(msg);
+        };
+        let deleted = self.journal.remove(index);
+        self.log(
+            now,
+            "delete_journal_entry",
+            format!("journal entry {uid} deleted"),
+            true,
+            "re-add the returned entry to undo",
+        );
+        Ok(deleted)
+    }
+
+    /// Set the working-location override for one date
+    /// (control-gated). Returns the previous location.
+    /// Local presence only: nothing is published anywhere.
+    pub fn presence_set_location(
+        &mut self,
+        date: Date,
+        location: crate::presence::WorkingLocation,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<crate::presence::WorkingLocation, String> {
+        self.gate("presence_set_location", confirmed, now)?;
+        let previous = self.presence.locations.location_on(date);
+        if !self.presence.locations.set_override(date, location.clone()) {
+            let msg = "working-location override list is full".to_string();
+            self.log(
+                now,
+                "presence_set_location",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            return Err(msg);
+        }
+        self.log(
+            now,
+            "presence_set_location",
+            format!(
+                "{} working location set to {}",
+                date.iso(),
+                location.label()
+            ),
+            true,
+            "set the previous location to undo",
+        );
+        Ok(previous)
+    }
+
+    /// Add an out-of-office block (control-gated). Planning
+    /// only: nothing is declined and no auto-reply is sent.
+    /// Returns overlapping existing meeting lines.
+    pub fn presence_add_ooo(
+        &mut self,
+        block: crate::presence::OutOfOffice,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("presence_add_ooo", confirmed, now)?;
+        if let Err(e) = block.validate() {
+            self.log(
+                now,
+                "presence_add_ooo",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        if self.presence.out_of_office.len() >= crate::presence::MAX_OOO_BLOCKS {
+            let msg = "out-of-office list is full".to_string();
+            self.log(
+                now,
+                "presence_add_ooo",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            return Err(msg);
+        }
+        let conflicts: Vec<String> = ooo_conflicts(&self.store, std::slice::from_ref(&block))
+            .iter()
+            .map(|(occ, _)| format!("{} {}", occ.start.iso(), occ.title))
+            .collect();
+        self.presence.out_of_office.push(block);
+        self.presence.out_of_office.sort_by_key(|b| b.start);
+        self.log(
+            now,
+            "presence_add_ooo",
+            format!(
+                "out-of-office block added; {} existing meeting(s) overlap (nothing declined or sent)",
+                conflicts.len()
+            ),
+            true,
+            "remove the block to undo",
+        );
+        Ok(conflicts)
+    }
+
+    /// Remove an out-of-office block by index (as listed in
+    /// the profile). Always confirms. Returns the removed
+    /// block for undo.
+    pub fn presence_remove_ooo(
+        &mut self,
+        index: usize,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<crate::presence::OutOfOffice, String> {
+        self.gate_inner("presence_remove_ooo", confirmed, now, true)?;
+        if index >= self.presence.out_of_office.len() {
+            let msg = format!("no out-of-office block at index {index}");
+            self.log(
+                now,
+                "presence_remove_ooo",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            return Err(msg);
+        }
+        let removed = self.presence.out_of_office.remove(index);
+        self.log(
+            now,
+            "presence_remove_ooo",
+            "out-of-office block removed".into(),
+            true,
+            "re-add the returned block to undo",
+        );
+        Ok(removed)
+    }
+
+    /// Add a weekly focus window (control-gated).
+    pub fn presence_add_focus(
+        &mut self,
+        window: crate::presence::FocusWindow,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        self.gate("presence_add_focus", confirmed, now)?;
+        if let Err(e) = window.validate() {
+            self.log(
+                now,
+                "presence_add_focus",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        if self.presence.focus.len() >= crate::presence::MAX_FOCUS_WINDOWS {
+            let msg = "focus window list is full".to_string();
+            self.log(
+                now,
+                "presence_add_focus",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            return Err(msg);
+        }
+        self.presence.focus.push(window);
+        self.log(
+            now,
+            "presence_add_focus",
+            "focus window added".into(),
+            true,
+            "remove the window to undo",
+        );
+        Ok(())
+    }
+
+    /// Remove a focus window by index. Always confirms.
+    /// Returns the removed window for undo.
+    pub fn presence_remove_focus(
+        &mut self,
+        index: usize,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<crate::presence::FocusWindow, String> {
+        self.gate_inner("presence_remove_focus", confirmed, now, true)?;
+        if index >= self.presence.focus.len() {
+            let msg = format!("no focus window at index {index}");
+            self.log(
+                now,
+                "presence_remove_focus",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            return Err(msg);
+        }
+        let removed = self.presence.focus.remove(index);
+        self.log(
+            now,
+            "presence_remove_focus",
+            "focus window removed".into(),
+            true,
+            "re-add the returned window to undo",
+        );
+        Ok(removed)
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let p = self.permissions;
         let read_reason = if p.can_read {
@@ -2255,6 +2742,90 @@ impl AgentApi {
                 p.can_read,
                 false,
                 read_reason.clone(),
+            ),
+            info(
+                "list_tasks",
+                "List persisted VTODO tasks, overdue first (descriptions only with details grant; audited)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "add_task",
+                "Add a VTODO task to a calendar (uid allocated here, never overwrites)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "complete_task",
+                "Complete or reopen a task (recurring tasks advance to the next occurrence; previous state returned)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "delete_task",
+                "Delete a task (always confirms; deleted task returned for undo)",
+                p.can_control,
+                true,
+                control_reason.clone(),
+            ),
+            info(
+                "add_journal_entry",
+                "Add a VJOURNAL entry as a draft",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "publish_journal_entry",
+                "Publish a journal draft (status FINAL; previous entry returned)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "delete_journal_entry",
+                "Delete a journal entry (always confirms; deleted entry returned for undo)",
+                p.can_control,
+                true,
+                control_reason.clone(),
+            ),
+            info(
+                "presence_set_location",
+                "Set the working-location override for one date (local presence only, nothing published)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "presence_add_ooo",
+                "Add an out-of-office block (planning only: nothing declined, no auto-reply sent; overlaps returned)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "presence_remove_ooo",
+                "Remove an out-of-office block by index (always confirms; block returned for undo)",
+                p.can_control,
+                true,
+                control_reason.clone(),
+            ),
+            info(
+                "presence_add_focus",
+                "Add a weekly focus window",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "presence_remove_focus",
+                "Remove a focus window by index (always confirms; window returned for undo)",
+                p.can_control,
+                true,
+                control_reason.clone(),
             ),
             info(
                 "send_invitation",
@@ -3358,7 +3929,7 @@ mod tests {
         assert!(
             !find("build_itip_message").allowed && find("build_itip_message").requires_confirmation
         );
-        assert_eq!(actions.len(), 42); // +Leap-25 sharing/free-busy (4); earlier: Leap-22 JSCalendar, Leap-9 scheduling, Leap-11 conflict, Leap-12 availability, Leap-13 transitions, Leap-14 series split, presence (4), Leap-15 preview/iTIP
+        assert_eq!(actions.len(), 54); // +Leap-26 tasks/journal/presence mutations (12); +Leap-25 sharing/free-busy (4); earlier: Leap-22 JSCalendar, Leap-9 scheduling, Leap-11 conflict, Leap-12 availability, Leap-13 transitions, Leap-14 series split, presence (4), Leap-15 preview/iTIP
     }
 
     #[test]
@@ -4194,6 +4765,116 @@ mod tests {
             "grant_share",
             "revoke_share",
             "export_freebusy",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name),
+                "{name} advertised"
+            );
+        }
+    }
+
+    #[test]
+    fn leap26_tasks_journal_presence_verbs() {
+        use crate::presence::{FocusWindow, OooDeclinePolicy, OutOfOffice, WorkingLocation};
+        let now = 1_700_000_100i64;
+        let at_dt = at(2026, 12, 15, 9, 0);
+        // Default grant: list allowed, mutations refused.
+        let mut api = demo_api(AgentPermissions::default());
+        assert!(api.list_tasks(at_dt, now).unwrap().is_empty());
+        let cal = api.store.calendars[0].id.clone();
+        assert!(api
+            .add_task(&cal, "Review", "", None, 1, true, now)
+            .is_err());
+
+        let perms = AgentPermissions {
+            can_control: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = demo_api(perms);
+        let cal = api.store.calendars[0].id.clone();
+        assert!(api
+            .add_task(&cal, "Review", "", None, 1, false, now)
+            .is_err());
+        let task = api
+            .add_task(
+                &cal,
+                "Review screenshots",
+                "secret notes",
+                Some(at_dt),
+                1,
+                true,
+                now,
+            )
+            .unwrap();
+        // Description withheld without details grant.
+        let listed = api.list_tasks(at_dt, now).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].description.is_empty());
+        let previous = api
+            .complete_task(&task.uid, true, at_dt, true, now)
+            .unwrap();
+        assert_eq!(previous.status, crate::tasks::TaskStatus::NeedsAction);
+        assert_eq!(api.tasks[0].status, crate::tasks::TaskStatus::Completed);
+        assert!(api.delete_task(&task.uid, false, now).is_err());
+        assert_eq!(api.delete_task(&task.uid, true, now).unwrap().uid, task.uid);
+        // Journal draft -> publish -> delete.
+        let entry = api
+            .add_journal_entry(&cal, "Notes", "body text", at_dt, true, now)
+            .unwrap();
+        assert_eq!(entry.status, JournalStatus::Draft);
+        api.publish_journal_entry(&entry.uid, at_dt, true, now)
+            .unwrap();
+        assert_eq!(api.journal[0].status, JournalStatus::Final);
+        assert!(api.delete_journal_entry(&entry.uid, false, now).is_err());
+        api.delete_journal_entry(&entry.uid, true, now).unwrap();
+        assert!(api.journal.is_empty());
+        // Presence mutations.
+        let date = Date::new(2026, 12, 16).unwrap();
+        let prev = api
+            .presence_set_location(date, WorkingLocation::Home, true, now)
+            .unwrap();
+        assert_eq!(
+            api.presence.locations.location_on(date),
+            WorkingLocation::Home
+        );
+        let _ = prev;
+        let block = OutOfOffice {
+            start: at(2026, 12, 24, 0, 0),
+            end: at(2026, 12, 31, 0, 0),
+            message: "Away".into(),
+            delegate: None,
+            policy: OooDeclinePolicy::NotifyOnly,
+        };
+        api.presence_add_ooo(block, true, now).unwrap();
+        assert_eq!(api.presence.out_of_office.len(), 1);
+        assert!(api.presence_remove_ooo(0, false, now).is_err());
+        api.presence_remove_ooo(0, true, now).unwrap();
+        api.presence_add_focus(
+            FocusWindow {
+                weekdays: [true, true, true, true, true, false, false],
+                start_minute: 540,
+                end_minute: 660,
+                label: "Deep work".into(),
+            },
+            true,
+            now,
+        )
+        .unwrap();
+        assert!(api.presence_remove_focus(0, false, now).is_err());
+        api.presence_remove_focus(0, true, now).unwrap();
+        for name in [
+            "list_tasks",
+            "add_task",
+            "complete_task",
+            "delete_task",
+            "add_journal_entry",
+            "publish_journal_entry",
+            "delete_journal_entry",
+            "presence_set_location",
+            "presence_add_ooo",
+            "presence_remove_ooo",
+            "presence_add_focus",
+            "presence_remove_focus",
         ] {
             assert!(
                 api.actions().iter().any(|a| a.name == name),

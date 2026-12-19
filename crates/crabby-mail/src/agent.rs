@@ -1598,7 +1598,7 @@ impl AgentApi {
 
     /// Leap-25: the HTTPS host-pinned autodiscovery plan
     /// for an address (autoconfig + Autodiscover candidates,
-    /// SRV names listed as not queried). Stateless, no
+    /// SRV names listed; live SRV lookup is GUI-only). Stateless, no
     /// network, no credentials; audited because the address
     /// is personal data.
     pub fn autodiscovery_plan(
@@ -1712,6 +1712,316 @@ impl AgentApi {
             ),
         }
         parsed
+    }
+
+    // ---------- Leap-26 contacts / delivery / ARC / CardDAV ----------
+
+    /// Search the persisted address book. Contact addresses
+    /// and phones are personal data: read-gated and audited
+    /// (audit carries counts only, never addresses).
+    pub fn search_contacts(
+        &mut self,
+        query: &str,
+        now: i64,
+    ) -> Result<Vec<crate::contacts::Contact>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "search_contacts",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        if query.chars().count() > 512 {
+            return Err("contact search query too long (max 512 characters)".into());
+        }
+        let hits: Vec<crate::contacts::Contact> = self
+            .store
+            .address_book
+            .search(query)
+            .into_iter()
+            .take(MAX_RESULTS)
+            .cloned()
+            .collect();
+        self.log(
+            now,
+            "search_contacts",
+            format!("{} contact(s) returned", hits.len()),
+            true,
+            "read-only",
+        );
+        Ok(hits)
+    }
+
+    /// Add a contact (control-gated). Duplicate e-mail is
+    /// refused by the address book, never merged silently.
+    /// Returns the stored contact (with its assigned id) so
+    /// the host can undo by deleting it.
+    pub fn add_contact(
+        &mut self,
+        contact: crate::contacts::Contact,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<crate::contacts::Contact, String> {
+        self.gate("add_contact", confirmed, now)?;
+        match self.store.address_book.add(contact, now) {
+            Ok(id) => {
+                let stored = self
+                    .store
+                    .address_book
+                    .contact(&id)
+                    .cloned()
+                    .expect("just added");
+                self.log(
+                    now,
+                    "add_contact",
+                    format!("contact {id} added"),
+                    true,
+                    "delete the contact to undo",
+                );
+                Ok(stored)
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                self.log(
+                    now,
+                    "add_contact",
+                    "refused: invalid or duplicate contact".into(),
+                    false,
+                    "no state changed",
+                );
+                Err(msg)
+            }
+        }
+    }
+
+    /// Replace a contact (control-gated). Returns the
+    /// previous contact for undo.
+    pub fn update_contact(
+        &mut self,
+        contact: crate::contacts::Contact,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<crate::contacts::Contact, String> {
+        self.gate("update_contact", confirmed, now)?;
+        let previous = self.store.address_book.contact(&contact.id).cloned();
+        let Some(previous) = previous else {
+            let msg = format!("no contact {}", contact.id);
+            self.log(
+                now,
+                "update_contact",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            return Err(msg);
+        };
+        match self.store.address_book.update(contact, now) {
+            Ok(()) => {
+                self.log(
+                    now,
+                    "update_contact",
+                    format!("contact {} updated", previous.id),
+                    true,
+                    "restore the previous contact to undo",
+                );
+                Ok(previous)
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                self.log(
+                    now,
+                    "update_contact",
+                    "refused: invalid or duplicate contact".into(),
+                    false,
+                    "no state changed",
+                );
+                Err(msg)
+            }
+        }
+    }
+
+    /// Delete a contact. Always confirms, even when the host
+    /// disabled confirmation for ordinary control actions.
+    /// Returns the deleted contact for undo.
+    pub fn delete_contact(
+        &mut self,
+        id: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<crate::contacts::Contact, String> {
+        if !self.permissions.can_control {
+            self.log(
+                now,
+                "delete_contact",
+                "refused: read-only".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent has read-only access".into());
+        }
+        if !confirmed {
+            self.log(
+                now,
+                "delete_contact",
+                "refused: confirmation required".into(),
+                false,
+                "no state changed",
+            );
+            return Err("confirmation required for this action".into());
+        }
+        let Some(existing) = self.store.address_book.contact(id).cloned() else {
+            let msg = format!("no contact {id}");
+            self.log(
+                now,
+                "delete_contact",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            return Err(msg);
+        };
+        self.store.address_book.remove(id);
+        self.log(
+            now,
+            "delete_contact",
+            format!("contact {id} deleted"),
+            true,
+            "re-add the returned contact to undo",
+        );
+        Ok(existing)
+    }
+
+    /// DSN/MDN delivery reports for an account (Leap-26
+    /// delivery center). Recipient addresses ride along, so
+    /// this is read-gated and audited with counts only.
+    /// Nothing is resent, suppressed, or deleted.
+    pub fn delivery_reports(
+        &mut self,
+        account_id: &str,
+        now: i64,
+    ) -> Result<Vec<crate::delivery::DeliveryReport>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "delivery_reports",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        if !self.store.accounts.iter().any(|a| a.id == account_id) {
+            let msg = format!("no account with id {account_id}");
+            self.log(
+                now,
+                "delivery_reports",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            return Err(msg);
+        }
+        let reports: Vec<_> = crate::delivery::delivery_reports(&self.store, account_id)
+            .into_iter()
+            .take(MAX_RESULTS)
+            .collect();
+        self.log(
+            now,
+            "delivery_reports",
+            format!("{} delivery report(s) listed", reports.len()),
+            true,
+            "read-only; nothing resent",
+        );
+        Ok(reports)
+    }
+
+    /// ARC chain assessment for one message (Leap-26).
+    /// Structural only: signatures are not cryptographically
+    /// verified and a valid chain is never authentication.
+    /// `None` when the message carried no ARC headers.
+    pub fn arc_assessment(
+        &mut self,
+        id: &str,
+        now: i64,
+    ) -> Result<Option<crate::delivery::ArcAssessment>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "arc_assessment",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let Some(message) = self.store.message(id) else {
+            let msg = format!("no message with id {id}");
+            self.log(
+                now,
+                "arc_assessment",
+                format!("refused: {msg}"),
+                false,
+                "no state changed",
+            );
+            return Err(msg);
+        };
+        let assessment = crate::delivery::assess_arc(message);
+        self.log(
+            now,
+            "arc_assessment",
+            format!(
+                "message {id}: {}",
+                if assessment.is_some() {
+                    "ARC chain assessed (structural only)"
+                } else {
+                    "no ARC headers"
+                }
+            ),
+            true,
+            "read-only",
+        );
+        Ok(assessment)
+    }
+
+    /// CardDAV configuration status (Leap-26). Status only:
+    /// this facade holds no password and no transport, so
+    /// live sync stays in the GUI Contacts dialog. The
+    /// returned config never contains a password (none is
+    /// persisted anywhere).
+    pub fn carddav_status(
+        &mut self,
+        now: i64,
+    ) -> Result<Option<crate::carddav_sync::CardDavConfig>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "carddav_status",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let config = self.store.carddav.clone();
+        self.log(
+            now,
+            "carddav_status",
+            format!(
+                "CardDAV {} ({} contact(s) in the address book)",
+                if config.is_some() {
+                    "configured"
+                } else {
+                    "not configured"
+                },
+                self.store.address_book.contacts.len()
+            ),
+            true,
+            "read-only; no sync performed",
+        );
+        Ok(config)
     }
 
     pub fn actions(&self) -> Vec<ActionInfo> {
@@ -2042,7 +2352,7 @@ impl AgentApi {
             ),
             info(
                 "autodiscovery_plan",
-                "HTTPS host-pinned account autodiscovery plan for an address (autoconfig + Autodiscover candidates; SRV names listed as not queried); no network, no credentials",
+                "HTTPS host-pinned account autodiscovery plan for an address (autoconfig + Autodiscover candidates; SRV names listed; live SRV lookup is GUI-only); no network, no credentials",
                 p.can_read,
                 false,
                 read_reason.clone(),
@@ -2074,6 +2384,55 @@ impl AgentApi {
                 p.can_control,
                 p.require_confirmation,
                 control_reason.clone(),
+            ),
+            info(
+                "search_contacts",
+                "Search the persisted address book (names, e-mails, phones, groups; audited, counts only in audit)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "add_contact",
+                "Add a contact to the address book (duplicate e-mail refused, never merged silently)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "update_contact",
+                "Replace a contact in the address book (previous contact returned for undo)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "delete_contact",
+                "Delete a contact from the address book (always confirms; deleted contact returned for undo)",
+                p.can_control,
+                true,
+                control_reason.clone(),
+            ),
+            info(
+                "delivery_reports",
+                "List DSN/MDN delivery reports for an account with per-recipient follow-ups (unmatched recipients flagged; nothing resent)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "arc_assessment",
+                "Assess a message's ARC chain structure (signatures not cryptographically verified; never authentication)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "carddav_status",
+                "CardDAV configuration status (server, collection, last sync/error; no password held, no live sync in this facade)",
+                p.can_read,
+                false,
+                read_reason.clone(),
             ),
             info(
                 "send_message",
@@ -3757,5 +4116,70 @@ mod tests {
         assert!(denied
             .parse_discovery_document("autoconfig", "ada@example.com", document, now)
             .is_err());
+    }
+
+    #[test]
+    fn leap26_contacts_delivery_arc_carddav_verbs() {
+        use crate::contacts::{Contact, ContactEmail, EmailKind};
+        let now = 1_700_000_100i64;
+        // Default grant: reads allowed, mutations refused.
+        let (mut api, account, _inbox) = demo_api(AgentPermissions::default());
+        assert!(api.search_contacts("", now).unwrap().is_empty());
+        assert!(api.delivery_reports(&account, now).unwrap().is_empty());
+        assert!(api.carddav_status(now).unwrap().is_none());
+        let mut contact = Contact::new("", "Maya Chen");
+        contact.emails.push(ContactEmail {
+            address: "maya@example.com".into(),
+            kind: EmailKind::Work,
+            preferred: true,
+        });
+        assert!(api.add_contact(contact.clone(), true, now).is_err());
+
+        let perms = AgentPermissions {
+            can_control: true,
+            ..AgentPermissions::default()
+        };
+        let (mut api, account, inbox) = demo_api(perms);
+        // Confirmation required by default policy.
+        assert!(api.add_contact(contact.clone(), false, now).is_err());
+        let stored = api.add_contact(contact.clone(), true, now).unwrap();
+        assert!(!stored.id.is_empty());
+        // Duplicate e-mail refused, not merged.
+        assert!(api.add_contact(contact.clone(), true, now).is_err());
+        assert_eq!(api.search_contacts("maya", now).unwrap().len(), 1);
+        // Audit never carries the address.
+        assert!(api
+            .audit()
+            .iter()
+            .all(|e| !e.detail.contains("maya@example.com")));
+        // Update returns previous; delete always confirms.
+        let mut edited = stored.clone();
+        edited.organization = "Example".into();
+        let previous = api.update_contact(edited, true, now).unwrap();
+        assert!(previous.organization.is_empty());
+        assert!(api.delete_contact(&stored.id, false, now).is_err());
+        let deleted = api.delete_contact(&stored.id, true, now).unwrap();
+        assert_eq!(deleted.id, stored.id);
+        assert!(api.search_contacts("", now).unwrap().is_empty());
+        // ARC: demo message has no ARC headers -> None; bad id refused.
+        let id = api.list_messages(&inbox).unwrap()[0].id.clone();
+        assert!(api.arc_assessment(&id, now).unwrap().is_none());
+        assert!(api.arc_assessment("nope", now).is_err());
+        assert!(api.delivery_reports("nope", now).is_err());
+        let _ = account;
+        for name in [
+            "search_contacts",
+            "add_contact",
+            "update_contact",
+            "delete_contact",
+            "delivery_reports",
+            "arc_assessment",
+            "carddav_status",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name),
+                "{name} advertised"
+            );
+        }
     }
 }

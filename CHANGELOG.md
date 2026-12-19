@@ -7,6 +7,55 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Mail SRV/contacts/CardDAV/delivery; Calendar presence/tasks/journal (2026-12-19)
+- **RFC 6186 SRV autodiscovery**: Find settings now falls
+  back to `_imaps`/`_imap`/`_submissions`/`_submission`/
+  `_pop3s` SRV records via a pure-Rust bounded DNS wire
+  client reading the system resolver config (no guessed
+  public resolver, UDP only, no DNSSEC claim, truncated
+  answers refused by name). Only the service name leaves
+  the machine; no address local-part or credential is
+  sent, `.` targets are honoured as not offered, and the
+  resulting hosts fill the form for user confirmation.
+- **Contacts + CardDAV**: persisted address book with a
+  Contacts dialog (search, edit, confirm-delete, write
+  mail, vCard/CSV import with duplicate/invalid counted,
+  vCard export, mailbox-history suggestions reviewed
+  before adding) and HTTPS CardDAV sync (principal ->
+  home-set -> collection discovery, every href pinned to
+  the configured origin, authenticated redirects not
+  followed, password session-only and never persisted or
+  logged, conflicts reported never auto-resolved, deletes
+  only behind an explicit toggle). Full listing each sync;
+  real-server proof owed.
+- **Delivery center + ARC**: DSN/MDN report parts and ARC
+  headers are captured at MIME import (bounded). The
+  Delivery dialog lists reports matched against Sent
+  recipients (unmatched flagged as possible forged/
+  mismatched), hard bounces, and a confirm-then-draft
+  path that never auto-resends; a displayed MDN is
+  labeled display evidence, not proof of reading.
+  Reading-pane banners show report summaries and ARC
+  chain structure; ARC signatures are not
+  cryptographically verified and are never called
+  authentication.
+- **Calendar presence/tasks/journal**: Presence dialog
+  (working-location today/weekly pattern, out-of-office
+  blocks with policy and overlap list - nothing declined
+  or sent, focus windows with audit, day brief), Tasks
+  dialog (VTODO add/complete-reopen incl. recurring
+  advance, priority/due, confirm-delete, overdue count)
+  and Journal dialog (VJOURNAL draft/publish/search/
+  confirm-delete, streak), all persisted in store meta
+  (presence text record, tasks/journal ICS records).
+  Local only: no CalDAV VTODO/VJOURNAL sync claimed.
+- **Agent bus**: 19 new verbs (Mail contacts x4,
+  delivery_reports, arc_assessment, carddav_status;
+  Calendar tasks x4, journal x3, presence mutations x5),
+  sensitive-classified, confirmation-gated mutations with
+  undo; P1 catalog pin 303 -> 322. New chrome strings
+  localized en/es/fr/de; detailed notices remain English.
+
 ### Mail autodiscovery/rules/search/attachments; Calendar sharing/free-busy/split (2026-12-19)
 - **Find settings**: the account dialog discovers IMAP/SMTP
   settings via Mozilla autoconfig and Microsoft
