@@ -468,11 +468,21 @@ pub fn resolve_local_tzif(
             // reading and just at it is above.
             let mut transition = None;
             for t in &zone.transitions {
-                if let (Some(before), Some(after)) =
-                    (zone.offset_secs_at(t.unix - 1), zone.offset_secs_at(t.unix))
-                {
-                    let local_before = t.unix - 1 + i64::from(before);
-                    let local_after = t.unix + i64::from(after);
+                // Checked throughout: a hostile transition near
+                // i64::MIN/MAX must be skipped, not overflow.
+                let Some(before_unix) = t.unix.checked_sub(1) else {
+                    continue;
+                };
+                if let (Some(before), Some(after)) = (
+                    zone.offset_secs_at(before_unix),
+                    zone.offset_secs_at(t.unix),
+                ) {
+                    let (Some(local_before), Some(local_after)) = (
+                        before_unix.checked_add(i64::from(before)),
+                        t.unix.checked_add(i64::from(after)),
+                    ) else {
+                        continue;
+                    };
                     if local_before < naive && naive < local_after {
                         transition = Some(t.unix);
                         break;
