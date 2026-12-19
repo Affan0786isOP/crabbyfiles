@@ -162,6 +162,18 @@
 //! subgroup, conjugacy classes, cosets), and from-scratch
 //! SHA-256/HMAC/HKDF/PBKDF2 with Shamir secret sharing and
 //! Merkle inclusion proofs.
+//! Leap-22 adds `leap22`: tree ensembles (CART, random forests,
+//! gradient boosting, AdaBoost), modern control (Ackermann pole
+//! placement, discrete/continuous LQR Riccati solvers),
+//! exotic/rates/credit
+//! finance (Black-76 swaptions, swap PV, geometric
+//! Asian and PDE barrier options, Vasicek/CIR bonds, CDS spreads,
+//! Merton credit), epidemic and inventory models (SIR/SEIR,
+//! final size, EOQ, newsvendor, Wagner-Whitin),
+//! grayscale image processing (Otsu, convolution, morphology,
+//! connected components, SSIM), and digital
+//! filter/spectral depth (Butterworth/Chebyshev SOS design,
+//! Welch PSD/coherence, LPC).
 //! Honest limits: there is no currency conversion (no live
 //! rates without a network service), and the agent API is a
 //! library facade, not a network endpoint.
@@ -185,6 +197,7 @@ pub mod leap18;
 pub mod leap19;
 pub mod leap20;
 pub mod leap21;
+pub mod leap22;
 pub mod leap7;
 pub mod leap8;
 pub mod leap9;
@@ -558,4 +571,22 @@ pub use leap21::{
     MAX_MERKLE_LEAVES, MAX_MILP_CONSTRAINTS, MAX_MILP_NODES, MAX_MILP_VARIABLES,
     MAX_PBKDF2_ITERATIONS, MAX_PERM_DEGREE, MAX_PERM_GENERATORS, MAX_PERM_GROUP_ORDER,
     MAX_SHAMIR_SECRET, MAX_STRING_LEN,
+};
+pub use leap22::{
+    ackermann_gain, barrier_hit_probability_down, barrier_hit_probability_up, barrier_option_price,
+    black76, butterworth_sos, care_solve, cds_legs, cds_par_spread, chebyshev1_sos, cir_bond_price,
+    coherence, controllability_matrix, dare_solve, eoq, epidemic_peak, gaussian_kernel_2d,
+    geometric_asian_option, is_controllable, is_observable, lpc_coefficients, merton_credit,
+    newsvendor_normal, normal_loss, observability_matrix, par_swap_rate, reorder_point,
+    safety_stock, simulate_seir, simulate_sir, sir_final_attack_rate, sir_r0, sis_endemic_fraction,
+    sos_apply, sos_group_delay, sos_is_stable, sos_magnitude_response, sos_phase_response,
+    spectral_centroid, swap_annuity, swap_pv_payer, swaption_price, vasicek_bond_price,
+    wagner_whitin, welch_psd, AdaBoostClassifier, BarrierKind, BorderMode, CompartmentPoint,
+    DecisionTreeClassifier, DecisionTreeRegressor, EoqResult, ExoticKind, ExoticQuote, FilterKind,
+    GradientBoostingRegressor, GrayImage, LqrSolution, MertonCredit, NewsvendorResult,
+    RandomForestClassifier, Sos, TreeCriterion, TreeParams, MAX_ASIAN_FIXINGS, MAX_BARRIER_GRID,
+    MAX_BOOST_ROUNDS, MAX_CONTROL_DIM, MAX_CONTROL_INPUTS, MAX_FILTER_ORDER, MAX_FINANCE_PERIODS,
+    MAX_FOREST_TREES, MAX_IMAGE_DIM, MAX_IMAGE_PIXELS, MAX_INVENTORY_PERIODS, MAX_KERNEL_DIM,
+    MAX_LPC_ORDER, MAX_ML_WORK, MAX_MODEL_STEPS, MAX_RICCATI_ITERATIONS, MAX_SIGNAL22_LEN,
+    MAX_TREE_CLASSES, MAX_TREE_DEPTH, MAX_TREE_FEATURES, MAX_TREE_NODES, MAX_TREE_ROWS,
 };
