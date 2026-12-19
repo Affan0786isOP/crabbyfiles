@@ -100,10 +100,12 @@ pub struct Tss {
     bytes: [u8; 104],
 }
 
-/// A stack top the CPU can actually load: nonzero and canonical
-/// (bits 47..64 are a sign extension of bit 47).
+/// A stack top the CPU can actually load: nonzero, canonical
+/// (bits 47..64 are a sign extension of bit 47), and 16-byte
+/// aligned — the entry path's frame layout assumes the SysV
+/// stack alignment the CPU does not itself enforce on RSP0/IST.
 fn is_canonical_stack_top(value: u64) -> bool {
-    value != 0 && matches!(value >> 47, 0 | 0x1_FFFF)
+    value != 0 && value % 16 == 0 && matches!(value >> 47, 0 | 0x1_FFFF)
 }
 
 impl Tss {
@@ -201,13 +203,12 @@ impl IdtGate {
         // A present gate to handler 0 or through the null
         // selector triple-faults on its vector; encode missing
         // instead of reporting a ready handler.
-        // Handler must be canonical and the selector a code
-        // segment in our GDT (kernel or user code): a data/TSS/
-        // out-of-GDT selector faults on delivery, not at setup.
-        if handler == 0
-            || !matches!(handler >> 47, 0 | 0x1_FFFF)
-            || (selector != SEL_KERNEL_CODE && selector != SEL_USER_CODE)
-        {
+        // Handler must be canonical and the selector the kernel
+        // code segment: a data/TSS/out-of-GDT selector faults on
+        // delivery, and the user code selector would deliver the
+        // handler at ring 3 (CPL becomes the descriptor's DPL),
+        // without the kernel stack switch.
+        if handler == 0 || !matches!(handler >> 47, 0 | 0x1_FFFF) || selector != SEL_KERNEL_CODE {
             return IdtGate::missing();
         }
         IdtGate {
@@ -525,5 +526,33 @@ mod hostile_round4_tests {
                 assert_ne!(exception_name(v), "reserved/unknown exception", "v{v}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+
+    #[test]
+    fn idt_gate_rejects_user_code_selector() {
+        // A gate naming the DPL-3 code descriptor would deliver the
+        // handler at ring 3; only the kernel code selector is valid.
+        assert!(!IdtGate::interrupt(0x1000, SEL_USER_CODE, 0).is_present());
+        assert!(!IdtGate::interrupt_user(0x1000, SEL_USER_CODE, 0).is_present());
+        assert!(IdtGate::interrupt(0x1000, SEL_KERNEL_CODE, 0).is_present());
+        assert!(IdtGate::interrupt_user(0x1000, SEL_KERNEL_CODE, 0).is_present());
+    }
+
+    #[test]
+    fn stack_tops_must_be_16_byte_aligned() {
+        let mut tss = Tss::new();
+        tss.set_rsp0(0xFFFF_8000_0001_1001);
+        assert_eq!(tss.rsp0(), 0);
+        tss.set_rsp0(0xFFFF_8000_0001_1008);
+        assert_eq!(tss.rsp0(), 0);
+        tss.set_rsp0(0xFFFF_8000_0001_1000);
+        assert_eq!(tss.rsp0(), 0xFFFF_8000_0001_1000);
+        tss.set_ist(IST_DOUBLE_FAULT, 0xFFFF_8000_0002_0004);
+        assert_eq!(tss.ist(IST_DOUBLE_FAULT), 0);
     }
 }
