@@ -267,6 +267,21 @@ pub enum OfficeAction {
         revised: String,
         scope: String,
     },
+    /// Leap-36 what-if evaluate (read): formula + base
+    /// `x=1,y=2` vars + `Name:x=2;Other:y=3` scenarios;
+    /// returns base/scenario comparison. Mutates nothing.
+    WhatIfEvaluate {
+        formula: String,
+        vars: String,
+        scenarios: String,
+    },
+    /// Leap-36 what-if goal seek (read): formula + vars +
+    /// `var:target:lo:hi`; bisection, unbracketed refuses.
+    WhatIfGoalSeek {
+        formula: String,
+        vars: String,
+        goal: String,
+    },
 }
 
 impl OfficeAction {
@@ -331,6 +346,8 @@ impl OfficeAction {
             Self::MailMergePreview { .. } => "writer.mail_merge_preview",
             Self::TrackedChangesPreview { .. } => "writer.tracked_changes_preview",
             Self::TrackedChangesApply { .. } => "writer.tracked_changes_apply",
+            Self::WhatIfEvaluate { .. } => "sheets.what_if_evaluate",
+            Self::WhatIfGoalSeek { .. } => "sheets.what_if_goal_seek",
         }
     }
 }
@@ -818,6 +835,57 @@ impl OfficeAgent {
                     doc.summary(),
                     final_blocks.len()
                 ))
+            }
+            OfficeAction::WhatIfEvaluate {
+                formula,
+                vars,
+                scenarios,
+            } => {
+                bounded(formula)?;
+                bounded(vars)?;
+                bounded(scenarios)?;
+                let mut model = crate::what_if::WhatIfModel::new(
+                    "Model",
+                    formula,
+                    crate::what_if::parse_assignments(vars)?,
+                )?;
+                if !scenarios.trim().is_empty() {
+                    for spec in scenarios.split(';') {
+                        let (name, assignments) = spec
+                            .split_once(':')
+                            .ok_or_else(|| format!("scenario {spec:?} wants Name:x=2"))?;
+                        model.add_scenario(
+                            name.trim(),
+                            crate::what_if::parse_assignments(assignments)?,
+                        )?;
+                    }
+                }
+                Ok(model.scenario_lines()?.join("\n"))
+            }
+            OfficeAction::WhatIfGoalSeek {
+                formula,
+                vars,
+                goal,
+            } => {
+                bounded(formula)?;
+                bounded(vars)?;
+                bounded(goal)?;
+                let model = crate::what_if::WhatIfModel::new(
+                    "Model",
+                    formula,
+                    crate::what_if::parse_assignments(vars)?,
+                )?;
+                let parts: Vec<&str> = goal.split(':').collect();
+                if parts.len() != 4 {
+                    return Err(format!("goal {goal:?} wants var:target:lo:hi"));
+                }
+                let num = |s: &str| {
+                    s.parse::<f64>()
+                        .map_err(|_| format!("goal {goal:?} has a bad number {s:?}"))
+                };
+                let (target, lo, hi) = (num(parts[1])?, num(parts[2])?, num(parts[3])?);
+                let seek = model.goal_seek(parts[0], target, lo, hi)?;
+                Ok(seek.line(target))
             }
             OfficeAction::MailMergePreview {
                 template,

@@ -261,10 +261,12 @@ pub use signing::{
 };
 pub mod recovery_kit;
 pub mod shared_store;
+pub mod target_health;
 pub mod timeline;
 pub mod transfer_window;
 pub mod verify_plan;
 pub mod verify_schedule;
+pub mod zone_tick;
 pub use planning::{
     assess_job, assess_jobs, gfs_prune_candidates, last_success_from_history, plan_gfs_retention,
     CatchUpPolicy, DueAssessment, DueState, GfsDecision, GfsPolicy,
@@ -284,6 +286,10 @@ pub use shared_store::{
     SharedStoreJobReport, SharedStoreMarker, SharedStoreMigrationReport, SharedStorePlan,
     SharedStorePolicy, SharedStoreStep, SharedStoreVerdict, MAX_SHARED_CHUNK_REFS, MAX_SHARED_JOBS,
     MAX_SHARED_LISTED, SHARED_STORE_MARKER,
+};
+pub use target_health::{
+    load_target_health, parse_target_spec, save_target_health, target_health_path, Reachability,
+    TargetHealth, TargetHealthBook, TargetKind,
 };
 pub use timeline::{
     ChainHealth, Churn, ChurnEntry, ChurnKind, DeletedFile, FileVersion, QuotaForecast,
@@ -305,6 +311,9 @@ pub use verify_schedule::{
     load_verify_history, run_and_record_verification, save_verify_history,
     set_verification_schedule, verify_schedule_path, IntegrityRecord, VerifyAssessment,
     VerifyDueState, VerifyHistory, VerifySchedule, VerifyTier, MAX_VERIFY_RECORDS,
+};
+pub use zone_tick::{
+    plan_zone_tick, run_zone_tick, ZoneDecision, ZoneTickEntry, ZoneTickPlan, ZoneTickReport,
 };
 
 pub const MANIFEST_VERSION: u32 = 1;
@@ -5521,6 +5530,20 @@ pub struct Args {
     /// due assessment with its schedule read as local
     /// wall-clock in the stated zone (Leap-32). Runs nothing.
     pub tz_due: Option<String>,
+    /// `--daemon-zone-plan <jobs-file> --tz <zone>` (Leap-36):
+    /// print the stated-zone daemon tick plan; runs nothing.
+    pub daemon_zone_plan: Option<String>,
+    /// `--daemon-zone-once <jobs-file> --tz <zone>` (Leap-36):
+    /// run one stated-zone daemon tick (schedules read as
+    /// local wall-clock in the stated zone, DST honoured).
+    pub daemon_zone_once: Option<String>,
+    /// `--target-health <dir>` (Leap-36): list recorded
+    /// backup targets + warnings; with `--target-record
+    /// <spec>` record one first, with `--target-check <id>`
+    /// probe + record reachability (local/removable only).
+    pub target_health: Option<String>,
+    pub target_record: Option<String>,
+    pub target_check: Option<String>,
     /// `--verify-schedule <job-id>`: print the job's
     /// verification schedule + integrity history (Leap-33);
     /// with `--verify-set <schedule>` set it first.
@@ -6176,7 +6199,8 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
             | "--tz-due" | "--verify-schedule" | "--verify-set" | "--verify-record"
             | "--verify-snapshot" | "--verify-tier" | "--recovery-kit" | "--kit-fingerprint"
             | "--kit-escrow" | "--transfer-window" | "--window-spec" | "--window-at"
-            | "--window-bytes" => {
+            | "--window-bytes" | "--daemon-zone-plan" | "--daemon-zone-once"
+            | "--target-health" | "--target-record" | "--target-check" => {
                 let flag = arg.clone();
                 let v = it
                     .next()
@@ -6198,6 +6222,11 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                     "--transfer-window" => a.transfer_window = Some(v),
                     "--window-spec" => a.window_spec = Some(v),
                     "--window-at" => a.window_at = Some(v),
+                    "--daemon-zone-plan" => a.daemon_zone_plan = Some(v),
+                    "--daemon-zone-once" => a.daemon_zone_once = Some(v),
+                    "--target-health" => a.target_health = Some(v),
+                    "--target-record" => a.target_record = Some(v),
+                    "--target-check" => a.target_check = Some(v),
                     "--window-bytes" => {
                         a.window_bytes = Some(v.parse().map_err(|_| {
                             BackupError::Invalid(format!(
@@ -6321,11 +6350,33 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
     if let Some(kind) = &a.service_plan {
         crate::service::ServiceKind::parse(kind)?;
     }
-    if a.tz_next.is_some() && a.tz_due.is_some() {
-        return invalid("--tz-next and --tz-due cannot be combined");
+    let tz_cmds = [
+        a.tz_next.is_some(),
+        a.tz_due.is_some(),
+        a.daemon_zone_plan.is_some(),
+        a.daemon_zone_once.is_some(),
+    ]
+    .iter()
+    .filter(|x| **x)
+    .count();
+    if tz_cmds > 1 {
+        return invalid(
+            "--tz-next/--tz-due/--daemon-zone-plan/--daemon-zone-once cannot be combined",
+        );
     }
-    if (a.tz_next.is_some() || a.tz_due.is_some()) != a.tz.is_some() {
-        return invalid("--tz-next <schedule> / --tz-due <jobs-file> and --tz <zone> go together");
+    if (tz_cmds == 1) != a.tz.is_some() {
+        return invalid(
+            "--tz-next <schedule> / --tz-due <jobs-file> / --daemon-zone-plan <jobs-file> / --daemon-zone-once <jobs-file> and --tz <zone> go together",
+        );
+    }
+    if a.target_health.is_none() && (a.target_record.is_some() || a.target_check.is_some()) {
+        return invalid("--target-record/--target-check need --target-health <dir>");
+    }
+    if a.target_record.is_some() && a.target_check.is_some() {
+        return invalid("--target-record and --target-check cannot be combined");
+    }
+    if let Some(spec) = &a.target_record {
+        crate::target_health::parse_target_spec(spec).map_err(BackupError::Invalid)?;
     }
     if let Some(zone) = &a.tz {
         crate::service::TimeZone::parse(zone)?;
@@ -6429,7 +6480,7 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    restore-empty|verified|restored|
                    restore-conflict|jobs-error|editor-new|
                    editor-edit|editor-error|backup-progress|
-                   bundle|rotate|timeline|verify-schedule|recovery-kit|transfer-window picks the state)
+                   bundle|rotate|timeline|verify-schedule|recovery-kit|transfer-window|zone-tick|target-health picks the state)
   --once           Print the demo job list to stdout and exit
   --locale <tag>   UI locale, strict: en, es, fr or de catalogs
                    (fr-FR / de_DE.UTF-8 forms accepted; anything
@@ -6488,8 +6539,33 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    Print each job's due assessment (state,
                    missed count, next run) with its schedule
                    read as local wall-clock in the stated
-                   zone, from real history. Runs nothing;
-                   the daemon tick itself stays UTC
+                   zone, from real history. Runs nothing
+                   (see --daemon-zone-once to run a tick)
+  --daemon-zone-plan <jobs-file> --tz <zone>
+                   Print the stated-zone daemon tick plan:
+                   exact jobs that would run, skipped and
+                   backed off, with local next runs. DST
+                   gap shifts forward, overlap takes the
+                   earlier occurrence. Runs nothing
+  --daemon-zone-once <jobs-file> --tz <zone>
+                   Run one stated-zone daemon tick: due
+                   jobs back up (per-job lock + failure
+                   backoff, as --daemon-once), schedules
+                   read as local wall-clock in the stated
+                   zone. --skip-missed applies. Retention
+                   is never run implicitly
+  --target-health <dir> [--target-record <spec>]
+                   [--target-check <id>]
+                   List recorded backup targets with
+                   stale/capacity/reachability warnings.
+                   Spec: id|label|kind|location|capacity|
+                   used|last-success|stale-days (kind
+                   local|removable|network, - = unknown).
+                   --target-check probes a local/removable
+                   path (metadata only, writes nothing)
+                   and records the verdict; network
+                   targets refuse (no probe backend,
+                   nothing is contacted)
   --verify-schedule <job-id> [--jobs <path>]
                    [--verify-set <daily|weekly|monthly|off|
                    every:<days>d[:tier][@HH:MM+<mins>m]>]

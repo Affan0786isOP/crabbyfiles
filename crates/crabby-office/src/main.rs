@@ -89,6 +89,15 @@ struct Args {
     /// <dir>]`: redline two drafts (one block per line);
     /// --resolve applies the scope and prints final blocks.
     tracked_changes: Option<String>,
+    /// `--whatif <formula> --vars x=1,y=2` (Leap-36):
+    /// scenario manager / goal seek / data table.
+    whatif: Option<String>,
+    whatif_name: Option<String>,
+    vars: Option<String>,
+    scenarios: Vec<String>,
+    goal: Option<String>,
+    table: Option<String>,
+    table2: Option<String>,
     revised: Option<String>,
     author: Option<String>,
     resolve: Option<String>,
@@ -125,6 +134,13 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
         merge_map: None,
         merge_record: None,
         tracked_changes: None,
+        whatif: None,
+        whatif_name: None,
+        vars: None,
+        scenarios: Vec::new(),
+        goal: None,
+        table: None,
+        table2: None,
         revised: None,
         author: None,
         resolve: None,
@@ -193,6 +209,13 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
             "--tracked-changes" => {
                 a.tracked_changes = Some(value("--tracked-changes", inline, &mut it)?)
             }
+            "--whatif" => a.whatif = Some(value("--whatif", inline, &mut it)?),
+            "--whatif-name" => a.whatif_name = Some(value("--whatif-name", inline, &mut it)?),
+            "--vars" => a.vars = Some(value("--vars", inline, &mut it)?),
+            "--scenario" => a.scenarios.push(value("--scenario", inline, &mut it)?),
+            "--goal" => a.goal = Some(value("--goal", inline, &mut it)?),
+            "--table" => a.table = Some(value("--table", inline, &mut it)?),
+            "--table2" => a.table2 = Some(value("--table2", inline, &mut it)?),
             "--revised" => a.revised = Some(value("--revised", inline, &mut it)?),
             "--author" => a.author = Some(value("--author", inline, &mut it)?),
             "--resolve" => a.resolve = Some(value("--resolve", inline, &mut it)?),
@@ -228,15 +251,29 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
     {
         return Err("--source/--map/--record need --mail-merge <template>".into());
     }
+    if a.tracked_changes.is_none() && a.whatif.is_none() && a.save_sidecar.is_some() {
+        return Err("--save-sidecar needs --tracked-changes <base> or --whatif <formula>".into());
+    }
     if a.tracked_changes.is_none()
-        && (a.revised.is_some()
-            || a.author.is_some()
-            || a.resolve.is_some()
-            || a.save_sidecar.is_some())
+        && (a.revised.is_some() || a.author.is_some() || a.resolve.is_some())
+    {
+        return Err("--revised/--author/--resolve need --tracked-changes <base>".into());
+    }
+    if a.whatif.is_none()
+        && (a.whatif_name.is_some()
+            || a.vars.is_some()
+            || !a.scenarios.is_empty()
+            || a.goal.is_some()
+            || a.table.is_some()
+            || a.table2.is_some())
     {
         return Err(
-            "--revised/--author/--resolve/--save-sidecar need --tracked-changes <base>".into(),
+            "--whatif-name/--vars/--scenario/--goal/--table/--table2 need --whatif <formula>"
+                .into(),
         );
+    }
+    if a.whatif.is_some() && a.vars.is_none() {
+        return Err("--whatif needs --vars x=1,y=2 base values".into());
     }
     if a.lint.is_none() && (a.lint_policy.is_some() || a.lint_limit.is_some()) {
         return Err("--lint-policy/--lint-limit need --lint <file>".into());
@@ -322,6 +359,17 @@ Usage: crabby-office [--app writer|sheets|slides]
                   final blocks (pending keeps original).
                   --save-sidecar <dir> records the
                   sidecar (0600). Writes nothing else
+  --whatif <formula>
+                  What-if analysis (Leap-36): --vars
+                  x=1,y=2 base values required; optional
+                  --whatif-name <name>, repeatable
+                  --scenario Name:x=2, --goal
+                  var:target:lo:hi (bisection, refuses
+                  unbracketed targets), --table
+                  var:v1,v2 with optional --table2
+                  var:v1,v2. --save-sidecar <dir>
+                  records the model (0600). Preview
+                  only: writes no sheet cells
   --help          This text
   --version       Print version and exit
 
@@ -761,6 +809,91 @@ fn run_tracked_changes(args: &Args) -> i32 {
     }
 }
 
+/// Leap-36: headless `--whatif` over the shared model.
+/// Exit 0, 2 refused. Preview only.
+fn run_whatif(args: &Args) -> i32 {
+    let Some(formula) = &args.whatif else {
+        return 2;
+    };
+    let result = (|| -> Result<Vec<String>, String> {
+        use crabby_office::what_if::{parse_assignments, WhatIfModel};
+        let vars = parse_assignments(args.vars.as_deref().unwrap_or_default())?;
+        let mut model = WhatIfModel::new(
+            args.whatif_name.as_deref().unwrap_or("Model"),
+            formula,
+            vars,
+        )?;
+        for spec in &args.scenarios {
+            let (name, assignments) = spec
+                .split_once(':')
+                .ok_or_else(|| format!("--scenario {spec:?} wants Name:x=2"))?;
+            model.add_scenario(name, parse_assignments(assignments)?)?;
+        }
+        let mut lines = model.scenario_lines()?;
+        if let Some(goal) = &args.goal {
+            let parts: Vec<&str> = goal.split(':').collect();
+            if parts.len() != 4 {
+                return Err(format!("--goal {goal:?} wants var:target:lo:hi"));
+            }
+            let num = |s: &str| {
+                s.parse::<f64>()
+                    .map_err(|_| format!("--goal {goal:?} has a bad number {s:?}"))
+            };
+            let (target, lo, hi) = (num(parts[1])?, num(parts[2])?, num(parts[3])?);
+            let seek = model.goal_seek(parts[0], target, lo, hi)?;
+            lines.push(seek.line(target));
+        }
+        if let Some(table) = &args.table {
+            let parse_table = |spec: &str| -> Result<(String, Vec<f64>), String> {
+                let (var, values) = spec
+                    .split_once(':')
+                    .ok_or_else(|| format!("--table {spec:?} wants var:v1,v2"))?;
+                let values = values
+                    .split(',')
+                    .map(|v| {
+                        v.parse::<f64>()
+                            .map_err(|_| format!("--table {spec:?} has a bad number {v:?}"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok((var.to_string(), values))
+            };
+            let (var, values) = parse_table(table)?;
+            let second = match &args.table2 {
+                Some(spec) => Some(parse_table(spec)?),
+                None => None,
+            };
+            lines.extend(
+                model.data_table(
+                    &var,
+                    &values,
+                    second
+                        .as_ref()
+                        .map(|(v, vals)| (v.as_str(), vals.as_slice())),
+                )?,
+            );
+        } else if args.table2.is_some() {
+            return Err("--table2 needs --table".into());
+        }
+        if let Some(dir) = &args.save_sidecar {
+            let path = crabby_office::what_if::save_what_if(std::path::Path::new(dir), &model)?;
+            lines.push(format!("recorded what-if model at {}", path.display()));
+        }
+        Ok(lines)
+    })();
+    match result {
+        Ok(lines) => {
+            for line in lines {
+                println!("{}", term_safe(&line));
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("crabby-office: what-if refused: {e}");
+            2
+        }
+    }
+}
+
 fn main() {
     platform::enable_dpi_awareness();
     let args = match parse_args() {
@@ -789,6 +922,9 @@ fn main() {
     }
     if args.tracked_changes.is_some() {
         std::process::exit(run_tracked_changes(&args));
+    }
+    if args.whatif.is_some() {
+        std::process::exit(run_whatif(&args));
     }
     if args.print_preview.is_some() || args.export_pdf.is_some() {
         std::process::exit(run_print_model(&args));
@@ -1154,6 +1290,12 @@ fn main() {
             ],
             "Ada",
         );
+    }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("what-if") {
+        // Screenshot QA (Leap-36): Sheets what-if panel
+        // over the labelled Margin demo model.
+        app.mode = AppMode::Sheets;
+        app.begin_what_if();
     }
     if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("unsaved") {
         app.type_text(" (edited)");

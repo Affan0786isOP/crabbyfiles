@@ -577,6 +577,15 @@ struct App {
     window_preset_idx: usize,
     window_pending_record: bool,
     window_note: String,
+    /// Stated-zone daemon tick (Leap-36) in the service
+    /// dialog: two-step confirmed run; demo jobs refuse.
+    zone_tick_pending: bool,
+    zone_tick_note: String,
+    /// Target health (Leap-36) in the health dialog:
+    /// two-step local probe of the selected job's
+    /// destination; demo jobs show the labelled fixture.
+    target_pending: bool,
+    target_note: String,
     service_kind_idx: usize,
     service_interval_idx: usize,
     /// Stated zone for the local due lines (Leap-32).
@@ -695,6 +704,10 @@ impl App {
             window_preset_idx: 0,
             window_pending_record: false,
             window_note: String::new(),
+            zone_tick_pending: false,
+            zone_tick_note: String::new(),
+            target_pending: false,
+            target_note: String::new(),
             service_kind_idx: 0,
             service_interval_idx: 1,
             service_zone_idx: 0,
@@ -1691,6 +1704,11 @@ impl App {
                 ),
                 (
                     rects[3],
+                    "service-zone-run",
+                    tr(&self.locale, "service.zone_run", &[]),
+                ),
+                (
+                    rects[4],
                     "service-close",
                     tr(&self.locale, "action.close", &[]),
                 ),
@@ -1797,6 +1815,11 @@ impl App {
                 ))
                 .role(ui::Role::Label)
                 .disabled(true),
+            );
+            self.hits.push_semantic(
+                health_target_rect(d),
+                "health-target-check",
+                HitMeta::button(tr(&self.locale, "health.target_check", &[])),
             );
             self.hits.push_semantic(
                 health_close_rect(d),
@@ -2202,8 +2225,10 @@ impl App {
             }
             "health-close" => {
                 self.health_dialog = false;
+                self.target_pending = false;
                 self.pending_focus = Some("health-open".into());
             }
+            "health-target-check" => self.target_check_action(),
             "bundle-open" => self.open_bundle(),
             "bundle-close" => {
                 self.bundle_dialog = false;
@@ -2298,7 +2323,9 @@ impl App {
             }
             "service-zone" => {
                 self.service_zone_idx = (self.service_zone_idx + 1) % 4;
+                self.zone_tick_pending = false;
             }
+            "service-zone-run" => self.zone_tick_action(),
             "shared-open" => self.open_shared(),
             "shared-close" => {
                 self.shared_dialog = false;
@@ -3604,6 +3631,22 @@ impl App {
                 "service.due_line",
                 &[("zone", &zone.label()), ("summary", &summary)],
             ));
+            // Leap-36 stated-zone tick plan over the loaded
+            // jobs (demo jobs labelled by the main status;
+            // the run button refuses for demo jobs).
+            let jobs: Vec<BackupJob> = self.jobs.iter().map(|v| v.job.clone()).collect();
+            let plan = plan_zone_tick(&jobs, zone, now, CatchUpPolicy::RunOnceNow);
+            lines.push(tr(
+                &self.locale,
+                "service.zone_tick_line",
+                &[("summary", &plan.summary())],
+            ));
+            for entry in plan.entries.iter().take(3) {
+                lines.push(entry.line(zone));
+            }
+            if !self.zone_tick_note.is_empty() {
+                lines.push(self.zone_tick_note.clone());
+            }
         }
         match plan_service(self.service_kind(), &exe, &jobs, self.service_interval()) {
             Ok(plan) => {
@@ -4003,9 +4046,136 @@ impl App {
 
     fn open_service(&mut self) {
         self.service_dialog = true;
+        self.zone_tick_pending = false;
         self.status = tr(&self.locale, "status.service_open", &[]);
         self.pending_focus = Some("service-kind".into());
     }
+    /// Leap-36: two-step stated-zone tick. First press
+    /// shows the exact plan/confirm text; second runs it
+    /// for real jobs only. Demo jobs refuse and run
+    /// nothing.
+    fn zone_tick_action(&mut self) {
+        if !self.real {
+            self.zone_tick_note =
+                "Demo jobs are labelled demo data: a zone tick runs only for real jobs from a jobs file; nothing ran."
+                    .into();
+            self.status = self.zone_tick_note.clone();
+            return;
+        }
+        let zone = self.service_zone();
+        let jobs: Vec<BackupJob> = self.jobs.iter().map(|v| v.job.clone()).collect();
+        if !self.zone_tick_pending {
+            let plan = plan_zone_tick(&jobs, zone, now_unix(), CatchUpPolicy::RunOnceNow);
+            self.zone_tick_pending = true;
+            self.zone_tick_note = format!("Review: {} Then confirm.", plan.confirm_text());
+            self.status = self.zone_tick_note.clone();
+            return;
+        }
+        self.zone_tick_pending = false;
+        let tick = run_zone_tick(&jobs, zone, now_unix(), CatchUpPolicy::RunOnceNow);
+        self.zone_tick_note = format!(
+            "Zone tick in {}: {} ran, {} failed.",
+            zone.label(),
+            tick.ran(),
+            tick.failed()
+        );
+        self.status = self.zone_tick_note.clone();
+        self.refresh_real();
+    }
+
+    /// Leap-36 target-health lines for the health dialog:
+    /// demo fixture when demo, recorded book beside the
+    /// selected job otherwise.
+    fn target_health_lines(&self) -> Vec<String> {
+        let mut lines = vec![tr(&self.locale, "health.target_title", &[])];
+        if !self.real {
+            lines.push(tr(&self.locale, "health.target_demo", &[]));
+            lines.extend(TargetHealthBook::demo(now_unix()).lines(now_unix(), 3));
+        } else {
+            let job = self.selected_job();
+            match load_target_health(&job.job_dir()) {
+                Ok(Some(book)) => lines.extend(book.lines(now_unix(), 4)),
+                Ok(None) => lines.push(format!(
+                    "No target health recorded for job {} yet; check records its destination {}.",
+                    job.id,
+                    job.destination.display()
+                )),
+                Err(e) => lines.push(format!(
+                    "Target-health file refused ({e}); not overwriting it."
+                )),
+            }
+        }
+        if !self.target_note.is_empty() {
+            lines.push(self.target_note.clone());
+        }
+        lines
+    }
+
+    /// Leap-36: two-step local reachability check of the
+    /// selected job's destination, recorded in its job
+    /// directory. Demo refuses; nothing is contacted.
+    fn target_check_action(&mut self) {
+        if !self.real {
+            self.target_note =
+                "Demo target preview (in-memory only): checking is disabled and nothing persists."
+                    .into();
+            self.status = self.target_note.clone();
+            return;
+        }
+        let job = self.selected_job();
+        let mut book = match load_target_health(&job.job_dir()) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                self.target_note = format!("Target-health file refused ({e}); not overwriting it.");
+                self.status = self.target_note.clone();
+                return;
+            }
+        };
+        if book.get(&job.id).is_none() {
+            let target = TargetHealth {
+                id: job.id.clone(),
+                label: job.name.clone(),
+                kind: TargetKind::Local,
+                location: job.destination.display().to_string(),
+                capacity_bytes: None,
+                used_bytes: None,
+                last_success_unix: last_success_from_history(
+                    &load_history(&job.job_dir()),
+                    &job.id,
+                ),
+                last_check_unix: None,
+                reachability: Reachability::Unknown,
+                stale_after_secs: target_health::DEFAULT_STALE_AFTER_SECS,
+            };
+            if let Err(e) = book.record(target) {
+                self.target_note = format!("Target health refused: {e}");
+                self.status = self.target_note.clone();
+                return;
+            }
+        }
+        if !self.target_pending {
+            self.target_pending = true;
+            let plan = book.get(&job.id).unwrap().check_plan().join(" ");
+            self.target_note = format!("Review: {plan} Then confirm.");
+            self.status = self.target_note.clone();
+            return;
+        }
+        self.target_pending = false;
+        match book
+            .record_check(&job.id, now_unix())
+            .and_then(|lines| save_target_health(&job.job_dir(), &book).map(|_| lines))
+        {
+            Ok(lines) => {
+                self.target_note = lines.join(" ");
+                self.status = self.target_note.clone();
+            }
+            Err(e) => {
+                self.target_note = format!("Target check refused: {e}");
+                self.status = self.target_note.clone();
+            }
+        }
+    }
+
     fn orch_run_action(&mut self) {
         if !self.real {
             self.orch_note =
@@ -4393,7 +4563,7 @@ impl App {
         };
         let snapshots = list_snapshots(&job);
         if snapshots.is_empty() {
-            return if self.real {
+            let mut lines = if self.real {
                 vec![
                     tr(&self.locale, "health.no_snapshots", &[("name", &job.name)]),
                     tr(&self.locale, "health.backup_twice", &[]),
@@ -4410,6 +4580,8 @@ impl App {
                     tr(&self.locale, "health.temp_only", &[]),
                 ]
             };
+            lines.extend(self.target_health_lines());
+            return lines;
         }
         let mut lines = vec![tr(
             &self.locale,
@@ -4488,6 +4660,7 @@ impl App {
             &[("state", &format!("{:?}", due.state))],
         ));
         lines.push(tr(&self.locale, "health.exports", &[]));
+        lines.extend(self.target_health_lines());
         lines
     }
 
@@ -4729,6 +4902,9 @@ fn health_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
 fn health_close_rect(d: Rect) -> Rect {
     Rect::new(d.right() - 134.0, d.bottom() - 56.0, 110.0, 36.0)
 }
+fn health_target_rect(d: Rect) -> Rect {
+    Rect::new(d.x() + 24.0, d.bottom() - 56.0, 240.0, 36.0)
+}
 fn timeline_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
     let lines = app.timeline_lines().len().min(12);
     let candidates = app.timeline_candidates().0.len().max(1);
@@ -4818,16 +4994,18 @@ fn orch_button_rects(d: Rect) -> [Rect; 5] {
 }
 fn service_dialog_rect(w: f32, h: f32) -> Rect {
     let dw = (w - 160.0).min(760.0);
-    Rect::new((w - dw) / 2.0, (h - 500.0) / 2.0, dw, 500.0)
+    Rect::new((w - dw) / 2.0, (h - 600.0) / 2.0, dw, 600.0)
 }
-/// Scheduler kind / tick interval / stated zone / close.
-fn service_button_rects(d: Rect) -> [Rect; 4] {
-    let y = d.bottom() - 56.0;
+/// Scheduler kind / tick interval / stated zone / zone
+/// tick run / close (two rows, no overlap at 760 wide).
+fn service_button_rects(d: Rect) -> [Rect; 5] {
+    let y = d.bottom() - 104.0;
     [
         Rect::new(d.x() + 24.0, y, 240.0, 36.0),
         Rect::new(d.x() + 276.0, y, 140.0, 36.0),
         Rect::new(d.x() + 428.0, y, 200.0, 36.0),
-        Rect::new(d.right() - 104.0, y, 80.0, 36.0),
+        Rect::new(d.x() + 24.0, y + 48.0, 280.0, 36.0),
+        Rect::new(d.right() - 104.0, y + 48.0, 80.0, 36.0),
     ]
 }
 fn policy_rows(w: f32, h: f32) -> [Rect; 5] {
@@ -6331,7 +6509,7 @@ fn draw_service_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) 
         pal.muted,
         3,
     );
-    for (i, line) in app.service_lines().iter().take(12).enumerate() {
+    for (i, line) in app.service_lines().iter().take(13).enumerate() {
         text.draw(
             p,
             &text.fit(line, 13.0, d.width() - 48.0),
@@ -6358,6 +6536,7 @@ fn draw_service_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) 
             "service.zone",
             &[("zone", app.service_zone_short())],
         ),
+        tr(&app.locale, "service.zone_run", &[]),
         tr(&app.locale, "action.close", &[]),
     ];
     for (i, rect) in rects.iter().enumerate() {
@@ -6849,6 +7028,18 @@ fn draw_health_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         app,
         text,
         p,
+        health_target_rect(d),
+        &text.fit(
+            &tr(&app.locale, "health.target_check", &[]),
+            13.5,
+            health_target_rect(d).width() - 12.0,
+        ),
+        false,
+    );
+    button(
+        app,
+        text,
+        p,
         health_close_rect(d),
         &tr(&app.locale, "action.close", &[]),
         false,
@@ -7286,6 +7477,8 @@ enum RenderState {
     VerifySchedule,
     RecoveryKit,
     TransferWindow,
+    ZoneTick,
+    TargetHealth,
 }
 
 fn parse_render_state(v: &str) -> Option<RenderState> {
@@ -7311,6 +7504,8 @@ fn parse_render_state(v: &str) -> Option<RenderState> {
         "verify-schedule" => Some(RenderState::VerifySchedule),
         "recovery-kit" => Some(RenderState::RecoveryKit),
         "transfer-window" => Some(RenderState::TransferWindow),
+        "zone-tick" => Some(RenderState::ZoneTick),
+        "target-health" => Some(RenderState::TargetHealth),
         _ => None,
     }
 }
@@ -7514,6 +7709,27 @@ fn apply_render_state(app: &mut App, state: RenderState) {
             // preview; real mode shows the selected job's
             // recorded policy. Nothing records for a shot.
             app.open_window();
+        }
+        RenderState::ZoneTick => {
+            // Service dialog with US DST zone so the
+            // stated-zone tick plan is visible; plan only,
+            // nothing runs for a screenshot.
+            app.open_service();
+            app.service_zone_idx = 1;
+        }
+        RenderState::TargetHealth => {
+            // Health dialog: demo fixture target section
+            // (labelled) or the recorded book in real mode.
+            if !app.real {
+                let last = list_snapshots(&App::demo_job())
+                    .last()
+                    .map(|s| s.manifest.created_unix)
+                    .unwrap_or(0);
+                let base = now_unix().max(last + 3600);
+                app.run_demo_backup_at(base);
+                app.run_demo_backup_at(base + 3600);
+            }
+            app.health_dialog = true;
         }
         RenderState::JobsError => {
             // Fail-closed jobs-file surface: a malformed jobs
@@ -8729,7 +8945,7 @@ fn main() {
     }
     if let (Some(jobs_path), Some(zone_text)) = (&args.tz_due, &args.tz) {
         // Leap-32: local-time due assessment from real
-        // history; runs nothing, daemon tick stays UTC.
+        // history; runs nothing (Leap-36 zone tick runs).
         let fail = |e: BackupError| -> ! {
             eprintln!("crabby-backup: {e}");
             std::process::exit(1);
@@ -8747,7 +8963,7 @@ fn main() {
         };
         let now = now_unix();
         println!(
-            "Local due assessment in {} (grace 3600s; assessment only, nothing runs; daemon tick stays UTC):",
+            "Local due assessment in {} (grace 3600s; assessment only, nothing runs):",
             zone.label()
         );
         for job in &jobs {
@@ -8769,6 +8985,115 @@ fn main() {
                     .map(|n| zone.format_unix(n))
                     .unwrap_or_else(|| "none".into())
             );
+        }
+        return;
+    }
+
+    if let (Some(jobs_path), Some(zone_text)) = (
+        args.daemon_zone_plan
+            .as_ref()
+            .or(args.daemon_zone_once.as_ref()),
+        &args.tz,
+    ) {
+        // Leap-36: stated-zone daemon tick plan / run.
+        let zone = match TimeZone::parse(zone_text) {
+            Ok(z) => z,
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        };
+        let jobs = match load_jobs_file(std::path::Path::new(jobs_path)) {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                eprintln!("crabby-backup: cannot load jobs file {jobs_path}: {e}");
+                std::process::exit(2);
+            }
+        };
+        let policy = if args.skip_missed {
+            CatchUpPolicy::SkipMissed
+        } else {
+            CatchUpPolicy::RunOnceNow
+        };
+        if args.daemon_zone_plan.is_some() {
+            let plan = plan_zone_tick(&jobs, zone, now_unix(), policy);
+            for line in plan.lines() {
+                println!("{line}");
+            }
+            println!("{}", plan.confirm_text());
+            return;
+        }
+        let tick = run_zone_tick(&jobs, zone, now_unix(), policy);
+        for line in tick.lines() {
+            println!("{line}");
+        }
+        if tick.failed() > 0 {
+            std::process::exit(1);
+        }
+        return;
+    }
+    if let Some(dir) = &args.target_health {
+        // Leap-36: recorded target health list / record /
+        // local reachability check.
+        let dir = std::path::Path::new(dir);
+        let mut book = match load_target_health(dir) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        };
+        if let Some(spec) = &args.target_record {
+            let target = match parse_target_spec(spec) {
+                Ok(target) => target,
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            };
+            // Preserve check state when re-recording facts.
+            let mut target = target;
+            if let Some(existing) = book.get(&target.id) {
+                target.reachability = existing.reachability;
+                target.last_check_unix = existing.last_check_unix;
+            }
+            match book.record(target) {
+                Ok(line) => println!("recorded {line}"),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            match save_target_health(dir, &book) {
+                Ok(path) => println!("recorded target health at {}", path.display()),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        if let Some(id) = &args.target_check {
+            match book.record_check(id, now_unix()) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            match save_target_health(dir, &book) {
+                Ok(path) => println!("recorded target health at {}", path.display()),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        for line in book.lines(now_unix(), 50) {
+            println!("{line}");
         }
         return;
     }
@@ -10284,6 +10609,52 @@ mod gui_wiring_tests {
         assert_eq!(
             parse_render_state("transfer-window"),
             Some(RenderState::TransferWindow)
+        );
+    }
+
+    #[test]
+    fn leap36_zone_tick_and_target_health_demo_refuse() {
+        let mut app = App::with_jobs_path(ThemeKind::Glass, None);
+        drawn(&mut app);
+        app.activate("service-open");
+        assert!(app.service_dialog);
+        app.service_zone_idx = 1;
+        let lines = app.service_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("Zone tick plan")),
+            "{lines:?}"
+        );
+        drawn(&mut app);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"service-zone-run"), "{ids:?}");
+        assert!(!ids.contains(&"window-open"), "modal: {ids:?}");
+        app.activate("service-zone-run");
+        assert!(app.status.contains("Demo jobs"), "{}", app.status);
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+        assert!(!app.service_dialog);
+        // Target health section in the health dialog.
+        app.activate("health-open");
+        assert!(app.health_dialog);
+        let lines = app.health_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("target health")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("capacity critical")),
+            "{lines:?}"
+        );
+        drawn(&mut app);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"health-target-check"), "{ids:?}");
+        app.activate("health-target-check");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+        assert!(!app.health_dialog);
+        assert_eq!(parse_render_state("zone-tick"), Some(RenderState::ZoneTick));
+        assert_eq!(
+            parse_render_state("target-health"),
+            Some(RenderState::TargetHealth)
         );
     }
 

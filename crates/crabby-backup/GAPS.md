@@ -379,3 +379,16 @@ Honest limits / not yet:
   metered/battery), but the daemon does not yet enforce
   throttling or windows during a run, and metered/battery
   state is caller-supplied, not detected from the OS.
+
+- Leap-36 stated-zone tick executes due jobs on local
+  wall-clock schedules (fixed/US/EU DST), but it is still
+  invoked by a host (CLI/GUI/agent), not an installed OS
+  service, and the zone must be stated by the caller —
+  the host zone is never guessed. Transfer-window
+  throttling is still not enforced during a run.
+- Leap-36 target health records and warns (stale,
+  capacity, reachability), but only local/removable
+  paths can be probed (metadata only); network targets
+  refuse checks because no probe backend exists, and
+  capacity/used figures are recorded values, not live
+  filesystem measurements.

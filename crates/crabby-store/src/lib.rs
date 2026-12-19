@@ -141,6 +141,11 @@ pub use bundles::{
     bundles_path, load_bundles, money as bundle_money, save_bundles, Bundle,
     BundleItem as AppBundleItem, BundlePlan, BundleQuote, Bundles,
 };
+pub mod price_history;
+pub use price_history::{
+    load_price_history, money as price_money, price_history_path, save_price_history, AlertState,
+    PriceHistory, PriceObservation, SaleAlert,
+};
 pub mod sharing;
 pub use sharing::{load_sharing, save_sharing, sharing_path, ShareEntry, ShareState, Sharing};
 pub mod wishlist;

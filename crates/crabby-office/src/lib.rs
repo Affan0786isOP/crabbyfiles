@@ -53,6 +53,7 @@ pub mod slides;
 pub mod spill;
 pub mod tracked_changes;
 pub mod ui;
+pub mod what_if;
 pub mod writer;
 
 pub use agent::{Capability, OfficeAction, OfficeAgent, OfficeModels};

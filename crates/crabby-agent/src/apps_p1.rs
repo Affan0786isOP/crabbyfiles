@@ -430,6 +430,9 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // Leap-35: transfer-window assessment
                 // names job + schedule/bandwidth policy.
                 | "transfer_window_assess"
+                // Leap-36: zone tick plan names jobs +
+                // schedules; target health names paths.
+                | "zone_tick_plan" | "target_health_list"
                 | "plan_shared_store" | "plan_shared_gc"
         ) | (
             "store",
@@ -451,6 +454,8 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // Leap-35: sharing names members/apps;
                 // bundle quote names owned apps/prices.
                 | "sharing_list" | "bundle_quote"
+                // Leap-36: price history names apps/prices.
+                | "price_history_list"
         ) | ("media", "search" | "player_info" | "queue" | "bookmark")
     )
 }
@@ -10394,6 +10399,20 @@ impl SemanticApp for BackupApp {
                     "set_transfer_window",
                     &[("job_id", "string", true), ("spec", "string", true)],
                 ),
+                // Leap-36 stated-zone daemon tick + target
+                // health (tick runs due jobs; target check
+                // is a local metadata probe only).
+                verb(
+                    "zone_tick_plan",
+                    false,
+                    &[("zone", "string", true), ("skip_missed", "boolean", false)],
+                ),
+                destructive(
+                    "zone_tick_run",
+                    &[("zone", "string", true), ("skip_missed", "boolean", false)],
+                ),
+                verb("target_health_list", false, &[("job_id", "string", true)]),
+                destructive("target_health_check", &[("job_id", "string", true)]),
                 verb(
                     "orchestration_plan",
                     false,
@@ -10761,6 +10780,14 @@ impl SemanticApp for BackupApp {
                 "Record bandwidth + schedule-window policy for backup job {} from spec {:?} (throttle, allowed hours, metered/battery policy; assessment only, the daemon does not enforce it during a run yet)",
                 arg_str(args, "job_id").unwrap_or("?"),
                 arg_str(args, "spec").unwrap_or("?")
+            ),
+            "zone_tick_run" => format!(
+                "Run one stated-zone daemon tick in zone {:?} (schedules read as local wall-clock, DST honoured; due jobs back up under the per-job lock with failure backoff; retention never runs implicitly)",
+                arg_str(args, "zone").unwrap_or("?")
+            ),
+            "target_health_check" => format!(
+                "Probe the destination target of backup job {} (local metadata only; the target is not written or contacted over a network) and record reachability in its job directory",
+                arg_str(args, "job_id").unwrap_or("?")
             ),
             other => format!("backup.{other}"),
         })
@@ -12378,6 +12405,57 @@ impl SemanticApp for BackupApp {
                     "record again to replace the policy; daemon enforcement is still owed",
                 )
             }
+            "zone_tick_plan" => {
+                let zone = arg_str(args, "zone")?.to_string();
+                let skip_missed = opt_bool(args, "skip_missed", false);
+                let lines = self
+                    .api
+                    .zone_tick_plan(&zone, skip_missed, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("zone", Json::s(&zone)),
+                    ("lines", strs_json(&lines)),
+                    ("note", Json::s("plan only; nothing ran")),
+                ]))
+            }
+            "zone_tick_run" => {
+                let zone = arg_str(args, "zone")?.to_string();
+                let skip_missed = opt_bool(args, "skip_missed", false);
+                let lines = self
+                    .api
+                    .zone_tick_run(&zone, skip_missed, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("zone", Json::s(&zone)), ("lines", strs_json(&lines))]),
+                    "snapshots taken by due jobs stay; retention was not run",
+                )
+            }
+            "target_health_list" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let lines = self
+                    .api
+                    .target_health_list(&job_id, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("job_id", Json::s(&job_id)),
+                    ("lines", strs_json(&lines)),
+                    ("note", Json::s("local records only; nothing contacted")),
+                ]))
+            }
+            "target_health_check" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let lines = self
+                    .api
+                    .target_health_check(&job_id, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("job_id", Json::s(&job_id)),
+                        ("lines", strs_json(&lines)),
+                    ]),
+                    "record again to refresh reachability; target was not written",
+                )
+            }
             "orchestration_plan" => {
                 let mut policy = crabby_backup::orchestration::OrchestrationPolicy::default();
                 policy.now_unix = now.max(0) as u64;
@@ -13552,6 +13630,17 @@ impl SemanticApp for StoreApp {
                     "bundle_plan",
                     &[("bundle_id", "string", true), ("owned", "string", false)],
                 ),
+                // Leap-36 price history + sale alerts
+                // (local records; no feed/notification).
+                verb("price_history_list", false, &[]),
+                destructive(
+                    "price_alert_plan",
+                    &[
+                        ("app_id", "string", true),
+                        ("currency", "string", true),
+                        ("target_cents", "integer", true),
+                    ],
+                ),
                 // Leap-32 batch bus registration: the six
                 // facade batch verbs. Artifacts are
                 // app_id=/absolute/path file references,
@@ -13707,6 +13796,12 @@ impl SemanticApp for StoreApp {
             "bundle_plan" => format!(
                 "Record a complete-my-bundle plan for bundle {} in the local store home (exact missing apps and price named in the plan; no checkout or payment exists, nothing is bought)",
                 arg_str(args, "bundle_id").unwrap_or("?")
+            ),
+            "price_alert_plan" => format!(
+                "Record a sale-alert plan for {} at or below {} {} cents in the local store home (local record only; no price feed or notification backend exists, nobody is notified and nothing is bought)",
+                arg_str(args, "app_id").unwrap_or("?"),
+                arg_str(args, "currency").unwrap_or("?"),
+                opt_u64(args, "target_cents").unwrap_or(0)
             ),
             "install_batch" | "install_batch_on_disk" => {
                 let requested = batch_requested_arg(args).unwrap_or_default();
@@ -15137,6 +15232,35 @@ impl SemanticApp for StoreApp {
                         ("lines", strs_json(&lines)),
                     ]),
                     "plan only; nothing was bought and no payment backend exists",
+                )
+            }
+            "price_history_list" => {
+                let lines = self.api.price_history_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("local records only; no price feed or notification backend"),
+                    ),
+                ]))
+            }
+            "price_alert_plan" => {
+                let app_id = arg_str(args, "app_id")?.to_string();
+                let currency = arg_str(args, "currency")?.to_string();
+                let target_cents =
+                    opt_u64(args, "target_cents").ok_or_else(|| BusError::InvalidInput {
+                        reason: "missing integer argument \"target_cents\"".into(),
+                    })?;
+                let lines = self
+                    .api
+                    .price_alert_plan(&app_id, &currency, target_cents, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("app_id", Json::s(&app_id)),
+                        ("lines", strs_json(&lines)),
+                    ]),
+                    "record a paused/expired alert to withdraw; nobody was notified",
                 )
             }
             "reclaim_library" => {

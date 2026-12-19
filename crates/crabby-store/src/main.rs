@@ -280,6 +280,13 @@ struct App {
     bundles_blocked: Option<String>,
     bundles_demo: bool,
     bundles_plan_armed: bool,
+    /// Price history dialog (Leap-36): recorded
+    /// observations + sale alerts; local only, no feed.
+    price_dialog: bool,
+    price_history: PriceHistory,
+    price_blocked: Option<String>,
+    price_demo: bool,
+    price_plan_armed: bool,
     /// Rollback consent collected in the channel dialog, bound to
     /// one exact (app, from, to) candidate. Both flags start
     /// false, reset on close/cancel/channel switch, and are
@@ -543,6 +550,10 @@ impl App {
             Ok(b) => (b.unwrap_or_default(), None),
             Err(e) => (Bundles::default(), Some(e)),
         };
+        let (price_history, price_blocked) = match load_price_history(&home) {
+            Ok(p) => (p.unwrap_or_default(), None),
+            Err(e) => (PriceHistory::default(), Some(e)),
+        };
         let remote_config = remote_config_from_env().ok().flatten();
         let status = match (&state_note, &remote_config) {
             (Some(note), _) if state_blocked => note.clone(),
@@ -630,6 +641,11 @@ impl App {
             bundles_blocked,
             bundles_demo: false,
             bundles_plan_armed: false,
+            price_dialog: false,
+            price_history,
+            price_blocked,
+            price_demo: false,
+            price_plan_armed: false,
             artifact_path: String::new(),
             artifact_note: String::new(),
             artifact_pending: None,
@@ -1328,6 +1344,44 @@ impl App {
             );
             return;
         }
+        if self.price_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "price-dialog",
+                HitMeta::button(self.t("price_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "price-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("price_title"),
+                    self.price_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "price-record",
+                HitMeta::button(self.t("price_record")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "price-plan",
+                HitMeta::button(self.t("price_plan")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "price-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
         if self.wishlist_dialog {
             let d = batch_dialog_rect(self, w, h);
             self.hits.push_semantic(
@@ -1750,6 +1804,13 @@ impl App {
                             HitMeta::button(self.t("bundles_open")),
                         );
                     }
+                    if let Some(btn) = lay.detail_price {
+                        self.hits.push_semantic(
+                            btn,
+                            "price-open",
+                            HitMeta::button(self.t("price_open")),
+                        );
+                    }
                     if let Some(btn) = lay.detail_artifact {
                         self.hits.push_semantic(
                             btn,
@@ -2121,6 +2182,14 @@ impl App {
             }
             "bundles-quote" => self.bundles_quote_gui(),
             "bundles-plan" => self.bundles_plan_gui(),
+            "price-open" => self.open_price_dialog(),
+            "price-close" => {
+                self.price_dialog = false;
+                self.price_plan_armed = false;
+                self.pending_focus = Some("price-open".into());
+            }
+            "price-record" => self.price_record_gui(),
+            "price-plan" => self.price_plan_gui(),
             "queue-pause-resume" => self.queue_pause_resume_gui(),
             "batch-open" => self.open_batch_dialog(),
             "batch-close" => {
@@ -2232,6 +2301,8 @@ impl App {
                     self.activate("sharing-close");
                 } else if self.bundles_dialog {
                     self.activate("bundles-close");
+                } else if self.price_dialog {
+                    self.activate("price-close");
                 } else if self.wishlist_dialog {
                     self.activate("wishlist-close");
                 } else if self.batch_dialog {
@@ -3746,6 +3817,120 @@ impl App {
         self.open_bundles_dialog();
         self.status =
             "Demo bundles preview (in-memory only): recording is disabled and nothing persists"
+                .into();
+    }
+
+    fn open_price_dialog(&mut self) {
+        self.price_dialog = true;
+        self.price_plan_armed = false;
+        self.status = self.t("price_status").to_string();
+        self.pending_focus = Some("price-record".into());
+    }
+
+    fn price_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("price_note").to_string()];
+        if let Some(blocked) = &self.price_blocked {
+            lines.push(format!(
+                "Price-history file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.price_history.lines(8));
+        if let Ok(plan) = self.price_history.alert_plan(&self.selected, "USD", 0) {
+            lines.extend(plan);
+        }
+        lines
+    }
+
+    fn price_record_gui(&mut self) {
+        if self.price_demo {
+            self.status =
+                "Demo price preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.price_blocked {
+            self.status = format!("Price-history file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        // Suite catalog apps are free; record exactly that,
+        // labelled with its source. No invented prices.
+        let result = self
+            .price_history
+            .record_observation(PriceObservation {
+                app_id: self.selected.clone(),
+                currency: "USD".into(),
+                price_cents: 0,
+                source: "catalog (free)".into(),
+                observed_unix: now,
+            })
+            .and_then(|lines| save_price_history(&self.home, &self.price_history).map(|_| lines));
+        match result {
+            Ok(lines) => self.status = lines.join(" "),
+            Err(e) => self.status = format!("Price history refused: {e}"),
+        }
+    }
+
+    fn price_plan_gui(&mut self) {
+        if self.price_demo {
+            self.status =
+                "Demo price preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.price_blocked {
+            self.status = format!("Price-history file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        if !self.price_plan_armed {
+            match self.price_history.alert_plan(&self.selected, "USD", 0) {
+                Ok(_) => {
+                    self.price_plan_armed = true;
+                    self.status =
+                        "Review the sale-alert plan, then confirm to record it locally. Nobody is notified and nothing is bought."
+                            .into();
+                }
+                Err(e) => self.status = format!("Price history refused: {e}"),
+            }
+            return;
+        }
+        self.price_plan_armed = false;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let result = self
+            .price_history
+            .record_alert(SaleAlert {
+                app_id: self.selected.clone(),
+                currency: "USD".into(),
+                target_cents: 0,
+                state: AlertState::Armed,
+                created_unix: now,
+                expires_unix: None,
+            })
+            .and_then(|line| save_price_history(&self.home, &self.price_history).map(|_| line));
+        match result {
+            Ok(line) => {
+                self.status =
+                    format!("Recorded {line} (local only; nobody notified, nothing bought)")
+            }
+            Err(e) => self.status = format!("Price history refused: {e}"),
+        }
+    }
+
+    fn seed_price_demo(&mut self) {
+        self.persisted = false;
+        self.price_demo = true;
+        self.price_history = PriceHistory::demo();
+        self.selected = "com.example.photo-editor".into();
+        self.view = View::Detail;
+        self.open_price_dialog();
+        self.status =
+            "Demo price preview (in-memory only): recording is disabled and nothing persists"
                 .into();
     }
 
@@ -5757,6 +5942,7 @@ struct Layout {
     detail_gift: Option<Rect>,
     detail_sharing: Option<Rect>,
     detail_bundles: Option<Rect>,
+    detail_price: Option<Rect>,
     check_updates: Option<Rect>,
     updates_btn: Option<Rect>,
     channel_btn: Option<Rect>,
@@ -5812,6 +5998,7 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
     let mut detail_gift = None;
     let mut detail_sharing = None;
     let mut detail_bundles = None;
+    let mut detail_price = None;
     let mut check_updates = None;
     let mut updates_btn = None;
     let mut channel_btn = None;
@@ -5837,6 +6024,7 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         detail_gift = Some(Rect::new(cx + 654.0, top_h() + 204.0, 150.0, 38.0));
         detail_sharing = Some(Rect::new(cx + 128.0, top_h() + 250.0, 150.0, 38.0));
         detail_bundles = Some(Rect::new(cx + 290.0, top_h() + 250.0, 150.0, 38.0));
+        detail_price = Some(Rect::new(cx + 452.0, top_h() + 250.0, 170.0, 38.0));
     } else if app.view == View::Home {
         let cols = 3usize;
         let gap = 14.0;
@@ -5918,6 +6106,7 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         detail_gift,
         detail_sharing,
         detail_bundles,
+        detail_price,
         check_updates,
         updates_btn,
         channel_btn,
@@ -6218,6 +6407,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     if app.bundles_dialog {
         draw_bundles_dialog(app, text, &mut p, w, h);
+    }
+    if app.price_dialog {
+        draw_price_dialog(app, text, &mut p, w, h);
     }
     // One registry for pointer/keyboard/AT: sync, ring, publish.
     app.sync_a11y(w, h);
@@ -6742,6 +6934,24 @@ fn draw_bundles_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) 
         [
             (app.t("bundles_quote"), false),
             (app.t("bundles_plan"), app.bundles_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_price_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "price_title",
+        "price_note",
+        &app.price_lines(),
+        [
+            (app.t("price_record"), false),
+            (app.t("price_plan"), app.price_plan_armed),
             (app.t("host_close"), false),
         ],
     );
@@ -7744,6 +7954,9 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
     if let Some(btn) = lay.detail_bundles {
         draw_button(p, text, app, btn, app.t("bundles_open"), false);
     }
+    if let Some(btn) = lay.detail_price {
+        draw_button(p, text, app, btn, app.t("price_open"), false);
+    }
     if let InstallState::Downloading { progress, .. } = &state {
         let elapsed = app.download_secs.get(&entry.id).copied().unwrap_or(0.0);
         draw_progress(
@@ -7966,7 +8179,7 @@ production store server or signing key exists yet)
 
 Usage:
   crabby-store [--theme light|dark|glass] [--locale en|es|fr|de]
-  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|host|artifact|updates-plan|library-detail|batch|wishlist|reviews|queue|storage|gift|sharing|bundles]
+  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|host|artifact|updates-plan|library-detail|batch|wishlist|reviews|queue|storage|gift|sharing|bundles|price]
   crabby-store --once
   crabby-store --check-updates [--installed <app-id>=<version> ...]
   crabby-store --export-state --out <file> [--home <dir>]
@@ -8041,6 +8254,19 @@ Usage:
                [--owned app,app] [--confirm]
                [--home <dir>]  (two-step; --confirm
                records the plan, buys nothing)
+  crabby-store --price-history [--home <dir>]
+               (Leap-36 recorded price observations +
+               sale alerts; local only, no price feed
+               or notification backend, buys nothing)
+  crabby-store --price-record <app-id> --currency USD
+               --price-cents <n> [--source <label>]
+               [--home <dir>]  (record an observation;
+               a triggered alert is named)
+  crabby-store --price-alert <app-id> --currency USD
+               --target-cents <n> [--confirm]
+               [--home <dir>]  (two-step sale-alert
+               plan; --confirm records it locally,
+               nobody is notified)
   crabby-store --history [--home <dir>] [--app-id <id>]
                (local activity journal: recorded installs,
                updates, rollbacks, uninstalls and policy
@@ -9634,6 +9860,66 @@ fn run_cli(args: &[String]) -> Option<i32> {
             }
             return Ok(());
         }
+        if has("--price-history") || has("--price-record") || has("--price-alert") {
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut history = load_price_history(&home)?.unwrap_or_default();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if let Some(app_id) = arg_value(args, "--price-record") {
+                let currency =
+                    arg_value(args, "--currency").ok_or("--price-record needs --currency <USD>")?;
+                let price_cents: u64 = arg_value(args, "--price-cents")
+                    .ok_or("--price-record needs --price-cents <n>")?
+                    .parse()
+                    .map_err(|_| "--price-cents must be a non-negative integer")?;
+                let lines = history.record_observation(PriceObservation {
+                    app_id: app_id.to_string(),
+                    currency: currency.to_string(),
+                    price_cents,
+                    source: arg_value(args, "--source")
+                        .unwrap_or("recorded")
+                        .to_string(),
+                    observed_unix: now,
+                })?;
+                save_price_history(&home, &history)?;
+                for line in lines {
+                    println!("{line}");
+                }
+            }
+            if let Some(app_id) = arg_value(args, "--price-alert") {
+                let currency =
+                    arg_value(args, "--currency").ok_or("--price-alert needs --currency <USD>")?;
+                let target_cents: u64 = arg_value(args, "--target-cents")
+                    .ok_or("--price-alert needs --target-cents <n>")?
+                    .parse()
+                    .map_err(|_| "--target-cents must be a non-negative integer")?;
+                for line in history.alert_plan(app_id, currency, target_cents)? {
+                    println!("{line}");
+                }
+                if !has("--confirm") {
+                    println!("plan only: re-run with --confirm to record it locally");
+                    return Ok(());
+                }
+                let line = history.record_alert(SaleAlert {
+                    app_id: app_id.to_string(),
+                    currency: currency.to_string(),
+                    target_cents,
+                    state: AlertState::Armed,
+                    created_unix: now,
+                    expires_unix: None,
+                })?;
+                save_price_history(&home, &history)?;
+                println!("recorded {line} locally; nobody was notified and nothing was bought");
+            }
+            for line in history.lines(128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
         if has("--history") {
             // Local activity journal from the persisted state
             // (real mutations only; preview never journals).
@@ -10207,6 +10493,9 @@ fn run_cli(args: &[String]) -> Option<i32> {
         "--bundle-record",
         "--bundle-quote",
         "--bundle-plan",
+        "--price-history",
+        "--price-record",
+        "--price-alert",
         "--export-state",
         "--import-state",
         "--plan-updates",
@@ -10292,6 +10581,7 @@ fn main() {
                     Some("gift") => View::Detail,
                     Some("sharing") => View::Detail,
                     Some("bundles") => View::Detail,
+                    Some("price") => View::Detail,
                     other => {
                         eprintln!("crabby-store: unknown view {other:?}");
                         std::process::exit(2);
@@ -10475,6 +10765,11 @@ fn main() {
         // Labeled demo fixture with the bundles dialog up;
         // recording refuses, nothing persists or is bought.
         app.seed_bundles_demo();
+    }
+    if args.iter().any(|a| a == "price") {
+        // Labeled demo fixture with the price dialog up;
+        // recording refuses, nothing persists or is bought.
+        app.seed_price_demo();
     }
     if args.iter().any(|a| a == "queue") {
         // Labeled demo fixture with the download-queue
@@ -12348,6 +12643,38 @@ mod gui_wiring_tests {
         assert!(app.status.contains("nothing bought"), "{}", app.status);
         app.activate("bundles-close");
         assert!(!app.bundles_dialog);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap36_price_dialog_demo_refusal_and_persistence() {
+        let (mut app, dir) = a11y_app("leap36-price");
+        app.seed_price_demo();
+        assert!(app.price_dialog);
+        assert_eq!(app.price_history.observations.len(), 4);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"price-dialog"), "{ids:?}");
+        assert!(ids.contains(&"price-plan"), "{ids:?}");
+        assert!(!ids.contains(&"verify-library"), "modal: {ids:?}");
+        app.activate("price-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!price_history_path(&dir).exists());
+        app.activate("price-close");
+        assert!(!app.price_dialog);
+        // Real record + two-step alert plan persist locally.
+        app.price_demo = false;
+        app.price_history = PriceHistory::default();
+        app.selected = "com.crabbyfiles.notes".into();
+        app.price_record_gui();
+        assert!(app.status.contains("Recorded"), "{}", app.status);
+        app.price_plan_gui();
+        assert!(app.price_plan_armed);
+        app.price_plan_gui();
+        assert!(app.status.contains("nobody notified"), "{}", app.status);
+        let loaded = load_price_history(&dir).unwrap().unwrap();
+        assert_eq!(loaded.observations.len(), 1);
+        assert_eq!(loaded.alerts[0].state, AlertState::Armed);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

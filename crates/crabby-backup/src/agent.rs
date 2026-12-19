@@ -871,8 +871,8 @@ impl AgentApi {
     /// Local-time due assessment per job in a stated zone
     /// (Leap-32): the UTC daemon assessment mirrored over
     /// local wall-clock occurrences, from real history last
-    /// successes. Read-only; runs nothing, and the daemon
-    /// tick itself still assesses on the UTC template.
+    /// successes. Read-only; runs nothing (the Leap-36
+    /// stated-zone tick executes on this assessment).
     pub fn local_due(
         &mut self,
         zone: &str,
@@ -2617,7 +2617,7 @@ impl AgentApi {
             ),
             mk(
                 "local_due",
-                "Due assessment per job with schedules read as local wall-clock in a stated zone (missed count, next run; assessment only, daemon tick stays UTC)",
+                "Due assessment per job with schedules read as local wall-clock in a stated zone (missed count, next run; assessment only)",
                 self.permissions.can_read,
                 false,
                 read_reason.clone(),
@@ -2667,6 +2667,34 @@ impl AgentApi {
             mk(
                 "set_transfer_window",
                 "Record the per-job bandwidth + schedule-window policy (rate/start/end/metered/battery spec); assessment only, daemon does not enforce yet",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
+                "zone_tick_plan",
+                "Stated-zone daemon tick plan: exact jobs that would run/skip/back off with schedules read as local wall-clock in the stated zone (DST honoured); runs nothing",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "zone_tick_run",
+                "Run one stated-zone daemon tick: due jobs back up under the per-job lock with failure backoff; retention never runs implicitly",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
+                "target_health_list",
+                "Recorded backup target health for a job (reachability, capacity, last success, stale warnings); local records only, nothing contacted",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "target_health_check",
+                "Probe the job destination target (local metadata only, writes nothing to the target) and record reachability in the job directory",
                 self.permissions.can_control,
                 self.permissions.require_confirmation,
                 control_reason.clone(),
@@ -3207,6 +3235,124 @@ impl AgentApi {
             "record again to replace; daemon enforcement is still owed",
         );
         Ok(summary)
+    }
+
+    /// Stated-zone daemon tick plan (Leap-36). Read-only;
+    /// runs and writes nothing.
+    pub fn zone_tick_plan(
+        &mut self,
+        zone: &str,
+        skip_missed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.read_gate("zone_tick_plan", now)?;
+        let zone = crate::service::TimeZone::parse(zone).map_err(|e| e.to_string())?;
+        let policy = if skip_missed {
+            CatchUpPolicy::SkipMissed
+        } else {
+            CatchUpPolicy::RunOnceNow
+        };
+        let plan = crate::plan_zone_tick(&self.jobs, zone, now.max(0) as u64, policy);
+        let mut lines = plan.lines();
+        lines.push(plan.confirm_text());
+        self.log(
+            now,
+            "zone_tick_plan",
+            plan.summary(),
+            true,
+            "plan only; nothing ran",
+        );
+        Ok(lines)
+    }
+
+    /// Run one stated-zone daemon tick (Leap-36; control +
+    /// confirmation). Due jobs back up through the shared
+    /// lock/backoff path; retention never runs implicitly.
+    pub fn zone_tick_run(
+        &mut self,
+        zone: &str,
+        skip_missed: bool,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("zone_tick_run", confirmed, now)?;
+        let zone = crate::service::TimeZone::parse(zone).map_err(|e| e.to_string())?;
+        let policy = if skip_missed {
+            CatchUpPolicy::SkipMissed
+        } else {
+            CatchUpPolicy::RunOnceNow
+        };
+        let tick = crate::run_zone_tick(&self.jobs, zone, now.max(0) as u64, policy);
+        self.log(
+            now,
+            "zone_tick_run",
+            format!(
+                "zone tick in {}: {} ran, {} failed",
+                zone.label(),
+                tick.ran(),
+                tick.failed()
+            ),
+            tick.failed() == 0,
+            "due jobs backed up; retention not run",
+        );
+        Ok(tick.lines())
+    }
+
+    /// Recorded target health for one job (Leap-36).
+    /// Read-only; contacts nothing.
+    pub fn target_health_list(&mut self, job_id: &str, now: i64) -> Result<Vec<String>, String> {
+        self.read_gate("target_health_list", now)?;
+        let job = self.job(job_id)?.clone();
+        let book = crate::load_target_health(&job.job_dir())?.unwrap_or_default();
+        let lines = book.lines(now.max(0) as u64, 50);
+        self.log(
+            now,
+            "target_health_list",
+            book.summary(now.max(0) as u64),
+            true,
+            "local records only; nothing contacted",
+        );
+        Ok(lines)
+    }
+
+    /// Probe + record the job destination target's
+    /// reachability (Leap-36; control + confirmation).
+    /// Local metadata probe only; the target is not written.
+    pub fn target_health_check(
+        &mut self,
+        job_id: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("target_health_check", confirmed, now)?;
+        let job = self.job(job_id)?.clone();
+        let mut book = crate::load_target_health(&job.job_dir())?.unwrap_or_default();
+        if book.get(&job.id).is_none() {
+            let history = load_history(&job.job_dir());
+            book.record(crate::TargetHealth {
+                id: job.id.clone(),
+                label: job.name.clone(),
+                kind: crate::TargetKind::Local,
+                location: job.destination.display().to_string(),
+                capacity_bytes: None,
+                used_bytes: None,
+                last_success_unix: last_success_from_history(&history, &job.id),
+                last_check_unix: None,
+                reachability: crate::Reachability::Unknown,
+                stale_after_secs: crate::target_health::DEFAULT_STALE_AFTER_SECS,
+            })?;
+        }
+        let lines = book.record_check(&job.id, now.max(0) as u64)?;
+        crate::save_target_health(&job.job_dir(), &book)
+            .map_err(|e| format!("could not save target health: {e}"))?;
+        self.log(
+            now,
+            "target_health_check",
+            lines.first().cloned().unwrap_or_default(),
+            true,
+            "local metadata probe only; target not written",
+        );
+        Ok(lines)
     }
 
     fn gate(&mut self, action: &str, confirmed: bool, now: i64) -> Result<(), String> {

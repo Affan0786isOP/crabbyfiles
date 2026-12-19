@@ -8,6 +8,43 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Closed 2026-12-19 (Backup/Office/Store Leap-36, chief/bos-next21)
+
+- Backup: stated-zone daemon tick (fixed/US-DST/EU-DST
+  wall-clock schedules, gap shifts forward, overlap
+  earlier, exactly-once per local day, shared lock +
+  backoff path) behind Service dialog plan/run, CLI
+  `--daemon-zone-plan/--daemon-zone-once --tz`, bus
+  `backup.zone_tick_plan` sensitive read +
+  `backup.zone_tick_run` confirmation-gated. Host zone
+  never guessed; daemon still not an installed service.
+- Backup: target health records + warnings (stale,
+  capacity 75%/90%, never-checked, unreachable) behind
+  Health dialog section, CLI `--target-health/
+  --target-record/--target-check`, bus
+  `backup.target_health_list` sensitive read +
+  `backup.target_health_check` confirmation-gated.
+  Local metadata probes only; network probe backend
+  still owed (refuses honestly).
+- Office: what-if scenario manager / goal seek / data
+  tables over a safe formula model (0600 sidecar)
+  behind Sheets Data > What-if modal, CLI `--whatif/
+  --vars/--scenario/--goal/--table/--table2`, bus
+  `office.sheets_what_if_evaluate` +
+  `office.sheets_what_if_goal_seek` sensitive reads.
+  No Excel interop; apply writes model values only.
+- Store: price history + sale alerts (observations,
+  current/lowest/highest, armed/triggered/paused/
+  expired) behind Detail > Price history dialog, CLI
+  `--price-history/--price-record/--price-alert`, bus
+  `store.price_history_list` sensitive read +
+  `store.price_alert_plan` confirmation-gated. No price
+  feed/notification backend; buys nothing. Catalog
+  802 -> 810 measured. Still open: installed-service
+  daemon enforcement, network target probing, Excel
+  what-if interop, price feed/notifications, production
+  server/signing, real-host proof.
+
 ## Closed 2026-12-19 (Backup/Office/Store Leap-35, chief/bos-next20)
 
 - Office: tracked changes + redline (insert/delete/

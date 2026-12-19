@@ -655,3 +655,15 @@ live in `sharing.txt` / `bundles.txt` (strict atomic
 `store.bundle_plan`. Local records and quotes only: no
 family backend, checkout or payment exists, so nobody is
 granted access and plans buy nothing.
+
+## Leap-36 price history + sale alerts
+
+Recorded price observations (current/lowest/highest per
+app) and sale-alert rules (armed/triggered/paused/
+expired) live in `price-history.txt` (strict atomic
+0600) behind Detail > Price history, CLI
+`--price-history` / `--price-record` / `--price-alert`,
+and bus `store.price_history_list` +
+`store.price_alert_plan`. Local records only: no price
+feed, account or notification backend exists, so nobody
+is notified and nothing is bought.

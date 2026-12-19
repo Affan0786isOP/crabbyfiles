@@ -2340,6 +2340,66 @@ app, the testing still owed before the app can be called done.
       flow for the 16 new verbs (catalog/descriptor/dispatch
       unit-covered; no live agent session run)
 
+## Backup + Office + Store Leap-36 zone-tick/target/what-if/price (2026-12-19, chief/bos-next21)
+- [x] Offline evidence (2026-12-19, cargo --offline -j2,
+      debuginfo=0): crabby-backup 288 lib + 24 bin passed;
+      crabby-office 251 lib + 3 bin passed; crabby-store
+      221 lib + 35 bin passed; crabby-agent catalog pin
+      810 measured (802 base 21318f53 + 8 Leap-36 verbs).
+      New tests run exactly once (zone_tick 4 +
+      target_health 4 + backup GUI 1, what_if 5 + office
+      GUI 1, price_history 4 + store GUI 1).
+      Light/Dark/Glass renders visually read:
+      backup-zone-tick, backup-target-health,
+      office-what-if, store-price-history trios (service
+      dialog enlarged to fix last-line/button overlap,
+      target lines shortened, what-if card shortened,
+      all recaptured; Glass modals opaque, no
+      overlap/truncation of controls); gallery recount
+      exact: header == refs == disk == TOC == 2259
+      (Backup 87, Office 93, Store 81).
+      CLI smoke: backup add-job, --daemon-zone-plan
+      names exact job, --daemon-zone-once ran snapshot
+      then second tick NotDue skip, missing --tz and bad
+      zone refusals (exit 2); --target-record/--target-
+      check reachable + target-health.txt 0600, network
+      check refusal (nothing contacted), used-over-
+      capacity refusal; office --whatif scenarios/goal
+      seek/data table + what-if.txt 0600, missing-vars,
+      unbracketed-goal and unknown-variable refusals
+      (exit 2); store --price-record/--price-alert plan
+      then --confirm, observation at/below target
+      triggered locally, price-history.txt 0600, bad
+      currency and triggered-rearm refusals.
+      crabby-agent p1_registry 13/14 passed;
+      every_facade_action_registered_exactly_once fails on
+      this base for non-BOS facade verbs not yet bus-wired
+      here (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_* x3,
+      media.export/import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan) — all
+      6 Leap-36 p1 BOS verbs are present on both sides
+      (office what-if verbs are in the main catalog)
+- [ ] Backup zone tick + target health: installed OS
+      service enforcement (host-invoked today), transfer-
+      window throttling during runs, network target probe
+      backend, live capacity measurement; real backup
+      targets/restores on Windows/macOS/Linux; live-host
+      bus grant/confirmation for zone_tick_run/
+      target_health_check; real pointer/screen reader/
+      high-DPI, native-speaker review of es/fr/de
+- [ ] Office what-if: Excel/LibreOffice scenario, goal
+      seek and data-table interop, applying a scenario to
+      real sheet cells, real model source in the GUI
+      (demo Margin model today); live-host bus grants for
+      sheets_what_if_*; real pointer/screen reader/
+      high-DPI, native review
+- [ ] Store price history: production Store server/
+      signing/checkout, real price feed, account and
+      notification backend for sale alerts; live-host bus
+      grant/confirmation for price_alert_plan; real
+      pointer/screen reader/high-DPI, native review
+
 ## Backup + Office + Store Leap-35 tracked/window/sharing/bundles (2026-12-19, chief/bos-next20)
 - [x] Offline evidence (2026-12-19, cargo --offline -j2,
       debuginfo=0): crabby-backup 280 lib + 23 bin passed;

@@ -801,3 +801,11 @@ What does **not** exist — no compatibility is claimed:
   tracked formatting runs, comments anchored to ranges)
   is not implemented, and the GUI reviews a labelled
   demo revision (real revisions arrive via CLI/agent).
+
+- Leap-36 what-if analysis is a local formula model
+  (scenarios, goal seek by bisection, data tables,
+  0600 sidecar): Excel/LibreOffice scenario, goal-seek
+  and data-table interop is not implemented, applying a
+  scenario writes model variable values only (not sheet
+  cells), and the GUI panel seeds a labelled demo model
+  (real models arrive via CLI/agent).

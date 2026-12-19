@@ -744,6 +744,12 @@ const CATALOG: &[(&str, &str, &str, &str, &str)] = &[
     ("bundles_status", "Bundles open. Quotes only; Esc closes.", "Paquetes abiertos. Solo cotizaciones; Esc cierra.", "Lots ouverts. Devis uniquement ; Échap ferme.", "Bundles offen. Nur Angebote; Esc schließt."),
     ("bundles_quote", "Quote demo bundle", "Cotizar paquete demo", "Devis du lot démo", "Demo-Bundle-Angebot"),
     ("bundles_plan", "Record complete plan...", "Registrar plan...", "Enregistrer le plan...", "Vervollständigungsplan..."),
+    ("price_open", "Price history...", "Historial de precios...", "Historique des prix...", "Preisverlauf..."),
+    ("price_title", "Price history + sale alerts", "Historial de precios y alertas", "Historique des prix et alertes", "Preisverlauf + Sale-Alarme"),
+    ("price_note", "Recorded price observations and sale-alert rules. No price feed, account or notification backend exists: prices are only what was recorded here, nobody is notified, and nothing is bought.", "Observaciones de precios y reglas de alerta registradas. No hay fuente de precios, cuenta ni notificaciones: los precios son solo lo registrado aquí, nadie es avisado y nada se compra.", "Observations de prix et règles d'alerte enregistrées. Aucun flux de prix, compte ni notification : les prix sont seulement ceux enregistrés ici, personne n'est averti et rien n'est acheté.", "Aufgezeichnete Preisbeobachtungen und Sale-Alarmregeln. Kein Preisfeed, Konto oder Benachrichtigungs-Backend: Preise sind nur das hier Aufgezeichnete, niemand wird benachrichtigt und nichts wird gekauft."),
+    ("price_status", "Price history open. Local records only; Esc closes.", "Historial de precios abierto. Solo registros locales; Esc cierra.", "Historique des prix ouvert. Enregistrements locaux uniquement ; Échap ferme.", "Preisverlauf offen. Nur lokale Aufzeichnungen; Esc schließt."),
+    ("price_record", "Record free catalog price", "Registrar precio gratuito", "Enregistrer le prix gratuit", "Kostenlosen Preis aufzeichnen"),
+    ("price_plan", "Plan sale alert...", "Planificar alerta...", "Planifier l'alerte...", "Sale-Alarm planen..."),
     ("artifact_open_status", "Artifact picker open. Verify first; nothing installs until you confirm.", "Selector abierto. Verifica primero; nada se instala hasta confirmar.", "Sélecteur ouvert. Vérifiez d'abord ; rien ne s'installe avant confirmation.", "Artefakt-Auswahl offen. Zuerst prüfen; nichts installiert sich vor Bestätigung."),
 ];
 

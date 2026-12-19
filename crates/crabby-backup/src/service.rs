@@ -394,9 +394,9 @@ pub fn local_schedule_label(schedule: Schedule, zone: TimeZone) -> String {
 /// Disabled/Manual/NeverRun/Due/Overdue, missed counting
 /// (capped), grace split and next-run semantics cannot
 /// drift between the UTC daemon assessment and a stated-zone
-/// evaluation. Assessment only: the daemon tick itself
-/// still runs on the UTC template until a host states a
-/// zone for it, and this function runs nothing.
+/// evaluation. This function runs nothing; the stated-zone
+/// daemon tick that executes on this assessment is
+/// [`crate::zone_tick::run_zone_tick`] (Leap-36).
 pub fn assess_job_local(
     job: &BackupJob,
     last_success_unix: Option<u64>,

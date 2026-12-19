@@ -23,6 +23,7 @@ use crate::sheet::{
 };
 use crate::slides::{Deck, Layout, Shape, ShapeKind, TextAlign, CANVAS_H, CANVAS_W};
 use crate::tracked_changes::TrackedChanges;
+use crate::what_if::WhatIfModel;
 use crate::writer::{Align, Block, CharStyle, Document, ListKind, ParaStyle};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,6 +185,12 @@ pub struct OfficeApp {
     /// Demo apps show a labelled fixture and refuse to
     /// apply; pending text stays original until accepted.
     pub tracked_panel: Option<TrackedChanges>,
+    /// Sheets what-if analysis (Leap-36): scenario
+    /// manager / goal seek / data table over the shared
+    /// model. Demo apps refuse to apply a scenario.
+    pub whatif_panel: Option<WhatIfModel>,
+    pub whatif_view: usize,
+    pub whatif_pending_apply: bool,
 }
 
 /// State behind the mail-merge modal.
@@ -275,6 +282,9 @@ impl OfficeApp {
             chart_panel: None,
             merge_panel: None,
             tracked_panel: None,
+            whatif_panel: None,
+            whatif_view: 0,
+            whatif_pending_apply: false,
         }
     }
 
@@ -662,6 +672,9 @@ impl OfficeApp {
     pub fn escape(&mut self) {
         if self.pending_confirm.take().is_some() {
             self.status = self.locale.t("cancelled.edits").into();
+        } else if self.whatif_panel.take().is_some() {
+            self.whatif_pending_apply = false;
+            self.status = "What-if closed. Sheet unchanged.".into();
         } else if self.tracked_panel.take().is_some() {
             self.status = "Tracked changes closed. Document unchanged.".into();
         } else if self.merge_panel.take().is_some() {
@@ -1573,6 +1586,104 @@ impl OfficeApp {
         }
     }
 
+    /// Sheets Data > What-if (Leap-36): scenario manager,
+    /// goal seek and data table over the shared model. The
+    /// panel seeds the labelled Margin demo model; real
+    /// models arrive via the CLI/agent over the same model.
+    pub fn begin_what_if(&mut self) {
+        if self.mode != AppMode::Sheets {
+            self.status = self.locale.t("whatif.none").into();
+            return;
+        }
+        self.whatif_panel = Some(WhatIfModel::demo());
+        self.whatif_view = 0;
+        self.whatif_pending_apply = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("whatif.title"),
+            if self.demo {
+                "(demo model)"
+            } else {
+                "(demo model; CLI/agent for real models)"
+            }
+        );
+    }
+
+    pub fn whatif_lines(&self) -> Vec<String> {
+        let Some(model) = &self.whatif_panel else {
+            return Vec::new();
+        };
+        match self.whatif_view % 3 {
+            1 => {
+                let mut lines = vec![format!(
+                    "Goal seek: units for result 7800 in {} ({})",
+                    model.name, model.formula
+                )];
+                match model.goal_seek("units", 7800.0, 0.0, 2000.0) {
+                    Ok(seek) => lines.push(seek.line(7800.0)),
+                    Err(e) => lines.push(format!("Goal seek refused: {e}")),
+                }
+                lines.push("Preview only: the goal value is not applied to the sheet.".into());
+                lines
+            }
+            2 => model
+                .data_table(
+                    "units",
+                    &[100.0, 200.0, 400.0, 600.0],
+                    Some(("price", &[20.0, 25.0, 30.0])),
+                )
+                .unwrap_or_else(|e| vec![format!("Data table refused: {e}")]),
+            _ => model
+                .scenario_lines()
+                .unwrap_or_else(|e| vec![format!("What-if refused: {e}")]),
+        }
+    }
+
+    pub fn cycle_what_if(&mut self) {
+        self.whatif_view = (self.whatif_view + 1) % 3;
+        self.whatif_pending_apply = false;
+        self.status = format!(
+            "What-if view: {}",
+            ["scenarios", "goal seek", "data table"][self.whatif_view]
+        );
+    }
+
+    /// Two-step apply of the first scenario. Demo refuses
+    /// and persists/applies nothing.
+    pub fn apply_what_if(&mut self) {
+        if self.demo {
+            self.status =
+                "Demo what-if preview (in-memory only): applying is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        let Some(model) = &mut self.whatif_panel else {
+            return;
+        };
+        let Some(scenario) = model.scenarios.first().map(|s| s.name.clone()) else {
+            self.status = "What-if: no scenario to apply.".into();
+            return;
+        };
+        if !self.whatif_pending_apply {
+            match model.apply_plan(&scenario) {
+                Ok(plan) => {
+                    self.whatif_pending_apply = true;
+                    self.status = format!("Review: {} Then confirm.", plan.join(" "));
+                }
+                Err(e) => self.status = format!("What-if refused: {e}"),
+            }
+            return;
+        }
+        self.whatif_pending_apply = false;
+        match model.apply_scenario(&scenario) {
+            Ok(line) => {
+                self.dirty = true;
+                self.status = format!("What-if {line}; sheet cells unchanged.");
+            }
+            Err(e) => self.status = format!("What-if refused: {e}"),
+        }
+    }
+
     /// Writer Insert > Contents: insert a generated table of
     /// contents after the current paragraph (one undo step).
     /// No headings is an honest no-op, never an empty shell.
@@ -2358,6 +2469,14 @@ impl OfficeApp {
         {
             return;
         }
+        if self.whatif_panel.is_some()
+            && !matches!(
+                id,
+                "act:whatif-close" | "act:whatif-cycle" | "act:whatif-apply"
+            )
+        {
+            return;
+        }
         if self.rules_panel.is_some()
             && !id.starts_with("rule-row:")
             && !matches!(id, "act:rules-close" | "act:rules-delete")
@@ -2882,6 +3001,10 @@ impl OfficeApp {
             (_, "tracked-close") => self.escape(),
             (_, "tracked-accept-all") => self.resolve_tracked_all(true),
             (_, "tracked-reject-all") => self.resolve_tracked_all(false),
+            (AppMode::Sheets, "what-if") => self.begin_what_if(),
+            (_, "whatif-close") => self.escape(),
+            (_, "whatif-cycle") => self.cycle_what_if(),
+            (_, "whatif-apply") => self.apply_what_if(),
             (_, "rules-close") => self.escape(),
             (_, "rules-delete") => self.delete_selected_rule(),
             (_, "dv-pick-close") => self.escape(),
@@ -3097,6 +3220,7 @@ impl OfficeApp {
             || self.chart_panel.is_some()
             || self.merge_panel.is_some()
             || self.tracked_panel.is_some()
+            || self.whatif_panel.is_some()
         {
             return;
         }
@@ -3189,6 +3313,7 @@ impl OfficeApp {
             || self.chart_panel.is_some()
             || self.merge_panel.is_some()
             || self.tracked_panel.is_some()
+            || self.whatif_panel.is_some()
         {
             return;
         }
@@ -3721,6 +3846,7 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                     b("act:clear-validate", "Clear valid.", "clear-validate"),
                     b("act:rules", "Rules", "conditional"),
                     b("act:chart", "Chart", "chart"),
+                    b("act:what-if", "What-if", "chart"),
                     b("act:freeze", "Freeze", "freeze"),
                     b("act:insert-row", "Insert row", "row"),
                     b("act:merge", "Merge", "merge"),
@@ -8163,6 +8289,87 @@ fn draw_tracked_overlay(
     );
 }
 
+fn draw_whatif_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.whatif_panel.is_none() {
+        return;
+    }
+    p.fill_rect(
+        Rect::new(0.0, chrome::title_h(), w, h - chrome::title_h()),
+        Color::BLACK.with_alpha(96),
+    );
+    let card_w = 760.0f32.min(w - 48.0);
+    let card_h = 400.0f32.min(h - 100.0);
+    let card = Rect::new((w - card_w) / 2.0, (h - card_h) / 2.0, card_w, card_h);
+    chrome::card(p, card, pal, glass);
+    if glass {
+        // Modal surface is opaque in Glass too.
+        p.rounded_rect(card, 12.0, pal.paper);
+        p.border(card, 12.0, 1.2, pal.border_strong);
+    }
+    let x = card.x() + 24.0;
+    let inner_w = card_w - 48.0;
+    chrome::heading(
+        text,
+        p,
+        &text.fit(app.locale.t("whatif.title"), 17.0, inner_w),
+        x,
+        card.y() + 36.0,
+        pal,
+    );
+    let mut ly = card.y() + 64.0;
+    for line in text.wrap(app.locale.t("whatif.note"), 12.0, inner_w, 3) {
+        text.draw(p, &line, x, ly, 12.0, pal.muted);
+        ly += 18.0;
+    }
+    ly += 8.0;
+    let lines = app.whatif_lines();
+    for line in &lines {
+        if ly > card.bottom() - 70.0 {
+            break;
+        }
+        for wrapped in text.wrap(line, 13.0, inner_w, 3) {
+            if ly > card.bottom() - 70.0 {
+                break;
+            }
+            text.draw(p, &wrapped, x, ly, 13.0, pal.ink);
+            ly += 20.0;
+        }
+    }
+    app.hits.push_semantic(
+        Rect::new(x, card.y() + 44.0, inner_w, (card_h - 110.0).max(24.0)),
+        "whatif-summary",
+        HitMeta::button(format!(
+            "{}: {}",
+            app.locale.t("whatif.title"),
+            lines.join("; ")
+        ))
+        .role(ui::Role::Label)
+        .disabled(true),
+    );
+    let cycle = app.locale.t("whatif.cycle").to_string();
+    let apply = app.locale.t("whatif.apply").to_string();
+    draw_overlay_buttons(
+        app,
+        text,
+        p,
+        card,
+        pal,
+        &[
+            ("act:whatif-cycle", &cycle),
+            ("act:whatif-apply", &apply),
+            ("act:whatif-close", "Close"),
+        ],
+    );
+}
+
 fn draw_print_overlay(
     app: &mut OfficeApp,
     text: &Text,
@@ -8362,6 +8569,7 @@ pub fn draw(app: &mut OfficeApp, text: &Text, fb: &mut Framebuffer, w: f32, h: f
     draw_chart_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_merge_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_tracked_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_whatif_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_print_overlay(app, text, &mut p, w, h, &pal, glass);
     let status = app.status.clone();
     chrome::draw_statusbar(text, &mut p, w, h, &status, &right, app.kind, &pal);
@@ -8449,6 +8657,39 @@ mod tests {
         real.begin_tracked_changes_with(vec!["Alpha".into(), "Beta revised".into()], "Ada");
         real.resolve_tracked_all(true);
         assert!(real.doc.plain_text().contains("Beta revised"));
+        assert!(real.dirty);
+    }
+
+    #[test]
+    fn leap36_whatif_panel_demo_refuses_and_real_applies() {
+        let mut app = OfficeApp::new(ThemeKind::Light, AppMode::Sheets, true);
+        app.activate("act:what-if");
+        assert!(app.whatif_panel.is_some());
+        let lines = app.whatif_lines().join("\n");
+        assert!(lines.contains("Scenario Growth"), "{lines}");
+        app.activate("act:whatif-cycle");
+        assert!(app.whatif_lines().join("\n").contains("Goal seek"));
+        app.activate("act:whatif-cycle");
+        assert!(app.whatif_lines().join("\n").contains("Data table"));
+        app.activate("act:whatif-apply");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert_eq!(
+            app.whatif_panel.as_ref().unwrap().variables["units"],
+            400.0,
+            "demo applies nothing"
+        );
+        app.activate("act:whatif-close");
+        assert!(app.whatif_panel.is_none());
+        // Real app: two-step apply writes the model values.
+        let mut real = OfficeApp::new(ThemeKind::Light, AppMode::Sheets, false);
+        real.begin_what_if();
+        real.apply_what_if();
+        assert!(real.whatif_pending_apply);
+        real.apply_what_if();
+        assert_eq!(
+            real.whatif_panel.as_ref().unwrap().variables["units"],
+            600.0
+        );
         assert!(real.dirty);
     }
 

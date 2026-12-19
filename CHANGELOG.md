@@ -7,6 +7,72 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Backup + Office + Store Leap-36 (2026-12-19)
+- **Backup stated-zone daemon tick**: the Leap-32 local
+  assessment now executes — schedules read as local
+  wall-clock in a stated zone (fixed offset, US/EU DST;
+  spring-forward gap shifts forward, fall-back overlap
+  takes the earlier occurrence, so a daily job runs
+  exactly once per local day) through the same per-job
+  lock + persisted failure-backoff path as the UTC tick,
+  from one shared model (`src/zone_tick.rs`). Service
+  dialog zone-tick plan + two-step run (en/es/fr/de;
+  demo jobs refuse), CLI `--daemon-zone-plan <jobs>
+  --tz <zone>` / `--daemon-zone-once <jobs> --tz <zone>
+  [--skip-missed]`, bus `backup.zone_tick_plan`
+  (sensitive read) + `backup.zone_tick_run`
+  (confirmation-gated, approver text names the exact
+  jobs). The host zone is never guessed; retention is
+  never run implicitly.
+- **Backup target health**: recorded targets (local /
+  removable / network, capacity/used, last success,
+  last check, reachability states with legal transitions
+  only) with stale, capacity-pressure (75%/90%),
+  never-checked and unreachable warnings from one shared
+  model (`src/target_health.rs`, strict atomic 0600).
+  Health dialog target section + two-step destination
+  check (en/es/fr/de; demo fixture refuses), CLI
+  `--target-health <dir> [--target-record <spec>]
+  [--target-check <id>]`, bus
+  `backup.target_health_list` (sensitive read) +
+  `backup.target_health_check` (confirmation-gated).
+  Local/removable checks are real metadata probes that
+  write nothing; network targets refuse — no probe
+  backend exists and nothing is contacted.
+- **Office what-if analysis**: scenario manager, goal
+  seek (bisection inside stated bounds; unbracketed
+  targets refuse, never extrapolates) and one/two-
+  variable data tables over a safe formula model
+  (variables, arithmetic, min/max/abs/sqrt; unknown
+  variables, division by zero and non-finite results
+  refuse; strict atomic 0600 sidecar). Sheets Data >
+  What-if modal (scenarios/goal/table views, two-step
+  scenario apply, en/es/fr/de; demo refuses), CLI
+  `--whatif <formula> --vars x=1,y=2 [--scenario
+  Name:x=2] [--goal var:target:lo:hi] [--table
+  var:v1,v2 [--table2 var:v1,v2]] [--save-sidecar
+  <dir>]`, bus `office.sheets_what_if_evaluate` +
+  `office.sheets_what_if_goal_seek` (both sensitive
+  reads). Preview only: applying writes model values,
+  not sheet cells; Excel scenario/goal-seek interop is
+  not implemented.
+- **Store price history + sale alerts**: recorded price
+  observations (exact cents/currency/source/time,
+  current/lowest/highest per app) and sale-alert rules
+  (armed/triggered/paused/expired, terminal states never
+  re-arm; an observation at/below target triggers
+  locally, an expired alert lapses instead of firing)
+  from one shared model (`src/price_history.rs`, strict
+  atomic 0600). Detail > Price history dialog
+  en/es/fr/de, CLI `--price-history/--price-record/
+  --price-alert [--confirm]`, bus
+  `store.price_history_list` (sensitive read) +
+  `store.price_alert_plan` (confirmation-gated). Local
+  records only: no price feed, account or notification
+  backend exists, so nobody is notified and nothing is
+  bought. Agent catalog 802 -> 810 measured; gallery
+  2247 -> 2259.
+
 ### Backup + Office + Store Leap-35 (2026-12-19)
 - **Office tracked changes + redline**: two drafts align
   into pending insert/delete/replace/format changes with

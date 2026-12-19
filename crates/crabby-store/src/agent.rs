@@ -870,6 +870,62 @@ impl AgentApi {
         Ok(lines)
     }
 
+    /// Price history + sale alerts (Leap-36): local
+    /// records only; no price feed/notification backend.
+    pub fn price_history_list(&mut self, now: i64) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, _) = self.library_state("price_history_list", now)?;
+        let history = crate::price_history::load_price_history(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = history.lines(50);
+        self.log(
+            now,
+            "price_history_list",
+            history.summary(),
+            true,
+            "read-only; local records only, no price feed",
+        );
+        Ok(lines)
+    }
+
+    pub fn price_alert_plan(
+        &mut self,
+        app_id: &str,
+        currency: &str,
+        target_cents: u64,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("price_alert_plan", confirmed, now)?;
+        let (home, _) = self.library_state("price_alert_plan", now)?;
+        let mut history = crate::price_history::load_price_history(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let mut lines = history.alert_plan(app_id, currency, target_cents)?;
+        let line = history.record_alert(crate::price_history::SaleAlert {
+            app_id: app_id.to_string(),
+            currency: currency.to_string(),
+            target_cents,
+            state: crate::price_history::AlertState::Armed,
+            created_unix: now.max(0) as u64,
+            expires_unix: None,
+        })?;
+        crate::price_history::save_price_history(&home, &history)
+            .map_err(|e| format!("could not save price history: {e}"))?;
+        lines.push(format!("Recorded: {line}"));
+        self.log(
+            now,
+            "price_alert_plan",
+            format!("sale alert {app_id} {currency} {target_cents}"),
+            true,
+            "local record only; nobody notified, nothing bought",
+        );
+        Ok(lines)
+    }
+
     /// Gift / redeem code (Leap-34): format validation
     /// only. No account/balance backend exists; codes are
     /// never stored or logged (masked form only).
@@ -2511,6 +2567,24 @@ impl AgentApi {
             mk(
                 "bundle_plan",
                 "Record a complete-my-bundle plan naming exact missing apps and price; buys nothing, no payment backend (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "price_history_list",
+                "Recorded price observations + sale alerts (current/lowest/highest per app); local records only, no price feed or notification backend (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "price_alert_plan",
+                "Record a sale-alert plan for an exact app/currency/target price (local record only; nobody notified, nothing bought; needs store home)",
                 self.permissions.can_control && self.store_home.is_some(),
                 self.permissions.require_confirmation,
                 disk_reason.clone(),
