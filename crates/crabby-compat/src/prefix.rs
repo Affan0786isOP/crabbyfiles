@@ -603,9 +603,19 @@ impl PrefixRegistry {
             && path_text.as_bytes()[0].is_ascii_alphabetic()
             && path_text.as_bytes()[1] == b':'
             && matches!(path_text.as_bytes()[2], b'/' | b'\\');
+        // Shallow targets the delete plan would refuse are
+        // not registrable either (a `..` spelling of the root
+        // is caught by the normalized-depth check below).
+        let windows_shallow = windows_drive
+            && path_text[3..]
+                .split(['/', '\\'])
+                .filter(|seg| !seg.is_empty())
+                .count()
+                < 2;
         if path_text.is_empty()
             || !(prefix.path.is_absolute() || windows_drive)
             || prefix.path.parent().is_none()
+            || windows_shallow
         {
             return Err(format!(
                 "prefix path {} must be an absolute directory path",
@@ -638,6 +648,12 @@ impl PrefixRegistry {
             return Err(format!("prefix id {:?} already exists", prefix.id));
         }
         let normalized = normalized_path_for_compare(&prefix.path);
+        if !windows_drive && normalized.components().count() < 3 {
+            return Err(format!(
+                "prefix path {} is too shallow to be a managed prefix",
+                prefix.path.display()
+            ));
+        }
         if self.prefixes.iter().any(|p| p.path == prefix.path)
             || self.normalized_paths.contains(&normalized)
         {
@@ -694,7 +710,10 @@ impl PrefixRegistry {
         match self.prefixes.iter_mut().find(|p| p.id == id) {
             // Same timestamp rule as add: a mark before the
             // prefix existed (or absurd) is refused, not stored.
-            Some(p) if (p.created_unix..=253_402_300_799).contains(&at_unix) => {
+            Some(p)
+                if (p.created_unix..=253_402_300_799).contains(&at_unix)
+                    && p.last_used_unix.is_none_or(|last| at_unix >= last) =>
+            {
                 p.last_used_unix = Some(at_unix);
                 true
             }
@@ -2670,5 +2689,39 @@ mod tests {
         assert!(!reg.mark_used("outer", -1));
         assert!(!reg.mark_used("outer", 1_600_000_000));
         assert!(reg.mark_used("outer", 1_700_000_100));
+    }
+    // ---- proof round 8 seeded ----
+    #[test]
+    fn proof8_registry_path_spelling_and_mark_used_monotonic() {
+        let entry = |id: &str, path: &str| ManagedPrefix {
+            id: id.into(),
+            name: "P".into(),
+            path: PathBuf::from(path),
+            kind: PrefixKind::Wine,
+            arch: PrefixArch::Win64,
+            runtime_id: None,
+            created_unix: 1_700_000_000,
+            last_used_unix: None,
+        };
+        // `..` / `.` spellings rebind through symlinked
+        // ancestors and can name the root itself.
+        for path in [
+            "/tmp/x/../..",
+            "/home/u/..",
+            "/",
+            "/prefix",
+            "C:/",
+            "C:\\",
+            "C:/prefix",
+        ] {
+            let mut reg = PrefixRegistry::new();
+            assert!(reg.add(entry("p", path)).is_err(), "path {path}");
+        }
+        // last_used never moves backwards.
+        let mut reg = PrefixRegistry::new();
+        reg.add(entry("p", "/home/u/compat/p")).unwrap();
+        assert!(reg.mark_used("p", 1_700_000_100));
+        assert!(!reg.mark_used("p", 1_700_000_050));
+        assert_eq!(reg.get("p").unwrap().last_used_unix, Some(1_700_000_100));
     }
 }

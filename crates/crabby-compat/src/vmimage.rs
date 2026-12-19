@@ -240,6 +240,17 @@ pub fn parse_qcow2_header(bytes: &[u8]) -> Option<Qcow2Header> {
         if header_length >= 112 && *bytes.get(104)? != 0 {
             return None;
         }
+        // Bytes between the fixed fields and header_length are
+        // reserved (compression_type at 104 included: it is 0
+        // above whenever present).
+        if header_length > 104
+            && bytes
+                .get(104..header_length as usize)?
+                .iter()
+                .any(|&c| c != 0)
+        {
+            return None;
+        }
         (
             header_length,
             refcount_order,
@@ -357,6 +368,7 @@ pub fn parse_qcow2_header(bytes: &[u8]) -> Option<Qcow2Header> {
         cluster_size
     };
     let mut cursor = header_len;
+    let mut trailing_start = ext_limit;
     let mut seen_types: Vec<u32> = Vec::new();
     let mut backing_format: Option<String> = None;
     let mut bitmap_directory: Option<Qcow2BitmapDirectory> = None;
@@ -375,6 +387,7 @@ pub fn parse_qcow2_header(bytes: &[u8]) -> Option<Qcow2Header> {
             if ext_len != 0 {
                 return None;
             }
+            trailing_start = cursor + 8;
             break;
         }
         if seen_types.contains(&ext_type) {
@@ -425,6 +438,7 @@ pub fn parse_qcow2_header(bytes: &[u8]) -> Option<Qcow2Header> {
                     return None;
                 }
                 let mut seen_features: Vec<(u8, u8)> = Vec::new();
+                let mut seen_feature_names: Vec<&[u8]> = Vec::new();
                 for entry in data.chunks_exact(48) {
                     if entry[0] > 2 || entry[1] > 63 || entry[2] == 0 {
                         return None;
@@ -460,6 +474,12 @@ pub fn parse_qcow2_header(bytes: &[u8]) -> Option<Qcow2Header> {
                     if known.is_some_and(|k| k != &name[..name_len]) {
                         return None;
                     }
+                    // One bit per name too: the same label on
+                    // two bits makes the table ambiguous.
+                    if seen_feature_names.contains(&&name[..name_len]) {
+                        return None;
+                    }
+                    seen_feature_names.push(&name[..name_len]);
                 }
             }
             // Bitmaps extension. A present extension with the
@@ -523,6 +543,25 @@ pub fn parse_qcow2_header(bytes: &[u8]) -> Option<Qcow2Header> {
             _ => {}
         }
         cursor = padded_end;
+    }
+    // Unused header-cluster bytes are written zero: after the
+    // extension terminator (up to the backing name or cluster
+    // end) and after the backing name. Non-zero there is
+    // hidden data no reader interprets. Only the bytes the
+    // caller actually read can be checked.
+    let cluster_end = (cluster_size as usize).min(bytes.len());
+    let zero_range = |from: u64, to: usize| -> bool {
+        let from = from as usize;
+        from >= to
+            || bytes
+                .get(from..to)
+                .is_some_and(|r| r.iter().all(|&c| c == 0))
+    };
+    if !zero_range(trailing_start, (ext_limit as usize).min(cluster_end)) {
+        return None;
+    }
+    if backing_offset != 0 && !zero_range(backing_offset + backing_size as u64, cluster_end) {
+        return None;
     }
     // Presence rules: the bitmaps autoclear bit is an error
     // without the bitmaps extension, and the encryption
@@ -994,13 +1033,18 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
             let snap_l1_size = be_u32(&fixed, 8).unwrap();
             let id_size = u16::from_be_bytes([fixed[12], fixed[13]]) as u64;
             let name_size = u16::from_be_bytes([fixed[14], fixed[15]]) as u64;
+            let date_sec = be_u32(&fixed, 16).unwrap();
             let date_nsec = be_u32(&fixed, 20).unwrap();
             let vm_state_size = be_u32(&fixed, 32).unwrap();
             let extra_size = be_u32(&fixed, 36).unwrap() as u64;
             // A real snapshot always carries a unique id and a
             // name; an all-zero entry is table padding being
             // claimed as a snapshot.
-            if date_nsec >= 1_000_000_000
+            // date_sec is the snapshot creation time: epoch or
+            // pre-2000 values are forged (qcow2 snapshots do
+            // not predate the format), whatever the id/name say.
+            if date_sec < 946_684_800
+                || date_nsec >= 1_000_000_000
                 || snap_l1_size > MAX_QCOW2_L1_ENTRIES
                 || id_size == 0
                 || name_size == 0
@@ -1239,8 +1283,8 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
             || payload_bytes > enc.length
             || enc.length >= payload_bytes + cluster
             || !key_ok
-            || h[112..132].iter().all(|&c| c == 0)
-            || h[132..164].iter().all(|&c| c == 0)
+            || h[112..132].iter().all(|&c| c == h[112])
+            || h[132..164].iter().all(|&c| c == h[132])
             // PBKDF2 counts are benchmarked to ~1-2 s (millions
             // at most); an unbounded count hangs any opener.
             || be_u32(&h, 164).unwrap() == 0
@@ -1278,7 +1322,7 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
                         || iterations > 100_000_000
                         || stripes != 4000
                         || material_sectors < 2
-                        || h[slot + 8..slot + 40].iter().all(|&c| c == 0)
+                        || h[slot + 8..slot + 40].iter().all(|&c| c == h[slot + 8])
                         || h[slot + 8..slot + 40] == h[132..164]
                         || salts.contains(&&h[slot + 8..slot + 40])
                     {
@@ -1301,6 +1345,8 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
                     }
                     budget -= len / 8 + 1;
                     let mut any_nonzero = false;
+                    let mut first_byte: Option<u8> = None;
+                    let mut all_same = true;
                     let mut off = start;
                     let mut chunk = [0u8; 4096];
                     while off < end {
@@ -1309,9 +1355,18 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
                             return false;
                         }
                         any_nonzero |= chunk[..n].iter().any(|&c| c != 0);
+                        for &c in &chunk[..n] {
+                            match first_byte {
+                                None => first_byte = Some(c),
+                                Some(f) if f != c => all_same = false,
+                                _ => {}
+                            }
+                        }
                         off += n as u64;
                     }
-                    if !any_nonzero {
+                    // All-zero was wiped; all-one-byte cannot be
+                    // AFsplit output over a random salt either.
+                    if !any_nonzero || all_same {
                         return false;
                     }
                     material.push((start, end));
@@ -1325,6 +1380,44 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
         material.sort_unstable();
         if material.windows(2).any(|w| w[1].0 < w[0].1) {
             return false;
+        }
+        // Byte-identical AF material in two slots (different
+        // salts) is a copy, not two independently split keys:
+        // at most one of them can unlock. Exact compare,
+        // budget-charged per byte compared.
+        for i in 0..material.len() {
+            for j in i + 1..material.len() {
+                let (a, a_end) = material[i];
+                let (b, b_end) = material[j];
+                if a_end - a != b_end - b {
+                    continue;
+                }
+                let len = a_end - a;
+                if len / 8 + 1 > budget {
+                    return false;
+                }
+                budget -= len / 8 + 1;
+                let mut identical = true;
+                let mut off = 0u64;
+                let mut ca = [0u8; 4096];
+                let mut cb = [0u8; 4096];
+                while off < len {
+                    let n = ((len - off) as usize).min(ca.len());
+                    if !read_at(file, enc.offset + a + off, &mut ca[..n])
+                        || !read_at(file, enc.offset + b + off, &mut cb[..n])
+                    {
+                        return false;
+                    }
+                    if ca[..n] != cb[..n] {
+                        identical = false;
+                        break;
+                    }
+                    off += n as u64;
+                }
+                if identical {
+                    return false;
+                }
+            }
         }
     }
 
@@ -3601,6 +3694,7 @@ mod tests {
             b[e + 8..e + 12].copy_from_slice(&l1_size.to_be_bytes());
             b[e + 12..e + 14].copy_from_slice(&2u16.to_be_bytes()); // id size
             b[e + 14..e + 16].copy_from_slice(&4u16.to_be_bytes()); // name size
+            b[e + 16..e + 20].copy_from_slice(&1_700_000_000u32.to_be_bytes()); // date_sec
             b[e + 40..e + 42].copy_from_slice(format!("s{s}").as_bytes());
             b[e + 42..e + 46].copy_from_slice(format!("sn{:02}", s).as_bytes());
         }
@@ -4676,6 +4770,7 @@ mod proof3_qcow2_tests {
             put32(&mut b, e + 8, l1_size);
             b[e + 12..e + 14].copy_from_slice(&2u16.to_be_bytes()); // id size
             b[e + 14..e + 16].copy_from_slice(&4u16.to_be_bytes()); // name size
+            put32(&mut b, e + 16, 1_700_000_000); // date_sec
             b[e + 40..e + 42].copy_from_slice(format!("s{i}").as_bytes());
             b[e + 42..e + 46].copy_from_slice(format!("sn{i:02}").as_bytes());
         }
@@ -5898,15 +5993,21 @@ mod proof3_qcow2_tests {
         b[h + 72..h + 78].copy_from_slice(b"sha256");
         put32(&mut b, h + 104, 2048); // payload_offset sectors
         put32(&mut b, h + 108, 32); // key_bytes
-        b[h + 112..h + 132].fill(0xA5); // mk_digest
-        b[h + 132..h + 164].fill(0x5A); // mk_digest_salt
+        for i in 0..20 {
+            b[h + 112 + i] = (i as u8).wrapping_mul(37).wrapping_add(0xA5);
+        } // mk_digest
+        for i in 0..32 {
+            b[h + 132 + i] = (i as u8).wrapping_mul(53).wrapping_add(0x5A);
+        } // mk_digest_salt
         put32(&mut b, h + 164, 100_000); // mk_digest_iter
         b[h + 168..h + 204].copy_from_slice(b"12345678-1234-1234-1234-123456789abc");
         // Key slot 0 enabled; slots 1..8 disabled.
         let slot = h + 208;
         put32(&mut b, slot, 0x00AC_71F3);
         put32(&mut b, slot + 4, 100_000); // iterations
-        b[slot + 8..slot + 40].fill(0x3C); // salt
+        for i in 0..32 {
+            b[slot + 8 + i] = (i as u8).wrapping_mul(71).wrapping_add(0x3C);
+        } // salt
         put32(&mut b, slot + 40, 8); // key_material_offset sectors
         put32(&mut b, slot + 44, 4000); // stripes
         for i in 1..8 {
@@ -5914,7 +6015,9 @@ mod proof3_qcow2_tests {
         }
         // AF key material for slot 0 (sector 8, 32*4000 bytes):
         // real material is never all zero.
-        b[h + 4096..h + 4096 + 128_000].fill(0x6B);
+        for i in 0..128_000usize {
+            b[h + 4096 + i] = (i as u8).wrapping_mul(31).wrapping_add((i >> 8) as u8);
+        }
         put32(&mut b, 32, 2); // crypt_method LUKS
         let mut fde = Vec::new();
         fde.extend_from_slice(&lay.data_off.to_be_bytes());
@@ -6041,6 +6144,7 @@ mod proof3_qcow2_tests {
         put32(&mut b, e + 8, lay.l1_size);
         put16(&mut b, e + 12, 2); // id size
         put16(&mut b, e + 14, 4); // name size
+        put32(&mut b, e + 16, 1_700_000_000); // date_sec
         put32(&mut b, e + 32, vm_state_size);
         put32(&mut b, e + 36, extra.len() as u32);
         b[e + 40..e + 40 + extra.len()].copy_from_slice(extra);
@@ -6343,7 +6447,8 @@ mod proof3_qcow2_tests {
             (
                 "slot salt duplicates mk_digest_salt",
                 Box::new(move |b| {
-                    b[h + 216..h + 248].fill(0x5A);
+                    let salt: Vec<u8> = b[h + 132..h + 164].to_vec();
+                    b[h + 216..h + 248].copy_from_slice(&salt);
                 }),
             ),
             (
@@ -6428,5 +6533,68 @@ mod proof3_qcow2_tests {
         put32(&mut b, 100, 108);
         b[104] = 1;
         assert_refused(&b, "partial compression_type header");
+    }
+    // ---- proof round 8 seeded ----
+    #[test]
+    fn proof8_header_trailing_and_feature_name_dupes_refused() {
+        let spec = Spec {
+            data_clusters: 2,
+            ..Spec::default()
+        };
+        let (base, _lay) = build(&spec);
+        // Non-zero bytes after the extension terminator, in the
+        // unused header cluster: hidden data no reader interprets.
+        let mut b = base.clone();
+        let next = put_ext(&mut b, 104, 0x1234_5678, b"abc");
+        put_ext(&mut b, next, 0, &[]);
+        b[4096] = 0xFF;
+        assert_refused(&b, "header cluster trailing nonzero");
+        // Feature table: one name labelling two different bits.
+        let mut entries = vec![0u8; 96];
+        for (i, bit) in [0u8, 1].iter().enumerate() {
+            entries[i * 48] = 1;
+            entries[i * 48 + 1] = *bit;
+            entries[i * 48 + 2..i * 48 + 2 + 14].copy_from_slice(b"lazy refcounts");
+        }
+        let mut b = base.clone();
+        let next = put_ext(&mut b, 104, 0x6803_f857, &entries);
+        put_ext(&mut b, next, 0, &[]);
+        assert_refused(&b, "feature table duplicate name");
+        // Snapshot with epoch/zero creation date is forged.
+        let (mut b, lay) = build(&Spec::default());
+        put32(&mut b, lay.snap_off as usize + 16, 0);
+        assert_refused(&b, "snapshot date_sec zero");
+    }
+
+    #[test]
+    fn proof8_luks_constant_and_duplicated_material_refused() {
+        let (base, lay) = luks_image();
+        let h = lay.data_off as usize;
+        // Constant-byte digest/salt/AF material cannot be the
+        // output of PBKDF2/AFsplit over random salts.
+        for (why, off, len) in [
+            ("constant mk_digest", h + 112, 20usize),
+            ("constant mk_digest_salt", h + 132, 32),
+            ("constant slot salt", h + 216, 32),
+            ("constant AF material", h + 4096, 128_000),
+        ] {
+            let mut b = base.clone();
+            b[off..off + len].fill(0x5A);
+            assert_refused(&b, why);
+        }
+        // Second enabled slot carrying a byte-identical copy of
+        // slot 0's AF material (different salt/offset).
+        let mut b = base.clone();
+        let slot1 = h + 208 + 48;
+        put32(&mut b, slot1, 0x00AC_71F3);
+        put32(&mut b, slot1 + 4, 100_000);
+        for i in 0..32 {
+            b[slot1 + 8 + i] = (i as u8).wrapping_mul(29).wrapping_add(7);
+        }
+        put32(&mut b, slot1 + 40, 264);
+        put32(&mut b, slot1 + 44, 4000);
+        let material: Vec<u8> = b[h + 4096..h + 4096 + 128_000].to_vec();
+        b[h + 264 * 512..h + 264 * 512 + 128_000].copy_from_slice(&material);
+        assert_refused(&b, "duplicated AF material across slots");
     }
 }

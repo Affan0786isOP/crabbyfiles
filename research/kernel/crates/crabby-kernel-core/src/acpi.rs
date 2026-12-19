@@ -131,6 +131,14 @@ pub fn parse_sdt(bytes: &[u8]) -> Result<SdtHeader, AcpiError> {
         || bytes[10..16]
             .iter()
             .any(|&b| b != 0 && !(0x20..=0x7E).contains(&b))
+        // OEM table id (16..24) and creator id (28..32) are
+        // printable labels too, zero padding aside.
+        || bytes[16..24]
+            .iter()
+            .any(|&b| b != 0 && !(0x20..=0x7E).contains(&b))
+        || bytes[28..32]
+            .iter()
+            .any(|&b| b != 0 && !(0x20..=0x7E).contains(&b))
     {
         return Err(AcpiError::BadSignature);
     }
@@ -404,6 +412,18 @@ pub fn decode_gas(bytes: &[u8]) -> Option<Gas> {
     let access_bits = [0u16, 8, 16, 32, 64][gas.access_size as usize];
     if access_bits != 0 && gas.bit_offset as u16 >= access_bits {
         return None;
+    }
+    // System I/O addresses are port numbers (64K space); a
+    // system-memory access must be naturally aligned for its
+    // encoded width.
+    if gas.address_space == 1 && gas.address > 0xFFFF {
+        return None;
+    }
+    if gas.address_space == 0 && access_bits >= 8 {
+        let access_bytes = (access_bits / 8) as u64;
+        if gas.address % access_bytes != 0 {
+            return None;
+        }
     }
     Some(gas)
 }
@@ -723,6 +743,15 @@ pub fn parse_fadt(bytes: &[u8]) -> Result<Fadt, AcpiError> {
         None
     };
     let sci_interrupt = u16::from_le_bytes(bytes[46..48].try_into().unwrap());
+    // SCI 0 is the timer IRQ, never the ACPI SCI; SMI
+    // enable/disable values must differ when an SMI command
+    // port exists to receive them.
+    if sci_interrupt == 0
+        || (u32_at(48) != 0 && bytes[52] == bytes[53])
+        || (u32_at(48) == 0 && (bytes[52] != 0 || bytes[53] != 0))
+    {
+        return Err(AcpiError::BadLength);
+    }
     let smi_command_port = u32_at(48);
     let pm1a_evt = gas_at(bytes, 148, len, pm1_event_len)?
         .or_else(|| io_block_gas(u32_at(56), pm1_event_len.saturating_mul(8)));
@@ -1608,6 +1637,8 @@ mod proof_kc_tests {
         b[45] = 1;
         b[46..48].copy_from_slice(&9u16.to_le_bytes());
         b[48..52].copy_from_slice(&0xB2u32.to_le_bytes());
+        b[52] = 0xA0;
+        b[53] = 0xA1;
         b[56..60].copy_from_slice(&0x400u32.to_le_bytes());
         b[64..68].copy_from_slice(&0x404u32.to_le_bytes());
         b[76..80].copy_from_slice(&0x408u32.to_le_bytes());
@@ -1803,7 +1834,10 @@ mod proof3_tests {
         b[8] = 6;
         b[36..40].copy_from_slice(&0x7FFF_0000u32.to_le_bytes());
         b[40..44].copy_from_slice(&0x7FFE_0000u32.to_le_bytes());
+        b[46..48].copy_from_slice(&9u16.to_le_bytes());
         b[48..52].copy_from_slice(&0xB2u32.to_le_bytes());
+        b[52] = 0xA0;
+        b[53] = 0xA1;
         b[56..60].copy_from_slice(&0x600u32.to_le_bytes());
         b[64..68].copy_from_slice(&0x604u32.to_le_bytes());
         b[76..80].copy_from_slice(&0x608u32.to_le_bytes());
@@ -1956,6 +1990,8 @@ mod proof6_unwalked_fields_tests {
         b[45] = 1;
         b[46..48].copy_from_slice(&9u16.to_le_bytes());
         b[48..52].copy_from_slice(&0xB2u32.to_le_bytes());
+        b[52] = 0xA0;
+        b[53] = 0xA1;
         b[56..60].copy_from_slice(&0x400u32.to_le_bytes()); // PM1a_EVT
         b[64..68].copy_from_slice(&0x404u32.to_le_bytes()); // PM1a_CNT
         b[76..80].copy_from_slice(&0x408u32.to_le_bytes()); // PM_TMR
@@ -2270,5 +2306,51 @@ mod proof6_unwalked_fields_tests {
         fix(&mut b[..52]);
         assert_eq!(xsdt_entry(&b[..52], 0), Some(0xF_1000));
         assert_eq!(xsdt_entry(&b[..52], 1), None, "duplicate xsdt entry");
+    }
+    // ---- proof round 8 seeded ----
+    #[test]
+    fn proof8_sdt_labels_gas_io_and_fadt_sci_walked() {
+        // OEM table id / creator id are printable labels.
+        let mut b = [0u8; 36];
+        b[0..4].copy_from_slice(b"XSDT");
+        b[4..8].copy_from_slice(&36u32.to_le_bytes());
+        b[8] = 1;
+        b[10..16].copy_from_slice(b"CRABBY");
+        b[16] = 0x01; // OEM table id control byte
+        fix(&mut b[..36]);
+        assert!(parse_sdt(&b).is_err(), "OEM table id control");
+        let mut b = [0u8; 36];
+        b[0..4].copy_from_slice(b"XSDT");
+        b[4..8].copy_from_slice(&36u32.to_le_bytes());
+        b[8] = 1;
+        b[10..16].copy_from_slice(b"CRABBY");
+        b[28] = 0x7F; // creator id DEL
+        fix(&mut b[..36]);
+        assert!(parse_sdt(&b).is_err(), "creator id DEL");
+        // System-I/O GAS past the 64K port space, and a
+        // misaligned system-memory qword access.
+        let mut gas = [0u8; 12];
+        gas[0] = 1;
+        gas[1] = 8;
+        gas[3] = 1;
+        gas[4..12].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        assert!(decode_gas(&gas).is_none(), "IO GAS past port space");
+        let mut gas = [0u8; 12];
+        gas[0] = 0;
+        gas[1] = 64;
+        gas[3] = 4;
+        gas[4..12].copy_from_slice(&0x1004u64.to_le_bytes());
+        assert!(decode_gas(&gas).is_none(), "misaligned qword GAS");
+        // FADT with SCI interrupt 0 (the timer IRQ, never SCI)
+        // and SMI enable/disable claiming the same value.
+        let mut bad = fadt();
+        bad[46..48].copy_from_slice(&0u16.to_le_bytes());
+        fix(&mut bad);
+        assert!(parse_fadt(&bad).is_err(), "SCI 0");
+        let mut bad = fadt();
+        bad[52] = 0xA0;
+        bad[53] = 0xA0;
+        fix(&mut bad);
+        assert!(parse_fadt(&bad).is_err(), "acpi enable == disable");
     }
 }
