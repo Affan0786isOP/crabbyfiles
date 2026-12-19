@@ -8,8 +8,15 @@ Auto/Basic/Digest RFC 7616/Bearer RFC 6750 in
 discovery; Bearer tokens mint/refresh from the shared OAuth
 vault in `src/oauth_vault.rs` — blank token in the dialog
 mints calendar-scoped tokens from the Crabby Mail sign-in
-grant, cached with rotation tracking; mock/loopback-tested,
-no live provider proof yet),
+grant read directly from the shared OS keychain
+(`src/keychain.rs`, Leap-21, identical addressing/backend to
+Mail; rotation written back, revoked grants deleted, env
+refresh token only as session fallback), cached with
+rotation tracking; Microsoft accounts sync over Microsoft
+Graph instead (`src/graph.rs`: calendarView window merge by
+Graph id, no CalDAV endpoint exists for Microsoft 365, no
+delta token persisted yet); mock/loopback-tested, no live
+provider proof yet),
 scheduling
 assistant, availability and conflict planning, sharing/RSVP,
 and a semantic agent facade. Pure Rust; the binary renders

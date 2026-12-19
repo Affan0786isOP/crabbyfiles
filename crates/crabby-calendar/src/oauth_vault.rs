@@ -32,9 +32,11 @@
 //!   the dialog hint, not hidden.
 //! - Scope honesty mirrors Mail: Google CalDAV needs
 //!   `https://www.googleapis.com/auth/calendar`; Microsoft
-//!   calendar scopes exist but Microsoft 365 has no CalDAV
-//!   endpoint, so minting works and CalDAV sync against
-//!   Microsoft still will not — the provider preset says so.
+//!   calendar scopes are Graph scopes
+//!   (`https://graph.microsoft.com/Calendars.ReadWrite`)
+//!   because Microsoft 365 has no CalDAV endpoint; minted
+//!   Microsoft tokens are spent by `crate::graph`, never
+//!   against a CalDAV URL.
 //!   Yahoo's CalDAV OAuth scope is not documented well
 //!   enough to ship, so Yahoo minting refuses instead of
 //!   inventing a scope string. A mail-only grant refreshed
@@ -48,6 +50,7 @@
 use std::fmt;
 
 use crate::dav_auth::{AuthMode, DavCredential};
+use crate::keychain::SecretStore;
 
 /// OS-keychain service Crabby Mail files OAuth refresh
 /// tokens under. Calendar uses the same addressing so one
@@ -94,11 +97,11 @@ pub const MICROSOFT: CalendarOAuthProvider = CalendarOAuthProvider {
     name: "Microsoft (Outlook / Microsoft 365)",
     token_endpoint: "https://login.microsoftonline.com/common/oauth2/v2.0/token",
     calendar_scopes: &[
-        "https://outlook.office.com/Calendars.ReadWrite",
+        "https://graph.microsoft.com/Calendars.ReadWrite",
         "offline_access",
     ],
-    // No CalDAV endpoint exists for Microsoft 365; minting
-    // is ready for a Graph client, CalDAV sync is not.
+    // No CalDAV endpoint exists for Microsoft 365; minted
+    // tokens go to the Graph client (`crate::graph`).
     caldav_url: None,
 };
 
@@ -114,6 +117,49 @@ pub const PROVIDERS: [CalendarOAuthProvider; 3] = [GOOGLE, MICROSOFT, YAHOO];
 
 pub fn provider_by_id(id: &str) -> Option<CalendarOAuthProvider> {
     PROVIDERS.iter().find(|p| p.id == id).copied()
+}
+
+/// Where a provider's minted calendar token is actually
+/// spent. Microsoft is Graph, never CalDAV; Yahoo has a
+/// CalDAV endpoint but no documented OAuth scope, so its
+/// surface is honestly unsupported for minting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CalendarSurface {
+    CalDav(&'static str),
+    MicrosoftGraph,
+    Unsupported,
+}
+
+impl CalendarOAuthProvider {
+    pub fn surface(&self) -> CalendarSurface {
+        if self.calendar_scopes.is_empty() {
+            CalendarSurface::Unsupported
+        } else if self.id == "microsoft" {
+            CalendarSurface::MicrosoftGraph
+        } else if let Some(url) = self.caldav_url {
+            CalendarSurface::CalDav(url)
+        } else {
+            CalendarSurface::Unsupported
+        }
+    }
+    pub fn surface_label(&self) -> &'static str {
+        match self.surface() {
+            CalendarSurface::CalDav(_) => "CalDAV",
+            CalendarSurface::MicrosoftGraph => "Microsoft Graph (no CalDAV endpoint)",
+            CalendarSurface::Unsupported => "unsupported (no documented OAuth scope)",
+        }
+    }
+}
+
+/// Where the vault's refresh token came from; only the
+/// keychain source is written back on rotation / deleted
+/// on revocation, env tokens stay session-only.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RefreshSource {
+    #[default]
+    Session,
+    SharedKeychain,
+    Environment,
 }
 
 /// Guess the provider from the account username domain or
@@ -449,6 +495,13 @@ pub struct CalendarOAuthVault {
     /// ([`shared_refresh_key`]) and calls
     /// [`CalendarOAuthVault::mark_rotation_persisted`].
     rotated_refresh_token: Option<String>,
+    /// Account the shared keychain entry is filed under.
+    account_email: Option<String>,
+    source: RefreshSource,
+    /// Set when the provider said `invalid_grant`; the host
+    /// deletes the shared keychain entry (the grant is dead
+    /// for Mail too) via `forget_in_keychain`.
+    grant_revoked: bool,
 }
 
 impl fmt::Debug for CalendarOAuthVault {
@@ -493,6 +546,9 @@ impl CalendarOAuthVault {
             refresh_token,
             cached: None,
             rotated_refresh_token: None,
+            account_email: None,
+            source: RefreshSource::Session,
+            grant_revoked: false,
         })
     }
 
@@ -520,6 +576,125 @@ impl CalendarOAuthVault {
             return Ok(None);
         }
         CalendarOAuthVault::new(provider, client_id, refresh_token).map(Some)
+    }
+
+    /// Build from the shared OS keychain entry Mail filed at
+    /// sign-in (`SHARED_KEYCHAIN_SERVICE` /
+    /// `shared_refresh_key`). `Ok(None)` when the keychain
+    /// holds no entry for this account or no client id is
+    /// configured; a keychain *error* (locked/unavailable)
+    /// is surfaced, never silently treated as signed out.
+    pub fn from_keychain_for(
+        store: &dyn SecretStore,
+        username: &str,
+        server_url: &str,
+    ) -> Result<Option<CalendarOAuthVault>, String> {
+        let Some(provider) = provider_for_account(username, server_url) else {
+            return Ok(None);
+        };
+        let Some(client_id) = client_id_from_env(&provider) else {
+            return Ok(None);
+        };
+        let key = shared_refresh_key(username, provider.id);
+        let Some(refresh_token) = store
+            .get(SHARED_KEYCHAIN_SERVICE, &key)
+            .map_err(|e| format!("reading the shared OAuth sign-in: {e}"))?
+        else {
+            return Ok(None);
+        };
+        if refresh_token.trim().is_empty() {
+            return Ok(None);
+        }
+        let mut vault = CalendarOAuthVault::new(provider, client_id, refresh_token)?;
+        vault.account_email = Some(username.trim().to_ascii_lowercase());
+        vault.source = RefreshSource::SharedKeychain;
+        Ok(Some(vault))
+    }
+
+    /// Shared sign-in resolution order: OS keychain first
+    /// (what Mail's combined sign-in filed), env refresh
+    /// token as the session-only fallback.
+    pub fn from_shared_for(
+        store: &dyn SecretStore,
+        username: &str,
+        server_url: &str,
+    ) -> Result<Option<CalendarOAuthVault>, String> {
+        if let Some(vault) = Self::from_keychain_for(store, username, server_url)? {
+            return Ok(Some(vault));
+        }
+        match Self::from_env_for(username, server_url)? {
+            Some(mut vault) => {
+                vault.account_email = Some(username.trim().to_ascii_lowercase());
+                vault.source = RefreshSource::Environment;
+                Ok(Some(vault))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn source(&self) -> RefreshSource {
+        self.source
+    }
+
+    pub fn grant_revoked(&self) -> bool {
+        self.grant_revoked
+    }
+
+    /// Persist a rotated refresh token back to the shared
+    /// keychain entry. No-op (Ok) when nothing rotated or
+    /// the token is session/env-only; on write failure the
+    /// rotation stays pending so the host can retry and the
+    /// status line can say so.
+    pub fn persist_rotation(&mut self, store: &dyn SecretStore) -> Result<bool, String> {
+        let (Some(rotated), Some(email)) = (&self.rotated_refresh_token, &self.account_email)
+        else {
+            return Ok(false);
+        };
+        if self.source != RefreshSource::SharedKeychain {
+            return Ok(false);
+        }
+        let key = shared_refresh_key(email, self.provider.id);
+        store
+            .set(SHARED_KEYCHAIN_SERVICE, &key, rotated)
+            .map_err(|e| format!("writing the rotated OAuth token to the keychain: {e}"))?;
+        self.rotated_refresh_token = None;
+        Ok(true)
+    }
+
+    /// Delete the shared keychain entry after revocation.
+    /// Only acts when this vault came from the keychain and
+    /// the provider actually revoked the grant.
+    pub fn forget_in_keychain(&mut self, store: &dyn SecretStore) -> Result<bool, String> {
+        if !self.grant_revoked || self.source != RefreshSource::SharedKeychain {
+            return Ok(false);
+        }
+        let Some(email) = &self.account_email else {
+            return Ok(false);
+        };
+        let key = shared_refresh_key(email, self.provider.id);
+        let removed = store
+            .delete(SHARED_KEYCHAIN_SERVICE, &key)
+            .map_err(|e| format!("removing the revoked OAuth sign-in: {e}"))?;
+        self.grant_revoked = false;
+        Ok(removed)
+    }
+
+    /// Mint, then write any rotation back to the shared
+    /// keychain. A keychain write failure does not fail the
+    /// sync (the access token is valid); it stays pending
+    /// and is reported in the returned warning.
+    pub fn mint_persisting(
+        &mut self,
+        endpoint: &dyn TokenEndpoint,
+        store: &dyn SecretStore,
+        now_unix: i64,
+    ) -> Result<(String, Option<String>), String> {
+        let token = self.mint(endpoint, now_unix)?;
+        let warning = match self.persist_rotation(store) {
+            Ok(_) => None,
+            Err(e) => Some(e),
+        };
+        Ok((token, warning))
     }
 
     pub fn provider(&self) -> CalendarOAuthProvider {
@@ -562,6 +737,7 @@ impl CalendarOAuthVault {
                 self.provider.name
             )),
             Err(e) if is_invalid_grant(&e) => {
+                self.grant_revoked = true;
                 self.clear();
                 Err("OAuth sign-in expired or was revoked; sign in again in Crabby Mail.".into())
             }
@@ -737,6 +913,84 @@ mod tests {
         // Microsoft mints but has no CalDAV endpoint; say so.
         assert!(MICROSOFT.caldav_url.is_none());
         assert!(!MICROSOFT.calendar_scopes.is_empty());
+    }
+
+    #[test]
+    fn shared_keychain_round_trip_rotation_and_revocation() {
+        use crate::keychain::MemorySecretStore;
+        let store = MemorySecretStore::new();
+        // Nothing filed yet: honestly None, env not consulted.
+        assert!(CalendarOAuthVault::from_keychain_for(
+            &store,
+            "ada@gmail.com",
+            "https://apidata.googleusercontent.com/caldav/v2/"
+        )
+        .unwrap()
+        .is_none());
+        store
+            .set(
+                SHARED_KEYCHAIN_SERVICE,
+                &shared_refresh_key("ada@gmail.com", "google"),
+                "refresh-1",
+            )
+            .unwrap();
+        // Client id comes from env; without one, still None
+        // (no embedded id is invented). Set it for this test
+        // process only if absent.
+        if client_id_from_env(&GOOGLE).is_none() {
+            std::env::set_var("CRABBY_OAUTH_CLIENT_ID_GOOGLE", "client-123");
+        }
+        let mut vault = CalendarOAuthVault::from_shared_for(
+            &store,
+            "Ada@Gmail.com",
+            "https://apidata.googleusercontent.com/caldav/v2/",
+        )
+        .unwrap()
+        .expect("keychain entry resolves");
+        assert_eq!(vault.source(), RefreshSource::SharedKeychain);
+        // Mint rotates; persist writes back to the same entry.
+        let endpoint = CountingEndpoint {
+            calls: Mutex::new(Vec::new()),
+            response:
+                r#"{"access_token":"ya29.cal","expires_in":3600,"refresh_token":"refresh-2"}"#
+                    .into(),
+        };
+        let (token, warning) = vault.mint_persisting(&endpoint, &store, 1_000).unwrap();
+        assert_eq!(token, "ya29.cal");
+        assert!(warning.is_none());
+        assert_eq!(
+            store
+                .get(
+                    SHARED_KEYCHAIN_SERVICE,
+                    &shared_refresh_key("ada@gmail.com", "google")
+                )
+                .unwrap()
+                .as_deref(),
+            Some("refresh-2")
+        );
+        // Revocation deletes the shared entry.
+        let endpoint = CountingEndpoint {
+            calls: Mutex::new(Vec::new()),
+            response: r#"{"error":"invalid_grant"}"#.into(),
+        };
+        assert!(vault.mint(&endpoint, 1_000 + 7200).is_err());
+        assert!(vault.grant_revoked());
+        assert!(vault.forget_in_keychain(&store).unwrap());
+        assert!(store.is_empty());
+    }
+
+    #[test]
+    fn provider_surfaces_are_honest() {
+        assert_eq!(
+            GOOGLE.surface(),
+            CalendarSurface::CalDav("https://apidata.googleusercontent.com/caldav/v2/")
+        );
+        assert_eq!(MICROSOFT.surface(), CalendarSurface::MicrosoftGraph);
+        assert!(MICROSOFT.surface_label().contains("Graph"));
+        assert_eq!(YAHOO.surface(), CalendarSurface::Unsupported);
+        assert!(MICROSOFT
+            .calendar_scopes
+            .contains(&"https://graph.microsoft.com/Calendars.ReadWrite"));
     }
 
     #[test]

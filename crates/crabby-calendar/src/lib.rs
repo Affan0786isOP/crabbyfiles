@@ -71,9 +71,11 @@ pub use conflict_planner::{
 pub mod datetime;
 pub mod demo;
 pub mod exceptions;
+pub mod graph;
 pub mod i18n;
 pub mod ics;
 pub mod itip;
+pub mod keychain;
 pub use itip::{
     accept_counter, apply_itip, apply_proposal, build_add, build_cancel, build_cancel_document,
     build_counter, build_decline_counter, build_imip_body, build_invite_handoffs, build_publish,
@@ -180,10 +182,21 @@ pub use exceptions::{
     cancel_occurrence, detach_occurrence, excluded_occurrences, recurrence_summary,
     restore_occurrence, DetachedOccurrence, ExceptionError, OccurrenceEdit, RecurrenceSummary,
 };
+pub use graph::{
+    create_event as graph_create_event, delete_event as graph_delete_event,
+    fetch_calendar_view as graph_fetch_calendar_view, graph_error,
+    list_calendars as graph_list_calendars, merge_graph_fetch, update_event as graph_update_event,
+    GraphCalendar, GraphFetch, GraphMergeReport, GraphResponse, GraphTransport,
+    HttpsGraphTransport, GRAPH_BASE, GRAPH_CALENDAR_SCOPE,
+};
 pub use i18n::LocaleNames;
 pub use ics::{
     merge_import, parse_ics, parse_vtimezone, write_ics, write_invitation_ics, write_vtimezone,
     IcsError, IcsImport, MergeReport, MAX_ICS_BYTES, MAX_ICS_EVENTS,
+};
+pub use keychain::{
+    KeychainError as CalendarKeychainError, MemorySecretStore as CalendarMemorySecretStore,
+    SecretStore as CalendarSecretStore, SystemSecretStore as CalendarSystemSecretStore,
 };
 pub use model::{
     format_interval_seconds, Calendar, CalendarStore, Event, EventStatus, Frequency, Occurrence,
@@ -194,7 +207,8 @@ pub use model::{
 pub use oauth_vault::{
     client_id_from_env as calendar_oauth_client_id_from_env,
     provider_for_account as calendar_oauth_provider_for_account, shared_refresh_key,
-    CalendarOAuthProvider, CalendarOAuthVault, HttpsTokenEndpoint as CalendarHttpsTokenEndpoint,
+    CalendarOAuthProvider, CalendarOAuthVault, CalendarSurface,
+    HttpsTokenEndpoint as CalendarHttpsTokenEndpoint, RefreshSource,
     REFRESH_TOKEN_ENV as CALENDAR_OAUTH_REFRESH_TOKEN_ENV,
     SHARED_KEYCHAIN_SERVICE as OAUTH_SHARED_KEYCHAIN_SERVICE,
 };
