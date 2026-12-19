@@ -112,33 +112,56 @@ impl Text {
         self.draw(p, s, cx - self.width(s, size) / 2.0, baseline, size, color);
     }
     fn fit(&self, s: &str, size: f32, max: f32) -> String {
-        if self.width(s, size) <= max {
-            return s.into();
-        }
+        // Linear, bounded scan: re-measuring the growing prefix per
+        // char is quadratic on long dependency lists/descriptions.
+        let ellipsis_w = self.width("\u{2026}", size);
         let mut out = String::new();
-        for ch in s.chars() {
-            if self.width(&out, size) + self.width("…", size) > max {
+        let mut w = 0.0f32;
+        let mut truncated = false;
+        for ch in s.chars().take(4096) {
+            let mut buf = [0u8; 4];
+            let cw = self.width(ch.encode_utf8(&mut buf), size);
+            if w + cw > max {
+                truncated = true;
                 break;
             }
+            w += cw;
             out.push(ch);
         }
-        out.push('…');
+        if !truncated && s.chars().count() > 4096 {
+            truncated = true;
+        }
+        if truncated {
+            while w + ellipsis_w > max && out.pop().is_some() {
+                // Recompute only on the (short) visible prefix.
+                w = self.width(&out, size);
+            }
+            out.push('\u{2026}');
+        }
         out
     }
     fn wrap(&self, s: &str, size: f32, max: f32, max_lines: usize) -> Vec<String> {
         let mut lines: Vec<String> = Vec::new();
         let mut cur = String::new();
-        for word in s.split_whitespace() {
-            let trial = if cur.is_empty() {
-                word.to_string()
+        let mut cur_w = 0.0f32;
+        let space_w = self.width(" ", size);
+        for word in s.split_whitespace().take(1024) {
+            let word_w = self.width(word, size);
+            let trial_w = if cur.is_empty() {
+                word_w
             } else {
-                format!("{cur} {word}")
+                cur_w + space_w + word_w
             };
-            if self.width(&trial, size) <= max || cur.is_empty() {
-                cur = trial;
+            if trial_w <= max || cur.is_empty() {
+                if !cur.is_empty() {
+                    cur.push(' ');
+                }
+                cur.push_str(word);
+                cur_w = trial_w;
             } else {
-                lines.push(cur);
+                lines.push(std::mem::take(&mut cur));
                 cur = word.to_string();
+                cur_w = word_w;
                 if lines.len() == max_lines {
                     break;
                 }

@@ -347,6 +347,10 @@ fn outcome_inner(
         .filter(|e| e.kind == "refused")
         .filter_map(|e| e.field("code").map(str::to_string))
         .collect();
+    // A refused event without a code is still a refusal:
+    // counting only coded ones let a success verdict ride
+    // alongside a codeless refusal.
+    let refused_events = events.iter().filter(|e| e.kind == "refused").count();
     let validated: Vec<&HelperEvent> = events.iter().filter(|e| e.kind == "validated").collect();
     if let Some((mode, approved_digest, typed_device)) = bound {
         for event in &validated {
@@ -387,8 +391,8 @@ fn outcome_inner(
                 "helper verdict {verdict} but exit code {exit_code:?}; outcome unknown"
             ));
         }
-        if !refusal_codes.is_empty() {
-            return Err("helper reported success alongside refusal codes".into());
+        if refused_events > 0 {
+            return Err("helper reported success alongside refusal events".into());
         }
     }
     Ok(HelperOutcome {
@@ -1568,5 +1572,26 @@ mod tests {
             assert!(err.contains("boom detail"), "{err}");
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn codeless_refusal_beside_success_refuses() {
+        // event=refused with no code= still contradicts a
+        // success verdict; counting only coded refusals let
+        // this through as validated.
+        let req = request(false);
+        let text = format!(
+            "event=validated digest={} target={}\nevent=refused\nevent=finished verdict=validated\n",
+            req.approved_digest, req.typed_device
+        );
+        assert!(outcome_from_events(parse_events(&text).unwrap(), Some(0)).is_err());
+        assert!(outcome_from_events_bound(
+            parse_events(&text).unwrap(),
+            Some(0),
+            HelperMode::Validate,
+            &req.approved_digest,
+            &req.typed_device
+        )
+        .is_err());
     }
 }

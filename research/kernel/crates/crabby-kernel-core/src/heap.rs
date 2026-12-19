@@ -182,7 +182,13 @@ impl<'a> Heap<'a> {
         while block < self.arena_len() {
             let (state, total, _) = self.header(block)?;
             if state == STATE_FREE {
-                let payload = align_up(block + HEADER, align);
+                // Align the payload *address*, not just its offset:
+                // the arena base need not be align-aligned, and a
+                // page-aligned DMA buffer at a misaligned address
+                // is not page-aligned.
+                let start = block + HEADER;
+                let addr = (self.arena.as_ptr() as usize).wrapping_add(start);
+                let payload = start + ((align - (addr % align)) % align);
                 if let Some(end) = payload.checked_add(size) {
                     let needed = align_up(end - block, 16).max(MIN_BLOCK);
                     if needed <= total {
@@ -236,7 +242,7 @@ impl<'a> Heap<'a> {
     /// Double-free and wild offsets are errors and leave the heap
     /// unchanged (validation happens before any mutation).
     pub fn free(&mut self, payload: usize) -> Result<(), HeapError> {
-        if payload < HEADER || payload >= self.arena_len() || !payload.is_multiple_of(8) {
+        if payload < HEADER || payload >= self.arena_len() {
             return Err(HeapError::InvalidFree);
         }
         let delta = usize::try_from(self.read_u64(payload - 8)).unwrap_or(usize::MAX);
@@ -327,7 +333,7 @@ impl<'a> Heap<'a> {
         // requested size: an arbitrary offset would let callers
         // rewrite block headers / other allocations through this
         // accessor, bypassing every free()/validate() check.
-        if payload < HEADER || payload >= self.arena_len() || !payload.is_multiple_of(8) {
+        if payload < HEADER || payload >= self.arena_len() {
             return None;
         }
         let delta = usize::try_from(self.read_u64(payload - 8)).ok()?;
@@ -379,12 +385,14 @@ mod tests {
     #[test]
     fn alignment_including_page() {
         let mut arena = [0u8; 16384];
+        let arena_addr = arena.as_ptr() as usize;
         let mut heap = Heap::new(&mut arena).unwrap();
         let a = heap.alloc(24, 16).unwrap().unwrap();
         let page = heap.alloc(4096, 4096).unwrap().unwrap();
-        assert_eq!(page % 4096, 0);
+        // Address alignment, not offset alignment.
+        assert_eq!((arena_addr + page) % 4096, 0);
         let b = heap.alloc(64, 64).unwrap().unwrap();
-        assert_eq!(b % 64, 0);
+        assert_eq!((arena_addr + b) % 64, 0);
         heap.free(page).unwrap();
         heap.free(a).unwrap();
         heap.free(b).unwrap();
@@ -436,7 +444,9 @@ mod tests {
         let a = heap.alloc(64, 16).unwrap().unwrap();
         // Simulate a payload overflow scribbling the next header.
         heap.payload_mut(a, 64).unwrap().fill(0xAA);
-        let next_header = a - HEADER + align_up(HEADER + 64, 16);
+        // Payload offset depends on arena-address alignment; the
+        // next block starts at the 16-rounded end of this payload.
+        let next_header = align_up(a + 64, 16);
         heap.arena[next_header] = 0xFF;
         assert!(matches!(heap.validate(), Err(HeapError::Corrupt { .. })));
     }
@@ -487,9 +497,9 @@ mod hostile_tests {
     fn corrupt_total_wrapping_rejected_not_panic() {
         let mut arena = [0u8; 4096];
         let mut heap = Heap::new(&mut arena).unwrap();
-        let _a = heap.alloc(64, 16).unwrap().unwrap();
+        let a = heap.alloc(64, 16).unwrap().unwrap();
         // Second block header: total crafted so block+total wraps.
-        let next = align_up(HEADER + 64, 16);
+        let next = align_up(a + 64, 16);
         heap.write_u64(next + 8, u64::MAX - 15);
         assert!(matches!(heap.validate(), Err(HeapError::Corrupt { .. })));
     }
@@ -509,8 +519,9 @@ mod hostile_tests {
         let mut arena2 = [0u8; 176];
         let mut heap = Heap::new(&mut arena2).unwrap();
         let a = heap.alloc(100, 16).unwrap().unwrap();
-        // Interior candidate a+32 (=64): forge delta at 56.
-        heap.payload_mut(a, 100).unwrap()[24..32].copy_from_slice(&64u64.to_le_bytes());
+        // Interior candidate a+32: forge its pre-payload delta word
+        // (at a+24) to name block 0, as if it were a real payload.
+        heap.payload_mut(a, 100).unwrap()[24..32].copy_from_slice(&((a + 32) as u64).to_le_bytes());
         assert_eq!(heap.free(a + 32), Err(HeapError::InvalidFree));
         heap.free(a).unwrap();
         heap.validate().unwrap();
@@ -532,11 +543,34 @@ mod hostile_tests {
         let mut arena = [0u8; 4096];
         let mut heap = Heap::new(&mut arena).unwrap();
         let a = heap.alloc(64, 16).unwrap().unwrap();
-        let next = align_up(HEADER + 64, 16);
+        let next = align_up(a + 64, 16);
         heap.arena[next] = 0xFF; // corrupt next block's magic
         assert!(heap.free(a).is_err());
         // Still allocated: freeing again reports the same
         // corruption, not a double-free of a half-freed block.
         assert!(matches!(heap.free(a), Err(HeapError::Corrupt { .. })));
+    }
+}
+
+#[cfg(test)]
+mod hostile_round3_tests {
+    use super::*;
+    #[test]
+    fn alignment_is_of_payload_address_not_offset() {
+        // Arena slice starting 16 bytes into a buffer: a 4096-aligned
+        // allocation must return an offset whose *address* is aligned,
+        // and free() must accept the offset alloc returned.
+        let mut backing = [0u8; 32768];
+        let base = backing.as_mut_ptr() as usize;
+        // Choose a slice start congruent to 16 (mod 4096).
+        let skip = (16 + 4096 - (base % 4096)) % 4096;
+        let arena = &mut backing[skip..skip + 16384];
+        let arena_addr = arena.as_ptr() as usize;
+        assert_eq!(arena_addr % 4096, 16);
+        let mut heap = Heap::new(arena).unwrap();
+        let page = heap.alloc(4096, 4096).unwrap().unwrap();
+        assert_eq!((arena_addr + page) % 4096, 0);
+        heap.free(page).unwrap();
+        heap.validate().unwrap();
     }
 }

@@ -44,6 +44,15 @@ use std::f64::consts::PI;
 const ZERO_CROSSINGS: f64 = 32.0;
 /// Kaiser window beta (~-90 dB stopband design target).
 const KAISER_BETA: f64 = 10.0;
+/// Rate/channel clamps: a forged header rate (1 Hz or
+/// 4 GHz) or CLI `--resample` value must not turn one input
+/// frame into unbounded output work. Real audio rates live
+/// well inside this range; out-of-range requests clamp to
+/// the nearest bound (callers that need exactness validate
+/// before constructing, as the CLI does).
+pub const MIN_RATE: u32 = 4_000;
+pub const MAX_RATE: u32 = 768_000;
+const MAX_CHANNELS: usize = 64;
 
 pub struct Resampler {
     in_rate: u32,
@@ -68,13 +77,13 @@ pub struct Resampler {
 
 impl Resampler {
     pub fn new(in_rate: u32, out_rate: u32, channels: usize) -> Self {
-        let in_rate = in_rate.max(1);
-        let out_rate = out_rate.max(1);
+        let in_rate = in_rate.clamp(MIN_RATE, MAX_RATE);
+        let out_rate = out_rate.clamp(MIN_RATE, MAX_RATE);
         let scale = (out_rate as f64 / in_rate as f64).min(1.0);
         Self {
             in_rate,
             out_rate,
-            channels: channels.max(1),
+            channels: channels.clamp(1, MAX_CHANNELS),
             scale,
             half_width: ZERO_CROSSINGS / scale,
             history: Vec::new(),

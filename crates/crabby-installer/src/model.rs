@@ -122,7 +122,7 @@ impl ExistingPartition {
     pub fn new(name: &str, size_mib: u64, fs: &str, label: &str, uuid: &str) -> Self {
         Self {
             name: name.into(),
-            size_gib: (size_mib / 1024) as u32,
+            size_gib: u32::try_from(size_mib / 1024).unwrap_or(u32::MAX),
             size_mib,
             fs: fs.into(),
             label: label.into(),
@@ -312,7 +312,7 @@ impl PlannedPartition {
     pub fn new(mount: &str, size_mib: u64, fs: &str, format: bool, note: String) -> Self {
         Self {
             mount: mount.into(),
-            size_gib: (size_mib / 1024) as u32,
+            size_gib: u32::try_from(size_mib / 1024).unwrap_or(u32::MAX),
             size_mib,
             fs: fs.into(),
             format,
@@ -1028,7 +1028,7 @@ impl InstallerState {
                         self.alongside_gib, MIN_INSTALL_GIB
                     ));
                 }
-                if u64::from(self.alongside_gib + 16) * 1024 > biggest_mib {
+                if (u64::from(self.alongside_gib) + 16) * 1024 > biggest_mib {
                     e.push(format!(
                         "cannot shrink the largest partition ({} MiB) by {} GiB and leave it usable",
                         biggest_mib, self.alongside_gib
@@ -1551,7 +1551,11 @@ pub struct InstallPlan {
 
 impl InstallPlan {
     pub fn total_weight(&self) -> u32 {
-        self.jobs.iter().map(|j| j.weight).sum()
+        // Saturating: hostile job weights must not overflow
+        // (panic in debug, wrap to a small total in release).
+        self.jobs
+            .iter()
+            .fold(0u32, |acc, j| acc.saturating_add(j.weight))
     }
 
     /// Deterministic dry-run log: what would happen, in order,
@@ -1645,8 +1649,10 @@ impl Progress {
     }
     pub fn fraction(&self) -> f32 {
         let total = self.plan.total_weight() as f32;
-        if total <= 0.0 {
-            1.0
+        if total <= 0.0 || !self.done_weight.is_finite() {
+            // An empty/zero-weight plan has done nothing;
+            // reporting 100% would be a false-ready.
+            0.0
         } else {
             (self.done_weight / total).clamp(0.0, 1.0)
         }
@@ -1656,7 +1662,12 @@ impl Progress {
     }
     /// Advance by `weight` units; returns the current job.
     pub fn advance(&mut self, weight: f32) -> Option<&Job> {
-        self.done_weight = (self.done_weight + weight).min(self.plan.total_weight() as f32);
+        // Non-finite/negative weights never move progress:
+        // NaN.min(total) is total in Rust, which would
+        // silently complete the install bar.
+        if weight.is_finite() && weight > 0.0 && self.done_weight.is_finite() {
+            self.done_weight = (self.done_weight + weight).min(self.plan.total_weight() as f32);
+        }
         self.current_job()
     }
     pub fn current_job(&self) -> Option<&Job> {
@@ -2046,5 +2057,39 @@ mod tests {
             s.step_errors(Step::Partitions)
         );
         assert_eq!(s.layout()[0].mount, "bios_grub");
+    }
+
+    #[test]
+    fn hostile_progress_and_alongside_do_not_overflow_or_false_complete() {
+        // Empty plan is not done; NaN/inf/negative advances
+        // never complete the bar.
+        let p = Progress::new(InstallPlan { jobs: Vec::new() });
+        assert_eq!(p.fraction(), 0.0);
+        assert!(!p.is_done());
+        let plan = InstallPlan {
+            jobs: vec![Job {
+                module: "partition".into(),
+                title: "t".into(),
+                detail: "d".into(),
+                destructive: true,
+                weight: u32::MAX,
+            }],
+        };
+        assert_eq!(plan.total_weight(), u32::MAX);
+        let mut p = Progress::new(plan);
+        p.advance(f32::NAN);
+        p.advance(f32::INFINITY);
+        p.advance(-5.0);
+        assert_eq!(p.fraction(), 0.0);
+        // Alongside size at u32::MAX: validation refuses,
+        // never overflows alongside_gib + 16.
+        let mut s = ready();
+        s.mode = PartitionMode::Alongside;
+        s.alongside_gib = u32::MAX;
+        assert!(!s.step_errors(Step::Partitions).is_empty());
+        assert_eq!(
+            ExistingPartition::new("/dev/sda1", u64::MAX, "ext4", "", "").size_gib,
+            u32::MAX
+        );
     }
 }

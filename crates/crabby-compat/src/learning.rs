@@ -814,6 +814,11 @@ pub fn save_store_file(path: &std::path::Path, store: &FailureStore) -> std::io:
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "store".to_string());
     let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    // Only remove the temp file if we created it: if create_new
+    // failed because something already sat at the predictable
+    // temp path, that pre-existing file is not ours to delete
+    // (same rule as the other text-store saves).
+    let mut created = false;
     let write = (|| -> std::io::Result<()> {
         use std::io::Write;
         let mut opts = std::fs::OpenOptions::new();
@@ -824,12 +829,13 @@ pub fn save_store_file(path: &std::path::Path, store: &FailureStore) -> std::io:
             opts.mode(0o600);
         }
         let mut file = opts.open(&tmp)?;
+        created = true;
         file.write_all(store.to_text().as_bytes())?;
         file.sync_all()?;
         drop(file);
         std::fs::rename(&tmp, path)
     })();
-    if write.is_err() {
+    if write.is_err() && created {
         let _ = std::fs::remove_file(&tmp);
     }
     write
@@ -1131,6 +1137,15 @@ mod tests {
         }
         // Directory target refused.
         assert!(save_store_file(&dir, &store).is_err());
+        // A foreign file at the predictable temp path fails
+        // create_new and must survive the failed save untouched
+        // (cleanup removes only a temp this call created).
+        let target = dir.join("other.txt");
+        let tmp = dir.join(format!(".other.txt.tmp-{}", std::process::id()));
+        std::fs::write(&tmp, "foreign sentinel").unwrap();
+        assert!(save_store_file(&target, &store).is_err());
+        assert_eq!(std::fs::read_to_string(&tmp).unwrap(), "foreign sentinel");
+        assert!(!target.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

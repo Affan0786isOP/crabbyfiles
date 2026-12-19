@@ -58,7 +58,7 @@ PLAN4="present gated restore/reset plans for review; execute nothing"
 
 # JSON-escape $1 (backslash, quote, control chars).
 json_escape() {
-  printf '%s' "$1" | awk '
+  printf '%s' "$1" | LC_ALL=C awk '
     BEGIN { ORS = "" }
     {
       line = $0
@@ -70,7 +70,9 @@ json_escape() {
       out = ""
       for (i = 1; i <= length(line); i++) {
         c = substr(line, i, 1)
-        if (c < " " || c == "\177") {
+        if (c >= "\200") {
+          out = out "\\ufffd"
+        } else if (c < " " || c == "\177") {
           # Byte value via lookup of common controls; others -> \ufffd-free generic.
           out = out "\\u001b"
           if (c != "\033") out = substr(out, 1, length(out) - 6) "\\u0001"
@@ -91,7 +93,7 @@ json_escape() {
 sanitize() {
   ESC=$(printf '\033')
   printf '%s' "$1" | sed "s/$ESC/\\\\u{1b}/g" \
-    | tr -d '\000-\010\013\014\016-\037\177'
+    | tr -d '\000-\010\013-\037\177'
 }
 
 # Rust-Debug-style list from newline-separated $1: ["a", "b"]
@@ -174,7 +176,7 @@ RECOVERY_VALUES=""; SMOKE_VALUES=""; ROOT_VALUES=""
 FINDINGS=""; inconsistent=0
 
 BYTES=$(wc -c < "$CMDLINE_FILE" 2>/dev/null | tr -d ' \t')
-case "$BYTES" in ''|*[!0-9]*) BYTES=0 ;; esac
+case "$BYTES" in ''|*[!0-9]*) BYTES=999999 ;; esac
 if [ "$BYTES" -gt 16384 ]; then
   inconsistent=1
   add_finding "command line truncated at 16384 bytes for classification"

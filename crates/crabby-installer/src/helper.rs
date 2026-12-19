@@ -1842,13 +1842,13 @@ pub fn peer_policy_refusal(
 /// the helper never accepts secret material it has no use
 /// for, and never executes without material it needs.
 ///
-/// Honest limit: no execution backend hashes the user
-/// password yet. The generated shadow entry carries
-/// `configgen::PASSWORD_PENDING_MARKER` (locked account,
-/// password NOT set) until the backend replaces it with a
-/// crypt hash — the yescrypt-vs-argon2id decision is owed
-/// (docs/DISTRO_HELPER.md). Transporting the password now
-/// proves the protocol; it does not fake a set password.
+/// The sandbox execution backend hashes the user password
+/// (SHA-512-crypt `$6$`, `crate::shadow_crypt`) into the
+/// installed shadow entry, replacing the sealed plan's
+/// `configgen::PASSWORD_PENDING_MARKER` placeholder and
+/// refusing if hashing fails. Real `--execute` remains
+/// gate-refused, so no real disk has had a password set by
+/// this code yet (docs/DISTRO_HELPER.md).
 pub const MAX_SECRET_BYTES: usize = 4096;
 /// Minimum characters for either secret, matching the
 /// wizard's user-password / LUKS-passphrase floor. The

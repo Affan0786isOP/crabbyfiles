@@ -134,10 +134,17 @@ trail, so denied attempts cannot vanish. Invertible mutations
 undo token bound to the original binding; undo is itself
 audited, a forged or replayed undo token fails, and undoing a
 create refuses to destroy a file that has since been written.
+The undo table is a bounded window: when it is full of unspent
+records, recording a new invertible mutation evicts the oldest
+record (whose token then fails like a forgery) instead of
+silently returning no token for a mutation the table calls
+undoable. PID 0 is not registrable (it is the kernel-object owner
+sentinel), and spawn skips PIDs already registered or owning a
+process object so a child cannot alias an existing binding.
 
 ## Adversarial tests
 
-`cargo test -p crabby-kernel-core personality` (18 tests at
+`cargo test -p crabby-kernel-core personality` (20 tests at
 last count, 2026-12-19; the count drifts, trust the command)
 covers, among the happy paths: no-token and unregistered-
 process denial with audit; forged check values; tampered

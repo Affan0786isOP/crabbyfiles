@@ -29,6 +29,34 @@ use crate::playlist::Playlist;
 pub const MAX_PLAYLIST_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_PLAYLIST_ENTRIES: usize = 50_000;
 pub const MAX_ENTRY_CHARS: usize = 4_096;
+/// Title hints are display text, capped like PLS titles.
+pub const MAX_TITLE_CHARS: usize = 512;
+
+/// First `MAX_PLAYLIST_BYTES` of `text`, backed off to a char
+/// boundary (slicing at the raw cap panics when a multibyte
+/// char straddles it). Returns (slice, was_truncated).
+fn capped_text(text: &str) -> (&str, bool) {
+    if text.len() <= MAX_PLAYLIST_BYTES {
+        return (text, false);
+    }
+    let mut end = MAX_PLAYLIST_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&text[..end], true)
+}
+
+fn cap_title(title: &str) -> String {
+    title.chars().take(MAX_TITLE_CHARS).collect()
+}
+
+/// Duration hints past a week are forged metadata, not a
+/// track length; drop them instead of displaying them.
+pub const MAX_DURATION_HINT_SECS: f64 = 7.0 * 24.0 * 3600.0;
+
+fn plausible_duration(secs: f64) -> Option<f64> {
+    (secs.is_finite() && (0.0..=MAX_DURATION_HINT_SECS).contains(&secs)).then_some(secs)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlaylistFormat {
@@ -49,14 +77,20 @@ impl PlaylistFormat {
                 _ => {}
             }
         }
-        let head = text.trim_start_matches('\u{feff}').trim_start();
+        // Sniff only a bounded head: lowercasing/scanning a
+        // whole hostile text here is unbounded work.
+        let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+        let mut head_end = trimmed.len().min(4096);
+        while !trimmed.is_char_boundary(head_end) {
+            head_end -= 1;
+        }
+        let head = &trimmed[..head_end];
+        let lower = head.to_ascii_lowercase();
         if head.starts_with("#EXTM3U") {
             Some(PlaylistFormat::M3u)
-        } else if head.to_ascii_lowercase().starts_with("[playlist]") {
+        } else if lower.starts_with("[playlist]") {
             Some(PlaylistFormat::Pls)
-        } else if head.to_ascii_lowercase().contains("<playlist")
-            && head.to_ascii_lowercase().contains("xspf.org")
-        {
+        } else if lower.contains("<playlist") && lower.contains("xspf.org") {
             Some(PlaylistFormat::Xspf)
         } else {
             None
@@ -209,15 +243,14 @@ pub fn parse_m3u(text: &str) -> ParsedPlaylist {
         format: Some(PlaylistFormat::M3u),
         ..Default::default()
     };
-    if text.len() > MAX_PLAYLIST_BYTES {
-        out.truncated = true;
-    }
+    let (text, truncated) = capped_text(text);
+    out.truncated = truncated;
     let mut pending: Option<(Option<f64>, Option<String>)> = None;
-    for raw in text
-        .trim_start_matches('\u{feff}')
-        .lines()
-        .take(MAX_PLAYLIST_ENTRIES * 4)
-    {
+    for (line_no, raw) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+        if line_no >= MAX_PLAYLIST_ENTRIES * 4 {
+            out.truncated = true;
+            break;
+        }
         let line = raw.trim();
         if line.is_empty() {
             continue;
@@ -225,7 +258,7 @@ pub fn parse_m3u(text: &str) -> ParsedPlaylist {
         if let Some(rest) = line.strip_prefix('#') {
             if let Some(ext) = rest.strip_prefix("EXTINF:") {
                 let (dur, title) = match ext.split_once(',') {
-                    Some((d, t)) => (d.trim(), Some(t.trim().to_string())),
+                    Some((d, t)) => (d.trim(), Some(cap_title(t.trim()))),
                     None => (ext.trim(), None),
                 };
                 // EXTINF may carry attributes: `123 tvg-id="x",Title`.
@@ -233,7 +266,7 @@ pub fn parse_m3u(text: &str) -> ParsedPlaylist {
                     .split_whitespace()
                     .next()
                     .and_then(|d| d.parse::<f64>().ok())
-                    .filter(|d| d.is_finite() && *d >= 0.0);
+                    .and_then(plausible_duration);
                 pending = Some((secs, title.filter(|t| !t.is_empty())));
             } else if let Some(name) = rest.strip_prefix("PLAYLIST:") {
                 let name = name.trim();
@@ -269,11 +302,14 @@ pub fn parse_pls(text: &str) -> ParsedPlaylist {
         format: Some(PlaylistFormat::Pls),
         ..Default::default()
     };
-    if text.len() > MAX_PLAYLIST_BYTES {
-        out.truncated = true;
-    }
+    let (text, truncated) = capped_text(text);
+    out.truncated = truncated;
     let mut files: std::collections::BTreeMap<u32, PlaylistEntry> = Default::default();
-    for raw in text.trim_start_matches('\u{feff}').lines() {
+    for (line_no, raw) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+        if line_no >= MAX_PLAYLIST_ENTRIES * 4 {
+            out.truncated = true;
+            break;
+        }
         let line = raw.trim();
         if line.is_empty() || line.starts_with('[') || line.starts_with(';') {
             continue;
@@ -307,14 +343,11 @@ pub fn parse_pls(text: &str) -> ParsedPlaylist {
             }
             "title" => {
                 if !value.is_empty() {
-                    entry.title = Some(value.chars().take(512).collect());
+                    entry.title = Some(cap_title(value));
                 }
             }
             "length" => {
-                entry.duration_secs = value
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|d| d.is_finite() && *d >= 0.0);
+                entry.duration_secs = value.parse::<f64>().ok().and_then(plausible_duration);
             }
             _ => {}
         }
@@ -516,7 +549,6 @@ pub fn export_pls(
     report
 }
 
-
 /// XML entity decoding for XSPF text nodes (named + numeric).
 fn xml_unescape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -611,15 +643,14 @@ pub fn parse_xspf(text: &str) -> ParsedPlaylist {
         format: Some(PlaylistFormat::Xspf),
         ..Default::default()
     };
-    if text.len() > MAX_PLAYLIST_BYTES {
-        parsed.truncated = true;
-    }
-    let text = &text[..text.len().min(MAX_PLAYLIST_BYTES)];
+    let (text, truncated) = capped_text(text);
+    parsed.truncated = truncated;
     // Playlist title is the first <title> before <trackList>.
     let lower = text.to_ascii_lowercase();
     let head_end = lower.find("<tracklist").unwrap_or(text.len());
     parsed.name = xml_tag_text(&text[..head_end], "title")
-        .filter(|t| !t.trim().is_empty());
+        .filter(|t| !t.trim().is_empty())
+        .map(|t| cap_title(t.trim()));
     let mut scan = 0usize;
     while let Some(rel) = lower[scan..].find("<track") {
         let start = scan + rel;
@@ -657,16 +688,20 @@ pub fn parse_xspf(text: &str) -> ParsedPlaylist {
         };
         let title = match (xml_tag_text(block, "creator"), xml_tag_text(block, "title")) {
             (Some(a), Some(t)) if !a.trim().is_empty() && !t.trim().is_empty() => {
-                Some(format!("{} - {}", a.trim(), t.trim()))
+                Some(cap_title(&format!("{} - {}", a.trim(), t.trim())))
             }
-            (_, Some(t)) if !t.trim().is_empty() => Some(t),
+            (_, Some(t)) if !t.trim().is_empty() => Some(cap_title(t.trim())),
             _ => None,
         };
         let duration_secs = xml_tag_text(block, "duration")
             .and_then(|d| d.trim().parse::<f64>().ok())
-            .filter(|d| d.is_finite() && *d >= 0.0)
-            .map(|ms| ms / 1000.0);
-        parsed.entries.push(PlaylistEntry { location, title, duration_secs });
+            .map(|ms| ms / 1000.0)
+            .and_then(plausible_duration);
+        parsed.entries.push(PlaylistEntry {
+            location,
+            title,
+            duration_secs,
+        });
     }
     parsed
 }
@@ -710,9 +745,15 @@ pub fn export_xspf(
             percent_encode_path(&raw)
         };
         body.push_str("    <track>\n");
-        body.push_str(&format!("      <location>{}</location>\n", xml_escape(&location)));
+        body.push_str(&format!(
+            "      <location>{}</location>\n",
+            xml_escape(&location)
+        ));
         if !track.title.trim().is_empty() {
-            body.push_str(&format!("      <title>{}</title>\n", xml_escape(track.title.trim())));
+            body.push_str(&format!(
+                "      <title>{}</title>\n",
+                xml_escape(track.title.trim())
+            ));
         }
         if !track.artist.trim().is_empty() {
             body.push_str(&format!(

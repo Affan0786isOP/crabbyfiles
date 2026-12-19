@@ -97,7 +97,10 @@ Rejected alternatives:
 - Scripts: inline and external `src=` in document order
   (modules deferred), shared globals for classics, per-script
   error isolation, caps (64 scripts, 512 KiB each, 5M steps,
-  call depth 256, string/array caps). The outcome is summarized
+  call depth 256, string/array caps, weighted parse-depth
+  budget, per-activation eval/exec nesting caps, DOM
+  appendChild depth/cycle guards; deep values drop
+  iteratively). The outcome is summarized
   in the in-page banner via `ScriptReport`
   (ran/failed/skipped, first error).
 - Subresources: `fetch_subresource` for external CSS/JS and JS

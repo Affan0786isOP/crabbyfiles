@@ -6616,6 +6616,30 @@ mod tests {
     }
 
     #[test]
+    fn bounded_config_read_rejects_oversized_and_non_utf8() {
+        // Both loaders share the 2 MiB bound: the checked loader
+        // refuses an oversized/non-UTF-8 document by name (never
+        // silently empty, which a following write could replace),
+        // and the lenient loader falls back to defaults without
+        // slurping the planted file whole.
+        let base =
+            std::env::temp_dir().join(format!("crabby-settings-bounded-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let path = base.join("settings.toml");
+        std::fs::write(&path, b"theme = \"dark\"\n").unwrap();
+        assert!(load_config_file_checked_at(&path).is_ok());
+        // One byte over the cap: refused, not truncated-parsed.
+        std::fs::write(&path, vec![b'x'; (MAX_SETTINGS_BYTES + 1) as usize]).unwrap();
+        let err = load_config_file_checked_at(&path).unwrap_err();
+        assert!(err.contains("exceeds"), "{err}");
+        assert!(load_config_file_at(&path).get_string("theme").is_none());
+        std::fs::write(&path, [0xff, 0xfe]).unwrap();
+        assert!(load_config_file_checked_at(&path).is_err());
+        assert!(load_config_file_checked_at(&base.join("missing.toml")).is_ok());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn agent_get_set_reset_with_gates() {
         let snap = test_snapshot();
         // Read-only by default; write gate needs permission + opt-in.

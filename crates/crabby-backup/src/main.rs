@@ -4837,6 +4837,32 @@ fn main() {
         }
         return;
     }
+    if args.exclude_check {
+        // Pattern check only: no jobs file, no disk access.
+        // Exit 1 when a checked path is excluded or a pattern
+        // warning fires, so scripts can gate on it.
+        if args.excludes.is_empty() {
+            eprintln!("crabby-backup: --exclude-check needs at least one --exclude <pattern>");
+            std::process::exit(2);
+        }
+        let report = ExcludeSet::parse_all(&args.excludes)
+            .and_then(|set| set.check_paths(&args.exclude_paths));
+        match report {
+            Ok(report) => {
+                for line in report.lines() {
+                    println!("{line}");
+                }
+                if !report.is_clean() {
+                    std::process::exit(1);
+                }
+            }
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
     if let Some(name) = &args.add_job {
         let Some(path) = &jobs_path else {
             eprintln!("crabby-backup: no jobs file location known; pass --jobs <path>");
@@ -5452,7 +5478,21 @@ fn main() {
             // inconclusive, never a pass).
             let policy = match &args.drill_policy {
                 Some(path) => {
-                    let text = match std::fs::read_to_string(path) {
+                    // Bounded read: size refusal must not come
+                    // after reading a huge file whole.
+                    let read_policy = std::fs::File::open(path).and_then(|f| {
+                        use std::io::Read as _;
+                        let mut bytes = Vec::new();
+                        f.take(MAX_DRILL_POLICY_TEXT_BYTES as u64 + 1)
+                            .read_to_end(&mut bytes)?;
+                        String::from_utf8(bytes).map_err(|_| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "drill policy is not valid UTF-8",
+                            )
+                        })
+                    });
+                    let text = match read_policy {
                         Ok(t) if t.len() <= MAX_DRILL_POLICY_TEXT_BYTES => t,
                         Ok(_) => {
                             eprintln!(

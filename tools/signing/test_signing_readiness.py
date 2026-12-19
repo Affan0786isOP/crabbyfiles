@@ -258,5 +258,36 @@ class SigningReadinessTests(unittest.TestCase):
                       proc.stdout)
 
 
+    def test_unreadable_seed_and_invalid_key_bytes_not_ready(self):
+        self.write_keys("Some([999])", "Some([1, 2, 3])")
+        proc = self.run_script()
+        self.assertNotIn("is pinned", proc.stdout)
+        seed = self.root / "seed.bin"
+        seed.write_bytes(b"x" * 32)
+        os.chmod(seed, 0o000)
+        try:
+            proc = self.run_script(
+                env_extra={"CRABBY_SIGNING_SEED_FILE": str(seed)})
+        finally:
+            os.chmod(seed, 0o600)
+        self.assertIn("not owner-read-only", proc.stdout)
+        self.assertNotIn("CRABBY_SIGNING_SEED_FILE is set, non-empty",
+                         proc.stdout)
+
+    def test_extra_or_dangling_winget_yaml_not_ready(self):
+        self.write_keys("None", "None")
+        self.write_winget()
+        d = self.root / "packaging/windows/winget"
+        (d / "extra.yaml").write_text("PackageVersion: 1.0.0\n")
+        proc = self.run_script()
+        self.assertIn("exactly 3 YAML", proc.stdout)
+        self.assertNotIn("submittable (real hash", proc.stdout)
+        (d / "extra.yaml").unlink()
+        (d / "dangling.yaml").symlink_to(d / "nope.yaml")
+        proc = self.run_script()
+        self.assertIn("exactly 3 YAML", proc.stdout)
+        self.assertNotIn("submittable (real hash", proc.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -145,14 +145,40 @@ pub const MAX_TOOLTIP_CHARS: usize = 256;
 pub const MAX_MENU_ITEMS: usize = 32;
 pub const MAX_MENU_ITEM_CHARS: usize = 128;
 pub const MAX_ID_CHARS: usize = 256;
+/// Registry cap: hostile SNI apps cannot grow the bar without bound.
+pub const MAX_TRAY_ITEMS: usize = 256;
 
+fn is_format_spoof(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                | '\u{feff}' | '\u{00ad}' | '\u{2060}'..='\u{2064}'
+        )
+}
 fn sanitize_text(raw: &str, max_chars: usize) -> String {
+    // Bound scanned input too: a megabyte of control chars is
+    // not scanned just to find the first printable one.
     raw.chars()
-        .filter(|c| !c.is_control())
+        .take(max_chars.saturating_mul(4).saturating_add(64))
+        .filter(|c| !is_format_spoof(*c))
         .take(max_chars)
         .collect::<String>()
         .trim()
         .to_string()
+}
+fn validate_identity(raw: &str, what: &str) -> Result<String, String> {
+    // Identity is rejected, never truncated/stripped into a
+    // collision with another app's service/path.
+    if raw.chars().take(MAX_ID_CHARS + 1).count() > MAX_ID_CHARS {
+        return Err(format!("tray item {what} is too long"));
+    }
+    if raw != raw.trim() || raw.chars().any(is_format_spoof) {
+        return Err(format!(
+            "tray item {what} contains control/format characters"
+        ));
+    }
+    Ok(raw.to_string())
 }
 
 impl TrayItem {
@@ -166,9 +192,11 @@ impl TrayItem {
     /// fields are sanitized in place. Returns a reason when the
     /// item cannot be registered at all.
     pub fn validate_and_sanitize(&mut self) -> Result<(), String> {
-        self.service = sanitize_text(&self.service, MAX_ID_CHARS);
-        self.path = sanitize_text(&self.path, MAX_ID_CHARS);
-        self.app_id = sanitize_text(&self.app_id, MAX_ID_CHARS);
+        self.service = validate_identity(&self.service, "service")?;
+        self.path = validate_identity(&self.path, "path")?;
+        if !self.app_id.is_empty() {
+            self.app_id = validate_identity(&self.app_id, "app id")?;
+        }
         if self.service.is_empty() {
             return Err("tray item has no service (bus name)".into());
         }
@@ -192,6 +220,7 @@ impl TrayItem {
         self.menu_items = self
             .menu_items
             .iter()
+            .take(MAX_MENU_ITEMS * 4)
             .map(|m| sanitize_text(m, MAX_MENU_ITEM_CHARS))
             .filter(|m| !m.is_empty())
             .take(MAX_MENU_ITEMS)
@@ -203,13 +232,24 @@ impl TrayItem {
     /// tooltip, for overflow-flyout search. Empty query matches
     /// everything.
     pub fn matches_query(&self, query: &str) -> bool {
-        let q = query.trim().to_lowercase();
+        let q: String = query
+            .trim()
+            .chars()
+            .take(128)
+            .collect::<String>()
+            .to_lowercase();
         if q.is_empty() {
             return true;
         }
-        self.title.to_lowercase().contains(&q)
-            || self.app_id.to_lowercase().contains(&q)
-            || self.tooltip.to_lowercase().contains(&q)
+        let contains = |field: &str| {
+            field
+                .chars()
+                .take(512)
+                .collect::<String>()
+                .to_lowercase()
+                .contains(&q)
+        };
+        contains(&self.title) || contains(&self.app_id) || contains(&self.tooltip)
     }
 }
 
@@ -240,11 +280,19 @@ impl TrayRegistry {
     pub fn try_register(&mut self, mut item: TrayItem) -> Result<bool, String> {
         item.validate_and_sanitize()?;
         let key = item.key();
-        if let Some(slot) = self.items.iter_mut().find(|i| i.key() == key) {
+        if let Some(slot) = self
+            .items
+            .iter_mut()
+            .find(|i| i.service == item.service && i.path == item.path)
+        {
             item.seq = slot.seq;
             item.pinned = slot.pinned;
             *slot = item;
             return Ok(true);
+        }
+        let _ = key;
+        if self.items.len() >= MAX_TRAY_ITEMS {
+            return Err(format!("tray registry is full ({MAX_TRAY_ITEMS} items)"));
         }
         if self.next_seq == u64::MAX {
             // Renumber in registration order instead of wrapping
@@ -702,6 +750,29 @@ mod tests {
         assert_eq!(r.search("").len(), r.len());
         assert!(r.search("no-such-app").is_empty());
         assert_eq!(r.search("unread").len(), 1, "tooltip is searched");
+    }
+
+    #[test]
+    fn depth_registry_and_sanitize_are_bounded() {
+        let mut r = TrayRegistry::new();
+        for i in 0..400 {
+            let _ = r.try_register(item(&format!(":1.{i}"), TrayStatus::Active));
+        }
+        assert!(r.len() <= 256, "registry grew to {}", r.len());
+        // Re-registering an existing item still works at the cap.
+        assert_eq!(r.try_register(item(":1.0", TrayStatus::Passive)), Ok(true));
+        let mut noisy = item(":1.999", TrayStatus::Active);
+        noisy.title = format!("{}Mail", "\u{7}".repeat(100_000));
+        noisy.menu_items = (0..100_000).map(|_| "\u{7}".to_string()).collect();
+        let mut r2 = TrayRegistry::new();
+        r2.try_register(noisy).unwrap();
+        let stored = r2.get(":1.999", "/StatusNotifierItem").unwrap();
+        assert_eq!(
+            stored.title, ":1.999",
+            "bounded scan falls back, never stores controls"
+        );
+        assert!(stored.menu_items.is_empty());
+        assert!(!stored.matches_query(&"x".repeat(100_000)));
     }
 
     #[test]

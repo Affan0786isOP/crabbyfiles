@@ -14,6 +14,7 @@
 //! in `var/lib/crabby` inside the target (traversal guard).
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 pub const MARKER_REL: &str = "var/lib/crabby/install-probe-token";
@@ -42,7 +43,20 @@ pub fn write_install_probe_token(target_root: &Path, token: &str) -> Result<Path
     if canon == Path::new("/") {
         return Err("target-root-is-running-root".into());
     }
-    let os_release = crate::read_bounded_text(&canon.join("etc/os-release"))
+    // The os-release identity must come from inside the
+    // target root: an absolute symlink (or symlinked etc/)
+    // to a host file claiming ID=crabby must not validate a
+    // foreign root. A relative link staying inside the root
+    // (Debian-style ../usr/lib/os-release) still resolves
+    // contained and is accepted.
+    let os_release_path = canon
+        .join("etc/os-release")
+        .canonicalize()
+        .map_err(|_| "target-root-no-os-release".to_string())?;
+    if !os_release_path.starts_with(&canon) {
+        return Err("target-root-not-crabby".into());
+    }
+    let os_release = crate::read_bounded_text(&os_release_path)
         .map_err(|_| "target-root-no-os-release".to_string())?;
     if !os_release.lines().any(|l| l.trim() == "ID=crabby") {
         return Err("target-root-not-crabby".into());
@@ -65,12 +79,25 @@ pub fn write_install_probe_token(target_root: &Path, token: &str) -> Result<Path
         }
     }
     let marker = canon.join(MARKER_REL);
-    if let Ok(m) = fs::symlink_metadata(&marker) {
-        if m.file_type().is_symlink() || !m.is_file() {
-            return Err("marker-not-a-regular-file".into());
-        }
+    // O_NOFOLLOW|O_NONBLOCK create-or-truncate with an fstat
+    // regular-file check: a marker swapped for a symlink or
+    // fifo after any stat check refuses instead of being
+    // followed/blocked on.
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0o400000 | 0o4000); // O_NOFOLLOW | O_NONBLOCK (Linux)
     }
-    fs::write(&marker, format!("{token}\n")).map_err(|e| format!("write-marker:{e}"))?;
+    let mut file = opts
+        .open(&marker)
+        .map_err(|_| "marker-not-a-regular-file".to_string())?;
+    if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        return Err("marker-not-a-regular-file".into());
+    }
+    file.write_all(format!("{token}\n").as_bytes())
+        .map_err(|e| format!("write-marker:{e}"))?;
     Ok(marker)
 }
 
@@ -148,6 +175,38 @@ mod tests {
             .starts_with("symlink-component:"));
         assert!(!Path::new("/tmp/install-probe-token").exists());
         let _ = fs::remove_file(link);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn refuses_external_os_release_symlink_and_marker_symlink() {
+        // Host file claiming ID=crabby outside the root must
+        // not validate a foreign target root.
+        let root = fixture_root("extlink");
+        let outside = root.with_extension("host-os-release");
+        fs::write(&outside, "ID=crabby\n").unwrap();
+        fs::remove_file(root.join("etc/os-release")).unwrap();
+        symlink(&outside, root.join("etc/os-release")).unwrap();
+        assert_eq!(
+            write_install_probe_token(&root, "tok-1").unwrap_err(),
+            "target-root-not-crabby"
+        );
+        assert!(!root.join(MARKER_REL).exists());
+        // Relative link staying inside the root is fine.
+        fs::create_dir_all(root.join("usr/lib")).unwrap();
+        fs::write(root.join("usr/lib/os-release"), "ID=crabby\n").unwrap();
+        fs::remove_file(root.join("etc/os-release")).unwrap();
+        symlink("../usr/lib/os-release", root.join("etc/os-release")).unwrap();
+        let marker = write_install_probe_token(&root, "tok-2").unwrap();
+        // Marker swapped for a symlink refuses, target untouched.
+        fs::remove_file(&marker).unwrap();
+        symlink(&outside, &marker).unwrap();
+        assert_eq!(
+            write_install_probe_token(&root, "tok-3").unwrap_err(),
+            "marker-not-a-regular-file"
+        );
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "ID=crabby\n");
+        let _ = fs::remove_file(outside);
         let _ = fs::remove_dir_all(root);
     }
 }

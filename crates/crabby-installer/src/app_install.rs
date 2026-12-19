@@ -246,6 +246,9 @@ impl SilentOptions {
                     if list.is_empty() {
                         return Err("/COMPONENTS needs at least one component".into());
                     }
+                    if has_duplicate(&list) {
+                        return Err("/COMPONENTS lists a component twice".into());
+                    }
                     o.components = Some(list);
                     if o.install_type.is_none() {
                         o.install_type = Some(InstallType::Custom);
@@ -255,6 +258,9 @@ impl SilentOptions {
                     let list = split_list(&need(&value)?);
                     if list.is_empty() {
                         return Err("/TASKS needs at least one task".into());
+                    }
+                    if has_duplicate(&list) {
+                        return Err("/TASKS lists a task twice".into());
                     }
                     o.tasks = list;
                 }
@@ -306,6 +312,11 @@ impl SilentOptions {
         }
         v
     }
+}
+
+fn has_duplicate(list: &[String]) -> bool {
+    let mut seen = BTreeSet::new();
+    list.iter().any(|x| !seen.insert(x.as_str()))
 }
 
 fn split_list(s: &str) -> Vec<String> {
@@ -554,6 +565,16 @@ impl AppManifest {
             .filter(|s| selected.contains(&s.component))
             .filter(|s| s.task.as_ref().is_none_or(|t| tasks.contains(t)))
             .cloned()
+            .collect()
+    }
+
+    /// Every task name this manifest can honour (shortcut
+    /// and registry task gates).
+    pub fn known_tasks(&self) -> BTreeSet<String> {
+        self.shortcuts
+            .iter()
+            .filter_map(|s| s.task.clone())
+            .chain(self.registry.iter().filter_map(|r| r.task.clone()))
             .collect()
     }
 
@@ -898,6 +919,20 @@ fn contained_in(root: &Path, p: &Path) -> bool {
 
 pub fn preflight(manifest: &AppManifest, req: &InstallRequest, files: &[PayloadFile]) -> Preflight {
     let mut pf = Preflight::default();
+    // An unknown task (typo'd /TASKS=desktopion) must refuse,
+    // not install successfully without the requested task.
+    let known_tasks = manifest.known_tasks();
+    for task in &req.options.tasks {
+        if !known_tasks.contains(task) {
+            pf.err(format!(
+                "unknown task {task:?} (known: {})",
+                known_tasks.iter().cloned().collect::<Vec<_>>().join(", ")
+            ));
+        }
+    }
+    if has_duplicate(&req.options.tasks) {
+        pf.err("task list contains a duplicate".into());
+    }
     if !req.source_dir.is_dir() {
         pf.err(format!(
             "payload directory {} does not exist",
@@ -1038,7 +1073,7 @@ pub fn preflight(manifest: &AppManifest, req: &InstallRequest, files: &[PayloadF
                 if m.len() == 0 {
                     pf.err(format!("payload file {} is empty", src.display()));
                 }
-                pf.payload_bytes += m.len();
+                pf.payload_bytes = pf.payload_bytes.saturating_add(m.len());
             }
             Ok(_) => pf.err(format!("payload {} is not a regular file", src.display())),
             Err(_) => pf.err(format!("payload file {} is missing", src.display())),
@@ -1090,7 +1125,15 @@ pub fn preflight(manifest: &AppManifest, req: &InstallRequest, files: &[PayloadF
 fn version_lt(a: &str, b: &str) -> bool {
     let parse = |s: &str| {
         s.split('.')
-            .map(|p| p.parse::<u64>().unwrap_or(0))
+            // Overflow saturates high: a huge component must
+            // not parse as 0 and hide a downgrade.
+            .map(|p| {
+                if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) {
+                    p.parse::<u64>().unwrap_or(u64::MAX)
+                } else {
+                    0
+                }
+            })
             .collect::<Vec<_>>()
     };
     parse(a) < parse(b)
@@ -1660,7 +1703,11 @@ fn read_journal(dest: &Path) -> Result<Option<(Vec<JournalEntry>, bool)>, String
         b.parent() == Some(backup_dir.as_path())
             && b.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
                 n.strip_suffix(".bak").is_some_and(|stem| {
-                    !stem.is_empty() && stem.bytes().all(|c| c.is_ascii_digit())
+                    // Canonical <n> only: the engine writes
+                    // 0.bak, 1.bak, ...; 001.bak is foreign.
+                    !stem.is_empty()
+                        && stem.bytes().all(|c| c.is_ascii_digit())
+                        && (stem == "0" || !stem.starts_with('0'))
                 })
             })
     };
@@ -1677,6 +1724,12 @@ fn read_journal(dest: &Path) -> Result<Option<(Vec<JournalEntry>, bool)>, String
     }
     let mut entries = Vec::new();
     let mut committed = false;
+    // No path or backup may repeat: rollback restoring one
+    // backup over two files (or deleting one twice) is not
+    // a journal this engine writes.
+    let mut seen_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut seen_rels: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut seen_backups: BTreeSet<PathBuf> = BTreeSet::new();
     for line in lines {
         if committed {
             return Err(refuse("entries after commit marker"));
@@ -1688,6 +1741,9 @@ fn read_journal(dest: &Path) -> Result<Option<(Vec<JournalEntry>, bool)>, String
                 if !contained_in(dest, &p) {
                     return Err(refuse("mkdir outside install root"));
                 }
+                if !seen_dirs.insert(p.clone()) {
+                    return Err(refuse("duplicate mkdir entry"));
+                }
                 entries.push(JournalEntry::CreatedDir(p));
             }
             ["file", rel, backup] => {
@@ -1695,12 +1751,18 @@ fn read_journal(dest: &Path) -> Result<Option<(Vec<JournalEntry>, bool)>, String
                 if !valid_rel(&rel) {
                     return Err(refuse("unsafe file path"));
                 }
+                if !seen_rels.insert(rel.clone()) {
+                    return Err(refuse("duplicate file entry"));
+                }
                 let backup = if *backup == "-" {
                     None
                 } else {
                     let b = PathBuf::from(unesc(backup));
                     if !valid_backup(&b) {
                         return Err(refuse("backup outside bookkeeping backup dir"));
+                    }
+                    if !seen_backups.insert(b.clone()) {
+                        return Err(refuse("backup reused for two files"));
                     }
                     Some(b)
                 };
@@ -1712,8 +1774,14 @@ fn read_journal(dest: &Path) -> Result<Option<(Vec<JournalEntry>, bool)>, String
                 if !valid_rel(&rel) {
                     return Err(refuse("unsafe swept path"));
                 }
+                if !seen_rels.insert(rel.clone()) {
+                    return Err(refuse("duplicate swept entry"));
+                }
                 if !valid_backup(&backup) {
                     return Err(refuse("backup outside bookkeeping backup dir"));
+                }
+                if !seen_backups.insert(backup.clone()) {
+                    return Err(refuse("backup reused for two files"));
                 }
                 entries.push(JournalEntry::SweptFile { rel, backup });
             }
@@ -1938,13 +2006,42 @@ pub fn read_uninstall_manifest(dest: &Path) -> Result<UninstallManifest, String>
     if lines.next() != Some("# crabby uninstall manifest v1") {
         return Err(corrupt("missing v1 header"));
     }
+    // Scalar lines are exactly-once: last-wins duplicates
+    // would let a planted second app-id/version shadow the
+    // first. The engine writes each exactly once.
+    let mut seen_scalars: BTreeSet<&'static str> = BTreeSet::new();
+    let mut seen_files: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut seen_shortcuts: BTreeSet<PathBuf> = BTreeSet::new();
     for line in lines {
         let parts: Vec<&str> = line.split('\t').collect();
         match parts.as_slice() {
-            ["app", v] => m.app_name = unesc(v),
-            ["version", v] => m.version = unesc(v),
-            ["app-id", v] => m.app_id = unesc(v),
-            ["components", v] => m.components = split_list(&unesc(v)),
+            ["app", v] => {
+                if !seen_scalars.insert("app") {
+                    return Err(corrupt("duplicate app line"));
+                }
+                m.app_name = unesc(v)
+            }
+            ["version", v] => {
+                if !seen_scalars.insert("version") {
+                    return Err(corrupt("duplicate version line"));
+                }
+                m.version = unesc(v)
+            }
+            ["app-id", v] => {
+                if !seen_scalars.insert("app-id") {
+                    return Err(corrupt("duplicate app-id line"));
+                }
+                m.app_id = unesc(v)
+            }
+            ["components", v] => {
+                if !seen_scalars.insert("components") {
+                    return Err(corrupt("duplicate components line"));
+                }
+                m.components = split_list(&unesc(v));
+                if has_duplicate(&m.components) {
+                    return Err(corrupt("duplicate component"));
+                }
+            }
             ["file", rel, hash, size] => {
                 let rel = PathBuf::from(unesc(rel));
                 if !safe_rel_path(&rel)
@@ -1955,10 +2052,27 @@ pub fn read_uninstall_manifest(dest: &Path) -> Result<UninstallManifest, String>
                 {
                     return Err(corrupt("unsafe file path"));
                 }
-                if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                // Lowercase hex only, as written: uppercase
+                // would never match the computed hash and
+                // read as user-modified forever.
+                if hash.len() != 64
+                    || !hash
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
                     return Err(corrupt("malformed file hash"));
                 }
+                // Canonical decimal only (no +123, no 00123).
+                if size.is_empty()
+                    || !size.bytes().all(|b| b.is_ascii_digit())
+                    || (size.len() > 1 && size.starts_with('0'))
+                {
+                    return Err(corrupt("malformed file size"));
+                }
                 let size: u64 = size.parse().map_err(|_| corrupt("malformed file size"))?;
+                if !seen_files.insert(rel.clone()) {
+                    return Err(corrupt("duplicate file entry"));
+                }
                 m.files.push(InstalledFile {
                     rel,
                     sha256: hash.to_string(),
@@ -1996,6 +2110,9 @@ pub fn read_uninstall_manifest(dest: &Path) -> Result<UninstallManifest, String>
                         "shortcut-file is not a plain absolute .desktop path",
                     ));
                 }
+                if !seen_shortcuts.insert(f.clone()) {
+                    return Err(corrupt("duplicate shortcut-file entry"));
+                }
                 m.shortcut_files.push(f);
             }
             _ => return Err(corrupt("malformed or unknown line")),
@@ -2003,6 +2120,15 @@ pub fn read_uninstall_manifest(dest: &Path) -> Result<UninstallManifest, String>
     }
     if m.app_name.is_empty() {
         return Err(corrupt("missing app name"));
+    }
+    // A header + app line alone is not an install record:
+    // version/app-id/components and at least one file are
+    // required before uninstall acts on the manifest.
+    if m.version.is_empty() || m.app_id.is_empty() || m.components.is_empty() {
+        return Err(corrupt("missing version/app-id/components"));
+    }
+    if m.files.is_empty() {
+        return Err(corrupt("manifest lists no files"));
     }
     if let Some(dir) = &m.shortcut_dir {
         if m.shortcut_files
@@ -2753,6 +2879,81 @@ mod tests {
         // And uninstall still removes it (content references dest).
         uninstall(&dst, false, false).unwrap();
         assert!(!shortcuts.join("Crabby-Terminal.desktop").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unknown_and_duplicate_tasks_and_components_refuse() {
+        // Duplicate list entries refuse at parse time.
+        for args in [
+            vec!["/COMPONENTS=core,core"],
+            vec!["/TASKS=folderassoc,folderassoc"],
+        ] {
+            let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            assert!(SilentOptions::parse(&args).is_err(), "{args:?}");
+        }
+        // A typo'd task refuses the install instead of
+        // succeeding without the requested task.
+        let base = temp_dir("badtask");
+        let (src, dst) = (base.join("payload"), base.join("app"));
+        make_payload(&src);
+        let err = install(
+            &test_manifest(),
+            &request(&src, &dst, &["/VERYSILENT", "/TASKS=folderasoc"]),
+        )
+        .unwrap_err();
+        assert!(err.contains("unknown task"), "{err}");
+        assert!(!dst.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn planted_minimal_or_duplicate_manifest_and_journal_refuse() {
+        let base = temp_dir("planted");
+        let dst = base.join("app");
+        let meta = dst.join(META_DIR);
+        fs::create_dir_all(&meta).unwrap();
+        let hash = "a".repeat(64);
+        let good = format!(
+            "# crabby uninstall manifest v1\napp\tCrabbyFiles\nversion\t1.2.3\napp-id\t{APP_ID}\ncomponents\tcore\nfile\tcrabbyfiles\t{hash}\t7\n"
+        );
+        fs::write(meta.join(MANIFEST_FILE), &good).unwrap();
+        assert!(read_uninstall_manifest(&dst).is_ok());
+        for bad in [
+            // Header + app only: not an install record.
+            "# crabby uninstall manifest v1\napp\tCrabbyFiles\n".to_string(),
+            // Duplicate scalar shadowing.
+            format!("{good}app-id\t{{OTHER}}\n"),
+            // Duplicate file entry.
+            format!("{good}file\tcrabbyfiles\t{hash}\t7\n"),
+            // Uppercase hash / non-canonical size.
+            good.replace(&hash, &"A".repeat(64)),
+            good.replace("\t7\n", "\t+7\n"),
+            good.replace("\t7\n", "\t007\n"),
+        ] {
+            fs::write(meta.join(MANIFEST_FILE), &bad).unwrap();
+            assert!(read_uninstall_manifest(&dst).is_err(), "{bad}");
+            assert!(uninstall(&dst, false, true).is_err(), "{bad}");
+        }
+        // Journal: duplicate rel, reused backup, and
+        // non-canonical backup stem all refuse whole.
+        let backup = meta.join("backup").join("0.bak");
+        let journal = |body: String| {
+            fs::write(meta.join(JOURNAL_FILE), body).unwrap();
+            read_journal(&dst)
+        };
+        let ok = format!(
+            "# crabby install journal v1\nfile\ta.txt\t{}\n",
+            backup.display()
+        );
+        assert!(journal(ok.clone()).is_ok());
+        assert!(journal(format!("{ok}file\ta.txt\t-\n")).is_err());
+        assert!(journal(format!("{ok}file\tb.txt\t{}\n", backup.display())).is_err());
+        assert!(journal(format!(
+            "# crabby install journal v1\nfile\ta.txt\t{}\n",
+            meta.join("backup").join("001.bak").display()
+        ))
+        .is_err());
         let _ = fs::remove_dir_all(&base);
     }
 }

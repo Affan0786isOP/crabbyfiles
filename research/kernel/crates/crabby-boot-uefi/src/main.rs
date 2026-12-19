@@ -76,7 +76,7 @@ mod uefi {
     use crabby_kernel_core::console::{FramebufferConsole, PixelFormat};
     use crabby_kernel_core::log::RingLog;
     use crabby_kernel_core::memmap::{
-        sanitize, usable_bytes, FrameAllocator, MemoryKind, MemoryRegion,
+        decode_uefi_memory_map, sanitize, usable_bytes, FrameAllocator, MemoryKind, MemoryRegion,
     };
 
     pub type EfiStatus = usize;
@@ -307,11 +307,12 @@ mod uefi {
     }
 
     // Large early-boot buffers live in BSS, not on the firmware stack.
-    static mut REGIONS: [MemoryRegion; 512] = [MemoryRegion {
+    // 64 KiB map buffer / 40-byte descriptors = at most 1638.
+    static mut REGIONS: [MemoryRegion; 1664] = [MemoryRegion {
         start: 0,
         len: 0,
         kind: MemoryKind::Reserved,
-    }; 512];
+    }; 1664];
     static mut BOOT_LOG: RingLog<4096> = RingLog::new();
 
     fn con_out_print(st: *mut SystemTable, msg: &[u16]) {
@@ -372,6 +373,24 @@ mod uefi {
             let _ = writeln!(serial, "FATAL: no boot services table");
             return 0x8000_0000_0000_0001;
         }
+        // Table signatures ("IBI SYST" / "BOOTSERV") and the
+        // function pointers we call: a null/garbled table must
+        // fail on serial, not jump through a null pointer.
+        const ST_SIG: u64 = 0x5453_5953_2049_4249;
+        const BS_SIG: u64 = 0x5652_4553_544f_4f42;
+        let tables_ok = unsafe {
+            (*system_table).hdr.signature == ST_SIG
+                && (*boot_services).hdr.signature == BS_SIG
+                && (*boot_services).get_memory_map as usize != 0
+                && (*boot_services).allocate_pool as usize != 0
+                && (*boot_services).exit_boot_services as usize != 0
+                && (*boot_services).locate_protocol as usize != 0
+                && (*boot_services).set_watchdog_timer as usize != 0
+        };
+        if !tables_ok {
+            let _ = writeln!(serial, "FATAL: bad system/boot services table");
+            return 0x8000_0000_0000_0001;
+        }
 
         // Disable the 5-minute firmware watchdog; we intend to halt
         // on screen, not get reset mid-inspection.
@@ -390,7 +409,11 @@ mod uefi {
             if status == EFI_SUCCESS && !gop_ptr.is_null() {
                 let gop = gop_ptr as *mut GraphicsOutput;
                 let mode = (*gop).mode;
-                if !mode.is_null() && !(*mode).info.is_null() {
+                if !mode.is_null()
+                    && !(*mode).info.is_null()
+                    && (*mode).size_of_info >= core::mem::size_of::<GopModeInfo>()
+                    && (*mode).mode <= (*mode).max_mode
+                {
                     let info = &*(*mode).info;
                     if PixelFormat::from_gop(info.pixel_format).is_some() {
                         boot_info.framebuffer_present = 1;
@@ -427,9 +450,14 @@ mod uefi {
         unsafe {
             let count = (*system_table).number_of_table_entries;
             let tables = (*system_table).configuration_table;
-            let count = if tables.is_null() { 0 } else { count };
+            // Cap the walk: a forged entry count must not walk
+            // off the table into arbitrary memory.
+            let count = if tables.is_null() { 0 } else { count.min(1024) };
             for i in 0..count {
                 let entry = &*tables.add(i);
+                if entry.vendor_table.is_null() {
+                    continue;
+                }
                 if entry.guid == ACPI_20_GUID || entry.guid == ACPI_10_GUID {
                     boot_info.rsdp_addr = entry.vendor_table as u64;
                     if entry.guid == ACPI_20_GUID {
@@ -472,6 +500,14 @@ mod uefi {
             };
             if status != EFI_SUCCESS {
                 let _ = writeln!(serial, "FATAL: GetMemoryMap failed: {:#x}", status);
+                return 0x8000_0000_0000_0003;
+            }
+            if map_size > MAP_BUFFER_SIZE || desc_size < 40 || desc_size > 1024 {
+                let _ = writeln!(
+                    serial,
+                    "FATAL: GetMemoryMap shape map_size={} desc_size={}",
+                    map_size, desc_size
+                );
                 return 0x8000_0000_0000_0003;
             }
             // No ConOut/serial-formatting allocations exist in our
@@ -541,45 +577,25 @@ mod uefi {
         }
 
         // Decode the UEFI memory map into core regions.
+        // All-or-nothing: a truncated/overflowing map fails the
+        // boot instead of dropping reserved regions the frame
+        // allocator would then hand out.
         let desc_size = boot_info.memory_descriptor_size as usize;
-        let count = (boot_info.memory_map_size as usize) / desc_size;
+        let map_bytes = unsafe {
+            core::slice::from_raw_parts(
+                boot_info.memory_map_addr as *const u8,
+                boot_info.memory_map_size as usize,
+            )
+        };
         let regions = unsafe { &mut *core::ptr::addr_of_mut!(REGIONS) };
-        let mut region_count = 0usize;
-        let mut truncated = 0usize;
-        for i in 0..count {
-            let desc = (boot_info.memory_map_addr as usize + i * desc_size) as *const u8;
-            let (ty, phys, pages) = unsafe {
-                (
-                    core::ptr::read_unaligned(desc as *const u32),
-                    core::ptr::read_unaligned(desc.add(8) as *const u64),
-                    core::ptr::read_unaligned(desc.add(24) as *const u64),
-                )
-            };
-            // Checked: a firmware descriptor with an absurd page
-            // count must not wrap len into a small plausible region
-            // (release builds have overflow checks off).
-            let len = match pages.checked_mul(4096) {
-                Some(len) if phys.checked_add(len).is_some() => len,
-                _ => {
-                    let _ = writeln!(
-                        serial,
-                        "FATAL: memory descriptor overflow phys={:#x} pages={:#x}",
-                        phys, pages
-                    );
-                    halt_forever();
-                }
-            };
-            if region_count < regions.len() {
-                regions[region_count] = MemoryRegion {
-                    start: phys,
-                    len,
-                    kind: MemoryKind::from_uefi_type(ty),
-                };
-                region_count += 1;
-            } else {
-                truncated += 1;
+        let region_count = match decode_uefi_memory_map(map_bytes, desc_size, regions) {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = writeln!(serial, "FATAL: memory map decode failed: {:?}", e);
+                halt_forever();
             }
-        }
+        };
+        let truncated = 0usize;
         let live = match sanitize(&mut regions[..region_count]) {
             Ok(n) => n,
             Err(e) => {
@@ -1142,9 +1158,9 @@ mod uefi {
         );
         let _ = writeln!(
             log,
-            "pci: {} devices ({} bridges, {} truncated), {} buses, ecam_windows={}, bound={} denied={} unmatched={} (probe policy, no DMA)",
+            "pci: {} devices ({} bridges, {} truncated), {} buses, ecam_windows={}, bound={} denied={} design_only={} unmatched={} (probe policy, no DMA)",
             state.pci.devices, state.pci.bridges, state.pci.truncated, state.pci.buses, state.pci.ecam_windows,
-            state.pci.bound, state.pci.denied, state.pci.unmatched
+            state.pci.bound, state.pci.denied, state.pci.design_only, state.pci.unmatched
         );
         let _ = writeln!(
             log,
