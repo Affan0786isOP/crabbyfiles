@@ -251,6 +251,18 @@
 //! casting (compositing/MIP/isosurface, slices), all in
 //! `leap22_geo`. Library/agent-API only; GUI wiring is owed.
 //!
+//! Leap-23 depth: CAM16 colour appearance (forward/inverse,
+//! viewing conditions, hue quadrature, CAM16-UCS, corresponding
+//! colours) and Yule-Nielsen Neugebauer halftone print
+//! prediction (Demichel areas, dot gain, n-factor calibration,
+//! CMY inversion), all in `leap23`; L-systems with bracketed
+//! turtle graphics, iterated function systems (chaos game),
+//! escape-time fractals (Mandelbrot/Julia/Burning Ship/Newton)
+//! and box-counting dimension, all in `leap23_gen`; Reynolds
+//! boids, Physarum slime-mould and diffusion-limited
+//! aggregation agent systems, all in `leap23_agents`.
+//! Library/agent-API only; GUI wiring is owed.
+//!
 //! Leap-17 depth: scale-space keypoints with SIFT-like
 //! descriptors, mutual matching and affine RANSAC
 //! verification, HOG descriptors, integral images with
@@ -288,6 +300,9 @@ pub mod leap20;
 pub mod leap21;
 pub mod leap22;
 pub mod leap22_geo;
+pub mod leap23;
+pub mod leap23_agents;
+pub mod leap23_gen;
 pub mod lut3d;
 pub mod morphology;
 pub mod optical_flow;
@@ -724,4 +739,40 @@ pub use leap22_geo::{
     SliceAxis, TpsWarp, TransferFunction, TransferStop, VolumeCamera, VolumeMode,
     MAX_CONTROL_POINTS, MAX_LEAP22_GEO_PIXELS, MAX_LEAP22_GEO_WORK, MAX_RAY_STEPS22,
     MAX_SHAPE_POINTS, MAX_TRANSFER_STOPS, MAX_VOLUME_DIM, MAX_VOLUME_VOXELS22,
+};
+
+pub use leap23::{
+    adapt_canvas_appearance, adaptation_degree, appearance_adapt_argb, cam16_canvas_report,
+    cam16_forward, cam16_from_argb, cam16_inverse_jch, cam16_to_argb, cam16_ucs,
+    coverage_ramp_canvas, delta_e_cam16, delta_e_cam16_ucs, demichel_areas, effective_area,
+    fit_yule_nielsen_n, hue_composition, hue_quadrature, invert_cmy, luminance_factor,
+    murray_davies_area, nominal_area, predict_coverage_canvas, Cam16, Cam16CanvasReport, Cam16Ucs,
+    Cam16Viewing, HueComposition, NeugebauerModel, Surround, MAX_ADAPTING_LUMINANCE,
+    MAX_LEAP23_PIXELS, MAX_LEAP23_WORK, MAX_NEUGEBAUER_BANDS, MAX_NEUGEBAUER_INKS,
+    MAX_NEUGEBAUER_SAMPLES, MAX_RAMP_STEPS, MAX_YULE_NIELSEN_N, MIN_YULE_NIELSEN_N,
+};
+
+pub use leap23_gen::{
+    affine_from_trs, barnsley_fern, binary_tree, box_counting_dimension, chaos_game, dragon_curve,
+    escape_field, escape_point, fractal_plant, fractal_stats, fractal_tree_ifs, hilbert_curve,
+    interpret, koch_curve, koch_snowflake, levy_c_curve, lsystem_presets, newton_field,
+    newton_point, render_fractal, render_newton, render_points_density, render_turtle,
+    render_turtle_shaded, sierpinski_arrowhead, sierpinski_ifs, spiral_ifs, Affine2, Bounds,
+    BoxCountReport, EscapeOutcome, FractalField, FractalKind, FractalSpec, FractalStats, LSystem,
+    LSystemPreset, NewtonField, NewtonOutcome, StochasticLSystem, TurtleDrawing, TurtleSegment,
+    TurtleSpec, FRACTAL_PALETTE_CYCLE, MAX_BOX_COUNT_WORK, MAX_BOX_RESOLUTION, MAX_BOX_SCALES,
+    MAX_FRACTAL_ITER, MAX_FRACTAL_PALETTE, MAX_IFS_BURN_IN, MAX_IFS_COORD, MAX_IFS_POINTS,
+    MAX_IFS_TRANSFORMS, MAX_LEAP23_GEN_PIXELS, MAX_LEAP23_GEN_WORK, MAX_LSYSTEM_AXIOM,
+    MAX_LSYSTEM_ITERATIONS, MAX_LSYSTEM_LEN, MAX_LSYSTEM_RULES, MAX_LSYSTEM_RULE_LEN,
+    MAX_TURTLE_COORD, MAX_TURTLE_DEPTH, MAX_TURTLE_RENDER_WORK, MAX_TURTLE_SEGMENTS,
+};
+
+pub use leap23_agents::{
+    dla_dimension_estimate, dla_is_connected, flock_metrics, physarum_stats, render_boids,
+    render_dla, render_dla_shaded, render_physarum, simulate_boids, simulate_dla,
+    simulate_physarum, step_boids, BoidFlock, BoidSpec, DlaResult, DlaSpec, FlockMetrics,
+    PhysarumResult, PhysarumSpec, PhysarumStats, MAX_BOIDS, MAX_BOID_COORD, MAX_BOID_SPEED,
+    MAX_BOID_STEPS, MAX_BOID_WEIGHT, MAX_DLA_PARTICLES, MAX_DLA_STEPS, MAX_LEAP23_AGENTS_DIM,
+    MAX_LEAP23_AGENTS_PIXELS, MAX_LEAP23_AGENTS_WORK, MAX_PHYSARUM_AGENTS, MAX_PHYSARUM_STEPS,
+    MAX_PHYSARUM_TRAIL,
 };

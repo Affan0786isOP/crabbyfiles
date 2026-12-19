@@ -1034,6 +1034,13 @@ pub fn import_system_batch_plan(
     );
     let mut host_modules: Vec<&'static str> = Vec::new();
     for key in changed {
+        // Mirror the runner: a key with a precise core plan
+        // does not also trigger the whole-page host executor,
+        // so the preview must not name a host step that will
+        // never run (power.sleep_min, printers.default, ...).
+        if engine::row_id_for_config_key(key).is_some() {
+            continue;
+        }
         if let Some(module) = engine::host_module_for_config_key(key) {
             if !host_modules.contains(&module) {
                 host_modules.push(module);
@@ -2097,7 +2104,12 @@ mod tests {
         // Core host-surface key and non-applet host page.
         assert!(ids.contains(&"host.storage"), "{plan:?}");
         assert!(ids.contains(&"host.gaming"), "{plan:?}");
-        assert_eq!(ids.len(), 4, "{plan:?}");
+        // Round-2 host surface: volume has no precise core
+        // plan, so the sound host executor is its follow-through.
+        // power.sleep_min has one, so no duplicate host.power.
+        assert!(ids.contains(&"host.sound"), "{plan:?}");
+        assert!(!ids.contains(&"host.power"), "{plan:?}");
+        assert_eq!(ids.len(), 5, "{plan:?}");
         assert!(
             plan.iter()
                 .filter(|s| s.id.starts_with("host."))
@@ -2105,7 +2117,7 @@ mod tests {
             "host surfaces are confirmation-gated: {plan:?}"
         );
         assert!(plan.iter().all(|s| s.unplannable.is_none()), "{plan:?}");
-        // Theme/volume-only import: no batch, nothing claimed.
+        // Theme-only import: no batch, nothing claimed.
         let (merged, preview) =
             import_apply(&current, "personalization.theme = \"light\"\n").unwrap();
         assert!(import_system_batch_plan(&snap, &current, &merged, &preview.changed).is_empty());
@@ -2160,26 +2172,41 @@ mod tests {
         ];
         let snap = settings::Snapshot::default();
         let plan = import_system_batch_plan(&snap, &current, &merged, &changed);
-        assert_eq!(plan.len(), 1, "{plan:?}");
+        // printers.duplex is unplannable; printers.default has
+        // no precise core plan, so the devices host executor is
+        // named too (round-2 surface).
+        assert_eq!(plan.len(), 2, "{plan:?}");
         assert_eq!(plan[0].id, "printers.duplex");
         assert!(plan[0].unplannable.is_some(), "{plan:?}");
+        assert_eq!(plan[1].id, "host.devices");
+        assert!(plan[1].gated, "{plan:?}");
         let runner = crate::settings_backends::MockRunner::new();
         let report =
-            run_import_system_batch_with(&runner, &snap, &current, &merged, &changed)
-                .unwrap();
-        assert_eq!(report.steps.len(), 1, "{report:?}");
+            run_import_system_batch_with(&runner, &snap, &current, &merged, &changed).unwrap();
+        assert_eq!(report.steps.len(), 2, "{report:?}");
         assert!(
             matches!(report.steps[0].outcome, StepOutcome::StoredOnly { .. }),
             "{report:?}"
         );
-        assert!(runner.calls().is_empty(), "{:?}", runner.calls());
+        // The option-shaped printer name must never reach a
+        // command line, whatever the host executor decides.
+        assert!(
+            runner
+                .calls()
+                .iter()
+                .flatten()
+                .all(|a| !a.contains("-evil")),
+            "{:?}",
+            runner.calls()
+        );
         // No system keys: empty report, no commands, no claim.
+        let calls_before = runner.calls().len();
         let (merged, preview) =
             import_apply(&current, "personalization.theme = \"light\"\n").unwrap();
         let report =
             run_import_system_batch_with(&runner, &snap, &current, &merged, &preview.changed)
                 .unwrap();
         assert!(report.steps.is_empty(), "{report:?}");
-        assert!(runner.calls().is_empty(), "{:?}", runner.calls());
+        assert_eq!(runner.calls().len(), calls_before, "{:?}", runner.calls());
     }
 }

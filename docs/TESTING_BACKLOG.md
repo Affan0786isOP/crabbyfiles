@@ -2436,3 +2436,22 @@ app, the testing still owed before the app can be called done.
 - [ ] Full `cargo test -p crabby-shell` suite at end gate
       (targeted journal/search/registry subsets run
       offline this cycle; see commit message for results)
+
+## Chief 09:11 EST five-lane landing (2026-12-19)
+- [ ] Task Manager: real Windows/macOS identity verification
+      (Linux /proc real; non-Linux no-op documented), GUI
+      Light/Dark/Glass screenshot of reused-pid refusal state
+- [ ] Browser: CSP violation reporting client, strict-dynamic,
+      frame-ancestors with a real iframe model, CORS redirect
+      chains + preflight cache, worker-script CSP capture
+- [ ] Notes ENEX: real Evernote-export file from a live
+      account, Library export button Light/Dark/Glass render
+- [ ] Backup/Office/Store: real Windows rename-fallback and
+      macOS runs; residual check-then-act TOCTOU vs live
+      attacker (no O_NOFOLLOW/openat2 equivalent in use)
+- [ ] Shell/Search/notifications: real-input + live D-Bus
+      toast/snooze proof on a real session
+- [ ] Security vault/TOTP (Glint landings): live GUI session
+      proof, screenshot verification Light/Dark/Glass
+- [ ] Full workspace test suite + CI re-enable only at
+      completion for GitHub-only checks (Roshan 2026-12-18)

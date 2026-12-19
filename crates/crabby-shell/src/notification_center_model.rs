@@ -19,6 +19,24 @@ use crate::{Notification, Urgency};
 
 pub const MAX_TOASTS_VISIBLE: usize = 3;
 pub const COALESCE_WINDOW_SECS: i64 = 120;
+/// Hostile-input bounds: notification fields come from other
+/// apps over D-Bus, so app/title text, the snooze map and the
+/// toast backlog must not grow without limit under a burst or
+/// a crafted persisted file.
+pub const MAX_SNOOZED: usize = 1_024;
+pub const MAX_QUEUED_TOASTS: usize = 64;
+pub const MAX_TOAST_APP_CHARS: usize = 128;
+pub const MAX_TOAST_TITLE_CHARS: usize = 256;
+pub const MAX_HISTORY_QUERY_CHARS: usize = 512;
+
+fn bounded_display(v: &str, max_chars: usize) -> String {
+    v.chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .take(max_chars)
+        .collect()
+}
 
 // ---------------------------------------------------------------- grouping
 
@@ -114,7 +132,12 @@ pub fn search_history<'a>(
     query: &str,
     filter: HistoryFilter,
 ) -> Vec<&'a Notification> {
-    let q = query.trim().to_ascii_lowercase();
+    let q: String = query
+        .trim()
+        .chars()
+        .take(MAX_HISTORY_QUERY_CHARS)
+        .collect::<String>()
+        .to_ascii_lowercase();
     items
         .iter()
         .filter(|n| {
@@ -176,19 +199,24 @@ impl SnoozePreset {
     /// offset from UTC, used only for TomorrowMorning.
     pub fn wake_at(self, now_unix: i64, tz_offset_secs: i64) -> i64 {
         match self {
-            SnoozePreset::FifteenMinutes => now_unix + 15 * 60,
-            SnoozePreset::OneHour => now_unix + 3600,
-            SnoozePreset::ThreeHours => now_unix + 3 * 3600,
+            SnoozePreset::FifteenMinutes => now_unix.saturating_add(15 * 60),
+            SnoozePreset::OneHour => now_unix.saturating_add(3600),
+            SnoozePreset::ThreeHours => now_unix.saturating_add(3 * 3600),
             SnoozePreset::TomorrowMorning => {
-                let local = now_unix + tz_offset_secs;
-                let day_start = local.div_euclid(86_400) * 86_400;
-                let nine_am_today = day_start + 9 * 3600;
+                // Saturating throughout: a hostile clock/offset
+                // near i64::MAX must not panic (debug) or wrap
+                // into the past (release), which would wake the
+                // notification immediately.
+                let tz = tz_offset_secs.clamp(-86_400, 86_400);
+                let local = now_unix.saturating_add(tz);
+                let day_start = local.div_euclid(86_400).saturating_mul(86_400);
+                let nine_am_today = day_start.saturating_add(9 * 3600);
                 let target = if local < nine_am_today {
                     nine_am_today
                 } else {
-                    nine_am_today + 86_400
+                    nine_am_today.saturating_add(86_400)
                 };
-                target - tz_offset_secs
+                target.saturating_sub(tz)
             }
         }
     }
@@ -208,7 +236,9 @@ impl SnoozeStore {
         Self::default()
     }
     pub fn snooze(&mut self, id: u64, wake_unix: i64) {
-        self.wake.insert(id, wake_unix);
+        if self.wake.contains_key(&id) || self.wake.len() < MAX_SNOOZED {
+            self.wake.insert(id, wake_unix);
+        }
     }
     pub fn snooze_preset(
         &mut self,
@@ -273,7 +303,7 @@ impl SnoozeStore {
     }
     pub fn deserialize(text: &str) -> SnoozeStore {
         let mut store = SnoozeStore::new();
-        for line in text.lines().take(4096) {
+        for line in text.lines().take(MAX_SNOOZED * 2).filter(|l| l.len() <= 64) {
             if let Some((id, wake)) = line.split_once('\t') {
                 if let (Ok(id), Ok(wake)) = (id.parse(), wake.parse()) {
                     store.snooze(id, wake);
@@ -351,20 +381,20 @@ impl ToastQueue {
         // (critical always gets its own banner).
         if n.urgency != Urgency::Critical {
             if let Some(toast) = self.visible.iter_mut().find(|t| {
-                t.app == n.app
+                t.app == bounded_display(&n.app, MAX_TOAST_APP_CHARS)
                     && t.urgency != Urgency::Critical
-                    && now_unix - t.shown_unix <= COALESCE_WINDOW_SECS
+                    && (0..=COALESCE_WINDOW_SECS).contains(&now_unix.saturating_sub(t.shown_unix))
             }) {
                 toast.coalesced = toast.coalesced.saturating_add(1);
-                toast.title = n.title.clone();
+                toast.title = bounded_display(&n.title, MAX_TOAST_TITLE_CHARS);
                 toast.notification_id = n.id;
                 return ToastDecision::Coalesced;
             }
         }
         let toast = Toast {
             notification_id: n.id,
-            app: n.app.clone(),
-            title: n.title.clone(),
+            app: bounded_display(&n.app, MAX_TOAST_APP_CHARS),
+            title: bounded_display(&n.title, MAX_TOAST_TITLE_CHARS),
             urgency: n.urgency,
             shown_unix: now_unix,
             coalesced: 0,
@@ -385,12 +415,52 @@ impl ToastQueue {
                 self.visible.push(toast);
                 return ToastDecision::Show;
             }
-            self.queued.insert(0, toast);
+            self.enqueue_front(toast);
             ToastDecision::Queued
         } else {
-            self.queued.push(toast);
+            self.enqueue_back(toast);
             ToastDecision::Queued
         }
+    }
+
+    /// Backlog cap: past `MAX_QUEUED_TOASTS` the oldest
+    /// non-critical queued toast is dropped (it stays in the
+    /// center history; only its banner is shed). A critical
+    /// arrival is never the one dropped.
+    fn enqueue_back(&mut self, toast: Toast) {
+        if self.queued.len() >= MAX_QUEUED_TOASTS {
+            match self
+                .queued
+                .iter()
+                .position(|t| t.urgency != Urgency::Critical)
+            {
+                Some(pos) => {
+                    self.queued.remove(pos);
+                }
+                None if toast.urgency != Urgency::Critical => return,
+                None => {
+                    self.queued.remove(0);
+                }
+            }
+        }
+        self.queued.push(toast);
+    }
+    fn enqueue_front(&mut self, toast: Toast) {
+        if self.queued.len() >= MAX_QUEUED_TOASTS {
+            match self
+                .queued
+                .iter()
+                .rposition(|t| t.urgency != Urgency::Critical)
+            {
+                Some(pos) => {
+                    self.queued.remove(pos);
+                }
+                None => {
+                    self.queued.pop();
+                }
+            }
+        }
+        self.queued.insert(0, toast);
     }
 
     /// A visible toast expired or was dismissed: promote the
@@ -412,8 +482,10 @@ impl ToastQueue {
     /// many expired; queued toasts promote into freed slots.
     pub fn expire(&mut self, now_unix: i64, ttl_secs: i64) -> usize {
         let before = self.visible.len();
-        self.visible
-            .retain(|t| t.urgency == Urgency::Critical || now_unix - t.shown_unix < ttl_secs);
+        self.visible.retain(|t| {
+            t.urgency == Urgency::Critical
+                || now_unix.saturating_sub(t.shown_unix) < ttl_secs.max(0)
+        });
         let expired = before - self.visible.len();
         while self.visible.len() < MAX_TOASTS_VISIBLE && self.promote(now_unix).is_some() {}
         expired
@@ -563,5 +635,50 @@ mod tests {
         // Critical toasts do not auto-expire.
         assert_eq!(queue.expire(150 + 9999, 10), 0);
         assert_eq!(queue.visible().len(), 1);
+    }
+
+    #[test]
+    fn hostile_burst_clock_and_text_are_bounded() {
+        // Clock/offset extremes saturate instead of wrapping.
+        assert_eq!(SnoozePreset::OneHour.wake_at(i64::MAX, 0), i64::MAX);
+        let w = SnoozePreset::TomorrowMorning.wake_at(i64::MAX - 10, i64::MAX);
+        assert!(w > i64::MAX - 200_000);
+        // Snooze map and persisted form are capped.
+        let mut store = SnoozeStore::new();
+        for id in 0..(MAX_SNOOZED as u64 + 50) {
+            store.snooze(id, 9_999);
+        }
+        assert_eq!(store.len(), MAX_SNOOZED);
+        let mut text = String::new();
+        for id in 0..5_000u64 {
+            text.push_str(&format!("{id}\t9999\n"));
+        }
+        assert_eq!(SnoozeStore::deserialize(&text).len(), MAX_SNOOZED);
+        // Toast backlog sheds oldest non-critical, keeps critical,
+        // and app/title text is bounded and control-free.
+        let mut queue = ToastQueue::new();
+        for id in 0..(MAX_QUEUED_TOASTS as u64 + 20) {
+            let n = notif(
+                id,
+                &format!("app{id}"),
+                &"t".repeat(5_000),
+                Urgency::Normal,
+                0,
+                false,
+            );
+            queue.offer(&n, 1_000 + id as i64 * 1_000);
+        }
+        assert!(queue.queued_len() <= MAX_QUEUED_TOASTS);
+        assert!(queue
+            .visible()
+            .iter()
+            .all(|t| t.title.chars().count() <= MAX_TOAST_TITLE_CHARS));
+        // A clock set backwards does not coalesce forever.
+        let mut q2 = ToastQueue::new();
+        q2.offer(&notif(1, "mail", "one", Urgency::Normal, 0, false), 10_000);
+        assert_eq!(
+            q2.offer(&notif(2, "mail", "two", Urgency::Normal, 0, false), 0),
+            ToastDecision::Show
+        );
     }
 }
