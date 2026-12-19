@@ -1129,14 +1129,44 @@ fn serve_loop_inner<R: Read, W: Write>(
     }
 }
 
+/// Serializes the umask window in [`bind_guest_socket`]:
+/// umask is process-global, so two binds in this process must
+/// not interleave save/set/restore.
+#[cfg(unix)]
+static BIND_UMASK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Bind the host-side Unix socket a guest channel connects
 /// to. An existing path (socket, file, or symlink) is
 /// refused rather than unlinked — a stale socket is the
 /// operator's to remove, and silently replacing a path is
 /// how a channel gets hijacked. A symlinked parent component
-/// is refused too: the socket (and its 0600 chmod) would
-/// otherwise land in the link target. The socket is mode 0600:
-/// only the host user may talk to the session loop.
+/// is refused too: the socket would otherwise land in the
+/// link target. The socket is mode 0600 from creation: only
+/// the host user may talk to the session loop.
+///
+/// The 0600 is established by scoping the process umask to
+/// 0177 around `bind` itself, never by chmod-by-path after
+/// the fact: a post-bind chmod leaves a window where the
+/// socket exists at the ambient-umask mode (typically 0755,
+/// connectable by any local user), and chmod by path also
+/// acts on whatever the path names by then, not provably on
+/// the socket just bound. With umask 0177 the socket inode
+/// is created 0600 atomically with the bind, so no such
+/// window exists. Pure std has no umask API and this crate
+/// takes no dependencies, so the libc `umask` is declared
+/// directly (the same FFI pattern other Crabby crates use).
+///
+/// Honest limits: umask is process-global. The window is
+/// held under a process-wide lock so binds in this crate
+/// cannot interleave, and it spans only the `bind` call, but
+/// unrelated threads creating files inside that window get
+/// the stricter 0177 mask (the fail-safe direction: files
+/// land more private, never more open), and foreign code
+/// changing umask concurrently is not coordinated. After
+/// binding, the socket's mode is verified by stat; a
+/// filesystem that did not honour the mask fails the bind
+/// closed (listener dropped, socket removed) rather than
+/// serving on a wider mode.
 #[cfg(unix)]
 pub fn bind_guest_socket(
     path: &std::path::Path,
@@ -1153,11 +1183,45 @@ pub fn bind_guest_socket(
             crate::detection::refuse_symlinked_dir_components(parent, "socket parent directory")?;
         }
     }
-    let listener = std::os::unix::net::UnixListener::bind(path)
-        .map_err(|e| format!("cannot bind {}: {e}", path.display()))?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .map_err(|e| format!("cannot restrict {} to 0600: {e}", path.display()))?;
-    Ok(listener)
+    extern "C" {
+        fn umask(mask: u32) -> u32;
+    }
+    // A poisoned lock only means an earlier bind panicked
+    // mid-window; the umask may then be left at 0177, which
+    // the save below records and the restore returns to —
+    // still fail-safe, so proceed rather than refusing binds
+    // forever.
+    let _guard = BIND_UMASK_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // SAFETY: `umask` is a plain libc call taking and
+    // returning a mode value; no pointers are involved. The
+    // previous mask is restored immediately after bind,
+    // on success and on failure alike.
+    let previous = unsafe { umask(0o177) };
+    let bound = std::os::unix::net::UnixListener::bind(path);
+    unsafe { umask(previous) };
+    let listener = bound.map_err(|e| format!("cannot bind {}: {e}", path.display()))?;
+    match std::fs::symlink_metadata(path) {
+        Ok(md) if md.permissions().mode() & 0o777 == 0o600 => Ok(listener),
+        Ok(md) => {
+            let mode = md.permissions().mode() & 0o777;
+            drop(listener);
+            remove_guest_socket(path);
+            Err(format!(
+                "{} bound at mode {mode:04o}, not 0600; refusing to serve on it",
+                path.display()
+            ))
+        }
+        Err(e) => {
+            drop(listener);
+            remove_guest_socket(path);
+            Err(format!(
+                "cannot verify {} is mode 0600: {e}; refusing to serve on it",
+                path.display()
+            ))
+        }
+    }
 }
 
 /// Remove a socket this process bound, only if it is still
@@ -1304,6 +1368,64 @@ mod tests {
         let mut writer: Vec<u8> = Vec::new();
         let err = serve_session(&mut reader, &mut writer, &policy(), 3, &mut |_| {}).unwrap_err();
         assert!(err.contains("message cap"), "{err}");
+    }
+
+    /// The socket is 0600 from creation even under a fully
+    /// permissive ambient umask (where a bind-then-chmod
+    /// would leave it briefly connectable by anyone), and
+    /// the ambient umask is restored afterwards. Runs the
+    /// umask manipulation in a child copy of this test
+    /// binary: umask is process-global and must not leak
+    /// into parallel tests.
+    #[cfg(unix)]
+    #[test]
+    fn bind_socket_is_0600_under_permissive_umask_and_restores_it() {
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD_ENV: &str = "CRABBY_GUEST_BIND_UMASK_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            extern "C" {
+                fn umask(mask: u32) -> u32;
+            }
+            // SAFETY: plain libc call, no pointers; this
+            // process exists only for this check.
+            unsafe { umask(0) };
+            let dir = std::env::temp_dir().join(format!(
+                "crabby-guest-bind-umask-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("agent.sock");
+            let listener = bind_guest_socket(&path).unwrap();
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "socket must be 0600 from creation");
+            // Reading the mask back: set-and-return, then
+            // put back what it reported.
+            let restored = unsafe { umask(0) };
+            assert_eq!(restored, 0, "bind must restore the ambient umask");
+            drop(listener);
+            remove_guest_socket(&path);
+            let _ = std::fs::remove_dir_all(&dir);
+            println!("bind-umask-child-ok");
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "guest_transport::tests::bind_socket_is_0600_under_permissive_umask_and_restores_it",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("bind-umask-child-ok"),
+            "child failed: status={} stdout={stdout} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     #[cfg(unix)]
