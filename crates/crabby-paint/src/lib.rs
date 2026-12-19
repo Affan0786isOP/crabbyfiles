@@ -232,6 +232,14 @@
 //! clustering, and Jacobi/PCA/SVD/NMF factorisation, all in
 //! `leap20`. Library/agent-API only; GUI wiring is owed.
 //!
+//! Leap-21 depth: recursive ray tracing with a BVH and
+//! Halton supersampling, wave-function-collapse tile
+//! synthesis, terrain pit-filling/D8 drainage/thermal and
+//! hydraulic erosion, Verlet cloth and ballistic particles,
+//! PageRank/Louvain/spectral graph segmentation, and
+//! Gaussian-process (kriging) interpolation, all in
+//! `leap21`. Library/agent-API only; GUI wiring is owed.
+//!
 //! Leap-17 depth: scale-space keypoints with SIFT-like
 //! descriptors, mutual matching and affine RANSAC
 //! verification, HOG descriptors, integral images with
@@ -266,6 +274,7 @@ pub mod leap17;
 pub mod leap18;
 pub mod leap19;
 pub mod leap20;
+pub mod leap21;
 pub mod lut3d;
 pub mod morphology;
 pub mod optical_flow;
@@ -665,4 +674,20 @@ pub use leap20::{
     MAX_CENSUS_RADIUS, MAX_CLUSTER_POINTS, MAX_DISPARITY, MAX_EIGEN_DIM, MAX_FACTOR_RANK,
     MAX_HIERARCHICAL_POINTS, MAX_LEAP20_PIXELS, MAX_LEAP20_WORK, MAX_MATRIX_ENTRIES,
     MAX_NMF_ITERATIONS, MAX_RADON_ANGLES, MAX_SDF_PRIMITIVES, MAX_VOLUME_VOXELS,
+};
+
+pub use leap21::{
+    canvas_grid_graph, demo_ray_scene, fill_pits, flow_accumulation, gp_fit, gp_grid, gp_loo_rmse,
+    gp_select_length_scale, halton, hillshade, hydraulic_erosion, louvain, modularity,
+    normalized_cut, pagerank, ray_cast_bruteforce, render_cloth, render_fountain, render_gp,
+    render_labels21, render_raytraced, render_rivers, render_terrain, segment_canvas_louvain,
+    simulate_cloth, simulate_fountain, spectral_bisection, terrain_stats, thermal_erosion,
+    wfc_render, wfc_render_tiles, wfc_solve, Bvh, ClothResult, ClothSpec, FountainResult,
+    FountainSpec, GpKernel, GpModel, GpSpec, HeightField, HydraulicSpec, LouvainResult, RayCamera,
+    RayHit, RayLight, RayMaterial, RayPrimitive, RayReport, RayScene, SpectralCut, TerrainStats,
+    WeightedGraph, WfcResult, WfcTiles, MAX_CLOTH_ITERATIONS, MAX_CLOTH_PARTICLES,
+    MAX_EROSION_DROPLETS, MAX_FOUNTAIN_PARTICLES, MAX_GP_QUERIES, MAX_GP_SAMPLES, MAX_GRAPH_EDGES,
+    MAX_GRAPH_NODES, MAX_LEAP21_PIXELS, MAX_LEAP21_WORK, MAX_PHYSICS_STEPS, MAX_RAY_DEPTH,
+    MAX_RAY_LIGHTS, MAX_RAY_PRIMITIVES, MAX_RAY_SAMPLES, MAX_TERRAIN_CELLS, MAX_THERMAL_PASSES,
+    MAX_WFC_CELLS, MAX_WFC_NODES, MAX_WFC_TILES,
 };
