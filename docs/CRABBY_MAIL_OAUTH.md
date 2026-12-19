@@ -38,16 +38,32 @@ Crabby Calendar's own `oauth_vault` mirrors the mint/refresh
 for the standalone binary with the same keychain addressing
 (service `crabby-mail`, `<email>:oauth-refresh:<provider>`)
 and client-id env names (`CRABBY_OAUTH_CLIENT_ID_<PROVIDER>`
-shared, then `CRABBY_MAIL_OAUTH_CLIENT_ID_<PROVIDER>`); its
-standalone refresh-token source is
-`CRABBY_CALENDAR_OAUTH_REFRESH_TOKEN` (session-only) until a
-suite-level keychain backend is shared. Google CalDAV scope
-is `https://www.googleapis.com/auth/calendar`; Microsoft
-calendar scopes mint but Microsoft 365 has no CalDAV endpoint;
-Yahoo calendar minting refuses (no documented scope shipped).
+shared, then `CRABBY_MAIL_OAUTH_CLIENT_ID_<PROVIDER>`).
+Leap-21 shares the keychain backend itself: Calendar carries
+the identical backend (`crates/crabby-calendar/src/keychain.rs`,
+same Secret Service attributes / Credential Manager target /
+macOS generic-password service, duplicated because standalone
+apps stay standalone), reads Mail's entry directly, writes
+rotation back to it, and deletes it on `invalid_grant`;
+`CRABBY_CALENDAR_OAUTH_REFRESH_TOKEN` remains only as a
+session-only fallback when the keychain holds nothing.
+Google CalDAV scope is
+`https://www.googleapis.com/auth/calendar`; Microsoft
+calendar scope is the Graph scope
+`https://graph.microsoft.com/Calendars.ReadWrite` (Microsoft
+365 has no CalDAV endpoint) spent by Calendar's Graph client
+(`crates/crabby-calendar/src/graph.rs`: calendar listing,
+calendarView window read with paging, merge by Graph id,
+create/update/delete requests, 401/403/429 honesty; window
+re-read each sync, no delta token persisted yet, no live
+Microsoft account proof yet); Yahoo calendar minting refuses
+(no documented scope shipped).
 
-The account dialog shows the provider sign-in button with an
-honest label: it completes only when a client id is configured
+The account dialog shows two provider sign-in buttons
+(Leap-21): mail-only and combined mail + calendar, labelled
+from `oauth::sign_in_plan` so Microsoft says Graph, Yahoo's
+combined grant says unsupported, and neither promises what
+the provider cannot grant. They complete only when a client id is configured
 via `CRABBY_MAIL_OAUTH_CLIENT_ID_<PROVIDER>` (e.g. a client the
 user registered themselves); without one, clicking explains
 exactly what is missing instead of faking a flow. Crabby ships

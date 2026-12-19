@@ -275,8 +275,10 @@ real partitioning, or booting; the QEMU install harness
 - Secure Boot, dual-boot shrink safety and LUKS recovery
   are out of scope here and remain gates 4–5 work.
   Interrupted-install recovery has a journal and classifier
-  (next section), and sandbox execution writes the journal
-  as it runs (`--journal`); real-execution journaling and
+  (next section), sandbox execution writes the journal as
+  it runs (`--journal`), and an interrupted journaled
+  sandbox run can be resumed (`--journal <path> --resume`);
+  real-execution journaling, journal placement and
   recovery proof are likewise gates 4–5 work.
 - Nothing here is a hardware claim: probing verdicts are
   fixture- and VM-proven only until gate 5.
@@ -289,7 +291,9 @@ classifier that judges it. It exists so that a power loss,
 crash or cancelled run never has to be reconstructed from
 guesswork about how far the helper got: either the journal
 proves a safe resume point, or recovery refuses and a human
-decides. Nothing here resumes anything by itself.
+decides. The journal and classifier resume nothing by
+themselves; resume execution exists only in the sandbox
+form described below.
 
 What the journal records, and nothing else (no secrets, no
 passphrases, no generated-file contents):
@@ -407,11 +411,66 @@ that the same disk is still attached. Exit 0 means the
 journal was read, whatever the verdict; the mode writes
 and resumes nothing.
 
+### Resume execution (sandbox form)
+
+`execute_sandbox_resume` (helper `--execute-sandbox <image>
+--target-root <dir> --journal <path> --resume`; `--resume`
+is a strict rc2 usage error without `--execute-sandbox` and
+`--journal`, given twice, or with `--validate`/`--execute`)
+is the only resume path, and it is sandbox-only: it runs
+against the file-backed image and target-root directory,
+never a real device, and `--execute` stays gate-refused.
+The presented sealed manifest is re-validated as usual
+before dispatch; the journal is not a standing approval.
+
+Resume is allowed only on a `Resume { from_job }` verdict,
+and only when the journal is identity-bound to the
+presented run: the sealed manifest digest, the target
+device and sealed serial, and the recorded job sequence
+(module and destructive flag, in plan order) must all match
+the presented manifest. Anything else refuses before any
+write, with the journal left untouched:
+
+- no journal at the path: `journal-missing`;
+- a journal that cannot be loaded exactly (corrupt,
+  truncated, symlinked or non-regular, as above):
+  `journal-unreadable`, never repaired by guessing;
+- digest, device/serial or job-sequence mismatch:
+  `journal-identity-mismatch` — a different plan or a
+  swapped target does not inherit the interrupted run;
+- a `NotStarted`, `Completed` or `ManualIntervention`
+  verdict (including a started/failed destructive-class or
+  unknown job, per the never-guess rule above):
+  `journal-not-resumable`. A not-started install is planned
+  and approved afresh, a completed one has nothing to
+  resume, and a manual-intervention state is a human's
+  decision, not the helper's.
+
+On an allowed resume, jobs recorded `Done` are skipped,
+never re-run — destructive ones included, so when
+`partition` is already done the GPT is not rewritten — and
+execution continues from the first job not `Done`,
+re-running a started/failed job only where the idempotency
+table above proves that safe. The partially written target
+tree (and image) left by the interrupted run is accepted
+only under `--resume`; a fresh journaled run still refuses
+a pre-existing journal, and resume never silently degrades
+into a fresh run. The journal transitions back to running
+on resume and is then saved atomically at every job
+start/done/failure exactly as in a fresh journaled run,
+marked `Completed` at the end or recording the failed job
+and its failure code if the resumed run fails; a journal
+save failure mid-resume fails the run rather than
+continuing unjournaled. The helper emits a `journal` event
+carrying `resume=true` so a resumed run is distinguishable
+in the event stream from a fresh one.
+
 Honest limits: the helper does not yet write this journal
-during a real run — destructive execution is still
-gate-refused, so today the journal, classifier and CLI are
-fixture-proven only. Where the journal lives is unresolved
-design work for gates 3/5: it must survive the
+during a real run, and resume does not run against a real
+disk — destructive execution is still gate-refused, so
+today the journal, classifier, status CLI and sandbox
+resume are fixture-proven only. Where the journal lives
+is unresolved design work for gates 3/5: it must survive the
 interruption it describes, yet the target root does not
 exist until after the first destructive jobs, and the
 live medium may be read-only or gone at recovery time;
@@ -492,7 +551,18 @@ overwritten or deleted: its presence refuses with the
 classifier's verdict for the presented manifest, and an
 unreadable one refuses untouched. A journal save failure
 mid-run fails the run rather than continuing unjournaled.
-This is the sandbox (file-backed image) form only; where
-the journal lives during a real install (target vs live
-medium), resume after interruption, and power-loss proof
-remain gates 3/5 work, and real execution stays refused.
+Resume execution is likewise sandbox-only:
+`execute_sandbox_resume` (helper `--journal <path>
+--resume`) continues an interrupted journaled sandbox run
+only on a `Resume` verdict identity-bound to the presented
+manifest (digest, device/serial, job sequence), skipping
+`Done` jobs — GPT included when `partition` is done — and
+accepting the partial target tree only under `--resume`;
+missing, unreadable, identity-mismatched, not-started,
+completed and manual-intervention journals refuse with the
+journal untouched (see "Resume execution (sandbox form)"
+above). This is the sandbox (file-backed image) form only;
+where the journal lives during a real install (target vs
+live medium), resume after interruption on QEMU and real
+hardware, and power-loss proof remain gates 3/5 work, and
+real execution stays refused.

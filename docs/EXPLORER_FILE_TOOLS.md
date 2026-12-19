@@ -62,10 +62,46 @@ the sidecar library):
   `file-tools-attrs`; gallery shots in
   `screenshots/file-explorer/explorer-depth/file-tools-*.png`.
 
+### Dialog worker wiring (chief/explorer-next5, off main `8381ff82`)
+The named honest limit below is closed: no File Tools action runs
+on the UI thread anymore.
+
+- Every action — split, join, secure erase, SHA-256 stamp,
+  verify, and write-tags — is an owned `FileToolsJob` executed on
+  a named worker thread (`crabby-file-tools`), spawned from the
+  dialog and polled beside `poll_properties` in the main loop.
+- Progress flows through the core callbacks, throttled to 1%
+  steps / 100 ms so fast jobs cannot flood the UI channel; the
+  dialog draws a progress bar (accent, red for erase) with
+  bytes-or-files, percent, elapsed and ETA, and an indeterminate
+  sweeping segment when the total is unknown. The action button
+  shows the percent; Close becomes Cancel.
+- Cancellation is cooperative and honest per operation: Esc or
+  Cancel sets the flag the core callback checks between chunks.
+  Cancelled split/join clean up partial output; a cancelled erase
+  leaves the current file present (partially overwritten) and the
+  remaining files untouched, and says so; a cancelled stamp
+  writes no stamp; cancelled tag batches report the remaining
+  files as cancelled/untouched. Cancelled is never reported as
+  success, and the listing reloads to match disk.
+- While a job runs the dialog is modal to itself: tabs, chips,
+  actions and outside clicks are inert and it cannot be closed or
+  replaced out from under its worker. A panicking or dead worker
+  still reports a typed failure instead of spinning forever.
+- Core gained the missing progress/cancel surfaces:
+  `sha256::hash_file_progress`, `xattr::stamp_checksum_progress`,
+  `xattr::verify_checksum_progress` (typed `XattrError::Cancelled`,
+  no verdict/stamp from a partial read) and
+  `xattr::batch_edit_tags_progress` (one report per input path,
+  remaining files reported cancelled). The original synchronous
+  APIs delegate to them unchanged.
+- 6 new i18n keys × 7 languages (progress time, cancelling,
+  cancelled, worker failure); render scene `file-tools-running`;
+  gallery shots `file-tools-running-*.png`.
+
 ## Honest limits
-- Dialog actions run synchronously (like archive compress);
-  very large split/erase will pause the window. Core APIs already
-  take progress/cancel callbacks for a future worker wiring.
+- Archive compress/extract still run synchronously (separate
+  surface, `archive_ui.rs`); the File Tools dialog does not.
 - Secure erase cannot guarantee block erasure on SSD/CoW —
   stated in the dialog and every report.
 - Windows xattrs unsupported (see above); Finder-tag colors
@@ -77,6 +113,12 @@ the sidecar library):
 ## Tests
 - `cargo test -p crabby-core -j2 --lib -- xattr file_tools saved_search`
   — 32 tests (round-trips, hostile inputs, refusals, real Linux
-  xattr round-trip).
-- `cargo test -p crabbyfiles -j2 -- i18n explorer_depth` — 14 tests.
-- Headless renders verified visually in Light/Dark/Glass.
+  xattr round-trip), plus worker-wiring additions: hash progress/
+  cancel, stamp/verify cancel writes nothing, batch-tag cancel
+  reports remaining files untouched.
+- `cargo test -p crabbyfiles -j2 -- i18n explorer_depth` — 14 tests,
+  plus progress math, job cancel semantics, and an end-to-end
+  worker split through the dialog (running-state input gating,
+  poll-to-done, parts on disk).
+- Headless renders verified visually in Light/Dark/Glass,
+  including the `file-tools-running` progress state.

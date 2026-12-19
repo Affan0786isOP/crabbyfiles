@@ -807,6 +807,61 @@ impl AgentApi {
         Ok(crate::leap7::format_rfc3339(unix_secs, offset_min, true))
     }
 
+    /// Every calendar reading of a Gregorian date (Leap-8),
+    /// read-gated.
+    pub fn world_calendar(&self, date: CivilDate) -> Result<crate::leap8::WorldCalendar, String> {
+        self.read_gate()?;
+        Ok(crate::leap8::world_calendar(date))
+    }
+
+    /// One instant in every computing-epoch scale (Leap-8),
+    /// read-gated.
+    pub fn epoch_readings(&self, unix_secs: i64) -> Result<crate::leap8::EpochReadings, String> {
+        self.read_gate()?;
+        Ok(crate::leap8::epoch_readings(unix_secs))
+    }
+
+    /// Quiet-hours decision for one alarm instant at the
+    /// clock's offset (Leap-8), read-gated. `defer` chooses
+    /// defer-to-window-end over suppress; `exempt` marks a
+    /// critical alarm. `None` for an invalid window.
+    pub fn quiet_check(
+        &self,
+        unix_secs: i64,
+        start_min: u16,
+        end_min: u16,
+        days_mask: u8,
+        defer: bool,
+        exempt: bool,
+    ) -> Result<Option<crate::leap8::QuietDecision>, String> {
+        self.read_gate()?;
+        let Some(window) = crate::leap8::QuietWindow::new(start_min, end_min, days_mask) else {
+            return Ok(None);
+        };
+        let policy = if defer {
+            crate::leap8::QuietPolicy::Defer
+        } else {
+            crate::leap8::QuietPolicy::Suppress
+        };
+        Ok(crate::leap8::evaluate_quiet(
+            unix_secs,
+            self.offset_min,
+            window,
+            policy,
+            exempt,
+        ))
+    }
+
+    /// SMPTE timecode label for a frame count at a named
+    /// rate (`29.97df`, `25`, ...) (Leap-8), read-gated.
+    pub fn timecode(&self, frames: i64, rate_name: &str) -> Result<Option<String>, String> {
+        self.read_gate()?;
+        let Some(rate) = crate::leap8::FrameRate::from_name(rate_name) else {
+            return Ok(None);
+        };
+        Ok(crate::leap8::frames_to_timecode(frames, rate).map(|tc| tc.format(rate)))
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read = |name, description| ActionInfo {
             name,
@@ -974,6 +1029,35 @@ impl AgentApi {
             read(
                 "pace_plan",
                 "Stopwatch pace plan against a target total and lap count",
+            ),
+            read(
+                "cron_next",
+                "Next fire time of a five-field cron expression at a fixed offset",
+            ),
+            read(
+                "jetlag",
+                "Jet-lag adjustment plan between two UTC offsets (heuristic)",
+            ),
+            read(
+                "gmst",
+                "Greenwich mean sidereal time in degrees for an instant",
+            ),
+            read("rfc3339", "Format an instant as RFC 3339 at a fixed offset"),
+            read(
+                "world_calendar",
+                "Julian/Coptic/Ethiopic/Islamic/Hebrew/Jalali/Maya/sexagenary readings of a date",
+            ),
+            read(
+                "epoch_readings",
+                "One instant in FILETIME/.NET/WebKit/Cocoa/Excel/OLE/Mac epoch scales",
+            ),
+            read(
+                "quiet_check",
+                "Quiet-hours decision (allow/defer/suppress/exempt) for an alarm instant",
+            ),
+            read(
+                "timecode",
+                "SMPTE timecode label for a frame count at a named frame rate",
             ),
             control("add_alarm", "Create an alarm (label, HH:MM, repeat days)"),
             control(
@@ -1861,6 +1945,14 @@ mod tests {
                     "spoken_time",
                     "countdown_announcements",
                     "drift_estimate",
+                    "cron_next",
+                    "jetlag",
+                    "gmst",
+                    "rfc3339",
+                    "world_calendar",
+                    "epoch_readings",
+                    "quiet_check",
+                    "timecode",
                 ]
                 .contains(&a.name)
             {
@@ -2426,5 +2518,69 @@ mod leap3_tests {
         assert!(denied
             .rrule_occurrences("FREQ=DAILY", DEMO_NOW, &[])
             .is_err());
+    }
+
+    #[test]
+    fn leap8_reads_are_read_gated() {
+        let api = api();
+        let date = crate::planner::CivilDate::new(2024, 10, 3).unwrap();
+        let world = api.world_calendar(date).unwrap();
+        assert_eq!(world.hebrew.unwrap().year, 5785);
+        let readings = api.epoch_readings(0).unwrap();
+        assert_eq!(readings.filetime, Some(116_444_736_000_000_000));
+        // Demo clock offset is -300; 2026-12-19T04:30Z is
+        // 23:30 local, inside a 22:00-07:00 window.
+        let late = crate::planner::CivilDate::new(2026, 12, 19)
+            .unwrap()
+            .to_days()
+            * 86_400
+            + 4 * 3600
+            + 1800;
+        let decision = api
+            .quiet_check(late, 22 * 60, 7 * 60, 0x7f, true, false)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            decision,
+            crate::leap8::QuietDecision::Deferred { .. }
+        ));
+        assert_eq!(
+            api.quiet_check(late, 60, 60, 0x7f, true, false).unwrap(),
+            None
+        );
+        assert_eq!(
+            api.timecode(1800, "29.97df").unwrap().as_deref(),
+            Some("00:01:00;02")
+        );
+        assert_eq!(api.timecode(1800, "bogus").unwrap(), None);
+        let names: Vec<_> = api.actions().iter().map(|a| a.name).collect();
+        for expected in [
+            "cron_next",
+            "jetlag",
+            "gmst",
+            "rfc3339",
+            "world_calendar",
+            "epoch_readings",
+            "quiet_check",
+            "timecode",
+        ] {
+            assert!(names.contains(&expected), "{expected}");
+        }
+        let denied = AgentApi::new(
+            vec![],
+            vec![],
+            -300,
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.world_calendar(date).is_err());
+        assert!(denied.epoch_readings(0).is_err());
+        assert!(denied
+            .quiet_check(late, 22 * 60, 7 * 60, 0x7f, true, false)
+            .is_err());
+        assert!(denied.timecode(0, "25").is_err());
     }
 }
