@@ -31,6 +31,7 @@ gaming import <settings.txt> [--program <exe>] |
   vm guest <registry.txt> <name> plan |
   status [--status-file PATH] |
   serve [--execute] [guest-agent serve flags...] |
+  vm status <registry.txt> <name> |
   learn show|consent|record-failure|record-success|recommend|
   forget|exclude|include|prune <store>`.
 `run`/`vm-run`/`open` are dry-run by default; only `--execute`
@@ -975,6 +976,22 @@ refuse to launch, and `assoc decide` stays decision-only.
   so neither half proves a guest is attached. Evidence is
   fixture/socket CLI tests; a live QEMU guest and a
   shell/UI consumer are still owed.
+  One glance across all of a spec's seams:
+  `vm status <registry.txt> <name>` resolves the registered
+  spec and probes every seam it configures — disk, firmware
+  code/vars, QMP/guest-agent/SPICE/TPM sockets, and the
+  looking-glass shm — printing one `present`/`absent`/
+  `refused`/`not-configured` line per seam plus a
+  configured/present/absent/refused summary. The probe is
+  metadata-only: nothing is connected to (a connect to the
+  guest-agent socket would consume a guest session), a
+  symlinked or wrong-type path is refused rather than
+  followed, and a present socket may be stale, so presence
+  is not proof the VM is running. Exit 0 requires every
+  configured seam present; any absent or refused seam
+  exits 1, malformed arguments exit 2 before the registry
+  is read. Evidence is fixture CLI tests; no live QEMU
+  guest verified.
 - Failure learning is counts, not a model, and only as good as
   the recorded history. Signatures are stored locally only, in a
   caller-supplied store file; nothing records until consent is
