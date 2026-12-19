@@ -997,6 +997,9 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
                         }
                         standard_clusters.push(offset / cluster);
                         if active && copied {
+                            if copied_clusters.len() >= MAX_QCOW2_AUDIT_REFERENCES {
+                                return false;
+                            }
                             copied_clusters.push(offset / cluster);
                         }
                         true
