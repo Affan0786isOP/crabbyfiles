@@ -44,7 +44,6 @@ Exit 1 with one line per drift.
 import os
 import pathlib
 import re
-import shutil
 import stat
 import sys
 import tempfile
@@ -346,16 +345,34 @@ SELF_TEST_FILES = [
 def self_test(root):
     with tempfile.TemporaryDirectory() as tmp:
         tree = pathlib.Path(tmp)
+        # Bounded reads, never copyfile: a fifo/huge surface in
+        # the checked tree hung or filled the temp tree before
+        # check() ever got to refuse it.
         for rel in SELF_TEST_FILES:
             dest = tree / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(root / rel, dest)
+            problems = []
+            text = read(root, rel, problems)
+            assert text is not None, \
+                f"self-test surface unreadable: {problems or rel}"
+            dest.write_text(text)
         src = tree / "crates/crabby-installer/src"
         src.mkdir(parents=True)
+        rs_files = []
         for rs in (root / "crates/crabby-installer/src").rglob("*.rs"):
-            dest = src / rs.relative_to(root / "crates/crabby-installer/src")
+            rs_files.append(rs)
+            assert len(rs_files) <= 10000, \
+                "self-test installer src has too many .rs files"
+        for rs in rs_files:
+            rel = rs.relative_to(root).as_posix()
+            dest = src / rs.relative_to(
+                root / "crates/crabby-installer/src")
             dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(rs, dest)
+            problems = []
+            text = read(root, rel, problems)
+            assert text is not None, \
+                f"self-test source unreadable: {problems or rel}"
+            dest.write_text(text)
 
         clean = check(tree)
         assert not clean, f"self-test clean tree drifted: {clean}"
@@ -408,7 +425,7 @@ def main():
     while i < len(args):
         arg = args[i]
         if arg == "--root":
-            if seen_root or i + 1 >= len(args) \
+            if seen_root or i + 1 >= len(args) or not args[i + 1] \
                     or args[i + 1].startswith("--"):
                 print("usage: check-doc-drift.py [--root DIR] "
                       "[--self-test]", file=sys.stderr)

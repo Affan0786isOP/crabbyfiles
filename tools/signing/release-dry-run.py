@@ -36,6 +36,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import types
 import zipfile
 from pathlib import Path
 
@@ -47,6 +49,10 @@ NOTES_REL = "docs/releases/v0.2.0-draft-notes.md"
 # run claims to exercise.
 MAX_FIXTURE_FILES = 10000
 MAX_FIXTURE_BYTES = 256 * 1024 * 1024
+MAX_FIXTURE_DEPTH = 64
+MAX_ZIP_ENTRIES = 10000
+MAX_ZIP_UNCOMPRESSED = 2 * 1024 * 1024 * 1024
+MAX_STEP_OUTPUT = 256 * 1024
 
 
 class _Once(argparse.Action):
@@ -84,13 +90,18 @@ def read_bounded(path):
     except OSError:
         return None
     try:
-        import stat
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             return None
-        data = os.read(fd, MAX_TEXT_BYTES + 1)
-        if len(data) > MAX_TEXT_BYTES:
+        chunks, total = [], 0
+        while total < MAX_TEXT_BYTES + 1:
+            chunk = os.read(fd, min(65536, MAX_TEXT_BYTES + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > MAX_TEXT_BYTES:
             return None
-        return data.decode("utf-8")
+        return b"".join(chunks).decode("utf-8")
     except (OSError, UnicodeDecodeError):
         return None
     finally:
@@ -123,23 +134,80 @@ def expected_assets(notes_text, version, with_setup):
 
 
 def run(argv, env=None):
+    """Run a step retaining only a bounded output tail.
+
+    capture_output loaded a step's entire stdout/stderr: a
+    packaging script printing gigabytes exhausted memory before
+    the timeout. Hash lines / error tails live at the end.
+    """
     try:
-        return subprocess.run(argv, capture_output=True, text=True,
-                              timeout=120, env=env)
+        proc = subprocess.Popen(
+            argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=env)
+    except OSError as exc:
+        raise DryRunError(f"could not run {argv[0]}: {exc}") from exc
+    tails = {name: bytearray() for name in ("stdout", "stderr")}
+
+    def drain(name, stream):
+        try:
+            while True:
+                chunk = stream.read(65536)
+                if not chunk:
+                    break
+                tail = tails[name]
+                tail.extend(chunk)
+                if len(tail) > MAX_STEP_OUTPUT:
+                    del tail[:len(tail) - MAX_STEP_OUTPUT]
+        except (OSError, ValueError):
+            pass
+
+    readers = [threading.Thread(
+        target=drain, args=(name, getattr(proc, name)), daemon=True)
+        for name in tails]
+    for reader in readers:
+        reader.start()
+    try:
+        proc.wait(timeout=120)
     except subprocess.TimeoutExpired as exc:
+        proc.kill()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
         raise DryRunError(
             f"{Path(argv[1] if len(argv) > 1 else argv[0]).name} "
             f"timed out after {exc.timeout}s") from exc
-    except OSError as exc:
-        raise DryRunError(f"could not run {argv[0]}: {exc}") from exc
+    for reader in readers:
+        reader.join(timeout=10)
+    return types.SimpleNamespace(
+        returncode=proc.returncode,
+        stdout=bytes(tails["stdout"]).decode("utf-8", "replace"),
+        stderr=bytes(tails["stderr"]).decode("utf-8", "replace"))
 
 
 def sha256_of(path):
-    """Streamed hash: assets are never loaded whole."""
+    """Streamed hash of exactly the bytes present at open.
+
+    Regular-file-only (a fifo swapped into dist/ must not hang
+    the open) and growth past the fstat size refuses.
+    """
     digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+                 | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise DryRunError(f"{path} is not a regular file")
+        remaining = os.fstat(fd).st_size
+        while remaining:
+            chunk = os.read(fd, min(1024 * 1024, remaining))
+            if not chunk:
+                raise DryRunError(f"{path} shrank while hashing")
             digest.update(chunk)
+            remaining -= len(chunk)
+        if os.read(fd, 1):
+            raise DryRunError(f"{path} grew while hashing")
+    finally:
+        os.close(fd)
     return digest.hexdigest()
 
 
@@ -159,43 +227,91 @@ class _CopyBudget:
 
 
 def copy_file_checked(src, dst, budget):
-    """Copy one regular, non-symlink file or raise DryRunError."""
+    """Copy one regular, non-symlink file or raise DryRunError.
+
+    Opened O_NOFOLLOW and streamed exactly fstat-size bytes:
+    copyfile followed a symlink swapped in after the lstat and
+    copied however much the target grew, past the budget.
+    """
     try:
-        mode = os.lstat(src).st_mode
+        fd = os.open(src, os.O_RDONLY
+                     | getattr(os, "O_NONBLOCK", 0)
+                     | getattr(os, "O_NOFOLLOW", 0))
     except OSError as exc:
-        raise DryRunError(f"fixture source {src}: {exc}") from exc
-    if stat.S_ISLNK(mode) or not stat.S_ISREG(mode):
         raise DryRunError(
             f"fixture source {src} is not a regular file "
-            "(symlink/non-regular entries are refused, so the "
-            "fixture cannot escape the checkout)")
-    budget.charge(src, os.lstat(src).st_size)
-    shutil.copyfile(src, dst)
-    shutil.copymode(src, dst)
+            f"(symlink/non-regular entries are refused, so the "
+            f"fixture cannot escape the checkout): {exc}") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise DryRunError(
+                f"fixture source {src} is not a regular file "
+                "(symlink/non-regular entries are refused, so the "
+                "fixture cannot escape the checkout)")
+        budget.charge(src, info.st_size)
+        remaining = info.st_size
+        with open(dst, "wb") as out:
+            while remaining:
+                chunk = os.read(fd, min(65536, remaining))
+                if not chunk:
+                    raise DryRunError(
+                        f"fixture source {src} shrank while copying")
+                out.write(chunk)
+                remaining -= len(chunk)
+            if os.read(fd, 1):
+                raise DryRunError(
+                    f"fixture source {src} grew while copying")
+        os.chmod(dst, stat.S_IMODE(info.st_mode))
+    except OSError as exc:
+        raise DryRunError(f"fixture copy {src}: {exc}") from exc
+    finally:
+        os.close(fd)
 
 
 def copy_tree_checked(src, dst, budget, ignore_names=()):
-    """copytree with symlink/non-regular refusal and bounds."""
+    """copytree with symlink/non-regular refusal and bounds.
+
+    Iterative with a depth cap and every entry (directories
+    included) charged to the budget: recursion over a deeply
+    nested tree raised RecursionError, and millions of empty
+    directories were never charged at all.
+    """
     if os.path.islink(src) or not os.path.isdir(src):
         raise DryRunError(f"fixture source {src} is not a real "
                           "directory")
-    dst.mkdir(parents=True, exist_ok=True)
-    for entry in sorted(os.scandir(src), key=lambda e: e.name):
-        if entry.name in ignore_names:
-            continue
-        target = dst / entry.name
-        if entry.is_symlink():
+    stack = [(Path(src), Path(dst), 0)]
+    while stack:
+        cur_src, cur_dst, depth = stack.pop()
+        if depth > MAX_FIXTURE_DEPTH:
             raise DryRunError(
-                f"fixture source {entry.path} is a symlink; "
-                "refusing to copy through it")
-        if entry.is_dir(follow_symlinks=False):
-            copy_tree_checked(Path(entry.path), target, budget)
-        elif entry.is_file(follow_symlinks=False):
-            copy_file_checked(Path(entry.path), target, budget)
-        else:
-            raise DryRunError(
-                f"fixture source {entry.path} is not a regular "
-                "file or directory")
+                f"fixture source {cur_src} nests deeper than "
+                f"{MAX_FIXTURE_DEPTH} levels")
+        cur_dst.mkdir(parents=True, exist_ok=True)
+        entries = []
+        with os.scandir(cur_src) as scan:
+            for entry in scan:
+                if depth == 0 and entry.name in ignore_names:
+                    continue
+                budget.charge(entry.path, 0)
+                entries.append(entry)
+        for entry in sorted(entries, key=lambda e: e.name):
+            target = cur_dst / entry.name
+            if entry.is_symlink():
+                raise DryRunError(
+                    f"fixture source {entry.path} is a symlink; "
+                    "refusing to copy through it")
+            if entry.is_dir(follow_symlinks=False):
+                stack.append((Path(entry.path), target, depth + 1))
+            elif entry.is_file(follow_symlinks=False):
+                # copy_file_checked charges the file again for
+                # its bytes; the entry charge above bounds the
+                # entry count even for zero-byte files/dirs.
+                copy_file_checked(Path(entry.path), target, budget)
+            else:
+                raise DryRunError(
+                    f"fixture source {entry.path} is not a regular "
+                    "file or directory")
 
 
 def build_fixture(root, fix):
@@ -274,12 +390,28 @@ def check_zip_assets(dist, want, version):
                 infos = archive.infolist()
         except (OSError, zipfile.BadZipFile) as exc:
             return f"{name} is not a readable zip: {exc}"
+        if len(infos) > MAX_ZIP_ENTRIES:
+            return (f"{name} contains {len(infos)} entries "
+                    f"(cap {MAX_ZIP_ENTRIES})")
+        if sum(i.file_size for i in infos) > MAX_ZIP_UNCOMPRESSED:
+            return f"{name} uncompressed size exceeds the cap"
         names = [i.filename for i in infos]
-        if len(names) != len(set(names)):
-            return f"{name} contains duplicate entries"
+        if len(names) != len(set(names)) or \
+                len({n.casefold() for n in names}) != len(names):
+            return (f"{name} contains duplicate entries "
+                    "(case-folded duplicates collide on "
+                    "case-insensitive filesystems)")
         for info in infos:
             entry = info.filename
-            if entry.startswith("/") or ".." in entry.split("/"):
+            # Backslash/drive forms escape on Windows extractors
+            # even though they are plain names on POSIX:
+            # '..\..\evil.exe' and 'C:\evil' must refuse here.
+            if entry.startswith(("/", "\\")) or \
+                    ".." in entry.replace("\\", "/").split("/") or \
+                    "\\" in entry or \
+                    re.match(r"^[A-Za-z]:", entry) or \
+                    any(ord(c) < 0x20 or ord(c) == 0x7F
+                        for c in entry):
                 return f"{name} contains escaping entry {entry!r}"
             unix_mode = info.external_attr >> 16
             if stat.S_ISLNK(unix_mode):
@@ -310,8 +442,9 @@ def main():
     parser.add_argument("--keep", action=_OnceTrue,
                         help="keep the temp fixture tree (prints path)")
     args = parser.parse_args()
-
-    root = Path(args.root).resolve() if args.root else \
+    if args.root == "":
+        return fail("--root must not be empty")
+    root = Path(args.root).resolve() if args.root is not None else \
         Path(__file__).resolve().parents[2]
     notes = read_bounded(root / NOTES_REL)
     if notes is None:
@@ -323,6 +456,14 @@ def main():
     if not version_match:
         return fail("no version in crates/app/Cargo.toml")
     version = version_match.group(1)
+    # The version becomes a path component (setup.exe stub,
+    # asset names): a Cargo version carrying '/' or '..' must
+    # refuse, never traverse out of the fixture tree.
+    if not re.fullmatch(
+            r"\d+\.\d+\.\d+(?:\.\d+)?"
+            r"(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?", version):
+        return fail(f"crates/app version {version!r} is not a "
+                    "plain release version")
 
     want, error = expected_assets(notes, version, args.with_setup)
     if error:

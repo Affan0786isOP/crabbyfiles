@@ -62,7 +62,7 @@ def read_head_bounded(path, count):
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 _args = sys.argv[1:]
 if _args:
-    if len(_args) == 2 and _args[0] == "--root" \
+    if len(_args) == 2 and _args[0] == "--root" and _args[1] \
             and not _args[1].startswith("-"):
         ROOT = pathlib.Path(_args[1])
     else:
@@ -111,6 +111,26 @@ def rust_template(src, fn_name):
                 continue
             if nxt == "n":
                 out.append("\n")
+            elif nxt == "t":
+                out.append("\t")
+            elif nxt == "r":
+                out.append("\r")
+            elif nxt == "0":
+                out.append("\0")
+            elif nxt == "u":
+                # \u{...}: the old extractor emitted literal
+                # "u{41}", so a packaged file matching that
+                # wrong text passed while the app generates "A".
+                m = re.match(r"u\{([0-9a-fA-F]{1,6})\}",
+                             src[i + 1:i + 12])
+                if not m or int(m.group(1), 16) > 0x10FFFF or \
+                        0xD800 <= int(m.group(1), 16) <= 0xDFFF:
+                    err(f"shell.rs: {fn_name} template has a "
+                        "malformed \\u escape")
+                    return None
+                out.append(chr(int(m.group(1), 16)))
+                i += 1 + len(m.group(0))
+                continue
             elif nxt == "x":
                 digits = src[i + 2:i + 4]
                 if len(digits) != 2 or any(
@@ -121,8 +141,12 @@ def rust_template(src, fn_name):
                     return None
                 out.append(chr(int(digits, 16)))
                 i += 2
-            else:
+            elif nxt in ('"', "\\", "'"):
                 out.append(nxt)
+            else:
+                err(f"shell.rs: {fn_name} template has an "
+                    f"unsupported escape \\{nxt}")
+                return None
             i += 2
             continue
         out.append(c)

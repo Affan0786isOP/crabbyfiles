@@ -171,5 +171,37 @@ class ListingTest(unittest.TestCase):
         self.assertNotIn(secret, "\n".join(probs))
 
 
+    def test_invalid_png_fields_alias_and_bad_url(self):
+        # CRC-valid IHDR with impossible fields + empty IDAT.
+        def chunk(tag, data):
+            return (struct.pack(">I", len(data)) + tag + data
+                    + struct.pack(
+                        ">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+        ihdr = struct.pack(">IIBBBBB", 1600, 900, 99, 99, 99, 99, 99)
+        (self.repo / "shot.png").write_bytes(
+            b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", b"") + chunk(b"IEND", b""))
+        self.assertTrue(any("not a PNG" in p for p in self.problems()))
+        write_png(self.repo / "shot.png", 1600, 900)
+        # Same file under two spellings is one screenshot.
+        probs = self.problems(lambda l: l.update(
+            screenshots=["shot.png", "./shot.png"]))
+        self.assertTrue(any("duplicates" in p for p in probs), probs)
+        for bad_url in ("https://../privacy",
+                        "https://example.com:99999/privacy",
+                        "https://-bad-.example.com/privacy"):
+            probs = self.problems(
+                lambda l, u=bad_url: l.update(privacy_url=u))
+            self.assertTrue(any("privacy_url" in p for p in probs),
+                            bad_url)
+
+    def test_duplicate_and_deep_json_are_clean_failures(self):
+        path = self.repo / "listing.json"
+        path.write_text('{"app_name": "x", "app_name": "y"}')
+        self.assertEqual(mod.main(["validate", str(path)]), 1)
+        path.write_text("[" * 100000 + "]" * 100000)
+        self.assertEqual(mod.main(["validate", str(path)]), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

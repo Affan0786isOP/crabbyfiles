@@ -87,7 +87,7 @@ def load_toml(path, problems):
     except FileNotFoundError:
         problems.append(f"{path} is missing")
         return None
-    except (OSError, UnicodeDecodeError,
+    except (OSError, UnicodeDecodeError, RecursionError,
             tomllib.TOMLDecodeError) as exc:
         problems.append(f"{path} does not parse: {exc}")
         return None
@@ -136,6 +136,22 @@ def check(root):
             problems.append(
                 f"workspace {label} must be a list of paths")
             return problems
+        # Plain relative paths only: an absolute or ../ member
+        # loaded a manifest outside the repo and checked that
+        # tree instead of this one; aliases (crates/app/../app)
+        # double-counted one crate under two spellings.
+        for v in value:
+            parts = v.split("/")
+            if v.startswith(("/", "\\")) or "\\" in v or \
+                    any(p in ("", ".", "..") for p in parts) or \
+                    any(c in v for c in "*?["):
+                problems.append(
+                    f"workspace {label} entry {v!r} is not a "
+                    "plain repo-relative path")
+        if problems:
+            return problems
+    if len(set(exclude)) != len(exclude):
+        problems.append("workspace exclude contains duplicates")
     if not members:
         problems.append("root Cargo.toml lists no workspace members")
         return problems
@@ -168,8 +184,10 @@ def check(root):
     app_pkg = manifests.get("crates/app", {}).get("package", {})
     app = app_pkg if isinstance(app_pkg, dict) else {}
     app_version = app.get("version")
-    if app_version is None:
-        problems.append("crates/app has no package version")
+    if not isinstance(app_version, str) or not app_version:
+        # A non-string version (123) compared equal across every
+        # member and passed uniformity packaging cannot stamp.
+        problems.append("crates/app has no string package version")
         return problems
 
     names = {}
@@ -189,8 +207,10 @@ def check(root):
             problems.append(f"{rel} [package] is not a table")
             continue
         name = pkg.get("name")
-        if not name:
-            problems.append(f"{rel} has no package name")
+        if not isinstance(name, str) or not name:
+            # name = ["x"] is unhashable and crashed the
+            # duplicate-name dict with a TypeError traceback.
+            problems.append(f"{rel} has no string package name")
         elif rel in members:
             if name in names:
                 problems.append(
@@ -225,11 +245,11 @@ def check(root):
                         f"{rel} {table}.{dep_name} path/package "
                         "must be strings")
                     continue
-                target = (root / rel / spec["path"]).resolve()
                 try:
+                    target = (root / rel / spec["path"]).resolve()
                     target_rel = target.relative_to(
                         root.resolve()).as_posix()
-                except ValueError:
+                except (ValueError, RuntimeError):
                     problems.append(
                         f"{rel} {table}.{dep_name} path "
                         f"{spec['path']} escapes the repo")
@@ -259,7 +279,8 @@ def main(argv):
     args = list(argv)
     while args:
         arg = args.pop(0)
-        if (arg == "--root" and args and not args[0].startswith("-")
+        if (arg == "--root" and args and args[0]
+                and not args[0].startswith("-")
                 and not seen_root):
             root = pathlib.Path(args.pop(0))
             seen_root = True

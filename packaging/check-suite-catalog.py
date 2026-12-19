@@ -103,6 +103,20 @@ EXCLUDED_BINARIES = {
 EXTRA_SUITE_DESKTOPS = {"crabby-settings"}
 
 
+def _glob_capped(base, pattern, cap=10000):
+    """Sorted glob with an entry cap: sorted(glob(...)) loaded
+    every match before checking any, so a planted tree with
+    millions of entries hung/OOMed the checker."""
+    out = []
+    for path in base.glob(pattern):
+        out.append(path)
+        if len(out) > cap:
+            raise OSError(
+                f"{base}/{pattern} matches more than {cap} "
+                "entries; refusing an unbounded scan")
+    return sorted(out)
+
+
 def workspace_binaries(root):
     """Map binary target name -> crate dir, from Cargo.toml files.
 
@@ -114,7 +128,7 @@ def workspace_binaries(root):
     the crabby-agent package).
     """
     binaries = {}
-    for manifest in sorted(root.glob("crates/*/Cargo.toml")):
+    for manifest in _glob_capped(root, "crates/*/Cargo.toml"):
         crate = manifest.parent
         text = read_text_bounded(manifest)
         pkg = re.search(r'\[package\][^\[]*?^name\s*=\s*"([^"]+)"',
@@ -123,7 +137,7 @@ def workspace_binaries(root):
                            text, re.M | re.S)
         if (crate / "src" / "main.rs").is_file() and pkg:
             names.append(pkg.group(1))
-        names += [p.stem for p in sorted(crate.glob("src/bin/*.rs"))]
+        names += [p.stem for p in _glob_capped(crate, "src/bin/*.rs")]
         for name in names:
             # Two crates producing the same binary name: the
             # catalog/installer can only ship one, so the second
@@ -148,9 +162,12 @@ class _Once(argparse.Action):
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--root", action=_Once, type=pathlib.Path, default=None)
+    parser.add_argument("--root", action=_Once, type=str, default=None)
     args = parser.parse_args()
-    root = args.root or pathlib.Path(__file__).resolve().parent.parent
+    if args.root == "":
+        parser.error("--root must not be empty")
+    root = pathlib.Path(args.root) if args.root is not None else \
+        pathlib.Path(__file__).resolve().parent.parent
     problems = []
     err = problems.append
 
@@ -335,7 +352,7 @@ def main() -> int:
         # Every crate manifest too: crabby-office sat at 0.1.3
         # while the rest of the suite was 0.2.0 (v0.2 visual /
         # release QA) because only packaging strings were checked.
-        for manifest in sorted((root / "crates").glob("*/Cargo.toml")):
+        for manifest in _glob_capped(root / "crates", "*/Cargo.toml"):
             found = re.search(r'^version\s*=\s*"([^"]+)"',
                               read_text_bounded(manifest), re.M)
             if not found:
@@ -361,7 +378,7 @@ def main() -> int:
 
     # Checked-in Linux suite .desktop files == visible apps/tools.
     suite_dir = root / "packaging/linux/suite"
-    on_disk = {p.stem for p in suite_dir.glob("*.desktop")}
+    on_disk = {p.stem for p in _glob_capped(suite_dir, "*.desktop")}
     expected = {r[1] for r in rows
                 if r[3] in ("apps", "tools") and r[6] == "false"}
     expected |= EXTRA_SUITE_DESKTOPS

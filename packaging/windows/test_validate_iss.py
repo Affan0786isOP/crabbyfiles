@@ -188,6 +188,19 @@ class FixtureTests(unittest.TestCase):
         self.assertNotIn("Traceback", proc.stderr)
 
 
+    def test_arch_substring_icon_traversal_case_duplicate(self):
+        self.mutate("ArchitecturesAllowed=x64compatible",
+                    "ArchitecturesAllowed=x64compatible arm64")
+        self.assert_fails("exactly")
+        self.mutate('Name: "{group}\\Crabby Archive"',
+                    'Name: "{group}\\..\\..\\Startup\\Crabby Archive"')
+        self.assert_fails("plain name under")
+        # Inno names are case-insensitive: CORE duplicates core.
+        self.iss.write_text(self.original.replace(
+            'Name: "apps\\browser"', 'Name: "APPS\\ARCHIVE"', 1))
+        self.assert_fails("duplicate")
+
+
 class WingetDraftTests(unittest.TestCase):
     def test_draft_is_clearly_unsigned_unpublished_placeholder(self):
         draft = ROOT / "packaging/windows/winget/draft-0.2.0"

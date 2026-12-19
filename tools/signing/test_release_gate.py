@@ -218,5 +218,43 @@ class ReleaseGateTests(unittest.TestCase):
             self.assertIn("SKIP workspace-tests", proc.stdout)
 
 
+    def test_empty_values_and_duplicate_ids_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(tmp)
+            for extra in (["--json", ""], ["--root", ""],
+                          ["--only", "fmt,fmt"],
+                          ["--only", "fmt,,doc-drift"],
+                          ["--skip", ""]):
+                # --root "" replaces the fixture root argument.
+                if extra[0] == "--root":
+                    proc = subprocess.run(
+                        [sys.executable, str(GATE), "--root", "",
+                         "--only", "fmt"],
+                        capture_output=True, text=True, timeout=60)
+                else:
+                    proc = run_gate(root, *extra)
+                self.assertEqual(proc.returncode, 2,
+                                 f"{extra}: {proc.stdout}{proc.stderr}")
+                self.assertNotIn("Traceback", proc.stderr)
+
+    def test_huge_gate_output_bounded_and_count_capped(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("gate", GATE)
+        gate = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gate)
+        # Several-thousand-digit count: int() limit traceback.
+        self.assertEqual(gate.count_passed_tests(
+            "test result: ok. " + "9" * 5000 + " passed"), 0)
+        self.assertEqual(gate.count_passed_tests(
+            "test result: ok. 12 passed"), 12)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_root(tmp, {
+                "packaging/check-dependencies.py":
+                    "print('x' * 3000000)\nprint('tail-marker')\n"})
+            proc = run_gate(root, "--only", "dependencies")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertLess(len(proc.stdout), 10000)
+
+
 if __name__ == "__main__":
     unittest.main()
