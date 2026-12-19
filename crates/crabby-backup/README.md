@@ -335,9 +335,12 @@ See `GAPS.md` for the honest-limits list.
   GC, restore and retention of the same job serialize on a
   per-job inter-process lock; a `.partial-` snapshot also makes
   GC refuse.
-- Manifests are digest-chained and can be Ed25519-signed
-  explicitly (`--sign-manifest`, Leap-23; backups do not
-  auto-sign yet, no daemon/GUI key custody); signed snapshots
+- Manifests are digest-chained and Ed25519-signed
+  (`--sign-manifest`, Leap-23; Leap-25 auto-sign custody: a
+  `signing-key-file` jobs-file line signs every new snapshot
+  before it lands, `--generate-signing-key` creates the seed
+  owner-only, and the GUI Bundle dialog exports/inspects/
+  two-step-imports `.crabbundle` files); signed snapshots
   export as signed `.crabbundle` files whose signature is
   verified on inspect/import (Leap-24, `--require-trusted`).
   Snapshot folders are plain, encryption is the `.crabenc`

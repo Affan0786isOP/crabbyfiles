@@ -3003,6 +3003,25 @@ fn normalize_xlsx_formula(formula: &str) -> Option<String> {
                     "ISFORMULA",
                     "FORMULATEXT",
                     "CONCAT",
+                    // Leap-25 dynamic-array family (SORT etc.
+                    // arrive as _xlfn._xlws.*, stripped above).
+                    "SORT",
+                    "SORTBY",
+                    "UNIQUE",
+                    "FILTER",
+                    "SEQUENCE",
+                    "TAKE",
+                    "DROP",
+                    "HSTACK",
+                    "VSTACK",
+                    "TOCOL",
+                    "TOROW",
+                    "WRAPROWS",
+                    "WRAPCOLS",
+                    "EXPAND",
+                    "CHOOSECOLS",
+                    "CHOOSEROWS",
+                    "TEXTSPLIT",
                 ]
                 .into_iter()
                 .find(|name| starts_ci(j, name) && chars.get(j + name.len()) == Some(&'('));
@@ -4107,6 +4126,23 @@ fn odf_formula_to_crabby(formula: &str) -> Option<String> {
                     "VAR.S",
                     "VAR.P",
                     "FORECAST.LINEAR",
+                    "SORT",
+                    "SORTBY",
+                    "UNIQUE",
+                    "FILTER",
+                    "SEQUENCE",
+                    "TAKE",
+                    "DROP",
+                    "HSTACK",
+                    "VSTACK",
+                    "TOCOL",
+                    "TOROW",
+                    "WRAPROWS",
+                    "WRAPCOLS",
+                    "EXPAND",
+                    "CHOOSECOLS",
+                    "CHOOSEROWS",
+                    "TEXTSPLIT",
                 ]
                 .into_iter()
                 .find(|name| {
@@ -6302,7 +6338,18 @@ mod tests {
             Some("FORECAST.LINEAR(6,B1:B5,A1:A5)")
         );
         assert_eq!(normalize_xlsx_formula("_xlfn.XMATCHX(A1)"), None);
-        assert_eq!(normalize_xlsx_formula("_xlfn.SORT(A1:A3)"), None);
+        assert_eq!(
+            normalize_xlsx_formula("_xlfn._xlws.SORT(A1:A3)").as_deref(),
+            Some("SORT(A1:A3)")
+        );
+        assert_eq!(
+            normalize_xlsx_formula("_xlfn.TEXTSPLIT(A1,\",\")").as_deref(),
+            Some("TEXTSPLIT(A1,\",\")")
+        );
+        assert_eq!(
+            odf_formula_to_crabby("of:=COM.MICROSOFT.SORT([.A1:.A3])").as_deref(),
+            Some("SORT(A1:A3)")
+        );
         assert_eq!(normalize_xlsx_formula("_xlfn.XLOOKUPX(A1)"), None);
         assert_eq!(normalize_xlsx_formula("_xlfn.MAXIFSX(A1)"), None);
         // LibreOffice ODS spelling maps back; the prefix text
@@ -6335,9 +6382,11 @@ mod tests {
             Some("SUM(Jan:Feb!A1)")
         );
         assert_eq!(
-            normalize_xlsx_formula("_xlfn.XLOOKUP(A1,B1:B3,C1:C3)+_xlfn.SORT(A1:A3)"),
-            None
+            normalize_xlsx_formula("_xlfn.XLOOKUP(A1,B1:B3,C1:C3)+_xlfn._xlws.SORT(A1:A3)")
+                .as_deref(),
+            Some("XLOOKUP(A1,B1:B3,C1:C3)+SORT(A1:A3)")
         );
+        assert_eq!(normalize_xlsx_formula("_xlfn.RANDARRAY(3)"), None);
     }
 
     #[test]
