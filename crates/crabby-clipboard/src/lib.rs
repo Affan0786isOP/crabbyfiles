@@ -58,7 +58,13 @@
 //! collision scans, braille/Morse/NATO transcription for
 //! accessibility and dictation, and structured-data
 //! conversion (JSON/YAML/TOML subsets) with JSONPath-lite
-//! queries.
+//! queries, and Leap-14 depth: HTML/RTF table and list
+//! extraction to Markdown/CSV/TSV, PNG chunk + JPEG EXIF
+//! metadata with pixel statistics, smart-paste transforms
+//! (URL cleaning, dedent/reindent, wrap/unwrap, smart
+//! punctuation pipelines), BM25 ranked search with typo
+//! expansion, and conflict-free CRDT history merge with
+//! tombstones.
 //!
 //! Pure Rust, no new dependencies. The GUI binary (`main.rs`)
 //! captures/copies through the platform clipboard and renders
@@ -79,6 +85,7 @@ pub mod codec;
 pub mod collections;
 pub mod compress;
 pub mod convert;
+pub mod crdtmerge;
 pub mod cronlite;
 pub mod dataquery;
 pub mod dlp;
@@ -90,6 +97,7 @@ pub mod fuzzy;
 pub mod grid;
 pub mod handoff;
 pub mod i18n;
+pub mod imagemeta;
 pub mod insights;
 pub mod interchange;
 pub mod journal;
@@ -102,12 +110,15 @@ pub mod model;
 pub mod paste;
 pub mod persist;
 pub mod query;
+pub mod ranksearch;
 pub mod rich;
 pub mod schedule;
 pub mod share;
+pub mod smartpaste;
 pub mod storage;
 pub mod structured;
 pub mod syncproto;
+pub mod tables;
 pub mod transcribe;
 pub mod transform;
 pub mod vault;
@@ -342,4 +353,26 @@ pub use transcribe::{
     from_braille, from_morse, from_nato, morse_timing, spoken_form, to_braille, to_morse, to_nato,
     transcribe_entry, transcribe_text, MorseTiming, TranscribeMode, Transcription,
     MAX_TRANSCRIBE_BYTES,
+};
+
+pub use crdtmerge::{
+    apply_merge, content_key, merge_preview, merge_replicas, MergeOutcome,
+    MergeReport as CrdtMergeReport, ReplicaState, Tombstone,
+};
+pub use imagemeta::{
+    crc32 as png_crc32, image_meta_report, jpeg_metadata, pixel_stats, png_metadata, ExifSummary,
+    ImageMetaReport, JpegMeta, PixelStats, PngChunk, PngMeta,
+};
+pub use ranksearch::{
+    bm25_search, suggest_terms as bm25_suggest_terms, tokenize as bm25_tokenize, Bm25Hit,
+    Bm25Index, Bm25Report, TermContribution,
+};
+pub use smartpaste::{
+    ascii_punctuation, clean_url, clean_urls_in_text, dedent, indent_report, reindent,
+    run_pipeline, smart_punctuation, smart_transform_entry, unwrap_paragraphs, wrap_paragraphs,
+    CleanedUrl, IndentReport, PipelineReport, SmartStep,
+};
+pub use tables::{
+    decode_entities, entry_tables, extract_html_list, extract_html_tables, extract_rtf_table,
+    list_to_markdown, table_report, ExtractedTable, ListItem, TableReport,
 };
