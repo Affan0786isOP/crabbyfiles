@@ -2149,7 +2149,7 @@ pub fn announce_duration(total_secs: i64, verbosity: AnnounceVerbosity) -> Optio
 /// seconds. Past targets are announced as elapsed.
 pub fn announce_countdown(now_unix: i64, target_unix: i64) -> Option<String> {
     let delta = target_unix.checked_sub(now_unix)?;
-    if delta.abs() > 366 * 86_400 {
+    if delta.unsigned_abs() > 366 * 86_400 {
         return None;
     }
     if delta == 0 {
@@ -2702,7 +2702,7 @@ pub struct MoonPhaseEvent {
 /// instants within hours of a new moon may land in the
 /// neighbouring lunation.
 pub fn brown_lunation_number(unix: i64) -> Option<i64> {
-    if unix.abs() > 253_402_300_799 {
+    if unix.unsigned_abs() > 253_402_300_799 {
         return None;
     }
     // Lunations from the reference new moon (2000-01-06) to
@@ -2718,8 +2718,8 @@ pub fn brown_lunation_number(unix: i64) -> Option<i64> {
 pub fn moon_phase_calendar(from_unix: i64, to_unix: i64) -> Option<Vec<MoonPhaseEvent>> {
     if to_unix <= from_unix
         || to_unix.checked_sub(from_unix)? > 5 * 366 * 86_400
-        || from_unix.abs() > 253_402_300_799
-        || to_unix.abs() > 253_402_300_799
+        || from_unix.unsigned_abs() > 253_402_300_799
+        || to_unix.unsigned_abs() > 253_402_300_799
     {
         return None;
     }
@@ -2806,7 +2806,7 @@ pub fn blue_moon_months(year: i64) -> Option<(Vec<u32>, usize)> {
 /// popular usage): full moon within `within_days` of a
 /// mean-motion perigee. Approximation only.
 pub fn is_supermoon_approx(full_moon_unix: i64, within_days: f64) -> Option<bool> {
-    if full_moon_unix.abs() > 253_402_300_799 || !finite_in(within_days, 0.0, 7.0) {
+    if full_moon_unix.unsigned_abs() > 253_402_300_799 || !finite_in(within_days, 0.0, 7.0) {
         return None;
     }
     let elapsed_days = (full_moon_unix as f64 - REFERENCE_PERIGEE_UNIX as f64) / 86_400.0;
@@ -3480,6 +3480,8 @@ mod tests {
         );
         assert_eq!(announce_countdown(3600, 0).as_deref(), Some("1 hour ago."));
         assert_eq!(announce_countdown(i64::MIN, i64::MAX), None);
+        // delta == i64::MIN exactly: refused, no abs() overflow.
+        assert_eq!(announce_countdown(0, i64::MIN), None);
     }
 
     #[test]
@@ -3675,6 +3677,8 @@ mod tests {
         assert_eq!(brown_lunation_number(REFERENCE_NEW_MOON_UNIX), Some(953));
         assert_eq!(moon_phase_calendar(100, 50), None);
         assert_eq!(moon_phase_calendar(i64::MIN, i64::MAX), None);
+        assert_eq!(moon_phase_calendar(i64::MIN, i64::MIN + 86_400), None);
+        assert_eq!(brown_lunation_number(i64::MIN), None);
     }
 
     #[test]
@@ -3695,6 +3699,7 @@ mod tests {
         assert_eq!(is_supermoon_approx(REFERENCE_PERIGEE_UNIX, 1.0), Some(true));
         let half = REFERENCE_PERIGEE_UNIX + (ANOMALISTIC_MONTH_DAYS / 2.0 * 86_400.0) as i64;
         assert_eq!(is_supermoon_approx(half, 1.0), Some(false));
+        assert_eq!(is_supermoon_approx(i64::MIN, 1.0), None);
     }
 
     #[test]

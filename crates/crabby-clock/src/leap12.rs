@@ -1352,7 +1352,7 @@ pub fn hungarian_assignment(cost: &[Vec<i64>]) -> Option<Assignment> {
     }
     if cost
         .iter()
-        .any(|r| r.len() != cols || r.iter().any(|&c| c.abs() > 1_000_000_000))
+        .any(|r| r.len() != cols || r.iter().any(|&c| c.unsigned_abs() > 1_000_000_000))
     {
         return None;
     }
@@ -1465,7 +1465,10 @@ pub fn knapsack_time(items: &[KnapsackItem], capacity_min: u32) -> Option<Knapsa
     if items.len() > MAX_OPT_ITEMS || capacity_min > MAX_KNAPSACK_CAPACITY_MIN {
         return None;
     }
-    if items.iter().any(|it| it.value.abs() > 1_000_000_000_000) {
+    if items
+        .iter()
+        .any(|it| it.value.unsigned_abs() > 1_000_000_000_000)
+    {
         return None;
     }
     let cap = capacity_min as usize;
@@ -1682,7 +1685,10 @@ pub fn sequence_deadline_jobs(jobs: &[DeadlineJob]) -> Option<JobSequence> {
     if jobs.len() > MAX_OPT_ITEMS {
         return None;
     }
-    if jobs.iter().any(|j| j.profit.abs() > 1_000_000_000_000) {
+    if jobs
+        .iter()
+        .any(|j| j.profit.unsigned_abs() > 1_000_000_000_000)
+    {
         return None;
     }
     let max_deadline = jobs.iter().map(|j| j.deadline).max().unwrap_or(0);
@@ -3450,6 +3456,33 @@ mod tests {
         let mut dedup = slots.clone();
         dedup.dedup();
         assert_eq!(slots.len(), dedup.len());
+    }
+
+    #[test]
+    fn optimisation_bounds_refuse_i64_min() {
+        // Regression: bound checks used `value.abs() > LIMIT`,
+        // and `i64::MIN.abs()` panics in debug / wraps in
+        // release, slipping past the bound. `unsigned_abs`
+        // refuses it at every site.
+        assert_eq!(hungarian_assignment(&[vec![i64::MIN]]), None);
+        assert_eq!(hungarian_assignment(&[vec![1, i64::MIN], vec![1, 1]]), None);
+        assert_eq!(
+            knapsack_time(
+                &[KnapsackItem {
+                    minutes: 1,
+                    value: i64::MIN,
+                }],
+                10,
+            ),
+            None
+        );
+        assert_eq!(
+            sequence_deadline_jobs(&[DeadlineJob {
+                deadline: 1,
+                profit: i64::MIN,
+            }]),
+            None
+        );
     }
 
     #[test]

@@ -2421,7 +2421,7 @@ pub fn business_days_until(
     let from = to_date(now_unix)?;
     let to = to_date(target_unix)?;
     let span = to.to_days() - from.to_days();
-    if span.abs() > 3660 {
+    if span.unsigned_abs() > 3660 {
         return None;
     }
     if span == 0 {
