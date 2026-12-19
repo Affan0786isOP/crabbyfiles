@@ -862,6 +862,46 @@ impl AgentApi {
         Ok(crate::leap8::frames_to_timecode(frames, rate).map(|tc| tc.format(rate)))
     }
 
+    /// Offset/DST/abbreviation a POSIX TZ rule gives at an
+    /// instant (Leap-9), read-gated.
+    pub fn posix_tz_offset(
+        &self,
+        tz_text: &str,
+        unix_secs: i64,
+    ) -> Result<Option<(i32, bool, String)>, String> {
+        self.read_gate()?;
+        let tz = crate::leap9::parse_posix_tz(tz_text)?;
+        Ok(crate::leap9::posix_offset_at(&tz, unix_secs))
+    }
+
+    /// Parse iCalendar text into events (Leap-9), read-gated.
+    /// Floating/TZID times are read at the clock's offset.
+    pub fn ics_import(&self, text: &str) -> Result<crate::leap9::IcsCalendar, String> {
+        self.read_gate()?;
+        crate::leap9::parse_ics(text, self.offset_min)
+    }
+
+    /// Maximum-weight non-overlapping interval subset
+    /// (Leap-9), read-gated.
+    pub fn weighted_schedule(
+        &self,
+        intervals: &[crate::leap9::WeightedInterval],
+    ) -> Result<crate::leap9::WeightedSchedule, String> {
+        self.read_gate()?;
+        Ok(crate::leap9::weighted_interval_scheduling(intervals))
+    }
+
+    /// Exponential-decay habit strength over a day log
+    /// (Leap-9), read-gated.
+    pub fn habit_strength(
+        &self,
+        days: &[crate::leap9::HabitDay],
+        half_life_days: f64,
+    ) -> Result<Option<f64>, String> {
+        self.read_gate()?;
+        Ok(crate::leap9::habit_strength(days, half_life_days))
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read = |name, description| ActionInfo {
             name,
@@ -1058,6 +1098,22 @@ impl AgentApi {
             read(
                 "timecode",
                 "SMPTE timecode label for a frame count at a named frame rate",
+            ),
+            read(
+                "posix_tz_offset",
+                "Offset, DST flag and abbreviation from a POSIX TZ rule at an instant",
+            ),
+            read(
+                "ics_import",
+                "Parse iCalendar text into events (floating times at the clock offset)",
+            ),
+            read(
+                "weighted_schedule",
+                "Maximum-weight non-overlapping subset of weighted intervals",
+            ),
+            read(
+                "habit_strength",
+                "Exponential-decay habit strength over a caller-supplied day log",
             ),
             control("add_alarm", "Create an alarm (label, HH:MM, repeat days)"),
             control(
@@ -1953,6 +2009,10 @@ mod tests {
                     "epoch_readings",
                     "quiet_check",
                     "timecode",
+                    "posix_tz_offset",
+                    "ics_import",
+                    "weighted_schedule",
+                    "habit_strength",
                 ]
                 .contains(&a.name)
             {
@@ -2582,5 +2642,66 @@ mod leap3_tests {
             .quiet_check(late, 22 * 60, 7 * 60, 0x7f, true, false)
             .is_err());
         assert!(denied.timecode(0, "25").is_err());
+    }
+
+    #[test]
+    fn leap9_reads_are_read_gated() {
+        let api = api();
+        let (offset, is_dst, abbrev) = api
+            .posix_tz_offset("EST5EDT,M3.2.0,M11.1.0", DEMO_NOW)
+            .unwrap()
+            .unwrap();
+        assert_eq!((offset, is_dst, abbrev.as_str()), (-5 * 3600, false, "EST"));
+        assert!(api.posix_tz_offset("bogus", DEMO_NOW).is_err());
+        let cal = api
+            .ics_import(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nSUMMARY:X\r\nDTSTART:20261220T140000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+            )
+            .unwrap();
+        assert_eq!(cal.events.len(), 1);
+        let plan = api
+            .weighted_schedule(&[crate::leap9::WeightedInterval {
+                id: 1,
+                start_min: 0,
+                end_min: 60,
+                weight: 3,
+            }])
+            .unwrap();
+        assert_eq!(plan.chosen_ids, vec![1]);
+        let day = crate::planner::CivilDate::new(2026, 12, 18).unwrap();
+        let strength = api
+            .habit_strength(
+                &[crate::leap9::HabitDay {
+                    date: day,
+                    value: 1.0,
+                }],
+                13.0,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(strength > 0.0 && strength < 0.2);
+        let names: Vec<_> = api.actions().iter().map(|a| a.name).collect();
+        for expected in [
+            "posix_tz_offset",
+            "ics_import",
+            "weighted_schedule",
+            "habit_strength",
+        ] {
+            assert!(names.contains(&expected), "{expected}");
+        }
+        let denied = AgentApi::new(
+            vec![],
+            vec![],
+            -300,
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.posix_tz_offset("EST5", DEMO_NOW).is_err());
+        assert!(denied.ics_import("BEGIN:VCALENDAR").is_err());
+        assert!(denied.weighted_schedule(&[]).is_err());
+        assert!(denied.habit_strength(&[], 13.0).is_err());
     }
 }
