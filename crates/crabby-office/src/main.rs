@@ -109,6 +109,17 @@ struct Args {
     links: Option<String>,
     break_link: Option<String>,
     update_link: Option<String>,
+    /// `--bibliography <document> --sources <spec>`
+    /// (Leap-38): recorded sources + cite plan.
+    bibliography: Option<String>,
+    sources: Option<String>,
+    style: Option<String>,
+    cite: Option<String>,
+    /// `--pdf-options <document> --options <spec>`
+    /// (Leap-38): export options + plan.
+    pdf_options: Option<String>,
+    options: Option<String>,
+    output: Option<String>,
     confirm: bool,
     revised: Option<String>,
     author: Option<String>,
@@ -160,6 +171,13 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
         links: None,
         break_link: None,
         update_link: None,
+        bibliography: None,
+        sources: None,
+        style: None,
+        cite: None,
+        pdf_options: None,
+        options: None,
+        output: None,
         confirm: false,
         revised: None,
         author: None,
@@ -249,6 +267,13 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
             "--links" => a.links = Some(value("--links", inline, &mut it)?),
             "--break" => a.break_link = Some(value("--break", inline, &mut it)?),
             "--update" => a.update_link = Some(value("--update", inline, &mut it)?),
+            "--bibliography" => a.bibliography = Some(value("--bibliography", inline, &mut it)?),
+            "--sources" => a.sources = Some(value("--sources", inline, &mut it)?),
+            "--style" => a.style = Some(value("--style", inline, &mut it)?),
+            "--cite" => a.cite = Some(value("--cite", inline, &mut it)?),
+            "--pdf-options" => a.pdf_options = Some(value("--pdf-options", inline, &mut it)?),
+            "--options" => a.options = Some(value("--options", inline, &mut it)?),
+            "--output" => a.output = Some(value("--output", inline, &mut it)?),
             "--confirm" => a.confirm = true,
             "--open-prompt" => {
                 a.open_prompt = Some(inline.unwrap_or_default());
@@ -285,12 +310,29 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
         && a.whatif.is_none()
         && a.inspector.is_none()
         && a.external_links.is_none()
+        && a.bibliography.is_none()
+        && a.pdf_options.is_none()
         && a.save_sidecar.is_some()
     {
         return Err(
-            "--save-sidecar needs --tracked-changes, --whatif, --inspector or --external-links"
+            "--save-sidecar needs --tracked-changes, --whatif, --inspector, --external-links, --bibliography or --pdf-options"
                 .into(),
         );
+    }
+    if a.bibliography.is_none() && (a.sources.is_some() || a.style.is_some() || a.cite.is_some()) {
+        return Err("--sources/--style/--cite need --bibliography <document>".into());
+    }
+    if a.bibliography.is_some() && a.sources.is_none() {
+        return Err(
+            "--bibliography needs --sources key:kind:year:citations:authors:title:locator;..."
+                .into(),
+        );
+    }
+    if a.pdf_options.is_none() && (a.options.is_some() || a.output.is_some()) {
+        return Err("--options/--output need --pdf-options <document>".into());
+    }
+    if a.pdf_options.is_some() && a.options.is_none() {
+        return Err("--pdf-options needs --options pages|range|title|author|subject|keywords|tagged|fonts|dpi|grayscale|bookmarks|annotations".into());
     }
     if a.inspector.is_none() && (a.findings.is_some() || a.remove.is_some()) {
         return Err("--findings/--remove need --inspector <document>".into());
@@ -309,8 +351,14 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
     if a.break_link.is_some() && a.update_link.is_some() {
         return Err("--break and --update cannot be combined".into());
     }
-    if a.confirm && a.remove.is_none() && a.break_link.is_none() && a.update_link.is_none() {
-        return Err("--confirm needs --remove, --break or --update".into());
+    if a.confirm
+        && a.remove.is_none()
+        && a.break_link.is_none()
+        && a.update_link.is_none()
+        && a.cite.is_none()
+        && a.pdf_options.is_none()
+    {
+        return Err("--confirm needs --remove, --break, --update, --cite or --pdf-options".into());
     }
     if a.tracked_changes.is_none()
         && (a.revised.is_some() || a.author.is_some() || a.resolve.is_some())
@@ -451,6 +499,31 @@ Usage: crabby-office [--app writer|sheets|slides]
                   never verified). --save-sidecar <dir>
                   records the model (0600). Nothing is
                   fetched; credential/token targets refuse
+  --bibliography <document>
+                  Bibliography / citations (Leap-38):
+                  --sources key:kind:year:citations:
+                  authors:title:locator;... (kind book|
+                  article|web|report|chapter), --style
+                  apa|mla|chicago lists formatted entries
+                  plus the uncited-source audit; --cite
+                  <key> prints the insert-citation plan
+                  and only --confirm records the citation.
+                  --save-sidecar <dir> records the model
+                  (0600). Nothing is fetched or verified;
+                  no document file is rewritten
+  --pdf-options <document>
+                  PDF export options (Leap-38): --options
+                  pages|range|title|author|subject|
+                  keywords|tagged|fonts|dpi|grayscale|
+                  bookmarks|annotations (range all or
+                  first-last; fonts core-only|subset-plan|
+                  full-plan) prints the export plan naming
+                  --output <file.pdf>; only --confirm
+                  records the options. --save-sidecar
+                  <dir> records the model (0600). Tagged
+                  structure and embedded fonts are plans
+                  only; recording exports nothing and
+                  passwords refuse
   --help          This text
   --version       Print version and exit
 
@@ -1075,6 +1148,92 @@ fn run_external_links(args: &Args) -> i32 {
     }
 }
 
+/// Leap-38: headless `--bibliography` over the shared
+/// model. Exit 0, 2 refused. Cite applies only with
+/// --confirm; nothing is fetched or verified.
+fn run_bibliography(args: &Args) -> i32 {
+    let Some(document) = &args.bibliography else {
+        return 2;
+    };
+    let result = (|| -> Result<Vec<String>, String> {
+        use crabby_office::bibliography::{Bibliography, CitationStyle};
+        let style = CitationStyle::parse(args.style.as_deref().unwrap_or("apa"))?;
+        let mut book =
+            Bibliography::parse_spec(document, style, args.sources.as_deref().unwrap_or_default())?;
+        let mut lines = book.lines(200);
+        if let Some(key) = &args.cite {
+            if args.confirm {
+                lines.extend(book.apply_cite(key)?);
+            } else {
+                lines.extend(book.cite_plan(key)?);
+                lines.push("plan only: re-run with --confirm to record the citation".into());
+            }
+        }
+        if let Some(dir) = &args.save_sidecar {
+            let path =
+                crabby_office::bibliography::save_bibliography(std::path::Path::new(dir), &book)?;
+            lines.push(format!("recorded bibliography at {}", path.display()));
+        }
+        Ok(lines)
+    })();
+    match result {
+        Ok(lines) => {
+            for line in lines {
+                println!("{}", term_safe(&line));
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("crabby-office: bibliography refused: {e}");
+            2
+        }
+    }
+}
+
+/// Leap-38: headless `--pdf-options` over the shared model.
+/// Exit 0, 2 refused. Recording applies only with
+/// --confirm; recording exports nothing.
+fn run_pdf_options(args: &Args) -> i32 {
+    let Some(document) = &args.pdf_options else {
+        return 2;
+    };
+    let result = (|| -> Result<Vec<String>, String> {
+        let options = crabby_office::pdf_options::PdfOptions::parse_spec(
+            document,
+            args.options.as_deref().unwrap_or_default(),
+        )?;
+        let output = args.output.as_deref().unwrap_or("document.pdf");
+        let mut lines = options.lines(50);
+        lines.extend(options.export_plan(output)?);
+        if args.confirm {
+            lines.push(format!(
+                "Recorded options: {} (exports nothing; no password accepted or stored)",
+                options.summary()
+            ));
+        } else {
+            lines.push("plan only: re-run with --confirm to record the options".into());
+        }
+        if let Some(dir) = &args.save_sidecar {
+            let path =
+                crabby_office::pdf_options::save_pdf_options(std::path::Path::new(dir), &options)?;
+            lines.push(format!("recorded pdf options at {}", path.display()));
+        }
+        Ok(lines)
+    })();
+    match result {
+        Ok(lines) => {
+            for line in lines {
+                println!("{}", term_safe(&line));
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("crabby-office: pdf options refused: {e}");
+            2
+        }
+    }
+}
+
 fn main() {
     platform::enable_dpi_awareness();
     let args = match parse_args() {
@@ -1112,6 +1271,12 @@ fn main() {
     }
     if args.external_links.is_some() {
         std::process::exit(run_external_links(&args));
+    }
+    if args.bibliography.is_some() {
+        std::process::exit(run_bibliography(&args));
+    }
+    if args.pdf_options.is_some() {
+        std::process::exit(run_pdf_options(&args));
     }
     if args.print_preview.is_some() || args.export_pdf.is_some() {
         std::process::exit(run_print_model(&args));
@@ -1495,6 +1660,18 @@ fn main() {
         // manager over the labelled demo links.
         app.mode = AppMode::Writer;
         app.begin_links();
+    }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("bibliography") {
+        // Screenshot QA (Leap-38): Writer bibliography /
+        // citations manager over the labelled demo sources.
+        app.mode = AppMode::Writer;
+        app.begin_bibliography();
+    }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("pdf-options") {
+        // Screenshot QA (Leap-38): Writer PDF export
+        // options over the labelled demo options.
+        app.mode = AppMode::Writer;
+        app.begin_pdf_options();
     }
     if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("unsaved") {
         app.type_text(" (edited)");

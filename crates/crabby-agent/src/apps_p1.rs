@@ -435,6 +435,8 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "zone_tick_plan" | "target_health_list"
                 // Leap-37: templates name sources/destinations.
                 | "job_templates_list"
+                // Leap-38: set export names sources/destinations.
+                | "backup_set_export"
                 | "plan_shared_store" | "plan_shared_gc"
         ) | (
             "store",
@@ -460,6 +462,8 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "price_history_list"
                 // Leap-37: declarations name apps/permissions.
                 | "app_detail_list"
+                // Leap-38: compat names apps/device profile.
+                | "app_compat_check"
         ) | ("media", "search" | "player_info" | "queue" | "bookmark")
     )
 }
@@ -10424,6 +10428,22 @@ impl SemanticApp for BackupApp {
                     "job_template_clone",
                     &[("job_id", "string", true), ("name", "string", true)],
                 ),
+                // Leap-38 backup set export/import (portable
+                // JSON, secrets excluded; importing creates
+                // no job and runs no backup).
+                verb(
+                    "backup_set_export",
+                    false,
+                    &[("job_id", "string", true), ("name", "string", false)],
+                ),
+                destructive(
+                    "backup_set_import",
+                    &[
+                        ("job_id", "string", true),
+                        ("json", "string", true),
+                        ("strategy", "string", true),
+                    ],
+                ),
                 verb(
                     "orchestration_plan",
                     false,
@@ -10804,6 +10824,11 @@ impl SemanticApp for BackupApp {
                 "Clone backup job {} into a recorded template named {:?} in its job directory (exact sources/destination/schedule/retention recorded; no job is created, no jobs file is written and no backup runs)",
                 arg_str(args, "job_id").unwrap_or("?"),
                 arg_str(args, "name").unwrap_or("?")
+            ),
+            "backup_set_import" => format!(
+                "Import a portable backup set into backup job {}'s directory book under conflict strategy {:?} (strict validation; secret or unknown fields refuse the whole import; the set is recorded only, no job is created, no jobs file is written and no backup runs)",
+                arg_str(args, "job_id").unwrap_or("?"),
+                arg_str(args, "strategy").unwrap_or("?")
             ),
             other => format!("backup.{other}"),
         })
@@ -12500,6 +12525,39 @@ impl SemanticApp for BackupApp {
                     "template recorded only; no job created and no backup ran",
                 )
             }
+            "backup_set_export" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let name = opt_str(args, "name").unwrap_or("").to_string();
+                let lines = self
+                    .api
+                    .backup_set_export(&job_id, &name, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("job_id", Json::s(&job_id)),
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("portable definitions only; secrets excluded, nothing created"),
+                    ),
+                ]))
+            }
+            "backup_set_import" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let json = arg_str(args, "json")?.to_string();
+                let strategy = arg_str(args, "strategy")?.to_string();
+                let lines = self
+                    .api
+                    .backup_set_import(&job_id, &json, &strategy, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("job_id", Json::s(&job_id)),
+                        ("strategy", Json::s(&strategy)),
+                        ("lines", strs_json(&lines)),
+                    ]),
+                    "set recorded only; no job created and no backup ran",
+                )
+            }
             "orchestration_plan" => {
                 let mut policy = crabby_backup::orchestration::OrchestrationPolicy::default();
                 policy.now_unix = now.max(0) as u64;
@@ -13697,6 +13755,17 @@ impl SemanticApp for StoreApp {
                         ("purpose", "string", false),
                     ],
                 ),
+                // Leap-38 install size + device compatibility
+                // (recorded facts only; nothing downloaded,
+                // installed or probed).
+                verb("app_compat_check", false, &[("app_id", "string", false)]),
+                destructive(
+                    "app_compat_record",
+                    &[
+                        ("device_spec", "string", false),
+                        ("requirements_spec", "string", false),
+                    ],
+                ),
                 // Leap-32 batch bus registration: the six
                 // facade batch verbs. Artifacts are
                 // app_id=/absolute/path file references,
@@ -13864,6 +13933,14 @@ impl SemanticApp for StoreApp {
                 arg_str(args, "app_id").unwrap_or("?"),
                 arg_str(args, "category").unwrap_or("?"),
                 arg_str(args, "use").unwrap_or("?")
+            ),
+            "app_compat_record" => format!(
+                "Record {} in the local store home for compatibility checks (recorded facts only; no device is probed and nothing is downloaded or installed)",
+                if opt_str(args, "device_spec").is_some_and(|s| !s.trim().is_empty()) {
+                    "a device profile"
+                } else {
+                    "per-app requirements"
+                }
             ),
             "install_batch" | "install_batch_on_disk" => {
                 let requested = batch_requested_arg(args).unwrap_or_default();
@@ -15352,6 +15429,31 @@ impl SemanticApp for StoreApp {
                         ("lines", strs_json(&lines)),
                     ]),
                     "declaration only; nothing verified, published or granted",
+                )
+            }
+            "app_compat_check" => {
+                let app_id = opt_str(args, "app_id").unwrap_or("").to_string();
+                let lines = self.api.app_compat_check(&app_id, now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("app_id", Json::s(&app_id)),
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("recorded facts only; nothing downloaded, installed or probed"),
+                    ),
+                ]))
+            }
+            "app_compat_record" => {
+                let device_spec = opt_str(args, "device_spec").unwrap_or("").to_string();
+                let requirements_spec =
+                    opt_str(args, "requirements_spec").unwrap_or("").to_string();
+                let lines = self
+                    .api
+                    .app_compat_record(&device_spec, &requirements_spec, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("lines", strs_json(&lines))]),
+                    "recorded facts only; nothing downloaded, installed or probed",
                 )
             }
             "reclaim_library" => {

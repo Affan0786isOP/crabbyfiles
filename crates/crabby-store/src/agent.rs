@@ -981,6 +981,70 @@ impl AgentApi {
         Ok(lines)
     }
 
+    /// Install size + device compatibility check (Leap-38):
+    /// recorded requirements against the recorded device
+    /// profile. Read-only; downloads/installs nothing and
+    /// probes no device.
+    pub fn app_compat_check(&mut self, app_id: &str, now: i64) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, _) = self.library_state("app_compat_check", now)?;
+        let book = crate::compat::load_compat(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = if app_id.trim().is_empty() {
+            book.lines(50)
+        } else {
+            book.check_plan(app_id)?
+        };
+        self.log(
+            now,
+            "app_compat_check",
+            book.summary(),
+            true,
+            "read-only; recorded facts only, nothing downloaded or installed",
+        );
+        Ok(lines)
+    }
+
+    /// Record app requirements or a device profile (Leap-38;
+    /// control + confirmation). Exactly one of `device_spec`
+    /// / `requirements_spec` must be given.
+    pub fn app_compat_record(
+        &mut self,
+        device_spec: &str,
+        requirements_spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("app_compat_record", confirmed, now)?;
+        if device_spec.trim().is_empty() == requirements_spec.trim().is_empty() {
+            return Err("refused: give exactly one of device_spec or requirements_spec".into());
+        }
+        let (home, _) = self.library_state("app_compat_record", now)?;
+        let mut book = crate::compat::load_compat(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let line = if !device_spec.trim().is_empty() {
+            book.record_device(crate::compat::DeviceProfile::parse_spec(device_spec)?)?
+        } else {
+            book.record_requirements(crate::compat::AppRequirements::parse_spec(
+                requirements_spec,
+            )?)?
+        };
+        crate::compat::save_compat(&home, &book)
+            .map_err(|e| format!("could not save compat book: {e}"))?;
+        self.log(
+            now,
+            "app_compat_record",
+            line.clone(),
+            true,
+            "recorded facts only; nothing downloaded, installed or probed",
+        );
+        Ok(vec![format!("Recorded: {line}"), book.summary()])
+    }
+
     /// Gift / redeem code (Leap-34): format validation
     /// only. No account/balance backend exists; codes are
     /// never stored or logged (masked form only).
@@ -2658,6 +2722,24 @@ impl AgentApi {
             mk(
                 "app_detail_declare",
                 "Record a privacy declaration for an exact app/category/use (declaration only; nothing verified, published or granted; needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "app_compat_check",
+                "Install size + device compatibility check over recorded requirements and device profile (download/install/peak bytes, OS, arch, memory, display, touch); recorded facts only, downloads and installs nothing (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "app_compat_record",
+                "Record a device profile or per-app requirements for compatibility checks (recorded facts only; no device is probed, nothing downloaded or installed; needs store home)",
                 self.permissions.can_control && self.store_home.is_some(),
                 self.permissions.require_confirmation,
                 disk_reason.clone(),

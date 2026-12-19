@@ -8,6 +8,50 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Closed 2026-12-19 (Backup/Office/Store Leap-38, chief/bos-next23)
+
+- Office: bibliography/citations manager (recorded
+  sources, APA/MLA/Chicago entries + markers, uncited
+  audit, exact cite plan, credential locators refused,
+  0600 sidecar) behind Writer Review > Citations modal,
+  CLI `--bibliography/--sources/--style/--cite
+  [--confirm]`, bus `office.writer_bibliography`
+  sensitive read + `office.writer_bibliography_cite`
+  sensitive confirmation-gated. Recorded sources only;
+  package bibliography extraction still owed.
+- Office: PDF export options (range/metadata/tagged/
+  font-embedding plans, dpi/grayscale/bookmarks/
+  annotations, exact export plan, passwords refused,
+  0600 sidecar) behind Writer Review > PDF opts modal,
+  CLI `--pdf-options/--options/--output [--confirm]`,
+  bus `office.writer_pdf_options` sensitive read +
+  `office.writer_pdf_options_set` sensitive
+  confirmation-gated. Tagged/embedded output is a
+  labelled plan; recording exports nothing.
+- Backup: backup set export/import (portable JSON,
+  strict validation, secret/unknown fields refuse the
+  whole import, refuse/skip/rename conflict plan, 0600)
+  behind Health dialog backup-set section + two-step
+  record, CLI `--backup-set/--set-add/--set-export/
+  --set-import [--set-strategy] [--set-confirm]`, bus
+  `backup.backup_set_export` sensitive read +
+  `backup.backup_set_import` confirmation-gated.
+  Importing creates no job and runs nothing.
+- Store: install size + device compatibility (recorded
+  requirements vs recorded device, download/install/peak
+  bytes, exact blockers, 0600) behind Detail > Size +
+  compatibility dialog, CLI `--compat/--compat-device/
+  --compat-require/--compat-check`, bus
+  `store.app_compat_check` sensitive read +
+  `store.app_compat_record` confirmation-gated. No
+  device probe; nothing downloaded or installed.
+  Catalog 818 -> 826 measured.
+  Still open: Office OOXML/ODF interop (bibliography
+  fields, tagged PDF/font embedding), daemon/service
+  enforcement + real targets/restores, production Store
+  server/signing/checkout, live-host bus grants,
+  real-host proof.
+
 ## Closed 2026-12-19 (Backup/Office/Store Leap-37, chief/bos-next22)
 
 - Office: document inspector (hidden metadata/comments/

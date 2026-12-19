@@ -2340,6 +2340,68 @@ app, the testing still owed before the app can be called done.
       flow for the 16 new verbs (catalog/descriptor/dispatch
       unit-covered; no live agent session run)
 
+## Backup + Office + Store Leap-38 bibliography/pdf-options/backup-sets/compat (2026-12-19, chief/bos-next23)
+- [x] Offline evidence (2026-12-19, cargo --offline -j2,
+      debuginfo=0): crabby-backup 296 lib + 26 bin passed;
+      crabby-office 269 lib + 3 bin passed; crabby-store
+      229 lib + 37 bin passed; crabby-agent catalog pin
+      826 measured (818 base a25d7295 + 8 Leap-38 verbs).
+      New tests run exactly once (bibliography 4 +
+      pdf_options 4 + office GUI 1, backup_set 4 +
+      backup GUI 1, compat 4 + store GUI 1).
+      Light/Dark/Glass renders visually read:
+      office-bibliography, office-pdf-options,
+      backup-backup-sets, store-compat trios (Glass
+      modals opaque, no overlap/truncation of controls;
+      Backup health dialog widened/tightened so the
+      backup-set line fits above its buttons);
+      gallery recount exact: header == refs == disk ==
+      TOC == 2283 (Backup 93, Office 105, Store 87).
+      CLI smoke: office --bibliography report + cite
+      plan then --confirm (document unchanged),
+      token-locator refusal (exit 2), bibliography.txt
+      0600; --pdf-options plan then confirm path,
+      out-of-range and password-spec refusals (exit 2),
+      pdf-options.txt 0600; backup --backup-set add +
+      portable JSON export, import plan then
+      --set-confirm, duplicate-under-refuse and
+      secret-field JSON refusals (exit 2), rename
+      strategy plan, backup-sets.txt 0600; store
+      --compat-device/--compat-require records +
+      --compat-check compatible verdict and
+      3-blocker incompatible verdict, missing-app
+      refusal, compat.txt 0600.
+      crabby-agent p1_registry 13/14 passed;
+      every_facade_action_registered_exactly_once fails on
+      this base for non-BOS facade verbs not yet bus-wired
+      here (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_* x3,
+      media.export/import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan) — all
+      4 Leap-38 p1 BOS verbs are present on both sides
+      (office bibliography/pdf-options verbs are in the
+      main catalog)
+- [ ] Office bibliography + PDF options: OOXML/ODF
+      bibliography-field extraction/interop, tagged PDF
+      structure tree and embedded/subset fonts in the
+      exporter, real sources/options source in the GUI
+      (demo today); live-host bus grants for
+      writer_bibliography_* and writer_pdf_options_*;
+      real pointer/screen reader/high-DPI,
+      native-speaker review of es/fr/de
+- [ ] Backup sets: importing a set into real jobs
+      (editor/jobs-file write), daemon/service
+      enforcement and real targets/restores on
+      Windows/macOS/Linux; live-host bus
+      grant/confirmation for backup_set_import; real
+      pointer/screen reader/high-DPI, native review
+- [ ] Store compat: production Store
+      server/signing/checkout, real device probing and a
+      requirements source (recorded facts only today);
+      live-host bus grant/confirmation for
+      app_compat_record; real pointer/screen reader/
+      high-DPI, native review
+
 ## Backup + Office + Store Leap-37 inspector/links/templates/detail (2026-12-19, chief/bos-next22)
 - [x] Offline evidence (2026-12-19, cargo --offline -j2,
       debuginfo=0): crabby-backup 292 lib + 25 bin passed;

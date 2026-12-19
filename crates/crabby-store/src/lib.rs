@@ -141,6 +141,10 @@ pub use bundles::{
     bundles_path, load_bundles, money as bundle_money, save_bundles, Bundle,
     BundleItem as AppBundleItem, BundlePlan, BundleQuote, Bundles,
 };
+pub mod compat;
+pub use compat::{
+    compat_path, load_compat, save_compat, AppRequirements, CompatBook, DeviceProfile,
+};
 pub mod detail_media;
 pub use detail_media::{
     app_detail_path, load_app_detail, save_app_detail, AppDetail, MediaItem, MediaKind,

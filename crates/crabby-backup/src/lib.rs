@@ -259,6 +259,7 @@ pub use signing::{
     RotationReport, RotationRow, SignatureReport, SignatureVerdict, MAX_TRUSTED_KEYS,
     SIGNATURE_NAME,
 };
+pub mod backup_set;
 pub mod job_templates;
 pub mod recovery_kit;
 pub mod shared_store;
@@ -268,6 +269,10 @@ pub mod transfer_window;
 pub mod verify_plan;
 pub mod verify_schedule;
 pub mod zone_tick;
+pub use backup_set::{
+    backup_sets_path, load_backup_sets, save_backup_sets, BackupSet, BackupSets, ConflictStrategy,
+    SetJob,
+};
 pub use job_templates::{
     job_templates_path, load_job_templates, save_job_templates, JobTemplate, JobTemplates,
 };
@@ -5555,6 +5560,18 @@ pub struct Args {
     pub job_templates: Option<String>,
     pub template_clone: Option<String>,
     pub template_instantiate: Option<String>,
+    /// `--backup-set <dir>` (Leap-38): list recorded backup
+    /// sets; with `--set-add <spec>` record one, with
+    /// `--set-export <name>` print portable JSON (secrets
+    /// excluded), with `--set-import <json>` print the
+    /// conflict plan and only `--set-confirm` records it
+    /// under `--set-strategy refuse|skip|rename`.
+    pub backup_set: Option<String>,
+    pub set_add: Option<String>,
+    pub set_export: Option<String>,
+    pub set_import: Option<String>,
+    pub set_strategy: Option<String>,
+    pub set_confirm: bool,
     /// `--verify-schedule <job-id>`: print the job's
     /// verification schedule + integrity history (Leap-33);
     /// with `--verify-set <schedule>` set it first.
@@ -5808,6 +5825,7 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                 );
             }
             "--once" => a.once = true,
+            "--set-confirm" => a.set_confirm = true,
             "--list-jobs" => a.list_jobs = true,
             "--skip-missed" => a.skip_missed = true,
             "--jobs" => {
@@ -6231,7 +6249,12 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
             | "--target-check"
             | "--job-templates"
             | "--template-clone"
-            | "--template-instantiate" => {
+            | "--template-instantiate"
+            | "--backup-set"
+            | "--set-add"
+            | "--set-export"
+            | "--set-import"
+            | "--set-strategy" => {
                 let flag = arg.clone();
                 let v = it
                     .next()
@@ -6261,6 +6284,11 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                     "--job-templates" => a.job_templates = Some(v),
                     "--template-clone" => a.template_clone = Some(v),
                     "--template-instantiate" => a.template_instantiate = Some(v),
+                    "--backup-set" => a.backup_set = Some(v),
+                    "--set-add" => a.set_add = Some(v),
+                    "--set-export" => a.set_export = Some(v),
+                    "--set-import" => a.set_import = Some(v),
+                    "--set-strategy" => a.set_strategy = Some(v),
                     "--window-bytes" => {
                         a.window_bytes = Some(v.parse().map_err(|_| {
                             BackupError::Invalid(format!(
@@ -6424,6 +6452,40 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
             return invalid("--template-instantiate wants <template>=<new job name>");
         }
     }
+    if a.backup_set.is_none()
+        && (a.set_add.is_some()
+            || a.set_export.is_some()
+            || a.set_import.is_some()
+            || a.set_strategy.is_some()
+            || a.set_confirm)
+    {
+        return invalid(
+            "--set-add/--set-export/--set-import/--set-strategy/--set-confirm need --backup-set <dir>",
+        );
+    }
+    let set_actions = [
+        a.set_add.is_some(),
+        a.set_export.is_some(),
+        a.set_import.is_some(),
+    ]
+    .into_iter()
+    .filter(|given| *given)
+    .count();
+    if set_actions > 1 {
+        return invalid("--set-add, --set-export and --set-import cannot be combined");
+    }
+    if a.set_confirm && a.set_import.is_none() {
+        return invalid("--set-confirm needs --set-import <json>");
+    }
+    if let Some(spec) = &a.set_add {
+        crate::backup_set::BackupSet::parse_spec(spec).map_err(BackupError::Invalid)?;
+    }
+    if let Some(json) = &a.set_import {
+        crate::backup_set::BackupSet::import_json(json).map_err(BackupError::Invalid)?;
+    }
+    if let Some(strategy) = &a.set_strategy {
+        crate::backup_set::ConflictStrategy::parse(strategy).map_err(BackupError::Invalid)?;
+    }
     if let Some(spec) = &a.target_record {
         crate::target_health::parse_target_spec(spec).map_err(BackupError::Invalid)?;
     }
@@ -6529,7 +6591,7 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    restore-empty|verified|restored|
                    restore-conflict|jobs-error|editor-new|
                    editor-edit|editor-error|backup-progress|
-                   bundle|rotate|timeline|verify-schedule|recovery-kit|transfer-window|zone-tick|target-health|job-templates picks the state)
+                   bundle|rotate|timeline|verify-schedule|recovery-kit|transfer-window|zone-tick|target-health|job-templates|backup-sets picks the state)
   --once           Print the demo job list to stdout and exit
   --locale <tag>   UI locale, strict: en, es, fr or de catalogs
                    (fr-FR / de_DE.UTF-8 forms accepted; anything
@@ -6624,6 +6686,22 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    --template-instantiate prints the exact
                    instantiate plan only: no job is created,
                    no jobs file is written, no backup runs
+  --backup-set <dir> [--set-add <spec>]
+                   [--set-export <name>]
+                   [--set-import <json>]
+                   [--set-strategy refuse|skip|rename]
+                   [--set-confirm]
+                   List recorded backup sets (Leap-38).
+                   Spec: set name;job|source,source|
+                   destination|schedule|retention|
+                   exclusions[;job...]. --set-add records
+                   the set; --set-export prints portable
+                   JSON (secrets excluded); --set-import
+                   validates strictly (secret/unknown
+                   fields refuse the whole import) and
+                   prints the conflict plan, recording
+                   only with --set-confirm. Importing
+                   creates no job and runs no backup
   --verify-schedule <job-id> [--jobs <path>]
                    [--verify-set <daily|weekly|monthly|off|
                    every:<days>d[:tier][@HH:MM+<mins>m]>]

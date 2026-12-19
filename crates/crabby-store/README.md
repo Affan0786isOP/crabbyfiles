@@ -682,3 +682,17 @@ server, review process or runtime permission backend
 exists, so nothing is verified against an app binary,
 published or granted, and remote media is refused
 (nothing is fetched).
+
+## Leap-38 install size + device compatibility
+
+Recorded per-app requirements (download/install/peak
+bytes, OS + minimum version, architectures, memory,
+display, touch) and a recorded device profile live in
+`compat.txt` (strict atomic 0600) behind Detail > Size +
+compatibility, CLI `--compat` / `--compat-device` /
+`--compat-require` / `--compat-check`, and bus
+`store.app_compat_check` + `store.app_compat_record`.
+Recorded facts only: no device is probed, no store server
+backs the requirements, and checking downloads and
+installs nothing (the verified-install disk preflight
+still runs before any download).

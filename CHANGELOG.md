@@ -7,6 +7,70 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Backup + Office + Store Leap-38 (2026-12-19)
+- **Office bibliography / citations manager**: recorded
+  sources (book/article/web/report/chapter, authors, title,
+  year, locator, citation count) with APA/MLA/Chicago
+  entries and in-text markers, an uncited-source audit and
+  an insert-citation plan naming the exact marker, from one
+  shared model (`src/bibliography.rs`, strict atomic 0600).
+  Credential-bearing locators refuse. Writer Review >
+  Citations modal (two-step cite, en/es/fr/de; demo
+  refuses), CLI `--bibliography <document> --sources
+  <spec> [--style apa|mla|chicago] [--cite <key>
+  [--confirm]] [--save-sidecar <dir>]`, bus
+  `office.writer_bibliography` (sensitive read) +
+  `office.writer_bibliography_cite` (sensitive,
+  confirmation-gated). Recorded sources only: nothing is
+  fetched or verified and citing rewrites no document file.
+- **Office PDF export options**: page range, metadata
+  (title/author/subject/keywords), tagged-structure and
+  font-embedding plans (core-only/subset/full), image dpi,
+  grayscale, bookmarks and annotation handling with an
+  export plan naming the exact output, from one shared
+  model (`src/pdf_options.rs`, strict atomic 0600).
+  Password protection refuses outright (no secret is
+  accepted or stored). Writer Review > PDF opts modal
+  (two-step record, en/es/fr/de; demo refuses), CLI
+  `--pdf-options <document> --options <spec> [--output
+  <file.pdf>] [--confirm] [--save-sidecar <dir>]`, bus
+  `office.writer_pdf_options` (sensitive read) +
+  `office.writer_pdf_options_set` (sensitive,
+  confirmation-gated). Tagged structure and embedded fonts
+  are labelled plans only (the model exporter writes core
+  Helvetica); recording options exports nothing.
+- **Backup set export / import**: portable JSON job
+  definitions (format/version pinned, strict parser:
+  unknown or secret-like fields, duplicates and
+  out-of-bounds values refuse the whole import) with a
+  conflict plan (refuse/skip/rename naming every exact
+  set/job), from one shared model (`src/backup_set.rs`,
+  strict atomic 0600). Health dialog backup-set section +
+  two-step record of the selected job (en/es/fr/de; demo
+  fixture refuses), CLI `--backup-set <dir> [--set-add
+  <spec>] [--set-export <name>] [--set-import <json>
+  [--set-strategy refuse|skip|rename] [--set-confirm]]`,
+  bus `backup.backup_set_export` (sensitive read) +
+  `backup.backup_set_import` (confirmation-gated).
+  Secrets are excluded by construction; importing records
+  the set only — no job is created, no jobs file is
+  written, no backup runs.
+- **Store install size + device compatibility**: recorded
+  per-app requirements (download/install/peak bytes, OS +
+  minimum version, architectures, memory, display, touch)
+  checked against a recorded device profile with every
+  blocker named at exact numbers, from one shared model
+  (`src/compat.rs`, strict atomic 0600). Detail > Size +
+  compatibility dialog (en/es/fr/de; demo refuses), CLI
+  `--compat/--compat-device/--compat-require/
+  --compat-check`, bus `store.app_compat_check`
+  (sensitive read) + `store.app_compat_record`
+  (confirmation-gated). Recorded facts only: no device is
+  probed, nothing is downloaded or installed, and the
+  verified-install preflight still runs before any
+  download. Agent catalog 818 -> 826
+  measured; gallery 2271 -> 2283.
+
 ### Backup + Office + Store Leap-37 (2026-12-19)
 - **Office document inspector**: recorded hidden metadata /
   comments / revisions / hidden text / custom XML /

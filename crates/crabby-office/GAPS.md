@@ -820,3 +820,13 @@ What does **not** exist — no compatibility is claimed:
   inspector and link-part interop is not implemented;
   the GUI panels seed labelled demo data (real findings
   and links arrive via CLI/agent).
+
+- Leap-38 bibliography/citations and PDF export options
+  are recorded models (0600 sidecars): the importer does
+  not yet extract bibliography fields from OOXML/ODF
+  packages, citing rewrites no document file, and the
+  model PDF exporter writes core Helvetica only, so
+  tagged structure and embedded fonts are labelled plans,
+  never claimed as written. Password protection refuses
+  (no secret accepted). The GUI panels seed labelled demo
+  data (real sources/options arrive via CLI/agent).

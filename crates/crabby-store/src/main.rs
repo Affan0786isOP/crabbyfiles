@@ -294,6 +294,14 @@ struct App {
     media_blocked: Option<String>,
     media_demo: bool,
     media_plan_armed: bool,
+    /// Install size + device compatibility dialog
+    /// (Leap-38): recorded requirements vs recorded
+    /// device; no probe, no download/install.
+    compat_dialog: bool,
+    compat_book: CompatBook,
+    compat_blocked: Option<String>,
+    compat_demo: bool,
+    compat_plan_armed: bool,
     /// Rollback consent collected in the channel dialog, bound to
     /// one exact (app, from, to) candidate. Both flags start
     /// false, reset on close/cancel/channel switch, and are
@@ -565,6 +573,10 @@ impl App {
             Ok(d) => (d.unwrap_or_default(), None),
             Err(e) => (AppDetail::default(), Some(e)),
         };
+        let (compat_book, compat_blocked) = match load_compat(&home) {
+            Ok(b) => (b.unwrap_or_default(), None),
+            Err(e) => (CompatBook::default(), Some(e)),
+        };
         let remote_config = remote_config_from_env().ok().flatten();
         let status = match (&state_note, &remote_config) {
             (Some(note), _) if state_blocked => note.clone(),
@@ -662,6 +674,11 @@ impl App {
             media_blocked,
             media_demo: false,
             media_plan_armed: false,
+            compat_dialog: false,
+            compat_book,
+            compat_blocked,
+            compat_demo: false,
+            compat_plan_armed: false,
             artifact_path: String::new(),
             artifact_note: String::new(),
             artifact_pending: None,
@@ -1436,6 +1453,44 @@ impl App {
             );
             return;
         }
+        if self.compat_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "compat-dialog",
+                HitMeta::button(self.t("compat_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "compat-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("compat_title"),
+                    self.compat_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "compat-record",
+                HitMeta::button(self.t("compat_record")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "compat-plan",
+                HitMeta::button(self.t("compat_plan")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "compat-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
         if self.wishlist_dialog {
             let d = batch_dialog_rect(self, w, h);
             self.hits.push_semantic(
@@ -1872,6 +1927,13 @@ impl App {
                             HitMeta::button(self.t("detail_open")),
                         );
                     }
+                    if let Some(btn) = lay.detail_compat {
+                        self.hits.push_semantic(
+                            btn,
+                            "compat-open",
+                            HitMeta::button(self.t("compat_open")),
+                        );
+                    }
                     if let Some(btn) = lay.detail_artifact {
                         self.hits.push_semantic(
                             btn,
@@ -2259,6 +2321,14 @@ impl App {
             }
             "media-record" => self.media_record_gui(),
             "media-plan" => self.media_plan_gui(),
+            "compat-open" => self.open_compat_dialog(),
+            "compat-close" => {
+                self.compat_dialog = false;
+                self.compat_plan_armed = false;
+                self.pending_focus = Some("compat-open".into());
+            }
+            "compat-record" => self.compat_record_gui(),
+            "compat-plan" => self.compat_plan_gui(),
             "queue-pause-resume" => self.queue_pause_resume_gui(),
             "batch-open" => self.open_batch_dialog(),
             "batch-close" => {
@@ -2374,6 +2444,8 @@ impl App {
                     self.activate("price-close");
                 } else if self.media_dialog {
                     self.activate("media-close");
+                } else if self.compat_dialog {
+                    self.activate("compat-close");
                 } else if self.wishlist_dialog {
                     self.activate("wishlist-close");
                 } else if self.batch_dialog {
@@ -4109,6 +4181,145 @@ impl App {
         self.open_media_dialog();
         self.status =
             "Demo media preview (in-memory only): recording is disabled and nothing persists"
+                .into();
+    }
+
+    fn open_compat_dialog(&mut self) {
+        self.compat_dialog = true;
+        self.compat_plan_armed = false;
+        self.status = self.t("compat_status").to_string();
+        self.pending_focus = Some("compat-record".into());
+    }
+
+    fn compat_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("compat_note").to_string()];
+        if let Some(blocked) = &self.compat_blocked {
+            lines.push(format!(
+                "Compat file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.push(self.compat_book.summary());
+        if let Some(device) = &self.compat_book.device {
+            lines.push(device.line());
+        }
+        for requirements in &self.compat_book.requirements {
+            let verdict = match &self.compat_book.device {
+                Some(device) if requirements.is_compatible(device) => {
+                    "compatible on recorded facts"
+                }
+                Some(_) => "not compatible (see check for blockers)",
+                None => "no device recorded",
+            };
+            lines.push(format!("{}: {verdict}", requirements.app_id));
+        }
+        if let Ok(plan) = self.compat_book.check_plan(&self.selected) {
+            lines.extend(plan);
+        }
+        lines
+    }
+
+    fn compat_record_gui(&mut self) {
+        if self.compat_demo {
+            self.status =
+                "Demo compat preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.compat_blocked {
+            self.status = format!("Compat file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        // Record the catalog size as both download and
+        // install size (labelled as such); exact
+        // requirements and the device profile arrive via
+        // the CLI/agent over the same model. An unknown
+        // catalog size refuses rather than inventing one.
+        let Some(bytes) = self
+            .catalog
+            .get(&self.selected)
+            .and_then(|e| e.size_bytes)
+            .filter(|b| *b > 0)
+        else {
+            self.status = format!(
+                "Compat refused: catalog size for {} is unknown; record exact requirements via --compat-require",
+                self.selected
+            );
+            return;
+        };
+        let result = self
+            .compat_book
+            .record_requirements(AppRequirements {
+                app_id: self.selected.clone(),
+                os: "CrabbyOS".into(),
+                min_os_version: (0, 1, 0),
+                archs: vec!["x86_64".into(), "aarch64".into()],
+                download_bytes: bytes,
+                install_bytes: bytes,
+                min_ram_mb: 512,
+                min_display_w: 1024,
+                min_display_h: 600,
+                requires_touch: false,
+            })
+            .and_then(|line| save_compat(&self.home, &self.compat_book).map(|_| line));
+        match result {
+            Ok(line) => {
+                self.status = format!(
+                    "Recorded {line} (catalog size for download and install; refine via --compat-require, nothing downloaded or installed)"
+                )
+            }
+            Err(e) => self.status = format!("Compat refused: {e}"),
+        }
+    }
+
+    fn compat_plan_gui(&mut self) {
+        if self.compat_demo {
+            self.status =
+                "Demo compat preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.compat_blocked {
+            self.status = format!("Compat file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        if !self.compat_plan_armed {
+            match self.compat_book.check_plan(&self.selected) {
+                Ok(_) => {
+                    self.compat_plan_armed = true;
+                    self.status = format!(
+                        "Review the compatibility check for {}, then confirm to show the verdict. Recorded facts only; nothing is downloaded, installed or probed.",
+                        self.selected
+                    );
+                }
+                Err(e) => self.status = format!("Compat refused: {e}"),
+            }
+            return;
+        }
+        self.compat_plan_armed = false;
+        match self.compat_book.check_plan(&self.selected) {
+            Ok(lines) => {
+                self.status = lines
+                    .iter()
+                    .find(|l| {
+                        l.starts_with("Compatible on recorded facts")
+                            || l.starts_with("Not compatible")
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| lines.join(" "));
+            }
+            Err(e) => self.status = format!("Compat refused: {e}"),
+        }
+    }
+
+    fn seed_compat_demo(&mut self) {
+        self.persisted = false;
+        self.compat_demo = true;
+        self.compat_book = CompatBook::demo();
+        self.selected = "com.example.photo-editor".into();
+        self.view = View::Detail;
+        self.open_compat_dialog();
+        self.status =
+            "Demo compat preview (in-memory only): recording is disabled and nothing persists"
                 .into();
     }
 
@@ -6122,6 +6333,7 @@ struct Layout {
     detail_bundles: Option<Rect>,
     detail_price: Option<Rect>,
     detail_media: Option<Rect>,
+    detail_compat: Option<Rect>,
     check_updates: Option<Rect>,
     updates_btn: Option<Rect>,
     channel_btn: Option<Rect>,
@@ -6179,6 +6391,7 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
     let mut detail_bundles = None;
     let mut detail_price = None;
     let mut detail_media = None;
+    let mut detail_compat = None;
     let mut check_updates = None;
     let mut updates_btn = None;
     let mut channel_btn = None;
@@ -6206,6 +6419,7 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         detail_bundles = Some(Rect::new(cx + 290.0, top_h() + 250.0, 150.0, 38.0));
         detail_price = Some(Rect::new(cx + 452.0, top_h() + 250.0, 170.0, 38.0));
         detail_media = Some(Rect::new(cx + 634.0, top_h() + 250.0, 170.0, 38.0));
+        detail_compat = Some(Rect::new(cx + 128.0, top_h() + 296.0, 220.0, 38.0));
     } else if app.view == View::Home {
         let cols = 3usize;
         let gap = 14.0;
@@ -6289,6 +6503,7 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         detail_bundles,
         detail_price,
         detail_media,
+        detail_compat,
         check_updates,
         updates_btn,
         channel_btn,
@@ -6595,6 +6810,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     if app.media_dialog {
         draw_media_dialog(app, text, &mut p, w, h);
+    }
+    if app.compat_dialog {
+        draw_compat_dialog(app, text, &mut p, w, h);
     }
     // One registry for pointer/keyboard/AT: sync, ring, publish.
     app.sync_a11y(w, h);
@@ -7155,6 +7373,24 @@ fn draw_media_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         [
             (app.t("detail_record"), false),
             (app.t("detail_plan"), app.media_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_compat_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "compat_title",
+        "compat_note",
+        &app.compat_lines(),
+        [
+            (app.t("compat_record"), false),
+            (app.t("compat_plan"), app.compat_plan_armed),
             (app.t("host_close"), false),
         ],
     );
@@ -8163,6 +8399,9 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
     if let Some(btn) = lay.detail_media {
         draw_button(p, text, app, btn, app.t("detail_open"), false);
     }
+    if let Some(btn) = lay.detail_compat {
+        draw_button(p, text, app, btn, app.t("compat_open"), false);
+    }
     if let InstallState::Downloading { progress, .. } = &state {
         let elapsed = app.download_secs.get(&entry.id).copied().unwrap_or(0.0);
         draw_progress(
@@ -8385,7 +8624,7 @@ production store server or signing key exists yet)
 
 Usage:
   crabby-store [--theme light|dark|glass] [--locale en|es|fr|de]
-  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|host|artifact|updates-plan|library-detail|batch|wishlist|reviews|queue|storage|gift|sharing|bundles|price|media]
+  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|host|artifact|updates-plan|library-detail|batch|wishlist|reviews|queue|storage|gift|sharing|bundles|price|media|compat]
   crabby-store --once
   crabby-store --check-updates [--installed <app-id>=<version> ...]
   crabby-store --export-state --out <file> [--home <dir>]
@@ -8490,6 +8729,20 @@ Usage:
   crabby-store --detail-plan <app-id> [--home <dir>]
                (declaration completeness plan with gaps
                named; plan only, records nothing)
+  crabby-store --compat [--app-id <id>] [--home <dir>]
+               (Leap-38 recorded install size + device
+               compatibility; recorded facts only, no
+               device probed, nothing downloaded)
+  crabby-store --compat-device <spec> [--home <dir>]
+               (record device: os|version|arch|ram_mb|
+               free_bytes|width|height|touch yes/no)
+  crabby-store --compat-require <spec> [--home <dir>]
+               (record requirements: app_id|os|
+               min_version|arch,arch|download|install|
+               min_ram_mb|min_w|min_h|touch yes/no)
+  crabby-store --compat-check <app-id> [--home <dir>]
+               (exact verdict with blockers named;
+               check only, downloads/installs nothing)
   crabby-store --history [--home <dir>] [--app-id <id>]
                (local activity journal: recorded installs,
                updates, rollbacks, uninstalls and policy
@@ -10232,6 +10485,45 @@ fn run_cli(args: &[String]) -> Option<i32> {
             }
             return Ok(());
         }
+        if has("--compat")
+            || has("--compat-device")
+            || has("--compat-require")
+            || has("--compat-check")
+        {
+            // Leap-38: recorded install size + device
+            // compatibility; recorded facts only.
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut book = load_compat(&home)?.unwrap_or_default();
+            if let Some(spec) = arg_value(args, "--compat-device") {
+                let line = book.record_device(DeviceProfile::parse_spec(spec)?)?;
+                save_compat(&home, &book)?;
+                println!("recorded {line}");
+            }
+            if let Some(spec) = arg_value(args, "--compat-require") {
+                let line = book.record_requirements(AppRequirements::parse_spec(spec)?)?;
+                save_compat(&home, &book)?;
+                println!("recorded {line}");
+            }
+            if let Some(app_id) = arg_value(args, "--compat-check") {
+                for line in book.check_plan(app_id)? {
+                    println!("{line}");
+                }
+                println!("check only: nothing was downloaded, installed or probed");
+                return Ok(());
+            }
+            if let Some(app_id) = arg_value(args, "--app-id") {
+                for line in book.check_plan(app_id)? {
+                    println!("{line}");
+                }
+                return Ok(());
+            }
+            for line in book.lines(128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
         if has("--history") {
             // Local activity journal from the persisted state
             // (real mutations only; preview never journals).
@@ -10813,6 +11105,10 @@ fn run_cli(args: &[String]) -> Option<i32> {
         "--detail-permission",
         "--detail-privacy",
         "--detail-plan",
+        "--compat",
+        "--compat-device",
+        "--compat-require",
+        "--compat-check",
         "--export-state",
         "--import-state",
         "--plan-updates",
@@ -10900,6 +11196,7 @@ fn main() {
                     Some("bundles") => View::Detail,
                     Some("price") => View::Detail,
                     Some("media") => View::Detail,
+                    Some("compat") => View::Detail,
                     other => {
                         eprintln!("crabby-store: unknown view {other:?}");
                         std::process::exit(2);
@@ -11093,6 +11390,11 @@ fn main() {
         // Labeled demo fixture with the media dialog up;
         // recording refuses, nothing persists.
         app.seed_media_demo();
+    }
+    if args.iter().any(|a| a == "compat") {
+        // Labeled demo fixture with the compat dialog up;
+        // recording refuses, nothing persists.
+        app.seed_compat_demo();
     }
     if args.iter().any(|a| a == "queue") {
         // Labeled demo fixture with the download-queue
@@ -13030,6 +13332,42 @@ mod gui_wiring_tests {
         let loaded = load_app_detail(&dir).unwrap().unwrap();
         assert_eq!(loaded.media.len(), 1);
         assert_eq!(loaded.privacy[0].category, "telemetry");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap38_compat_dialog_demo_refusal_and_verdict() {
+        let (mut app, dir) = a11y_app("leap38-compat");
+        app.seed_compat_demo();
+        assert!(app.compat_dialog);
+        assert_eq!(app.compat_book.requirements.len(), 2);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"compat-dialog"), "{ids:?}");
+        assert!(ids.contains(&"compat-plan"), "{ids:?}");
+        assert!(!ids.contains(&"verify-library"), "modal: {ids:?}");
+        app.activate("compat-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!compat_path(&dir).exists());
+        app.activate("compat-close");
+        assert!(!app.compat_dialog);
+        // Real check over recorded facts: two-step verdict.
+        app.compat_demo = false;
+        app.compat_book = CompatBook::demo();
+        app.selected = "com.example.photo-editor".into();
+        app.compat_plan_gui();
+        assert!(app.compat_plan_armed);
+        app.compat_plan_gui();
+        assert!(
+            app.status.contains("Compatible on recorded facts"),
+            "{}",
+            app.status
+        );
+        // Unknown catalog size refuses rather than inventing.
+        app.selected = "com.crabbyfiles.notes".into();
+        app.compat_record_gui();
+        assert!(app.status.contains("unknown"), "{}", app.status);
+        assert!(!compat_path(&dir).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

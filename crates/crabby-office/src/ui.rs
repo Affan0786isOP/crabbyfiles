@@ -10,6 +10,7 @@ use foundation::{Color, Point, Rect};
 use render::{Framebuffer, Painter};
 use ui::ThemeKind;
 
+use crate::bibliography::Bibliography;
 use crate::chart::{analyse_chart, series_from_sheet, ChartReport, ChartSpec};
 use crate::export::{export_docx, export_odp, export_ods, export_odt, export_pptx, export_xlsx};
 use crate::external_links::ExternalLinks;
@@ -18,6 +19,7 @@ use crate::import::{import_path, ImportedOffice};
 use crate::inspector::{DocumentInspector, InspectorCategory};
 use crate::lint::{lint_deck, lint_sheets, lint_writer, LintPolicy, LintReport, LintSeverity};
 use crate::mail_merge::{plan_merge, preview_record, FieldMapping, MailMergePlan, MergeSource};
+use crate::pdf_options::PdfOptions;
 use crate::pivot::{parse_pivot_spec, pivot_from_sheet, sheet_headers, write_pivot_to_sheet};
 use crate::sheet::{
     recalc_workbook, unix_to_excel_serial, AutoFilter, CellAddr, CellValue, NumFmt, Sheet,
@@ -202,6 +204,14 @@ pub struct OfficeApp {
     /// links with break/update plans. Demo refuses apply.
     pub links_panel: Option<ExternalLinks>,
     pub links_pending_break: bool,
+    /// Writer bibliography / citations manager (Leap-38):
+    /// recorded sources + cite plan. Demo refuses apply.
+    pub bibliography_panel: Option<Bibliography>,
+    pub bibliography_pending_cite: bool,
+    /// Writer PDF export options (Leap-38): range/metadata/
+    /// tagged/font plans. Demo refuses to record.
+    pub pdf_options_panel: Option<PdfOptions>,
+    pub pdf_options_pending_record: bool,
 }
 
 /// State behind the mail-merge modal.
@@ -300,6 +310,10 @@ impl OfficeApp {
             inspector_pending_remove: false,
             links_panel: None,
             links_pending_break: false,
+            bibliography_panel: None,
+            bibliography_pending_cite: false,
+            pdf_options_panel: None,
+            pdf_options_pending_record: false,
         }
     }
 
@@ -693,6 +707,12 @@ impl OfficeApp {
         } else if self.links_panel.take().is_some() {
             self.links_pending_break = false;
             self.status = "External links closed. Document unchanged.".into();
+        } else if self.bibliography_panel.take().is_some() {
+            self.bibliography_pending_cite = false;
+            self.status = "Bibliography closed. Document unchanged.".into();
+        } else if self.pdf_options_panel.take().is_some() {
+            self.pdf_options_pending_record = false;
+            self.status = "PDF export options closed. Nothing exported.".into();
         } else if self.whatif_panel.take().is_some() {
             self.whatif_pending_apply = false;
             self.status = "What-if closed. Sheet unchanged.".into();
@@ -1832,6 +1852,127 @@ impl OfficeApp {
         }
     }
 
+    /// Writer Review > Citations (Leap-38): recorded
+    /// sources with style entries + uncited audit over the
+    /// shared model. Seeds the labelled demo sources; real
+    /// sources arrive via the CLI/agent over the same model.
+    pub fn begin_bibliography(&mut self) {
+        if self.mode != AppMode::Writer {
+            self.status = self.locale.t("bibliography.none").into();
+            return;
+        }
+        self.bibliography_panel = Some(Bibliography::demo());
+        self.bibliography_pending_cite = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("bibliography.title"),
+            if self.demo {
+                "(demo sources)"
+            } else {
+                "(demo sources; CLI/agent for real sources)"
+            }
+        );
+    }
+
+    pub fn bibliography_lines(&self) -> Vec<String> {
+        match &self.bibliography_panel {
+            Some(book) => book.lines(8),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step cite of the first recorded source. Demo
+    /// refuses and persists/applies nothing.
+    pub fn apply_bibliography_cite(&mut self) {
+        if self.demo {
+            self.status =
+                "Demo bibliography preview (in-memory only): citing is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        let Some(book) = &mut self.bibliography_panel else {
+            return;
+        };
+        let Some(key) = book.sources.first().map(|s| s.key.clone()) else {
+            self.status = "Bibliography: no sources recorded to cite.".into();
+            return;
+        };
+        if !self.bibliography_pending_cite {
+            match book.cite_plan(&key) {
+                Ok(plan) => {
+                    self.bibliography_pending_cite = true;
+                    self.status = format!("Review: {} Then confirm.", plan.join(" "));
+                }
+                Err(e) => self.status = format!("Bibliography refused: {e}"),
+            }
+            return;
+        }
+        self.bibliography_pending_cite = false;
+        match book.apply_cite(&key) {
+            Ok(lines) => {
+                self.status = lines.last().cloned().unwrap_or_default();
+            }
+            Err(e) => self.status = format!("Bibliography refused: {e}"),
+        }
+    }
+
+    /// Writer Review > PDF opts (Leap-38): export options
+    /// with range/metadata/tagged/font plans over the shared
+    /// model. Seeds the labelled demo options.
+    pub fn begin_pdf_options(&mut self) {
+        if self.mode != AppMode::Writer {
+            self.status = self.locale.t("pdfoptions.none").into();
+            return;
+        }
+        self.pdf_options_panel = Some(PdfOptions::demo());
+        self.pdf_options_pending_record = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("pdfoptions.title"),
+            if self.demo {
+                "(demo options)"
+            } else {
+                "(demo options; CLI/agent for real options)"
+            }
+        );
+    }
+
+    pub fn pdf_options_lines(&self) -> Vec<String> {
+        match &self.pdf_options_panel {
+            Some(options) => options.lines(12),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step record of the shown options. Demo refuses
+    /// and persists/exports nothing; recording never exports.
+    pub fn apply_pdf_options_record(&mut self) {
+        if self.demo {
+            self.status =
+                "Demo PDF options preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        let Some(options) = &self.pdf_options_panel else {
+            return;
+        };
+        if !self.pdf_options_pending_record {
+            match options.export_plan("document.pdf") {
+                Ok(plan) => {
+                    self.pdf_options_pending_record = true;
+                    self.status = format!("Review: {} Then confirm.", plan.join(" "));
+                }
+                Err(e) => self.status = format!("PDF options refused: {e}"),
+            }
+            return;
+        }
+        self.pdf_options_pending_record = false;
+        self.status = format!(
+            "Recorded options: {} (exports nothing; no password accepted or stored)",
+            options.summary()
+        );
+    }
+
     /// Writer Insert > Contents: insert a generated table of
     /// contents after the current paragraph (one undo step).
     /// No headings is an honest no-op, never an empty shell.
@@ -2633,6 +2774,16 @@ impl OfficeApp {
         if self.links_panel.is_some() && !matches!(id, "act:links-close" | "act:links-break") {
             return;
         }
+        if self.bibliography_panel.is_some()
+            && !matches!(id, "act:bibliography-close" | "act:bibliography-cite")
+        {
+            return;
+        }
+        if self.pdf_options_panel.is_some()
+            && !matches!(id, "act:pdfoptions-close" | "act:pdfoptions-record")
+        {
+            return;
+        }
         if self.rules_panel.is_some()
             && !id.starts_with("rule-row:")
             && !matches!(id, "act:rules-close" | "act:rules-delete")
@@ -3163,6 +3314,12 @@ impl OfficeApp {
             (AppMode::Writer, "external-links") => self.begin_links(),
             (_, "links-close") => self.escape(),
             (_, "links-break") => self.apply_links_break(),
+            (AppMode::Writer, "bibliography") => self.begin_bibliography(),
+            (_, "bibliography-close") => self.escape(),
+            (_, "bibliography-cite") => self.apply_bibliography_cite(),
+            (AppMode::Writer, "pdf-options") => self.begin_pdf_options(),
+            (_, "pdfoptions-close") => self.escape(),
+            (_, "pdfoptions-record") => self.apply_pdf_options_record(),
             (AppMode::Sheets, "what-if") => self.begin_what_if(),
             (_, "whatif-close") => self.escape(),
             (_, "whatif-cycle") => self.cycle_what_if(),
@@ -3385,6 +3542,8 @@ impl OfficeApp {
             || self.whatif_panel.is_some()
             || self.inspector_panel.is_some()
             || self.links_panel.is_some()
+            || self.bibliography_panel.is_some()
+            || self.pdf_options_panel.is_some()
         {
             return;
         }
@@ -3480,6 +3639,8 @@ impl OfficeApp {
             || self.whatif_panel.is_some()
             || self.inspector_panel.is_some()
             || self.links_panel.is_some()
+            || self.bibliography_panel.is_some()
+            || self.pdf_options_panel.is_some()
         {
             return;
         }
@@ -3944,6 +4105,8 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                     b("act:tracked-changes", "Changes", "merge"),
                     b("act:inspector", "Inspector", "lint"),
                     b("act:external-links", "Links", "find"),
+                    b("act:bibliography", "Citations", "contents"),
+                    b("act:pdf-options", "PDF opts", "export"),
                     b("act:undo", "Undo", "undo"),
                 ],
             },
@@ -8670,6 +8833,72 @@ fn draw_links_overlay(
     );
 }
 
+fn draw_bibliography_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.bibliography_panel.is_none() {
+        return;
+    }
+    let lines = app.bibliography_lines();
+    let cite = app.locale.t("bibliography.cite").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "bibliography.title",
+        "bibliography.note",
+        &lines,
+        "bibliography-summary",
+        &[
+            ("act:bibliography-cite", &cite),
+            ("act:bibliography-close", "Close"),
+        ],
+    );
+}
+
+fn draw_pdf_options_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.pdf_options_panel.is_none() {
+        return;
+    }
+    let lines = app.pdf_options_lines();
+    let record = app.locale.t("pdfoptions.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "pdfoptions.title",
+        "pdfoptions.note",
+        &lines,
+        "pdfoptions-summary",
+        &[
+            ("act:pdfoptions-record", &record),
+            ("act:pdfoptions-close", "Close"),
+        ],
+    );
+}
+
 fn draw_print_overlay(
     app: &mut OfficeApp,
     text: &Text,
@@ -8872,6 +9101,8 @@ pub fn draw(app: &mut OfficeApp, text: &Text, fb: &mut Framebuffer, w: f32, h: f
     draw_whatif_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_inspector_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_links_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_bibliography_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_pdf_options_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_print_overlay(app, text, &mut p, w, h, &pal, glass);
     let status = app.status.clone();
     chrome::draw_statusbar(text, &mut p, w, h, &status, &right, app.kind, &pal);
@@ -9047,6 +9278,59 @@ mod tests {
                 .state,
             crate::external_links::LinkState::Broken
         );
+    }
+
+    #[test]
+    fn leap38_bibliography_and_pdf_options_panels_demo_refuse_real_apply() {
+        let mut app = OfficeApp::new(ThemeKind::Light, AppMode::Writer, true);
+        app.activate("act:bibliography");
+        assert!(app.bibliography_panel.is_some());
+        assert!(app
+            .bibliography_lines()
+            .join("\n")
+            .contains("Uncited source"));
+        app.activate("act:bibliography-cite");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert_eq!(
+            app.bibliography_panel
+                .as_ref()
+                .unwrap()
+                .get("smith2024")
+                .unwrap()
+                .citations,
+            3,
+            "demo cites nothing"
+        );
+        app.activate("act:bibliography-close");
+        assert!(app.bibliography_panel.is_none());
+        app.activate("act:pdf-options");
+        assert!(app.pdf_options_panel.is_some());
+        assert!(app.pdf_options_lines().join("\n").contains("pages 1-12"));
+        app.activate("act:pdfoptions-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        app.activate("act:pdfoptions-close");
+        assert!(app.pdf_options_panel.is_none());
+        // Real app: two-step cite + record apply to the model.
+        let mut real = OfficeApp::new(ThemeKind::Light, AppMode::Writer, false);
+        real.begin_bibliography();
+        real.apply_bibliography_cite();
+        assert!(real.bibliography_pending_cite);
+        real.apply_bibliography_cite();
+        assert_eq!(
+            real.bibliography_panel
+                .as_ref()
+                .unwrap()
+                .get("smith2024")
+                .unwrap()
+                .citations,
+            4
+        );
+        real.escape();
+        real.begin_pdf_options();
+        real.apply_pdf_options_record();
+        assert!(real.pdf_options_pending_record);
+        real.apply_pdf_options_record();
+        assert!(real.status.contains("Recorded options"), "{}", real.status);
     }
 
     #[test]

@@ -398,3 +398,10 @@ Honest limits / not yet:
   but instantiating is a plan only: it creates no job,
   writes no jobs file and runs no backup. Templates are
   recorded beside one job, not shared across machines.
+- Leap-38 backup set export/import records portable JSON
+  job definitions (0600 book) with strict validation and
+  a refuse/skip/rename conflict plan, but importing
+  records the set only: it creates no job, writes no jobs
+  file and runs no backup. Sets are recorded beside one
+  job; cross-machine transfer is the exported JSON text
+  itself (secrets excluded, secret fields refuse).

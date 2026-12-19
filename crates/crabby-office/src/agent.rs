@@ -315,6 +315,40 @@ pub enum OfficeAction {
         name: String,
         target: String,
     },
+    /// Leap-38 bibliography (read): recorded sources
+    /// (`key:kind:year:citations:authors:title:locator;...`)
+    /// in `style` (apa|mla|chicago) + cite plan for `key`
+    /// when given. Mutates/fetches nothing.
+    BibliographyList {
+        document: String,
+        style: String,
+        sources: String,
+        key: String,
+    },
+    /// Leap-38 bibliography (write): record one citation of
+    /// `key` in the recorded model. Source file unchanged.
+    BibliographyCite {
+        document: String,
+        style: String,
+        sources: String,
+        key: String,
+    },
+    /// Leap-38 PDF export options (read): validated options
+    /// spec + export plan naming `output`. Exports nothing;
+    /// tagged/embedded output is a labelled plan.
+    PdfOptionsPlan {
+        document: String,
+        options: String,
+        output: String,
+    },
+    /// Leap-38 PDF export options (write): validate and
+    /// record the exact options in the returned model lines.
+    /// Exports nothing; passwords refuse.
+    PdfOptionsSet {
+        document: String,
+        options: String,
+        output: String,
+    },
 }
 
 impl OfficeAction {
@@ -339,6 +373,8 @@ impl OfficeAction {
                 | Self::TrackedChangesApply { .. }
                 | Self::InspectorRemove { .. }
                 | Self::ExternalLinkUpdate { .. }
+                | Self::BibliographyCite { .. }
+                | Self::PdfOptionsSet { .. }
         )
     }
 
@@ -387,6 +423,10 @@ impl OfficeAction {
             Self::InspectorRemove { .. } => "writer.inspector_remove",
             Self::ExternalLinksList { .. } => "writer.external_links",
             Self::ExternalLinkUpdate { .. } => "writer.external_link_update",
+            Self::BibliographyList { .. } => "writer.bibliography",
+            Self::BibliographyCite { .. } => "writer.bibliography_cite",
+            Self::PdfOptionsPlan { .. } => "writer.pdf_options",
+            Self::PdfOptionsSet { .. } => "writer.pdf_options_set",
         }
     }
 }
@@ -985,6 +1025,72 @@ impl OfficeAgent {
                 bounded(target)?;
                 let mut links = crate::external_links::ExternalLinks::parse_spec(document, links)?;
                 let lines = links.apply_update(name, target)?;
+                Ok(lines.join("\n"))
+            }
+            OfficeAction::BibliographyList {
+                document,
+                style,
+                sources,
+                key,
+            } => {
+                bounded(document)?;
+                bounded(style)?;
+                bounded(sources)?;
+                bounded(key)?;
+                let book = crate::bibliography::Bibliography::parse_spec(
+                    document,
+                    crate::bibliography::CitationStyle::parse(style)?,
+                    sources,
+                )?;
+                let mut lines = book.lines(50);
+                if !key.trim().is_empty() {
+                    lines.extend(book.cite_plan(key)?);
+                }
+                Ok(lines.join("\n"))
+            }
+            OfficeAction::BibliographyCite {
+                document,
+                style,
+                sources,
+                key,
+            } => {
+                bounded(document)?;
+                bounded(style)?;
+                bounded(sources)?;
+                bounded(key)?;
+                let mut book = crate::bibliography::Bibliography::parse_spec(
+                    document,
+                    crate::bibliography::CitationStyle::parse(style)?,
+                    sources,
+                )?;
+                let lines = book.apply_cite(key)?;
+                Ok(lines.join("\n"))
+            }
+            OfficeAction::PdfOptionsPlan {
+                document,
+                options,
+                output,
+            } => {
+                bounded(document)?;
+                bounded(options)?;
+                bounded(output)?;
+                let options = crate::pdf_options::PdfOptions::parse_spec(document, options)?;
+                Ok(options.export_plan(output)?.join("\n"))
+            }
+            OfficeAction::PdfOptionsSet {
+                document,
+                options,
+                output,
+            } => {
+                bounded(document)?;
+                bounded(options)?;
+                bounded(output)?;
+                let options = crate::pdf_options::PdfOptions::parse_spec(document, options)?;
+                let mut lines = options.export_plan(output)?;
+                lines.push(format!(
+                    "Recorded options: {} (exports nothing; no password accepted or stored)",
+                    options.summary()
+                ));
                 Ok(lines.join("\n"))
             }
             OfficeAction::MailMergePreview {

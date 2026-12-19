@@ -2714,6 +2714,20 @@ impl AgentApi {
                 control_reason.clone(),
             ),
             mk(
+                "backup_set_export",
+                "Export a recorded backup set for a job as portable JSON (job definitions only, secrets excluded); exports nothing to disk and creates no job",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "backup_set_import",
+                "Import portable backup-set JSON into the job directory book under an exact conflict strategy (refuse|skip|rename); secret fields refuse the whole import, no job is created and no backup runs",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
                 "orchestration_plan",
                 "Wave plan for due jobs: dependencies, exclusive groups, budgets, deferrals; runs nothing",
                 self.permissions.can_read,
@@ -3420,6 +3434,82 @@ impl AgentApi {
             format!("cloned job {job_id} as template {name:?}"),
             true,
             "template recorded only; no job created, no backup ran",
+        );
+        Ok(lines)
+    }
+
+    /// Export a recorded backup set as portable JSON
+    /// (Leap-38). Read-only; secrets are excluded by
+    /// construction and secret-carrying labels refuse.
+    pub fn backup_set_export(
+        &mut self,
+        job_id: &str,
+        name: &str,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.read_gate("backup_set_export", now)?;
+        let job = self.job(job_id)?.clone();
+        let book = crate::load_backup_sets(&job.job_dir())?.unwrap_or_default();
+        let set = if name.trim().is_empty() {
+            // Export the job itself as a one-job set.
+            crate::BackupSet {
+                name: format!("{} set", job.name),
+                jobs: vec![crate::SetJob {
+                    name: job.name.clone(),
+                    sources: job
+                        .sources
+                        .iter()
+                        .map(|s| s.display().to_string())
+                        .collect(),
+                    destination: job.destination.display().to_string(),
+                    schedule: job.schedule.label(),
+                    retention: job.retention.label(),
+                    exclusions: job.excludes.len() as u64,
+                }],
+            }
+        } else {
+            book.get(name)
+                .cloned()
+                .ok_or_else(|| format!("no backup set {name:?} recorded for job {job_id}"))?
+        };
+        let json = set.export_json()?;
+        self.log(
+            now,
+            "backup_set_export",
+            format!("exported backup set {:?} for job {job_id}", set.name),
+            true,
+            "portable definitions only; secrets excluded, nothing created",
+        );
+        let mut lines = vec![set.line()];
+        lines.extend(json.lines().map(|l| l.to_string()));
+        Ok(lines)
+    }
+
+    /// Import portable backup-set JSON (Leap-38; control +
+    /// confirmation). Records the set in the job directory
+    /// book only; no job is created and no backup runs.
+    pub fn backup_set_import(
+        &mut self,
+        job_id: &str,
+        json: &str,
+        strategy: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("backup_set_import", confirmed, now)?;
+        let job = self.job(job_id)?.clone();
+        let set = crate::BackupSet::import_json(json)?;
+        let strategy = crate::ConflictStrategy::parse(strategy)?;
+        let mut book = crate::load_backup_sets(&job.job_dir())?.unwrap_or_default();
+        let lines = book.apply_import(&set, strategy)?;
+        crate::save_backup_sets(&job.job_dir(), &book)
+            .map_err(|e| format!("could not save backup sets: {e}"))?;
+        self.log(
+            now,
+            "backup_set_import",
+            format!("imported backup set {:?} for job {job_id}", set.name),
+            true,
+            "set recorded only; no job created, no backup ran",
         );
         Ok(lines)
     }

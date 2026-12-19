@@ -590,6 +590,11 @@ struct App {
     /// two-step clone of the selected job; demo refuses.
     template_pending: bool,
     template_note: String,
+    /// Backup sets (Leap-38) in the health dialog:
+    /// two-step record of the selected job as a portable
+    /// set; demo refuses.
+    set_pending: bool,
+    set_note: String,
     service_kind_idx: usize,
     service_interval_idx: usize,
     /// Stated zone for the local due lines (Leap-32).
@@ -714,6 +719,8 @@ impl App {
             target_note: String::new(),
             template_pending: false,
             template_note: String::new(),
+            set_pending: false,
+            set_note: String::new(),
             service_kind_idx: 0,
             service_interval_idx: 1,
             service_zone_idx: 0,
@@ -1833,6 +1840,11 @@ impl App {
                 HitMeta::button(tr(&self.locale, "health.template_clone", &[])),
             );
             self.hits.push_semantic(
+                health_set_rect(d),
+                "health-set-export",
+                HitMeta::button(tr(&self.locale, "health.set_export", &[])),
+            );
+            self.hits.push_semantic(
                 health_close_rect(d),
                 "health-close",
                 HitMeta::button(tr(&self.locale, "a11y.close_health", &[])).shortcut("Esc"),
@@ -2238,10 +2250,12 @@ impl App {
                 self.health_dialog = false;
                 self.target_pending = false;
                 self.template_pending = false;
+                self.set_pending = false;
                 self.pending_focus = Some("health-open".into());
             }
             "health-target-check" => self.target_check_action(),
             "health-template-clone" => self.template_clone_action(),
+            "health-set-export" => self.set_export_action(),
             "bundle-open" => self.open_bundle(),
             "bundle-close" => {
                 self.bundle_dialog = false;
@@ -4276,6 +4290,102 @@ impl App {
         }
     }
 
+    /// Leap-38 backup-set lines for the health dialog:
+    /// demo fixture when demo, recorded book beside the
+    /// selected job otherwise.
+    fn set_lines(&self) -> Vec<String> {
+        let mut lines = vec![tr(&self.locale, "health.set_title", &[])];
+        if !self.real {
+            lines.push(tr(&self.locale, "health.set_demo", &[]));
+            let book = BackupSets::demo();
+            if let Some(set) = book.sets.first() {
+                lines.push(set.line());
+            }
+        } else {
+            let job = self.selected_job();
+            match load_backup_sets(&job.job_dir()) {
+                Ok(Some(book)) => {
+                    if let Some(set) = book.sets.first() {
+                        lines.push(set.line());
+                    }
+                }
+                Ok(None) => lines.push(format!(
+                    "No backup sets recorded for job {} yet; recording stores its exact definition as a portable set (secrets excluded).",
+                    job.id
+                )),
+                Err(e) => lines.push(format!(
+                    "Backup-sets file refused ({e}); not overwriting it."
+                )),
+            }
+        }
+        if !self.set_note.is_empty() {
+            lines.push(self.set_note.clone());
+        }
+        lines
+    }
+
+    /// Leap-38: two-step record of the selected job as a
+    /// portable backup set in its job directory. Demo
+    /// refuses; no job is created and no backup runs.
+    fn set_export_action(&mut self) {
+        if !self.real {
+            self.set_note =
+                "Demo backup-set preview (in-memory only): recording is disabled and nothing persists."
+                    .into();
+            self.status = self.set_note.clone();
+            return;
+        }
+        let job = self.selected_job();
+        let mut book = match load_backup_sets(&job.job_dir()) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                self.set_note = format!("Backup-sets file refused ({e}); not overwriting it.");
+                self.status = self.set_note.clone();
+                return;
+            }
+        };
+        let set = BackupSet {
+            name: format!("{} set", job.name),
+            jobs: vec![SetJob {
+                name: job.name.clone(),
+                sources: job
+                    .sources
+                    .iter()
+                    .map(|s| s.display().to_string())
+                    .collect(),
+                destination: job.destination.display().to_string(),
+                schedule: job.schedule.label(),
+                retention: job.retention.label(),
+                exclusions: job.excludes.len() as u64,
+            }],
+        };
+        if !self.set_pending {
+            match book.import_plan(&set, ConflictStrategy::Refuse) {
+                Ok((_, plan)) => {
+                    self.set_pending = true;
+                    self.set_note = format!("Review: {} Then confirm.", plan.join(" "));
+                }
+                Err(e) => self.set_note = format!("Backup set refused: {e}"),
+            }
+            self.status = self.set_note.clone();
+            return;
+        }
+        self.set_pending = false;
+        match book
+            .apply_import(&set, ConflictStrategy::Refuse)
+            .and_then(|lines| save_backup_sets(&job.job_dir(), &book).map(|_| lines))
+        {
+            Ok(lines) => {
+                self.set_note = lines.join(" ");
+                self.status = self.set_note.clone();
+            }
+            Err(e) => {
+                self.set_note = format!("Backup set refused: {e}");
+                self.status = self.set_note.clone();
+            }
+        }
+    }
+
     fn orch_run_action(&mut self) {
         if !self.real {
             self.orch_note =
@@ -4682,6 +4792,7 @@ impl App {
             };
             lines.extend(self.target_health_lines());
             lines.extend(self.template_lines());
+            lines.extend(self.set_lines());
             return lines;
         }
         let mut lines = vec![tr(
@@ -4763,6 +4874,7 @@ impl App {
         lines.push(tr(&self.locale, "health.exports", &[]));
         lines.extend(self.target_health_lines());
         lines.extend(self.template_lines());
+        lines.extend(self.set_lines());
         lines
     }
 
@@ -4997,18 +5109,21 @@ fn restore_dialog_buttons(w: f32, h: f32) -> (Rect, Rect) {
 }
 fn health_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
     let lines = app.health_lines();
-    let dw = (w - 160.0).min(680.0);
-    let dh = (118.0 + lines.len() as f32 * 25.0).min(h - 100.0);
+    let dw = (w - 160.0).min(860.0);
+    let dh = (150.0 + lines.len() as f32 * 20.0).min(h - 40.0);
     Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
 }
 fn health_close_rect(d: Rect) -> Rect {
     Rect::new(d.right() - 134.0, d.bottom() - 56.0, 110.0, 36.0)
 }
 fn health_target_rect(d: Rect) -> Rect {
-    Rect::new(d.x() + 24.0, d.bottom() - 56.0, 240.0, 36.0)
+    Rect::new(d.x() + 24.0, d.bottom() - 56.0, 220.0, 36.0)
 }
 fn health_template_rect(d: Rect) -> Rect {
-    Rect::new(d.x() + 276.0, d.bottom() - 56.0, 240.0, 36.0)
+    Rect::new(d.x() + 256.0, d.bottom() - 56.0, 220.0, 36.0)
+}
+fn health_set_rect(d: Rect) -> Rect {
+    Rect::new(d.x() + 488.0, d.bottom() - 56.0, 220.0, 36.0)
 }
 fn timeline_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
     let lines = app.timeline_lines().len().min(12);
@@ -7127,7 +7242,7 @@ fn draw_health_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             13.0,
             pal.text,
         );
-        ly += 25.0;
+        ly += 20.0;
     }
     button(
         app,
@@ -7150,6 +7265,18 @@ fn draw_health_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             &tr(&app.locale, "health.template_clone", &[]),
             13.5,
             health_template_rect(d).width() - 12.0,
+        ),
+        false,
+    );
+    button(
+        app,
+        text,
+        p,
+        health_set_rect(d),
+        &text.fit(
+            &tr(&app.locale, "health.set_export", &[]),
+            13.5,
+            health_set_rect(d).width() - 12.0,
         ),
         false,
     );
@@ -7597,6 +7724,7 @@ enum RenderState {
     ZoneTick,
     TargetHealth,
     JobTemplates,
+    BackupSets,
 }
 
 fn parse_render_state(v: &str) -> Option<RenderState> {
@@ -7625,6 +7753,7 @@ fn parse_render_state(v: &str) -> Option<RenderState> {
         "zone-tick" => Some(RenderState::ZoneTick),
         "target-health" => Some(RenderState::TargetHealth),
         "job-templates" => Some(RenderState::JobTemplates),
+        "backup-sets" => Some(RenderState::BackupSets),
         _ => None,
     }
 }
@@ -7853,6 +7982,20 @@ fn apply_render_state(app: &mut App, state: RenderState) {
         RenderState::JobTemplates => {
             // Health dialog: demo fixture template section
             // (labelled) or the recorded book in real mode.
+            if !app.real {
+                let last = list_snapshots(&App::demo_job())
+                    .last()
+                    .map(|s| s.manifest.created_unix)
+                    .unwrap_or(0);
+                let base = now_unix().max(last + 3600);
+                app.run_demo_backup_at(base);
+                app.run_demo_backup_at(base + 3600);
+            }
+            app.health_dialog = true;
+        }
+        RenderState::BackupSets => {
+            // Health dialog: demo fixture backup-set
+            // section (labelled) or the recorded book.
             if !app.real {
                 let last = list_snapshots(&App::demo_job())
                     .last()
@@ -9281,6 +9424,86 @@ fn main() {
                     eprintln!("crabby-backup: {e}");
                     std::process::exit(2);
                 }
+            }
+        }
+        for line in book.lines(50) {
+            println!("{line}");
+        }
+        return;
+    }
+
+    if let Some(dir) = &args.backup_set {
+        // Leap-38: recorded backup sets list / add /
+        // portable JSON export / strict import with a
+        // conflict plan (records only with --set-confirm).
+        let dir = std::path::Path::new(dir);
+        let mut book = match load_backup_sets(dir) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        };
+        let fail = |e: String| -> ! {
+            eprintln!("crabby-backup: {e}");
+            std::process::exit(2);
+        };
+        if let Some(spec) = &args.set_add {
+            let set = BackupSet::parse_spec(spec).unwrap_or_else(|e| fail(e));
+            match book.record(set) {
+                Ok(line) => println!("recorded {line}"),
+                Err(e) => fail(e),
+            }
+            match save_backup_sets(dir, &book) {
+                Ok(path) => println!("recorded backup sets at {}", path.display()),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        if let Some(name) = &args.set_export {
+            let Some(set) = book.get(name) else {
+                fail(format!("no backup set {name:?} recorded"));
+            };
+            match set.export_json() {
+                Ok(json) => print!("{json}"),
+                Err(e) => fail(e),
+            }
+            return;
+        }
+        if let Some(json) = &args.set_import {
+            let set = BackupSet::import_json(json).unwrap_or_else(|e| fail(e));
+            let strategy =
+                ConflictStrategy::parse(args.set_strategy.as_deref().unwrap_or("refuse"))
+                    .unwrap_or_else(|e| fail(e));
+            if args.set_confirm {
+                match book.apply_import(&set, strategy) {
+                    Ok(lines) => {
+                        for line in lines {
+                            println!("{line}");
+                        }
+                    }
+                    Err(e) => fail(e),
+                }
+                match save_backup_sets(dir, &book) {
+                    Ok(path) => println!("recorded backup sets at {}", path.display()),
+                    Err(e) => {
+                        eprintln!("crabby-backup: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                match book.import_plan(&set, strategy) {
+                    Ok((_, lines)) => {
+                        for line in lines {
+                            println!("{line}");
+                        }
+                        println!("plan only: re-run with --set-confirm to record the import");
+                    }
+                    Err(e) => fail(e),
+                }
+                return;
             }
         }
         for line in book.lines(50) {
@@ -10874,6 +11097,31 @@ mod gui_wiring_tests {
         assert_eq!(
             parse_render_state("job-templates"),
             Some(RenderState::JobTemplates)
+        );
+    }
+
+    #[test]
+    fn leap38_backup_sets_health_section_demo_refuses() {
+        let mut app = App::with_jobs_path(ThemeKind::Glass, None);
+        drawn(&mut app);
+        app.activate("health-open");
+        assert!(app.health_dialog);
+        let lines = app.health_lines();
+        assert!(lines.iter().any(|l| l.contains("Backup sets")), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("Home machines")),
+            "{lines:?}"
+        );
+        drawn(&mut app);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"health-set-export"), "{ids:?}");
+        app.activate("health-set-export");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+        assert!(!app.health_dialog);
+        assert_eq!(
+            parse_render_state("backup-sets"),
+            Some(RenderState::BackupSets)
         );
     }
 
