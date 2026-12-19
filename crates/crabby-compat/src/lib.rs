@@ -57,6 +57,7 @@ mod textfmt;
 pub mod vfio;
 pub mod virtio_serial;
 pub mod vm;
+pub mod vm_status;
 pub mod vmimage;
 pub mod vmstore;
 pub mod wayland_clipboard;
@@ -168,6 +169,7 @@ pub use vm::{
     HostOs, HypervisorAvailability, HypervisorCap, HypervisorKind, LookingGlassVm, SeamlessVmSpec,
     SharedFolder, SharedFolderBackend, SnapshotPolicy, VmPlan, VmState,
 };
+pub use vm_status::{probe_vm_status, SeamReport, SeamState, VmStatusReport};
 pub use vmimage::{
     execute_image_plan, image_command_plan, inspect_image, load_image_registry_file,
     parse_image_size, parse_qcow2_header, parse_qemu_snapshot_list, plan_clone_image,
