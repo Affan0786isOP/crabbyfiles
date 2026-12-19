@@ -5,6 +5,29 @@
 if ! pgrep -x crabby-shell >/dev/null 2>&1; then
   crabby-shell &
 fi
+# Polkit authentication agent: without it auth_admin prompts
+# (installer helper) can never appear. Guard double-start.
+if command -v lxpolkit >/dev/null 2>&1 \
+   && ! pgrep -x lxpolkit >/dev/null 2>&1; then
+  lxpolkit &
+fi
 # One-time welcome/setup wizard (idempotent; see crabby-first-boot).
 # Delayed slightly so the shell/taskbar is up before the window opens.
 (sleep 2; crabby-first-boot) &
+# Recovery boot (exact crabby.recovery=1 token): surface the
+# read-only recovery status (cache file + notification); nothing
+# is executed or restored. Mirrors /etc/xdg/openbox/autostart.
+case " $(cat /proc/cmdline 2>/dev/null) " in
+  *" crabby.recovery=1 "*)
+    (
+      sleep 3
+      _dir="${XDG_CACHE_HOME:-$HOME/.cache}/crabby"
+      mkdir -p "$_dir" 2>/dev/null
+      crabby-recovery-status --status \
+        > "$_dir/recovery-status.txt" 2>&1
+      command -v notify-send >/dev/null 2>&1 && \
+        notify-send "Crabby recovery boot" \
+          "Recovery status written to $_dir/recovery-status.txt"
+    ) &
+    ;;
+esac
