@@ -352,6 +352,21 @@ pub const MAX_CUES: usize = 100_000;
 /// cannot stall library scan or flood the track menu.
 pub const MAX_SIDECAR_SCAN_ENTRIES: usize = 8192;
 pub const MAX_SIDECAR_TRACKS: usize = 64;
+/// Cue display text cap (chars); longer cue bodies are
+/// truncated, not kept whole.
+pub const MAX_CUE_TEXT_CHARS: usize = 8192;
+/// ASS Format field cap: real files declare ~10 fields; a
+/// flood of fields would make per-dialogue field scans
+/// quadratic.
+const MAX_ASS_FIELDS: usize = 32;
+
+fn cap_cue_text(text: String) -> String {
+    if text.chars().count() <= MAX_CUE_TEXT_CHARS {
+        text
+    } else {
+        text.chars().take(MAX_CUE_TEXT_CHARS).collect()
+    }
+}
 
 /// Parsed cues for one subtitle track, sorted by start time.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -361,6 +376,18 @@ pub struct CueSheet {
 
 impl CueSheet {
     pub fn parse(format: SubtitleFormat, text: &str) -> Self {
+        // Sidecar reads are byte-capped by the loader; cap
+        // here too so direct callers cannot feed unbounded
+        // text into the block/line scanners.
+        let text = if text.len() > crate::bounded::MAX_SUBTITLE_FILE_BYTES as usize {
+            let mut end = crate::bounded::MAX_SUBTITLE_FILE_BYTES as usize;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            &text[..end]
+        } else {
+            text
+        };
         let mut cues = match format {
             SubtitleFormat::Srt | SubtitleFormat::WebVtt => parse_timed_blocks(text),
             SubtitleFormat::Ass => parse_ass(text),
@@ -562,8 +589,11 @@ fn parse_timed_blocks(text: &str) -> Vec<Cue> {
         cues.push(Cue {
             start_secs,
             end_secs,
-            text: strip_markup(&text.join("\n")),
+            text: cap_cue_text(strip_markup(&text.join("\n"))),
         });
+        if cues.len() >= MAX_CUES {
+            break;
+        }
     }
     cues
 }
@@ -610,8 +640,12 @@ fn parse_ass(text: &str) -> Vec<Cue> {
         if let Some(rest) = strip_prefix_ci(line, "format:") {
             fields = rest
                 .split(',')
+                .take(MAX_ASS_FIELDS)
                 .map(|f| f.trim().to_ascii_lowercase())
                 .collect();
+            if fields.is_empty() {
+                fields.push("text".to_string());
+            }
             continue;
         }
         let Some(rest) = strip_prefix_ci(line, "dialogue:") else {
@@ -667,8 +701,11 @@ fn parse_ass(text: &str) -> Vec<Cue> {
         cues.push(Cue {
             start_secs,
             end_secs,
-            text,
+            text: cap_cue_text(text),
         });
+        if cues.len() >= MAX_CUES {
+            break;
+        }
     }
     cues
 }

@@ -29,6 +29,26 @@ use crate::playlist::Playlist;
 pub const MAX_PLAYLIST_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_PLAYLIST_ENTRIES: usize = 50_000;
 pub const MAX_ENTRY_CHARS: usize = 4_096;
+/// Title hints are display text, capped like PLS titles.
+pub const MAX_TITLE_CHARS: usize = 512;
+
+/// First `MAX_PLAYLIST_BYTES` of `text`, backed off to a char
+/// boundary (slicing at the raw cap panics when a multibyte
+/// char straddles it). Returns (slice, was_truncated).
+fn capped_text(text: &str) -> (&str, bool) {
+    if text.len() <= MAX_PLAYLIST_BYTES {
+        return (text, false);
+    }
+    let mut end = MAX_PLAYLIST_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&text[..end], true)
+}
+
+fn cap_title(title: &str) -> String {
+    title.chars().take(MAX_TITLE_CHARS).collect()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlaylistFormat {
@@ -209,9 +229,8 @@ pub fn parse_m3u(text: &str) -> ParsedPlaylist {
         format: Some(PlaylistFormat::M3u),
         ..Default::default()
     };
-    if text.len() > MAX_PLAYLIST_BYTES {
-        out.truncated = true;
-    }
+    let (text, truncated) = capped_text(text);
+    out.truncated = truncated;
     let mut pending: Option<(Option<f64>, Option<String>)> = None;
     for raw in text
         .trim_start_matches('\u{feff}')
@@ -225,7 +244,7 @@ pub fn parse_m3u(text: &str) -> ParsedPlaylist {
         if let Some(rest) = line.strip_prefix('#') {
             if let Some(ext) = rest.strip_prefix("EXTINF:") {
                 let (dur, title) = match ext.split_once(',') {
-                    Some((d, t)) => (d.trim(), Some(t.trim().to_string())),
+                    Some((d, t)) => (d.trim(), Some(cap_title(t.trim()))),
                     None => (ext.trim(), None),
                 };
                 // EXTINF may carry attributes: `123 tvg-id="x",Title`.
@@ -269,11 +288,14 @@ pub fn parse_pls(text: &str) -> ParsedPlaylist {
         format: Some(PlaylistFormat::Pls),
         ..Default::default()
     };
-    if text.len() > MAX_PLAYLIST_BYTES {
-        out.truncated = true;
-    }
+    let (text, truncated) = capped_text(text);
+    out.truncated = truncated;
     let mut files: std::collections::BTreeMap<u32, PlaylistEntry> = Default::default();
-    for raw in text.trim_start_matches('\u{feff}').lines() {
+    for raw in text
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .take(MAX_PLAYLIST_ENTRIES * 4)
+    {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('[') || line.starts_with(';') {
             continue;
@@ -307,7 +329,7 @@ pub fn parse_pls(text: &str) -> ParsedPlaylist {
             }
             "title" => {
                 if !value.is_empty() {
-                    entry.title = Some(value.chars().take(512).collect());
+                    entry.title = Some(cap_title(value));
                 }
             }
             "length" => {
@@ -611,15 +633,14 @@ pub fn parse_xspf(text: &str) -> ParsedPlaylist {
         format: Some(PlaylistFormat::Xspf),
         ..Default::default()
     };
-    if text.len() > MAX_PLAYLIST_BYTES {
-        parsed.truncated = true;
-    }
-    let text = &text[..text.len().min(MAX_PLAYLIST_BYTES)];
+    let (text, truncated) = capped_text(text);
+    parsed.truncated = truncated;
     // Playlist title is the first <title> before <trackList>.
     let lower = text.to_ascii_lowercase();
     let head_end = lower.find("<tracklist").unwrap_or(text.len());
     parsed.name = xml_tag_text(&text[..head_end], "title")
-        .filter(|t| !t.trim().is_empty());
+        .filter(|t| !t.trim().is_empty())
+        .map(|t| cap_title(t.trim()));
     let mut scan = 0usize;
     while let Some(rel) = lower[scan..].find("<track") {
         let start = scan + rel;
@@ -657,9 +678,9 @@ pub fn parse_xspf(text: &str) -> ParsedPlaylist {
         };
         let title = match (xml_tag_text(block, "creator"), xml_tag_text(block, "title")) {
             (Some(a), Some(t)) if !a.trim().is_empty() && !t.trim().is_empty() => {
-                Some(format!("{} - {}", a.trim(), t.trim()))
+                Some(cap_title(&format!("{} - {}", a.trim(), t.trim())))
             }
-            (_, Some(t)) if !t.trim().is_empty() => Some(t),
+            (_, Some(t)) if !t.trim().is_empty() => Some(cap_title(t.trim())),
             _ => None,
         };
         let duration_secs = xml_tag_text(block, "duration")
