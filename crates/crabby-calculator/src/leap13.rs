@@ -1568,9 +1568,11 @@ fn simplify_product(a: &Expr, b: &Expr) -> Expr {
     let mut coeff = rat(1);
     // (base, rational exponent, mergeable) groups; non-power
     // factors are base^1. Same-base powers are merged only
-    // when every exponent is a non-negative integer:
-    // merging x·x^-1 → 1 or x^(1/2)·x^(1/2) → x would
-    // erase the domain restriction at/below zero. (The
+    // when every exponent is a positive integer: merging
+    // x·x^-1 → 1 or x^(1/2)·x^(1/2) → x would erase the
+    // domain restriction at/below zero, and merging a
+    // base^0 factor into a positive power (x^0·x^2 → x^2)
+    // would erase the 0^0 undefinedness at base = 0. (The
     // → above is a plain arrow in a comment.)
     let mut groups: Vec<(Expr, Rational, bool)> = Vec::new();
     for factor in factors {
@@ -1589,7 +1591,7 @@ fn simplify_product(a: &Expr, b: &Expr) -> Expr {
             },
             _ => (rest.clone(), rat(1)),
         };
-        let mergeable = exp.is_integer() && exp.numerator() >= 0;
+        let mergeable = exp.is_integer() && exp.numerator() > 0;
         let found = if mergeable {
             groups.iter_mut().find(|(g, _, m)| *m && *g == base)
         } else {
@@ -1603,13 +1605,25 @@ fn simplify_product(a: &Expr, b: &Expr) -> Expr {
             None => groups.push((base, exp, mergeable)),
         }
     }
+    // A zero-exponent group is kept as base^0 unless the
+    // base is a known-nonzero constant: base^0 is
+    // undefined wherever base = 0 (0^0), even when the
+    // base itself is defined everywhere (x^0·1 at x = 0),
+    // and likewise wherever the base is restricted.
+    groups
+        .retain(|(base, e, _)| !e.is_zero() || !matches!(base.as_const(), Some(c) if !c.is_zero()));
     // 0·u is 0 only where u is defined: keep the factors
     // when any of them is domain-restricted (0·(1/x) at 0
-    // must stay undefined). A zero exponent group is kept
-    // as base^0 for the same reason when the base is
-    // restricted (eval reports 0^0 / restricted bases).
-    groups.retain(|(base, e, _)| !e.is_zero() || !everywhere_defined(base));
-    if coeff.is_zero() && groups.iter().all(|(base, _, _)| everywhere_defined(base)) {
+    // must stay undefined). Definedness is tested on the
+    // full base^exp factor, not the base alone: x is
+    // defined everywhere, but x^-1, x^(1/2) and x^0 are
+    // not, so 0·x^-1 at 0 and 0·x^(1/2) at -1 must stay
+    // undefined.
+    if coeff.is_zero()
+        && groups
+            .iter()
+            .all(|(base, e, _)| everywhere_defined(base) && e.is_integer() && e.numerator() > 0)
+    {
         return Expr::int(0);
     }
     let mut parts: Vec<Expr> = Vec::new();
@@ -2352,32 +2366,71 @@ impl Parser {
         if depth > MAX_EXPR_DEPTH {
             return None;
         }
-        let mut numerators = vec![self.parse_factor(depth + 1)?];
-        let mut denominators = Vec::new();
+        // (is_division, factor) in source order; the first
+        // factor's flag is unused.
+        let mut factors = vec![(false, self.parse_factor(depth + 1)?)];
         loop {
             if self.eat('*') {
-                numerators.push(self.parse_factor(depth + 1)?);
+                factors.push((false, self.parse_factor(depth + 1)?));
             } else if self.eat('/') {
-                denominators.push(self.parse_factor(depth + 1)?);
+                factors.push((true, self.parse_factor(depth + 1)?));
             } else if matches!(self.peek(), Some(c) if c == '(' || c.is_ascii_alphabetic()) {
                 // Implicit multiplication: 2x, 3(x+1), x sin(x).
-                numerators.push(self.parse_factor(depth + 1)?);
+                factors.push((false, self.parse_factor(depth + 1)?));
             } else {
                 break;
             }
-            if numerators.len() + denominators.len() > MAX_EXPR_NODES {
+            if factors.len() > MAX_EXPR_NODES {
                 return None;
             }
         }
-        let numerator = balanced(numerators, Expr::Mul);
-        if denominators.is_empty() {
-            Some(numerator)
-        } else {
-            // a / b / c is a / (b·c): same value and domain,
-            // balanced depth.
-            let denominator = balanced(denominators, Expr::Mul);
-            Some(Expr::Div(Box::new(numerator), Box::new(denominator)))
+        if !factors.iter().any(|(is_div, _)| *is_div) {
+            let leaves: Vec<Expr> = factors.into_iter().map(|(_, f)| f).collect();
+            return Some(balanced(leaves, Expr::Mul));
         }
+        // * and / associate left: a / b / c is (a / b) / c,
+        // not a / (b·c) — grouping the denominators can
+        // overflow them (x/x/x at x = 1e308: b·c is inf,
+        // while (x/x)/x = 1/x is finite) and likewise
+        // grouping numerators across a division. A plain
+        // left-deep tree would blow the depth cap on a
+        // long chain, so build left-associative chunks of
+        // at most 16 factors (later chunks start from 1)
+        // and combine the chunks in a balanced product;
+        // ordinary terms are a single chunk, hence exact
+        // left associativity.
+        const CHUNK: usize = 16;
+        let mut chunks: Vec<Expr> = Vec::new();
+        let mut iter = factors.into_iter().peekable();
+        while iter.peek().is_some() {
+            let mut chunk: Option<Expr> = None;
+            for _ in 0..CHUNK {
+                let Some((is_div, factor)) = iter.next() else {
+                    break;
+                };
+                chunk = Some(match chunk {
+                    None if chunks.is_empty() => factor,
+                    None => {
+                        if is_div {
+                            Expr::Div(Box::new(Expr::int(1)), Box::new(factor))
+                        } else {
+                            factor
+                        }
+                    }
+                    Some(acc) => {
+                        if is_div {
+                            Expr::Div(Box::new(acc), Box::new(factor))
+                        } else {
+                            Expr::Mul(Box::new(acc), Box::new(factor))
+                        }
+                    }
+                });
+            }
+            if let Some(chunk) = chunk {
+                chunks.push(chunk);
+            }
+        }
+        Some(balanced(chunks, Expr::Mul))
     }
 
     fn parse_factor(&mut self, depth: usize) -> Option<Expr> {
@@ -4060,6 +4113,25 @@ mod tests {
         assert!(expr("x*x^-1").eval(0.0).is_none());
         assert!(expr("x^(1/2)*x^(1/2)").eval(-1.0).is_none());
         assert!(expr("1^(1/x)").eval(0.0).is_none());
+        // A base^0 factor must not be dropped or merged
+        // away: 0^0 is undefined even inside a product.
+        assert!(expr("x^0*1").eval(0.0).is_none());
+        close(expr("x^0*1").eval(2.0).unwrap(), 1.0, 1e-12);
+        assert!(expr("x^0*x^2").eval(0.0).is_none());
+        close(expr("x^0*x^2").eval(2.0).unwrap(), 4.0, 1e-12);
+        // 0·u must test the whole power factor, not just
+        // its base: x^-1 and x^(1/2) are domain-restricted
+        // even though x itself is defined everywhere.
+        assert!(expr("0*x^-1").eval(0.0).is_none());
+        close(expr("0*x^-1").eval(2.0).unwrap(), 0.0, 1e-12);
+        assert!(expr("0*x^(1/2)").eval(-1.0).is_none());
+        close(expr("0*x^(1/2)").eval(4.0).unwrap(), 0.0, 1e-12);
+        // a/b/c associates left: grouping it as a/(b·c)
+        // overflows the denominator here (1e308·1e308),
+        // while (x/x)/x = 1/x is finite.
+        close(expr("x/x/x").eval(1e308).unwrap(), 1e-308, 1e-320);
+        close(expr("x/x*x").eval(1e308).unwrap(), 1e308, 1e292);
+        assert!(expr("0*x^0").eval(0.0).is_none());
         // ln(exp x) = x everywhere is still simplified.
         close(expr("ln(exp(x))").eval(-3.0).unwrap(), -3.0, 1e-12);
         // Ordinary simplifications still happen.
@@ -4159,6 +4231,11 @@ mod tests {
         close(e.eval(1.0).unwrap(), 1500.0, 1e-9);
         let text = vec!["1"; 1500].join("*");
         assert!(Expr::parse(&text).is_some());
+        // Long division chain: chunked left associativity
+        // keeps the depth bounded too.
+        let text = vec!["x"; 1500].join("/");
+        let e = Expr::parse(&text).unwrap();
+        close(e.eval(1.0).unwrap(), 1.0, 1e-12);
         // Hand-built deep tree: capped reporting, no stack
         // overflow in depth/node_count/is_constant/Display.
         let mut deep = Expr::Var;
