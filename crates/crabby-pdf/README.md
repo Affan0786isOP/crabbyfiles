@@ -176,7 +176,19 @@ rotated in-file).
   merge/organize), present-but-invalid xref-stream
   `/Index`/`/Size` and indirect stream `/Filter` are errors
   rather than silent defaults, and content/CMap operand,
-  token, run, and decoded-text floods are capped. The password prompt localizes
+  token, run, and decoded-text floods are capped. Depth
+  round 3 adds XFDF spelling/entity/CDATA handling (a
+  value-less or commented-out field never applies, overlong
+  names cannot truncate onto a prefix field), embedded-file
+  name-tree truncation reported instead of claimed complete
+  (pairs capped during the walk, metadata strings capped),
+  object-stream `/N` refused past the contained-object
+  budget before allocation, overlapping xref subsections
+  refused as corrupt, form array/ref/string materialisation
+  capped during parsing, linear multiline appearance
+  wrapping, and a signature-scan work budget so planted
+  `/ByteRange` tokens cannot force quadratic window scans
+  (the remainder is reported unverified). The password prompt localizes
   fully (en/fr/de/es, accessible name included).
 - Layout extraction (`src/extract.rs`): positioned text runs
   (Tm/Td/Tf/Tc/Tw/Tz/TJ) grouped into lines/words in reading

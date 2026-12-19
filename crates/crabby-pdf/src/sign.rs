@@ -1034,10 +1034,22 @@ fn find_name_token(data: &[u8], from: usize, name: &str) -> Option<(usize, usize
     None
 }
 
+/// Total window-scan work allowed while locating signature
+/// dictionaries. Each `/ByteRange` token otherwise rescans
+/// up to three 4 MiB windows (endobj, object start,
+/// /Contents), so a few hundred planted tokens after
+/// megabytes of filler are quadratic CPU. Legitimate
+/// signatures charge only the short distances to their
+/// object bounds; past the budget the remainder is reported
+/// unverified instead of grinding through it.
+const MAX_SIGNATURE_SCAN_WORK: usize = 64 * 1024 * 1024;
+
 fn find_signatures(data: &[u8]) -> (Vec<([usize; 4], (usize, usize))>, bool) {
     let mut found = Vec::new();
     let mut search_from = 0;
     let mut tokens = 0usize;
+    let mut work = 0usize;
+    let mut budget_exhausted = false;
     while found.len() < MAX_SIGNATURES && tokens < MAX_BYTERANGE_TOKENS {
         let Some((at, token_end)) = find_name_token(data, search_from, "ByteRange") else {
             break;
@@ -1078,18 +1090,29 @@ fn find_signatures(data: &[u8]) -> (Vec<([usize; 4], (usize, usize))>, bool) {
         let obj_end = find_subslice(&data[at..window_end], b"endobj")
             .map(|r| at + r)
             .unwrap_or(window_end);
+        work = work.saturating_add(obj_end - at);
         let window_start = at.saturating_sub(SIGNATURE_OBJECT_WINDOW);
-        let obj_start = data[window_start..at]
+        let obj_start_found = data[window_start..at]
             .windows(4)
             .rposition(|w| w == b" obj")
-            .map(|p| window_start + p + 4)
-            .unwrap_or(window_start);
-        let Some((contents_at, contents_end)) =
-            find_name_token(&data[..obj_end], obj_start, "Contents")
-        else {
+            .map(|p| window_start + p + 4);
+        work = work.saturating_add(match obj_start_found {
+            Some(start) => at + 4 - start,
+            None => at - window_start,
+        });
+        let obj_start = obj_start_found.unwrap_or(window_start);
+        let contents = find_name_token(&data[..obj_end], obj_start, "Contents");
+        work = work.saturating_add(match contents {
+            Some((contents_at, _)) => contents_at - obj_start,
+            None => obj_end - obj_start,
+        });
+        if work > MAX_SIGNATURE_SCAN_WORK {
+            budget_exhausted = true;
+            break;
+        }
+        let Some((_contents_at, contents_end)) = contents else {
             continue;
         };
-        let _ = contents_at;
         let after = &data[contents_end..obj_end];
         // The hex string must be the value, not a later `<...>`
         // salvaged past a non-string /Contents.
@@ -1114,8 +1137,9 @@ fn find_signatures(data: &[u8]) -> (Vec<([usize; 4], (usize, usize))>, bool) {
             found.push(([numbers[0], numbers[1], numbers[2], numbers[3]], span));
         }
     }
-    let truncated = (found.len() >= MAX_SIGNATURES || tokens >= MAX_BYTERANGE_TOKENS)
-        && find_name_token(data, search_from, "ByteRange").is_some();
+    let truncated = budget_exhausted
+        || ((found.len() >= MAX_SIGNATURES || tokens >= MAX_BYTERANGE_TOKENS)
+            && find_name_token(data, search_from, "ByteRange").is_some());
     (found, truncated)
 }
 
@@ -1170,7 +1194,8 @@ pub fn verify_pdf_signatures(data: &[u8]) -> Result<Vec<SignatureReport>> {
             certificate_self_signed: false,
             unsupported: Some(format!(
                 "more than {MAX_SIGNATURES} signatures (or {MAX_BYTERANGE_TOKENS} \
-                 /ByteRange tokens): the remainder was not verified"
+                 /ByteRange tokens, or the signature scan work budget was \
+                 exhausted): the remainder was not verified"
             )),
         });
     }

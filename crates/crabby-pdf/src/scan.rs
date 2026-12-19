@@ -298,7 +298,20 @@ fn scan_inner(
         }
     }
 
-    out.embedded_files = embedded_files(&catalog.dict, objects);
+    let (embedded, embedded_truncated) = embedded_files(&catalog.dict, objects);
+    out.embedded_files = embedded;
+    if embedded_truncated {
+        // Attachments past the retained cap were dropped:
+        // the scan must not claim complete over them.
+        let msg = "embedded-file name tree holds more than 256 files; \
+                   later attachments were not retained"
+            .to_string();
+        out.error = Some(match out.error.take() {
+            Some(prev) => format!("{prev}; {msg}"),
+            None => msg,
+        });
+        out.complete = false;
+    }
 
     // Take the model out while pages accumulate evaluation
     // warnings into it, then put it back.
@@ -372,7 +385,9 @@ pub const MAX_TOTAL_EXTRACTED_TEXT_BYTES: usize = 128 * 1024 * 1024;
 /// Inline filespecs (dict value in the name tree) resolve
 /// like referenced ones; non-Flate EF filters are reported
 /// per-file in `error`, never silently dropped or faked.
-fn embedded_files(catalog: &str, objects: &HashMap<u32, Object>) -> Vec<EmbeddedFile> {
+/// `(files, truncated)`: `truncated` when the name tree
+/// held more pairs than the retained cap.
+fn embedded_files(catalog: &str, objects: &HashMap<u32, Object>) -> (Vec<EmbeddedFile>, bool) {
     embedded_files_with_budgets(
         catalog,
         objects,
@@ -386,13 +401,13 @@ fn embedded_files_with_budgets(
     objects: &HashMap<u32, Object>,
     max_per_file: usize,
     max_total: usize,
-) -> Vec<EmbeddedFile> {
+) -> (Vec<EmbeddedFile>, bool) {
     const MAX_FILES: usize = 256;
     let Some(names) = subdict(catalog, "Names", objects) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let Some(tree) = subdict(&names, "EmbeddedFiles", objects) else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let mut pairs: Vec<(String, Option<u32>, Option<String>)> = Vec::new();
     fn walk(
@@ -402,11 +417,16 @@ fn embedded_files_with_budgets(
         pairs: &mut Vec<(String, Option<u32>, Option<String>)>,
         depth: usize,
     ) {
-        if depth > 16 || pairs.len() >= 256 {
+        // One pair past the cap is the truncation sentinel:
+        // collecting every pair of a flooded name tree before
+        // truncating is the alloc escape, and dropping the
+        // excess silently is the false-complete.
+        if depth > 16 || pairs.len() > MAX_FILES {
             return;
         }
         if let Some(arr) = array_text(dict, "Names") {
-            pairs.extend(name_tree_pairs(&arr));
+            let room = (MAX_FILES + 1).saturating_sub(pairs.len());
+            pairs.extend(name_tree_pairs(&arr, room));
         }
         for kid in dict_ref_list(dict, "Kids") {
             if visited.insert(kid) {
@@ -417,12 +437,13 @@ fn embedded_files_with_budgets(
         }
     }
     walk(&tree, objects, &mut HashSet::new(), &mut pairs, 0);
+    let truncated = pairs.len() > MAX_FILES;
     pairs.truncate(MAX_FILES);
     // Aggregate budget across every retained file, in
     // name-tree order: once it is spent, later files get a
     // per-file error and no retained bytes.
     let mut retained_total: usize = 0;
-    pairs
+    let files: Vec<EmbeddedFile> = pairs
         .into_iter()
         .map(|(key, spec_ref, inline)| {
             let mut file = EmbeddedFile {
@@ -450,10 +471,13 @@ fn embedded_files_with_budgets(
                     return file;
                 }
             };
-            file.name = dict_string(&spec.dict, "UF")
-                .or_else(|| dict_string(&spec.dict, "F"))
-                .unwrap_or(key);
-            file.description = dict_string(&spec.dict, "Desc");
+            file.name = cap_chars(
+                &dict_string(&spec.dict, "UF")
+                    .or_else(|| dict_string(&spec.dict, "F"))
+                    .unwrap_or(key),
+                4096,
+            );
+            file.description = dict_string(&spec.dict, "Desc").map(|d| cap_chars(&d, 8192));
             let Some(ef) = subdict(&spec.dict, "EF", objects) else {
                 file.error = Some("filespec has no /EF stream".into());
                 return file;
@@ -466,10 +490,10 @@ fn embedded_files_with_budgets(
                 file.error = Some("embedded-file stream object missing".into());
                 return file;
             };
-            file.mime = dict_name(&stream_obj.dict, "Subtype");
+            file.mime = dict_name(&stream_obj.dict, "Subtype").map(|m| cap_chars(&m, 256));
             if let Some(params) = subdict(&stream_obj.dict, "Params", objects) {
                 file.declared_size = dict_number(&params, "Size");
-                file.modified = dict_string(&params, "ModDate");
+                file.modified = dict_string(&params, "ModDate").map(|d| cap_chars(&d, 256));
             }
             let Some(raw) = &stream_obj.stream else {
                 file.error = Some("embedded-file object has no stream".into());
@@ -498,7 +522,12 @@ fn embedded_files_with_budgets(
             }
             file
         })
-        .collect()
+        .collect();
+    (files, truncated)
+}
+
+fn cap_chars(s: &str, max: usize) -> String {
+    s.chars().take(max).collect()
 }
 
 /// `/Key << ... >>` inline sub-dictionary text, or the
@@ -568,21 +597,27 @@ fn array_text(dict: &str, key: &str) -> Option<String> {
 
 /// Name-tree `/Names` pairs: alternating string keys and
 /// filespec refs or inline filespec dicts.
-fn name_tree_pairs(arr: &str) -> Vec<(String, Option<u32>, Option<String>)> {
+fn name_tree_pairs(arr: &str, limit: usize) -> Vec<(String, Option<u32>, Option<String>)> {
     let bytes: Vec<u8> = arr.chars().map(|c| c as u32 as u8).collect();
+    // Collected once: per-inline-dict collection made a
+    // flooded name tree quadratic.
+    let mut chars: Option<Vec<char>> = None;
     let mut pairs = Vec::new();
     let mut i = 0;
     let mut pending_key: Option<String> = None;
-    while i < bytes.len() {
+    while i < bytes.len() && pairs.len() < limit {
         match bytes[i] {
             b'(' => {
                 let (raw, used) = read_literal(&bytes, i + 1);
-                pending_key = Some(decode_pdf_string(&raw));
+                pending_key = Some(cap_chars(&decode_pdf_string(&raw), 4096));
                 i += 1 + used;
             }
             b'<' if bytes.get(i + 1) != Some(&b'<') => {
                 if let Some(end) = arr[i..].find('>') {
-                    pending_key = Some(decode_pdf_string(&decode_hex(&arr[i + 1..i + end])));
+                    pending_key = Some(cap_chars(
+                        &decode_pdf_string(&decode_hex(&arr[i + 1..i + end])),
+                        4096,
+                    ));
                     i += end + 1;
                 } else {
                     break;
@@ -619,8 +654,8 @@ fn name_tree_pairs(arr: &str) -> Vec<(String, Option<u32>, Option<String>)> {
                     // than slicing out of bounds. Slice by chars:
                     // `bytes` is one entry per char, so byte
                     // indices into `arr` diverge on non-ASCII.
-                    let inline = if depth == 0 && j >= i + 4 {
-                        let chars: Vec<char> = arr.chars().collect();
+                    let inline = if depth == 0 && j >= i + 4 && j - i <= 65_536 {
+                        let chars = chars.get_or_insert_with(|| arr.chars().collect());
                         Some(chars[i + 2..j - 2].iter().collect())
                     } else {
                         None
@@ -1666,6 +1701,11 @@ fn read_xref_table(
     mut pos: usize,
     entries: &mut BTreeMap<u32, XrefEntry>,
 ) -> Result<String, String> {
+    // Object numbers claimed by this section: a duplicate
+    // (overlapping subsections) is corrupt, not first-wins.
+    // Numbers already in `entries` from a newer revision are
+    // the legitimate shadow case and stay silent.
+    let mut claimed_here: HashSet<u32> = HashSet::new();
     loop {
         let (tok, next) = next_token(data, pos).ok_or("xref table truncated")?;
         pos = next;
@@ -1714,6 +1754,12 @@ fn read_xref_table(
                 "f" => XrefEntry::Free,
                 other => return Err(format!("bad xref entry kind {other:?}")),
             };
+            if !claimed_here.insert(first + i) {
+                return Err(format!(
+                    "xref table lists object {} twice in one section",
+                    first + i
+                ));
+            }
             entries.entry(first + i).or_insert(entry);
         }
     }
@@ -1797,6 +1843,7 @@ fn read_xref_stream(
             .iter()
             .fold(0u64, |v, &b| (v << 8) | b as u64)
     };
+    let mut claimed_here: HashSet<u32> = HashSet::new();
     let mut at = 0usize;
     for (first, count) in index {
         for i in 0..count {
@@ -1834,6 +1881,12 @@ fn read_xref_stream(
                     ))
                 }
             };
+            if !claimed_here.insert((first + i) as u32) {
+                return Err(format!(
+                    "xref stream lists object {} twice in one section",
+                    first + i
+                ));
+            }
             entries.entry((first + i) as u32).or_insert(entry);
         }
     }
@@ -1865,7 +1918,10 @@ fn parse_object_stream(dict: &str, decoded: &[u8]) -> Result<Vec<(u32, Vec<u8>)>
             decoded.len()
         ));
     }
-    if count > MAX_XREF_ENTRIES {
+    if count > MAX_CONTAINED_OBJECTS {
+        // Past the global contained-object budget the stream
+        // cannot be retained whole anyway; refuse before
+        // reserving per-object vectors sized by /N.
         return Err(format!("/N {count} is implausibly large"));
     }
     let header = latin1(&decoded[..first]);
@@ -1877,7 +1933,7 @@ fn parse_object_stream(dict: &str, decoded: &[u8]) -> Result<Vec<(u32, Vec<u8>)>
             count * 2
         ));
     }
-    let mut pairs: Vec<(u32, usize)> = Vec::with_capacity(count);
+    let mut pairs: Vec<(u32, usize)> = Vec::with_capacity(count.min(65_536));
     for i in 0..count {
         let num: u32 = tokens[i * 2]
             .parse()
@@ -1903,7 +1959,7 @@ fn parse_object_stream(dict: &str, decoded: &[u8]) -> Result<Vec<(u32, Vec<u8>)>
             }
         }
     }
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(count.min(65_536));
     for (i, (num, off)) in pairs.iter().enumerate() {
         let start = first + off;
         let end = pairs
@@ -2428,7 +2484,10 @@ fn dict_ref_list(dict: &str, key: &str) -> Vec<u32> {
     let bytes = arr.as_bytes();
     let mut refs = Vec::new();
     let mut i = 0;
-    while i < bytes.len() {
+    // Cap retained refs (page Kids at the scanned-page cap
+    // is the largest legitimate list); a flooded array must
+    // not materialise millions of refs first.
+    while i < bytes.len() && refs.len() < 100_000 {
         // Refs may butt against the next token (`1 0 R/XYZ`),
         // so scan for the pattern instead of splitting on
         // whitespace.
@@ -4725,17 +4784,17 @@ mod tests {
 
     #[test]
     fn name_tree_truncated_inline_filespec_no_panic() {
-        let pairs = name_tree_pairs("(a.txt) <<");
+        let pairs = name_tree_pairs("(a.txt) <<", 256);
         assert_eq!(pairs.len(), 1);
         assert!(pairs[0].2.is_none(), "{pairs:?}");
-        let pairs = name_tree_pairs("(a.txt) <</Type /Filespec /F (caf\u{e9}.txt)");
+        let pairs = name_tree_pairs("(a.txt) <</Type /Filespec /F (caf\u{e9}.txt)", 256);
         assert_eq!(pairs.len(), 1);
         assert!(pairs[0].2.is_none(), "{pairs:?}");
     }
 
     #[test]
     fn name_tree_inline_filespec_non_ascii() {
-        let pairs = name_tree_pairs("(a.txt) <</Type /Filespec /F (caf\u{e9}.txt)>>");
+        let pairs = name_tree_pairs("(a.txt) <</Type /Filespec /F (caf\u{e9}.txt)>>", 256);
         assert_eq!(pairs.len(), 1);
         let inline = pairs[0].2.as_deref().unwrap();
         assert!(inline.contains("caf\u{e9}.txt"), "{inline}");
@@ -5793,7 +5852,8 @@ mod tests {
             add(stream_ref, "<< /Length 60 >>", Some(vec![b'x'; size]));
         }
         let catalog = "<< /Type /Catalog /Pages 2 0 R /Names 5 0 R >>";
-        let files = embedded_files_with_budgets(catalog, &objects, 100, 128);
+        let (files, truncated) = embedded_files_with_budgets(catalog, &objects, 100, 128);
+        assert!(!truncated);
         assert_eq!(files.len(), 4, "{files:?}");
         assert_eq!(files[0].data.len(), 60);
         assert_eq!(files[0].error, None);
