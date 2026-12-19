@@ -36,7 +36,7 @@
 
 use crate::model::{
     valid_reminder_at, Id, LibraryStats, Note, NoteRevision, NoteTemplate, Notebook, Reminder,
-    ReminderState, RevisionDiff, Store, TagChangeReport, View,
+    ReminderFreq, ReminderRepeat, ReminderState, RevisionDiff, Store, TagChangeReport, View,
 };
 use crate::search::SearchIndex;
 
@@ -83,6 +83,8 @@ pub struct NoteSummary {
     pub excerpt: String,
     pub reminder_at: Option<i64>,
     pub reminder_done: bool,
+    /// Recurrence label (`daily`, `every 2 weeks, 3 more`), if any.
+    pub reminder_repeat: Option<String>,
 }
 
 /// One pending reminder for `list_reminders`: metadata only
@@ -93,6 +95,7 @@ pub struct ReminderSummary {
     pub at: i64,
     /// `overdue` | `due-soon` | `upcoming`.
     pub state: &'static str,
+    pub repeat: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -197,6 +200,7 @@ impl AgentApi {
             word_count: n.word_count(),
             reminder_at: n.reminder.map(|r| r.at),
             reminder_done: n.reminder.is_some_and(|r| r.done),
+            reminder_repeat: n.reminder.and_then(|r| r.repeat).map(|rep| rep.label()),
             excerpt: if self.permissions.can_read_sensitive {
                 n.excerpt(120)
             } else {
@@ -304,6 +308,7 @@ impl AgentApi {
                     updated_at: n.updated_at,
                     reminder_at: n.reminder.map(|r| r.at),
                     reminder_done: n.reminder.is_some_and(|r| r.done),
+                    reminder_repeating: n.reminder.is_some_and(|r| r.is_repeating()),
                     ..Default::default()
                 };
                 let field_ok = |f: &crate::search::FieldFilter| f.matches(&ctx);
@@ -691,6 +696,13 @@ impl AgentApi {
             info(
                 "set_reminder",
                 "Set or replace a note's reminder (Unix seconds; in-app only, no background alert)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "set_recurring_reminder",
+                "Set a repeating reminder (daily/weekly/monthly/yearly, interval, optional count/until; marking done advances it)",
                 p.can_control,
                 p.require_confirmation,
                 control_reason.clone(),
@@ -1750,6 +1762,7 @@ impl AgentApi {
                     }
                     _ => "upcoming",
                 },
+                repeat: n.reminder.and_then(|r| r.repeat).map(|rep| rep.label()),
                 summary: self.summary(n),
             })
             .collect())
@@ -1819,6 +1832,62 @@ impl AgentApi {
         Ok(())
     }
 
+    /// Set a repeating reminder. `freq` is daily/weekly/
+    /// monthly/yearly; marking it done advances to the next
+    /// future occurrence until `remaining`/`until` run out.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_recurring_reminder(
+        &mut self,
+        id: Id,
+        at: i64,
+        freq: &str,
+        interval: u16,
+        remaining: Option<u32>,
+        until: Option<i64>,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        self.gate("set_recurring_reminder", confirmed, now)?;
+        let before = self.reminder_gate_note("set_recurring_reminder", id, now)?;
+        let Some(freq) = ReminderFreq::parse(freq) else {
+            self.log(
+                now,
+                "set_recurring_reminder",
+                format!("bad freq {freq:?}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!(
+                "unknown reminder frequency {freq:?}; use daily|weekly|monthly|yearly"
+            ));
+        };
+        let mut repeat = ReminderRepeat::new(freq, interval, at);
+        repeat.remaining = remaining;
+        repeat.until = until;
+        if !self.store.set_recurring_reminder(id, at, repeat, now) {
+            self.log(
+                now,
+                "set_recurring_reminder",
+                format!("refused at={at} repeat={}", repeat.encode()),
+                false,
+                "no state changed",
+            );
+            return Err("reminder instant or repeat rule out of range".into());
+        }
+        self.log(
+            now,
+            "set_recurring_reminder",
+            format!(
+                "note {id} {:?} reminder {at} repeats {} (was {before:?})",
+                self.title_of(id),
+                repeat.label()
+            ),
+            true,
+            "set the previous reminder (or clear it) to undo",
+        );
+        Ok(())
+    }
+
     pub fn clear_reminder(&mut self, id: Id, confirmed: bool, now: i64) -> Result<(), String> {
         self.gate("clear_reminder", confirmed, now)?;
         let before = self.reminder_gate_note("clear_reminder", id, now)?;
@@ -1859,7 +1928,11 @@ impl AgentApi {
             self.log(
                 now,
                 "set_reminder_done",
-                format!("note {id} {:?} reminder done={done}", self.title_of(id)),
+                format!(
+                    "note {id} {:?} reminder done={done} -> {:?}",
+                    self.title_of(id),
+                    self.store.note(id).and_then(|n| n.reminder)
+                ),
                 true,
                 "flip done back to undo",
             );

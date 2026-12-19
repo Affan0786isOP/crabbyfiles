@@ -55,6 +55,9 @@ impl StartLayout {
                 "group name is longer than {MAX_GROUP_NAME_CHARS} characters"
             ));
         }
+        if name.chars().any(|c| c.is_control()) {
+            return Err("group name contains control characters".into());
+        }
         if self.groups.len() >= MAX_PIN_GROUPS {
             return Err(format!("at most {MAX_PIN_GROUPS} pin groups"));
         }
@@ -176,16 +179,26 @@ impl StartLayout {
             return None;
         }
         let name = unescape(parts.next()?);
-        if name.trim().is_empty() {
+        let name = name.trim();
+        if name.is_empty()
+            || name.chars().count() > MAX_GROUP_NAME_CHARS
+            || name.chars().any(|c| c.is_control())
+        {
             return None;
         }
         let ids = parts.next().unwrap_or("");
+        if parts.next().is_some() {
+            return None; // extra field: not a line we wrote
+        }
         let app_ids = if ids.is_empty() {
             Vec::new()
         } else {
             ids.split(',').map(str::to_string).collect()
         };
-        Some(PinGroup { name, app_ids })
+        Some(PinGroup {
+            name: name.to_string(),
+            app_ids,
+        })
     }
 }
 
@@ -254,7 +267,7 @@ pub fn recommended(
         let Some(app) = reg.get(id) else { continue };
         let at = usage.last_launched_unix.min(now_unix);
         // Recency dominates; launches break near-ties.
-        let score = at + (usage.launches.min(50) as i64) * 60;
+        let score = at.saturating_add((usage.launches.min(50) as i64) * 60);
         out.push(RecommendedItem {
             kind: RecommendedKind::App,
             id: id.clone(),

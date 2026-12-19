@@ -752,29 +752,13 @@ enum Inbound {
     Failed(String),
 }
 
-/// An abort reason safe to put on the wire: truncated to
-/// 200 chars, with control/bidi characters (which the
-/// protocol refuses in text fields, and which a configured
-/// path could contain) replaced, so reporting a failure can
-/// never itself fail the send.
+/// An abort reason safe to put on the wire: the shared
+/// [`crate::guest_transport::sanitize_wire_reason`] (control/
+/// bidi replaced, truncated by bytes on a char boundary to
+/// the protocol cap), so reporting a failure can never
+/// itself fail the send.
 fn abort_reason(reason: &str) -> String {
-    reason
-        .chars()
-        .map(|c| {
-            if c.is_control()
-                || matches!(
-                    c,
-                    '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-                        | '\u{feff}'
-                )
-            {
-                ' '
-            } else {
-                c
-            }
-        })
-        .take(200)
-        .collect()
+    crate::guest_transport::sanitize_wire_reason(reason)
 }
 
 /// Suspend one interrupted receiver for a later resume when
@@ -2220,8 +2204,21 @@ mod tests {
     #[test]
     fn abort_reasons_are_truncated_and_sanitized() {
         let reason = abort_reason(&format!("bad\u{1b}[31m{}\npath", "x".repeat(300)));
-        assert_eq!(reason.chars().count(), 200);
+        assert!(reason.len() <= MAX_TITLE_BYTES, "{}", reason.len());
         assert!(!reason.chars().any(|c| c.is_control()));
+        // Bidi/format characters are replaced too.
+        let reason = abort_reason("safe\u{202e}txt.exe\u{feff}");
+        assert_eq!(reason, "safe txt.exe ");
+        // Truncation is by bytes on a char boundary to the
+        // protocol cap, not by char count: multibyte text
+        // must not exceed the byte cap the codec enforces.
+        let reason = abort_reason(&"é".repeat(400));
+        assert_eq!(reason.len(), MAX_TITLE_BYTES);
+        let reason = abort_reason(&"\u{1f600}".repeat(200));
+        assert_eq!(reason.len(), MAX_TITLE_BYTES);
+        // A char that would straddle the cap is dropped whole.
+        let reason = abort_reason(&format!("{}é", "a".repeat(MAX_TITLE_BYTES - 1)));
+        assert_eq!(reason.len(), MAX_TITLE_BYTES - 1);
     }
 
     #[cfg(unix)]
