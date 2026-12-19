@@ -117,7 +117,9 @@ grants `MMIO|PORT_IO` only: virtio/NVMe match their descriptors
 and are recorded **Denied** (missing IRQ+DMA), which is the
 correct outcome until IOMMU + MSI-X land. A design-only best
 match is counted separately as `design_only`, not as bound or
-unmatched. Probing itself never enables bus-master, never sets
+unmatched — unless a lower-scoring driver can actually bind
+under current policy, in which case the bindable driver wins
+instead of being shadowed. Probing itself never enables bus-master, never sets
 virtio DRIVER_OK, and never enables the NVMe controller; the only
 writes are BAR-size probes (restored), virtio feature-bank
 selects, and memory-decode enable where firmware left it off

@@ -503,10 +503,12 @@ pub(crate) fn check_drag_name(name: &str) -> Result<(), String> {
         .unwrap_or(name)
         .trim_end_matches([' ', '.'])
         .to_ascii_uppercase();
-    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || (stem.len() == 4
-            && (stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.as_bytes()[3].is_ascii_digit());
+    let reserved = matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+    ) || (stem.len() == 4
+        && (stem.starts_with("COM") || stem.starts_with("LPT"))
+        && stem.as_bytes()[3].is_ascii_digit());
     if reserved {
         return Err(format!(
             "drag-drop file name {name:?} is a reserved device name"
@@ -515,11 +517,179 @@ pub(crate) fn check_drag_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Decoded-size ceiling for a clipboard PNG: the compressed
+/// payload is frame-capped, but a tiny IHDR can claim
+/// 16384x16384 RGBA (1 GiB decoded). A screenshot clipboard
+/// never needs a quarter-gigabyte raster; anything larger is
+/// refused before a decoder allocates for it.
+pub const MAX_PNG_DECODED_BYTES: u64 = 256 * 1024 * 1024;
+
+/// PNG CRC-32 (IEEE, reflected), table-free: payloads are
+/// frame-capped at ~1 MiB, so the bitwise loop is bounded.
+fn png_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb8_8320 & (0u32).wrapping_sub(crc & 1));
+        }
+    }
+    !crc
+}
+
+/// Structural PNG validation: signature, a well-formed IHDR
+/// (legal bit-depth/colour-type pair, compression/filter/
+/// interlace bytes, bounded dimensions and decoded size),
+/// then a chunk walk requiring at least one IDAT, a terminal
+/// IEND exactly at the end, chunk lengths inside the payload,
+/// ASCII-letter chunk types, and a correct CRC per chunk.
+/// A header-only or truncated PNG is refused here rather than
+/// announced as a validated clipboard image that no decoder
+/// can open. IDAT inflate remains the decoder's job; it must
+/// still decode defensively.
+fn check_png_payload(data: &[u8]) -> Result<(), String> {
+    const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+    if !data.starts_with(PNG_SIGNATURE) {
+        return Err("clipboard PNG payload lacks the PNG signature".into());
+    }
+    if data.len() < 33 || &data[8..12] != 13u32.to_be_bytes() || &data[12..16] != b"IHDR" {
+        return Err("clipboard PNG payload lacks a well-formed IHDR chunk".into());
+    }
+    let width = u32::from_be_bytes(data[16..20].try_into().unwrap());
+    let height = u32::from_be_bytes(data[20..24].try_into().unwrap());
+    if width == 0 || height == 0 || width > 16384 || height > 16384 {
+        return Err(format!(
+            "clipboard PNG dimensions {width}x{height} are out of bounds"
+        ));
+    }
+    let (bit_depth, colour_type, compression, filter, interlace) =
+        (data[24], data[25], data[26], data[27], data[28]);
+    let channels: u64 = match colour_type {
+        0 => 1,
+        2 => 3,
+        3 => 1,
+        4 => 2,
+        6 => 4,
+        other => {
+            return Err(format!(
+                "clipboard PNG colour type {other} is not a PNG colour type"
+            ))
+        }
+    };
+    let depth_ok = match colour_type {
+        0 => matches!(bit_depth, 1 | 2 | 4 | 8 | 16),
+        3 => matches!(bit_depth, 1 | 2 | 4 | 8),
+        _ => matches!(bit_depth, 8 | 16),
+    };
+    if !depth_ok || compression != 0 || filter != 0 || interlace > 1 {
+        return Err(format!(
+            "clipboard PNG IHDR fields (depth {bit_depth}, colour {colour_type}, \
+             compression {compression}, filter {filter}, interlace {interlace}) \
+             are not a legal PNG header"
+        ));
+    }
+    let row_bits = u64::from(width) * channels * u64::from(bit_depth);
+    let decoded = (row_bits.div_ceil(8) + 1) * u64::from(height);
+    if decoded > MAX_PNG_DECODED_BYTES {
+        return Err(format!(
+            "clipboard PNG {width}x{height} decodes past the \
+             {MAX_PNG_DECODED_BYTES}-byte ceiling"
+        ));
+    }
+    // Chunk walk from the IHDR onward.
+    let mut pos = 8usize;
+    let mut seen_idat = false;
+    let mut seen_plte = false;
+    let mut first = true;
+    loop {
+        if data.len() - pos < 12 {
+            return Err("clipboard PNG payload is truncated mid-chunk".into());
+        }
+        let len = u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+        let kind = &data[pos + 4..pos + 8];
+        if !kind.iter().all(u8::is_ascii_alphabetic) {
+            return Err("clipboard PNG chunk type is not ASCII letters".into());
+        }
+        let end = pos
+            .checked_add(12)
+            .and_then(|p| p.checked_add(len))
+            .filter(|end| *end <= data.len())
+            .ok_or("clipboard PNG chunk length runs past the payload")?;
+        let stored_crc = u32::from_be_bytes(data[end - 4..end].try_into().unwrap());
+        if png_crc32(&data[pos + 4..end - 4]) != stored_crc {
+            return Err(format!(
+                "clipboard PNG {} chunk CRC does not match",
+                String::from_utf8_lossy(kind)
+            ));
+        }
+        if first && kind != b"IHDR" {
+            return Err("clipboard PNG first chunk is not IHDR".into());
+        }
+        let was_first = first;
+        first = false;
+        match kind {
+            b"IHDR" if !was_first => {
+                return Err("clipboard PNG has a second IHDR chunk".into());
+            }
+            b"PLTE" => {
+                if len == 0 || len % 3 != 0 || len > 768 {
+                    return Err("clipboard PNG PLTE chunk length is not a palette".into());
+                }
+                seen_plte = true;
+            }
+            b"IDAT" => {
+                if colour_type == 3 && !seen_plte {
+                    return Err("clipboard PNG indexed-colour image has no PLTE chunk".into());
+                }
+                seen_idat = true;
+            }
+            b"IEND" => {
+                if len != 0 {
+                    return Err("clipboard PNG IEND chunk is not empty".into());
+                }
+                if end != data.len() {
+                    return Err("clipboard PNG has trailing bytes after IEND".into());
+                }
+                if !seen_idat {
+                    return Err("clipboard PNG has no IDAT chunk".into());
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+        pos = end;
+    }
+}
+
+/// Structurally complete PNG fixture (IHDR + IDAT + IEND,
+/// correct CRCs) for tests across the crate; the IDAT body is
+/// a placeholder, not a real zlib stream.
+#[cfg(test)]
+pub(crate) fn test_png(width: u32, height: u32) -> Vec<u8> {
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(body);
+        let mut crc_input = kind.to_vec();
+        crc_input.extend_from_slice(body);
+        out.extend_from_slice(&png_crc32(&crc_input).to_be_bytes());
+    }
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    chunk(&mut out, b"IHDR", &ihdr);
+    chunk(&mut out, b"IDAT", b"placeholder");
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
+
 /// Clipboard payloads are validated by format at the session
 /// boundary, not passed through as opaque bytes: text must be
 /// UTF-8 without terminal escapes, a file list is one base name
-/// per line (same rule as drag-drop), and PNG must carry the PNG
-/// signature plus a sane IHDR. Anything else is refused before a
+/// per line (same rule and count cap as drag-drop), and PNG must
+/// be a structurally complete image (see `check_png_payload`). Anything else is refused before a
 /// consumer sees it. Clipboard text is user content, so bidi/
 /// format characters are deliberately allowed there (legitimate
 /// RTL text uses them; refusing would corrupt pastes) — unlike
@@ -545,42 +715,35 @@ pub(crate) fn check_clipboard_payload(format: ClipboardFormat, data: &[u8]) -> R
             if text.is_empty() {
                 return Err("clipboard file list is empty".into());
             }
+            // Same count cap as a drag-drop offer: without it a
+            // 1 MiB frame of "a\n" lines materializes ~500k names
+            // in any consumer that splits the list.
+            let mut count = 0usize;
             for line in text.lines() {
+                count += 1;
+                if count > MAX_DRAG_FILES {
+                    return Err(format!(
+                        "clipboard file list has over {MAX_DRAG_FILES} files"
+                    ));
+                }
                 check_drag_name(line)?;
             }
             Ok(())
         }
-        ClipboardFormat::Png => {
-            const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
-            if !data.starts_with(PNG_SIGNATURE) {
-                return Err("clipboard PNG payload lacks the PNG signature".into());
-            }
-            // Signature alone lets a truncated/hostile header
-            // through: require the IHDR chunk (13-byte body) with
-            // bounded dimensions. Chunk CRCs and IDAT are the
-            // decoder's job; it must still decode defensively.
-            if data.len() < 33 || &data[8..12] != 13u32.to_be_bytes() || &data[12..16] != b"IHDR" {
-                return Err("clipboard PNG payload lacks a well-formed IHDR chunk".into());
-            }
-            let width = u32::from_be_bytes(data[16..20].try_into().unwrap());
-            let height = u32::from_be_bytes(data[20..24].try_into().unwrap());
-            if width == 0 || height == 0 || width > 16384 || height > 16384 {
-                return Err(format!(
-                    "clipboard PNG dimensions {width}x{height} are out of bounds"
-                ));
-            }
-            Ok(())
-        }
+        ClipboardFormat::Png => check_png_payload(data),
     }
 }
 
-/// Structural window-control rule shared by encode and
-/// decode: id 0 is not a real window (the windows feed
-/// refuses it too), so a request naming it is malformed,
-/// not merely unknown.
-fn check_window_control_id(id: u32) -> Result<(), String> {
+/// Structural window-id rule shared by encode and decode:
+/// id 0 is not a real window (the windows feed refuses it
+/// too), so any message naming it — opened, focused, closed,
+/// or a control request — is malformed, not merely unknown.
+/// Without this a guest could announce window 0 open and a
+/// host control request for it would still be refused,
+/// leaving a window the host can see but never drive.
+fn check_window_id(id: u32) -> Result<(), String> {
     if id == 0 {
-        return Err("window-control request names window id 0".into());
+        return Err("window message names window id 0".into());
     }
     Ok(())
 }
@@ -651,16 +814,18 @@ pub fn encode_message(msg: &AgentMessage) -> Result<Vec<u8>, String> {
             body.extend_from_slice(&clipboard_max_bytes.to_le_bytes());
         }
         AgentMessage::WindowOpened { id, title } => {
+            check_window_id(*id)?;
             check_text("window title", title, MAX_TITLE_BYTES)?;
             body.extend_from_slice(&id.to_le_bytes());
             put_str(&mut body, title);
         }
         AgentMessage::WindowFocused { id } | AgentMessage::WindowClosed { id } => {
+            check_window_id(*id)?;
             body.extend_from_slice(&id.to_le_bytes());
         }
         AgentMessage::WindowFocusCleared => {}
         AgentMessage::WindowFocusRequest { id } | AgentMessage::WindowCloseRequest { id } => {
-            check_window_control_id(*id)?;
+            check_window_id(*id)?;
             body.extend_from_slice(&id.to_le_bytes());
         }
         AgentMessage::Clipboard {
@@ -668,6 +833,16 @@ pub fn encode_message(msg: &AgentMessage) -> Result<Vec<u8>, String> {
             format,
             data,
         } => {
+            // Refuse over-frame payloads before scanning or
+            // copying them: a constructed message can carry a
+            // payload far past the frame cap, and validation
+            // must not allocate/work proportional to it.
+            if data.len() > MAX_FRAME_BYTES {
+                return Err(format!(
+                    "clipboard payload is {} bytes, over the {MAX_FRAME_BYTES}-byte frame cap",
+                    data.len()
+                ));
+            }
             check_clipboard_payload(*format, data)?;
             body.push(u8::from(*guest_to_host));
             body.push(format.code());
@@ -790,6 +965,11 @@ impl<'a> Reader<'a> {
     }
     fn text(&mut self, field: &str, max_bytes: usize) -> Result<String, String> {
         let len = self.u16()? as usize;
+        if len > max_bytes {
+            return Err(format!(
+                "{field} is {len} bytes, over the {max_bytes}-byte cap"
+            ));
+        }
         let raw = self.take(len)?;
         let value = std::str::from_utf8(raw)
             .map_err(|_| format!("{field} is not valid UTF-8"))?
@@ -847,12 +1027,24 @@ pub fn decode_frame(buf: &[u8]) -> Result<(AgentMessage, usize), String> {
             caps: r.u32()?,
             clipboard_max_bytes: r.u32()?,
         },
-        3 => AgentMessage::WindowOpened {
-            id: r.u32()?,
-            title: r.text("window title", MAX_TITLE_BYTES)?,
-        },
-        4 => AgentMessage::WindowFocused { id: r.u32()? },
-        5 => AgentMessage::WindowClosed { id: r.u32()? },
+        3 => {
+            let id = r.u32()?;
+            check_window_id(id)?;
+            AgentMessage::WindowOpened {
+                id,
+                title: r.text("window title", MAX_TITLE_BYTES)?,
+            }
+        }
+        4 => {
+            let id = r.u32()?;
+            check_window_id(id)?;
+            AgentMessage::WindowFocused { id }
+        }
+        5 => {
+            let id = r.u32()?;
+            check_window_id(id)?;
+            AgentMessage::WindowClosed { id }
+        }
         11 => AgentMessage::WindowFocusCleared,
         6 => {
             let direction = r.u8()?;
@@ -963,12 +1155,12 @@ pub fn decode_frame(buf: &[u8]) -> Result<(AgentMessage, usize), String> {
         }
         19 => {
             let id = r.u32()?;
-            check_window_control_id(id)?;
+            check_window_id(id)?;
             AgentMessage::WindowFocusRequest { id }
         }
         20 => {
             let id = r.u32()?;
-            check_window_control_id(id)?;
+            check_window_id(id)?;
             AgentMessage::WindowCloseRequest { id }
         }
         other => return Err(format!("unknown message kind {other}")),
@@ -2011,13 +2203,22 @@ mod tests {
         assert!(check_clipboard_payload(ClipboardFormat::FileList, b"a.txt\nb.pdf").is_ok());
         assert!(check_clipboard_payload(ClipboardFormat::FileList, b"/etc/passwd").is_err());
         assert!(check_clipboard_payload(ClipboardFormat::FileList, b"").is_err());
-        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-        png.extend_from_slice(&13u32.to_be_bytes());
-        png.extend_from_slice(b"IHDR");
-        png.extend_from_slice(&2u32.to_be_bytes());
-        png.extend_from_slice(&3u32.to_be_bytes());
-        png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        let png = test_png(2, 3);
         assert!(check_clipboard_payload(ClipboardFormat::Png, &png).is_ok());
+        // Header-only (no IDAT/IEND), bad CRC, trailing bytes,
+        // illegal IHDR fields, and a decoded-size bomb refuse.
+        assert!(check_clipboard_payload(ClipboardFormat::Png, &png[..33]).is_err());
+        let mut bad_crc = png.clone();
+        let last = bad_crc.len() - 1;
+        bad_crc[last] ^= 0xff;
+        assert!(check_clipboard_payload(ClipboardFormat::Png, &bad_crc).is_err());
+        let mut trailing = png.clone();
+        trailing.extend_from_slice(b"junk");
+        assert!(check_clipboard_payload(ClipboardFormat::Png, &trailing).is_err());
+        let mut bad_depth = test_png(2, 3);
+        bad_depth[24] = 3;
+        assert!(check_clipboard_payload(ClipboardFormat::Png, &bad_depth).is_err());
+        assert!(check_clipboard_payload(ClipboardFormat::Png, &test_png(16384, 16384)).is_err());
         assert!(check_clipboard_payload(ClipboardFormat::Png, b"not a png").is_err());
         // Signature-only and absurd dimensions refused.
         assert!(check_clipboard_payload(ClipboardFormat::Png, b"\x89PNG\r\n\x1a\nrest").is_err());
