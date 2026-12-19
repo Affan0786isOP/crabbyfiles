@@ -128,6 +128,12 @@ check_manifest() {
     }
 }
 
+# Manifest lines are only ever catalog ids; anything else in a
+# hand-edited/planted manifest is dropped on the next union or
+# prune instead of being carried forever as a phantom install.
+filter_known_ids() { # stdin ids -> stdout, catalog ids only
+    grep -xF -f <(printf '%s\n' "${IDS[@]}") || true
+}
 # Catalog rows, parallel arrays indexed alike.
 IDS=() BINARIES=() DISPLAYS=() APP_GROUPS=() CATEGORIES=() COMMENTS=()
 NODISPLAY=() GENERICS=() MIMETYPES=() KEYWORDS=() EXECARGS=()
@@ -142,6 +148,39 @@ CATALOG_TEXT="$(bounded_read "$CATALOG" 262144)" || {
 while IFS=$'\037' read -r id binary display group categories comment \
         nodisplay generic mimetype keywords execargs package terminal; do
     case "$id" in ''|'#'*|id) continue ;; esac
+    # Ids/binaries become path components under the prefix on
+    # install AND uninstall (rm): a catalog row spelling
+    # ../../etc/cron.d/x must refuse here, not aim those writes
+    # and removals outside the prefix. Groups/booleans are the
+    # catalog's closed vocabularies; duplicates would make
+    # selection and the manifest ambiguous.
+    if [[ ! "$id" =~ ^[a-z0-9][a-z0-9-]*$ \
+            || ! "$binary" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+        echo "error: catalog row has unsafe id/binary '$id'/'$binary'" >&2
+        exit 1
+    fi
+    case "$group" in core|apps|tools|shell) ;; *)
+        echo "error: catalog row '$id' has unknown group '$group'" >&2
+        exit 1 ;;
+    esac
+    case "$nodisplay" in true|false) ;; *)
+        echo "error: catalog row '$id' has bad nodisplay '$nodisplay'" >&2
+        exit 1 ;;
+    esac
+    case "$terminal" in true|false) ;; *)
+        echo "error: catalog row '$id' has bad terminal '$terminal'" >&2
+        exit 1 ;;
+    esac
+    for seen in "${IDS[@]:-}"; do
+        if [[ "$seen" == "$id" ]]; then
+            echo "error: catalog has duplicate id '$id'" >&2; exit 1
+        fi
+    done
+    for seen in "${BINARIES[@]:-}"; do
+        if [[ "$seen" == "$binary" ]]; then
+            echo "error: catalog has duplicate binary '$binary'" >&2; exit 1
+        fi
+    done
     IDS+=("$id") BINARIES+=("$binary") DISPLAYS+=("$display")
     APP_GROUPS+=("$group") CATEGORIES+=("$categories") COMMENTS+=("$comment")
     NODISPLAY+=("$nodisplay") GENERICS+=("$generic")
@@ -396,7 +435,7 @@ if [[ "$UNINSTALL" == 1 ]]; then
                 remaining="${remaining:+$remaining$'\n'}${IDS[$i]}"
             fi
         done
-        remaining="$(printf '%s\n' "$remaining" | grep -v '^$' | sort -u || true)"
+        remaining="$(printf '%s\n' "$remaining" | filter_known_ids | sort -u || true)"
         if [[ -n "$remaining" ]]; then
             mkdir -p "$(dirname "$MANIFEST")"
             printf '%s\n' "$remaining" > "$MANIFEST"
@@ -498,8 +537,11 @@ DESTS=("$BIN_DIR/crabbyfiles" "$APP_DIR/crabbyfiles.desktop"
        "$ICON_BASE/scalable/apps/crabbyfiles.svg"
        "$MANIFEST" "$MANIFEST.tmp")
 for size in $SIZES; do
-    [[ -f "$REPO_ROOT/assets/icons/crabbyfiles-${size}.png" ]] &&
-        DESTS+=("$ICON_BASE/${size}x${size}/apps/crabbyfiles.png")
+    # Always, not only when the source PNG exists now: missing
+    # icons are generated below, after this preflight, and a
+    # symlinked destination must refuse before that generation
+    # makes the install write through it.
+    DESTS+=("$ICON_BASE/${size}x${size}/apps/crabbyfiles.png")
 done
 for id in "${SELECTED[@]:-}"; do
     [[ -n "$id" && "$id" != files ]] || continue
@@ -596,7 +638,7 @@ mkdir -p "$(dirname "$MANIFEST")"
 # install must not erase the record of the first.
 { echo files; printf '%s\n' "${SELECTED[@]:-}"
   [[ -f "$MANIFEST" ]] && bounded_read "$MANIFEST" 65536; true
-} | grep -v '^$' | sort -u > "$MANIFEST.tmp"
+} | filter_known_ids | sort -u > "$MANIFEST.tmp"
 mv "$MANIFEST.tmp" "$MANIFEST"
 
 if [[ "$CONTEXT_MENUS" == "1" ]]; then

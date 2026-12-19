@@ -20,26 +20,37 @@
 //!   semi-planar `NV12`. YUV conversion is BT.601 limited range,
 //!   which is what AVI/MP4 rawvideo carries; MJPEG frames go
 //!   through the JFIF (full-range) JPEG path.
-//! - **Audio track extraction**: an AVI audio stream whose codec
-//!   the audio side already decodes (PCM/float/mu-law/A-law/
-//!   ADPCM via a synthesized WAV wrapper, or MPEG audio via
-//!   [`crate::mp3::Mp3Index`]) is handed back as a normal
-//!   [`Decoder`], so the playback engine can play a video file's
-//!   sound while the UI shows frames at the engine position.
+//! - **Audio track extraction**: an audio stream whose codec
+//!   the audio side already decodes is handed back as a normal
+//!   [`Decoder`], so the playback engine can play a video
+//!   file's sound while the UI shows frames at the engine
+//!   position. AVI: PCM/float/mu-law/A-law/ADPCM via a
+//!   synthesized WAV wrapper, MPEG audio via
+//!   [`crate::mp3::Mp3Index`]. MP4/MOV: AAC and ALAC through
+//!   their whole-file decoders, MP3/FLAC/PCM by reassembling
+//!   samples. Matroska/WebM: PCM, MPEG audio, AAC (ADTS
+//!   synthesized from the ASC), FLAC and Vorbis from the
+//!   demuxed frames.
+//! - **H.264**: I pictures reconstruct (CAVLC/CABAC intra
+//!   prediction, residual, deblocking — [`crate::h264_recon`])
+//!   in MP4/MOV (`avcC`), Matroska (`V_MPEG4/ISO/AVC`
+//!   CodecPrivate) and AVI (Annex B). `decodable` means
+//!   keyframes decode; the inter-frame limit is stated in
+//!   `unsupported_reason`.
 //!
-//! What is not: inter-frame codecs (H.264/HEVC/VP8/VP9/AV1/
-//! MPEG-4 Part 2/DivX/Xvid/Theora/WMV...) are demuxed and
-//! indexed, and reported `Unsupported` naming the codec — never
-//! faked with a placeholder frame. AAC audio in MP4 is likewise
-//! named, not decoded.
-//! - **Matroska/WebM** (EBML, [`crate::matroska`]): probe-level
-//!   demux — container, track list (codec/language/flags/dims/
-//!   rate), chapters and duration are real, and embedded text
-//!   subtitle cues are extracted from Clusters
-//!   ([`crate::matroska::extract_subtitle_cues`]); video/audio
-//!   cluster payloads are not extracted into frames/samples
-//!   and no enclosed video/audio codec decodes, which the info
-//!   says plainly.
+//! What is not: inter-frame decoding (H.264 P/B motion
+//! compensation, HEVC/VP8/VP9/AV1/MPEG-4 Part 2/DivX/Xvid/
+//! Theora/WMV...) — those frames are demuxed and indexed, and
+//! reported `Unsupported` naming the codec, never faked with
+//! a placeholder frame.
+//! - **Matroska/WebM** (EBML, [`crate::matroska`]): container,
+//!   track list (codec/language/flags/dims/rate), chapters and
+//!   duration are real, embedded text subtitle cues are
+//!   extracted from Clusters
+//!   ([`crate::matroska::extract_subtitle_cues`]), and
+//!   video/audio frames are demuxed into an index
+//!   ([`crate::matroska::extract_frames`]) feeding the
+//!   decoders above.
 //!
 //! Those are the remaining video gaps; see
 //! `docs/MEDIA_VIDEO.md`.
@@ -86,7 +97,7 @@ pub struct VideoInfo {
     /// Full Matroska/WebM probe (track list, chapters, title)
     /// when the container is EBML; `None` for AVI/MP4. The
     /// scalar fields above mirror its primary video/audio
-    /// tracks. Frame count stays 0: clusters are not indexed.
+    /// tracks, and `frame_count` is the demuxed frame index.
     pub matroska: Option<crate::matroska::MatroskaInfo>,
     /// Full MP4/M4A probe (brands, track list, metadata,
     /// chapters, layout) when the container is ISO-BMFF and
@@ -119,18 +130,41 @@ enum PixFmt {
     I420,
     Yv12,
     Nv12,
-    /// Demuxed/indexed only; payload is the codec label.
+    /// H.264: I pictures reconstruct (CAVLC/CABAC, deblocking);
+    /// P/B pictures are refused by name (no motion
+    /// compensation yet), so `decodable` means "keyframes
+    /// decode", with the inter-frame limit in
+    /// `unsupported_reason`.
+    H264Intra,
+    /// Demuxed/indexed only.
     Unsupported,
+}
+
+/// How an audio track's payload becomes a [`Decoder`].
+enum AudioSource {
+    /// AVI WAVEFORMATEX + concatenated chunks (WAV wrap).
+    WaveFormat { format: Vec<u8>, data: Vec<u8> },
+    /// Concatenated MPEG audio frames.
+    Mp3(Vec<u8>),
+    /// Synthesized ADTS stream (AAC raw frames + ASC header).
+    Adts(Vec<u8>),
+    /// Reassembled native FLAC stream.
+    Flac(Vec<u8>),
+    /// Vorbis header packets + audio packets.
+    Vorbis {
+        id_packet: Vec<u8>,
+        setup_packet: Vec<u8>,
+        packets: Vec<Vec<u8>>,
+    },
+    /// Whole-file MP4/M4A AAC (decoder re-probes `data`).
+    Mp4Aac,
+    /// Whole-file MP4/M4A ALAC.
+    Mp4Alac,
 }
 
 struct AudioTrack {
     info: VideoAudioInfo,
-    /// AVI: WAVEFORMATEX bytes from `strf`. MP4: empty.
-    wave_format: Vec<u8>,
-    /// Concatenated audio chunk/sample payloads in stream order.
-    data: Vec<u8>,
-    /// AVI WAVE format tag, or 0 for MP4.
-    wave_tag: u16,
+    source: Option<AudioSource>,
 }
 
 pub struct VideoDecoder {
@@ -141,6 +175,9 @@ pub struct VideoDecoder {
     /// AVI 8-bit palette (BGRA quads), when present.
     palette: Vec<[u8; 4]>,
     audio: Option<AudioTrack>,
+    /// avcC record for H.264 (MP4 sample entry / Matroska
+    /// CodecPrivate); `None` for Annex B carriage (AVI).
+    h264_avcc: Option<Vec<u8>>,
 }
 
 impl VideoDecoder {
@@ -211,6 +248,9 @@ impl VideoDecoder {
             PixFmt::I420 => decode_planar420(payload, w, h, false),
             PixFmt::Yv12 => decode_planar420(payload, w, h, true),
             PixFmt::Nv12 => decode_nv12(payload, w, h),
+            PixFmt::H264Intra => {
+                decode_h264_intra(payload, self.h264_avcc.as_deref(), w, h)
+            }
             PixFmt::Unsupported => Err(DecodeError::Unsupported(format!(
                 "{} video decoding is not implemented yet",
                 self.info.codec
@@ -231,34 +271,58 @@ impl VideoDecoder {
         if !audio.info.decodable {
             return None;
         }
-        if audio.wave_tag == 0x0055 || audio.wave_tag == 0x0050 {
-            // MPEG audio in AVI: chunks concatenate into a plain
-            // MP3 stream (frame sync does the rest).
-            return Mp3Index::new(audio.data.clone())
+        match audio.source.as_ref()? {
+            AudioSource::Mp3(data) => Mp3Index::new(data.clone())
                 .ok()
-                .map(|d| Box::new(d) as Box<dyn Decoder>);
-        }
-        if audio.wave_format.len() >= 16 {
-            // Wrap the strf WAVEFORMATEX + chunk payloads as a
-            // WAV file in memory and reuse the WAV decoder
-            // (PCM/float/laws/ADPCM all live there).
-            let mut wav = Vec::with_capacity(44 + audio.wave_format.len() + audio.data.len());
-            wav.extend_from_slice(b"RIFF");
-            wav.extend_from_slice(&0u32.to_le_bytes());
-            wav.extend_from_slice(b"WAVEfmt ");
-            wav.extend_from_slice(&(audio.wave_format.len() as u32).to_le_bytes());
-            wav.extend_from_slice(&audio.wave_format);
-            if audio.wave_format.len() % 2 == 1 {
-                wav.push(0);
+                .map(|d| Box::new(d) as Box<dyn Decoder>),
+            AudioSource::Adts(data) => crate::aac::AacDecoder::new(data.clone())
+                .ok()
+                .map(|d| Box::new(d) as Box<dyn Decoder>),
+            AudioSource::Flac(data) => crate::flac::FlacDecoder::new(data.clone())
+                .ok()
+                .map(|d| Box::new(d) as Box<dyn Decoder>),
+            AudioSource::Vorbis {
+                id_packet,
+                setup_packet,
+                packets,
+            } => {
+                let setup =
+                    crate::vorbis::VorbisSetup::parse(id_packet, setup_packet).ok()?;
+                crate::vorbis::VorbisDecoder::new(setup, packets.clone(), None)
+                    .ok()
+                    .map(|d| Box::new(d) as Box<dyn Decoder>)
             }
-            wav.extend_from_slice(b"data");
-            wav.extend_from_slice(&(audio.data.len() as u32).to_le_bytes());
-            wav.extend_from_slice(&audio.data);
-            return WavDecoder::new(std::io::Cursor::new(wav))
+            AudioSource::Mp4Aac => crate::mp4::Mp4AacDecoder::new(self.data.clone())
                 .ok()
-                .map(|d| Box::new(d) as Box<dyn Decoder>);
+                .map(|d| Box::new(d) as Box<dyn Decoder>),
+            AudioSource::Mp4Alac => crate::alac::AlacDecoder::new(self.data.clone())
+                .ok()
+                .map(|d| Box::new(d) as Box<dyn Decoder>),
+            AudioSource::WaveFormat { format, data } => {
+                if format.len() < 16 {
+                    return None;
+                }
+                // Wrap WAVEFORMATEX + payloads as a WAV file in
+                // memory and reuse the WAV decoder (PCM/float/
+                // laws/ADPCM all live there).
+                let mut wav =
+                    Vec::with_capacity(44 + format.len() + data.len());
+                wav.extend_from_slice(b"RIFF");
+                wav.extend_from_slice(&0u32.to_le_bytes());
+                wav.extend_from_slice(b"WAVEfmt ");
+                wav.extend_from_slice(&(format.len() as u32).to_le_bytes());
+                wav.extend_from_slice(format);
+                if format.len() % 2 == 1 {
+                    wav.push(0);
+                }
+                wav.extend_from_slice(b"data");
+                wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                wav.extend_from_slice(data);
+                WavDecoder::new(std::io::Cursor::new(wav))
+                    .ok()
+                    .map(|d| Box::new(d) as Box<dyn Decoder>)
+            }
         }
-        None
     }
 }
 
@@ -302,15 +366,220 @@ impl VideoDecoder {
     }
 }
 
-/// Matroska/WebM: probe-level demux via [`crate::matroska`].
-/// The scalar [`VideoInfo`] fields mirror the primary video
-/// and audio tracks; no frames are indexed and nothing
-/// decodes, which `unsupported_reason` states plainly.
+
+/// Concatenate a track's sample payloads, capped at the audio
+/// file cap: past it the track is named not-decodable rather
+/// than copying gigabytes a second time.
+fn concat_samples(track: &Mp4Track, data: &[u8]) -> Option<Vec<u8>> {
+    let refs = track.sample_refs(data.len());
+    let total: usize = refs.iter().map(|r| r.len).sum();
+    if total as u64 > crate::bounded::MAX_AUDIO_FILE_BYTES {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(total);
+    for r in refs {
+        buf.extend_from_slice(&data[r.offset..r.offset + r.len]);
+    }
+    Some(buf)
+}
+
+/// Minimal WAVEFORMATEX for synthesized WAV wraps.
+fn wav_format(tag: u16, channels: u16, sample_rate: u32, bits: u16) -> Vec<u8> {
+    let block_align = channels.saturating_mul(bits / 8).max(1);
+    let mut fmt = Vec::with_capacity(16);
+    fmt.extend_from_slice(&tag.to_le_bytes());
+    fmt.extend_from_slice(&channels.to_le_bytes());
+    fmt.extend_from_slice(&sample_rate.to_le_bytes());
+    fmt.extend_from_slice(&(sample_rate * block_align as u32).to_le_bytes());
+    fmt.extend_from_slice(&block_align.to_le_bytes());
+    fmt.extend_from_slice(&bits.to_le_bytes());
+    fmt
+}
+
+/// Byte-swap big-endian PCM samples to little-endian in place
+/// (trailing partial sample left as-is; the WAV decoder
+/// ignores it).
+fn swap_endian(payload: &mut [u8], bytes_per_sample: usize) {
+    if bytes_per_sample <= 1 {
+        return;
+    }
+    for chunk in payload.chunks_exact_mut(bytes_per_sample) {
+        chunk.reverse();
+    }
+}
+
+/// Reassemble a native FLAC stream from an MP4 `dfLa` box
+/// body (version/flags + metadata blocks) and frame samples.
+fn flac_from_dfla(dfla: &[u8], samples: &[u8]) -> Option<Vec<u8>> {
+    if dfla.len() < 4 {
+        return None;
+    }
+    let mut blocks: Vec<(u8, &[u8])> = Vec::new();
+    let mut pos = 4;
+    while pos + 4 <= dfla.len() {
+        let block_type = dfla[pos] & 0x7F;
+        let len = ((dfla[pos + 1] as usize) << 16)
+            | ((dfla[pos + 2] as usize) << 8)
+            | dfla[pos + 3] as usize;
+        pos += 4;
+        if pos + len > dfla.len() || blocks.len() > 64 {
+            return None;
+        }
+        blocks.push((block_type, &dfla[pos..pos + len]));
+        pos += len;
+    }
+    if blocks.is_empty() || blocks[0].0 != 0 {
+        return None; // first block must be STREAMINFO
+    }
+    let mut native = b"fLaC".to_vec();
+    let last = blocks.len() - 1;
+    for (i, (block_type, body)) in blocks.iter().enumerate() {
+        native.push(if i == last {
+            0x80 | block_type
+        } else {
+            *block_type
+        });
+        let len = body.len();
+        native.extend_from_slice(&[(len >> 16) as u8, (len >> 8) as u8, len as u8]);
+        native.extend_from_slice(body);
+    }
+    native.extend_from_slice(samples);
+    Some(native)
+}
+
+/// Decode one H.264 access unit when it is an I picture:
+/// NALs from avcC length-prefixed carriage (MP4/Matroska) or
+/// Annex B (AVI / in-band SPS/PPS), CAVLC or CABAC per the
+/// PPS entropy flag, reconstruction + deblocking, cropped to
+/// the display size. Inter pictures and unsupported profiles
+/// are refused by name — never a placeholder frame.
+fn decode_h264_intra(
+    payload: &[u8],
+    avcc: Option<&[u8]>,
+    display_w: u32,
+    display_h: u32,
+) -> DecodeResult<Image> {
+    use crate::h264::{NalType, SliceType};
+    let mut spss: Vec<crate::h264::Sps> = Vec::new();
+    let mut ppss: Vec<crate::h264::Pps> = Vec::new();
+    let mut length_size = 4usize;
+    if let Some(avcc) = avcc {
+        let config = crate::h264::parse_avcc(avcc)?;
+        length_size = config.length_size;
+        for nal in &config.sps_nals {
+            spss.push(crate::h264::parse_sps(nal)?);
+        }
+        for nal in &config.pps_nals {
+            ppss.push(crate::h264::parse_pps(nal, spss.first())?);
+        }
+    }
+    // Annex B start codes win when present; otherwise the
+    // avcC length size frames the NALs.
+    let annex_b = payload.starts_with(&[0, 0, 0, 1])
+        || payload.starts_with(&[0, 0, 1])
+        || payload.windows(4).any(|w| w == [0, 0, 0, 1]);
+    let nals: Vec<&[u8]> = if annex_b {
+        crate::h264::split_annex_b(payload)
+    } else {
+        crate::h264::split_length_prefixed(payload, length_size)?
+    };
+    let mut slice_nals: Vec<&[u8]> = Vec::new();
+    for nal in nals {
+        if nal.is_empty() {
+            continue;
+        }
+        match crate::h264::parse_nal_header(nal)?.nal_type {
+            NalType::Sps => {
+                let sps = crate::h264::parse_sps(nal)?;
+                if !spss.iter().any(|s| s.sps_id == sps.sps_id) {
+                    spss.push(sps);
+                }
+            }
+            NalType::Pps => {
+                let pps = crate::h264::parse_pps(nal, spss.first())?;
+                if !ppss.iter().any(|p| p.pps_id == pps.pps_id) {
+                    ppss.push(pps);
+                }
+            }
+            NalType::Slice | NalType::IdrSlice => slice_nals.push(nal),
+            _ => {}
+        }
+    }
+    if slice_nals.is_empty() {
+        return Err(DecodeError::Invalid(
+            "H.264 access unit carries no slice NAL".into(),
+        ));
+    }
+    if spss.is_empty() || ppss.is_empty() {
+        return Err(DecodeError::Unsupported(
+            "H.264 frame without SPS/PPS (no avcC and none in-band)".into(),
+        ));
+    }
+    // Slice type + entropy mode decide the parse; inter
+    // pictures are named, not faked.
+    let header = crate::h264::parse_slice_header(slice_nals[0], &spss, &ppss)?;
+    if header.slice_type != SliceType::I {
+        return Err(DecodeError::Unsupported(format!(
+            "H.264 {} picture: inter-frame decoding (motion compensation) \
+             is not implemented yet; I frames reconstruct",
+            header.slice_type.label()
+        )));
+    }
+    let pps = ppss
+        .iter()
+        .find(|p| p.pps_id == header.pps_id)
+        .unwrap_or(&ppss[0]);
+    let sps = spss
+        .iter()
+        .find(|s| s.sps_id == pps.sps_id)
+        .unwrap_or(&spss[0]);
+    let mut frame = if pps.entropy_coding_mode_cabac {
+        let slices: Vec<_> = slice_nals
+            .iter()
+            .map(|nal| crate::h264::parse_cabac_i_slice(nal, &spss, &ppss))
+            .collect::<DecodeResult<Vec<_>>>()?;
+        crate::h264_recon::reconstruct_cabac_i_picture(sps, pps, &slices)?
+    } else {
+        let slices: Vec<_> = slice_nals
+            .iter()
+            .map(|nal| crate::h264::parse_cavlc_i_slice(nal, &spss, &ppss))
+            .collect::<DecodeResult<Vec<_>>>()?;
+        crate::h264_recon::reconstruct_cavlc_i_picture(sps, pps, &slices)?
+    };
+    frame.deblock();
+    let (coded_w, coded_h) = (frame.width as u32, frame.height as u32);
+    let img = decode_planar420(&frame.to_yuv420(), coded_w, coded_h, false)?;
+    // Crop coded size to display size (SPS cropping / tkhd).
+    let (w, h) = (
+        display_w.min(coded_w).max(1),
+        display_h.min(coded_h).max(1),
+    );
+    if (w, h) == (coded_w, coded_h) {
+        return Ok(img);
+    }
+    let mut pixels = Vec::with_capacity((w * h) as usize);
+    for row in 0..h {
+        let start = (row * coded_w) as usize;
+        pixels.extend_from_slice(&img.pixels[start..start + w as usize]);
+    }
+    Ok(Image::new(w, h, pixels))
+}
+
+/// Matroska/WebM demux: container/track/chapter/duration
+/// probe plus a real frame index from the Clusters
+/// ([`crate::matroska::extract_frames`]). Motion JPEG and
+/// H.264 I frames decode; other video codecs are indexed
+/// and named. Audio tracks whose codec the audio side
+/// decodes (PCM, MPEG audio, AAC, FLAC, Vorbis) are handed
+/// back through [`VideoDecoder::audio_decoder`]; the rest
+/// are named in `info.audio`.
 fn parse_matroska_video(data: Vec<u8>) -> DecodeResult<VideoDecoder> {
     use crate::matroska::{DocType, MatroskaError};
     let mkv = crate::matroska::parse_matroska(&data).map_err(|e| match e {
         MatroskaError::Unsupported(m) => DecodeError::Unsupported(m),
-        MatroskaError::Invalid(m) => DecodeError::Invalid(format!("Matroska/WebM demux: {m}")),
+        MatroskaError::Invalid(m) => {
+            DecodeError::Invalid(format!("Matroska/WebM demux: {m}"))
+        }
     })?;
     if mkv.tracks.is_empty() {
         return Err(DecodeError::Invalid(
@@ -343,35 +612,90 @@ fn parse_matroska_video(data: Vec<u8>) -> DecodeResult<VideoDecoder> {
         }
         None => ("no video track".to_string(), String::new(), 0, 0, 0.0),
     };
-    let audio = mkv.first_audio_track().map(|track| VideoAudioInfo {
-        codec: track.codec_label(),
-        sample_rate: track
-            .audio
-            .map(|a| a.sampling_rate.round().clamp(0.0, u32::MAX as f64) as u32)
-            .unwrap_or(0),
-        channels: track
-            .audio
-            .map(|a| a.channels.min(u16::MAX as u64) as u16)
-            .unwrap_or(0),
-        // Audio cluster payloads are not extracted (only
-        // embedded text subtitle cues are), so even a codec
-        // the audio side decodes elsewhere is not decodable
-        // from inside Matroska yet.
-        decodable: false,
+    // Frame index for the primary video track.
+    let mut frames: Vec<FrameRef> = Vec::new();
+    let mut pix = PixFmt::Unsupported;
+    let mut h264_avcc = None;
+    if let Some(track) = video {
+        pix = match track.codec_id.as_str() {
+            "V_MJPEG" => PixFmt::Mjpeg,
+            "V_MPEG4/ISO/AVC" => PixFmt::H264Intra,
+            _ => PixFmt::Unsupported,
+        };
+        if pix == PixFmt::H264Intra {
+            h264_avcc = track.codec_private.clone();
+        }
+        if width > 0 && height > 0 {
+            check_dims(width, height)?;
+        }
+        if let Ok(extraction) =
+            crate::matroska::extract_frames(&data, Some(track.number))
+        {
+            frames = extraction
+                .frames
+                .iter()
+                .filter(|f| !f.invisible)
+                .map(|f| FrameRef {
+                    offset: f.offset,
+                    len: f.len,
+                    pts_secs: f.pts_secs,
+                    keyframe: f.keyframe,
+                })
+                .collect();
+            frames.sort_by(|a, b| a.pts_secs.total_cmp(&b.pts_secs));
+        }
+    }
+    let decodable = pix != PixFmt::Unsupported && !frames.is_empty();
+    let audio = mkv.first_audio_track().map(|track| {
+        let (source, dec) = matroska_audio_source(track, &data);
+        AudioTrack {
+            info: VideoAudioInfo {
+                codec: track.codec_label(),
+                sample_rate: track
+                    .audio
+                    .map(|a| a.sampling_rate.round().clamp(0.0, u32::MAX as f64) as u32)
+                    .unwrap_or(0),
+                channels: track
+                    .audio
+                    .map(|a| a.channels.min(u16::MAX as u64) as u16)
+                    .unwrap_or(0),
+                decodable: dec,
+            },
+            source,
+        }
     });
-    let reason = match video {
-        Some(_) => format!(
-            "{container} container demuxed at probe level ({} track(s)); \
-             {codec} video decoding is not implemented yet \
-             (embedded text subtitle cues are extracted)",
-            mkv.tracks.len()
-        ),
-        None => format!(
-            "{container} container demuxed at probe level ({} track(s), no video track); \
-             video decoding is not implemented yet \
-             (embedded text subtitle cues are extracted)",
-            mkv.tracks.len()
-        ),
+    let duration_secs = mkv.duration_secs.unwrap_or_else(|| {
+        frames
+            .last()
+            .map(|f| f.pts_secs)
+            .unwrap_or(0.0)
+    });
+    let fps = if fps > 0.0 {
+        fps
+    } else if duration_secs > 0.0 && !frames.is_empty() {
+        frames.len() as f64 / duration_secs
+    } else {
+        0.0
+    };
+    let reason = if pix == PixFmt::H264Intra && decodable {
+        h264_partial_reason()
+    } else if decodable {
+        None
+    } else {
+        Some(match video {
+            Some(_) => format!(
+                "{container} {codec} ({fourcc}) frames are demuxed/indexed \
+                 ({} frames); {codec} video decoding is not implemented yet \
+                 (Motion JPEG and H.264 I frames decode; embedded text \
+                 subtitle cues are extracted)",
+                frames.len()
+            ),
+            None => format!(
+                "{container} container demuxed ({} track(s), no video track); \
+                 embedded text subtitle cues are extracted",
+                mkv.tracks.len()
+            ),
+        })
     };
     let info = VideoInfo {
         container,
@@ -380,22 +704,276 @@ fn parse_matroska_video(data: Vec<u8>) -> DecodeResult<VideoDecoder> {
         width,
         height,
         fps,
-        duration_secs: mkv.duration_secs.unwrap_or(0.0),
-        frame_count: 0,
-        decodable: false,
-        unsupported_reason: Some(reason),
-        audio,
+        duration_secs,
+        frame_count: frames.len(),
+        decodable,
+        unsupported_reason: reason,
+        audio: audio.as_ref().map(|a| a.info.clone()),
         matroska: Some(mkv),
         mp4: None,
     };
     Ok(VideoDecoder {
         data,
         info,
-        frames: Vec::new(),
-        pix: PixFmt::Unsupported,
+        frames,
+        pix,
         palette: Vec::new(),
-        audio: None,
+        audio,
+        h264_avcc,
     })
+}
+
+/// Build the audio source for a Matroska audio track when its
+/// codec is one the audio side decodes. Returns
+/// `(source, decodable)`; decodable is only claimed when the
+/// resulting decoder actually opens.
+fn matroska_audio_source(
+    track: &crate::matroska::MatroskaTrack,
+    data: &[u8],
+) -> (Option<AudioSource>, bool) {
+    let extraction = match crate::matroska::extract_frames(data, Some(track.number)) {
+        Ok(e) => e,
+        Err(_) => return (None, false),
+    };
+    let total: usize = extraction.frames.iter().map(|f| f.len).sum();
+    if total as u64 > crate::bounded::MAX_AUDIO_FILE_BYTES {
+        return (None, false);
+    }
+    let payloads: Vec<&[u8]> = extraction
+        .frames
+        .iter()
+        .map(|f| &data[f.offset..f.offset + f.len])
+        .collect();
+    let concat = |payloads: &[&[u8]]| -> Vec<u8> {
+        let mut buf = Vec::with_capacity(total);
+        for p in payloads {
+            buf.extend_from_slice(p);
+        }
+        buf
+    };
+    let rate = track
+        .audio
+        .map(|a| a.sampling_rate.round().clamp(0.0, u32::MAX as f64) as u32)
+        .unwrap_or(0);
+    let channels = track
+        .audio
+        .map(|a| a.channels.min(u16::MAX as u64) as u16)
+        .unwrap_or(0);
+    let bit_depth = track
+        .audio
+        .and_then(|a| a.bit_depth)
+        .unwrap_or(16)
+        .min(u16::MAX as u64) as u16;
+    match track.codec_id.as_str() {
+        "A_PCM/INT/LIT" | "A_PCM/INT/BIG" | "A_PCM/FLOAT/IEEE" => {
+            if rate == 0 || channels == 0 || !matches!(bit_depth, 8 | 16 | 24 | 32 | 64)
+            {
+                return (None, false);
+            }
+            let mut payload = concat(&payloads);
+            if track.codec_id != "A_PCM/INT/LIT" {
+                swap_endian(&mut payload, (bit_depth / 8) as usize);
+            }
+            let tag = if track.codec_id == "A_PCM/FLOAT/IEEE" {
+                3
+            } else {
+                1
+            };
+            (
+                Some(AudioSource::WaveFormat {
+                    format: wav_format(tag, channels, rate, bit_depth),
+                    data: payload,
+                }),
+                true,
+            )
+        }
+        "A_MPEG/L1" | "A_MPEG/L2" | "A_MPEG/L3" => {
+            let payload = concat(&payloads);
+            if Mp3Index::new(payload.clone()).is_ok() {
+                (Some(AudioSource::Mp3(payload)), true)
+            } else {
+                (None, false)
+            }
+        }
+        codec if codec == "A_AAC" || codec.starts_with("A_AAC/") => {
+            let Some(private) = track.codec_private.as_deref() else {
+                return (None, false);
+            };
+            match adts_from_asc(private, &payloads) {
+                Some(adts)
+                    if crate::aac::AacDecoder::new(adts.clone())
+                        .map(|d| d.decodable())
+                        .unwrap_or(false) =>
+                {
+                    (Some(AudioSource::Adts(adts)), true)
+                }
+                _ => (None, false),
+            }
+        }
+        "A_FLAC" => {
+            let Some(private) = track.codec_private.as_deref() else {
+                return (None, false);
+            };
+            match flac_from_private(private, &concat(&payloads)) {
+                Some(native)
+                    if crate::flac::FlacDecoder::new(native.clone()).is_ok() =>
+                {
+                    (Some(AudioSource::Flac(native)), true)
+                }
+                _ => (None, false),
+            }
+        }
+        "A_VORBIS" => {
+            let Some(private) = track.codec_private.as_deref() else {
+                return (None, false);
+            };
+            match vorbis_headers(private) {
+                Some((id_packet, setup_packet)) => {
+                    let packets: Vec<Vec<u8>> =
+                        payloads.iter().map(|p| p.to_vec()).collect();
+                    let opens = crate::vorbis::VorbisSetup::parse(
+                        &id_packet,
+                        &setup_packet,
+                    )
+                    .and_then(|setup| {
+                        crate::vorbis::VorbisDecoder::new(
+                            setup,
+                            packets.clone(),
+                            None,
+                        )
+                    })
+                    .is_ok();
+                    if opens {
+                        (
+                            Some(AudioSource::Vorbis {
+                                id_packet,
+                                setup_packet,
+                                packets,
+                            }),
+                            true,
+                        )
+                    } else {
+                        (None, false)
+                    }
+                }
+                None => (None, false),
+            }
+        }
+        _ => (None, false),
+    }
+}
+
+/// Synthesize an ADTS stream from an AudioSpecificConfig
+/// (Matroska CodecPrivate) and raw AAC frames. Explicit
+/// HE-AAC (AOT 5/29) is carried as AAC-LC at the core rate;
+/// the ADTS decoder's SBR/PS probing reconstructs the
+/// output rate. 960-sample frames and non-GA object types
+/// are refused (`None`) rather than mislabelled.
+fn adts_from_asc(asc: &[u8], frames: &[&[u8]]) -> Option<Vec<u8>> {
+    let config = crate::aac::parse_audio_specific_config(asc)?;
+    let (profile, rate) = match config.audio_object_type {
+        1..=4 => (
+            (config.audio_object_type - 1) as u8,
+            config.sampling_frequency,
+        ),
+        5 | 29 => (1, config.sampling_frequency), // LC core
+        _ => return None,
+    };
+    if config
+        .ga_specific
+        .is_some_and(|ga| ga.frame_length_flag)
+    {
+        return None; // 960-sample frames: ADTS cannot signal them
+    }
+    let sf_index = crate::aac::AAC_SAMPLE_RATES
+        .iter()
+        .position(|&r| r == rate)? as u8;
+    if config.channel_configuration > 7 {
+        return None;
+    }
+    let total: usize = frames.iter().map(|f| f.len() + 7).sum();
+    let mut out = Vec::with_capacity(total);
+    for frame in frames {
+        let frame_len = frame.len() + 7;
+        if frame_len > 0x1FFF {
+            return None;
+        }
+        // ADTS fixed+variable header, no CRC, one raw block.
+        out.push(0xFF);
+        out.push(0xF1); // sync, MPEG-4, layer 0, protection absent
+        out.push(
+            (profile << 6)
+                | (sf_index << 2)
+                | (config.channel_configuration >> 2),
+        );
+        out.push(
+            ((config.channel_configuration & 0x3) << 6)
+                | ((frame_len >> 11) as u8 & 0x3),
+        );
+        out.push((frame_len >> 3) as u8);
+        out.push(((frame_len & 0x7) as u8) << 5 | 0x1F);
+        out.push(0xFC);
+        out.extend_from_slice(frame);
+    }
+    Some(out)
+}
+
+/// Reassemble native FLAC from Matroska CodecPrivate, which
+/// carries either the full `fLaC` header, metadata blocks, or
+/// a bare STREAMINFO, plus raw frame payloads.
+fn flac_from_private(private: &[u8], samples: &[u8]) -> Option<Vec<u8>> {
+    if private.starts_with(b"fLaC") {
+        let mut native = private.to_vec();
+        native.extend_from_slice(samples);
+        return Some(native);
+    }
+    // Metadata blocks (first byte block type, STREAMINFO = 0).
+    if private.len() >= 38 && private[0] & 0x7F == 0 {
+        let mut native = b"fLaC".to_vec();
+        native.extend_from_slice(private);
+        native.extend_from_slice(samples);
+        return Some(native);
+    }
+    // Bare STREAMINFO (34 bytes).
+    if private.len() == 34 {
+        let mut native = b"fLaC".to_vec();
+        native.extend_from_slice(&[0x80, 0, 0, 34]);
+        native.extend_from_slice(private);
+        native.extend_from_slice(samples);
+        return Some(native);
+    }
+    None
+}
+
+/// Split Matroska A_VORBIS CodecPrivate: a count byte (2),
+/// Xiph-laced sizes of the identification and comment
+/// headers, then id + comment + setup packets. Returns
+/// (id, setup); the comment header is not needed to decode.
+fn vorbis_headers(private: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    if private.first() != Some(&2) {
+        return None;
+    }
+    let mut pos = 1;
+    let mut sizes = [0usize; 2];
+    for size in &mut sizes {
+        loop {
+            let byte = *private.get(pos)?;
+            pos += 1;
+            *size += byte as usize;
+            if byte < 255 {
+                break;
+            }
+        }
+    }
+    let id_end = pos.checked_add(sizes[0])?;
+    let comment_end = id_end.checked_add(sizes[1])?;
+    if comment_end > private.len() {
+        return None;
+    }
+    Some((
+        private[pos..id_end].to_vec(),
+        private[comment_end..].to_vec(),
+    ))
 }
 
 fn check_dims(w: u32, h: u32) -> DecodeResult<()> {
@@ -442,7 +1020,7 @@ fn classify_video_codec(fourcc: &[u8; 4], dib_bits: u16, top_down: bool) -> (Str
                 top_down,
             },
         ),
-        b"AVC1" | b"AVC3" | b"H264" | b"X264" => ("H.264".into(), PixFmt::Unsupported),
+        b"AVC1" | b"AVC3" | b"H264" | b"X264" => ("H.264".into(), PixFmt::H264Intra),
         b"HEV1" | b"HVC1" | b"H265" => ("HEVC/H.265".into(), PixFmt::Unsupported),
         b"VP08" | b"VP80" => ("VP8".into(), PixFmt::Unsupported),
         b"VP09" | b"VP90" => ("VP9".into(), PixFmt::Unsupported),
@@ -470,8 +1048,18 @@ fn unsupported_reason(codec: &str, fourcc: &str) -> Option<String> {
     Some(format!(
         "{codec} ({fourcc}) frames are demuxed/indexed only; \
          inter-frame video decoding is not implemented yet \
-         (Motion JPEG and raw video decode)"
+         (Motion JPEG, raw video and H.264 I frames decode)"
     ))
+}
+
+/// Partial-decode note for H.264: I pictures reconstruct,
+/// inter pictures do not (yet).
+fn h264_partial_reason() -> Option<String> {
+    Some(
+        "H.264 I frames reconstruct; P/B inter frames are indexed only \
+         (motion compensation not implemented yet)"
+            .into(),
+    )
 }
 
 // ------------------------------------------------------------------
@@ -772,6 +1360,17 @@ fn parse_avi(data: Vec<u8>) -> DecodeResult<VideoDecoder> {
             0
         };
         let (label, dec) = wave_tag_label(tag);
+        let payload = audio_data.get(ai).cloned().unwrap_or_default();
+        let source = if !dec {
+            None
+        } else if tag == 0x0055 || tag == 0x0050 {
+            Some(AudioSource::Mp3(payload))
+        } else {
+            Some(AudioSource::WaveFormat {
+                format: astream.strf.clone(),
+                data: payload,
+            })
+        };
         audio = Some(AudioTrack {
             info: VideoAudioInfo {
                 codec: label,
@@ -779,9 +1378,7 @@ fn parse_avi(data: Vec<u8>) -> DecodeResult<VideoDecoder> {
                 channels,
                 decodable: dec,
             },
-            wave_format: astream.strf.clone(),
-            data: audio_data.get(ai).cloned().unwrap_or_default(),
-            wave_tag: tag,
+            source,
         });
     }
 
@@ -795,7 +1392,9 @@ fn parse_avi(data: Vec<u8>) -> DecodeResult<VideoDecoder> {
         duration_secs: duration,
         frame_count: frames.len(),
         decodable,
-        unsupported_reason: if decodable {
+        unsupported_reason: if pix == PixFmt::H264Intra {
+            h264_partial_reason()
+        } else if decodable {
             None
         } else {
             unsupported_reason(&codec, &fourcc_s)
@@ -811,6 +1410,7 @@ fn parse_avi(data: Vec<u8>) -> DecodeResult<VideoDecoder> {
         pix,
         palette,
         audio,
+        h264_avcc: None,
     })
 }
 
@@ -952,6 +1552,10 @@ struct Mp4Track {
     stsc: Vec<(u32, u32, u32)>,
     chunk_offsets: Vec<u64>,
     sync_samples: Vec<u32>,
+    /// avcC record from the visual sample entry, when present.
+    avcc: Vec<u8>,
+    /// dfLa box body from the audio sample entry, when present.
+    dfla: Vec<u8>,
 }
 
 impl Mp4Track {
@@ -970,6 +1574,8 @@ impl Mp4Track {
             stsc: Vec::new(),
             chunk_offsets: Vec::new(),
             sync_samples: Vec::new(),
+            avcc: Vec::new(),
+            dfla: Vec::new(),
         }
     }
 
@@ -1141,17 +1747,6 @@ fn parse_mp4(data: Vec<u8>) -> DecodeResult<VideoDecoder> {
 
     let mut audio = None;
     if let Some(atrack) = tracks.iter().find(|t| &t.handler == b"soun") {
-        let (label, dec) = match &atrack.entry_type {
-            b"mp4a" => ("AAC".to_string(), false),
-            b".mp3" | b"mp3 " => ("MP3".to_string(), true),
-            b"alac" => ("Apple Lossless".to_string(), false),
-            b"Opus" => ("Opus".to_string(), false),
-            b"fLaC" => ("FLAC".to_string(), false),
-            b"sowt" | b"twos" | b"in24" | b"in32" | b"fl32" | b"fl64" => ("PCM".to_string(), false),
-            other => (format!("{} audio", fourcc_text(other)), false),
-        };
-        // Prefer the probe's resolved label/rate/channels
-        // (esds wins over sample-entry placeholders).
         let (label, sample_rate, channels) =
             match probe.as_ref().and_then(|info| info.first_audio_track()) {
                 Some(track) => (
@@ -1159,17 +1754,87 @@ fn parse_mp4(data: Vec<u8>) -> DecodeResult<VideoDecoder> {
                     track.audio.as_ref().map(|a| a.sample_rate).unwrap_or(0),
                     track.audio.as_ref().map(|a| a.channels).unwrap_or(0),
                 ),
-                None => (label, atrack.sample_rate, atrack.channels),
+                None => (
+                    match &atrack.entry_type {
+                        b"mp4a" => "AAC".to_string(),
+                        b".mp3" | b"mp3 " => "MP3".to_string(),
+                        b"alac" => "Apple Lossless".to_string(),
+                        b"Opus" => "Opus".to_string(),
+                        b"fLaC" => "FLAC".to_string(),
+                        b"sowt" | b"twos" | b"in24" | b"in32" | b"fl32"
+                        | b"fl64" => "PCM".to_string(),
+                        other => format!("{} audio", fourcc_text(other)),
+                    },
+                    atrack.sample_rate,
+                    atrack.channels,
+                ),
             };
-        // MP3-in-MP4: concatenate samples into an MP3 stream.
-        let payload = if dec {
-            let mut buf = Vec::new();
-            for r in atrack.sample_refs(data.len()) {
-                buf.extend_from_slice(&data[r.offset..r.offset + r.len]);
+        // Every codec the audio side already decodes is wired:
+        // AAC/ALAC through their whole-file decoders (which
+        // name their own synthesis gaps), MP3/FLAC/PCM by
+        // reassembling the sample payloads. `dec` is only
+        // claimed when the decoder actually opens (and, for
+        // AAC/ALAC, reports itself decodable).
+        let (source, dec) = match &atrack.entry_type {
+            b"mp4a" => {
+                let dec = crate::mp4::Mp4AacDecoder::new(data.clone())
+                    .map(|d| d.decodable())
+                    .unwrap_or(false);
+                (dec.then_some(AudioSource::Mp4Aac), dec)
             }
-            buf
-        } else {
-            Vec::new()
+            b"alac" => {
+                let dec = crate::alac::AlacDecoder::new(data.clone())
+                    .map(|d| d.decodable())
+                    .unwrap_or(false);
+                (dec.then_some(AudioSource::Mp4Alac), dec)
+            }
+            b".mp3" | b"mp3 " => match concat_samples(atrack, &data) {
+                Some(payload) if Mp3Index::new(payload.clone()).is_ok() => {
+                    (Some(AudioSource::Mp3(payload)), true)
+                }
+                _ => (None, false),
+            },
+            b"fLaC" => {
+                let native = concat_samples(atrack, &data)
+                    .and_then(|samples| flac_from_dfla(&atrack.dfla, &samples));
+                match native {
+                    Some(native)
+                        if crate::flac::FlacDecoder::new(native.clone()).is_ok() =>
+                    {
+                        (Some(AudioSource::Flac(native)), true)
+                    }
+                    _ => (None, false),
+                }
+            }
+            b"sowt" | b"twos" | b"in24" | b"in32" | b"fl32" | b"fl64" => {
+                let (tag, bits, big_endian): (u16, u16, bool) =
+                    match &atrack.entry_type {
+                        b"sowt" => (1, 16, false),
+                        b"twos" => (1, 16, true),
+                        b"in24" => (1, 24, true),
+                        b"in32" => (1, 32, true),
+                        b"fl32" => (3, 32, true),
+                        _ => (3, 64, true),
+                    };
+                match concat_samples(atrack, &data) {
+                    Some(mut payload)
+                        if channels > 0 && sample_rate > 0 =>
+                    {
+                        if big_endian {
+                            swap_endian(&mut payload, (bits / 8) as usize);
+                        }
+                        (
+                            Some(AudioSource::WaveFormat {
+                                format: wav_format(tag, channels, sample_rate, bits),
+                                data: payload,
+                            }),
+                            true,
+                        )
+                    }
+                    _ => (None, false),
+                }
+            }
+            _ => (None, false),
         };
         audio = Some(AudioTrack {
             info: VideoAudioInfo {
@@ -1178,10 +1843,7 @@ fn parse_mp4(data: Vec<u8>) -> DecodeResult<VideoDecoder> {
                 channels,
                 decodable: dec,
             },
-            wave_format: Vec::new(),
-            data: payload,
-            // Route through the MP3 branch of audio_decoder().
-            wave_tag: if dec { 0x0055 } else { 0 },
+            source,
         });
     }
 
@@ -1195,7 +1857,9 @@ fn parse_mp4(data: Vec<u8>) -> DecodeResult<VideoDecoder> {
         duration_secs: duration,
         frame_count: frames.len(),
         decodable,
-        unsupported_reason: if decodable {
+        unsupported_reason: if pix == PixFmt::H264Intra {
+            h264_partial_reason()
+        } else if decodable {
             None
         } else {
             unsupported_reason(&codec, &fourcc_s)
@@ -1205,6 +1869,7 @@ fn parse_mp4(data: Vec<u8>) -> DecodeResult<VideoDecoder> {
         mp4: probe,
     };
     Ok(VideoDecoder {
+        h264_avcc: (!vtrack.avcc.is_empty()).then(|| vtrack.avcc.clone()),
         data,
         info,
         frames,
@@ -1289,6 +1954,30 @@ fn parse_stbl(data: &[u8], start: usize, end: usize, track: &mut Mp4Track) {
                     // samplerate(4, 16.16)
                     track.channels = u16::from_be_bytes([data[body + 8], data[body + 9]]);
                     track.sample_rate = be32(&data[body + 24..body + 28]) >> 16;
+                }
+                // Codec configuration boxes inside the sample
+                // entry: avcC after the 78-byte visual entry,
+                // dfLa after the 28-byte (v0) or 44-byte (v1)
+                // audio entry. Entry size bounds the walk.
+                let entry_size = be32(&data[entry..entry + 4]) as usize;
+                let entry_end = (entry + entry_size).min(end);
+                if &track.handler == b"vide" && body + 78 <= entry_end {
+                    walk_boxes(data, body + 78, entry_end, &mut |typ, cs, ce| {
+                        if typ == b"avcC" && track.avcc.is_empty() {
+                            track.avcc = data[cs..ce].to_vec();
+                        }
+                    });
+                }
+                if &track.handler == b"soun" {
+                    for child_at in [body + 28, body + 44] {
+                        if child_at <= entry_end && track.dfla.is_empty() {
+                            walk_boxes(data, child_at, entry_end, &mut |typ, cs, ce| {
+                                if typ == b"dfLa" && track.dfla.is_empty() {
+                                    track.dfla = data[cs..ce].to_vec();
+                                }
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -1485,7 +2174,7 @@ mod tests {
     }
 
     #[test]
-    fn avi_h264_is_indexed_only_and_named() {
+    fn avi_h264_keyframes_claimed_inter_named() {
         let mut bytes = synthetic_avi();
         // Patch handler + compression fourcc to H264.
         for w in bytes.windows(4) {
@@ -1500,12 +2189,18 @@ mod tests {
         }
         assert_eq!(patched, 2);
         let dec = VideoDecoder::new(bytes).unwrap();
-        assert!(!dec.info().decodable);
+        // H.264 I frames decode; the synthetic payloads here
+        // are not real slices, so decoding errors honestly
+        // and the inter-frame limit is named up front.
+        assert!(dec.info().decodable);
         assert_eq!(dec.info().codec, "H.264");
-        match dec.decode_frame(0) {
-            Err(DecodeError::Unsupported(m)) => assert!(m.contains("H.264"), "{m}"),
-            other => panic!("expected Unsupported, got {other:?}"),
-        }
+        assert!(dec
+            .info()
+            .unsupported_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("P/B inter frames are indexed only"));
+        assert!(dec.decode_frame(0).is_err());
     }
 
     #[test]
@@ -1607,16 +2302,20 @@ mod tests {
         assert_eq!(info.codec, "H.264");
         assert_eq!((info.width, info.height), (64, 48));
         assert_eq!(info.frame_count, 5);
-        assert!(!info.decodable);
+        // I frames reconstruct; inter frames are named.
+        assert!(info.decodable);
         assert!(info
             .unsupported_reason
             .as_deref()
             .unwrap_or("")
-            .contains("H.264"));
-        assert!(matches!(
-            dec.decode_frame(0),
-            Err(DecodeError::Unsupported(_))
-        ));
+            .contains("P/B inter frames are indexed only"));
+        let img = dec.decode_frame(0).expect("first frame is an I picture");
+        assert_eq!((img.width, img.height), (64, 48));
+        // A later inter frame refuses by name, never fakes.
+        let inter = (1..info.frame_count)
+            .map(|i| dec.decode_frame(i))
+            .find(|r| matches!(r, Err(DecodeError::Unsupported(_))));
+        assert!(inter.is_some(), "expected an inter-frame refusal");
     }
 
     #[test]
@@ -1627,12 +2326,15 @@ mod tests {
         assert_eq!(info.codec, "H.264");
         assert_eq!((info.width, info.height), (1920, 1080));
         assert_eq!(info.frame_count, 240);
-        assert!(!info.decodable);
+        // Synthetic H.264 payloads: keyframe decode is
+        // claimed for the codec, inter limit named.
+        assert!(info.decodable);
         let audio = info.audio.as_ref().expect("AAC audio track");
         assert_eq!(audio.codec, "AAC LC");
         assert_eq!((audio.sample_rate, audio.channels), (44_100, 2));
-        assert!(!audio.decodable);
-        assert!(dec.audio_decoder().is_none());
+        // AAC-in-MP4 audio now decodes through Mp4AacDecoder.
+        assert!(audio.decodable);
+        assert!(dec.audio_decoder().is_some());
         let mp4 = info.mp4.as_ref().expect("mp4 probe");
         assert_eq!(mp4.tracks.len(), 4);
         assert_eq!(mp4.subtitle_tracks().count(), 1);
@@ -1669,6 +2371,127 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
+    #[test]
+    fn matroska_mjpeg_and_pcm_audio_decode_end_to_end() {
+        use crate::matroska::test_fixtures::*;
+        // A real JPEG frame lifted from the ffmpeg MJPEG MOV.
+        let mov =
+            VideoDecoder::new(include_bytes!("../tests/fixtures/tone-mjpeg.mov").to_vec())
+                .unwrap();
+        let f0 = mov.frames[0];
+        let jpeg = mov.data[f0.offset..f0.offset + f0.len].to_vec();
+        let (w, h) = (mov.info.width, mov.info.height);
+
+        let video_entry = track_entry(&[
+            uint_elem(0xD7, 1),
+            uint_elem(0x83, 1),
+            str_elem(0x86, "V_MJPEG"),
+            elem(
+                0xE0,
+                &concat(&[uint_elem(0xB0, w as u64), uint_elem(0xBA, h as u64)]),
+            ),
+        ]);
+        let audio_entry = track_entry(&[
+            uint_elem(0xD7, 2),
+            uint_elem(0x83, 2),
+            str_elem(0x86, "A_PCM/INT/LIT"),
+            elem(
+                0xE1,
+                &concat(&[
+                    f64_elem(0xB5, 8_000.0),
+                    uint_elem(0x9F, 1),
+                    uint_elem(0x6264, 16),
+                ]),
+            ),
+        ]);
+        // 800 samples of a 440 Hz-ish square-ish wave, s16 LE.
+        let mut pcm = Vec::new();
+        for i in 0..800i32 {
+            let v = if (i / 9) % 2 == 0 { 12_000i16 } else { -12_000 };
+            pcm.extend_from_slice(&v.to_le_bytes());
+        }
+        let file = mkv(&[
+            info_elem(1_000_000, Some(1_000.0)),
+            elem(0x1654_AE6B, &concat(&[video_entry, audio_entry])),
+            cluster(
+                0,
+                &[
+                    simple_block(1, 0, 0x80, &jpeg),
+                    simple_block(2, 0, 0x80, &pcm),
+                    simple_block(1, 500, 0x80, &jpeg),
+                ],
+            ),
+        ]);
+        let dec = VideoDecoder::new(file).unwrap();
+        assert_eq!(dec.info().container, "Matroska");
+        assert_eq!(dec.info().frame_count, 2);
+        assert!(dec.info().decodable);
+        let img = dec.decode_frame(0).unwrap();
+        assert_eq!((img.width, img.height), (w, h));
+        let audio = dec.info().audio.as_ref().unwrap();
+        assert!(audio.decodable, "{audio:?}");
+        let mut audio_dec = dec.audio_decoder().expect("PCM audio decoder");
+        assert_eq!(audio_dec.format().sample_rate, 8_000);
+        let mut out = Vec::new();
+        let n = audio_dec.read_frames(&mut out, 4096).unwrap();
+        assert_eq!(n, 800);
+        assert!(out.iter().any(|s| s.abs() > 0.3));
+    }
+
+    #[test]
+    fn matroska_aac_audio_decodes_via_synthesized_adts() {
+        use crate::matroska::test_fixtures::*;
+        // Raw AAC frames from the ffmpeg ADTS fixture; ASC for
+        // AAC-LC 44.1 kHz stereo is 0x1210.
+        let adts = include_bytes!("../tests/fixtures/aac-lc-stereo-ffmpeg.aac");
+        let index = crate::aac::AdtsIndex::parse(adts).unwrap();
+        let raw: Vec<&[u8]> = index
+            .frames()
+            .iter()
+            .map(|f| &adts[f.payload_range()])
+            .collect();
+        assert!(!raw.is_empty());
+        let audio_entry = track_entry(&[
+            uint_elem(0xD7, 1),
+            uint_elem(0x83, 2),
+            str_elem(0x86, "A_AAC"),
+            elem(0x63A2, &[0x12, 0x10]),
+            elem(
+                0xE1,
+                &concat(&[
+                    f64_elem(0xB5, 44_100.0),
+                    uint_elem(0x9F, 2),
+                ]),
+            ),
+        ]);
+        let mut blocks: Vec<Vec<u8>> = Vec::new();
+        for (i, frame) in raw.iter().enumerate() {
+            blocks.push(simple_block(1, (i * 23) as i16, 0x80, frame));
+        }
+        let file = mkv(&[
+            info_elem(1_000_000, None),
+            elem(0x1654_AE6B, &audio_entry),
+            cluster(0, &blocks),
+        ]);
+        let dec = VideoDecoder::new(file).unwrap();
+        let audio = dec.info().audio.as_ref().unwrap();
+        assert!(audio.decodable, "{audio:?}");
+        let mut audio_dec = dec.audio_decoder().expect("AAC audio decoder");
+        assert_eq!(audio_dec.format().channels, 2);
+        let mut out = Vec::new();
+        let mut total = 0usize;
+        loop {
+            let n = audio_dec.read_frames(&mut out, 8192).unwrap();
+            if n == 0 {
+                break;
+            }
+            total += n;
+            out.clear();
+        }
+        assert!(total >= 1024, "decoded {total} AAC frames");
+    }
+
     #[test]
     fn garbage_and_broken_matroska_are_honest_errors() {
         assert!(VideoDecoder::new(b"not a video file at all".to_vec()).is_err());
@@ -1682,7 +2505,7 @@ mod tests {
     }
 
     #[test]
-    fn matroska_probe_reports_tracks_without_claiming_decode() {
+    fn matroska_probe_indexes_frames_and_names_limits() {
         let dec = VideoDecoder::new(crate::matroska::test_fixtures::sample_mkv()).unwrap();
         let info = dec.info();
         assert_eq!(info.container, "Matroska");
@@ -1691,11 +2514,12 @@ mod tests {
         assert_eq!((info.width, info.height), (1920, 1080));
         assert!((info.fps - 23.976).abs() < 0.01, "{}", info.fps);
         assert_eq!(info.duration_secs, 5400.0);
-        assert_eq!(info.frame_count, 0);
-        assert!(!info.decodable);
+        // The sample's single video block is now indexed.
+        assert_eq!(info.frame_count, 1);
+        assert!(info.decodable);
         let reason = info.unsupported_reason.as_deref().unwrap();
         assert!(
-            reason.contains("video decoding is not implemented yet"),
+            reason.contains("P/B inter frames are indexed only"),
             "{reason}"
         );
         let audio = info.audio.as_ref().expect("AAC audio track");
@@ -1708,8 +2532,8 @@ mod tests {
         assert_eq!(mkv.tracks.len(), 5);
         assert_eq!(mkv.subtitle_tracks().count(), 2);
         assert_eq!(mkv.chapters.len(), 2);
-        // No frames are indexed, so frame access is an honest
-        // error, not a placeholder image.
+        // The indexed payload is not a real slice, so frame
+        // access is an honest error, not a placeholder image.
         assert!(dec.decode_frame(0).is_err());
         assert!(looks_like_video_container(
             &crate::matroska::test_fixtures::sample_mkv()[..16]

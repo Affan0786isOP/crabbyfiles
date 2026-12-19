@@ -394,6 +394,13 @@ impl AppManifest {
         let mut components = BTreeSet::new();
         components.insert("core".to_string());
         let mut header: Option<Vec<String>> = None;
+        let mut seen_ids = BTreeSet::new();
+        let mut seen_binaries = BTreeSet::new();
+        // Bounded like every other catalog load: the embedded
+        // catalog is ~40 rows; an unbounded TSV is not a catalog.
+        if tsv.len() > 262_144 {
+            return Err("suite catalog exceeds 262144 bytes".into());
+        }
         for line in tsv.lines() {
             let line = line.trim_end();
             if line.is_empty() || line.starts_with('#') {
@@ -401,8 +408,21 @@ impl AppManifest {
             }
             let cols: Vec<&str> = line.split('\t').collect();
             if header.is_none() {
+                // The header must name every column the manifest
+                // reads, exactly once: a renamed/duplicated
+                // column would silently blank a field per row.
+                for required in ["id", "binary", "display", "group", "nodisplay", "comment"] {
+                    if cols.iter().filter(|c| **c == required).count() != 1 {
+                        return Err(format!(
+                            "suite catalog header must contain {required:?} exactly once"
+                        ));
+                    }
+                }
                 header = Some(cols.iter().map(|c| c.to_string()).collect());
                 continue;
+            }
+            if cols.len() > header.as_ref().map_or(0, |h| h.len()) {
+                return Err(format!("catalog row has extra columns: {line:?}"));
             }
             let get = |name: &str| -> &str {
                 header
@@ -416,6 +436,41 @@ impl AppManifest {
                 (get("id"), get("binary"), get("display"), get("group"));
             if id.is_empty() || binary.is_empty() {
                 return Err(format!("catalog row missing id/binary: {line:?}"));
+            }
+            // Id/binary become component names and payload paths
+            // under the install root (parity with install.sh and
+            // stage-suite.sh): plain slugs only, no duplicates,
+            // and the closed nodisplay vocabulary. Display names
+            // become shortcut file names, so control/path
+            // characters refuse here too.
+            let slug = |v: &str| {
+                !v.is_empty()
+                    && v.len() <= 64
+                    && v.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                    && v.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            };
+            if !slug(id) || !slug(binary) {
+                return Err(format!(
+                    "catalog row has unsafe id/binary {id:?}/{binary:?}"
+                ));
+            }
+            if !seen_ids.insert(id.to_string()) {
+                return Err(format!("catalog has duplicate id {id:?}"));
+            }
+            if !seen_binaries.insert(binary.to_string()) {
+                return Err(format!("catalog has duplicate binary {binary:?}"));
+            }
+            if !matches!(get("nodisplay"), "true" | "false") {
+                return Err(format!(
+                    "catalog row {id}: bad nodisplay {:?}",
+                    get("nodisplay")
+                ));
+            }
+            if display.is_empty()
+                || display.chars().any(|c| c.is_control() || c == '/' || c == '\\')
+            {
+                return Err(format!("catalog row {id}: unsafe display name"));
             }
             let component = match group {
                 "core" => "core".to_string(),
@@ -2419,6 +2474,40 @@ mod tests {
             let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
             assert!(SilentOptions::parse(&args).is_err(), "{args:?}");
         }
+    }
+
+    #[test]
+    fn hostile_catalog_rows_refuse() {
+        let header = "id\tbinary\tdisplay\tgroup\tnodisplay\tcomment\n";
+        let row = |id: &str, binary: &str, group: &str| {
+            format!("{header}{id}\t{binary}\tX\t{group}\tfalse\tc\n")
+        };
+        for tsv in [
+            row("evil", "../../evil", "apps"),
+            row("../evil", "crabby-evil", "apps"),
+            row("ok", "crabby-ok", "root"),
+            format!(
+                "{header}dup\tcrabby-a\tX\tapps\tfalse\tc\ndup\tcrabby-b\tY\tapps\tfalse\tc\n"
+            ),
+            format!(
+                "{header}a\tcrabby-x\tX\tapps\tfalse\tc\nb\tcrabby-x\tY\tapps\tfalse\tc\n"
+            ),
+            // Renamed header column blanks a field silently.
+            "id\tbinary\tdisplay\tgroup\tnodisplay\tnote\nok\tcrabby-ok\tX\tapps\tfalse\tc\n"
+                .to_string(),
+            // Bad nodisplay vocabulary.
+            format!("{header}ok\tcrabby-ok\tX\tapps\tyes\tc\n"),
+        ] {
+            assert!(
+                AppManifest::from_catalog_tsv(&tsv, TargetOs::Linux).is_err(),
+                "{tsv:?}"
+            );
+        }
+        assert!(AppManifest::from_catalog_tsv(
+            &row("ok", "crabby-ok", "apps"),
+            TargetOs::Linux
+        )
+        .is_ok());
     }
 
     #[test]

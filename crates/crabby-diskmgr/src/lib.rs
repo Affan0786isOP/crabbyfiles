@@ -19,9 +19,11 @@
 //! but execution is disabled by default and currently returns
 //! `NotImplemented` even after a correct typed confirmation. That is
 //! deliberate: this tool must never be one misclick away from wiping
-//! a disk. Mount/unmount are the only mutating actions that can run,
-//! they refuse system mounts, and they go through `udisksctl` so
-//! polkit, not this process, decides whether the user may do it.
+//! a disk. Mount/unmount, filesystem check (UDisks2 `Check`, never
+//! `Repair`) and label change (UDisks2 `SetLabel`) are the actions
+//! that can run; they refuse system mounts where relevant and go
+//! through udisks2 so polkit, not this process, decides whether
+//! the user may do it.
 
 use std::collections::HashMap;
 
@@ -1435,19 +1437,40 @@ pub fn actions_for_partition(disk: &Disk, part: &Partition) -> Vec<ActionDescrip
         kind: ActionKind::CheckFilesystem,
         target_id: part.name.clone(),
         risk: Risk::Caution,
-        permission: Permission::NotImplemented(
-            "filesystem check (fsck) integration is not implemented yet".into(),
-        ),
+        permission: if part.is_mounted() {
+            Permission::Denied(format!(
+                "{} is mounted; unmount it before a filesystem check",
+                part.name
+            ))
+        } else {
+            Permission::RequiresConfirmation
+        },
         requires_typed_confirmation: false,
-        explanation: "Read-only filesystem consistency check.".into(),
+        explanation: format!(
+            "Read-only filesystem consistency check of {} via UDisks2 Check (polkit decides). Repair is never run automatically.",
+            part.device_path()
+        ),
     });
     out.push(ActionDescriptor {
         kind: ActionKind::ChangeLabel,
         target_id: part.name.clone(),
         risk: Risk::Caution,
-        permission: Permission::NotImplemented("label editing is not implemented yet".into()),
+        permission: if disk.read_only || part.read_only {
+            Permission::Denied(format!("{} is read-only", part.name))
+        } else if part.has_system_mount() {
+            Permission::Denied(format!(
+                "{} holds a system mount ({}); its label is not renamed from here",
+                part.name,
+                part.mount_points.join(", ")
+            ))
+        } else {
+            Permission::RequiresConfirmation
+        },
         requires_typed_confirmation: false,
-        explanation: "Rename the filesystem label.".into(),
+        explanation: format!(
+            "Rename the filesystem label of {} via UDisks2 SetLabel (polkit decides).",
+            part.device_path()
+        ),
     });
     let blocked = if part.has_system_mount() {
         Some(format!(
@@ -1552,6 +1575,9 @@ pub struct ActionRequest {
     pub dry_run: bool,
     /// Who is asking: "gui", "cli", or an agent identifier.
     pub actor: String,
+    /// Proposed label for ChangeLabel; validated at plan time
+    /// against the filesystem's real limits.
+    pub new_label: Option<String>,
 }
 
 impl ActionRequest {
@@ -1563,6 +1589,7 @@ impl ActionRequest {
             confirmed: false,
             dry_run: false,
             actor: actor.to_string(),
+            new_label: None,
         }
     }
 }
@@ -1602,7 +1629,145 @@ pub struct ActionPlan {
     pub descriptor: ActionDescriptor,
     pub argv: Vec<String>,
     pub summary: String,
+    pub transport: PlanTransport,
 }
+/// How a planned action actually runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlanTransport {
+    /// External command argv (udisksctl mount/unmount).
+    Argv,
+    /// UDisks2 `Filesystem.SetLabel` on the system bus (polkit
+    /// decides), with the exact object path and label.
+    UdisksSetLabel { object_path: String, label: String },
+    /// UDisks2 `Filesystem.Check` (read-only consistency check;
+    /// polkit decides). Never Repair: fixing is a separate,
+    /// explicitly destructive-adjacent decision.
+    UdisksCheck { object_path: String },
+}
+
+/// UDisks2 block-device object path for a kernel device name:
+/// `/org/freedesktop/UDisks2/block_devices/<escaped>` where
+/// every non-alphanumeric byte is `_XX` hex (dm-0 -> dm_2d0).
+/// Refuses names that could escape the block_devices subtree.
+pub fn udisks_block_object_path(device_name: &str) -> Option<String> {
+    if device_name.is_empty()
+        || device_name.len() > 128
+        || !device_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        || device_name.starts_with('.')
+        || device_name.contains("..")
+    {
+        return None;
+    }
+    let mut out = String::from("/org/freedesktop/UDisks2/block_devices/");
+    for b in device_name.bytes() {
+        if b.is_ascii_alphanumeric() {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("_{b:02x}"));
+        }
+    }
+    Some(out)
+}
+
+/// Validate a proposed filesystem label against the target
+/// filesystem's real limits. Returns the trimmed label.
+pub fn validate_label(filesystem: Option<&str>, label: &str) -> Result<String, String> {
+    let label = label.trim();
+    if label.is_empty() {
+        return Err("label must not be empty".into());
+    }
+    if label.chars().any(|c| c.is_control() || c == '/' || c == '\\') {
+        return Err("label contains control or path characters".into());
+    }
+    let max_bytes = match filesystem.map(|f| f.to_ascii_lowercase()).as_deref() {
+        Some("vfat" | "fat" | "fat32" | "exfat") => 11,
+        Some("ext2" | "ext3" | "ext4") => 16,
+        Some("xfs") => 12,
+        Some("ntfs") => 32,
+        Some("btrfs") => 256,
+        _ => 64,
+    };
+    if label.len() > max_bytes {
+        return Err(format!(
+            "label is {} bytes; {} allows at most {max_bytes}",
+            label.len(),
+            filesystem.unwrap_or("this filesystem")
+        ));
+    }
+    Ok(label.to_string())
+}
+
+#[cfg(unix)]
+fn run_udisks_filesystem_call(
+    object_path: &str,
+    method: &str,
+    label: Option<&str>,
+) -> Result<String, ActionError> {
+    use platform::dbus::Value as V;
+    use std::time::Duration;
+    let addresses = match std::env::var("DBUS_SYSTEM_BUS_ADDRESS") {
+        Ok(addr) if !addr.is_empty() => platform::dbus_client::parse_bus_addresses(&addr)
+            .map_err(|e| ActionError::ExecutionFailed(format!("bad system bus address: {e}")))?,
+        _ => vec![platform::dbus_client::BusAddress::UnixPath(
+            "/run/dbus/system_bus_socket".into(),
+        )],
+    };
+    let mut conn = platform::dbus_client::Connection::connect_any(&addresses).map_err(|e| {
+        ActionError::ExecutionFailed(format!(
+            "no system bus for UDisks2 ({e}); is dbus/udisks2 installed?"
+        ))
+    })?;
+    let options = V::dict("s", "v", Vec::new());
+    let args: Vec<V> = match label {
+        Some(label) => vec![V::String(label.to_string()), options],
+        None => vec![options],
+    };
+    // Check can take minutes on large filesystems; SetLabel is
+    // quick but may wait on polkit auth.
+    let timeout = if method == "Check" {
+        Duration::from_secs(1800)
+    } else {
+        Duration::from_secs(120)
+    };
+    let reply = conn
+        .call_timeout(
+            Some("org.freedesktop.UDisks2"),
+            object_path,
+            Some("org.freedesktop.UDisks2.Filesystem"),
+            method,
+            &args,
+            timeout,
+        )
+        .map_err(|e| ActionError::ExecutionFailed(format!("UDisks2 {method} failed: {e}")))?;
+    Ok(match (method, reply.first()) {
+        ("Check", Some(V::Bool(true))) => {
+            "Filesystem check passed (UDisks2 Check: consistent)".into()
+        }
+        ("Check", Some(V::Bool(false))) => {
+            return Err(ActionError::ExecutionFailed(
+                "filesystem check reported inconsistencies (UDisks2 Check returned false); \
+                 repair is not run automatically"
+                    .into(),
+            ))
+        }
+        ("SetLabel", _) => format!("Label set to {:?} via UDisks2", label.unwrap_or_default()),
+        _ => format!("UDisks2 {method} succeeded"),
+    })
+}
+
+#[cfg(not(unix))]
+fn run_udisks_filesystem_call(
+    _object_path: &str,
+    method: &str,
+    _label: Option<&str>,
+) -> Result<String, ActionError> {
+    Err(ActionError::NotImplemented(format!(
+        "UDisks2 {method} is Linux-only in this build"
+    )))
+}
+
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AuditEntry {
@@ -1807,6 +1972,7 @@ impl DiskManager {
                 },
                 argv: Vec::new(),
                 summary: "Refresh disk snapshot".into(),
+                transport: PlanTransport::Argv,
             });
         }
         let descriptor = self
@@ -1845,29 +2011,71 @@ impl DiskManager {
         }
 
         let device = self.device_path_for(&req.target_id);
-        let argv = match req.kind {
-            ActionKind::Mount => vec![
-                "udisksctl".into(),
-                "mount".into(),
-                "-b".into(),
-                device.clone(),
-            ],
-            ActionKind::Unmount => vec![
-                "udisksctl".into(),
-                "unmount".into(),
-                "-b".into(),
-                device.clone(),
-            ],
-            _ => Vec::new(),
+        let device_name = device.rsplit('/').next().unwrap_or_default().to_string();
+        let (argv, transport, summary) = match req.kind {
+            ActionKind::Mount | ActionKind::Unmount => {
+                let argv = vec![
+                    "udisksctl".into(),
+                    if req.kind == ActionKind::Mount {
+                        "mount".into()
+                    } else {
+                        "unmount".into()
+                    },
+                    "-b".into(),
+                    device.clone(),
+                ];
+                let summary = argv.join(" ");
+                (argv, PlanTransport::Argv, summary)
+            }
+            ActionKind::CheckFilesystem => {
+                let object_path = udisks_block_object_path(&device_name).ok_or_else(|| {
+                    ActionError::Denied(format!("implausible device name {device_name:?}"))
+                })?;
+                let summary = format!(
+                    "UDisks2 Filesystem.Check on {object_path} ({device}, read-only)"
+                );
+                (
+                    Vec::new(),
+                    PlanTransport::UdisksCheck { object_path },
+                    summary,
+                )
+            }
+            ActionKind::ChangeLabel => {
+                let filesystem = self
+                    .get_partition(&req.target_id)
+                    .and_then(|(_, p)| p.filesystem.clone())
+                    .or_else(|| {
+                        self.get_disk(&req.target_id)
+                            .and_then(|d| d.filesystem.clone())
+                    });
+                let raw = req.new_label.as_deref().ok_or_else(|| {
+                    ActionError::Denied("change_label needs a new_label".into())
+                })?;
+                let label = validate_label(filesystem.as_deref(), raw)
+                    .map_err(ActionError::Denied)?;
+                let object_path = udisks_block_object_path(&device_name).ok_or_else(|| {
+                    ActionError::Denied(format!("implausible device name {device_name:?}"))
+                })?;
+                let summary = format!(
+                    "UDisks2 Filesystem.SetLabel({label:?}) on {object_path} ({device})"
+                );
+                (
+                    Vec::new(),
+                    PlanTransport::UdisksSetLabel { object_path, label },
+                    summary,
+                )
+            }
+            _ => (
+                Vec::new(),
+                PlanTransport::Argv,
+                format!("{} {}", req.kind.label(), req.target_id),
+            ),
         };
         Ok(ActionPlan {
-            summary: if argv.is_empty() {
-                format!("{} {}", req.kind.label(), req.target_id)
-            } else {
-                argv.join(" ")
-            },
+            summary,
             descriptor,
             argv,
+            transport,
         })
     }
 
@@ -1884,10 +2092,11 @@ impl DiskManager {
         format!("/dev/{id}")
     }
 
-    /// Execute a request. Only mount/unmount can actually run (via
-    /// udisksctl + polkit); everything else is refused by `plan`
-    /// before this point, and destructive actions additionally hit
-    /// the `DESTRUCTIVE_ACTIONS_ENABLED` gate.
+    /// Execute a request. Mount/unmount (udisksctl), filesystem
+    /// check and label change (UDisks2 D-Bus) can run, all
+    /// polkit-gated; everything else is refused by `plan` before
+    /// this point, and destructive actions additionally hit the
+    /// `DESTRUCTIVE_ACTIONS_ENABLED` gate.
     pub fn execute(&mut self, req: &ActionRequest) -> Result<String, ActionError> {
         if req.kind.is_destructive() && !DESTRUCTIVE_ACTIONS_ENABLED {
             // Still run the full gate (permissions + typed
@@ -1919,21 +2128,30 @@ impl DiskManager {
             self.refresh();
             return Ok("Disk snapshot refreshed".into());
         }
-        if plan.argv.is_empty() {
-            let err = ActionError::NotImplemented(format!(
-                "{} has no executable implementation yet",
-                req.kind.label()
-            ));
-            self.audit.record(
-                &req.actor,
-                req.kind.id(),
-                &req.target_id,
-                "refused",
-                &err.to_string(),
-            );
-            return Err(err);
-        }
-        match run_argv(&plan.argv) {
+        let result = match &plan.transport {
+            PlanTransport::UdisksSetLabel { object_path, label } => {
+                run_udisks_filesystem_call(object_path, "SetLabel", Some(label))
+            }
+            PlanTransport::UdisksCheck { object_path } => {
+                run_udisks_filesystem_call(object_path, "Check", None)
+            }
+            PlanTransport::Argv if plan.argv.is_empty() => {
+                let err = ActionError::NotImplemented(format!(
+                    "{} has no executable implementation yet",
+                    req.kind.label()
+                ));
+                self.audit.record(
+                    &req.actor,
+                    req.kind.id(),
+                    &req.target_id,
+                    "refused",
+                    &err.to_string(),
+                );
+                return Err(err);
+            }
+            PlanTransport::Argv => run_argv(&plan.argv),
+        };
+        match result {
             Ok(out) => {
                 self.audit
                     .record(&req.actor, req.kind.id(), &req.target_id, "executed", &out);
@@ -3167,6 +3385,50 @@ mod tests {
         assert!(mgr.audit.to_json().contains("\"outcome\":\"refused\""));
     }
 
+#[test]
+    fn check_and_label_plans_via_udisks2() {
+        let mut mgr = DiskManager::with_snapshot(fixture());
+        // Mounted partition: check denied; unmounted: UDisks2 plan.
+        let mut req = ActionRequest::new(ActionKind::CheckFilesystem, "sdb1", "test");
+        req.confirmed = true;
+        assert!(matches!(mgr.plan(&req), Err(ActionError::Denied(_))));
+        let mut req = ActionRequest::new(ActionKind::CheckFilesystem, "nvme0n1p3", "test");
+        req.confirmed = true;
+        req.dry_run = true;
+        let plan = mgr.plan(&req).unwrap();
+        assert_eq!(
+            plan.transport,
+            PlanTransport::UdisksCheck {
+                object_path: "/org/freedesktop/UDisks2/block_devices/nvme0n1p3".into()
+            }
+        );
+        assert!(mgr.execute(&req).unwrap().contains("Dry run"));
+        // Label: needs new_label, validated per filesystem.
+        let mut req = ActionRequest::new(ActionKind::ChangeLabel, "nvme0n1p3", "test");
+        req.confirmed = true;
+        assert!(matches!(mgr.plan(&req), Err(ActionError::Denied(_))));
+        req.new_label = Some("  DATA  ".into());
+        let plan = mgr.plan(&req).unwrap();
+        assert!(matches!(
+            plan.transport,
+            PlanTransport::UdisksSetLabel { ref label, .. } if label == "DATA"
+        ));
+        req.new_label = Some("bad/label".into());
+        assert!(matches!(mgr.plan(&req), Err(ActionError::Denied(_))));
+        // Object-path escaping + hostile names.
+        assert_eq!(
+            udisks_block_object_path("dm-0").unwrap(),
+            "/org/freedesktop/UDisks2/block_devices/dm_2d0"
+        );
+        assert!(udisks_block_object_path("../etc").is_none());
+        assert!(udisks_block_object_path("sda1;rm").is_none());
+        // Per-filesystem label caps.
+        assert!(validate_label(Some("vfat"), "TOOLONG LABEL!").is_err());
+        assert!(validate_label(Some("ext4"), "0123456789abcdef").is_ok());
+        assert!(validate_label(Some("ext4"), "0123456789abcdefg").is_err());
+        assert!(validate_label(None, "").is_err());
+    }
+
     #[test]
     fn mount_unmount_plans_and_system_refusal() {
         let mut mgr = DiskManager::with_snapshot(fixture());
@@ -3360,4 +3622,6 @@ mod chunk3_defect_tests {
         assert_eq!(snap.total_capacity_bytes(), u64::MAX);
         assert!(snap.freshness_label(105, 30).contains("5s"));
     }
+
+
 }

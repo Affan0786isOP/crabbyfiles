@@ -1,9 +1,10 @@
-//! Sidecar lyrics: LRC (synced) and plain-text `.lrc`/`.txt`
-//! next to the audio file, same stem. Parsing is capped and
-//! tolerant: malformed timestamps degrade that line to plain
-//! text instead of failing the sheet. Embedded lyrics tags
-//! (ID3 USLT / Vorbis LYRICS) are not read yet — stated limit,
-//! sidecar only.
+//! Lyrics: sidecar LRC (synced) and plain-text `.lrc`/`.txt`
+//! next to the audio file, same stem, plus embedded tags
+//! (ID3 SYLT/USLT, FLAC/Ogg Vorbis-comment LYRICS, MP4 ©lyr)
+//! via [`load_embedded`]; [`load_for_track`] prefers the
+//! sidecar. Parsing is capped and tolerant: malformed
+//! timestamps degrade that line to plain text instead of
+//! failing the sheet.
 
 use std::path::{Path, PathBuf};
 
@@ -209,6 +210,294 @@ pub fn load_sidecar(track_path: &Path) -> Option<Lyrics> {
     None
 }
 
+
+/// Head window for embedded-tag reads (same as track probe).
+const MAX_EMBEDDED_HEAD_BYTES: usize = 4 * 1024 * 1024;
+/// Embedded lyric text cap before parsing.
+const MAX_EMBEDDED_LYRICS_CHARS: usize = 256 * 1024;
+
+/// Load lyrics for a track: sidecar `.lrc`/`.txt` first
+/// (the user's own file wins), then embedded tags.
+pub fn load_for_track(track_path: &Path) -> Option<Lyrics> {
+    load_sidecar(track_path).or_else(|| load_embedded(track_path))
+}
+
+/// Embedded lyrics from the file's own tags: ID3v2 `SYLT`
+/// (synced, millisecond timestamps) / `USLT`, FLAC and Ogg
+/// Vorbis-comment `LYRICS` (LRC text parsed as synced when
+/// it carries stamps), MP4/M4A `©lyr`. Missing/unreadable/
+/// over-cap tags return `None`, like the sidecar path.
+pub fn load_embedded(track_path: &Path) -> Option<Lyrics> {
+    // MP4 moov may sit past the head window; the seek-walking
+    // probe already extracts ©lyr.
+    if crate::track::is_isobmff_path(track_path) {
+        if let Ok(info) = crate::mp4::probe_mp4_path(track_path) {
+            if let Some(text) = info.metadata.lyrics {
+                let lyrics = parse_lrc(&cap_chars(&text, MAX_EMBEDDED_LYRICS_CHARS));
+                if !lyrics.lines.is_empty() {
+                    return Some(lyrics);
+                }
+            }
+        }
+    }
+    let head = read_head(track_path)?;
+    embedded_from_bytes(&head)
+}
+
+fn read_head(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut f = crate::bounded::open_regular_file(path).ok()?;
+    let mut buf = vec![0u8; MAX_EMBEDDED_HEAD_BYTES];
+    let mut filled = 0;
+    while filled < buf.len() {
+        match f.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(_) => return None,
+        }
+    }
+    buf.truncate(filled);
+    Some(buf)
+}
+
+/// Embedded lyrics from leading file bytes (magic-dispatched).
+pub fn embedded_from_bytes(head: &[u8]) -> Option<Lyrics> {
+    if head.starts_with(b"ID3") {
+        return id3_lyrics(head);
+    }
+    if head.starts_with(b"fLaC") {
+        return flac_lyrics(head);
+    }
+    if head.starts_with(b"OggS") {
+        let info = crate::ogg::probe_ogg_head(head)?;
+        for key in ["LYRICS", "UNSYNCEDLYRICS", "UNSYNCED LYRICS"] {
+            if let Some(text) = info.tag(key) {
+                let lyrics = parse_lrc(text);
+                if !lyrics.lines.is_empty() {
+                    return Some(lyrics);
+                }
+            }
+        }
+        return None;
+    }
+    if crate::mp4::looks_like_isobmff(head) {
+        let info = crate::mp4::parse_mp4(head).ok()?;
+        let text = info.metadata.lyrics?;
+        let lyrics = parse_lrc(&cap_chars(&text, MAX_EMBEDDED_LYRICS_CHARS));
+        if !lyrics.lines.is_empty() {
+            return Some(lyrics);
+        }
+    }
+    None
+}
+
+/// ID3 text decode: 0 Latin-1, 1 UTF-16 with BOM, 2 UTF-16BE,
+/// 3 UTF-8. Lossy, capped.
+fn id3_text(encoding: u8, bytes: &[u8]) -> String {
+    let text = match encoding {
+        1 | 2 => {
+            let (be, body) = if bytes.starts_with(&[0xFF, 0xFE]) {
+                (false, &bytes[2..])
+            } else if bytes.starts_with(&[0xFE, 0xFF]) {
+                (true, &bytes[2..])
+            } else {
+                (encoding == 2, bytes)
+            };
+            let units: Vec<u16> = body
+                .chunks_exact(2)
+                .map(|c| {
+                    if be {
+                        u16::from_be_bytes([c[0], c[1]])
+                    } else {
+                        u16::from_le_bytes([c[0], c[1]])
+                    }
+                })
+                .collect();
+            String::from_utf16_lossy(&units)
+        }
+        3 => String::from_utf8_lossy(bytes).into_owned(),
+        _ => bytes.iter().map(|&b| b as char).collect(),
+    };
+    cap_chars(text.trim_end_matches('\0'), MAX_EMBEDDED_LYRICS_CHARS)
+}
+
+/// Skip an ID3 terminated description; returns the offset of
+/// the text after it.
+fn id3_skip_description(encoding: u8, body: &[u8], start: usize) -> Option<usize> {
+    let rest = body.get(start..)?;
+    if encoding == 1 || encoding == 2 {
+        // Double-NUL terminator, aligned to the description.
+        let mut i = 0;
+        while i + 1 < rest.len() {
+            if rest[i] == 0 && rest[i + 1] == 0 {
+                return Some(start + i + 2);
+            }
+            i += 2;
+        }
+        None
+    } else {
+        rest.iter()
+            .position(|b| *b == 0)
+            .map(|i| start + i + 1)
+    }
+}
+
+fn id3_lyrics(head: &[u8]) -> Option<Lyrics> {
+    if head.len() < 10 {
+        return None;
+    }
+    let version = head[3];
+    let tag_size = ((head[6] as usize & 0x7f) << 21)
+        | ((head[7] as usize & 0x7f) << 14)
+        | ((head[8] as usize & 0x7f) << 7)
+        | (head[9] as usize & 0x7f);
+    let tag = head.get(10..(10 + tag_size).min(head.len()))?;
+    let mut unsynced: Option<Lyrics> = None;
+    let mut at = 0usize;
+    while at + 10 <= tag.len() {
+        let id = &tag[at..at + 4];
+        if id[0] == 0 {
+            break;
+        }
+        let size = if version >= 4 {
+            ((tag[at + 4] as usize & 0x7f) << 21)
+                | ((tag[at + 5] as usize & 0x7f) << 14)
+                | ((tag[at + 6] as usize & 0x7f) << 7)
+                | (tag[at + 7] as usize & 0x7f)
+        } else {
+            u32::from_be_bytes(tag[at + 4..at + 8].try_into().ok()?) as usize
+        };
+        let Some(body) = tag.get(at + 10..at + 10 + size) else {
+            break;
+        };
+        if id == b"SYLT" && body.len() > 6 {
+            // encoding, language(3), timestamp format,
+            // content type, description, then
+            // (text, u32 timestamp) entries.
+            let encoding = body[0];
+            let timestamp_format = body[4];
+            if let Some(mut pos) = id3_skip_description(encoding, body, 6) {
+                let mut lines = Vec::new();
+                while pos < body.len() && lines.len() < MAX_LYRIC_LINES {
+                    let Some(text_end) = id3_skip_description(encoding, body, pos)
+                    else {
+                        break;
+                    };
+                    // text_end is just past the terminator.
+                    let term = if encoding == 1 || encoding == 2 {
+                        2
+                    } else {
+                        1
+                    };
+                    let text = id3_text(
+                        encoding,
+                        &body[pos..text_end.saturating_sub(term)],
+                    );
+                    let Some(ts) = body
+                        .get(text_end..text_end + 4)
+                        .map(|b| u32::from_be_bytes(b.try_into().unwrap()))
+                    else {
+                        break;
+                    };
+                    pos = text_end + 4;
+                    if !text.trim().is_empty() {
+                        lines.push(LyricLine {
+                            // Format 2 = milliseconds. Format 1
+                            // (MPEG frames) has no exact rate
+                            // here, so those lines stay unsynced
+                            // in order rather than guessed.
+                            at_secs: (timestamp_format == 2)
+                                .then(|| ts as f64 / 1000.0),
+                            text: cap_chars(text.trim(), MAX_LYRIC_TEXT_CHARS),
+                        });
+                    }
+                }
+                if !lines.is_empty() {
+                    if timestamp_format == 2 {
+                        lines.sort_by(|a, b| {
+                            a.at_secs
+                                .unwrap_or(f64::INFINITY)
+                                .total_cmp(&b.at_secs.unwrap_or(f64::INFINITY))
+                        });
+                    }
+                    return Some(Lyrics {
+                        lines,
+                        ..Lyrics::default()
+                    });
+                }
+            }
+        }
+        if id == b"USLT" && body.len() > 4 && unsynced.is_none() {
+            let encoding = body[0];
+            if let Some(start) = id3_skip_description(encoding, body, 4) {
+                let text = id3_text(encoding, &body[start..]);
+                let lyrics = parse_lrc(&text);
+                if !lyrics.lines.is_empty() {
+                    unsynced = Some(lyrics);
+                }
+            }
+        }
+        at += 10 + size;
+    }
+    unsynced
+}
+
+fn flac_lyrics(head: &[u8]) -> Option<Lyrics> {
+    let mut at = 4usize;
+    while at + 4 <= head.len() {
+        let last = head[at] & 0x80 != 0;
+        let block_type = head[at] & 0x7f;
+        let len = ((head[at + 1] as usize) << 16)
+            | ((head[at + 2] as usize) << 8)
+            | head[at + 3] as usize;
+        let body = head.get(at + 4..at + 4 + len)?;
+        if block_type == 4 {
+            // Vorbis comment: vendor, count, KEY=value entries.
+            let mut pos = 0usize;
+            fn take<'a>(body: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+                let len =
+                    u32::from_le_bytes(body.get(*pos..*pos + 4)?.try_into().ok()?)
+                        as usize;
+                *pos += 4;
+                let out = body.get(*pos..*pos + len)?;
+                *pos += len;
+                Some(out)
+            }
+            take(body, &mut pos)?;
+            let count =
+                u32::from_le_bytes(body.get(pos..pos + 4)?.try_into().ok()?) as usize;
+            pos += 4;
+            if count > 4096 {
+                return None;
+            }
+            for _ in 0..count {
+                let entry = take(body, &mut pos)?;
+                let entry = String::from_utf8_lossy(entry);
+                if let Some((key, value)) = entry.split_once('=') {
+                    if matches!(
+                        key.to_ascii_uppercase().as_str(),
+                        "LYRICS" | "UNSYNCEDLYRICS" | "UNSYNCED LYRICS"
+                    ) {
+                        let lyrics = parse_lrc(&cap_chars(
+                            value,
+                            MAX_EMBEDDED_LYRICS_CHARS,
+                        ));
+                        if !lyrics.lines.is_empty() {
+                            return Some(lyrics);
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+        if last {
+            break;
+        }
+        at += 4 + len;
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,6 +519,99 @@ mod tests {
         assert_eq!(l.lines[1].text, "two");
         assert_eq!(l.active_index(100.0), None);
     }
+
+    fn id3_with_frames(frames: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+        let mut tag = Vec::new();
+        for (id, body) in frames {
+            tag.extend_from_slice(*id);
+            tag.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            tag.extend_from_slice(&[0, 0]);
+            tag.extend_from_slice(body);
+        }
+        let mut out = b"ID3\x03\x00\x00".to_vec();
+        let size = tag.len();
+        out.extend_from_slice(&[
+            ((size >> 21) & 0x7f) as u8,
+            ((size >> 14) & 0x7f) as u8,
+            ((size >> 7) & 0x7f) as u8,
+            (size & 0x7f) as u8,
+        ]);
+        out.extend_from_slice(&tag);
+        out
+    }
+
+    #[test]
+    fn embedded_id3_uslt_and_sylt() {
+        // USLT UTF-8 with LRC stamps inside.
+        let mut uslt = vec![3u8];
+        uslt.extend_from_slice(b"eng\0");
+        uslt.extend_from_slice(b"[00:01.00]first\n[00:02.50]second");
+        let head = id3_with_frames(&[(b"USLT", &uslt)]);
+        let lyrics = embedded_from_bytes(&head).unwrap();
+        assert!(lyrics.is_synced());
+        assert_eq!(lyrics.lines[0].text, "first");
+        assert_eq!(lyrics.lines[1].at_secs, Some(2.5));
+
+        // SYLT millisecond entries win over USLT.
+        let mut sylt = vec![3u8];
+        sylt.extend_from_slice(b"eng");
+        sylt.push(2); // timestamp format: ms
+        sylt.push(1); // content type: lyrics
+        sylt.push(0); // empty description
+        sylt.extend_from_slice(b"hello\0");
+        sylt.extend_from_slice(&1500u32.to_be_bytes());
+        sylt.extend_from_slice(b"world\0");
+        sylt.extend_from_slice(&3000u32.to_be_bytes());
+        let head = id3_with_frames(&[(b"USLT", &uslt), (b"SYLT", &sylt)]);
+        let lyrics = embedded_from_bytes(&head).unwrap();
+        assert_eq!(lyrics.lines.len(), 2);
+        assert_eq!(lyrics.lines[0].at_secs, Some(1.5));
+        assert_eq!(lyrics.lines[1].text, "world");
+        assert_eq!(lyrics.active_index(2.0), Some(0));
+
+        // UTF-16 USLT.
+        let mut uslt16 = vec![1u8];
+        uslt16.extend_from_slice(b"eng");
+        uslt16.extend_from_slice(&[0xFF, 0xFE, 0, 0]); // BOM + desc terminator
+        for unit in "caf\u{e9} line".encode_utf16() {
+            uslt16.extend_from_slice(&unit.to_le_bytes());
+        }
+        let head = id3_with_frames(&[(b"USLT", &uslt16)]);
+        let lyrics = embedded_from_bytes(&head).unwrap();
+        assert_eq!(lyrics.lines[0].text, "caf\u{e9} line");
+    }
+
+    #[test]
+    fn embedded_flac_vorbis_comment_lyrics() {
+        let mut comment = Vec::new();
+        comment.extend_from_slice(&6u32.to_le_bytes());
+        comment.extend_from_slice(b"vendor");
+        comment.extend_from_slice(&2u32.to_le_bytes());
+        let title = b"TITLE=Song";
+        comment.extend_from_slice(&(title.len() as u32).to_le_bytes());
+        comment.extend_from_slice(title);
+        let lyr = b"LYRICS=[00:00.50]la la\nplain tail";
+        comment.extend_from_slice(&(lyr.len() as u32).to_le_bytes());
+        comment.extend_from_slice(lyr);
+        let mut head = b"fLaC".to_vec();
+        // STREAMINFO block (34 zero bytes), then comment (last).
+        head.push(0x00);
+        head.extend_from_slice(&[0, 0, 34]);
+        head.extend_from_slice(&[0u8; 34]);
+        head.push(0x84);
+        let len = comment.len();
+        head.extend_from_slice(&[
+            (len >> 16) as u8,
+            (len >> 8) as u8,
+            len as u8,
+        ]);
+        head.extend_from_slice(&comment);
+        let lyrics = embedded_from_bytes(&head).unwrap();
+        assert!(lyrics.is_synced());
+        assert_eq!(lyrics.lines[0].text, "la la");
+        assert_eq!(lyrics.lines[0].at_secs, Some(0.5));
+    }
+
     #[test]
     fn sidecar_candidates_same_stem() {
         let c = sidecar_candidates(Path::new("/m/song.flac"));
