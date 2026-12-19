@@ -2,13 +2,28 @@
 //!
 //! [`crate::install_journal::classify`] decides what recovery
 //! may do with a journal; this module turns that verdict into
-//! an honest notice a GUI or CLI can show, plus the two
-//! plumbing pieces around it: finding the journal path the
-//! caller named ([`recovery_journal_path`]) and probing that
-//! path without ever silently ignoring a journal that is
-//! present but unreadable ([`probe_recovery_path`]).
+//! an honest notice a GUI or CLI can show, plus the plumbing
+//! pieces around it: finding the journal path the caller
+//! named ([`recovery_journal_path`]) and probing that path
+//! without ever silently ignoring a journal that is present
+//! but unreadable ([`probe_recovery_path`]).
 //!
-//! Nothing here executes, resumes or discards an install.
+//! Identity can now be re-probed for real: a caller that has
+//! probed the disks currently present and verified a
+//! presented manifest (e.g. via
+//! `crate::manifest::rendered_digest`) passes those facts
+//! through [`reprobe_facts`] / [`probe_recovery_path_reprobed`],
+//! and only a genuine match against the identity sealed in
+//! the journal sets `identity_verified` and enables resume
+//! in the notice. The plain [`probe_recovery_path`] remains
+//! the unverified probe: it never enables resume.
+//!
+//! Nothing here executes, resumes or discards an install,
+//! and enabling resume in a notice does not lift the
+//! execution gates elsewhere: actually running (or resuming)
+//! an install is still gate-refused in this build. This
+//! module only reports what the journal records and whether
+//! the re-probed world still matches it.
 //! A notice only reports the recorded journal state, and its
 //! action flags are conservative:
 //!
@@ -213,6 +228,62 @@ pub fn notice_for_journal(journal: &InstallJournal, facts: &RecoveryFacts) -> Re
     }
 }
 
+/// Build [`RecoveryFacts`] from a real re-probe: the disks
+/// currently present (`disks`, as probed by the caller) and
+/// the digest of the manifest now presented
+/// (`manifest_digest`, e.g. from
+/// `crate::manifest::rendered_digest`; `None` when no
+/// manifest was presented or it did not verify).
+///
+/// The target is the disk whose `device` *exactly* equals
+/// the journal's sealed `disk_device` — no basename or
+/// alias guessing, so a disk that merely looks like the
+/// target never counts as the target. `target_present` is
+/// whether such a disk was found, and `disk_serial` is that
+/// disk's own reported serial, cloned as-is: `None` when
+/// the target is absent or the disk exposes no serial. A
+/// serial is never invented or echoed back from the
+/// journal; if the sealed serial cannot be confirmed by
+/// the disk actually present, classification sees the
+/// mismatch. `manifest_digest` is passed through unchanged.
+pub fn reprobe_facts(
+    journal: &InstallJournal,
+    disks: &[crate::model::Disk],
+    manifest_digest: Option<String>,
+) -> RecoveryFacts {
+    let target = disks.iter().find(|disk| disk.device == journal.disk_device);
+    RecoveryFacts {
+        manifest_digest,
+        disk_serial: target.and_then(|disk| disk.serial.clone()),
+        target_present: target.is_some(),
+    }
+}
+
+/// Shared probe plumbing: missing path is `None`, a
+/// present-but-unloadable journal is a
+/// [`RecoveryKind::CorruptRefused`] notice, and a loaded
+/// journal is classified via [`notice_for_journal`] with
+/// the facts `facts_for` builds from it.
+fn probe_recovery_path_with(
+    path: &Path,
+    facts_for: impl FnOnce(&InstallJournal) -> RecoveryFacts,
+) -> Option<RecoveryNotice> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            return Some(corrupt_notice(format!(
+                "journal-load: {}: {e}",
+                path.display()
+            )));
+        }
+        Ok(_) => {}
+    }
+    match InstallJournal::load(path) {
+        Ok(journal) => Some(notice_for_journal(&journal, &facts_for(&journal))),
+        Err(error) => Some(corrupt_notice(error)),
+    }
+}
+
 /// Probe `path` for a recovery journal.
 ///
 /// * No file there (`symlink_metadata` reports `NotFound`):
@@ -233,34 +304,48 @@ pub fn notice_for_journal(journal: &InstallJournal, facts: &RecoveryFacts) -> Re
 ///   `identity_verified` is false, resume stays disabled,
 ///   and the notice carries the not-re-probed line. A caller
 ///   that actually re-probes the disk and manifest should
-///   call [`notice_for_journal`] with those real facts to
-///   enable resume.
+///   use [`probe_recovery_path_reprobed`] (or
+///   [`notice_for_journal`] with [`reprobe_facts`]) to
+///   verify identity and enable resume.
 pub fn probe_recovery_path(path: &Path) -> Option<RecoveryNotice> {
-    match std::fs::symlink_metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(e) => {
-            return Some(corrupt_notice(format!(
-                "journal-load: {}: {e}",
-                path.display()
-            )));
-        }
-        Ok(_) => {}
-    }
-    match InstallJournal::load(path) {
-        Ok(journal) => {
-            let facts = RecoveryFacts {
-                manifest_digest: None,
-                disk_serial: if journal.disk_serial.is_empty() {
-                    None
-                } else {
-                    Some(journal.disk_serial.clone())
-                },
-                target_present: true,
-            };
-            Some(notice_for_journal(&journal, &facts))
-        }
-        Err(error) => Some(corrupt_notice(error)),
-    }
+    probe_recovery_path_with(path, |journal| RecoveryFacts {
+        manifest_digest: None,
+        disk_serial: if journal.disk_serial.is_empty() {
+            None
+        } else {
+            Some(journal.disk_serial.clone())
+        },
+        target_present: true,
+    })
+}
+
+/// Probe `path` for a recovery journal, re-probing identity
+/// against the disks currently present and the presented
+/// manifest digest.
+///
+/// Missing/corrupt semantics are exactly
+/// [`probe_recovery_path`]'s: no file there is `None`, and
+/// a present-but-unloadable journal is a
+/// [`RecoveryKind::CorruptRefused`] notice, never silently
+/// ignored. A loaded journal is classified via
+/// [`notice_for_journal`] with [`reprobe_facts`], so resume
+/// is enabled only when the disk at the sealed device path
+/// is present, reports the sealed serial (when one was
+/// sealed), and `manifest_digest` matches the sealed
+/// digest. A swapped disk, a missing target or a different
+/// manifest classifies as the corresponding refusal with
+/// resume disabled. Nothing here executes: even a verified,
+/// resume-enabled notice only reports that resuming would
+/// be identity-consistent; execution remains gate-refused
+/// elsewhere.
+pub fn probe_recovery_path_reprobed(
+    path: &Path,
+    disks: &[crate::model::Disk],
+    manifest_digest: Option<String>,
+) -> Option<RecoveryNotice> {
+    probe_recovery_path_with(path, |journal| {
+        reprobe_facts(journal, disks, manifest_digest)
+    })
 }
 
 /// The refusal notice for a present-but-unreadable journal.
@@ -576,6 +661,158 @@ mod tests {
         assert_eq!((notice.jobs_done, notice.jobs_total), (2, 4));
         let text = notice.lines.join("\n");
         assert!(text.contains("has not been re-probed"), "{text}");
+    }
+
+    fn disk(device: &str, serial: Option<&str>) -> crate::model::Disk {
+        crate::model::Disk {
+            device: device.into(),
+            model: "Test SSD".into(),
+            serial: serial.map(str::to_string),
+            size_gib: 512,
+            removable: false,
+            is_boot_medium: false,
+            refusal: None,
+            partitions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn reprobe_matched_disk_serial_and_digest_enables_resume() {
+        let journal = resumable();
+        let disks = vec![
+            disk("/dev/sdb", Some("OTHER999")),
+            disk("/dev/sda", Some("SERIAL123")),
+        ];
+        let facts = reprobe_facts(&journal, &disks, Some(journal.manifest_digest.clone()));
+        assert!(facts.target_present);
+        assert_eq!(facts.disk_serial.as_deref(), Some("SERIAL123"));
+        assert_eq!(
+            facts.manifest_digest.as_deref(),
+            Some(journal.manifest_digest.as_str())
+        );
+        let notice = notice_for_journal(&journal, &facts);
+        assert_eq!(notice.kind, RecoveryKind::ResumeAvailable);
+        assert!(notice.identity_verified);
+        assert!(notice.resume_enabled);
+        assert!(!notice.start_over_enabled);
+        assert_eq!(notice.resume_module.as_deref(), Some("unpackfs"));
+    }
+
+    #[test]
+    fn reprobe_swapped_serial_is_identity_mismatch() {
+        let journal = resumable();
+        // Same device path, different physical disk.
+        let disks = vec![disk("/dev/sda", Some("SWAPPED456"))];
+        let facts = reprobe_facts(&journal, &disks, Some(journal.manifest_digest.clone()));
+        assert!(facts.target_present);
+        assert_eq!(facts.disk_serial.as_deref(), Some("SWAPPED456"));
+        let notice = notice_for_journal(&journal, &facts);
+        assert_eq!(notice.kind, RecoveryKind::IdentityMismatch);
+        assert!(!notice.identity_verified);
+        assert!(!notice.resume_enabled);
+        assert!(!notice.start_over_enabled);
+        let text = notice.lines.join("\n");
+        assert!(text.contains("disk-serial-mismatch"), "{text}");
+    }
+
+    #[test]
+    fn reprobe_target_absent_is_manual_intervention() {
+        let journal = resumable();
+        // No exact device match: a basename lookalike and a
+        // different disk with the sealed serial do not count.
+        let disks = vec![
+            disk("sda", Some("SERIAL123")),
+            disk("/dev/sdb", Some("SERIAL123")),
+        ];
+        let facts = reprobe_facts(&journal, &disks, Some(journal.manifest_digest.clone()));
+        assert!(!facts.target_present);
+        assert_eq!(facts.disk_serial, None);
+        let notice = notice_for_journal(&journal, &facts);
+        assert_eq!(notice.kind, RecoveryKind::ManualIntervention);
+        assert!(!notice.identity_verified);
+        assert!(!notice.resume_enabled);
+        assert!(!notice.start_over_enabled);
+        let text = notice.lines.join("\n");
+        assert!(text.contains("target-absent"), "{text}");
+    }
+
+    #[test]
+    fn reprobe_matched_disk_without_serial_is_identity_mismatch() {
+        let journal = resumable(); // sealed serial SERIAL123
+        let disks = vec![disk("/dev/sda", None)];
+        let facts = reprobe_facts(&journal, &disks, Some(journal.manifest_digest.clone()));
+        assert!(facts.target_present);
+        // Never invented or echoed from the journal.
+        assert_eq!(facts.disk_serial, None);
+        let notice = notice_for_journal(&journal, &facts);
+        assert_eq!(notice.kind, RecoveryKind::IdentityMismatch);
+        assert!(!notice.identity_verified);
+        assert!(!notice.resume_enabled);
+    }
+
+    #[test]
+    fn reprobe_manifest_digest_mismatch_is_identity_mismatch() {
+        let journal = resumable();
+        let disks = vec![disk("/dev/sda", Some("SERIAL123"))];
+        let facts = reprobe_facts(&journal, &disks, Some("b".repeat(64)));
+        assert_eq!(facts.manifest_digest, Some("b".repeat(64)));
+        let notice = notice_for_journal(&journal, &facts);
+        assert_eq!(notice.kind, RecoveryKind::IdentityMismatch);
+        assert!(!notice.identity_verified);
+        assert!(!notice.resume_enabled);
+        let text = notice.lines.join("\n");
+        assert!(text.contains("manifest-digest-mismatch"), "{text}");
+    }
+
+    #[test]
+    fn reprobe_without_manifest_digest_stays_unverified_and_disabled() {
+        let journal = resumable();
+        let disks = vec![disk("/dev/sda", Some("SERIAL123"))];
+        let facts = reprobe_facts(&journal, &disks, None);
+        assert_eq!(facts.manifest_digest, None);
+        let notice = notice_for_journal(&journal, &facts);
+        // Serial matches, so the structural verdict is a
+        // resume, but identity is not verified without the
+        // manifest digest and resume stays disabled.
+        assert_eq!(notice.kind, RecoveryKind::ResumeAvailable);
+        assert!(!notice.identity_verified);
+        assert!(!notice.resume_enabled);
+        assert_eq!(notice.resume_module.as_deref(), Some("unpackfs"));
+    }
+
+    #[test]
+    fn reprobed_probe_missing_corrupt_and_matched() {
+        let journal = resumable();
+        let disks = vec![disk("/dev/sda", Some("SERIAL123"))];
+        let digest = Some(journal.manifest_digest.clone());
+
+        let missing = temp_path("reprobed-missing");
+        let _ = std::fs::remove_file(&missing);
+        assert_eq!(
+            probe_recovery_path_reprobed(&missing, &disks, digest.clone()),
+            None
+        );
+
+        let corrupt = temp_path("reprobed-corrupt");
+        std::fs::write(&corrupt, "this is not a journal\n").unwrap();
+        let notice = probe_recovery_path_reprobed(&corrupt, &disks, digest.clone())
+            .expect("corrupt journal must not be None");
+        let _ = std::fs::remove_file(&corrupt);
+        assert_eq!(notice.kind, RecoveryKind::CorruptRefused);
+        assert!(!notice.identity_verified);
+        assert!(!notice.resume_enabled);
+        assert!(!notice.start_over_enabled);
+
+        let valid = temp_path("reprobed-valid");
+        std::fs::write(&valid, journal.render()).unwrap();
+        let notice = probe_recovery_path_reprobed(&valid, &disks, digest)
+            .expect("valid journal probes to a notice");
+        let _ = std::fs::remove_file(&valid);
+        assert_eq!(notice.kind, RecoveryKind::ResumeAvailable);
+        assert!(notice.identity_verified);
+        assert!(notice.resume_enabled);
+        assert_eq!(notice.resume_module.as_deref(), Some("unpackfs"));
+        assert_eq!((notice.jobs_done, notice.jobs_total), (2, 4));
     }
 
     #[test]
