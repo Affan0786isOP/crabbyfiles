@@ -46,6 +46,7 @@ fn qcow2_bytes(virtual_gib: u64) -> Vec<u8> {
     b[4..8].copy_from_slice(&3u32.to_be_bytes());
     b[20..24].copy_from_slice(&16u32.to_be_bytes()); // cluster_bits
     b[24..32].copy_from_slice(&(virtual_gib * 1024 * 1024 * 1024).to_be_bytes());
+    b[100..104].copy_from_slice(&104u32.to_be_bytes()); // header_length
     b
 }
 

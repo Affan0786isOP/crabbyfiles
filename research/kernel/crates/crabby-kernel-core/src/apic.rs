@@ -246,7 +246,10 @@ impl MadtInfo {
 
     /// Total enabled processors across LAPIC + x2APIC entries.
     pub fn enabled_cpu_count(&self) -> usize {
-        self.lapic_enabled_count + self.x2apic_enabled_count
+        // Clamp forged counts to the inventory capacity: pub
+        // fields must not overflow or invent CPUs.
+        self.lapic_enabled_count.min(self.lapic_ids.len())
+            + self.x2apic_enabled_count.min(self.x2apic_ids.len())
     }
 
     /// Resolve a legacy ISA IRQ to (GSI, polarity, trigger). Default
@@ -313,6 +316,9 @@ pub fn parse_madt(bytes: &[u8]) -> Result<MadtInfo, MadtError> {
     let mut info = MadtInfo::new();
     info.lapic_address = u32::from_le_bytes(bytes[36..40].try_into().unwrap()) as u64;
     let flags = u32::from_le_bytes(bytes[40..44].try_into().unwrap());
+    if flags & !1 != 0 {
+        return Err(MadtError::BadEntry); // reserved MADT flag bits
+    }
     info.pcat_compat = flags & 1 != 0;
 
     let mut off = 44usize;
@@ -321,6 +327,13 @@ pub fn parse_madt(bytes: &[u8]) -> Result<MadtInfo, MadtError> {
     // naming two APIC ids is a forged/ambiguous inventory.
     let mut uids = [0u32; 64];
     let mut uid_count = 0usize;
+    // NMI entries validated cross-entry after the walk (their
+    // processor/IOAPIC may be declared later in the table).
+    let mut nmi_uids = [0u32; 32];
+    let mut nmi_uid_count = 0usize;
+    let mut nmi_gsis = [0u32; 32];
+    let mut nmi_gsi_count = 0usize;
+    let mps_flags_ok = |f: u16| f & !0b1111 == 0 && f & 0b11 != 2 && (f >> 2) & 0b11 != 2;
     while off + 2 <= length {
         let entry_type = bytes[off];
         let entry_len = bytes[off + 1] as usize;
@@ -360,8 +373,10 @@ pub fn parse_madt(bytes: &[u8]) -> Result<MadtInfo, MadtError> {
                     // both false-complete CPU inventories: reject
                     // the table rather than silently drop a CPU
                     // or count one APIC id twice.
-                    if info.lapic_count >= info.lapic_ids.len()
+                    if eflags & !0b11 != 0
+                        || info.lapic_count >= info.lapic_ids.len()
                         || info.lapic_ids[..info.lapic_count].contains(&apic_id)
+                        || info.x2apic_ids[..info.x2apic_count].contains(&(apic_id as u32))
                     {
                         return Err(MadtError::BadEntry);
                     }
@@ -375,7 +390,7 @@ pub fn parse_madt(bytes: &[u8]) -> Result<MadtInfo, MadtError> {
             1 => {
                 // IOAPIC: id, reserved, address u32, gsi base u32.
                 let address = u32::from_le_bytes(e[4..8].try_into().unwrap()) as u64;
-                if address == 0 || address % 4096 != 0 {
+                if e[3] != 0 || address == 0 || address % 4096 != 0 {
                     return Err(MadtError::BadEntry);
                 }
                 // Duplicate GSI base or address is ambiguous IRQ
@@ -444,7 +459,7 @@ pub fn parse_madt(bytes: &[u8]) -> Result<MadtInfo, MadtError> {
                 // Local APIC Address Override: reserved u16, addr u64.
                 // A second override is last-wins ambiguity over
                 // where every LAPIC register write goes.
-                if seen_lapic_override {
+                if seen_lapic_override || e[2] != 0 || e[3] != 0 {
                     return Err(MadtError::BadEntry);
                 }
                 seen_lapic_override = true;
@@ -456,8 +471,13 @@ pub fn parse_madt(bytes: &[u8]) -> Result<MadtInfo, MadtError> {
                 let apic_id = u32::from_le_bytes(e[4..8].try_into().unwrap());
                 let eflags = u32::from_le_bytes(e[8..12].try_into().unwrap());
                 let uid = u32::from_le_bytes(e[12..16].try_into().unwrap());
-                if info.x2apic_count >= info.x2apic_ids.len()
+                if e[2] != 0
+                    || e[3] != 0
+                    || eflags & !0b11 != 0
+                    || info.x2apic_count >= info.x2apic_ids.len()
                     || info.x2apic_ids[..info.x2apic_count].contains(&apic_id)
+                    || (apic_id <= u8::MAX as u32
+                        && info.lapic_ids[..info.lapic_count].contains(&(apic_id as u8)))
                     || uid_count >= uids.len()
                     || uids[..uid_count].contains(&uid)
                 {
@@ -471,7 +491,40 @@ pub fn parse_madt(bytes: &[u8]) -> Result<MadtInfo, MadtError> {
                     info.x2apic_enabled_count += 1;
                 }
             }
-            _ => {} // NMI sources etc.: validated for length above.
+            3 => {
+                // NMI Source: flags u16, GSI u32.
+                let iflags = u16::from_le_bytes(e[2..4].try_into().unwrap());
+                if !mps_flags_ok(iflags) || nmi_gsi_count >= nmi_gsis.len() {
+                    return Err(MadtError::BadEntry);
+                }
+                nmi_gsis[nmi_gsi_count] = u32::from_le_bytes(e[4..8].try_into().unwrap());
+                nmi_gsi_count += 1;
+            }
+            4 => {
+                // LAPIC NMI: UID u8 (0xFF = all), flags u16, LINT u8.
+                let iflags = u16::from_le_bytes(e[3..5].try_into().unwrap());
+                if !mps_flags_ok(iflags) || e[5] > 1 || nmi_uid_count >= nmi_uids.len() {
+                    return Err(MadtError::BadEntry);
+                }
+                nmi_uids[nmi_uid_count] = e[2] as u32;
+                nmi_uid_count += 1;
+            }
+            10 => {
+                // x2APIC NMI: flags u16, UID u32, LINT u8, reserved 3.
+                let iflags = u16::from_le_bytes(e[2..4].try_into().unwrap());
+                if !mps_flags_ok(iflags)
+                    || e[8] > 1
+                    || e[9] != 0
+                    || e[10] != 0
+                    || e[11] != 0
+                    || nmi_uid_count >= nmi_uids.len()
+                {
+                    return Err(MadtError::BadEntry);
+                }
+                nmi_uids[nmi_uid_count] = u32::from_le_bytes(e[4..8].try_into().unwrap());
+                nmi_uid_count += 1;
+            }
+            _ => {} // Unknown types: validated for length above.
         }
         off += entry_len;
     }
@@ -510,6 +563,22 @@ pub fn parse_madt(bytes: &[u8]) -> Result<MadtInfo, MadtError> {
             .iter()
             .flatten()
             .any(|a| ov.gsi >= a.gsi_base && ov.gsi - a.gsi_base < 24);
+        if !owned {
+            return Err(MadtError::BadEntry);
+        }
+    }
+    // NMI routing must name a real processor (0xFF = all, LAPIC
+    // form only) and a GSI some IOAPIC owns.
+    for &uid in &nmi_uids[..nmi_uid_count] {
+        if uid != 0xFF && !uids[..uid_count].contains(&uid) {
+            return Err(MadtError::BadEntry);
+        }
+    }
+    for &gsi in &nmi_gsis[..nmi_gsi_count] {
+        let owned = ioapics
+            .iter()
+            .flatten()
+            .any(|a| gsi >= a.gsi_base && gsi - a.gsi_base < 24);
         if !owned {
             return Err(MadtError::BadEntry);
         }
@@ -1011,5 +1080,99 @@ mod cross_entry_tests {
         let info = MadtInfo::new();
         assert_eq!(info.gsi_for_isa_irq(200), None);
         assert_eq!(info.pin_for_gsi(1, 23), None); // no IOAPICs
+    }
+}
+
+#[cfg(test)]
+mod proof2_tests {
+    use super::*;
+    fn parse(entries: &[&[u8]]) -> Result<MadtInfo, MadtError> {
+        let len = 44 + entries.iter().map(|e| e.len()).sum::<usize>();
+        let mut b = [0u8; 128];
+        b[0..4].copy_from_slice(b"APIC");
+        b[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+        b[36..40].copy_from_slice(&0xFEE0_0000u32.to_le_bytes());
+        let mut off = 44;
+        for e in entries {
+            b[off..off + e.len()].copy_from_slice(e);
+            off += e.len();
+        }
+        let sum: u8 = b[..len].iter().fold(0u8, |a, &x| a.wrapping_add(x));
+        b[9] = 0u8.wrapping_sub(sum);
+        parse_madt(&b[..len])
+    }
+    fn lapic(uid: u8, id: u8) -> [u8; 8] {
+        let mut e = [0u8; 8];
+        e[0] = 0;
+        e[1] = 8;
+        e[2] = uid;
+        e[3] = id;
+        e[4..8].copy_from_slice(&1u32.to_le_bytes());
+        e
+    }
+    fn ioapic() -> [u8; 12] {
+        let mut e = [0u8; 12];
+        e[0] = 1;
+        e[1] = 12;
+        e[2] = 2;
+        e[4..8].copy_from_slice(&0xFEC0_0000u32.to_le_bytes());
+        e
+    }
+    #[test]
+    fn duplicate_apic_id_across_lapic_and_x2apic_rejected() {
+        let mut x = [0u8; 16];
+        x[0] = 9;
+        x[1] = 16;
+        x[4..8].copy_from_slice(&0u32.to_le_bytes()); // same APIC id 0
+        x[8..12].copy_from_slice(&1u32.to_le_bytes());
+        x[12..16].copy_from_slice(&1u32.to_le_bytes()); // different UID
+        assert!(parse(&[&lapic(0, 0), &ioapic(), &x]).is_err());
+    }
+    #[test]
+    fn nmi_entries_validated() {
+        // LAPIC NMI with LINT pin 2 (only 0/1 exist).
+        let mut nmi = [0u8; 6];
+        nmi[0] = 4;
+        nmi[1] = 6;
+        nmi[2] = 0;
+        nmi[5] = 2;
+        assert!(parse(&[&lapic(0, 0), &ioapic(), &nmi]).is_err());
+        // LAPIC NMI naming a processor UID that does not exist.
+        let mut nmi = [0u8; 6];
+        nmi[0] = 4;
+        nmi[1] = 6;
+        nmi[2] = 99;
+        nmi[5] = 1;
+        assert!(parse(&[&lapic(0, 0), &ioapic(), &nmi]).is_err());
+        // NMI source with reserved polarity value 2.
+        let mut src = [0u8; 8];
+        src[0] = 3;
+        src[1] = 8;
+        src[2..4].copy_from_slice(&2u16.to_le_bytes());
+        src[4..8].copy_from_slice(&5u32.to_le_bytes());
+        assert!(parse(&[&lapic(0, 0), &ioapic(), &src]).is_err());
+        // NMI source GSI no IOAPIC owns.
+        let mut src = [0u8; 8];
+        src[0] = 3;
+        src[1] = 8;
+        src[4..8].copy_from_slice(&100u32.to_le_bytes());
+        assert!(parse(&[&lapic(0, 0), &ioapic(), &src]).is_err());
+        // x2APIC NMI for unknown UID.
+        let mut xn = [0u8; 12];
+        xn[0] = 10;
+        xn[1] = 12;
+        xn[4..8].copy_from_slice(&99u32.to_le_bytes()); // UID
+        xn[8] = 1; // LINT
+        assert!(parse(&[&lapic(0, 0), &ioapic(), &xn]).is_err());
+    }
+    #[test]
+    fn reserved_fields_rejected_and_enabled_count_clamped() {
+        let mut io = ioapic();
+        io[3] = 1; // reserved byte
+        assert!(parse(&[&lapic(0, 0), &io]).is_err());
+        let mut info = MadtInfo::new();
+        info.lapic_enabled_count = usize::MAX;
+        info.x2apic_enabled_count = usize::MAX;
+        assert_eq!(info.enabled_cpu_count(), 64);
     }
 }

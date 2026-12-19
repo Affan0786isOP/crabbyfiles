@@ -536,7 +536,11 @@ mod tests {
         b[4..8].copy_from_slice(&3u32.to_be_bytes());
         b[20..24].copy_from_slice(&16u32.to_be_bytes()); // cluster_bits
         b[24..32].copy_from_slice(&virtual_bytes.to_be_bytes());
-        b[56..60].copy_from_slice(&internal_snapshots.to_be_bytes());
+        b[60..64].copy_from_slice(&internal_snapshots.to_be_bytes());
+        if internal_snapshots > 0 {
+            b[64..72].copy_from_slice(&65536u64.to_be_bytes());
+        }
+        b[100..104].copy_from_slice(&104u32.to_be_bytes());
         if let Some(backing) = backing {
             let off = 512usize;
             b[8..16].copy_from_slice(&(off as u64).to_be_bytes());
