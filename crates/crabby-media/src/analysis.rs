@@ -15,7 +15,16 @@ pub fn downmix(interleaved: &[f32], channels: usize) -> Vec<f32> {
     }
     interleaved
         .chunks_exact(channels)
-        .map(|frame| frame.iter().sum::<f32>() / channels as f32)
+        .map(|frame| {
+            // Non-finite samples read as silence (as in the
+            // other analysis entry points); f64 accumulation
+            // keeps a wide frame from overflowing f32.
+            let sum: f64 = frame
+                .iter()
+                .map(|s| if s.is_finite() { *s as f64 } else { 0.0 })
+                .sum();
+            (sum / channels as f64) as f32
+        })
         .collect()
 }
 
@@ -38,8 +47,10 @@ pub fn waveform_buckets(pcm: &[f32], buckets: usize) -> Vec<WaveBucket> {
     let buckets = buckets.min(pcm.len());
     let mut out = Vec::with_capacity(buckets);
     for i in 0..buckets {
-        let start = i * pcm.len() / buckets;
-        let end = ((i + 1) * pcm.len() / buckets)
+        // u128 index math: i * len overflows usize for a
+        // bucket count near the sample count on huge PCM.
+        let start = (i as u128 * pcm.len() as u128 / buckets as u128) as usize;
+        let end = (((i as u128 + 1) * pcm.len() as u128 / buckets as u128) as usize)
             .max(start + 1)
             .min(pcm.len());
         let span = &pcm[start..end];
@@ -130,7 +141,8 @@ pub fn zero_crossing_rate(pcm: &[f32]) -> f32 {
     }
     let mut crossings = 0usize;
     for pair in pcm.windows(2) {
-        if (pair[0] < 0.0) != (pair[1] < 0.0) {
+        let neg = |s: f32| s.is_finite() && s < 0.0;
+        if neg(pair[0]) != neg(pair[1]) {
             crossings += 1;
         }
     }
@@ -142,17 +154,25 @@ pub fn zero_crossing_rate(pcm: &[f32]) -> f32 {
 /// returns `n/2` magnitudes normalized so a full-scale sine peaks
 /// near 1.0 after Hann windowing (coherent-gain corrected).
 pub fn fft_magnitudes(input: &[f32]) -> Vec<f32> {
-    let n = input.len().next_power_of_two();
-    let n = if n > input.len() { n / 2 } else { n };
-    if n < 2 {
+    if input.len() < 2 {
         return Vec::new();
     }
+    // Largest power of two <= len (next_power_of_two panics
+    // on lengths above 2^63).
+    let n = 1usize << (usize::BITS - 1 - input.len().leading_zeros());
+    // Scale huge-but-finite samples down before the
+    // butterflies so magnitudes stay finite; rescaled below.
+    let peak = input[..n]
+        .iter()
+        .map(|s| if s.is_finite() { s.abs() } else { 0.0 })
+        .fold(0.0f32, f32::max);
+    let in_scale = if peak > 1.0 { 1.0 / peak } else { 1.0 };
     // Hann window.
     let mut re: Vec<f32> = Vec::with_capacity(n);
     let mut im: Vec<f32> = vec![0.0; n];
     for (i, &s) in input[..n].iter().enumerate() {
         let w = 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / (n - 1) as f32).cos();
-        re.push(if s.is_finite() { s } else { 0.0 } * w);
+        re.push(if s.is_finite() { s } else { 0.0 } * in_scale * w);
     }
     // Bit-reversal permutation.
     let bits = n.trailing_zeros();
@@ -190,9 +210,16 @@ pub fn fft_magnitudes(input: &[f32]) -> Vec<f32> {
     }
     // Hann coherent gain 0.5; sine amplitude A gives peak A*n/4
     // before normalization (half the energy in the mirror bin).
-    let scale = 4.0 / n as f32;
+    let scale = 4.0 / n as f32 / in_scale;
     (0..n / 2)
-        .map(|i| (re[i] * re[i] + im[i] * im[i]).sqrt() * scale)
+        .map(|i| {
+            let m = (re[i] * re[i] + im[i] * im[i]).sqrt() * scale;
+            if m.is_finite() {
+                m
+            } else {
+                f32::MAX
+            }
+        })
         .collect()
 }
 
@@ -201,7 +228,7 @@ pub fn bin_frequency(bin: usize, fft_size: usize, sample_rate: u32) -> f32 {
     if fft_size == 0 {
         return 0.0;
     }
-    bin as f32 * sample_rate as f32 / fft_size as f32
+    (bin as f64 * sample_rate as f64 / fft_size as f64).min(f32::MAX as f64) as f32
 }
 
 /// Spectral centroid (Hz) of one magnitude spectrum: the
@@ -211,13 +238,19 @@ pub fn spectral_centroid(mags: &[f32], fft_size: usize, sample_rate: u32) -> f32
     let mut weighted = 0.0f64;
     let mut total = 0.0f64;
     for (i, &m) in mags.iter().enumerate() {
+        // Magnitudes are non-negative by construction; a
+        // forged NaN/inf/negative entry must not poison the
+        // centroid into NaN.
+        if !m.is_finite() || m <= 0.0 {
+            continue;
+        }
         weighted += bin_frequency(i, fft_size, sample_rate) as f64 * m as f64;
         total += m as f64;
     }
-    if total <= 0.0 {
+    if total <= 0.0 || !weighted.is_finite() {
         0.0
     } else {
-        (weighted / total) as f32
+        (weighted / total).min(f32::MAX as f64) as f32
     }
 }
 
@@ -226,7 +259,7 @@ pub fn dominant_frequency(mags: &[f32], fft_size: usize, sample_rate: u32) -> f3
     let mut best = 0usize;
     let mut best_mag = 0.0f32;
     for (i, &m) in mags.iter().enumerate().skip(1) {
-        if m > best_mag {
+        if m.is_finite() && m > best_mag {
             best_mag = m;
             best = i;
         }
@@ -252,22 +285,40 @@ pub struct Spectrogram {
 impl Spectrogram {
     /// Center frequency of a band (geometric spacing).
     pub fn band_hz(&self, band: usize) -> f32 {
+        // Forged geometry (0/NaN/inf bounds, band past the
+        // end) still yields a finite positive frequency.
+        let min_hz = if self.min_hz.is_finite() && self.min_hz > 0.0 {
+            self.min_hz
+        } else {
+            30.0
+        };
+        let max_hz = if self.max_hz.is_finite() && self.max_hz > min_hz {
+            self.max_hz
+        } else {
+            min_hz.max(20_000.0)
+        };
         if self.bands <= 1 {
-            return self.min_hz;
+            return min_hz;
         }
-        let t = band as f32 / (self.bands - 1) as f32;
-        self.min_hz * (self.max_hz / self.min_hz).powf(t)
+        let t = band.min(self.bands - 1) as f32 / (self.bands - 1) as f32;
+        (min_hz * (max_hz / min_hz).powf(t)).clamp(min_hz, max_hz)
     }
 
     /// Normalized 0..=1 intensity for drawing (floor -> 0, 0 dB -> 1).
     pub fn intensity(&self, frame: usize, band: usize) -> f32 {
+        let floor_db = if self.floor_db.is_finite() && self.floor_db < 0.0 {
+            self.floor_db
+        } else {
+            -80.0
+        };
         let db = self
             .frames
             .get(frame)
             .and_then(|f| f.get(band))
             .copied()
-            .unwrap_or(self.floor_db);
-        ((db - self.floor_db) / -self.floor_db).clamp(0.0, 1.0)
+            .filter(|db| db.is_finite())
+            .unwrap_or(floor_db);
+        ((db - floor_db) / -floor_db).clamp(0.0, 1.0)
     }
 }
 
@@ -283,20 +334,24 @@ pub fn spectrogram(
     bands: usize,
     max_frames: usize,
 ) -> Spectrogram {
-    let fft_size = fft_size.next_power_of_two().clamp(256, 8192);
+    // Clamp before next_power_of_two: usize::MAX panics there.
+    let fft_size = fft_size.clamp(256, 8192).next_power_of_two();
     let bands = bands.clamp(8, 128);
     let max_hz = (sample_rate as f32 / 2.0).min(20_000.0).max(1_000.0);
     let min_hz = 30.0f32;
     let floor_db = -80.0f32;
+    // max_frames 0 means the default cap, never unbounded:
+    // hop 1 over a long track is an FFT per sample.
+    let max_frames = if max_frames == 0 { 1024 } else { max_frames };
     let mut hop = if hop == 0 { fft_size / 2 } else { hop };
-    if max_frames > 0 && pcm.len() > fft_size {
+    if pcm.len() > fft_size {
         let needed = (pcm.len() - fft_size) / max_frames.max(1) + 1;
         hop = hop.max(needed);
     }
     let mut frames = Vec::new();
     if pcm.len() >= fft_size && sample_rate > 0 {
         let mut start = 0usize;
-        while start + fft_size <= pcm.len() {
+        while start <= pcm.len() - fft_size {
             let mags = fft_magnitudes(&pcm[start..start + fft_size]);
             frames.push(log_bands(
                 &mags,
@@ -307,8 +362,8 @@ pub fn spectrogram(
                 bands,
                 floor_db,
             ));
-            start += hop;
-            if max_frames > 0 && frames.len() >= max_frames {
+            start = start.saturating_add(hop.max(1));
+            if frames.len() >= max_frames {
                 break;
             }
         }
@@ -355,7 +410,14 @@ fn log_bands(
 /// sweeping upward, so waveform and spectrogram both show real
 /// structure. Labeled synthetic wherever it is displayed.
 pub fn synthetic_pcm(seconds: f32, sample_rate: u32) -> Vec<f32> {
-    let total = (seconds.max(0.0) * sample_rate as f32) as usize;
+    // Demo/QA surface (caller asks 12 s): cap total samples
+    // so inf/huge seconds or rate cannot force a giant
+    // allocation. NaN seconds / 0 rate yield empty.
+    const MAX_SYNTHETIC_SAMPLES: usize = 8_388_608;
+    if !seconds.is_finite() || seconds <= 0.0 || sample_rate == 0 {
+        return Vec::new();
+    }
+    let total = ((seconds as f64 * sample_rate as f64) as usize).min(MAX_SYNTHETIC_SAMPLES);
     let notes = [
         220.0f32, 261.63, 329.63, 440.0, 523.25, 659.25, 880.0, 659.25,
     ];
@@ -466,5 +528,45 @@ mod tests {
         assert_eq!(synth.len(), 16000);
         assert!(synth.iter().all(|s| s.abs() <= 1.0));
         assert!(loudness(&synth).peak > 0.3);
+    }
+}
+
+#[cfg(test)]
+mod proof2_tests {
+    use super::*;
+    #[test]
+    fn proof2_hostile_params_do_not_panic_or_alloc_unbounded() {
+        let spec = spectrogram(&[0.0; 512], 48_000, usize::MAX, usize::MAX, 56, 10);
+        assert_eq!(spec.fft_size, 8192);
+        assert!(spec.frames.len() <= 10);
+        let spec = spectrogram(&vec![0.0; 8192], 48_000, 256, usize::MAX, 56, 0);
+        assert_eq!(spec.frames.len(), 1);
+        assert!(synthetic_pcm(f32::INFINITY, 48_000).len() <= 8_388_608);
+        assert!(synthetic_pcm(12.0, u32::MAX).len() <= 8_388_608);
+        assert!(synthetic_pcm(f32::NAN, 48_000).is_empty());
+        assert!(synthetic_pcm(1.0, 0).is_empty());
+    }
+    #[test]
+    fn proof2_nonfinite_pcm_and_mags_stay_finite() {
+        assert_eq!(
+            downmix(&[f32::INFINITY, f32::NEG_INFINITY, 1.0, 1.0], 2),
+            vec![0.0, 1.0]
+        );
+        assert!(spectral_centroid(&[f32::NAN, 1.0, f32::INFINITY, -5.0], 1024, 8000).is_finite());
+        assert_eq!(spectral_centroid(&[-5.0, f32::NAN], 1024, 8000), 0.0);
+        assert!(dominant_frequency(&[0.0, f32::INFINITY, 1.0], 1024, 8000).is_finite());
+        assert!(fft_magnitudes(&[1e38; 1024]).iter().all(|m| m.is_finite()));
+        let forged = Spectrogram {
+            frames: vec![vec![f32::NAN]],
+            bands: 8,
+            min_hz: 0.0,
+            max_hz: f32::INFINITY,
+            floor_db: 0.0,
+            fft_size: 256,
+            hop: 1,
+            sample_rate: 8000,
+        };
+        assert!((0.0..=1.0).contains(&forged.intensity(0, 0)));
+        assert!(forged.band_hz(999).is_finite() && forged.band_hz(999) > 0.0);
     }
 }

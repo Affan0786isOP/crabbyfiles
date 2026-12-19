@@ -397,7 +397,18 @@ pub(crate) fn read_balanced_dict(content: &[u8], start: usize) -> (String, usize
 /// inert here (no object map); use
 /// [`extract_runs_with_forms`] for page extraction.
 pub fn extract_runs(content: &[u8], fonts: &HashMap<String, ToUnicode>) -> Vec<TextRun> {
-    extract_runs_with_forms(content, fonts, &mut |_, _| None)
+    extract_runs_capped(content, fonts).0
+}
+
+/// [`extract_runs`] plus a truncation flag: `true` when a
+/// cap (decoded-text, run count, TJ array items, form
+/// expansion, state stacks) dropped visible text, so the
+/// runs must not be presented as the complete page text.
+pub fn extract_runs_capped(
+    content: &[u8],
+    fonts: &HashMap<String, ToUnicode>,
+) -> (Vec<TextRun>, bool) {
+    extract_runs_with_forms_capped(content, fonts, &mut |_, _| None)
 }
 
 /// Extract positioned runs from a page content stream,
@@ -412,7 +423,19 @@ pub fn extract_runs_with_forms(
     fonts: &HashMap<String, ToUnicode>,
     resolve: &mut FormResolver<'_>,
 ) -> Vec<TextRun> {
-    extract_runs_with_optional_content(content, fonts, &HashMap::new(), resolve, &mut |_| true)
+    extract_runs_with_forms_capped(content, fonts, resolve).0
+}
+
+/// [`extract_runs_with_forms`] plus the truncation flag
+/// described on [`extract_runs_capped`].
+pub fn extract_runs_with_forms_capped(
+    content: &[u8],
+    fonts: &HashMap<String, ToUnicode>,
+    resolve: &mut FormResolver<'_>,
+) -> (Vec<TextRun>, bool) {
+    extract_runs_with_optional_content_capped(content, fonts, &HashMap::new(), resolve, &mut |_| {
+        true
+    })
 }
 
 /// As [`extract_runs_with_forms`], evaluating optional-content
@@ -431,8 +454,28 @@ pub fn extract_runs_with_optional_content(
     resolve: &mut FormResolver<'_>,
     resolve_property_dict: &mut PropertyDictResolver<'_>,
 ) -> Vec<TextRun> {
+    extract_runs_with_optional_content_capped(
+        content,
+        fonts,
+        properties,
+        resolve,
+        resolve_property_dict,
+    )
+    .0
+}
+
+/// [`extract_runs_with_optional_content`] plus the
+/// truncation flag described on [`extract_runs_capped`].
+pub fn extract_runs_with_optional_content_capped(
+    content: &[u8],
+    fonts: &HashMap<String, ToUnicode>,
+    properties: &HashMap<String, bool>,
+    resolve: &mut FormResolver<'_>,
+    resolve_property_dict: &mut PropertyDictResolver<'_>,
+) -> (Vec<TextRun>, bool) {
     let mut runs = Vec::new();
     let mut budget = MAX_FORM_EXPANSION_BYTES;
+    let mut truncated = false;
     extract_into(
         content,
         fonts,
@@ -445,8 +488,9 @@ pub fn extract_runs_with_optional_content(
         resolve,
         resolve_property_dict,
         &mut runs,
+        &mut truncated,
     );
-    runs
+    (runs, truncated)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -462,14 +506,19 @@ fn extract_into(
     resolve: &mut FormResolver<'_>,
     resolve_property_dict: &mut PropertyDictResolver<'_>,
     runs: &mut Vec<TextRun>,
+    truncated: &mut bool,
 ) {
-    let decode = |bytes: &[u8], font: &Option<String>| -> String {
+    let decode = |bytes: &[u8], font: &Option<String>| -> (String, bool) {
         match font.as_ref().and_then(|name| fonts.get(name)) {
-            Some(cmap) => cmap.decode(bytes),
-            None => decode_pdf_string(bytes),
+            Some(cmap) => cmap.decode_capped(bytes),
+            None => (decode_pdf_string(bytes), false),
         }
     };
-    let show = |runs: &mut Vec<TextRun>, text: String, state: &mut State, visible: bool| {
+    let show = |runs: &mut Vec<TextRun>,
+                text: String,
+                state: &mut State,
+                visible: bool,
+                truncated: &mut bool| {
         if text.is_empty() {
             return;
         }
@@ -486,7 +535,9 @@ fn extract_into(
         // from a 12pt Tf).
         let x_scale = (state.ctm[0] * state.ctm[0] + state.ctm[1] * state.ctm[1]).sqrt();
         let y_scale = (state.ctm[2] * state.ctm[2] + state.ctm[3] * state.ctm[3]).sqrt();
-        if visible && runs.len() < MAX_RUNS {
+        if visible && runs.len() >= MAX_RUNS {
+            *truncated = true;
+        } else if visible {
             runs.push(TextRun {
                 text,
                 x: px,
@@ -522,11 +573,15 @@ fn extract_into(
             Tok::Str(s) if in_array => {
                 if array.len() < MAX_ARRAY_ITEMS {
                     array.push(Tok::Str(s));
+                } else {
+                    *truncated = true;
                 }
             }
             Tok::Num(n) if in_array => {
                 if array.len() < MAX_ARRAY_ITEMS {
                     array.push(Tok::Num(n));
+                } else {
+                    *truncated = true;
                 }
             }
             Tok::Str(s) => last_str = Some(s),
@@ -540,6 +595,8 @@ fn extract_into(
                     "q" => {
                         if saved.len() < MAX_GSTATE_STACK {
                             saved.push(state.clone());
+                        } else {
+                            *truncated = true;
                         }
                     }
                     "Q" => {
@@ -569,6 +626,7 @@ fn extract_into(
                                     resolve,
                                     resolve_property_dict,
                                     runs,
+                                    truncated,
                                 );
                             }
                         }
@@ -590,12 +648,16 @@ fn extract_into(
                         };
                         if marked.len() < MAX_GSTATE_STACK {
                             marked.push(parent && own);
+                        } else {
+                            *truncated = true;
                         }
                     }
                     "BMC" => {
                         let parent = marked.last().copied().unwrap_or(true);
                         if marked.len() < MAX_GSTATE_STACK {
                             marked.push(parent);
+                        } else {
+                            *truncated = true;
                         }
                     }
                     "EMC" => {
@@ -649,26 +711,24 @@ fn extract_into(
                     }
                     "Tj" => {
                         if let Some(s) = last_str.take() {
-                            let text = decode(&s, &state.current_font);
-                            show(
-                                runs,
-                                text,
-                                &mut state,
-                                marked.last().copied().unwrap_or(true),
-                            );
+                            let visible = marked.last().copied().unwrap_or(true);
+                            let (text, capped) = decode(&s, &state.current_font);
+                            if visible && capped {
+                                *truncated = true;
+                            }
+                            show(runs, text, &mut state, visible, truncated);
                         }
                     }
                     "TJ" => {
                         for item in array.drain(..) {
                             match item {
                                 Tok::Str(s) => {
-                                    let text = decode(&s, &state.current_font);
-                                    show(
-                                        runs,
-                                        text,
-                                        &mut state,
-                                        marked.last().copied().unwrap_or(true),
-                                    );
+                                    let visible = marked.last().copied().unwrap_or(true);
+                                    let (text, capped) = decode(&s, &state.current_font);
+                                    if visible && capped {
+                                        *truncated = true;
+                                    }
+                                    show(runs, text, &mut state, visible, truncated);
                                 }
                                 // Kern adjustment in thousandths of em;
                                 // negative moves right.
@@ -688,13 +748,12 @@ fn extract_into(
                         state.x = state.line_x;
                         state.y = state.line_y;
                         if let Some(s) = last_str.take() {
-                            let text = decode(&s, &state.current_font);
-                            show(
-                                runs,
-                                text,
-                                &mut state,
-                                marked.last().copied().unwrap_or(true),
-                            );
+                            let visible = marked.last().copied().unwrap_or(true);
+                            let (text, capped) = decode(&s, &state.current_font);
+                            if visible && capped {
+                                *truncated = true;
+                            }
+                            show(runs, text, &mut state, visible, truncated);
                         }
                     }
                     _ => {}
@@ -726,14 +785,20 @@ fn enter_form(
     resolve: &mut FormResolver<'_>,
     resolve_property_dict: &mut PropertyDictResolver<'_>,
     runs: &mut Vec<TextRun>,
+    truncated: &mut bool,
 ) {
     if depth >= MAX_FORM_DEPTH || *budget == 0 {
+        *truncated = true;
         return;
     }
     let Some(form) = resolve(enclosing, name) else {
         return;
     };
-    if form.hidden || stack.contains(&form.id) || form.content.len() > *budget {
+    if form.hidden {
+        return;
+    }
+    if stack.contains(&form.id) || form.content.len() > *budget {
+        *truncated = true;
         return;
     }
     if !form.matrix.iter().all(|v| v.is_finite()) {
@@ -755,6 +820,7 @@ fn enter_form(
         resolve,
         resolve_property_dict,
         runs,
+        truncated,
     );
     stack.pop();
 }
@@ -1042,5 +1108,41 @@ mod tests {
         // Tail starts after the hidden prefix's advance.
         assert!(runs[3].x > 72.0, "{runs:?}");
         assert_eq!(layout_text(&runs), "Always\n\nShown\n\nBack\n\nTail");
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+
+    #[test]
+    fn proof3_runs_decode_cap_is_signalled() {
+        let mut fonts = HashMap::new();
+        fonts.insert(
+            "F1".to_string(),
+            ToUnicode::from_single_byte(&[(65, "x".repeat(32))]),
+        );
+        let mut content = b"BT /F1 12 Tf (".to_vec();
+        content.extend(std::iter::repeat(b'A').take(600_000));
+        content.extend_from_slice(b") Tj ET");
+        let (runs, truncated) = extract_runs_capped(&content, &fonts);
+        assert!(truncated, "capped run decode must be signalled");
+        assert_eq!(runs.len(), 1);
+        let (runs, truncated) = extract_runs_capped(b"BT /F1 12 Tf (AA) Tj ET", &fonts);
+        assert!(!truncated && runs[0].text.len() == 64);
+    }
+
+    #[test]
+    fn proof3_tj_array_cap_is_signalled() {
+        // More TJ fragments than MAX_ARRAY_ITEMS: the excess
+        // must be signalled, not silently dropped.
+        let mut content = b"BT /F1 12 Tf [".to_vec();
+        for _ in 0..(MAX_ARRAY_ITEMS + 10) {
+            content.extend_from_slice(b"(a) ");
+        }
+        content.extend_from_slice(b"] TJ ET");
+        let (runs, truncated) = extract_runs_capped(&content, &HashMap::new());
+        assert!(truncated);
+        assert_eq!(runs.len(), MAX_ARRAY_ITEMS);
     }
 }

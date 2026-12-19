@@ -91,6 +91,9 @@ pub enum ElfError {
     ImageTooLarge,
     LoadBiasNotAligned,
     LoadBiasForExec, // ET_EXEC must load at bias 0
+    /// Two PT_LOAD byte ranges overlap: which segment's bytes
+    /// (or BSS zeroes) win would depend on copy order.
+    OverlappingSegments,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -321,6 +324,20 @@ pub fn parse(bytes: &[u8], load_bias: u64) -> Result<ElfImage, ElfError> {
     if image.segment_count == 0 {
         return Err(ElfError::NoLoadSegments);
     }
+    // Byte-range overlap between load segments is ambiguous
+    // (file bytes vs file bytes, or file bytes vs BSS zeroes);
+    // sharing a page without overlapping bytes stays legal.
+    {
+        let live = image.segment_count.min(MAX_LOAD_SEGMENTS);
+        let segs: [Option<LoadSegment>; MAX_LOAD_SEGMENTS] = image.segments;
+        for (i, a) in segs[..live].iter().flatten().enumerate() {
+            for b in segs[..live].iter().flatten().skip(i + 1) {
+                if a.vaddr < b.end() && b.vaddr < a.end() {
+                    return Err(ElfError::OverlappingSegments);
+                }
+            }
+        }
+    }
     // Cap *mapped* bytes (union of segment pages), not the span:
     // a sparse image with segments far apart maps few pages.
     // Per-page permission check rides the same walk over live
@@ -328,15 +345,17 @@ pub fn parse(bytes: &[u8], load_bias: u64) -> Result<ElfImage, ElfError> {
     {
         let mut mapped_pages: u64 = 0;
         let live = image.segment_count.min(MAX_LOAD_SEGMENTS);
-        for seg in image.segments[..live].iter().flatten() {
+        for (idx, seg) in image.segments[..live].iter().flatten().enumerate() {
             let mut va = seg.page_start();
             while va < seg.page_end() {
-                // Count each page once (first covering segment).
+                // Count each page once, under its first covering
+                // segment by identity: a duplicate segment must
+                // not count the same page a second time.
                 let first = image.segments[..live]
                     .iter()
                     .flatten()
-                    .find(|o| va >= o.page_start() && va < o.page_end());
-                if first.is_some_and(|o| o.vaddr == seg.vaddr && o.flags == seg.flags) {
+                    .position(|o| va >= o.page_start() && va < o.page_end());
+                if first == Some(idx) {
                     mapped_pages += 1;
                     if mapped_pages * PAGE_SIZE > MAX_IMAGE_BYTES {
                         return Err(ElfError::ImageTooLarge);
@@ -424,6 +443,30 @@ pub fn page_info(image: &ElfImage, va: u64) -> Option<PageInfo> {
     // Only the first segment_count slots are live, and only
     // segments parse() would have accepted contribute flags/copies.
     let live = image.segment_count.min(MAX_LOAD_SEGMENTS);
+    // Forged overlapping segments covering this page have no
+    // unambiguous copy plan (parse rejects them; re-check here).
+    {
+        let covering = |s: &&LoadSegment| {
+            segment_is_valid(s) && va < s.page_end() && page_end > s.page_start()
+        };
+        for (i, a) in image.segments[..live]
+            .iter()
+            .flatten()
+            .filter(covering)
+            .enumerate()
+        {
+            for b in image.segments[..live]
+                .iter()
+                .flatten()
+                .filter(covering)
+                .skip(i + 1)
+            {
+                if a.vaddr < b.end() && b.vaddr < a.end() {
+                    return None;
+                }
+            }
+        }
+    }
     for seg in image.segments[..live]
         .iter()
         .flatten()
@@ -534,8 +577,9 @@ pub fn build_initial_stack(
     if argv0.contains(&0)
         || !(USER_VA_MIN..USER_VA_MAX).contains(&image.entry)
         || (image.phdr_vaddr != 0 && !(USER_VA_MIN..USER_VA_MAX).contains(&image.phdr_vaddr))
+        || image.phnum == 0
         || image.phnum > MAX_PROGRAM_HEADERS
-        || (image.phnum > 0 && image.phent_size != 56)
+        || image.phent_size != 56
     {
         return Err(StackError::InvalidImage);
     }
@@ -574,6 +618,20 @@ pub fn build_initial_stack(
     // the RSP/argv pointer arithmetic below.
     if stack_top > USER_VA_MAX || stack_top < USER_VA_MIN.saturating_add(buf.len() as u64) {
         return Err(StackError::BufferTooSmall);
+    }
+    // The stack buffer must not land on image pages: writing
+    // argc/argv there would overwrite text/data before entry.
+    {
+        let stack_lo = stack_top - buf.len() as u64;
+        let live = image.segment_count.min(MAX_LOAD_SEGMENTS);
+        if image.segments[..live]
+            .iter()
+            .flatten()
+            .filter(|s| segment_is_valid(s))
+            .any(|s| stack_lo < s.page_end() && s.page_start() < stack_top)
+        {
+            return Err(StackError::InvalidImage);
+        }
     }
     // Strings region: argv0 + NUL at the very top. Size is
     // checked before zeroing so an error leaves buf untouched.
@@ -968,5 +1026,101 @@ mod hostile_round3_tests {
             Err(StackError::InvalidImage)
         );
         assert!(buf.iter().all(|&b| b == 0xAA));
+    }
+}
+
+#[cfg(test)]
+mod proof2_tests {
+    use super::*;
+    fn elf_with_second(vaddr: u64, flags: u32) -> [u8; 0x2000] {
+        let mut b = [0u8; 0x2000];
+        b[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+        b[4] = 2;
+        b[5] = 1;
+        b[6] = 1;
+        let w16 = |b: &mut [u8], o: usize, v: u16| b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+        let w32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        let w64 = |b: &mut [u8], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+        w16(&mut b, 16, 2);
+        w16(&mut b, 18, 62);
+        w32(&mut b, 20, 1);
+        w64(&mut b, 24, 0x4000B0);
+        w64(&mut b, 32, 64);
+        w16(&mut b, 52, 64);
+        w16(&mut b, 54, 56);
+        w16(&mut b, 56, 2);
+        let p = 64;
+        w32(&mut b, p, pt::LOAD);
+        w32(&mut b, p + 4, pf::R | pf::X);
+        w64(&mut b, p + 16, 0x400000);
+        w64(&mut b, p + 32, 0x100);
+        w64(&mut b, p + 40, 0x100);
+        w64(&mut b, p + 48, 0x1000);
+        let p = 64 + 56;
+        w32(&mut b, p, pt::LOAD);
+        w32(&mut b, p + 4, flags);
+        w64(&mut b, p + 8, 0x1000);
+        w64(&mut b, p + 16, vaddr);
+        w64(&mut b, p + 32, 0x100);
+        w64(&mut b, p + 40, 0x100);
+        w64(&mut b, p + 48, 0x1000);
+        b
+    }
+    #[test]
+    fn overlapping_load_segments_rejected() {
+        // Second RX segment overlaps the first's bytes with
+        // different file content: load result would depend on
+        // copy order, so the image is ambiguous, not loadable.
+        assert!(parse(&elf_with_second(0x400080, pf::R | pf::X), 0).is_err());
+        assert!(parse(&elf_with_second(0x400000, pf::R | pf::X), 0).is_err());
+    }
+    fn forged(segs: &[LoadSegment], entry: u64, phdr: u64, phnum: u16) -> ElfImage {
+        let mut segments = [None; MAX_LOAD_SEGMENTS];
+        for (i, s) in segs.iter().enumerate() {
+            segments[i] = Some(*s);
+        }
+        ElfImage {
+            entry,
+            is_dyn: false,
+            load_bias: 0,
+            segments,
+            segment_count: segs.len(),
+            map_start: 0x400000,
+            map_end: 0x401000,
+            phdr_vaddr: phdr,
+            phent_size: 56,
+            phnum,
+        }
+    }
+    #[test]
+    fn forged_duplicate_segments_counted_once_and_not_copied_twice() {
+        let seg = LoadSegment {
+            vaddr: 0x400000,
+            memsz: 0x100,
+            file_offset: 0,
+            filesz: 0x100,
+            flags: pf::R | pf::X,
+        };
+        let img = forged(&[seg, seg], 0x400000, 0, 1);
+        assert_eq!(mapped_page_count(&img), 1);
+        // Overlapping copies into one page: no unambiguous plan.
+        assert!(page_info(&img, 0x400000).is_none());
+    }
+    #[test]
+    fn initial_stack_phnum_zero_and_stack_overlap_rejected() {
+        let seg = LoadSegment {
+            vaddr: 0x400000,
+            memsz: 0x1000,
+            file_offset: 0,
+            filesz: 0x100,
+            flags: pf::R | pf::X,
+        };
+        let mut buf = [0u8; 4096];
+        // AT_PHDR with AT_PHNUM=0 is a table parse() never made.
+        let img = forged(&[seg], 0x400000, 0x400040, 0);
+        assert!(build_initial_stack(&mut buf, 0x7FFF_0000, &img, b"init").is_err());
+        // Stack buffer landing on the image page would overwrite it.
+        let img = forged(&[seg], 0x400000, 0, 1);
+        assert!(build_initial_stack(&mut buf, 0x401000, &img, b"init").is_err());
     }
 }

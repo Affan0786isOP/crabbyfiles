@@ -79,7 +79,9 @@ impl SearchSession {
         if self.hits.is_empty() {
             return None;
         }
-        let i = match self.current {
+        // A forged/stale current past the end reads as None
+        // (usize::MAX + 1 would panic in debug builds).
+        let i = match self.current.filter(|i| *i < self.hits.len()) {
             Some(i) => (i + 1) % self.hits.len(),
             None => 0,
         };
@@ -91,7 +93,7 @@ impl SearchSession {
         if self.hits.is_empty() {
             return None;
         }
-        let i = match self.current {
+        let i = match self.current.filter(|i| *i < self.hits.len()) {
             Some(0) | None => self.hits.len() - 1,
             Some(i) => i - 1,
         };
@@ -108,13 +110,19 @@ impl SearchSession {
         } else if self.truncated {
             format!(
                 "{} of {}+ (capped)",
-                self.current.map(|i| i + 1).unwrap_or(0),
+                self.current
+                    .filter(|i| *i < self.hits.len())
+                    .map(|i| i + 1)
+                    .unwrap_or(0),
                 self.hits.len()
             )
         } else {
             format!(
                 "{} of {}",
-                self.current.map(|i| i + 1).unwrap_or(0),
+                self.current
+                    .filter(|i| *i < self.hits.len())
+                    .map(|i| i + 1)
+                    .unwrap_or(0),
                 self.hits.len()
             )
         }
@@ -139,32 +147,47 @@ pub fn find_all_capped(
     if query.is_empty() {
         return (Vec::new(), false);
     }
-    let needle: Vec<char> = normalize(query, options).chars().collect();
+    let needle = normalize_mapped(query, options).0;
     let mut hits = Vec::new();
+    let mut truncated = false;
     for (page, text) in page_texts.iter().enumerate() {
-        let hay: Vec<char> = normalize(text, options).chars().collect();
+        let (hay, map) = normalize_mapped(text, options);
         let orig: Vec<char> = text.chars().collect();
         if needle.len() > hay.len() {
             continue;
         }
-        let mut i = 0;
-        while i + needle.len() <= hay.len() {
-            if hay[i..i + needle.len()] == needle[..] {
-                if !options.whole_word || is_whole_word(&hay, i, needle.len()) {
-                    if hits.len() >= MAX_SEARCH_HITS {
-                        return (hits, true);
-                    }
-                    hits.push(SearchHit {
-                        page,
-                        offset: i,
-                        len: needle.len(),
-                        snippet: snippet(&orig, i, needle.len()),
-                    });
-                    i += needle.len().max(1);
-                    continue;
-                }
+        // KMP scan (linear even for a flood needle like
+        // "aaaa...b" over "aaaa..."), non-overlapping hits;
+        // a whole-word rejection does not consume the span,
+        // so an overlapping later match can still count.
+        let mut next_allowed = 0usize;
+        for_each_match(&hay, &needle, &mut |start| {
+            if start < next_allowed {
+                return true;
             }
-            i += 1;
+            if options.whole_word && !is_whole_word(&hay, start, needle.len()) {
+                return true;
+            }
+            if hits.len() >= MAX_SEARCH_HITS {
+                truncated = true;
+                return false;
+            }
+            // Offsets/lengths are in original page-text
+            // chars: lowercasing can expand a char (İ ->
+            // i + combining dot), so map back.
+            let orig_start = map[start];
+            let orig_end = map[start + needle.len() - 1] + 1;
+            hits.push(SearchHit {
+                page,
+                offset: orig_start,
+                len: orig_end - orig_start,
+                snippet: snippet(&orig, orig_start, orig_end - orig_start),
+            });
+            next_allowed = start + needle.len();
+            true
+        });
+        if truncated {
+            return (hits, true);
         }
     }
     (hits, false)
@@ -239,7 +262,7 @@ pub fn match_rects_capped(
     if query.is_empty() {
         return (Vec::new(), false);
     }
-    let needle: Vec<char> = normalize(query, options).chars().collect();
+    let needle = normalize_mapped(query, options).0;
     let mut out = Vec::new();
     for (page, runs) in page_runs.iter().enumerate() {
         let Some(&page_h) = page_heights.get(page) else {
@@ -296,23 +319,47 @@ pub fn match_rects_capped(
                     map.push((ri, li));
                 }
             }
-            let hay: Vec<char> = normalize(&text.iter().collect::<String>(), options)
-                .chars()
-                .collect();
-            if needle.len() > hay.len() || hay.len() != text.len() {
+            let text_string: String = text.iter().collect();
+            let (hay, hay_map) = normalize_mapped(&text_string, options);
+            if needle.len() > hay.len() {
                 continue;
             }
-            let mut i = 0;
-            while i + needle.len() <= hay.len() {
-                if hay[i..i + needle.len()] == needle[..]
-                    && (!options.whole_word || is_whole_word(&hay, i, needle.len()))
+            let mut match_starts: Vec<usize> = Vec::new();
+            let mut starts_capped = false;
+            {
+                let mut next_allowed = 0usize;
+                for_each_match(&hay, &needle, &mut |start| {
+                    if start < next_allowed {
+                        return true;
+                    }
+                    if options.whole_word && !is_whole_word(&hay, start, needle.len()) {
+                        return true;
+                    }
+                    match_starts.push(start);
+                    next_allowed = start + needle.len();
+                    // Rect cap is enforced below; collecting
+                    // starts past it only wastes memory, but
+                    // stopping must be signalled, not silent.
+                    if match_starts.len() > MAX_MATCH_RECTS {
+                        starts_capped = true;
+                        return false;
+                    }
+                    true
+                });
+            }
+            for norm_start in match_starts {
+                // Map the normalized span back to text chars
+                // (lowercase expansion, as in find_all).
+                let i = hay_map[norm_start];
+                let match_end = hay_map[norm_start + needle.len() - 1] + 1;
                 {
+                    let needle_len = match_end - i;
                     // Emit one rect per contiguous run portion.
                     let mut j = i;
-                    while j < i + needle.len() {
+                    while j < i + needle_len {
                         let (ri, li) = map[j];
                         let mut k = j;
-                        while k < i + needle.len() && map[k].0 == ri {
+                        while k < i + needle_len && map[k].0 == ri {
                             k += 1;
                         }
                         let run = &runs[ri];
@@ -375,28 +422,74 @@ pub fn match_rects_capped(
                         }
                         j = k;
                     }
-                    i += needle.len().max(1);
-                    continue;
                 }
-                i += 1;
+            }
+            if starts_capped {
+                return (out, true);
             }
         }
     }
     (out, false)
 }
 
-fn normalize(s: &str, options: SearchOptions) -> String {
-    // Collapse whitespace runs to one space so phrases match
-    // across extracted line breaks; keep length changes in mind:
-    // offsets are into the normalized text, snippets are built
-    // from the same-length approximation of the original. To
-    // keep offsets exact we only lowercase here and let callers
-    // search single-line queries; newline in haystack simply
-    // will not match a space in the needle.
-    if options.case_sensitive {
-        s.to_string()
-    } else {
-        s.to_lowercase()
+/// Lowercase (unless case-sensitive) with a map from each
+/// normalized char index back to its original char index.
+/// Lowercasing is not length-preserving (İ expands to two
+/// chars), so offsets computed on the normalized text must
+/// be mapped back before they are reported or sliced with.
+fn normalize_mapped(s: &str, options: SearchOptions) -> (Vec<char>, Vec<usize>) {
+    let mut chars = Vec::new();
+    let mut map = Vec::new();
+    for (orig_idx, c) in s.chars().enumerate() {
+        if options.case_sensitive {
+            chars.push(c);
+            map.push(orig_idx);
+        } else {
+            for lc in c.to_lowercase() {
+                chars.push(lc);
+                map.push(orig_idx);
+            }
+        }
+    }
+    (chars, map)
+}
+
+/// KMP scan: call `on_match(start)` for every (possibly
+/// overlapping) match in order; returning false stops the
+/// scan. Linear in hay + needle, unlike slice-compare at
+/// every offset, which a repeated-char needle makes
+/// quadratic.
+fn for_each_match(hay: &[char], needle: &[char], on_match: &mut impl FnMut(usize) -> bool) {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return;
+    }
+    // Failure table: longest proper prefix of needle[..i]
+    // that is also a suffix.
+    let mut fail = vec![0usize; needle.len()];
+    let mut k = 0usize;
+    for i in 1..needle.len() {
+        while k > 0 && needle[i] != needle[k] {
+            k = fail[k - 1];
+        }
+        if needle[i] == needle[k] {
+            k += 1;
+        }
+        fail[i] = k;
+    }
+    let mut j = 0usize; // chars of needle matched so far
+    for (i, &c) in hay.iter().enumerate() {
+        while j > 0 && c != needle[j] {
+            j = fail[j - 1];
+        }
+        if c == needle[j] {
+            j += 1;
+        }
+        if j == needle.len() {
+            if !on_match(i + 1 - needle.len()) {
+                return;
+            }
+            j = fail[j - 1];
+        }
     }
 }
 
@@ -416,7 +509,9 @@ fn snippet(orig: &[char], start: usize, len: usize) -> String {
         s.push_str("...");
     }
     for ch in &orig[from..to] {
-        s.push(if *ch == '\n' { ' ' } else { *ch });
+        // Snippets land in UI/log text: control chars from
+        // extracted text (ESC, NUL, ...) read as spaces.
+        s.push(if ch.is_control() { ' ' } else { *ch });
     }
     if to < orig.len() {
         s.push_str("...");
@@ -667,5 +762,58 @@ mod tests {
                 "font_size {font_size}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod proof2_tests {
+    use super::*;
+    #[test]
+    fn proof2_lowercase_expansion_offsets_are_original_chars() {
+        // İ lowercases to i + combining dot (2 chars).
+        let pages = vec!["xİy İ".to_string()];
+        let hits = find_all(&pages, "i\u{307}", SearchOptions::default());
+        assert_eq!(
+            hits.iter().map(|h| (h.offset, h.len)).collect::<Vec<_>>(),
+            vec![(1, 1), (4, 1)],
+            "{hits:?}"
+        );
+        let pages = vec!["ai\u{307}b".to_string()];
+        let hits = find_all(&pages, "İ", SearchOptions::default());
+        assert_eq!(
+            hits.iter().map(|h| (h.offset, h.len)).collect::<Vec<_>>(),
+            vec![(1, 2)],
+            "{hits:?}"
+        );
+    }
+    #[test]
+    fn proof2_forged_session_index_and_snippet_controls() {
+        let mut s = SearchSession::default();
+        s.run(&["hello".to_string()], "hello", SearchOptions::default());
+        s.current = Some(usize::MAX);
+        assert!(s.status_label().contains("of 1"));
+        assert_eq!(s.next().map(|h| h.offset), Some(0));
+        s.current = Some(usize::MAX);
+        assert_eq!(s.prev().map(|h| h.offset), Some(0));
+        let hits = find_all(
+            &["a\u{1b}[31mRED\u{0}b".to_string()],
+            "RED",
+            SearchOptions::default(),
+        );
+        assert!(
+            !hits[0].snippet.contains('\u{1b}') && !hits[0].snippet.contains('\0'),
+            "{:?}",
+            hits[0].snippet
+        );
+    }
+    #[test]
+    fn proof2_kmp_partial_fallback_and_nonoverlap() {
+        let hits = find_all(&["aaaab".to_string()], "aaab", SearchOptions::default());
+        assert_eq!(hits.iter().map(|h| h.offset).collect::<Vec<_>>(), vec![1]);
+        let hits = find_all(&["aaaa".to_string()], "aa", SearchOptions::default());
+        assert_eq!(
+            hits.iter().map(|h| h.offset).collect::<Vec<_>>(),
+            vec![0, 2]
+        );
     }
 }

@@ -121,7 +121,23 @@
 //! stored). Sensitive entries are excluded from every
 //! Leap-20 subsystem before any scanning, with no
 //! withheld count reported and sensitivity/parse work
-//! charged against byte budgets before scanning.
+//! charged against byte budgets before scanning, and
+//! Leap-21 depth: QR payload inventory, systemd unit
+//! lint, crontab-file inventory, CSV dialect/schema
+//! inference, JSON-Schema validation subset, and
+//! email-header inventory, and Leap-22 depth:
+//! INI/gitconfig, Makefile and DNS zone-file inventory
+//! plus GraphQL, Protocol Buffers and Prometheus
+//! exposition inventory, and Leap-23 depth: OpenAPI,
+//! Kubernetes, Terraform, nginx, chess PGN and SRT/WebVTT
+//! subtitle inventory. All Leap-21/22/23 subsystems are
+//! report-only, exclude sensitive entries before scanning
+//! with no withheld count, and charge sensitivity/parse
+//! work against byte budgets. Every Leap-17..23 subsystem
+//! is wired into the agent facade (`inventory_entry` /
+//! `inventory_census`, plus schema verbs) and the CLI
+//! (`--census <kind>`), returning content-free summary
+//! lines / normalised censuses only.
 //!
 //! Pure Rust, no new dependencies. The GUI binary (`main.rs`)
 //! captures/copies through the platform clipboard and renders
@@ -191,7 +207,10 @@ pub mod transform;
 pub mod vault;
 pub use crabby_suite_ui::png;
 
-pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, EntryView, InsightsBundle};
+pub use agent::{
+    inventory_census_history, inventory_entry_summary, ActionInfo, AgentApi, AgentPermissions,
+    AuditEntry, EntryView, InsightsBundle, InventoryCensus, InventoryKind,
+};
 pub use convert::{
     color_report, color_report_for_entry, contrast_ratio, convert_entry_value, convert_quantity,
     datetime_report, datetime_report_for_entry, detect_value_kind, format_duration,
@@ -323,10 +342,10 @@ pub use interchange::{
     MAX_CONTAINER_ITEMS, MAX_INTERCHANGE_BYTES, MAX_URIS,
 };
 pub use vault::{
-    btc_base58check_form, btc_bech32_form, card_brand, eth_address_case, iban_valid, jwt_alg_label,
-    nino_valid, redaction_plan_for_entry, restore_text, scan_text, sha256, ssn_parts_valid,
-    tokenize_entry, tokenize_text, RedactionPlan, TokenizedText, Validation, VaultEntry, VaultKind,
-    VaultSpan, MAX_VAULT_SPANS,
+    btc_base58check_form, btc_bech32_form, card_brand, eth_address_case, eth_checksum_valid,
+    eth_checksummed, iban_valid, jwt_alg_label, keccak256, nino_valid, redaction_plan_for_entry,
+    restore_text, scan_text, sha256, ssn_parts_valid, tokenize_entry, tokenize_text, RedactionPlan,
+    TokenizedText, Validation, VaultEntry, VaultKind, VaultSpan, MAX_VAULT_SPANS,
 };
 
 pub use capture::{
@@ -472,19 +491,21 @@ pub use leap16::{
 };
 
 pub use leap17::{
-    env_census_history, env_lint_entry, env_lint_text, geo_census_history, geo_report_entry,
-    geo_report_text, haversine_km, identifier_census_history, identifier_report_entry,
-    identifier_report_text, isbn10_checksum_valid, isbn13_checksum_valid, issn_checksum_valid,
-    network_census_history, network_report_entry, network_report_text, numeric_census_history,
+    env_census_history, env_lint_entry, env_lint_text, env_summary_lines, geo_census_history,
+    geo_report_entry, geo_report_text, geo_summary_lines, haversine_km, identifier_census_history,
+    identifier_report_entry, identifier_report_text, identifier_summary_lines,
+    isbn10_checksum_valid, isbn13_checksum_valid, issn_checksum_valid, network_census_history,
+    network_report_entry, network_report_text, network_summary_lines, numeric_census_history,
     numeric_report_entry, numeric_report_text, numeric_summary_lines, orcid_checksum_valid,
-    sql_census_history, sql_report_entry, sql_report_text, EnvCensus, EnvEntryInfo, EnvIssueKind,
-    EnvQuote, EnvReport, EnvValueLen, GeoBBox, GeoCensus, GeoPoint, GeoReport, HistogramBucket,
-    Identifier, IdentifierCensus, IdentifierKind, IdentifierReport, MonotonicKind, NetworkAddress,
-    NetworkCensus, NetworkKind, NetworkReport, NetworkScope, NumericCensus, NumericHit,
-    NumericReport, SqlCensus, SqlFindingKind, SqlPlaceholderStyle, SqlReport, SqlStatementInfo,
-    SqlStatementKind, MAX_ENV_LINES, MAX_GEO_POINTS, MAX_HISTOGRAM_BUCKETS, MAX_LEAP17_ENTRIES,
-    MAX_LEAP17_LISTED, MAX_LEAP17_SCAN_BYTES, MAX_LEAP17_TOKENS, MAX_SERIES_MAGNITUDE,
-    MAX_SERIES_NUMBERS, MAX_SQL_STATEMENTS, MAX_SQL_TOKENS,
+    sql_census_history, sql_report_entry, sql_report_text, sql_summary_lines, EnvCensus,
+    EnvEntryInfo, EnvIssueKind, EnvQuote, EnvReport, EnvValueLen, GeoBBox, GeoCensus, GeoPoint,
+    GeoReport, HistogramBucket, Identifier, IdentifierCensus, IdentifierKind, IdentifierReport,
+    MonotonicKind, NetworkAddress, NetworkCensus, NetworkKind, NetworkReport, NetworkScope,
+    NumericCensus, NumericHit, NumericReport, SqlCensus, SqlFindingKind, SqlPlaceholderStyle,
+    SqlReport, SqlStatementInfo, SqlStatementKind, MAX_ENV_LINES, MAX_GEO_POINTS,
+    MAX_HISTOGRAM_BUCKETS, MAX_LEAP17_ENTRIES, MAX_LEAP17_LISTED, MAX_LEAP17_SCAN_BYTES,
+    MAX_LEAP17_TOKENS, MAX_SERIES_MAGNITUDE, MAX_SERIES_NUMBERS, MAX_SQL_STATEMENTS,
+    MAX_SQL_TOKENS,
 };
 
 pub use leap18::{

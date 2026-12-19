@@ -278,9 +278,10 @@ pub use analytics::{
     ParticipantLocal, SeasonEvent, SessionKind, SessionRecord, SessionSummary, WorkSchedule,
 };
 pub use dst::{
-    business_overlap, cities_by_offset, conversion_table, effective_offset, is_dst,
-    minutes_until_transition, next_business_overlap, next_transition, next_transitions,
-    offset_difference_label, offset_difference_min, resolve_local, rule_for_city,
+    business_overlap, cities_by_offset, conversion_table, effective_offset,
+    effective_offset_checked, is_dst, is_dst_checked, minutes_until_transition,
+    next_business_overlap, next_transition, next_transitions, offset_difference_label,
+    offset_difference_min, resolve_local, resolve_local_checked, rule_for_city,
     transitions_between, ConversionRow, DstRule, LocalResolution,
 };
 pub use leap6::{
@@ -299,11 +300,12 @@ pub use leap6::{
     MAX_INTERVALS, MAX_MILESTONES, MAX_RRULE_CHARS, MAX_RRULE_EXDATES, MAX_RRULE_OCCURRENCES,
 };
 pub use model::{
-    alarm_collisions, alarm_ics, alarms_ics, day_part, fold_search_text, missed_alarms,
-    parse_duration, pinned_first, relative_day_label, search_cities, upcoming_alarms, Alarm,
-    AlarmCollision, CountdownTimer, DayPart, FocusGoalProgress, FocusPhase, FocusPlanEntry,
-    FocusSession, IntervalProgram, IntervalSegment, Lap, LapInsights, SnoozePolicy, Stopwatch,
-    TimerState, WorldCity, MAX_INTERVAL_SEGMENTS, MAX_PLAN_ENTRIES, TIMER_PRESETS, WORLD_CITIES,
+    alarm_collisions, alarm_ics, alarms_ics, alarms_ics_tz, day_part, fold_search_text,
+    missed_alarms, parse_duration, pinned_first, relative_day_label, search_cities,
+    upcoming_alarms, Alarm, AlarmCollision, CountdownTimer, DayPart, FocusGoalProgress, FocusPhase,
+    FocusPlanEntry, FocusSession, IntervalProgram, IntervalSegment, Lap, LapInsights, SnoozePolicy,
+    Stopwatch, TimerState, WorldCity, MAX_INTERVAL_SEGMENTS, MAX_PLAN_ENTRIES, TIMER_PRESETS,
+    WORLD_CITIES,
 };
 pub use persist::{
     backup_path, deserialize_alarms, deserialize_store, deserialize_store_at, load_alarms,
@@ -332,20 +334,78 @@ pub use time::{
     OffsetSource,
 };
 
+/// Unix seconds for a system time, flooring toward negative
+/// infinity so pre-1970 instants (a badly set RTC) report
+/// their real negative value instead of a false-ready 0.
+fn unix_secs_of(t: std::time::SystemTime) -> i64 {
+    match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_secs().min(i64::MAX as u64) as i64,
+        Err(e) => {
+            let d = e.duration();
+            let secs = d.as_secs().min(i64::MAX as u64) as i64;
+            if d.subsec_nanos() > 0 {
+                secs.saturating_add(1).saturating_neg()
+            } else {
+                secs.saturating_neg()
+            }
+        }
+    }
+}
+
+/// Unix milliseconds for a system time, same flooring.
+fn unix_ms_of(t: std::time::SystemTime) -> i64 {
+    match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_millis().min(i64::MAX as u128) as i64,
+        Err(e) => {
+            let d = e.duration();
+            let ms = d.as_millis().min(i64::MAX as u128) as i64;
+            if d.subsec_nanos() % 1_000_000 > 0 {
+                ms.saturating_add(1).saturating_neg()
+            } else {
+                ms.saturating_neg()
+            }
+        }
+    }
+}
+
 /// Wall-clock Unix seconds.
 pub fn now_unix() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    unix_secs_of(std::time::SystemTime::now())
 }
 
 /// Wall-clock Unix milliseconds.
 pub fn now_unix_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    unix_ms_of(std::time::SystemTime::now())
+}
+
+#[cfg(test)]
+mod now_tests {
+    use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn pre_epoch_instants_floor_negative_not_zero() {
+        assert_eq!(unix_secs_of(UNIX_EPOCH), 0);
+        assert_eq!(
+            unix_secs_of(UNIX_EPOCH + Duration::new(90, 500_000_000)),
+            90
+        );
+        assert_eq!(unix_secs_of(UNIX_EPOCH - Duration::new(90, 0)), -90);
+        // 89.5 s before the epoch floors to -90, not -89 or 0.
+        assert_eq!(
+            unix_secs_of(UNIX_EPOCH - Duration::new(89, 500_000_000)),
+            -90
+        );
+        assert_eq!(
+            unix_ms_of(UNIX_EPOCH - Duration::new(2, 500_000_000)),
+            -2_500
+        );
+        assert_eq!(unix_ms_of(UNIX_EPOCH - Duration::new(0, 1_500_200)), -2);
+        assert_eq!(
+            unix_ms_of(UNIX_EPOCH + Duration::new(1, 500_000_000)),
+            1_500
+        );
+    }
 }
 
 pub use leap7::{

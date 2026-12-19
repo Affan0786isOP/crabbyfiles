@@ -146,6 +146,11 @@ pub fn home_config_path(file: &str) -> Option<PathBuf> {
 
 fn home_config_path_from(home: Option<std::ffi::OsString>, file: &str) -> Option<PathBuf> {
     let home = home.filter(|h| !h.is_empty())?;
+    // `file` must be a bare file name: a separator or `..`
+    // would escape the config directory entirely.
+    if file.is_empty() || file.contains('/') || file.contains('\\') || file == "." || file == ".." {
+        return None;
+    }
     Some(PathBuf::from(home).join(".config/crabby").join(file))
 }
 
@@ -405,5 +410,19 @@ mod tests {
         // Directory likewise.
         assert!(read_bounded(&dir, MAX_IMAGE_BYTES, "image file").is_err());
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod chunk4_tests {
+    use super::*;
+
+    #[test]
+    fn home_config_path_rejects_traversal() {
+        let home = Some(std::ffi::OsString::from("/home/u"));
+        assert_eq!(home_config_path_from(home.clone(), "../evil"), None);
+        assert_eq!(home_config_path_from(home.clone(), "sub/evil"), None);
+        assert_eq!(home_config_path_from(home.clone(), ".."), None);
+        assert!(home_config_path_from(home, "prefs.txt").is_some());
     }
 }

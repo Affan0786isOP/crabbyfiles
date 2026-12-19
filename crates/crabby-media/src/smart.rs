@@ -207,7 +207,9 @@ impl Rule {
         if self.field.is_text() {
             let hay = self.text_of(track).to_ascii_lowercase();
             let needle = match &self.value {
-                RuleValue::Text(t) => t.to_ascii_lowercase(),
+                RuleValue::Text(t) if !t.is_empty() => t.to_ascii_lowercase(),
+                // Empty text contains/is nothing: an empty
+                // Contains would match the whole library.
                 _ => return false,
             };
             return match self.op {
@@ -241,9 +243,13 @@ impl Rule {
         let value = match (&self.value, self.field) {
             (RuleValue::Text(t), _) => format!("\"{t}\""),
             (RuleValue::Number(n), RuleField::DurationSecs) => format_duration(Some(*n)),
-            (RuleValue::Number(n), RuleField::Rating) => format!("{} stars", *n as u32),
+            (RuleValue::Number(n), RuleField::Rating) if n.is_finite() => {
+                format!("{} stars", n.clamp(0.0, 5.0) as u32)
+            }
             (RuleValue::Number(n), _) => {
-                if n.fract() == 0.0 {
+                if !n.is_finite() {
+                    format!("{n}")
+                } else if n.fract() == 0.0 && n.abs() < 9.0e15 {
                     format!("{}", *n as i64)
                 } else {
                     format!("{n:.1}")
@@ -254,7 +260,16 @@ impl Rule {
                 format_duration(Some(*lo)),
                 format_duration(Some(*hi))
             ),
-            (RuleValue::Range(lo, hi), _) => format!("{} and {}", *lo as i64, *hi as i64),
+            (RuleValue::Range(lo, hi), _) => {
+                let fmt = |n: &f64| {
+                    if n.is_finite() && n.abs() < 9.0e15 {
+                        format!("{}", *n as i64)
+                    } else {
+                        format!("{n}")
+                    }
+                };
+                format!("{} and {}", fmt(lo), fmt(hi))
+            }
         };
         format!("{} {} {}", self.field.label(), self.op.label(), value)
     }
@@ -360,15 +375,45 @@ impl SmartPlaylist {
             })
             .collect();
         let stat = |t: &Track| stats.get(&t.id).copied().unwrap_or_default();
-        let ci = |s: &str| s.to_ascii_lowercase();
+        // Lowercase sort keys once per hit: lowercasing in
+        // the comparator allocates O(n log n) copies of
+        // (possibly long) metadata strings.
+        let keys: std::collections::HashMap<u64, (String, String, String)> = hits
+            .iter()
+            .map(|t| {
+                (
+                    t.id,
+                    (
+                        if matches!(self.sort, SmartSort::Title | SmartSort::Artist) {
+                            t.title.to_ascii_lowercase()
+                        } else {
+                            String::new()
+                        },
+                        if self.sort == SmartSort::Artist {
+                            t.display_artist().to_ascii_lowercase()
+                        } else {
+                            String::new()
+                        },
+                        if self.sort == SmartSort::Album {
+                            t.display_album().to_ascii_lowercase()
+                        } else {
+                            String::new()
+                        },
+                    ),
+                )
+            })
+            .collect();
+        let key = |t: &Track| keys.get(&t.id);
         hits.sort_by(|a, b| {
             let ord = match self.sort {
-                SmartSort::Title => ci(&a.title).cmp(&ci(&b.title)),
-                SmartSort::Artist => ci(a.display_artist())
-                    .cmp(&ci(b.display_artist()))
-                    .then(ci(&a.title).cmp(&ci(&b.title))),
-                SmartSort::Album => ci(a.display_album())
-                    .cmp(&ci(b.display_album()))
+                SmartSort::Title => key(a).map(|k| &k.0).cmp(&key(b).map(|k| &k.0)),
+                SmartSort::Artist => key(a)
+                    .map(|k| &k.1)
+                    .cmp(&key(b).map(|k| &k.1))
+                    .then(key(a).map(|k| &k.0).cmp(&key(b).map(|k| &k.0))),
+                SmartSort::Album => key(a)
+                    .map(|k| &k.2)
+                    .cmp(&key(b).map(|k| &k.2))
                     .then(a.track_no.cmp(&b.track_no)),
                 SmartSort::Year => a.year.unwrap_or(u32::MAX).cmp(&b.year.unwrap_or(u32::MAX)),
                 SmartSort::Duration => a
@@ -523,16 +568,21 @@ impl SmartPlaylist {
             if let Some(rest) = line.strip_prefix("name ") {
                 playlist.name = rest.chars().take(MAX_SMART_TEXT_CHARS).collect();
             } else if let Some(rest) = line.strip_prefix("mode ") {
-                playlist.mode = if rest == "any" {
-                    MatchMode::Any
-                } else {
-                    MatchMode::All
+                // Known lines with malformed values fail
+                // closed; silently defaulting mode/sort, or
+                // turning a bad limit into "unlimited",
+                // changes what the playlist selects.
+                playlist.mode = match rest {
+                    "any" => MatchMode::Any,
+                    "all" => MatchMode::All,
+                    _ => return None,
                 };
             } else if let Some(rest) = line.strip_prefix("limit ") {
-                playlist.limit = rest.parse::<usize>().ok().map(|n| n.min(MAX_SMART_LIMIT));
+                playlist.limit = Some(rest.parse::<usize>().ok()?.min(MAX_SMART_LIMIT));
             } else if let Some(rest) = line.strip_prefix("sort ") {
                 let mut parts = rest.split_whitespace();
                 playlist.sort = match parts.next() {
+                    Some("Title") => SmartSort::Title,
                     Some("Artist") => SmartSort::Artist,
                     Some("Album") => SmartSort::Album,
                     Some("Year") => SmartSort::Year,
@@ -541,9 +591,16 @@ impl SmartPlaylist {
                     Some("LastPlayed") => SmartSort::LastPlayed,
                     Some("RecentlyAdded") => SmartSort::RecentlyAdded,
                     Some("Rating") => SmartSort::Rating,
-                    _ => SmartSort::Title,
+                    _ => return None,
                 };
-                playlist.descending = parts.next() == Some("desc");
+                playlist.descending = match parts.next() {
+                    Some("desc") => true,
+                    Some("asc") => false,
+                    _ => return None,
+                };
+                if parts.next().is_some() {
+                    return None;
+                }
             } else if let Some(rest) = line.strip_prefix("rule ") {
                 if playlist.rules.len() < MAX_SMART_RULES {
                     if let Some(rule) = parse_rule(rest) {
@@ -589,11 +646,16 @@ fn parse_rule(rest: &str) -> Option<Rule> {
     let value = parts.next().unwrap_or("");
     let finite = |v: &str| v.parse::<f64>().ok().filter(|n| n.is_finite());
     let value = match kind {
-        "text" => RuleValue::Text(value.chars().take(MAX_SMART_TEXT_CHARS).collect()),
+        "text" if !value.is_empty() => {
+            RuleValue::Text(value.chars().take(MAX_SMART_TEXT_CHARS).collect())
+        }
         "num" => RuleValue::Number(finite(value)?),
         "range" => {
             let mut nums = value.split_whitespace();
-            RuleValue::Range(finite(nums.next()?)?, finite(nums.next()?)?)
+            let (lo, hi) = (finite(nums.next()?)?, finite(nums.next()?)?);
+            // Normalize like Rule::between; a reversed range
+            // otherwise silently matches nothing.
+            RuleValue::Range(lo.min(hi), lo.max(hi))
         }
         _ => return None,
     };
@@ -894,5 +956,38 @@ mod tests {
             .unwrap();
         // 5-star tracks last played in 2023 (or never) qualify.
         assert!(!forgotten.evaluate(&lib, &stats, 1_800_000_000).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof2_tests {
+    use super::*;
+    use crate::demo::demo_library;
+    #[test]
+    fn proof2_malformed_known_lines_fail_closed_not_default() {
+        assert!(
+            SmartPlaylist::from_text("crabby-smart 1\nlimit bogus\n").is_none(),
+            "bad limit must not become unlimited"
+        );
+        assert!(SmartPlaylist::from_text("crabby-smart 1\nmode sometimes\n").is_none());
+        assert!(SmartPlaylist::from_text("crabby-smart 1\nsort Bogus asc\n").is_none());
+        assert!(SmartPlaylist::from_text("crabby-smart 1\nsort Title sideways\n").is_none());
+        // Reversed range normalizes like Rule::between.
+        let back = SmartPlaylist::from_text("crabby-smart 1\nrule Year Between range 1969 1950\n")
+            .unwrap();
+        assert_eq!(back.rules[0].value, RuleValue::Range(1950.0, 1969.0));
+        // Empty text rule is dropped, never matches-everything.
+        let back = SmartPlaylist::from_text("crabby-smart 1\nrule Title Contains text \n").unwrap();
+        assert!(back.rules.is_empty());
+        let (lib, _) = demo_library();
+        let rule = Rule::text(RuleField::Title, RuleOp::Contains, "");
+        assert!(!rule.matches(&lib.tracks()[0], &TrackStats::default(), 0));
+    }
+    #[test]
+    fn proof2_describe_nonfinite_is_honest() {
+        let r = Rule::number(RuleField::Year, RuleOp::Is, f64::NAN);
+        assert!(r.describe().contains("NaN"), "{}", r.describe());
+        let r = Rule::number(RuleField::Rating, RuleOp::AtLeast, f64::INFINITY);
+        assert!(!r.describe().contains("4294967295"), "{}", r.describe());
     }
 }

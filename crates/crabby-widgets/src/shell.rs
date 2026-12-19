@@ -168,6 +168,9 @@ pub fn access_descriptors(board: &Board, columns: usize) -> Vec<WidgetAccess> {
             };
             let refresh_label = match w.kind.refresh_interval_secs() {
                 Some(1) => "refreshes every second".to_string(),
+                Some(secs) if secs >= 120 && secs % 60 == 0 => {
+                    format!("refreshes every {} minutes", secs / 60)
+                }
                 Some(secs) => format!("refreshes every {secs} seconds"),
                 None => "no live source connected".to_string(),
             };
@@ -336,7 +339,8 @@ pub struct BoardHealth {
     pub widget_count: usize,
     pub capacity: usize,
     pub is_full: bool,
-    /// Widgets with no live provider (weather/media today) —
+    /// Widgets with no live provider (none of the shipped
+    /// kinds today; weather is Open-Meteo, media is MPRIS) —
     /// named so a status line never implies they are live.
     pub providerless_ids: Vec<u64>,
     /// Notes widgets with neither a note nor any to-do.
@@ -575,11 +579,17 @@ mod tests {
         assert_eq!((desc[0].grid_col, desc[0].grid_row), (1, 1));
         assert_eq!((desc[0].col_span, desc[0].row_span), (2, 2));
         assert!(desc[0].refresh_label.contains("second"));
-        // Weather/media never claim a live source.
+        // Weather/media name their real cadence.
         for d in &desc {
             let w = board.get(d.id).unwrap();
-            if matches!(w.kind, WidgetKind::Weather | WidgetKind::Media) {
-                assert_eq!(d.refresh_label, "no live source connected");
+            match w.kind {
+                WidgetKind::Weather => {
+                    assert_eq!(d.refresh_label, "refreshes every 30 minutes")
+                }
+                WidgetKind::Media => {
+                    assert_eq!(d.refresh_label, "refreshes every 2 seconds")
+                }
+                _ => {}
             }
             assert!(!d.description.is_empty() && !d.data_source.is_empty());
             assert_eq!(d.role, "group");
@@ -709,12 +719,12 @@ mod tests {
     }
 
     #[test]
-    fn board_health_names_providerless_empty_and_duplicates() {
+    fn board_health_names_empty_and_duplicates() {
         let mut board = Board::starter();
         let health = board_health(&board);
         assert_eq!(health.widget_count, 8);
         assert!(!health.is_full);
-        assert_eq!(health.providerless_ids.len(), 2, "weather + media");
+        assert!(health.providerless_ids.is_empty(), "all kinds have sources");
         assert_eq!(health.empty_notes_ids.len(), 1);
         assert!(health.duplicate_titles.is_empty());
         assert_eq!(health.kinds_present.len(), 8);

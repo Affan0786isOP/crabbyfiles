@@ -125,7 +125,13 @@
 //! Gaussian-mixture EM with k-means, SAT solving (DPLL,
 //! model counting, 2-SAT, MaxSAT, DIMACS), and persistent
 //! homology (Vietoris-Rips and general filtrations).
-//! Leap-19 adds `leap19`: exact integer network flows (Dinic,
+//! Leap-18 adds `leap18`: spectral methods (Chebyshev
+//! differentiation/collocation, Clenshaw-Curtis quadrature,
+//! Fourier spectral calculus), BFGS/L-BFGS/Levenberg-Marquardt/
+//! Powell optimisation, Delaunay/Voronoi/ear-clipping/clipping
+//! geometry, copulas and GEV/GPD extreme-value fits, and SDE
+//! schemes (Euler-Maruyama/Milstein, exact GBM/OU/CIR,
+//! Brownian bridges). Leap-19 adds `leap19`: exact integer network flows (Dinic,
 //! min-cost flow, Hopcroft–Karp, lower-bound circulations,
 //! transportation/assignment reductions), shortest-path depth
 //! (A*, Johnson, Yen k-shortest, Borůvka, Karp minimum mean
@@ -181,6 +187,18 @@
 //! trees (naive Bayes, DBSCAN, hierarchical clustering, LDA/QDA,
 //! MLP, Pegasos SVM), and shape-preserving / scattered
 //! interpolation (PCHIP, IDW, RBF, ordinary kriging).
+//! The agent facade (`agent`) exposes read-gated, audited
+//! verbs over every leap through Leap-23 (SAT/k-means/
+//! persistence, Clenshaw-Curtis/bivariate-normal/triangulation,
+//! special functions/NNLS/bin packing, regex/apportionment/
+//! Gauss-Legendre/Kepler, SHA-256/suffix array/permutations/
+//! knapsack, EOQ/newsvendor/SIR/Welch peak, PCHIP/Mohr/dew
+//! point/Colebrook), and `actions()` advertises every verb.
+//! The expression engine likewise reaches the Leap-18/19/20
+//! scalar functions (`airyai`, `fresnelc`, `expinte1`, `si`,
+//! `ci`, `dawson`, `eta`, `ellipk`/`ellipe`, `hurwitzzeta`,
+//! `legendrep`, `hermite`, `laguerre`, `bvncdf`, `kepler`)
+//! with typed domain errors outside each documented domain.
 //! Honest limits: there is no currency conversion (no live
 //! rates without a network service), and the agent API is a
 //! library facade, not a network endpoint.

@@ -103,7 +103,8 @@ pub use bake::{bake_annotations, import_pdf_annotations, BakeError, BakeMode};
 pub use decrypt::{decrypt_pdf, DecryptError, DecryptedPdf, EncryptionInfo};
 pub use document::{Document, OpenError, MAX_PDF_BYTES};
 pub use extract::{
-    extract_runs, extract_runs_with_forms, extract_runs_with_optional_content, layout_lines,
+    extract_runs, extract_runs_capped, extract_runs_with_forms, extract_runs_with_forms_capped,
+    extract_runs_with_optional_content, extract_runs_with_optional_content_capped, layout_lines,
     layout_text, FormResolver, PropertyDictResolver, ResolvedForm, TextLine, TextRun, TextWord,
 };
 pub use forms::{

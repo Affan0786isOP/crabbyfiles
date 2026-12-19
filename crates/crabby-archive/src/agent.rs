@@ -295,6 +295,17 @@ impl AgentApi {
         Ok(crate::analyze_listing(&self.doc.entries))
     }
 
+    /// Package/container metadata (DEB/RPM identity, scripts
+    /// listed-never-executed, unverified signatures, CAB
+    /// list-only entries). Read-only, no entry contents;
+    /// empty for formats without package metadata.
+    pub fn package_info(&self) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the archive".into());
+        }
+        Ok(self.doc.package_lines())
+    }
+
     pub fn test_integrity(&self) -> Result<IntegrityReport, String> {
         if !self.permissions.can_read {
             return Err("permission denied: agent may not read the archive".into());
@@ -475,6 +486,13 @@ impl AgentApi {
             mk(
                 "health",
                 "Listing health (duplicates/collisions/unsafe names)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "package_info",
+                "Package metadata (DEB/RPM/CAB identity, scripts, signature honesty)",
                 self.permissions.can_read,
                 false,
                 read_reason.clone(),
@@ -1206,6 +1224,36 @@ mod tests {
             .extract(None, Path::new("/tmp/x"), Overwrite::Skip, true, 101)
             .is_err());
         assert_eq!(api.audit().len(), 3);
+    }
+
+    #[test]
+    fn package_info_read_only_and_catalogued() {
+        let api = AgentApi::new(
+            crate::sample_deb_archive(),
+            None,
+            AgentPermissions::default(),
+        );
+        let lines = api.package_info().unwrap().join("\n");
+        assert!(lines.contains("crabby-sample 0.2.0 (amd64)"), "{lines}");
+        assert!(lines.contains("never executed"), "{lines}");
+        assert!(api
+            .actions()
+            .iter()
+            .any(|a| a.name == "package_info" && a.allowed && !a.requires_confirmation));
+        // No read grant: refused like every other read verb.
+        let denied = AgentApi::new(
+            crate::sample_deb_archive(),
+            None,
+            AgentPermissions {
+                can_read: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(denied.package_info().is_err());
+        assert!(denied
+            .actions()
+            .iter()
+            .any(|a| a.name == "package_info" && !a.allowed));
     }
 
     #[test]
