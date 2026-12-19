@@ -1,6 +1,8 @@
 //! Additional still formats: QOI and TGA (plus a QOI encoder for
-//! export), ICO/CUR icons, Netpbm PAM, PFM float maps and
-//! farbfeld. All are bounded and hostile-input safe:
+//! export), ICO/CUR icons, Netpbm PAM, PFM float maps,
+//! farbfeld and PCX (ZSoft Paintbrush: 1/2/4/8 bpp, 1/3/4
+//! planes, RLE scanlines, 16-colour header palette and the
+//! 256-colour trailer palette; plus a 24-bit PCX encoder). All are bounded and hostile-input safe:
 //! dimensions are capped before allocation, every read is checked,
 //! and unsupported variants are named errors, never panics.
 //!
@@ -1131,6 +1133,207 @@ fn gif_lzw(indices: &[u8], min_code_size: u8) -> Vec<u8> {
     out
 }
 
+// ---------------------------------------------------------- PCX
+
+/// Structural PCX sniff: the 0x0A manufacturer byte is weak
+/// magic, so every header field must also be consistent
+/// (version, RLE encoding, bits/plane, planes, even
+/// bytes-per-line covering the width) before we claim it.
+pub fn is_pcx(data: &[u8]) -> bool {
+    if data.len() < 128 || data[0] != 0x0A || data[1] > 5 || data[2] != 1 {
+        return false;
+    }
+    let bpp = data[3];
+    let planes = data[65];
+    if !matches!(bpp, 1 | 2 | 4 | 8) || !matches!(planes, 1 | 3 | 4) {
+        return false;
+    }
+    let xmin = u16::from_le_bytes([data[4], data[5]]) as u32;
+    let ymin = u16::from_le_bytes([data[6], data[7]]) as u32;
+    let xmax = u16::from_le_bytes([data[8], data[9]]) as u32;
+    let ymax = u16::from_le_bytes([data[10], data[11]]) as u32;
+    if xmax < xmin || ymax < ymin {
+        return false;
+    }
+    let w = xmax - xmin + 1;
+    let bpl = u16::from_le_bytes([data[66], data[67]]) as u32;
+    let need = (w * bpp as u32).div_ceil(8);
+    bpl >= need && bpl % 2 == 0 && bpl <= need.saturating_mul(4).max(need + 64)
+}
+
+/// Decode PCX: monochrome / CGA / EGA planar, 256-colour
+/// indexed (trailer palette), and 24-bit planar RGB (a 4th
+/// plane, when present, is intensity and ignored). PCX has no
+/// alpha; every pixel is opaque.
+pub fn decode_pcx(data: &[u8]) -> Result<Image, String> {
+    if !is_pcx(data) {
+        return Err("PCX: not a PCX file (bad header)".into());
+    }
+    let bpp = data[3] as usize;
+    let planes = data[65] as usize;
+    let xmin = u16::from_le_bytes([data[4], data[5]]) as u32;
+    let ymin = u16::from_le_bytes([data[6], data[7]]) as u32;
+    let xmax = u16::from_le_bytes([data[8], data[9]]) as u32;
+    let ymax = u16::from_le_bytes([data[10], data[11]]) as u32;
+    let (w, h) = (xmax - xmin + 1, ymax - ymin + 1);
+    let n = check_dims(w, h, "PCX")?;
+    let bpl = u16::from_le_bytes([data[66], data[67]]) as usize;
+    // 256-colour palette: 0x0C marker + 768 bytes at EOF.
+    let trailer_palette: Option<&[u8]> = if bpp == 8 && planes == 1 {
+        if data.len() >= 128 + 769 && data[data.len() - 769] == 0x0C {
+            Some(&data[data.len() - 768..])
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let header_palette = &data[16..64]; // 16 RGB triples
+    let palette_color = |index: usize| -> (u8, u8, u8) {
+        if let Some(pal) = trailer_palette {
+            let i = index.min(255) * 3;
+            (pal[i], pal[i + 1], pal[i + 2])
+        } else if index < 16 {
+            let i = index * 3;
+            (
+                header_palette[i],
+                header_palette[i + 1],
+                header_palette[i + 2],
+            )
+        } else {
+            let v = index as u8;
+            (v, v, v)
+        }
+    };
+    // RLE-decode scanline by scanline: each row is
+    // planes * bytes_per_line bytes of plane data.
+    let row_bytes = bpl * planes;
+    let mut pixels = vec![0u32; n];
+    let mut pos = 128usize;
+    let mut row = vec![0u8; row_bytes];
+    for y in 0..h as usize {
+        let mut filled = 0usize;
+        while filled < row_bytes {
+            let byte = *data.get(pos).ok_or("PCX: truncated RLE scanline data")?;
+            pos += 1;
+            if byte >= 0xC0 {
+                let count = (byte & 0x3F) as usize;
+                let value = *data.get(pos).ok_or("PCX: truncated RLE run")?;
+                pos += 1;
+                if count == 0 || filled + count > row_bytes {
+                    return Err("PCX: RLE run overruns scanline".into());
+                }
+                row[filled..filled + count].fill(value);
+                filled += count;
+            } else {
+                row[filled] = byte;
+                filled += 1;
+            }
+        }
+        for x in 0..w as usize {
+            let px = if bpp == 8 && planes >= 3 {
+                // Planar RGB: one scanline per channel.
+                argb(255, row[x], row[bpl + x], row[2 * bpl + x])
+            } else if bpp == 8 {
+                let (r, g, b) = palette_color(row[x] as usize);
+                argb(255, r, g, b)
+            } else if planes >= 3 {
+                // EGA-style bit planes: index bit p comes from
+                // plane p at this x (bpp is 1 in practice).
+                let mut index = 0usize;
+                for plane in 0..planes.min(4) {
+                    let byte = row[plane * bpl + x / 8];
+                    let bit = (byte >> (7 - (x % 8))) & 1;
+                    index |= (bit as usize) << plane;
+                }
+                let (r, g, b) = palette_color(index);
+                argb(255, r, g, b)
+            } else {
+                // Packed indices, most-significant first.
+                let per_byte = 8 / bpp;
+                let byte = row[x / per_byte];
+                let shift = 8 - bpp * ((x % per_byte) + 1);
+                let index = ((byte >> shift) & ((1u8 << bpp) - 1)) as usize;
+                if bpp == 1 && header_palette.iter().all(|&v| v == 0) {
+                    let v = if index == 1 { 255 } else { 0 };
+                    argb(255, v, v, v)
+                } else {
+                    let (r, g, b) = palette_color(index);
+                    argb(255, r, g, b)
+                }
+            };
+            pixels[y * w as usize + x] = px;
+        }
+    }
+    Ok(Image::new(w, h, pixels))
+}
+
+/// Encode 24-bit planar PCX (version 5, RLE). PCX has no alpha
+/// channel, so translucency flattens onto white, like JPEG
+/// export. Returns empty for malformed/oversized images.
+pub fn encode_pcx(img: &Image) -> Vec<u8> {
+    let (w, h) = (img.width, img.height);
+    if w == 0
+        || h == 0
+        || w > u16::MAX as u32
+        || h > u16::MAX as u32
+        || img.pixels.len() as u64 != w as u64 * h as u64
+    {
+        return Vec::new();
+    }
+    let bpl = (w + 1) & !1; // bytes per line, even
+    let mut out = vec![0u8; 128];
+    out[0] = 0x0A; // manufacturer
+    out[1] = 5; // version (256-colour capable)
+    out[2] = 1; // RLE
+    out[3] = 8; // bits per plane
+    out[8..10].copy_from_slice(&((w - 1) as u16).to_le_bytes());
+    out[10..12].copy_from_slice(&((h - 1) as u16).to_le_bytes());
+    out[12..14].copy_from_slice(&72u16.to_le_bytes());
+    out[14..16].copy_from_slice(&72u16.to_le_bytes());
+    out[65] = 3; // planes
+    out[66..68].copy_from_slice(&(bpl as u16).to_le_bytes());
+    out[68..70].copy_from_slice(&1u16.to_le_bytes()); // colour palette info
+    let flatten = |px: u32, shift: u32| -> u8 {
+        let a = ((px >> 24) & 0xff) as u32;
+        let c = (px >> shift) & 0xff;
+        ((c * a + 255 * (255 - a)) / 255) as u8
+    };
+    for y in 0..h as usize {
+        for shift in [16u32, 8, 0] {
+            // One RLE scanline per channel plane.
+            let mut x = 0usize;
+            while x < bpl as usize {
+                let value = if x < w as usize {
+                    flatten(img.pixels[y * w as usize + x], shift)
+                } else {
+                    0
+                };
+                let mut run = 1usize;
+                while x + run < bpl as usize && run < 63 {
+                    let next = if x + run < w as usize {
+                        flatten(img.pixels[y * w as usize + x + run], shift)
+                    } else {
+                        0
+                    };
+                    if next != value {
+                        break;
+                    }
+                    run += 1;
+                }
+                if run > 1 || value >= 0xC0 {
+                    out.push(0xC0 | run as u8);
+                    out.push(value);
+                } else {
+                    out.push(value);
+                }
+                x += run;
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1415,5 +1618,93 @@ mod tests {
         }
         // Mean per-channel error under 12/255.
         assert!(total_err < 64 * 64 * 3 * 12, "err {total_err}");
+    }
+    #[test]
+    fn pcx_24bit_roundtrip_and_alpha_flatten() {
+        let img = Image::new(
+            5,
+            3,
+            (0..15u32)
+                .map(|i| argb(255, (i * 16) as u8, 0xC8, (255 - i * 8) as u8))
+                .collect(),
+        );
+        let encoded = encode_pcx(&img);
+        assert!(is_pcx(&encoded));
+        let decoded = decode_pcx(&encoded).expect("decode pcx");
+        assert_eq!(decoded.pixels, img.pixels);
+        // Translucent red flattens toward white.
+        let ghost = Image::new(1, 1, vec![argb(128, 255, 0, 0)]);
+        let decoded = decode_pcx(&encode_pcx(&ghost)).unwrap();
+        assert_eq!(decoded.pixels[0], argb(255, 255, 127, 127));
+    }
+
+    #[test]
+    fn pcx_indexed_ega_and_mono() {
+        // 256-colour: 2x1 indices 1,2 with trailer palette.
+        let mut data = vec![0u8; 128];
+        data[0] = 0x0A;
+        data[1] = 5;
+        data[2] = 1;
+        data[3] = 8;
+        data[8] = 1; // xmax
+        data[65] = 1;
+        data[66] = 2; // bytes per line
+        data.extend_from_slice(&[1, 2]);
+        data.push(0x0C);
+        let mut pal = vec![0u8; 768];
+        pal[3..6].copy_from_slice(&[255, 0, 0]);
+        pal[6..9].copy_from_slice(&[0, 0, 255]);
+        data.extend_from_slice(&pal);
+        let img = decode_pcx(&data).unwrap();
+        assert_eq!(img.pixels, vec![argb(255, 255, 0, 0), argb(255, 0, 0, 255)]);
+
+        // EGA 1bpp 4 planes: pixel0 index 0b0101=5, pixel1 0.
+        let mut ega = vec![0u8; 128];
+        ega[0] = 0x0A;
+        ega[1] = 5;
+        ega[2] = 1;
+        ega[3] = 1;
+        ega[8] = 1;
+        ega[65] = 4;
+        ega[66] = 2;
+        ega[16 + 15..16 + 18].copy_from_slice(&[10, 20, 30]); // palette[5]
+                                                              // planes: p0 byte 0x80, p1 0x00, p2 0x80, p3 0x00 (bpl=2)
+        ega.extend_from_slice(&[0x80, 0, 0, 0, 0x80, 0, 0, 0]);
+        let img = decode_pcx(&ega).unwrap();
+        assert_eq!(img.pixels[0], argb(255, 10, 20, 30));
+        assert_eq!(img.pixels[1], argb(255, 0, 0, 0));
+
+        // Mono packed, zero header palette means black/white.
+        let mut mono = vec![0u8; 128];
+        mono[0] = 0x0A;
+        mono[1] = 5;
+        mono[2] = 1;
+        mono[3] = 1;
+        mono[8] = 7;
+        mono[65] = 1;
+        mono[66] = 2;
+        mono.extend_from_slice(&[0b1010_0000, 0]);
+        let img = decode_pcx(&mono).unwrap();
+        assert_eq!(img.pixels[0], argb(255, 255, 255, 255));
+        assert_eq!(img.pixels[1], argb(255, 0, 0, 0));
+    }
+
+    #[test]
+    fn pcx_hostile_inputs_are_named_errors() {
+        assert!(!is_pcx(b"\x0a not a pcx at all"));
+        let img = Image::new(4, 4, vec![argb(255, 1, 2, 3); 16]);
+        let encoded = encode_pcx(&img);
+        for cut in 0..encoded.len() {
+            // Truncation never panics; header-only cuts refuse.
+            let _ = decode_pcx(&encoded[..cut]);
+        }
+        assert!(decode_pcx(&encoded[..140]).is_err());
+        let mut mutated = encoded.clone();
+        for i in 0..mutated.len() {
+            let orig = mutated[i];
+            mutated[i] ^= 0xFF;
+            let _ = decode_pcx(&mutated);
+            mutated[i] = orig;
+        }
     }
 }

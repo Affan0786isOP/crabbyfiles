@@ -138,6 +138,12 @@ fn regular_file_seam(seam: &'static str, path: &Path) -> SeamReport {
             SeamState::Refused,
             format!("{shown} is a symlink; refusing to follow it"),
         ),
+        // Zero-size disk/firmware is a truncated placeholder,
+        // not a present image: refused, never all_present.
+        Ok(meta) if meta.is_file() && meta.len() == 0 => (
+            SeamState::Refused,
+            format!("{shown} is zero-size (empty); refusing to treat it as present"),
+        ),
         Ok(meta) if meta.is_file() => (
             SeamState::Present,
             format!("{shown} present ({} bytes, regular file)", meta.len()),
@@ -222,6 +228,20 @@ fn looking_glass_seam(lg: Option<&crate::vm::LookingGlassVm>) -> SeamReport {
     };
     let path = &lg.shm_path;
     let shown = path.display();
+    // Bound dimensions before any shm-size arithmetic: an
+    // out-of-range resolution from a stored spec must refuse
+    // here, not overflow/panic in the size computation.
+    if !(640..=7680).contains(&lg.width) || !(480..=4320).contains(&lg.height) {
+        return SeamReport {
+            seam,
+            state: SeamState::Refused,
+            detail: format!(
+                "{shown} Looking Glass resolution {}x{} outside 640..=7680 x \
+                 480..=4320; refusing to size the shm file",
+                lg.width, lg.height
+            ),
+        };
+    }
     let expected = u64::from(crate::looking_glass::shm_size_mib(lg.width, lg.height)) * 1024 * 1024;
     let (state, detail) = match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => (
@@ -438,5 +458,45 @@ mod tests {
         assert_eq!(report.configured(), 1);
         assert_eq!(report.present(), 1);
         assert!(report.all_present());
+    }
+
+    #[test]
+    fn zero_size_disk_and_firmware_refused_not_all_present() {
+        let dir = TempDir::new("zero");
+        let disk = dir.join("win.qcow2");
+        std::fs::write(&disk, b"").unwrap();
+        let code = dir.join("OVMF_CODE.fd");
+        std::fs::write(&code, b"code").unwrap();
+        let vars = dir.join("OVMF_VARS.fd");
+        std::fs::write(&vars, b"").unwrap();
+        let mut spec = SeamlessVmSpec::windows_default("win-zero", disk);
+        spec.firmware = Some(FirmwareSpec {
+            code_path: code,
+            vars_path: vars,
+            secure_boot: false,
+        });
+        let report = probe_vm_status(&spec);
+        assert_eq!(seam(&report, "disk").state, SeamState::Refused);
+        assert!(seam(&report, "disk").detail.contains("zero-size"));
+        assert_eq!(seam(&report, "firmware-code").state, SeamState::Present);
+        assert_eq!(seam(&report, "firmware-vars").state, SeamState::Refused);
+        assert!(!report.all_present());
+    }
+
+    #[test]
+    fn looking_glass_huge_dimensions_refused_without_overflow() {
+        let dir = TempDir::new("lg-huge");
+        let mut spec = SeamlessVmSpec::windows_default("win-lg", dir.join("win.qcow2"));
+        for (width, height) in [(u32::MAX, u32::MAX), (0, 0), (7681, 4320), (7680, 4321)] {
+            spec.looking_glass = Some(LookingGlassVm {
+                shm_path: dir.join("looking-glass"),
+                width,
+                height,
+            });
+            let report = probe_vm_status(&spec);
+            let lg = seam(&report, "looking-glass-shm");
+            assert_eq!(lg.state, SeamState::Refused, "{width}x{height}");
+            assert!(lg.detail.contains("outside"), "{}", lg.detail);
+        }
     }
 }

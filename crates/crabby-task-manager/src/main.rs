@@ -1222,28 +1222,54 @@ impl App {
         // Write sequentially and report partial success as
         // partial: files already written stay, and the status
         // names them instead of a bare "Export failed".
-        let jobs = [
+        // Selected process gets its diagnostic report too
+        // (local export for the machine's own user, so paths
+        // are included and the header says so; the agent verb
+        // is redacted by default).
+        let report_job = self.selected.and_then(|pid| {
+            build_process_report(
+                &self.rows,
+                pid,
+                self.inspection.as_ref(),
+                &self.health.findings,
+                ReportOptions {
+                    include_paths: true,
+                    ..ReportOptions::default()
+                },
+            )
+            .map(|report| {
+                (
+                    format!("crabby-task-manager-process-{pid}"),
+                    "txt".to_string(),
+                    report.text,
+                )
+            })
+        });
+        let mut jobs: Vec<(String, String, String)> = vec![
             (
-                "crabby-task-manager-snapshot",
-                "csv",
+                "crabby-task-manager-snapshot".into(),
+                "csv".into(),
                 export_csv(&self.rows),
             ),
             (
-                "crabby-task-manager-snapshot",
-                "json",
+                "crabby-task-manager-snapshot".into(),
+                "json".into(),
                 export_json(&self.rows, &self.snap),
             ),
             (
-                "crabby-task-manager-findings",
-                "csv",
+                "crabby-task-manager-findings".into(),
+                "csv".into(),
                 export_findings_csv(&self.health),
             ),
             (
-                "crabby-task-manager-history",
-                "csv",
+                "crabby-task-manager-history".into(),
+                "csv".into(),
                 export_history_csv(&self.history),
             ),
         ];
+        if let Some(job) = report_job {
+            jobs.push(job);
+        }
         let mut written: Vec<std::path::PathBuf> = Vec::new();
         let mut failure: Option<String> = None;
         for (stem, ext, body) in &jobs {

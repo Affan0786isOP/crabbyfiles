@@ -7,6 +7,87 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Integrator landing: chief chunks 1-5 + Remy Leap-13 (2026-12-19)
+- **One push-at-last landing** onto `b1c42fc2`: Remy Leap-13
+  Paint/Text Editor/Terminal/Calculator/Clock/Clipboard
+  (#685-#690) and chief offline chunks 1-5 (Explorer
+  trash batch/sort/prune/health + cleanup fingerprint;
+  Browser PSL/CHIPS/image-button/scrolling; Viewer
+  PCX/XMP/hue-gray-sepia; Mail CardDAV dialog+sync, Calendar
+  scheduling dialog, Notes custom reminder; Archive TAR.BZ2,
+  PDF merge/split GUI, Media XSPF GUI, Store portability
+  GUI, Backup editor, Office TOC/stats/slides GUI; swoop
+  fold-in + Settings display gate). Glint had no open PRs
+  (local offline union still in progress, nothing pushed).
+- **`files.cleanup_plan` unioned to one implementation**:
+  kind-aware in-walk policy exclusion + broken-link grant
+  check (chunk 5) with categories filter, protected-root
+  refusal, and plan fingerprint (chunk 1); flattened
+  response carries scanned_at/depth_limited/complete.
+  Excluded entries are counted only, never named; nothing
+  is trashed by the verb.
+- **New verbs wired honestly, none faked**:
+  `task_manager.process_report` (redacted by default;
+  unredacted paths/cmdline need the cmdline grant, audited),
+  `image_viewer.write_metadata_copy` (XMP embed into a new
+  crabby-export copy, host-confirmation, undo deletes the
+  tagged copy), and office `writer_toc` / `writer_stats` /
+  `writer_insert_toc` / `slides_find` / `slides_replace_all`
+  / `slides_timing` (sensitive reads; writes confirm-gated,
+  not bus-undoable).
+- **Catalog re-measured 761** (739 fold-in + 6 office +
+  process_report + write_metadata_copy + 14 facade-action
+  descriptors auto-counted from main/Remy Leap-12/13 since
+  the chunk base); pin updated everywhere (apps.rs, bus/
+  host/ttev tests, README, architecture, checklist, draft
+  notes). Gallery recounted exact: header == disk == 2,163
+  PNGs, every disk path indexed, no drift.
+- Proof owed is recorded in `docs/TESTING_BACKLOG.md`
+  (chunk 1/2/4 test suites unrun at landing, GUI
+  Light/Dark/Glass renders, real-hardware proof). CI stays
+  off; nothing signed, published, or outreached.
+
+### Settings display advertised-mode gate (2026-12-18, chief chunk 5)
+- **Unadvertised resolutions no longer reach xrandr**: the
+  direct GUI apply paths (`apply_display_mode` and the
+  `display.resolution` backend suffix) now check
+  `display_mode_advertised` first. When the monitor advertises
+  a mode list, a stored resolution outside it stays stored
+  with an honest in-row suffix ("not an advertised mode for
+  this monitor") instead of a doomed/unsafe xrandr call; no
+  monitor detected is named too. An empty mode list (probe
+  learned nothing) keeps the previous validated-attempt
+  behavior. No new agent verbs; catalog stays 739.
+### Swoop agent fold-in: catalog recount 739 (2026-12-18)
+- **Thirteen swoop verbs wired into the agent bus**, none
+  faked: `notes.set_recurring_reminder` (exact undo incl.
+  recurrence anchor), `mail.carddav_sync_preview` (sensitive,
+  stateless), `archive.edit` (rename/delete/add/replace into
+  a new archive, undo deletes it), `backup.rotation_plan`
+  (plan only; execution stays CLI with the seed file),
+  `media.import_playlist` / `media.export_playlist` (export
+  sensitive: paths disclosed), `pdf.split_plan`,
+  `store.import_preview` (plan only; host store-home opt-in
+  via `P1Options.store_home`, refused without one), and
+  `files.cleanup_plan` (Explorer cleanup recommendations as
+  a read-only, policy-filtered plan; nothing trashed,
+  credential/denied/hidden excluded inside the walk and
+  counted only, escaping links excluded entirely) are newly
+  advertised (+9). `task_manager.process_inspector`
+  (sensitive), `task_manager.set_efficiency_mode`,
+  `task_manager.set_affinity`, and
+  `image_viewer.strip_metadata_copy` were already counted
+  unavailable and are now wired available (host-confirmation
+  for the writers; undo restores previous nice/mask or
+  deletes the stripped copy). Measured catalog 739 (the old 691 pin was stale by 39:
+  730 descriptors were actually registered at fold-in base,
+  +9 newly advertised here). Catalog pin 739 everywhere
+  (README, architecture, checklist, draft notes);
+  `packaging/check-release-facts.py` green. Gallery
+  recounted exact: header == refs == disk == 2,163; stale
+  2,154 claims in README/architecture/checklist/draft notes
+  fixed and duplicated count lines from merges removed.
+
 ### Explorer network + archive-open worker jobs (2026-12-18)
 - **Network locations no longer block the window**: connect,
   browse, download (single + recursive), paste-upload, delete,

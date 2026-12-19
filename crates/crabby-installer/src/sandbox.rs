@@ -104,20 +104,75 @@ fn under(path: &Path, dir: &str) -> bool {
     path == Path::new(dir) || path.starts_with(dir)
 }
 
-/// Mountpoints and mount sources from /proc/mounts text
-/// (octal escapes in paths are not decoded; a path needing
-/// them is refused by the other checks or simply not matched —
-/// the sandbox errs on the side of the checks it can prove).
+/// Decode one `/proc/mounts` path field. The kernel octal-
+/// escapes space, tab, newline and backslash (`\040`, `\011`,
+/// `\012`, `\134`) so fields stay whitespace-free; a mountpoint
+/// or source containing a space therefore never string-matches
+/// the real path until decoded — and an undecoded comparison
+/// would silently miss exactly the mounted paths with spaces.
+fn decode_mount_field(field: &str) -> PathBuf {
+    let bytes = field.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && bytes[i + 1..i + 4]
+                .iter()
+                .all(|b| (b'0'..=b'7').contains(b))
+        {
+            let v = (bytes[i + 1] - b'0') * 64 + (bytes[i + 2] - b'0') * 8 + (bytes[i + 3] - b'0');
+            out.push(v);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(std::ffi::OsString::from_vec(out))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(&out).into_owned())
+    }
+}
+
+/// Mountpoints and mount sources from /proc/mounts text, with
+/// kernel octal escapes decoded so space-containing paths
+/// match the real filesystem path.
 fn mounted_paths(mounts_text: &str) -> Vec<PathBuf> {
     let mut v = Vec::new();
     for line in mounts_text.lines() {
         let mut fields = line.split_whitespace();
         if let (Some(source), Some(point)) = (fields.next(), fields.next()) {
-            v.push(PathBuf::from(source));
-            v.push(PathBuf::from(point));
+            v.push(decode_mount_field(source));
+            v.push(decode_mount_field(point));
         }
     }
     v
+}
+
+/// First existing parent component of `path` that is a symlink,
+/// if any. The image file itself is checked separately; a
+/// symlinked parent means the checked lexical path is not the
+/// written path (the link can point at a system tree, another
+/// user's home, or swap targets between check and open), so it
+/// refuses even when the canonical target looks harmless.
+fn symlinked_parent(path: &Path) -> Option<PathBuf> {
+    let parent = path.parent()?;
+    let mut cur = PathBuf::new();
+    for c in parent.components() {
+        cur.push(c.as_os_str());
+        if let Ok(md) = std::fs::symlink_metadata(&cur) {
+            if md.file_type().is_symlink() {
+                return Some(cur);
+            }
+        }
+    }
+    None
 }
 
 fn header_block(lines: &[String]) -> Vec<u8> {
@@ -232,6 +287,17 @@ pub fn execute_sandbox_with_mounts(
     // back to the lexical form when the path does not exist so
     // the directory refusals still fire for e.g. /dev/nope.
     let canonical = std::fs::canonicalize(&lexical).unwrap_or_else(|_| lexical.clone());
+    if let Some(link) = symlinked_parent(&lexical) {
+        refusals.push(refusal(
+            "symlink-parent",
+            format!(
+                "image path {} passes through symlinked directory {}; \
+                 symlinked parents are refused so the checked path is the written path",
+                image.display(),
+                link.display()
+            ),
+        ));
+    }
     for dir in VIRTUAL_DIRS {
         if under(&lexical, dir) || under(&canonical, dir) {
             refusals.push(refusal(
@@ -261,6 +327,11 @@ pub fn execute_sandbox_with_mounts(
             ));
         }
     }
+    // Identity of the validated file, re-checked through the
+    // open handle so a swap between validation and open (to a
+    // symlink, device, or another regular file) refuses.
+    #[cfg(unix)]
+    let mut validated_id: Option<(u64, u64)> = None;
     match std::fs::symlink_metadata(&lexical) {
         Err(_) => refusals.push(refusal(
             "image-missing",
@@ -271,6 +342,11 @@ pub fn execute_sandbox_with_mounts(
             ),
         )),
         Ok(link_meta) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                validated_id = Some((link_meta.dev(), link_meta.ino()));
+            }
             if link_meta.file_type().is_symlink() {
                 refusals.push(refusal(
                     "symlink-target",
@@ -345,7 +421,22 @@ pub fn execute_sandbox_with_mounts(
     let bundle = bundle.expect("bundle present when no refusals");
 
     // --- write inert layout metadata, image file only ---
-    let mut file = OpenOptions::new().write(true).open(&lexical).map_err(|e| {
+    let mut opts = OpenOptions::new();
+    opts.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NOFOLLOW: a symlink swapped in after validation is
+        // refused by the open itself, never followed to a
+        // device or another file. O_NONBLOCK: a fifo swapped in
+        // refuses instead of blocking the write-open.
+        #[cfg(target_os = "macos")]
+        const FLAGS: i32 = 0x0004 | 0x0100; // O_NONBLOCK | O_NOFOLLOW
+        #[cfg(not(target_os = "macos"))]
+        const FLAGS: i32 = 0o4000 | 0o400000; // O_NONBLOCK | O_NOFOLLOW
+        opts.custom_flags(FLAGS);
+    }
+    let mut file = opts.open(&lexical).map_err(|e| {
         vec![refusal(
             "image-unwritable",
             format!("cannot open image: {e}"),
@@ -364,6 +455,24 @@ pub fn execute_sandbox_with_mounts(
             "image-changed",
             "image changed between validation and open; refusing".into(),
         )]);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if validated_id != Some((meta.dev(), meta.ino())) {
+            return Err(vec![refusal(
+                "image-changed",
+                "image identity changed between validation and open; refusing".into(),
+            )]);
+        }
+        use std::os::unix::fs::FileTypeExt;
+        let ft = meta.file_type();
+        if ft.is_block_device() || ft.is_char_device() {
+            return Err(vec![refusal(
+                "device-target",
+                "opened image is a device; the sandbox writes regular files only".into(),
+            )]);
+        }
     }
 
     let mut actions = vec![
@@ -589,6 +698,62 @@ mod tests {
         let err = execute_sandbox_with_mounts(&state, &digest(&state), &small, "").unwrap_err();
         assert!(codes(&err).contains(&"image-too-small"), "{err:?}");
         std::fs::remove_dir_all(small.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn mounted_space_containing_path_matches_after_octal_decode() {
+        // /proc/mounts escapes the space as \040; the raw field
+        // never equals the real path, so decoding is what makes
+        // this refusal fire at all.
+        let state = ready();
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-sandbox-test-{}-space dir",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("image.img");
+        let f = std::fs::File::create(&img).unwrap();
+        f.set_len(512 * GIB).unwrap();
+        drop(f);
+        let escaped = img.display().to_string().replace(' ', "\\040");
+        assert!(escaped.contains("\\040"));
+        // As mount source and as mountpoint, both refuse.
+        for mounts in [
+            format!("{escaped} /mnt/fixture ext4 rw 0 0\n"),
+            format!("/dev/loop0 {escaped} ext4 rw 0 0\n"),
+        ] {
+            let err =
+                execute_sandbox_with_mounts(&state, &digest(&state), &img, &mounts).unwrap_err();
+            assert!(codes(&err).contains(&"mounted-path"), "{mounts}: {err:?}");
+        }
+        // Decoder unit checks: tab/newline/backslash escapes.
+        assert_eq!(
+            decode_mount_field("/a\\040b\\011c\\012d\\134e"),
+            PathBuf::from("/a b\tc\nd\\e")
+        );
+        assert_eq!(decode_mount_field("/plain"), PathBuf::from("/plain"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_parent_directory_refuses() {
+        let state = ready();
+        let img = temp_image("linkparent", 512 * GIB);
+        let dir = img.parent().unwrap().to_path_buf();
+        let link = dir.join("linkdir");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        let via_link = link.join("image.img");
+        let err = execute_sandbox_with_mounts(&state, &digest(&state), &via_link, "").unwrap_err();
+        assert!(codes(&err).contains(&"symlink-parent"), "{err:?}");
+        // Refusal wrote nothing through the link.
+        let mut buf = [0u8; 16];
+        std::fs::File::open(&img)
+            .unwrap()
+            .read_exact(&mut buf)
+            .unwrap();
+        assert_eq!(buf, [0u8; 16]);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

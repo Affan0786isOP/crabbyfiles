@@ -40,6 +40,18 @@
 #define ShellDllName "crabby_shell.dll"
 #define RepoRoot "..\.."
 
+; Stub-marker guard: build-installer.ps1 -StubBinaries copies
+; where.exe over every catalog exe and leaves this marker. A
+; direct ISCC compile over those stubs would produce a
+; publishable-looking setup.exe full of stubs, so refuse at
+; preprocessor time. Only build-installer.ps1's explicit
+; -StubBinaries mode passes /DAllowStubBinaries.
+#ifexist RepoRoot + "\target\release\.crabby-stub-binaries"
+#ifndef AllowStubBinaries
+#error Stub binaries marker present (target\release\.crabby-stub-binaries): rebuild the real suite and delete the marker, or compile via build-installer.ps1 -StubBinaries for a stub smoke build.
+#endif
+#endif
+
 [Setup]
 ; AppId is the upgrade/uninstall identity: do not change it for
 ; the suite, or existing installs stop upgrading in place.
@@ -66,6 +78,10 @@ SolidCompression=yes
 WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+; Windows 10 1809 (build 17763) floor: the oldest Windows the
+; suite is expected to run on; older builds get Inno's
+; version refusal instead of a broken install.
+MinVersion=10.0.17763
 ; Per-user install by default; no admin rights needed.
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog commandline
@@ -79,6 +95,12 @@ SetupIconFile={#RepoRoot}\assets\icons\crabbyfiles.ico
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Messages]
+; Unsigned-build honesty in the wizard itself (no extra
+; InfoBeforeFile to keep in sync): SmartScreen will already
+; have warned; say plainly why and what to verify.
+WelcomeLabel2=This will install [name/ver] on your computer.%n%nThis build is unsigned: Windows SmartScreen may warn that the publisher is unknown. That is expected until code signing exists, but only continue if you downloaded this installer from the official CrabbyFiles GitHub release and its SHA-256 matches that release's SHA256SUMS.txt.%n%nIt is recommended that you close all other applications before continuing.
 
 [Types]
 Name: "full"; Description: "CrabbyFiles + suite apps and tools"

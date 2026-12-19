@@ -102,7 +102,7 @@ pub fn parse_diskstats(text: &str) -> Vec<DiskIo> {
 pub fn sample_disk_io() -> Vec<DiskIo> {
     #[cfg(target_os = "linux")]
     {
-        std::fs::read_to_string("/proc/diskstats")
+        crate::read_bounded_text(std::path::Path::new("/proc/diskstats"), 4 * 1024 * 1024)
             .map(|s| parse_diskstats(&s))
             .unwrap_or_default()
     }
@@ -255,7 +255,7 @@ pub fn parse_mountinfo(text: &str) -> Vec<MountInfo> {
 pub fn sample_mountinfo() -> Vec<MountInfo> {
     #[cfg(target_os = "linux")]
     {
-        std::fs::read_to_string("/proc/self/mountinfo")
+        crate::read_bounded_text(std::path::Path::new("/proc/self/mountinfo"), 4 * 1024 * 1024)
             .map(|s| parse_mountinfo(&s))
             .unwrap_or_default()
     }
@@ -365,9 +365,9 @@ pub fn capacity_summary(snap: &DiskSnapshot) -> CapacitySummary {
         }
         if let Some(u) = v.usage {
             s.volumes += 1;
-            s.total_bytes += u.total_bytes;
-            s.used_bytes += u.used_bytes();
-            s.available_bytes += u.available_bytes;
+            s.total_bytes = s.total_bytes.saturating_add(u.total_bytes);
+            s.used_bytes = s.used_bytes.saturating_add(u.used_bytes());
+            s.available_bytes = s.available_bytes.saturating_add(u.available_bytes);
             match u.pressure() {
                 crate::Pressure::Warning => s.warning += 1,
                 crate::Pressure::Critical => s.critical += 1,
@@ -387,7 +387,7 @@ pub fn filesystem_mix(snap: &DiskSnapshot) -> Vec<(String, usize, u64)> {
         }
         let e = map.entry(v.filesystem.clone()).or_default();
         e.0 += 1;
-        e.1 += v.usage.map(|u: Usage| u.total_bytes).unwrap_or(0);
+        e.1 = e.1.saturating_add(v.usage.map(|u: Usage| u.total_bytes).unwrap_or(0));
     }
     let mut out: Vec<_> = map.into_iter().map(|(f, (c, b))| (f, c, b)).collect();
     out.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
@@ -448,6 +448,7 @@ mod tests {
     #[test]
     fn capacity_dedupes_bind_mounts() {
         let snap = DiskSnapshot {
+            captured_at: crate::now_unix_secs(),
             volumes: vec![
                 vol("/", "/dev/sda1", "ext4", 1000, 100),
                 vol("/bind", "/dev/sda1", "ext4", 1000, 100),

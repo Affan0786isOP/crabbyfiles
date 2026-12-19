@@ -419,8 +419,10 @@ external dependencies, no telemetry):
   and document statistics (words/chars/sentences/reading and
   speaking minutes). Slides gained deck-wide find/replace
   (shape text + notes, one undo step) and a presenter timing
-  plan from notes word counts. GUI buttons for TOC/stats/
-  deck find/timing and bus verbs for them are still owed;
+  plan from notes word counts. Chunk-4 wired the GUI (Writer
+  Contents/Stats ribbon, Slides Find/Replace prompts + Timing)
+  and agent verbs writer.toc/stats/insert_toc,
+  slides.find/replace_all/timing; bus registration still owed;
   ROW()/COLUMN() with no argument and bracket-relative R1C1
   ADDRESS need a host cell the evaluator does not carry and
   are honest `#VALUE!`.
