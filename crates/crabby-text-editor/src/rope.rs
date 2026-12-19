@@ -46,8 +46,12 @@ pub const MAX_CHUNK_BYTES: usize = 4096;
 /// Chunks smaller than this are merge candidates in rebalance.
 pub const MIN_CHUNK_BYTES: usize = 256;
 /// Cap on chunk count; past it construction/edits rebalance or
-/// refuse rather than growing without bound.
-pub const MAX_CHUNKS: usize = 16_384;
+/// refuse rather than growing without bound. Sized against
+/// [`MAX_ROPE_BYTES`]: a full 64 MiB rope at the >= 2 KiB
+/// effective chunk size `chunk_text` uses for large inputs
+/// needs at most 32,768 chunks, so the byte cap — not the
+/// chunk cap — is what refuses oversized text.
+pub const MAX_CHUNKS: usize = 32_768;
 /// Cap on bytes materialised by one `slice` call.
 pub const MAX_SLICE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -125,14 +129,26 @@ fn snap_down(text: &str, mut offset: usize) -> usize {
 /// Split `text` into chunk strings of at most
 /// [`MAX_CHUNK_BYTES`], preferring breaks after a newline once
 /// past [`TARGET_CHUNK_BYTES`]. Never splits a scalar.
+///
+/// For large inputs the newline search starts later — at
+/// `ceil(len / MAX_CHUNKS)` — so every non-final chunk is at
+/// least that large and the chunk count stays within
+/// [`MAX_CHUNKS`] for any text within [`MAX_ROPE_BYTES`].
+/// Without this, line-structured text chunked at ~1 KiB hit
+/// the chunk cap around 17-32 MiB and `from_str` refused text
+/// well under the 64 MiB byte cap. If no newline falls in the
+/// window, the cut is hard at [`MAX_CHUNK_BYTES`] (snapped to
+/// a char boundary).
 fn chunk_text(text: &str) -> Vec<String> {
+    let min_chunk = text.len().div_ceil(MAX_CHUNKS);
+    let search_start = TARGET_CHUNK_BYTES.max(min_chunk).min(MAX_CHUNK_BYTES);
     let mut out = Vec::new();
     let mut rest = text;
     while rest.len() > MAX_CHUNK_BYTES {
-        // Search window: [TARGET, MAX] for a newline break.
+        // Search window: [search_start, MAX] for a newline break.
         let mut cut = None;
         let window_end = snap_down(rest, MAX_CHUNK_BYTES);
-        let mut i = TARGET_CHUNK_BYTES.min(window_end);
+        let mut i = search_start.min(window_end);
         while i < window_end {
             if rest.as_bytes()[i] == b'\n' {
                 cut = Some(i + 1);
@@ -385,9 +401,10 @@ impl Rope {
             if !right.is_empty() {
                 fresh.push(Chunk::new(right));
             }
-            if self.chunks.len() + fresh.len() > MAX_CHUNKS + 1 {
-                return Err("insert would exceed chunk cap".into());
-            }
+            // No chunk-cap refusal here: the post-insert
+            // rebalance below re-chunks if the splice pushed
+            // the count over MAX_CHUNKS (byte cap already
+            // checked, so re-chunking always fits).
             self.chunks.splice(idx..=idx, fresh);
         } else {
             self.chunks[idx].text.insert_str(inner, text);
@@ -542,6 +559,21 @@ impl Rope {
     /// Returns chunk count before/after as `(before, after)`.
     pub fn rebalance(&mut self) -> (usize, usize) {
         let before = self.chunks.len();
+        if before > MAX_CHUNKS {
+            // Merging neighbours cannot guarantee the cap (e.g.
+            // concat of two near-cap ropes whose chunks are all
+            // already >= TARGET): re-chunk the whole text,
+            // which `chunk_text` sizes to fit MAX_CHUNKS for
+            // any rope within the byte cap.
+            let text = self.to_string();
+            self.chunks = chunk_text(&text).into_iter().map(Chunk::new).collect();
+            return (before, self.chunks.len());
+        }
+        // Merge target grows with rope size so a large rope's
+        // chunks stay big enough for the chunk cap.
+        let merge_limit = TARGET_CHUNK_BYTES
+            .max(self.bytes.div_ceil(MAX_CHUNKS))
+            .min(MAX_CHUNK_BYTES);
         let mut out: Vec<Chunk> = Vec::with_capacity(before);
         let mut pending = String::new();
         for c in std::mem::take(&mut self.chunks) {
@@ -550,7 +582,7 @@ impl Rope {
                     out.push(Chunk::new(std::mem::take(&mut pending)));
                 }
                 out.extend(chunk_text(&c.text).into_iter().map(Chunk::new));
-            } else if pending.len() + c.bytes() <= TARGET_CHUNK_BYTES {
+            } else if pending.len() + c.bytes() <= merge_limit {
                 pending.push_str(&c.text);
             } else {
                 if !pending.is_empty() {
@@ -567,6 +599,13 @@ impl Rope {
             out.push(Chunk::new(pending));
         }
         self.chunks = out;
+        if self.chunks.len() > MAX_CHUNKS {
+            // Splitting oversized chunks pushed us over: same
+            // re-chunk guarantee as above, never return over cap
+            // for a rope within the byte cap.
+            let text = self.to_string();
+            self.chunks = chunk_text(&text).into_iter().map(Chunk::new).collect();
+        }
         (before, self.chunks.len())
     }
 
@@ -822,6 +861,47 @@ mod tests {
         assert_eq!(rope.to_string(), "ok");
         assert!(rope.replace(0, 2, &big_insert).is_err());
         assert_eq!(rope.to_string(), "ok");
+    }
+
+    #[test]
+    fn line_structured_large_text_within_byte_cap() {
+        // Regression: ~20 MiB of short lines used to chunk at
+        // ~1 KiB, exceed MAX_CHUNKS and be refused despite the
+        // 64 MiB byte cap.
+        let line = format!("{}\n", "x".repeat(63));
+        let text = line.repeat(320_000);
+        assert!(text.len() > 17 * 1024 * 1024 && text.len() < MAX_ROPE_BYTES);
+        let rope = Rope::from_str(&text).expect("within byte cap must build");
+        assert!(rope.chunk_count() <= MAX_CHUNKS);
+        assert_eq!(rope.len_bytes(), text.len());
+        assert_eq!(rope.to_string(), text);
+        rope.validate().unwrap();
+        let (n, largest) = chunk_plan(&text);
+        assert!(n <= MAX_CHUNKS && largest <= MAX_CHUNK_BYTES);
+    }
+
+    #[test]
+    fn insert_concat_rebalance_enforces_chunk_cap() {
+        // White-box: ropes already over the chunk cap (as a
+        // concat of two near-cap ropes can produce) must come
+        // back under it after insert/concat, text intact.
+        let mk = |chunks: usize| Rope {
+            bytes: chunks * 5,
+            chunks: (0..chunks).map(|_| Chunk::new("abcd\n".into())).collect(),
+        };
+        let mut a = mk(MAX_CHUNKS / 2 + 100);
+        let b = mk(MAX_CHUNKS / 2 + 100);
+        let want = a.len_bytes() + b.len_bytes();
+        a.concat(b).unwrap();
+        assert!(a.chunk_count() <= MAX_CHUNKS, "{}", a.chunk_count());
+        assert_eq!(a.len_bytes(), want);
+        a.validate().unwrap();
+
+        let mut c = mk(MAX_CHUNKS + 500);
+        c.insert(0, "z").unwrap();
+        assert!(c.chunk_count() <= MAX_CHUNKS, "{}", c.chunk_count());
+        assert!(c.to_string().starts_with('z'));
+        c.validate().unwrap();
     }
 
     #[test]

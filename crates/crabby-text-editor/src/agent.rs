@@ -2940,9 +2940,21 @@ impl AgentApi {
     pub fn rope_stats_tab(&mut self, tab: usize, now: i64) -> Result<RopeStats, String> {
         self.body_gate("rope_stats_tab", tab, now)?;
         self.doc_or_err("rope_stats_tab", tab, now)?;
-        let stats = Rope::from_str(&self.editor.tabs[tab].text)
-            .map(|r| r.stats())
-            .unwrap_or_default();
+        // Surface refusal (e.g. text over the rope byte cap)
+        // instead of reporting zeroed stats as success.
+        let stats = match Rope::from_str(&self.editor.tabs[tab].text) {
+            Ok(r) => r.stats(),
+            Err(e) => {
+                self.log(
+                    now,
+                    "rope_stats_tab",
+                    format!("rope stats refused for tab {tab}: {e}"),
+                    false,
+                    "no state changed",
+                );
+                return Err(e);
+            }
+        };
         self.log(
             now,
             "rope_stats_tab",
@@ -4189,6 +4201,19 @@ mod leap9_agent_tests {
         // 46 catalog entries before Leap-9, +3 = 49, +4 in
         // Leap-10 = 53, +4 in Leap-11 = 57.
         assert_eq!(names.len(), 63);
+    }
+
+    #[test]
+    fn rope_stats_oversized_tab_errors_not_zero_stats() {
+        let now = 1_700_003_100;
+        let text = "x".repeat(crate::rope::MAX_ROPE_BYTES + 1);
+        let perms = AgentPermissions {
+            can_read_body: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(editor_with(&text), perms);
+        assert!(api.rope_stats_tab(0, now).is_err());
+        assert!(api.audit().iter().any(|e| !e.ok));
     }
 }
 

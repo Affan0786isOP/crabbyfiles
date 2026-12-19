@@ -192,7 +192,9 @@ struct Scan {
 }
 
 fn scan(text: &str, opts: &DiagnoseOptions) -> Scan {
-    let text = if text.len() > MAX_SCAN_BYTES {
+    // Exactly MAX_SCAN_BYTES is fully scanned, not truncated.
+    let truncated_input = text.len() > MAX_SCAN_BYTES;
+    let text = if truncated_input {
         let mut end = MAX_SCAN_BYTES;
         while end > 0 && !text.is_char_boundary(end) {
             end -= 1;
@@ -201,7 +203,6 @@ fn scan(text: &str, opts: &DiagnoseOptions) -> Scan {
     } else {
         text
     };
-    let truncated_input = text.len() >= MAX_SCAN_BYTES;
     let mut diag = BracketDiagnosis {
         truncated: truncated_input,
         ..Default::default()
@@ -211,6 +212,11 @@ fn scan(text: &str, opts: &DiagnoseOptions) -> Scan {
     let mut line_depth: Vec<usize> = vec![0];
     let mut line = 0usize;
     let mut col = 0usize;
+    // True while everything so far on the current line is
+    // whitespace; tracked incrementally so the `#`-comment
+    // check below is O(1) instead of rescanning the line
+    // prefix for every `#` (quadratic on `#`-heavy lines).
+    let mut line_blank = true;
     let mut chars = text.char_indices().peekable();
     let push_issue = |diag: &mut BracketDiagnosis, issue: BracketIssue| {
         if diag.issues.len() < MAX_ISSUES {
@@ -222,6 +228,7 @@ fn scan(text: &str, opts: &DiagnoseOptions) -> Scan {
     while let Some((offset, c)) = chars.next() {
         // Lexical skipping: strings.
         if opts.skip_strings && (c == '"' || c == '\'' || c == '`') {
+            line_blank = false;
             let quote = c;
             col += 1;
             while let Some((_, sc)) = chars.next() {
@@ -233,7 +240,10 @@ fn scan(text: &str, opts: &DiagnoseOptions) -> Scan {
                         if esc == '\n' {
                             line += 1;
                             col = 0;
+                            line_blank = true;
                             line_depth.push(stack.len());
+                        } else if !esc.is_whitespace() {
+                            line_blank = false;
                         }
                     }
                     continue;
@@ -241,11 +251,15 @@ fn scan(text: &str, opts: &DiagnoseOptions) -> Scan {
                 if sc == '\n' {
                     line += 1;
                     col = 0;
+                    line_blank = true;
                     line_depth.push(stack.len());
                     if quote != '`' {
                         break; // unterminated string ends at EOL
                     }
                     continue;
+                }
+                if !sc.is_whitespace() {
+                    line_blank = false;
                 }
                 if sc == quote {
                     break;
@@ -257,10 +271,12 @@ fn scan(text: &str, opts: &DiagnoseOptions) -> Scan {
         if opts.skip_comments && c == '/' {
             match chars.peek() {
                 Some(&(_, '/')) => {
+                    line_blank = false;
                     for (_, sc) in chars.by_ref() {
                         if sc == '\n' {
                             line += 1;
                             col = 0;
+                            line_blank = true;
                             line_depth.push(stack.len());
                             break;
                         }
@@ -268,6 +284,7 @@ fn scan(text: &str, opts: &DiagnoseOptions) -> Scan {
                     continue;
                 }
                 Some(&(_, '*')) => {
+                    line_blank = false;
                     chars.next();
                     col += 2;
                     let mut prev = '\0';
@@ -275,9 +292,13 @@ fn scan(text: &str, opts: &DiagnoseOptions) -> Scan {
                         if sc == '\n' {
                             line += 1;
                             col = 0;
+                            line_blank = true;
                             line_depth.push(stack.len());
                         } else {
                             col += 1;
+                            if !sc.is_whitespace() {
+                                line_blank = false;
+                            }
                         }
                         if prev == '*' && sc == '/' {
                             break;
@@ -293,16 +314,13 @@ fn scan(text: &str, opts: &DiagnoseOptions) -> Scan {
             // `#` line comment only at line start (after
             // whitespace) to avoid eating C preprocessor-ish /
             // colour literals mid-line… still lexical, honest.
-            let at_line_start = col == 0
-                || text[..offset]
-                    .rsplit('\n')
-                    .next()
-                    .is_some_and(|p| p.trim().is_empty());
-            if at_line_start {
+            if line_blank {
+                line_blank = false;
                 for (_, sc) in chars.by_ref() {
                     if sc == '\n' {
                         line += 1;
                         col = 0;
+                        line_blank = true;
                         line_depth.push(stack.len());
                         break;
                     }
@@ -313,8 +331,12 @@ fn scan(text: &str, opts: &DiagnoseOptions) -> Scan {
         if c == '\n' {
             line += 1;
             col = 0;
+            line_blank = true;
             line_depth.push(stack.len());
             continue;
+        }
+        if !c.is_whitespace() {
+            line_blank = false;
         }
         let is_angle = c == '<' || c == '>';
         if !is_angle || opts.angle_brackets {
@@ -333,7 +355,8 @@ fn scan(text: &str, opts: &DiagnoseOptions) -> Scan {
                     if let Some(d) = line_depth.get_mut(line) {
                         *d = (*d).max(stack.len());
                     }
-                    if opts.depth_ceiling > 0 && stack.len() == opts.depth_ceiling + 1 {
+                    if opts.depth_ceiling > 0 && stack.len() == opts.depth_ceiling.saturating_add(1)
+                    {
                         push_issue(
                             &mut diag,
                             BracketIssue {
@@ -580,7 +603,7 @@ pub fn repair_plan(text: &str, diag: &BracketDiagnosis, strategy: RepairStrategy
                     // found via related_offset in the text.
                     let expected = issue
                         .related_offset
-                        .and_then(|o| text[o..].chars().next())
+                        .and_then(|o| text.get(o..).and_then(|t| t.chars().next()))
                         .and_then(BracketChar::from_open)
                         .unwrap_or(issue.bracket);
                     push(
@@ -599,7 +622,7 @@ pub fn repair_plan(text: &str, diag: &BracketDiagnosis, strategy: RepairStrategy
                     // match its own opener deeper in the stack.
                     if let Some(expected) = issue
                         .related_offset
-                        .and_then(|o| text[o..].chars().next())
+                        .and_then(|o| text.get(o..).and_then(|t| t.chars().next()))
                         .and_then(BracketChar::from_open)
                     {
                         push(
@@ -767,6 +790,12 @@ pub fn enclosing_chain(text: &str, offset: usize, opts: &DiagnoseOptions) -> Vec
 /// at-or-after it on the same line): returns the partner's
 /// byte offset.
 pub fn pair_at(text: &str, offset: usize, opts: &DiagnoseOptions) -> Option<usize> {
+    // Clamp and snap down to a char boundary: a stale offset
+    // inside a multibyte scalar must not panic the slice below.
+    let mut offset = offset.min(text.len());
+    while offset > 0 && !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
     let pairs = scan(text, opts).pairs;
     for (open, close, _, _) in &pairs {
         if *open == offset {
@@ -781,7 +810,7 @@ pub fn pair_at(text: &str, offset: usize, opts: &DiagnoseOptions) -> Option<usiz
     for (open, close, _, _) in &pairs {
         for (bracket, partner) in [(*open, *close), (*close, *open)] {
             if bracket >= offset
-                && !text[offset.min(text.len())..bracket].contains('\n')
+                && !text[offset..bracket].contains('\n')
                 && best.is_none_or(|(b, _)| bracket < b)
             {
                 best = Some((bracket, partner));
@@ -933,6 +962,59 @@ mod tests {
         let (out, skipped) = apply_repair("abc", &plan);
         assert_eq!(out, "abc");
         assert_eq!(skipped, 1);
+    }
+
+    #[test]
+    fn stale_diagnosis_and_offsets_do_not_panic() {
+        // related_offset inside a multibyte scalar / past EOF:
+        // a stale diagnosis must not panic repair_plan.
+        for related in [1usize, 999, usize::MAX] {
+            let diag = BracketDiagnosis {
+                issues: vec![BracketIssue {
+                    kind: IssueKind::MismatchedClose,
+                    offset: 2,
+                    line: 0,
+                    column: 1,
+                    bracket: BracketChar::Square,
+                    related_offset: Some(related),
+                    message: "stale".into(),
+                }],
+                ..Default::default()
+            };
+            for strategy in [
+                RepairStrategy::ReplaceMismatch,
+                RepairStrategy::InsertClosers,
+                RepairStrategy::DeleteStrays,
+            ] {
+                let plan = repair_plan("é]", &diag, strategy);
+                let _ = apply_repair("é]", &plan);
+            }
+        }
+        // pair_at with offset inside 'é' (bytes 0..2) snaps down.
+        assert_eq!(pair_at("é(x)", 1, &opts()), Some(4));
+        assert_eq!(pair_at("é(x)", usize::MAX, &opts()), None);
+        // `#` comment detection still line-start-only after
+        // strings/block comments spanning lines.
+        assert!(diagnose("\"unterminated (\n  # ]\n()", &opts()).is_balanced());
+        assert!(!diagnose("/* x\ny */ # ]\n()", &opts()).is_balanced());
+        assert!(!diagnose("x # ]", &opts()).is_balanced());
+        // depth_ceiling is a pub field: usize::MAX must not
+        // overflow the ceiling + 1 comparison.
+        let huge = DiagnoseOptions {
+            depth_ceiling: usize::MAX,
+            ..opts()
+        };
+        let d = diagnose("(((", &huge);
+        assert!(!d.issues.iter().any(|i| i.kind == IssueKind::ExcessDepth));
+    }
+
+    #[test]
+    fn scan_truncation_flag_exact_cap() {
+        // Exactly at the cap nothing is cut: no false positive.
+        let exact = "a".repeat(MAX_SCAN_BYTES);
+        assert!(!diagnose(&exact, &opts()).truncated);
+        let over = "a".repeat(MAX_SCAN_BYTES + 1);
+        assert!(diagnose(&over, &opts()).truncated);
     }
 
     #[test]

@@ -468,11 +468,15 @@ pub fn estimate_restore_cost(
     desired: &[DesiredTab],
     facts: &[DiskFact],
 ) -> RestoreCost {
-    let fact_map: HashMap<String, u64> = facts
-        .iter()
-        .take(MAX_DISK_FACTS)
-        .map(|f| (normalize_path(&f.path), f.size))
-        .collect();
+    // Same fact rules as plan_restore: over-cap paths ignored,
+    // duplicate facts resolve first-wins (not last-wins).
+    let mut fact_map: HashMap<String, u64> = HashMap::new();
+    for f in facts.iter().take(MAX_DISK_FACTS) {
+        if f.path.len() > MAX_PATH_BYTES {
+            continue;
+        }
+        fact_map.entry(normalize_path(&f.path)).or_insert(f.size);
+    }
     let mut cost = RestoreCost::default();
     for action in &plan.actions {
         let tab = desired.get(action.tab());
@@ -530,10 +534,13 @@ pub fn eviction_plan(
     let mut order: Vec<usize> = (0..entries.len()).collect();
     order.sort_by_key(|&i| entries[i].last_used);
     let mut kept_entries = entries.len();
-    let mut kept_bytes: usize = entries.iter().map(|e| e.bytes).sum();
+    // `bytes` is a pub field: sum in u128 so hostile values
+    // (e.g. several usize::MAX) cannot overflow, and eviction
+    // arithmetic stays exact; the returned total saturates.
+    let mut kept_bytes: u128 = entries.iter().map(|e| e.bytes as u128).sum();
     let mut evict: Vec<String> = Vec::new();
     for &i in &order {
-        if kept_entries <= max_entries && kept_bytes <= max_bytes {
+        if kept_entries <= max_entries && kept_bytes <= max_bytes as u128 {
             break;
         }
         if entries[i].pinned {
@@ -541,9 +548,13 @@ pub fn eviction_plan(
         }
         evict.push(entries[i].path.clone());
         kept_entries -= 1;
-        kept_bytes = kept_bytes.saturating_sub(entries[i].bytes);
+        kept_bytes -= entries[i].bytes as u128;
     }
-    (evict, kept_entries, kept_bytes)
+    (
+        evict,
+        kept_entries,
+        kept_bytes.min(usize::MAX as u128) as usize,
+    )
 }
 
 /// Group tab indices by parent directory (untitled under
@@ -772,6 +783,37 @@ mod tests {
         let (evict, kept, _) = eviction_plan(&entries, 0, 0);
         assert_eq!(evict.len(), 2);
         assert_eq!(kept, 1); // pinned survives any budget
+    }
+
+    #[test]
+    fn eviction_huge_bytes_no_overflow() {
+        // Pub `bytes` at usize::MAX: the sum must not overflow
+        // (debug panic / release wrap), and the pinned survivor
+        // still reports its full size after evictions.
+        let entries = vec![
+            RememberedEntry {
+                path: "/old".into(),
+                bytes: usize::MAX,
+                last_used: 1,
+                pinned: false,
+            },
+            RememberedEntry {
+                path: "/pinned".into(),
+                bytes: usize::MAX,
+                last_used: 0,
+                pinned: true,
+            },
+            RememberedEntry {
+                path: "/new".into(),
+                bytes: usize::MAX,
+                last_used: 2,
+                pinned: false,
+            },
+        ];
+        let (evict, kept, kept_bytes) = eviction_plan(&entries, 10, 1_000);
+        assert_eq!(evict, vec!["/old".to_string(), "/new".to_string()]);
+        assert_eq!(kept, 1);
+        assert_eq!(kept_bytes, usize::MAX);
     }
 
     #[test]
