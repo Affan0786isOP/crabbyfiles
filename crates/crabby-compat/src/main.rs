@@ -30,6 +30,7 @@ use crabby_compat::guest_transport::{
     ServeWindowControlOptions, WindowControlRequest, DEFAULT_MAX_MESSAGES,
     MAX_WINDOW_CONTROL_REQUESTS,
 };
+use crabby_compat::image_status::assess_image;
 use crabby_compat::launch::{build_launch_plan, LaunchRequest, RuntimeChoice};
 use crabby_compat::learning::{
     classify_failure, load_store_file, save_store_file, LearningConsent,
@@ -7177,6 +7178,57 @@ fn main() -> ExitCode {
                 println!("warning: {w}");
             }
             ExitCode::SUCCESS
+        }
+        Some("image") if args.get(1).map(String::as_str) == Some("status") => {
+            // Managed image readiness: resolve a registered
+            // image and assess it read-only. Flagless, so the
+            // exact shape is validated before the registry
+            // file is touched: a malformed invocation is a
+            // usage error (rc2) even when the registry does
+            // not exist.
+            let [_, _, reg_file, id] = args.as_slice() else {
+                return usage();
+            };
+            if reg_file.is_empty()
+                || id.is_empty()
+                || reg_file.starts_with('-')
+                || id.starts_with('-')
+            {
+                return usage();
+            }
+            let (registry, skipped, existed) =
+                match load_image_registry_file(std::path::Path::new(reg_file)) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("cannot read registry {reg_file}: {e}");
+                        return ExitCode::from(1);
+                    }
+                };
+            if !existed {
+                eprintln!("cannot read registry {reg_file}: does not exist");
+                return ExitCode::from(1);
+            }
+            if skipped > 0 {
+                println!("warning: {skipped} registry line(s) skipped as invalid");
+            }
+            let Some(image) = registry.image(id) else {
+                eprintln!(
+                    "image {id:?} is not registered; \
+                     run `crabby-compat image registry list {reg_file}` to see registered ids"
+                );
+                return ExitCode::from(1);
+            };
+            let status = assess_image(&registry, image);
+            let rendered = status.render(image);
+            print!("{rendered}");
+            if !rendered.ends_with('\n') {
+                println!();
+            }
+            if status.is_ready() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
         }
         Some("image") if args.get(1).map(String::as_str) == Some("registry") => {
             // Image registry file surface: list/orphans are
