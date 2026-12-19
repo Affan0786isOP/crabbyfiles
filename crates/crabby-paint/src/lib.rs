@@ -95,13 +95,28 @@
 //! (Gaussian/Laplacian, mip chains + trilinear sampling,
 //! multi-scale blending, detail boost, `pyramid`). All
 //! library/agent-API only; GUI wiring is owed integration.
+//!
+//! Leap-9 depth: brush engine (seeded size/opacity/hue
+//! jitter, scatter, procedural texture stamps, preset text
+//! interchange, `brush_engine`), sprite-atlas packing +
+//! manifest + responsive batch-export variants (`atlas`),
+//! colour management (ICC header/tag summary, rendering
+//! intents, intent soft-proof + gamut warning, JPEG segment
+//! and EXIF/TIFF metadata summaries, `color_mgmt`), and an
+//! editable vector path model (anchor/handle nodes, segment
+//! splitting, fill/stroke, convex clip, raster booleans,
+//! `vector_path`). All library/agent-API only; GUI wiring
+//! is owed integration.
 
 pub mod access;
 pub mod agent;
 pub mod analyze;
+pub mod atlas;
+pub mod brush_engine;
 pub mod canvas;
 pub mod cmyk;
 pub mod codecs;
+pub mod color_mgmt;
 pub mod document;
 pub mod effects;
 pub mod filters;
@@ -120,6 +135,7 @@ pub mod strings;
 pub mod studio;
 pub mod svg;
 pub mod text_tool;
+pub mod vector_path;
 pub use crabby_suite_ui::png;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, CanvasHealth, CanvasInfo};
@@ -245,4 +261,26 @@ pub use segment::{
 pub use svg::{
     canvas_to_svg, export_svg, parse_svg, rasterize_svg, SvgDocument, SvgShape, MAX_SVG_BYTES,
     MAX_SVG_COORD, MAX_SVG_EXPORT_PIXELS, MAX_SVG_POINTS, MAX_SVG_SHAPES, MAX_SVG_TOTAL_POINTS,
+};
+
+pub use atlas::{
+    manifest_text, next_power_of_two, pack_sprites, parse_manifest, plan_batch_exports,
+    render_atlas, sanitize_sprite_name, standard_batch_variants, AtlasPlan, BatchExportItem,
+    PlacedSprite, SpriteSpec, MAX_ATLAS_DIM, MAX_BATCH_VARIANTS, MAX_MANIFEST_BYTES, MAX_SPRITES,
+    MAX_SPRITE_NAME_CHARS,
+};
+pub use brush_engine::{
+    apply_stamps, paint_textured_stroke, plan_stroke, sanitize_preset_name, BrushPreset, Stamp,
+    TextureKind, MAX_BRUSH_RADIUS, MAX_PATH_POINTS as MAX_BRUSH_PATH_POINTS, MAX_PLANNED_STAMPS,
+    MAX_PRESET_BYTES, MAX_PRESET_NAME_CHARS,
+};
+pub use color_mgmt::{
+    apply_soft_proof, gamut_report, gamut_warning_mask, gamut_warning_overlay, list_jpeg_segments,
+    naive_total_ink, parse_exif_tiff, parse_icc, soft_proof_pixel, ExifSummary, GamutReport,
+    IccSummary, IccTag, JpegSegment, RenderingIntent, MAX_EXIF_ENTRIES, MAX_ICC_BYTES,
+    MAX_ICC_TAGS, MAX_METADATA_BYTES, MAX_METADATA_ITEMS, MAX_METADATA_STRING_CHARS,
+};
+pub use vector_path::{
+    boolean_mask, clip_polygon_convex, fill_path, stroke_path, BoolOp, FillRule, NodeKind,
+    PathNode, VectorPath, MAX_BOOLEAN_PIXELS, MAX_FLATTENED_POINTS, MAX_PATH_COORD, MAX_PATH_NODES,
 };

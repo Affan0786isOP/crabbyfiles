@@ -15,8 +15,10 @@ use std::path::Path;
 
 use crate::access::{self, ContrastAudit};
 use crate::analyze::{self, PaperSize, PrintFit, PrintPlan};
+use crate::brush_engine::BrushPreset;
 use crate::canvas::{encode_bmp, Canvas, Histogram, History};
 use crate::cmyk::{self, InkCoverage};
+use crate::color_mgmt::{self, GamutReport};
 use crate::imaging::{self, FillMetric, ImageStats, WandReport};
 use crate::png::encode_png_rgba;
 use crate::pro_tools::{
@@ -267,6 +269,28 @@ impl AgentApi {
         }
         self.require_consistent()?;
         Ok(self.canvas.histogram())
+    }
+
+    /// CMYK gamut report at a total-ink limit (read-gated
+    /// like `histogram`: it summarises the canvas's colours).
+    pub fn gamut_report(&self, ink_limit: f32) -> Result<GamutReport, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        Ok(color_mgmt::gamut_report(&self.canvas, ink_limit))
+    }
+
+    /// Built-in brush preset names (read-gated for a uniform
+    /// verb surface; the names themselves are not private).
+    pub fn brush_presets(&self) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        Ok(BrushPreset::builtins()
+            .into_iter()
+            .map(|p| p.name)
+            .collect())
     }
 
     /// Image statistics (entropy, percentiles, dominant
@@ -597,6 +621,20 @@ impl AgentApi {
             ActionInfo {
                 name: "ink_coverage",
                 description: "CMYK ink coverage with GCR and total-ink limit (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "gamut_report",
+                description: "Out-of-gamut pixel count at a total-ink limit (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "brush_presets",
+                description: "Built-in brush preset names (read-only)",
                 allowed: self.permissions.can_read,
                 requires_confirmation: false,
                 reason: read_reason,
@@ -1526,6 +1564,32 @@ impl AgentApi {
 mod tests {
     use super::*;
     use crate::canvas::demo_artwork;
+
+    #[test]
+    fn leap9_read_verbs_are_read_gated() {
+        let api = AgentApi::new(Canvas::new(4, 4, 0xffff_0000), AgentPermissions::default());
+        let report = api.gamut_report(1.5).unwrap();
+        assert_eq!(report.out_of_gamut, 16);
+        assert!(api.brush_presets().unwrap().iter().any(|n| n == "Round"));
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        assert!(names.contains(&"gamut_report"));
+        assert!(names.contains(&"brush_presets"));
+
+        let denied = AgentApi::new(
+            Canvas::new(4, 4, 0xffff_0000),
+            AgentPermissions {
+                can_read: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(denied.gamut_report(1.5).is_err());
+        assert!(denied.brush_presets().is_err());
+        assert!(denied
+            .actions()
+            .iter()
+            .filter(|a| a.name == "gamut_report" || a.name == "brush_presets")
+            .all(|a| !a.allowed && !a.requires_confirmation));
+    }
 
     #[test]
     fn read_only_default() {
