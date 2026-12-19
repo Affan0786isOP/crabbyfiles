@@ -30,6 +30,7 @@
 
 use std::path::PathBuf;
 
+use crate::notification_center_model::{HistoryFilter, SnoozePreset};
 use crate::notification_digest::{
     plan_notification_digest, validate_digest_policy, DigestClock, DigestPlan, DigestPolicy,
 };
@@ -37,6 +38,13 @@ use crate::session_restore::{
     assess_session_health, plan_session_restore, RestoreEnvironment, SavedSession, SessionHealth,
     SessionRestorePlan, SessionRestorePolicy,
 };
+use crate::shell_surfaces::{
+    NotificationAction2, NotificationSurface, ProgressAction, ProgressSurface, StartAction,
+    StartSurface, SurfaceOutcome, TraySurface, TraySurfaceAction,
+};
+use crate::start_menu_model::{GridCell, RecentKind, StartLayout};
+use crate::system_tray_model::TrayVisibility;
+use crate::taskbar_progress_model::ProgressState;
 use crate::workspace_layouts::{
     plan_restore, CurrentWindow, Hotkey, ImportOptions, LayoutStore, MonitorProfile, Placement,
     RestoreOptions, RestorePlan,
@@ -45,6 +53,25 @@ use crate::{
     clipboard_preview, eval_expr, exec_argv, looks_sensitive_clipboard, screenshot_dir, Calculator,
     ClipboardHistory, DesktopApp, NotificationAction, NotificationCenter, Urgency,
 };
+
+/// Start menu state as an agent may see it: pin/folder labels
+/// and Recommended ids (app inventory class, sensitive read).
+#[derive(Clone, Debug, PartialEq)]
+pub struct StartStateView {
+    pub layout: &'static str,
+    pub cells: Vec<String>,
+    pub recommended: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TrayStateView {
+    pub taskbar: Vec<String>,
+    pub overflow: Vec<String>,
+    pub hidden: Vec<String>,
+    pub attention: usize,
+    pub dnd_active: bool,
+    pub dnd_rules: Vec<String>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AgentPermissions {
@@ -227,6 +254,15 @@ pub struct AgentApi {
     pub settings_config: foundation::Config,
     pub settings_profiles: crate::settings_profiles::ProfileStore,
     pub settings_rollback: Option<crate::settings_migration::RollbackSnapshot>,
+    /// Shell surfaces (shell-next10): Start pins/folders/
+    /// Recommended, tray + DND schedule, notification snooze,
+    /// taskbar progress. In-memory until the host attaches the
+    /// persisted stores with `attach_surfaces`; every write goes
+    /// through the same `shell_surfaces` entry points as the GUI.
+    pub start: StartSurface,
+    pub tray: TraySurface,
+    pub notif_surface: NotificationSurface,
+    pub progress: ProgressSurface,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
     audit_dropped: usize,
@@ -249,10 +285,25 @@ impl AgentApi {
             settings_profiles: crate::settings_profiles::ProfileStore::new(),
             settings_rollback: None,
             privacy: crate::settings_privacy_security::PrivacySecuritySettings::default(),
+            start: StartSurface::in_memory(),
+            tray: TraySurface::in_memory(),
+            notif_surface: NotificationSurface::in_memory(),
+            progress: ProgressSurface::in_memory(),
             permissions,
             audit: Vec::new(),
             audit_dropped: 0,
         }
+    }
+
+    /// Attach the persisted shell-surface stores under
+    /// `data_dir` (the same files the GUI reads/writes), so
+    /// agent writes land in live Start/tray/snooze/progress
+    /// state instead of adapter-local copies.
+    pub fn attach_surfaces(&mut self, data_dir: &std::path::Path, now: i64) {
+        self.start = StartSurface::load(data_dir, &[]);
+        self.tray = TraySurface::load(data_dir);
+        self.notif_surface = NotificationSurface::load(data_dir);
+        self.progress = ProgressSurface::load(data_dir, now);
     }
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
@@ -473,6 +524,41 @@ impl AgentApi {
             "Validate a notification digest policy/clock (all problems at once, changes nothing)",
         ));
         v.last_mut().unwrap().name = "validate_digest_policy";
+        // Shell surfaces (shell-next10): reads are app-inventory
+        // class; writes are control + confirmation through the
+        // shared shell_surfaces entry points (progress reporting
+        // needs control only, like posting a notification).
+        v.push(read(
+            "Start menu state: layout, pinned cells/folders, Recommended (app inventory)",
+        ));
+        v.last_mut().unwrap().name = "start_state";
+        v.push(control(
+            "Apply a Start menu action: pin/unpin/group/folder/layout/dismiss/block (confirmation-gated)",
+        ));
+        v.last_mut().unwrap().name = "start_apply";
+        v.push(read(
+            "System tray state: taskbar/overflow/hidden icons, attention, Do Not Disturb schedule",
+        ));
+        v.last_mut().unwrap().name = "tray_state";
+        v.push(control(
+            "Apply a tray/DND action: icon visibility, DND rule add/remove/enable, manual DND (confirmation-gated)",
+        ));
+        v.last_mut().unwrap().name = "tray_apply";
+        v.push(control(
+            "Snooze or unsnooze one notification (remind later; confirmation-gated)",
+        ));
+        v.last_mut().unwrap().name = "snooze_notification";
+        v.push(read(
+            "Notification center groups with summaries, snoozed hidden; optional history search",
+        ));
+        v.last_mut().unwrap().name = "notification_groups";
+        v.push(read("Taskbar progress per app (state, percent, windows)"));
+        v.last_mut().unwrap().name = "taskbar_progress";
+        v.push(control(
+            "Report or clear taskbar progress for one window (control only, audited; stale reports expire)",
+        ));
+        v.last_mut().unwrap().name = "report_taskbar_progress";
+        v.last_mut().unwrap().requires_confirmation = false;
         v
     }
 
@@ -1741,6 +1827,269 @@ impl AgentApi {
             }
         }
     }
+    // ----- shell surfaces (shell-next10) -----
+
+    fn known_app_ids(&self) -> std::collections::BTreeSet<String> {
+        self.apps.iter().map(|a| a.exec.clone()).collect()
+    }
+
+    pub fn start_state(&self, now: i64) -> Result<StartStateView, String> {
+        self.read_gate("Start menu state")?;
+        let cells = self
+            .start
+            .grid()
+            .iter()
+            .map(|c| match c {
+                GridCell::App(pin) => format!("app:{}:{}", pin.app_id, pin.label),
+                GridCell::Folder(f) => {
+                    format!("folder:{}:{}:{}", f.id, f.name, f.app_ids.join(","))
+                }
+            })
+            .collect();
+        let recommended = self
+            .start
+            .recommended_top(now, 12)
+            .iter()
+            .map(|r| format!("{}:{}", r.id, r.label))
+            .collect();
+        Ok(StartStateView {
+            layout: self.start.layout().as_str(),
+            cells,
+            recommended,
+        })
+    }
+
+    /// One Start write through the shared entry point. Control +
+    /// confirmation gated and audited; unknown apps refuse when
+    /// the facade knows the catalogue.
+    pub fn start_apply(
+        &mut self,
+        action: StartAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("start_apply", confirmed, now)?;
+        let known = self.known_app_ids();
+        let out = self.start.apply(action, &known);
+        self.log(
+            now,
+            "start_apply",
+            out.message.clone(),
+            out.is_applied(),
+            "Start state can be changed again from Start or this verb",
+        );
+        Ok(out)
+    }
+
+    pub fn tray_state(&self, now: i64, tz_offset_secs: i64) -> Result<TrayStateView, String> {
+        self.read_gate("system tray state")?;
+        let (bar, over) = self.tray.layout(4);
+        let hidden = self
+            .tray
+            .store
+            .icons()
+            .iter()
+            .filter(|i| {
+                self.tray.store.visibility(&i.id) == TrayVisibility::Hide
+                    && !bar.iter().any(|b| b.id == i.id)
+            })
+            .map(|i| i.id.clone())
+            .collect();
+        Ok(TrayStateView {
+            taskbar: bar.iter().map(|i| i.id.clone()).collect(),
+            overflow: over.iter().map(|i| i.id.clone()).collect(),
+            hidden,
+            attention: self.tray.attention_count(),
+            dnd_active: self.tray.dnd_active(now, tz_offset_secs, false),
+            dnd_rules: self
+                .tray
+                .dnd
+                .rules
+                .iter()
+                .map(|r| {
+                    format!(
+                        "{}:{}-{}:{}",
+                        r.name,
+                        r.start_minute,
+                        r.end_minute,
+                        if r.enabled { "on" } else { "off" }
+                    )
+                })
+                .collect(),
+        })
+    }
+
+    pub fn tray_apply(
+        &mut self,
+        action: TraySurfaceAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("tray_apply", confirmed, now)?;
+        let out = self.tray.apply(action);
+        self.log(
+            now,
+            "tray_apply",
+            out.message.clone(),
+            out.is_applied(),
+            "tray/DND state can be changed again from the tray or this verb",
+        );
+        Ok(out)
+    }
+
+    pub fn snooze_notification(
+        &mut self,
+        id: u64,
+        preset: Option<SnoozePreset>,
+        confirmed: bool,
+        now: i64,
+        tz_offset_secs: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("snooze_notification", confirmed, now)?;
+        let live: Vec<u64> = self.notifications.items().iter().map(|n| n.id).collect();
+        let action = match preset {
+            Some(preset) => NotificationAction2::Snooze {
+                id,
+                preset,
+                now_unix: now,
+                tz_offset_secs,
+            },
+            None => NotificationAction2::Unsnooze { id },
+        };
+        let out = self.notif_surface.apply(action, &live);
+        self.log(
+            now,
+            "snooze_notification",
+            out.message.clone(),
+            out.is_applied(),
+            "unsnooze restores the notification to the center",
+        );
+        Ok(out)
+    }
+
+    /// Grouped center summaries (no bodies), snoozed hidden;
+    /// `query` filters through history search first.
+    pub fn notification_groups(&self, query: &str, now: i64) -> Result<Vec<String>, String> {
+        self.read_gate("notification groups")?;
+        let items = self.notifications.items();
+        if query.trim().is_empty() {
+            Ok(self
+                .notif_surface
+                .groups(items, now)
+                .iter()
+                .map(|g| format!("{}: {}", g.app, g.summary()))
+                .collect())
+        } else {
+            let hits = self
+                .notif_surface
+                .search(items, query, HistoryFilter::default(), now);
+            Ok(hits
+                .iter()
+                .map(|n| format!("{}:{}:{}", n.id, n.app, n.title))
+                .collect())
+        }
+    }
+
+    pub fn taskbar_progress(&self) -> Result<Vec<String>, String> {
+        self.read_gate("taskbar progress")?;
+        Ok(self
+            .progress
+            .all_apps()
+            .iter()
+            .map(|p| format!("{}:{}:{}", p.app_id, p.state.label(), p.tooltip()))
+            .collect())
+    }
+
+    /// Report/clear one window's progress. Control only (like
+    /// posting a notification: visible, self-expiring), audited.
+    pub fn report_taskbar_progress(
+        &mut self,
+        window_id: u64,
+        app_id: &str,
+        state: ProgressState,
+        fraction: f32,
+        caption: Option<String>,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        if !self.permissions.can_control {
+            self.log(
+                now,
+                "report_taskbar_progress",
+                "refused: read-only".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent has read-only access".into());
+        }
+        let out = self.progress.apply(ProgressAction::Report {
+            window_id,
+            app_id: app_id.to_string(),
+            state,
+            fraction,
+            caption,
+            now_unix: now,
+        });
+        self.log(
+            now,
+            "report_taskbar_progress",
+            out.message.clone(),
+            out.is_applied(),
+            "report state none or let it expire to clear",
+        );
+        Ok(out)
+    }
+
+    /// Parse helpers for the bus adapter (stringly args in,
+    /// typed surface actions out; unknown ops refuse).
+    pub fn parse_start_action(
+        op: &str,
+        app_id: &str,
+        label: &str,
+        target: &str,
+        now: i64,
+    ) -> Result<StartAction, String> {
+        Ok(match op {
+            "pin" => StartAction::Pin {
+                app_id: app_id.into(),
+                label: label.into(),
+            },
+            "unpin" => StartAction::Unpin {
+                app_id: app_id.into(),
+            },
+            "group" => StartAction::Group {
+                dragged: app_id.into(),
+                target: target.into(),
+            },
+            "add_to_folder" => StartAction::AddToFolder {
+                app_id: app_id.into(),
+                folder_id: target.into(),
+            },
+            "remove_from_folder" => StartAction::RemoveFromFolder {
+                app_id: app_id.into(),
+            },
+            "rename_folder" => StartAction::RenameFolder {
+                folder_id: target.into(),
+                name: label.into(),
+            },
+            "ungroup" => StartAction::Ungroup {
+                folder_id: target.into(),
+            },
+            "set_layout" => StartAction::SetLayout(
+                StartLayout::parse(label)
+                    .ok_or("layout must be more-pins, balanced, or more-recommendations")?,
+            ),
+            "record_open" => StartAction::RecordOpen {
+                id: app_id.into(),
+                label: label.into(),
+                kind: RecentKind::App,
+                now_unix: now,
+            },
+            "dismiss" => StartAction::DismissRecommended { id: app_id.into() },
+            "block" => StartAction::BlockRecommended { id: app_id.into() },
+            "unblock" => StartAction::UnblockRecommended { id: app_id.into() },
+            other => return Err(format!("unknown Start action {other:?}")),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -2244,5 +2593,92 @@ mod tests {
         let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
         assert!(names.contains(&"start_search_federation"));
         assert!(names.contains(&"plan_start_history_forget"));
+    }
+    #[test]
+    fn shell_surface_verbs_gate_and_apply() {
+        let mut api = AgentApi::new(
+            NotificationCenter::default(),
+            ClipboardHistory::new(10),
+            vec![DesktopApp {
+                id: "files".into(),
+                name: "Files".into(),
+                exec: "crabbyfiles".into(),
+                icon: String::new(),
+                comment: String::new(),
+                categories: String::new(),
+                mime_types: String::new(),
+                terminal: false,
+            }],
+            AgentPermissions {
+                can_read: true,
+                can_read_sensitive: false,
+                can_control: true,
+                can_screenshot: false,
+                require_confirmation: true,
+            },
+        );
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for verb in [
+            "start_state",
+            "start_apply",
+            "tray_state",
+            "tray_apply",
+            "snooze_notification",
+            "notification_groups",
+            "taskbar_progress",
+            "report_taskbar_progress",
+        ] {
+            assert!(names.contains(&verb), "missing {verb}");
+        }
+        // Unconfirmed Start write refuses at the gate.
+        assert!(api
+            .start_apply(
+                StartAction::Pin {
+                    app_id: "crabbyfiles".into(),
+                    label: "Files".into(),
+                },
+                false,
+                100,
+            )
+            .is_err());
+        let out = api
+            .start_apply(
+                StartAction::Pin {
+                    app_id: "crabbyfiles".into(),
+                    label: "Files".into(),
+                },
+                true,
+                100,
+            )
+            .unwrap();
+        assert!(out.is_applied(), "{}", out.message);
+        // Ghost app refuses through the shared entry point.
+        let out = api
+            .start_apply(
+                StartAction::Pin {
+                    app_id: "ghost".into(),
+                    label: "Ghost".into(),
+                },
+                true,
+                100,
+            )
+            .unwrap();
+        assert_eq!(out.status, crate::shell_surfaces::SurfaceStatus::Refused);
+        assert_eq!(api.start_state(100).unwrap().cells.len(), 1);
+        let out = api
+            .tray_apply(TraySurfaceAction::SetManualDnd { on: true }, true, 100)
+            .unwrap();
+        assert!(out.is_applied());
+        assert!(api.tray_state(100, 0).unwrap().dnd_active);
+        let out = api
+            .report_taskbar_progress(7, "crabbyfiles", ProgressState::Normal, 0.5, None, 100)
+            .unwrap();
+        assert!(out.is_applied(), "{}", out.message);
+        assert_eq!(api.taskbar_progress().unwrap().len(), 1);
+        // Snoozing a ghost notification refuses.
+        let out = api
+            .snooze_notification(99, Some(SnoozePreset::OneHour), true, 100, 0)
+            .unwrap();
+        assert_eq!(out.status, crate::shell_surfaces::SurfaceStatus::Refused);
     }
 }

@@ -80,6 +80,7 @@ pub mod settings_storage_spaces;
 pub mod settings_system_update;
 pub mod settings_time_language;
 pub mod settings_troubleshoot;
+pub mod shell_surfaces;
 pub mod start_menu_model;
 pub mod start_search_federation;
 pub mod suite;

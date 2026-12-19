@@ -5358,11 +5358,22 @@ mod catalog_pin_tests {
             "calendar.presence_ooo_conflicts",
             "calendar.presence_next_up",
             "mail.assess_message_safety",
+            // Shell surfaces (shell-next10): Start/tray/
+            // notification-center/taskbar-progress wiring
+            // (base pin 691 was stale: actual base 704; +8 = 712).
+            "shell.start_state",
+            "shell.start_apply",
+            "shell.tray_state",
+            "shell.tray_apply",
+            "shell.snooze_notification",
+            "shell.notification_groups",
+            "shell.taskbar_progress",
+            "shell.report_taskbar_progress",
         ] {
             assert!(ids.contains(&verb), "missing {verb}");
         }
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 691; // 645 + 18 Leap-14/Paint facade verbs + 4 Paint pro-tools reads + 7 Text Editor body reads (p1 x9 + shell/search x5 auto-counted since the 645 pin, dispatch now wired; files/office/paint x4 new; notifications.list_redacted wired as sensitive metadata-only read + 16 verbs landed on main since bundle base (9 counted + 7 facade verbs wired here: browser service workers x2, calendar presence x4, mail assess_message_safety) = 691 union)
+    const CATALOG_PIN: usize = 712; // 645 + 18 Leap-14/Paint facade verbs + 4 Paint pro-tools reads + 7 Text Editor body reads (p1 x9 + shell/search x5 auto-counted since the 645 pin, dispatch now wired; files/office/paint x4 new; notifications.list_redacted wired as sensitive metadata-only read + 16 verbs landed on main since bundle base (9 counted + 7 facade verbs wired here: browser service workers x2, calendar presence x4, mail assess_message_safety) = 691 union pin, stale by 13 against actual base 704 (facade verbs auto-counted on main without a pin bump); + 8 shell-surface verbs shell-next10 = 712)
 }

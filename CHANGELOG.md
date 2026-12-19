@@ -7,6 +7,39 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Shell surfaces wiring: Start, tray/DND, notifications, taskbar progress (2026-12-18)
+- **Model-only shell surfaces are now wired end to end**
+  through single shared entry points
+  (`shell_surfaces::{Start,Tray,Notification,Progress}Surface::apply`)
+  shared by the GUI, eight new agent verbs
+  (`shell.start_state/start_apply/tray_state/tray_apply/
+  snooze_notification/notification_groups/taskbar_progress/
+  report_taskbar_progress`, catalog pin corrected to actual 712 (base pin 691 was stale by 13; +8 new verbs)), and the
+  `crabby-shell surfaces` CLI, with honest
+  Applied/Partial/Refused outcomes per leg. Start gains
+  persisted pins/folders/layout modes, Recommended frecency
+  with dismiss/block, and label-tier search ranking; the tray
+  gains visibility prefs, overflow flyout, attention badges,
+  and a Do Not Disturb schedule that gates toasts (critical
+  always shows); the notification center gains grouped
+  summaries, snooze/remind-later, and toast coalescing;
+  taskbar buttons gain a progress bar fed by a bounded
+  cross-process seam with stale expiry.
+- **Windows winget uninstall discovery**: the Settings Apps
+  picker now discovers winget portable packages from
+  `%LOCALAPPDATA%\Microsoft\WinGet\Packages` (filesystem only,
+  no spawn while rendering, allowlisted ids), with protected
+  system packages (Windows/VCLibs/UI.Xaml/.NET/Edge/Store/
+  WebView2 and friends) refusing in both picker and executor;
+  same danger confirmation as Flatpak, user data kept. macOS
+  uninstall stays honestly unavailable.
+- **Settings steppers are spec-driven**: native step/min/max/
+  unit per row (multitasking + time/language tables), so
+  ms/px/min/days rows write real values instead of refusing,
+  speaking-rate/master-ratio clamp to their native ranges,
+  and host-apply replay uses native step sizes instead of a
+  blanket 5% assumption.
+
 ### Installer recovery identity re-probe (2026-12-18)
 - **Recovery identity is re-probed, not trusted from the
   journal**: `--recovery-notice PATH` and the installer GUI

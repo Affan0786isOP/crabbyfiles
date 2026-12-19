@@ -1850,3 +1850,29 @@ resize/fit/reset, per-folder persistence, Extension sort
 key, Rating/Tags display columns, a11y sort stops following
 visible columns. Remaining Explorer debt is real-hardware
 proof only (see TESTING_BACKLOG).
+
+## Closed 2026-12-18 (Shell surfaces wiring, chief lane 5)
+
+Start menu, system tray + DND schedule, notification-center
+presentation, and taskbar progress models were model-only;
+`main.rs` kept parallel ad-hoc logic. All four now drive
+through single shared entry points in
+`crates/crabby-shell/src/shell_surfaces.rs` (GUI, agent verbs
+`shell.start_*`/`tray_*`/`snooze_notification`/
+`notification_groups`/`*taskbar_progress`, and
+`crabby-shell surfaces` CLI cannot drift): Start pins/folders/
+layout/Recommended dismiss-block + search ranking, tray
+visibility/overflow/attention + DND schedule toast gating,
+notification grouping/search/snooze/toast coalescing, taskbar
+progress file seam with stale expiry. Windows winget uninstall
+discovery implemented from the WinGet Packages filesystem
+(bounded, allowlisted ids, protected system packages refuse in
+picker and executor); macOS uninstall remains honestly
+unavailable. Registry steppers are spec-driven (native
+step/min/max/unit): non-percent rows write, out-of-0..100
+percent ranges clamp natively, host replay uses native step
+sizes. Remaining shell debt: desktop_icon_layout model still
+duplicates core::DesktopLayout (GUI uses core; model is the
+richer arrange/sort engine, unwired), lock/login and window
+management surfaces unchanged, real-host proof in
+TESTING_BACKLOG.

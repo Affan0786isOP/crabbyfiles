@@ -69,6 +69,15 @@
 //!                     needs CRABBY_BACKEND=wayland, falls back to
 //!                     the ordinary window with a logged reason)
 //!
+//! Shell surfaces CLI (Start/tray/DND/snooze/progress through
+//! the shared shell_surfaces entry points; writes need
+//! --confirm, progress reporting is self-expiring):
+//!   crabby-shell surfaces start list|pin|unpin|layout|dismiss|
+//!     block|unblock|group|ungroup ... |
+//!     tray list|visibility|dnd|dnd-rule ... |
+//!     progress list|report|clear ... |
+//!     notifications groups|snooze|unsnooze ...
+//!
 //! Semantic agent CLI (same row ids as the UI; writes need
 //! Privacy > Agent access, consequential ones need --confirm):
 //!   crabby-shell settings list [category] | get <id> |
@@ -161,6 +170,7 @@ use crabby_shell::desktop::{self, DesktopEntry, EntryKind, MenuItem, SortMode, S
 use crabby_shell::layer_taskbar::{
     crop_taskbar_strip, requested as layer_taskbar_requested, TaskbarAction, TaskbarLayer,
 };
+use crabby_shell::notification_center_model::SnoozePreset;
 use crabby_shell::quick_settings_model::{
     self as quick_model, Availability, FooterAction, PanelContext, SliderKey, SliderKind, TileKind,
     TileLayout,
@@ -178,10 +188,17 @@ use crabby_shell::settings_apply_engine::{self as apply_engine, BatchOptions, Fa
 use crabby_shell::settings_bundle::{self, AppletActivation, Chrome, Lang};
 use crabby_shell::settings_profiles::{self, ProfileStore};
 use crabby_shell::settings_registry;
+use crabby_shell::shell_surfaces::{
+    NotificationAction2, NotificationSurface, ProgressAction, ProgressSurface, StartAction,
+    StartSurface, ToastVerdict, TraySurface, TraySurfaceAction,
+};
+use crabby_shell::start_menu_model::{GridCell, RecentKind, StartLayout};
 use crabby_shell::switcher::{
     self, AltTabPrefs, StripLayout, SwitcherGrouping, SwitcherIntent, SwitcherKey, SwitcherPrefs,
     SwitcherScope, SwitcherSession,
 };
+use crabby_shell::system_tray_model::{TrayState, TrayVisibility};
+use crabby_shell::taskbar_progress_model::ProgressState;
 use crabby_shell::workspaces::WorkspaceManager;
 use crabby_shell::*;
 use crabby_suite_ui::chrome;
@@ -305,6 +322,12 @@ enum CtxTarget {
     Pinned(usize),
     Clock,
     Start,
+    /// Start-menu app cell / Recommended row, by exec id.
+    StartApp(String),
+    /// Start-menu folder cell, by folder id.
+    StartFolder(String),
+    /// Taskbar tray icon, by tray id.
+    TrayIcon(String),
 }
 
 struct CtxMenu {
@@ -453,6 +476,19 @@ struct Shell {
     search_corpus: SearchCorpus,
     /// First visible flattened Search row (scroll offset).
     search_scroll: usize,
+    /// Start menu surface (pins/folders/layout/Recommended),
+    /// driven only through shell_surfaces::StartSurface::apply.
+    start: StartSurface,
+    /// Open Start folder overlay, by folder id.
+    start_folder_open: Option<String>,
+    /// System tray + DND schedule surface.
+    tray: TraySurface,
+    tray_overflow_open: bool,
+    /// Notification-center presentation (snooze/toast queue).
+    notif_surface: NotificationSurface,
+    /// Taskbar progress seam (reporters write, shell polls).
+    progress: ProgressSurface,
+    last_surface_poll: Instant,
     cal_year: i64,
     cal_month: u32,
     cal_day: u32,
@@ -536,6 +572,13 @@ impl Shell {
             .ok()
             .and_then(|v| Category::from_name(&v))
             .unwrap_or(Category::Display);
+        let apps = merge_launcher_apps(&discover_apps());
+        let start_seed: Vec<(String, String)> = apps
+            .iter()
+            .filter(|a| a.source == AppSource::Suite)
+            .take(12)
+            .map(|a| (a.exec.clone(), a.name.clone()))
+            .collect();
         let mut s = Self {
             config,
             notifications: NotificationCenter::load_from(&notifications_path(), 50),
@@ -582,7 +625,7 @@ impl Shell {
             snapshot: settings::snapshot(),
             pending_confirm: None,
             view,
-            apps: merge_launcher_apps(&discover_apps()),
+            apps,
             query: std::env::var("CRABBY_SHELL_QUERY").unwrap_or_default(),
             filter,
             selected: 0,
@@ -646,6 +689,13 @@ impl Shell {
             ))),
             search_corpus: SearchCorpus::default(),
             search_scroll: 0,
+            start: StartSurface::load(&data_dir(), &start_seed),
+            start_folder_open: None,
+            tray: TraySurface::load(&data_dir()),
+            tray_overflow_open: std::env::var("CRABBY_SHELL_TRAY_OVERFLOW").as_deref() == Ok("1"),
+            notif_surface: NotificationSurface::load(&data_dir()),
+            progress: ProgressSurface::load(&data_dir(), unix_now()),
+            last_surface_poll: Instant::now(),
             cal_year: 2026,
             cal_month: 1,
             cal_day: 1,
@@ -693,6 +743,13 @@ impl Shell {
         if s.view == View::Search {
             let q = std::env::var("CRABBY_SEARCH_QUERY").unwrap_or_default();
             s.open_search(&q);
+        }
+        // Screenshot QA: seed Start folder + Recommended + tray
+        // overflow/attention + taskbar progress through the same
+        // surface entry points the GUI/agent use. Isolated data
+        // dirs (CRABBY_SHELL_DATA_DIR) keep this out of real state.
+        if std::env::var("CRABBY_SHELL_SURFACES_DEMO").as_deref() == Ok("1") {
+            s.seed_surfaces_demo();
         }
         // Screenshot QA: seed the confirmation dialog for one row.
         if let Ok(id) = std::env::var("CRABBY_SETTINGS_CONFIRM") {
@@ -1546,6 +1603,64 @@ impl Shell {
             },
             CtxTarget::Clock => desktop::clock_menu(),
             CtxTarget::Start => desktop::start_menu_items(),
+            CtxTarget::StartApp(exec) => {
+                let name = self
+                    .apps
+                    .iter()
+                    .find(|a| &a.exec == exec)
+                    .map(|a| a.name.clone())
+                    .unwrap_or_else(|| exec.clone());
+                let pinned = self.start.is_pinned(exec);
+                let lang = Lang::from_id(&self.settings.language);
+                vec![
+                    MenuItem::new("open_start_app", format!("Open {name}")),
+                    MenuItem::new(
+                        if pinned { "start_unpin" } else { "start_pin" },
+                        settings_bundle::chrome(
+                            if pinned {
+                                Chrome::UnpinFromStart
+                            } else {
+                                Chrome::PinToStart
+                            },
+                            lang,
+                        ),
+                    ),
+                    MenuItem::new("start_group_next", "Group into folder with next pin"),
+                    MenuItem::new("pin", "Pin to taskbar"),
+                    MenuItem::separator(),
+                    MenuItem::new(
+                        "start_dismiss",
+                        settings_bundle::chrome(Chrome::Dismiss, lang),
+                    ),
+                    MenuItem::new(
+                        "start_block",
+                        settings_bundle::chrome(Chrome::NeverRecommend, lang),
+                    ),
+                ]
+            }
+            CtxTarget::StartFolder(_) => vec![
+                MenuItem::new("open_start_folder", "Open folder"),
+                MenuItem::new("start_ungroup", "Ungroup folder"),
+            ],
+            CtxTarget::TrayIcon(id) => {
+                let lang = Lang::from_id(&self.settings.language);
+                let vis = self.tray.store.visibility(id);
+                vec![
+                    MenuItem::new("open_tray_icon", "Open"),
+                    MenuItem::separator(),
+                    MenuItem::new(
+                        "tray_show",
+                        settings_bundle::chrome(Chrome::ShowOnTaskbar, lang),
+                    )
+                    .checked(vis == TrayVisibility::Show),
+                    MenuItem::new(
+                        "tray_overflow",
+                        settings_bundle::chrome(Chrome::MoveToOverflow, lang),
+                    )
+                    .checked(vis == TrayVisibility::Overflow),
+                    MenuItem::new("tray_hide", "Hide").checked(vis == TrayVisibility::Hide),
+                ]
+            }
         };
         let d = crabby_suite_ui::current_density();
         let row_h = menu_row_h();
@@ -1578,11 +1693,26 @@ impl Shell {
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
-            let suppressed = self.settings.do_not_disturb && urgency != Urgency::Critical;
+            let dnd = self
+                .tray
+                .dnd_active(now, tz_offset(), self.settings.do_not_disturb);
+            let suppressed = dnd && urgency != Urgency::Critical;
             let id = self
                 .notifications
                 .push("Crabby Shell", title, body, urgency, now);
-            if suppressed {
+            let verdict = self
+                .notifications
+                .get(id)
+                .cloned()
+                .map(|n| {
+                    let reason = suppressed.then(|| {
+                        self.tray
+                            .dnd_reason(now, tz_offset(), self.settings.do_not_disturb)
+                    });
+                    self.notif_surface.toast_verdict(&n, now, reason)
+                })
+                .unwrap_or(ToastVerdict::Show);
+            if suppressed || verdict != ToastVerdict::Show {
                 if let Some(n) = self.notifications.items().iter().find(|n| n.id == id) {
                     let mut n = n.clone();
                     n.read = true;
@@ -1593,6 +1723,112 @@ impl Shell {
             }
             self.persist_notifications();
         }
+    }
+    fn known_app_ids(&self) -> std::collections::BTreeSet<String> {
+        self.apps.iter().map(|a| a.exec.clone()).collect()
+    }
+    fn start_apply(&mut self, action: StartAction) {
+        let known = self.known_app_ids();
+        let out = self.start.apply(action, &known);
+        self.status = out.message;
+    }
+    fn seed_surfaces_demo(&mut self) {
+        let known = self.known_app_ids();
+        let pinned: Vec<String> = self
+            .start
+            .pins
+            .pins()
+            .iter()
+            .map(|p| p.app_id.clone())
+            .collect();
+        if pinned.len() >= 4 {
+            if let crabby_shell::shell_surfaces::SurfaceStatus::Applied
+            | crabby_shell::shell_surfaces::SurfaceStatus::Partial = self
+                .start
+                .apply(
+                    StartAction::Group {
+                        dragged: pinned[3].clone(),
+                        target: pinned[2].clone(),
+                    },
+                    &known,
+                )
+                .status
+            {
+                if let Some(folder) = self.start.pins.folders().first().cloned() {
+                    let _ = self.start.apply(
+                        StartAction::RenameFolder {
+                            folder_id: folder.id,
+                            name: "Productivity".into(),
+                        },
+                        &known,
+                    );
+                }
+            }
+        }
+        for app in self
+            .apps
+            .iter()
+            .filter(|a| a.source == AppSource::Suite)
+            .skip(12)
+            .take(4)
+        {
+            let (id, label) = (app.exec.clone(), app.name.clone());
+            let _ = self.start.apply(
+                StartAction::RecordOpen {
+                    id,
+                    label,
+                    kind: RecentKind::App,
+                    now_unix: unix_now(),
+                },
+                &known,
+            );
+        }
+        let _ = self.tray.apply(TraySurfaceAction::SetVisibility {
+            id: "calculator".into(),
+            visibility: TrayVisibility::Overflow,
+        });
+        let _ = self.tray.apply(TraySurfaceAction::SetState {
+            id: "notifications".into(),
+            state: TrayState::NeedsAttention,
+            badge: self.notifications.unread() as u32,
+        });
+        if let Some((_, exec)) = self.config.pinned.first().cloned() {
+            let _ = self.progress.apply(ProgressAction::Report {
+                window_id: 42,
+                app_id: exec,
+                state: ProgressState::Normal,
+                fraction: 0.42,
+                caption: Some("Copying files".into()),
+                now_unix: unix_now(),
+            });
+        }
+        self.status = "Shell surfaces demo seeded".into();
+    }
+    /// Poll the cross-process seams on the existing tick:
+    /// progress reports, snooze wake-ups, tray attention badge.
+    fn poll_surfaces(&mut self) -> bool {
+        if self.last_surface_poll.elapsed() < Duration::from_secs(2) {
+            return false;
+        }
+        self.last_surface_poll = Instant::now();
+        let now = unix_now();
+        let before = self.progress.all_apps();
+        self.progress.reload(now);
+        let mut dirty = before != self.progress.all_apps();
+        let due = self.notif_surface.take_due(now);
+        for id in due {
+            if let Some(n) = self.notifications.get(id).cloned() {
+                let mut n = n;
+                n.read = false;
+                self.notifications.upsert(n);
+                self.toast = Some((id, Instant::now()));
+                dirty = true;
+            }
+        }
+        if dirty {
+            self.persist_notifications();
+        }
+        dirty
     }
     fn launch_app(&mut self, app: &LauncherApp) {
         let (name, exec, fallback) = (app.name.clone(), app.exec.clone(), app.fallback);
@@ -1607,6 +1843,20 @@ impl Shell {
             let _ = self
                 .launch_history
                 .save_to(&launch_history_path(&data_dir()));
+        }
+        if !exec.starts_with('@') {
+            // Recommended frecency through the shared Start entry
+            // point (dismiss/block state lives in the same store).
+            let known = self.known_app_ids();
+            let _ = self.start.apply(
+                StartAction::RecordOpen {
+                    id: exec.to_string(),
+                    label: name.to_string(),
+                    kind: RecentKind::App,
+                    now_unix: unix_now(),
+                },
+                &known,
+            );
         }
         match exec {
             "@tasks" => {
@@ -3083,6 +3333,7 @@ fn draw(shell: &Shell, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     draw_taskbar(shell, text, &mut p, w, h, &tok);
     draw_taskbar_overflow(shell, text, &mut p, w, h, &tok);
+    draw_tray_overflow(shell, text, &mut p, w, h, &tok);
     draw_taskbar_tooltip(shell, text, &mut p, w, h, &tok);
     draw_context_menu(shell, text, &mut p, &tok);
 }
@@ -3148,6 +3399,142 @@ fn draw_taskbar_overflow(
         );
         if shell.launched.iter().any(|n| n == name) {
             p.circle(Point::new(r.right() - 14.0, r.center().y), 3.5, tok.accent);
+        }
+    }
+}
+
+fn draw_tray_glyph_for(p: &mut Painter, id: &str, c: Point, ink: Color, tok: &os::OsTokens) {
+    match id {
+        "notifications" => os::draw_tray_glyph(p, TrayGlyph::Bell, c, 11.0, ink),
+        "clipboard" => draw_suite_icon(p, SuiteIcon::Clipboard, c, 13.0, ink, tok.acrylic),
+        "calculator" => draw_suite_icon(p, SuiteIcon::Calculator, c, 13.0, ink, tok.acrylic),
+        "screenshot" => {
+            p.border(Rect::new(c.x - 12.0, c.y - 8.0, 24.0, 17.0), 4.0, 1.8, ink);
+            p.circle_border(c, 5.0, 1.8, ink);
+            p.rounded_rect(Rect::new(c.x - 5.0, c.y - 12.0, 10.0, 5.0), 2.0, ink);
+        }
+        _ => {
+            // Third-party tray icon: initial tile, never a
+            // fabricated brand glyph.
+            p.rounded_rect(
+                Rect::new(c.x - 11.0, c.y - 11.0, 22.0, 22.0),
+                6.0,
+                tok.surface2,
+            );
+            p.border(
+                Rect::new(c.x - 11.0, c.y - 11.0, 22.0, 22.0),
+                6.0,
+                1.0,
+                tok.stroke,
+            );
+            p.circle(c, 3.0, ink);
+        }
+    }
+}
+
+/// Tray overflow flyout: icons without a taskbar slot, each row
+/// opens the app; the right-hand chip cycles Show/Overflow/Hide
+/// through the tray surface. Header carries the DND state.
+fn draw_tray_overflow(
+    shell: &Shell,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    tok: &os::OsTokens,
+) {
+    if !shell.tray_overflow_open {
+        return;
+    }
+    let bh = bar_h(shell);
+    let rows = tray_overflow_rows(shell);
+    let fly = tray_overflow_flyout(w, h, bh, rows.len());
+    p.shadow(
+        fly,
+        16.0,
+        Point::new(0.0, 6.0),
+        18.0,
+        Color::BLACK.with_alpha(90),
+    );
+    os::draw_acrylic(p, fly, 16.0, tok, true);
+    let lang = Lang::from_id(&shell.settings.language);
+    text.draw(
+        p,
+        settings_bundle::chrome(Chrome::TrayOverflow, lang),
+        fly.x() + 16.0,
+        fly.y() + 26.0,
+        14.5,
+        tok.text,
+    );
+    let dnd = shell
+        .tray
+        .dnd_reason(unix_now(), tz_offset(), shell.settings.do_not_disturb);
+    text.draw(
+        p,
+        &text.fit(&dnd, 11.5, fly.width() - 32.0),
+        fly.x() + 16.0,
+        fly.y() + 44.0,
+        11.5,
+        tok.muted,
+    );
+    if rows.is_empty() {
+        text.draw(
+            p,
+            "Every tray icon is on the taskbar.",
+            fly.x() + 16.0,
+            fly.y() + 76.0,
+            13.0,
+            tok.muted,
+        );
+    }
+    for (row, icon) in rows.iter().enumerate() {
+        let r = Rect::new(
+            fly.x() + 8.0,
+            fly.y() + 52.0 + row as f32 * 44.0,
+            fly.width() - 16.0,
+            40.0,
+        );
+        if r.contains(shell.hover) {
+            p.rounded_rect(r, 10.0, tok.hover);
+        }
+        draw_tray_glyph_for(
+            p,
+            &icon.id,
+            Point::new(r.x() + 22.0, r.center().y),
+            tok.text,
+            tok,
+        );
+        text.draw(
+            p,
+            &text.fit(&icon.label, 13.5, r.width() - 150.0),
+            r.x() + 44.0,
+            r.center().y + 4.5,
+            13.5,
+            tok.text,
+        );
+        let vis = shell.tray.store.visibility(&icon.id);
+        let chip_label = match vis {
+            TrayVisibility::Show => "Show",
+            TrayVisibility::Overflow => "Overflow",
+            TrayVisibility::Hide => "Hidden",
+        };
+        let chip = Rect::new(r.right() - 92.0, r.center().y - 13.0, 84.0, 26.0);
+        p.rounded_rect(chip, 13.0, tok.surface2.with_alpha(160));
+        p.border(chip, 13.0, 1.0, tok.stroke);
+        text.draw(
+            p,
+            chip_label,
+            chip.center().x - text.width(chip_label, 11.5) / 2.0,
+            chip.center().y + 4.0,
+            11.5,
+            tok.text,
+        );
+        if icon.state == TrayState::NeedsAttention {
+            p.circle(
+                Point::new(r.x() + 10.0, r.y() + 8.0),
+                3.5,
+                Color::rgb(0xdc, 0x26, 0x26),
+            );
         }
     }
 }
@@ -3746,25 +4133,28 @@ fn draw_taskbar_tooltip(
         });
         anchor_x = status_rect(w, h, bh).center().x;
     } else {
-        for (i, name) in ["Notifications", "Clipboard", "Calculator", "Screenshot"]
-            .iter()
-            .enumerate()
-        {
+        let (tray_bar, _) = shell.tray.layout(4);
+        for (slot, icon) in tray_bar.iter().enumerate() {
+            let i = 4 - tray_bar.len() + slot;
             if tray_rect(i, w, h, bh).contains(pt) {
-                label = Some(name.to_string());
+                label = Some(if icon.tooltip.is_empty() {
+                    icon.label.clone()
+                } else {
+                    icon.tooltip.clone()
+                });
                 anchor_x = tray_rect(i, w, h, bh).center().x;
             }
         }
         let (visible_pins, overflow_pins, chevron) = taskbar_pin_layout(shell, w, h, bh);
         for (slot, i) in visible_pins.iter().enumerate() {
-            let (name, _) = &shell.config.pinned[*i];
+            let (name, exec) = &shell.config.pinned[*i];
             let r = pinned_rect(slot, h, bh);
             if r.contains(pt) {
                 let running = shell.launched.iter().any(|n| n == name);
-                label = Some(if running {
-                    format!("{name} · running")
-                } else {
-                    name.clone()
+                label = Some(match shell.progress.app_progress(exec) {
+                    Some(prog) => format!("{name} · {}", prog.tooltip()),
+                    None if running => format!("{name} · running"),
+                    None => name.clone(),
                 });
                 anchor_x = r.center().x;
             }
@@ -3917,6 +4307,30 @@ fn draw_taskbar(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32, tok
         if running || focused {
             os::draw_running_indicator(p, r, tok, focused);
         }
+        // Taskbar progress bar (shell_surfaces seam): state
+        // colour + fraction; indeterminate shows a centred slug.
+        if let Some(prog) = shell.progress.app_progress(exec) {
+            let bar = Rect::new(r.x() + 5.0, r.bottom() - 5.0, r.width() - 10.0, 4.0);
+            p.rounded_rect(bar, 2.0, tok.stroke);
+            let color = match prog.state {
+                ProgressState::Error => Color::rgb(0xdc, 0x26, 0x26),
+                ProgressState::Paused => Color::rgb(0xd9, 0x77, 0x06),
+                _ => tok.accent,
+            };
+            let fill_w = if prog.state == ProgressState::Indeterminate {
+                bar.width() * 0.35
+            } else {
+                bar.width() * prog.fraction.clamp(0.0, 1.0)
+            };
+            let fill_x = if prog.state == ProgressState::Indeterminate {
+                bar.x() + (bar.width() - fill_w) / 2.0
+            } else {
+                bar.x()
+            };
+            if fill_w > 1.0 {
+                p.rounded_rect(Rect::new(fill_x, bar.y(), fill_w, 4.0), 2.0, color);
+            }
+        }
     }
     if let Some(r) = chevron {
         if shell.taskbar_overflow_open {
@@ -3983,12 +4397,20 @@ fn draw_taskbar(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32, tok
             );
         }
     }
-    // Tray icon buttons.
-    for i in 0..4 {
+    // Tray icon buttons: the tray surface decides which icons
+    // earn a taskbar slot (attention first, then Show prefs);
+    // the rest live in the overflow flyout behind the status
+    // pill chevron. Slots are right-aligned in the fixed tray
+    // area so geometry never shifts under the pointer.
+    let (tray_bar, _) = shell.tray.layout(4);
+    for (slot, icon) in tray_bar.iter().enumerate() {
+        let i = 4 - tray_bar.len() + slot;
         let r = tray_rect(i, w, h, bh);
         let on = matches!(
-            (i, shell.view),
-            (0, View::Notifications) | (1, View::Clipboard) | (2, View::Calculator)
+            (icon.id.as_str(), shell.view),
+            ("notifications", View::Notifications)
+                | ("clipboard", View::Clipboard)
+                | ("calculator", View::Calculator)
         );
         if on {
             p.rounded_rect(r, 10.0, tok.accent);
@@ -3996,23 +4418,17 @@ fn draw_taskbar(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32, tok
             p.rounded_rect(r, 10.0, tok.hover);
         }
         let ink = if on { Color::WHITE } else { tok.text };
-        match i {
-            0 => os::draw_tray_glyph(p, TrayGlyph::Bell, r.center(), 11.0, ink),
-            1 => draw_suite_icon(p, SuiteIcon::Clipboard, r.center(), 13.0, ink, tok.acrylic),
-            2 => draw_suite_icon(p, SuiteIcon::Calculator, r.center(), 13.0, ink, tok.acrylic),
-            _ => {
-                // Camera glyph for screenshot.
-                let c = r.center();
-                p.border(Rect::new(c.x - 12.0, c.y - 8.0, 24.0, 17.0), 4.0, 1.8, ink);
-                p.circle_border(c, 5.0, 1.8, ink);
-                p.rounded_rect(Rect::new(c.x - 5.0, c.y - 12.0, 10.0, 5.0), 2.0, ink);
-            }
-        }
-        if i == 0 && shell.notifications.unread() > 0 {
+        draw_tray_glyph_for(p, &icon.id, r.center(), ink, tok);
+        let badge_n = if icon.id == "notifications" {
+            shell.notifications.unread()
+        } else {
+            icon.badge as usize
+        };
+        if badge_n > 0 {
             let badge = Rect::new(r.right() - 17.0, r.y() + 1.0, 16.0, 16.0);
             p.rounded_rect(badge, 8.0, Color::rgb(0xdc, 0x26, 0x26));
             p.border(badge, 8.0, 1.0, Color::WHITE.with_alpha(120));
-            let n = shell.notifications.unread().min(99).to_string();
+            let n = badge_n.min(99).to_string();
             text.draw(
                 p,
                 &n,
@@ -4020,6 +4436,13 @@ fn draw_taskbar(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32, tok
                 badge.center().y + 3.5,
                 10.0,
                 Color::WHITE,
+            );
+        }
+        if icon.state == TrayState::NeedsAttention {
+            p.circle(
+                Point::new(r.x() + 6.0, r.y() + 6.0),
+                3.5,
+                Color::rgb(0xdc, 0x26, 0x26),
             );
         }
     }
@@ -4037,6 +4460,22 @@ fn draw_taskbar(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32, tok
         8.0,
         tok.muted,
     );
+    if shell.tray.attention_count() > 0 {
+        p.circle(
+            Point::new(st.x() + 26.0, st.y() + 7.0),
+            4.0,
+            Color::rgb(0xdc, 0x26, 0x26),
+        );
+    }
+    if shell
+        .tray
+        .dnd_active(unix_now(), tz_offset(), shell.settings.do_not_disturb)
+    {
+        // Crescent: filled circle cut by an offset acrylic disc.
+        let c = Point::new(st.x() + 16.0, st.bottom() - 8.0);
+        p.circle(c, 5.0, tok.muted);
+        p.circle(Point::new(c.x + 2.5, c.y - 1.5), 4.2, tok.acrylic);
+    }
     os::draw_tray_glyph(
         p,
         TrayGlyph::Wifi,
@@ -5113,17 +5552,29 @@ fn handle_quick_key(shell: &mut Shell, key: Key, modifiers: platform::Modifiers)
 /// grouped by app with a header row per group. Returns
 /// (item index, card rect) plus (app, count, header rect).
 fn notif_panel_layout(
+    shell: &Shell,
     body: Rect,
     items: &[Notification],
 ) -> (Vec<(usize, Rect)>, Vec<(String, usize, Rect)>) {
+    // Grouping/snooze through the shared notification surface:
+    // critical groups first, snoozed items hidden until wake.
     let mut cards = Vec::new();
     let mut headers = Vec::new();
     let mut y = body.y() + 48.0;
-    for (app, idxs) in group_notifications_by_app(items) {
+    for group in shell.notif_surface.groups(items, unix_now()) {
         if y + 30.0 > body.bottom() - 36.0 {
             break;
         }
-        headers.push((app, idxs.len(), Rect::new(body.x(), y, body.width(), 26.0)));
+        let idxs: Vec<usize> = group
+            .items
+            .iter()
+            .filter_map(|n| items.iter().position(|m| m.id == n.id))
+            .collect();
+        headers.push((
+            format!("{} · {}", group.app, group.summary()),
+            idxs.len(),
+            Rect::new(body.x(), y, body.width(), 26.0),
+        ));
         y += 30.0;
         for i in idxs {
             if y + 92.0 > body.bottom() - 36.0 {
@@ -5154,6 +5605,10 @@ fn notif_card_action_rects(card: Rect, labels: &[&str]) -> Vec<Rect> {
 fn notif_dismiss_rect(card: Rect) -> Rect {
     Rect::new(card.right() - 40.0, card.y() + 8.0, 28.0, 28.0)
 }
+/// Snooze (remind in 1 hour) button left of the dismiss X.
+fn notif_snooze_rect(card: Rect) -> Rect {
+    Rect::new(card.right() - 124.0, card.y() + 8.0, 76.0, 28.0)
+}
 fn clip_row_rect(body: Rect, i: usize) -> Rect {
     Rect::new(
         body.x(),
@@ -5163,31 +5618,19 @@ fn clip_row_rect(body: Rect, i: usize) -> Rect {
     )
 }
 
-/// Recommended apps for Start's right pane: recently launched
-/// first, then everyday suite picks, de-duplicated.
+/// Recommended apps for Start's right pane: the Start surface's
+/// frecency model first (dismissed/blocked/pinned excluded),
+/// then everyday suite picks that are not pinned or blocked, so
+/// the pane is never empty on first run and never shows an app
+/// the user told Start to stop recommending.
 fn recommended_apps(shell: &Shell) -> Vec<LauncherApp> {
+    let limit = shell.start.layout().visible_recommended().max(4);
     let mut out: Vec<LauncherApp> = Vec::new();
-    let push = |app: &LauncherApp, out: &mut Vec<LauncherApp>| {
-        if !out.iter().any(|a: &LauncherApp| a.exec == app.exec) {
-            out.push(app.clone());
-        }
-    };
-    // Persisted frecency first (exec-keyed, survives restarts),
-    // then this session's launches, then the everyday picks.
-    let pinned: Vec<&str> = shell
-        .config
-        .pinned
-        .iter()
-        .map(|(_, e)| e.as_str())
-        .collect();
-    for record in shell.launch_history.ranked(unix_now(), 6, &pinned) {
-        if let Some(app) = shell.apps.iter().find(|a| a.exec == record.exec) {
-            push(app, &mut out);
-        }
-    }
-    for name in &shell.launched {
-        if let Some(app) = shell.apps.iter().find(|a| &a.name == name) {
-            push(app, &mut out);
+    for item in shell.start.recommended_top(unix_now(), limit) {
+        if let Some(app) = shell.apps.iter().find(|a| a.exec == item.id) {
+            if !out.iter().any(|a: &LauncherApp| a.exec == app.exec) {
+                out.push(app.clone());
+            }
         }
     }
     for id in [
@@ -5199,19 +5642,118 @@ fn recommended_apps(shell: &Shell) -> Vec<LauncherApp> {
         "crabby-store",
         "crabby-browser",
     ] {
+        if out.len() >= limit {
+            break;
+        }
         if let Some(app) = shell
             .apps
             .iter()
             .find(|a| suite_app_by_exec(&a.exec).is_some_and(|s| s.id == id))
         {
-            push(app, &mut out);
-        }
-        if out.len() >= 6 {
-            break;
+            if !shell.start.is_pinned(&app.exec)
+                && !shell.start.recommended.is_blocked(&app.exec)
+                && !out.iter().any(|a: &LauncherApp| a.exec == app.exec)
+            {
+                out.push(app.clone());
+            }
         }
     }
-    out.truncate(6);
+    out.truncate(limit);
     out
+}
+
+/// Apps for the launcher grid outside pinned mode. With a query,
+/// Start search ranking (exact/prefix/word/substring/subsequence
+/// over labels) leads, then keyword/category matches from the
+/// launcher catalogue follow, de-duplicated.
+fn launcher_visible_apps(shell: &Shell) -> Vec<LauncherApp> {
+    let base: Vec<LauncherApp> = launcher_apps(&shell.apps, shell.filter, &shell.query)
+        .into_iter()
+        .cloned()
+        .collect();
+    if shell.query.trim().is_empty() {
+        return base;
+    }
+    let catalogue: Vec<crabby_shell::start_menu_model::AllApp> = shell
+        .apps
+        .iter()
+        .map(|a| crabby_shell::start_menu_model::AllApp {
+            app_id: a.exec.clone(),
+            label: a.name.clone(),
+        })
+        .collect();
+    let mut out: Vec<LauncherApp> = Vec::new();
+    for hit in shell.start.search(&shell.query, &catalogue, 48) {
+        if let Some(app) = shell.apps.iter().find(|a| a.exec == hit.app_id) {
+            if !out.iter().any(|a: &LauncherApp| a.exec == app.exec) {
+                out.push(app.clone());
+            }
+        }
+    }
+    for app in base {
+        if !out.iter().any(|a: &LauncherApp| a.exec == app.exec) {
+            out.push(app);
+        }
+    }
+    out
+}
+
+/// Pinned mode: All chip + no query shows the Start pins grid
+/// (folders included) instead of the whole suite.
+fn start_pinned_mode(shell: &Shell) -> bool {
+    shell.filter == LauncherFilter::All && shell.query.trim().is_empty()
+}
+fn start_layout_rect(menu: Rect) -> Rect {
+    Rect::new(menu.x() + 356.0, menu.y() + 118.0, 216.0, 28.0)
+}
+fn start_layout_label(layout: StartLayout) -> &'static str {
+    match layout {
+        StartLayout::MorePins => "Layout: More pins",
+        StartLayout::Balanced => "Layout: Balanced",
+        StartLayout::MoreRecommendations => "Layout: More recommendations",
+    }
+}
+fn recommended_action_rects(menu: Rect, i: usize) -> (Rect, Rect) {
+    let r = recommended_rect(menu, i);
+    (
+        Rect::new(r.right() - 66.0, r.y() + 14.0, 28.0, 28.0),
+        Rect::new(r.right() - 34.0, r.y() + 14.0, 28.0, 28.0),
+    )
+}
+/// Folder overlay inside the Start left pane + its buttons.
+fn start_folder_rect(menu: Rect) -> Rect {
+    let body = launcher_body(menu);
+    Rect::new(
+        body.x(),
+        body.y() + 96.0,
+        body.width(),
+        body.height() - 110.0,
+    )
+}
+fn start_folder_btn_rects(menu: Rect) -> (Rect, Rect) {
+    let r = start_folder_rect(menu);
+    (
+        Rect::new(r.right() - 196.0, r.y() + 14.0, 88.0, 32.0),
+        Rect::new(r.right() - 100.0, r.y() + 14.0, 84.0, 32.0),
+    )
+}
+/// Tray overflow flyout above the status pill: every icon not on
+/// the taskbar, with its visibility state. Rows are 44px.
+fn tray_overflow_flyout(w: f32, h: f32, bh: f32, count: usize) -> Rect {
+    let st = status_rect(w, h, bh);
+    let fh = 52.0 + count.max(1) as f32 * 44.0 + 12.0;
+    Rect::new((st.right() - 300.0).max(8.0), h - bh - fh - 10.0, 300.0, fh)
+}
+fn tray_overflow_rows(shell: &Shell) -> Vec<crabby_shell::system_tray_model::TrayIcon> {
+    let (bar, _) = shell.tray.layout(4);
+    shell
+        .tray
+        .store
+        .icons()
+        .iter()
+        .filter(|i| !bar.iter().any(|b| b.id == i.id))
+        .cloned()
+        .collect()
 }
 
 // ---------- Search overlay layout (shared by draw + click) ----------
@@ -5685,65 +6227,200 @@ fn draw_start_menu(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) 
             if on { Color::WHITE } else { tok.muted },
         );
     }
+    let lang = Lang::from_id(&shell.settings.language);
+    let pinned_mode = start_pinned_mode(shell);
     text.draw(
         p,
-        "Pinned",
+        if pinned_mode {
+            settings_bundle::chrome(Chrome::Pinned, lang)
+        } else if shell.query.trim().is_empty() {
+            settings_bundle::chrome(Chrome::AllApps, lang)
+        } else {
+            "Results"
+        },
         body.x() + 4.0,
-        body.y() + 122.0,
+        body.y() + 118.0,
         14.0,
         tok.muted,
     );
-    // Pinned grid: transparent cells, hover/selected plate only.
-    let apps = launcher_apps(&shell.apps, shell.filter, &shell.query);
-    let per_page = launcher_per_page(body);
-    let pages = apps.len().div_ceil(per_page).max(1);
-    let page = shell.page.min(pages - 1);
-    for (i, app) in apps.iter().skip(page * per_page).take(per_page).enumerate() {
-        let cell = launcher_cell(body, i);
-        if cell.bottom() > body.bottom() + 6.0 {
-            continue;
-        }
-        let sel = page * per_page + i == shell.selected;
-        if sel {
-            p.rounded_rect(cell, 14.0, tok.selected);
-            p.border(cell, 14.0, 1.4, tok.accent.with_alpha(180));
-        } else if cell.contains(shell.hover) {
-            p.rounded_rect(cell, 14.0, tok.hover);
-        }
-        draw_app_tile(
-            p,
-            text,
-            app.icon,
-            app.tile_rgb,
-            &app.name,
-            Point::new(cell.center().x, cell.y() + 26.0),
-            44.0,
-        );
-        let label = text.fit(&app.name, 12.5, cell.width() - 6.0);
-        text.draw(
-            p,
-            &label,
-            cell.center().x - text.width(&label, 12.5) / 2.0,
-            cell.y() + 62.0,
-            12.5,
-            tok.text,
-        );
+    // Layout cycle (More pins / Balanced / More recommendations)
+    // through the Start surface; persisted immediately.
+    let layout_r = start_layout_rect(menu);
+    if layout_r.contains(shell.hover) {
+        p.rounded_rect(layout_r, 15.0, tok.hover);
     }
-    if apps.is_empty() {
-        text.draw(
-            p,
-            "No apps match your search.",
-            body.x() + 4.0,
-            body.y() + 170.0,
-            15.0,
-            tok.muted,
-        );
+    p.border(layout_r, 15.0, 1.0, tok.stroke);
+    let layout_label = start_layout_label(shell.start.layout());
+    text.draw(
+        p,
+        &text.fit(layout_label, 12.0, layout_r.width() - 16.0),
+        layout_r.center().x - text.width(layout_label, 12.0) / 2.0,
+        layout_r.center().y + 4.0,
+        12.0,
+        tok.muted,
+    );
+    // Grid: pinned cells (apps + folders) in pinned mode, the
+    // filtered/ranked catalogue otherwise. Transparent cells,
+    // hover/selected plate only.
+    let cells = shell.start.grid();
+    let apps = launcher_visible_apps(shell);
+    let per_page = if pinned_mode {
+        shell
+            .start
+            .layout()
+            .visible_pins()
+            .min(launcher_per_page(body))
+            .max(1)
+    } else {
+        launcher_per_page(body)
+    };
+    let total = if pinned_mode { cells.len() } else { apps.len() };
+    let pages = total.div_ceil(per_page).max(1);
+    let page = shell.page.min(pages - 1);
+    if pinned_mode {
+        for (i, cell_item) in cells
+            .iter()
+            .skip(page * per_page)
+            .take(per_page)
+            .enumerate()
+        {
+            let cell = launcher_cell(body, i);
+            if cell.bottom() > body.bottom() + 6.0 {
+                continue;
+            }
+            let sel = page * per_page + i == shell.selected;
+            if sel {
+                p.rounded_rect(cell, 14.0, tok.selected);
+                p.border(cell, 14.0, 1.4, tok.accent.with_alpha(180));
+            } else if cell.contains(shell.hover) {
+                p.rounded_rect(cell, 14.0, tok.hover);
+            }
+            match cell_item {
+                GridCell::App(pin) => {
+                    let app = shell.apps.iter().find(|a| a.exec == pin.app_id);
+                    let (icon, tile) = app
+                        .map(|a| (a.icon, a.tile_rgb))
+                        .unwrap_or((SuiteIcon::Generic, 0x64748b));
+                    draw_app_tile(
+                        p,
+                        text,
+                        icon,
+                        tile,
+                        &pin.label,
+                        Point::new(cell.center().x, cell.y() + 26.0),
+                        44.0,
+                    );
+                    let label = text.fit(&pin.label, 12.5, cell.width() - 6.0);
+                    text.draw(
+                        p,
+                        &label,
+                        cell.center().x - text.width(&label, 12.5) / 2.0,
+                        cell.y() + 62.0,
+                        12.5,
+                        tok.text,
+                    );
+                }
+                GridCell::Folder(folder) => {
+                    // Folder plate with a 2x2 mini-tile preview.
+                    let plate = Rect::new(cell.center().x - 24.0, cell.y() + 4.0, 48.0, 44.0);
+                    p.rounded_rect(plate, 12.0, tok.surface2.with_alpha(200));
+                    p.border(plate, 12.0, 1.0, tok.stroke);
+                    for (j, app_id) in folder.app_ids.iter().take(4).enumerate() {
+                        let app = shell.apps.iter().find(|a| &a.exec == app_id);
+                        let (icon, tile) = app
+                            .map(|a| (a.icon, a.tile_rgb))
+                            .unwrap_or((SuiteIcon::Generic, 0x64748b));
+                        let name = app.map(|a| a.name.as_str()).unwrap_or(app_id);
+                        draw_app_tile(
+                            p,
+                            text,
+                            icon,
+                            tile,
+                            name,
+                            Point::new(
+                                plate.x() + 13.0 + (j % 2) as f32 * 22.0,
+                                plate.y() + 12.0 + (j / 2) as f32 * 20.0,
+                            ),
+                            18.0,
+                        );
+                    }
+                    let label = text.fit(&folder.name, 12.5, cell.width() - 6.0);
+                    text.draw(
+                        p,
+                        &label,
+                        cell.center().x - text.width(&label, 12.5) / 2.0,
+                        cell.y() + 62.0,
+                        12.5,
+                        tok.text,
+                    );
+                }
+            }
+        }
+        if cells.is_empty() {
+            text.draw(
+                p,
+                "Nothing pinned. Right-click an app to pin it to Start.",
+                body.x() + 4.0,
+                body.y() + 170.0,
+                14.0,
+                tok.muted,
+            );
+        }
+    } else {
+        for (i, app) in apps.iter().skip(page * per_page).take(per_page).enumerate() {
+            let cell = launcher_cell(body, i);
+            if cell.bottom() > body.bottom() + 6.0 {
+                continue;
+            }
+            let sel = page * per_page + i == shell.selected;
+            if sel {
+                p.rounded_rect(cell, 14.0, tok.selected);
+                p.border(cell, 14.0, 1.4, tok.accent.with_alpha(180));
+            } else if cell.contains(shell.hover) {
+                p.rounded_rect(cell, 14.0, tok.hover);
+            }
+            draw_app_tile(
+                p,
+                text,
+                app.icon,
+                app.tile_rgb,
+                &app.name,
+                Point::new(cell.center().x, cell.y() + 26.0),
+                44.0,
+            );
+            let label = text.fit(&app.name, 12.5, cell.width() - 6.0);
+            text.draw(
+                p,
+                &label,
+                cell.center().x - text.width(&label, 12.5) / 2.0,
+                cell.y() + 62.0,
+                12.5,
+                tok.text,
+            );
+            if shell.start.is_pinned(&app.exec) {
+                p.circle(
+                    Point::new(cell.right() - 10.0, cell.y() + 10.0),
+                    3.5,
+                    tok.accent,
+                );
+            }
+        }
+        if apps.is_empty() {
+            text.draw(
+                p,
+                "No apps match your search.",
+                body.x() + 4.0,
+                body.y() + 170.0,
+                15.0,
+                tok.muted,
+            );
+        }
     }
     // Paging dots + count, bottom of the pinned pane.
     let footer_y = body.bottom() + 2.0;
     text.draw(
         p,
-        &format!("{} apps", apps.len()),
+        &format!("{} {}", total, if pinned_mode { "pinned" } else { "apps" }),
         body.x() + 4.0,
         footer_y + 14.0,
         12.0,
@@ -5770,7 +6447,14 @@ fn draw_start_menu(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) 
         1.0,
         tok.stroke,
     );
-    text.draw(p, "Recommended", rx, menu.y() + 44.0, 15.0, tok.text);
+    text.draw(
+        p,
+        settings_bundle::chrome(Chrome::Recommended, lang),
+        rx,
+        menu.y() + 44.0,
+        15.0,
+        tok.text,
+    );
     text.draw(
         p,
         "Recently used and everyday apps",
@@ -5826,12 +6510,134 @@ fn draw_start_menu(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) 
         );
         text.draw(
             p,
-            &text.fit(&app.category_label, 11.5, r.width() - 66.0),
+            &text.fit(&app.category_label, 11.5, r.width() - 130.0),
             r.x() + 56.0,
             r.y() + 42.0,
             11.5,
             tok.faint,
         );
+        // Dismiss (x) / never-recommend (circle-slash) on hover.
+        if r.contains(shell.hover) {
+            let (dismiss_r, block_r) = recommended_action_rects(menu, i);
+            for br in [dismiss_r, block_r] {
+                p.rounded_rect(br, 8.0, tok.surface2.with_alpha(200));
+                p.border(br, 8.0, 1.0, tok.stroke);
+            }
+            let c = dismiss_r.center();
+            p.line(
+                Point::new(c.x - 4.5, c.y - 4.5),
+                Point::new(c.x + 4.5, c.y + 4.5),
+                1.7,
+                tok.muted,
+            );
+            p.line(
+                Point::new(c.x + 4.5, c.y - 4.5),
+                Point::new(c.x - 4.5, c.y + 4.5),
+                1.7,
+                tok.muted,
+            );
+            let c = block_r.center();
+            p.circle_border(c, 6.5, 1.7, tok.muted);
+            p.line(
+                Point::new(c.x - 4.6, c.y + 4.6),
+                Point::new(c.x + 4.6, c.y - 4.6),
+                1.7,
+                tok.muted,
+            );
+        }
+    }
+    // Folder overlay (opaque plate over the left pane).
+    if let Some(folder_id) = &shell.start_folder_open {
+        if let Some(folder) = shell
+            .start
+            .pins
+            .folders()
+            .iter()
+            .find(|f| &f.id == folder_id)
+            .cloned()
+        {
+            let fr = start_folder_rect(menu);
+            p.shadow(
+                fr,
+                18.0,
+                Point::new(0.0, 8.0),
+                24.0,
+                Color::BLACK.with_alpha(100),
+            );
+            p.rounded_rect(fr, 18.0, tok.surface1.with_alpha(252));
+            p.border(fr, 18.0, 1.0, tok.stroke);
+            text.draw(
+                p,
+                &text.fit(&folder.name, 16.0, fr.width() - 220.0),
+                fr.x() + 20.0,
+                fr.y() + 34.0,
+                16.0,
+                tok.text,
+            );
+            text.draw(
+                p,
+                &format!(
+                    "{} {}",
+                    folder.app_ids.len(),
+                    settings_bundle::chrome(Chrome::AllApps, lang)
+                ),
+                fr.x() + 20.0,
+                fr.y() + 54.0,
+                12.0,
+                tok.faint,
+            );
+            let (ungroup_r, close_r) = start_folder_btn_rects(menu);
+            for (br, label) in [(ungroup_r, "Ungroup"), (close_r, "Close")] {
+                if br.contains(shell.hover) {
+                    p.rounded_rect(br, 10.0, tok.hover);
+                }
+                p.border(br, 10.0, 1.0, tok.stroke);
+                text.draw(
+                    p,
+                    label,
+                    br.center().x - text.width(label, 12.5) / 2.0,
+                    br.center().y + 4.5,
+                    12.5,
+                    tok.text,
+                );
+            }
+            for (i, app_id) in folder.app_ids.iter().enumerate() {
+                let cell = Rect::new(
+                    fr.x() + 16.0 + (i % 5) as f32 * ((fr.width() - 32.0) / 5.0),
+                    fr.y() + 72.0 + (i / 5) as f32 * 84.0,
+                    (fr.width() - 32.0) / 5.0 - 8.0,
+                    78.0,
+                );
+                if cell.bottom() > fr.bottom() - 8.0 {
+                    break;
+                }
+                if cell.contains(shell.hover) {
+                    p.rounded_rect(cell, 14.0, tok.hover);
+                }
+                let app = shell.apps.iter().find(|a| &a.exec == app_id);
+                let (icon, tile, name) = app
+                    .map(|a| (a.icon, a.tile_rgb, a.name.clone()))
+                    .unwrap_or((SuiteIcon::Generic, 0x64748b, app_id.clone()));
+                draw_app_tile(
+                    p,
+                    text,
+                    icon,
+                    tile,
+                    &name,
+                    Point::new(cell.center().x, cell.y() + 28.0),
+                    44.0,
+                );
+                let label = text.fit(&name, 12.5, cell.width() - 6.0);
+                text.draw(
+                    p,
+                    &label,
+                    cell.center().x - text.width(&label, 12.5) / 2.0,
+                    cell.y() + 66.0,
+                    12.5,
+                    tok.text,
+                );
+            }
+        }
     }
     // Footer: user + settings + power.
     p.line(
@@ -6450,9 +7256,14 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
             text.draw(
                 p,
                 &format!(
-                    "{} notifications \u{b7} {} unread",
+                    "{} notifications \u{b7} {} unread{}",
                     shell.notifications.items().len(),
-                    shell.notifications.unread()
+                    shell.notifications.unread(),
+                    if shell.notif_surface.snooze.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" \u{b7} {} snoozed", shell.notif_surface.snooze.len())
+                    }
                 ),
                 body.x(),
                 body.y() + 24.0,
@@ -6470,7 +7281,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 );
             }
             let items = shell.notifications.items();
-            let (cards, headers) = notif_panel_layout(body, items);
+            let (cards, headers) = notif_panel_layout(shell, body, items);
             for (app, count, hr) in &headers {
                 text.draw(p, app, hr.x() + 2.0, hr.y() + 18.0, 13.5, pal.muted);
                 let label = format!("{count}");
@@ -6538,12 +7349,25 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 text.draw(
                     p,
                     &age,
-                    row.right() - 48.0 - text.width(&age, 12.0),
+                    row.right() - 132.0 - text.width(&age, 12.0),
                     row.y() + 26.0,
                     12.0,
                     pal.faint,
                 );
-                // Dismiss X.
+                // Snooze (remind in 1 hour) + dismiss X.
+                let sr = notif_snooze_rect(*row);
+                if sr.contains(shell.hover) {
+                    p.rounded_rect(sr, 8.0, pal.card_hover);
+                }
+                p.border(sr, 8.0, 1.0, pal.border);
+                text.draw(
+                    p,
+                    "Snooze 1h",
+                    sr.center().x - text.width("Snooze 1h", 11.5) / 2.0,
+                    sr.center().y + 4.0,
+                    11.5,
+                    pal.muted,
+                );
                 let dr = notif_dismiss_rect(*row);
                 if dr.contains(shell.hover) {
                     p.rounded_rect(dr, 8.0, pal.card_hover);
@@ -6608,7 +7432,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
             }
             text.draw(
                 p,
-                "Click a notification to open it \u{b7} X dismisses \u{b7} actions run in the sending app",
+                "Click to open \u{b7} Snooze 1h reminds later \u{b7} X dismisses \u{b7} actions run in the sending app",
                 body.x(),
                 body.bottom() - 10.0,
                 12.0,
@@ -8538,6 +9362,15 @@ fn execute_menu(shell: &mut Shell, id: &str, target: CtxTarget) {
                     .to_string();
                 shell.pin_app(name, &exec);
             }
+            CtxTarget::StartApp(exec) => {
+                let name = shell
+                    .apps
+                    .iter()
+                    .find(|a| a.exec == exec)
+                    .map(|a| a.name.clone())
+                    .unwrap_or_else(|| exec.clone());
+                shell.pin_app(&name, &exec);
+            }
             CtxTarget::File(i) => {
                 if let Some(entry) = shell.desktop_entries.get(i).cloned() {
                     let parsed = std::fs::read_to_string(&entry.path)
@@ -8617,6 +9450,111 @@ fn execute_menu(shell: &mut Shell, id: &str, target: CtxTarget) {
                 }
             }
         }
+        "open_start_app" => {
+            if let CtxTarget::StartApp(exec) = target {
+                if let Some(app) = shell.apps.iter().find(|a| a.exec == exec).cloned() {
+                    shell.launch_app(&app);
+                }
+            }
+        }
+        "start_pin" => {
+            if let CtxTarget::StartApp(exec) = target {
+                let label = shell
+                    .apps
+                    .iter()
+                    .find(|a| a.exec == exec)
+                    .map(|a| a.name.clone())
+                    .unwrap_or_else(|| exec.clone());
+                shell.start_apply(StartAction::Pin {
+                    app_id: exec,
+                    label,
+                });
+            }
+        }
+        "start_unpin" => {
+            if let CtxTarget::StartApp(exec) = target {
+                shell.start_apply(StartAction::Unpin { app_id: exec });
+            }
+        }
+        "start_group_next" => {
+            if let CtxTarget::StartApp(exec) = target {
+                // Group with the next pinned app (previous when
+                // last); the surface refuses honestly otherwise.
+                let pins: Vec<String> = shell
+                    .start
+                    .pins
+                    .pins()
+                    .iter()
+                    .map(|p| p.app_id.clone())
+                    .collect();
+                let partner = pins
+                    .iter()
+                    .position(|p| p == &exec)
+                    .and_then(|i| pins.get(i + 1).or_else(|| pins.get(i.wrapping_sub(1))))
+                    .cloned();
+                match partner {
+                    Some(partner) if partner != exec => {
+                        shell.start_apply(StartAction::Group {
+                            dragged: exec,
+                            target: partner,
+                        });
+                    }
+                    _ => {
+                        shell.status = "Pin at least two apps to Start before grouping".into();
+                    }
+                }
+            }
+        }
+        "start_dismiss" => {
+            if let CtxTarget::StartApp(exec) = target {
+                shell.start_apply(StartAction::DismissRecommended { id: exec });
+            }
+        }
+        "start_block" => {
+            if let CtxTarget::StartApp(exec) = target {
+                shell.start_apply(StartAction::BlockRecommended { id: exec });
+            }
+        }
+        "open_start_folder" => {
+            if let CtxTarget::StartFolder(id) = target {
+                shell.start_folder_open = Some(id);
+                shell.view = View::Launcher;
+            }
+        }
+        "start_ungroup" => {
+            if let CtxTarget::StartFolder(id) = target {
+                shell.start_folder_open = None;
+                shell.start_apply(StartAction::Ungroup { folder_id: id });
+            }
+        }
+        "open_tray_icon" => {
+            if let CtxTarget::TrayIcon(id) = target {
+                if let Some(icon) = shell
+                    .tray
+                    .store
+                    .icons()
+                    .iter()
+                    .find(|i| i.id == id)
+                    .cloned()
+                {
+                    shell.launch(&icon.label, &icon.app_id);
+                }
+            }
+        }
+        "tray_show" | "tray_overflow" | "tray_hide" => {
+            if let CtxTarget::TrayIcon(icon_id) = target {
+                let visibility = match id {
+                    "tray_show" => TrayVisibility::Show,
+                    "tray_overflow" => TrayVisibility::Overflow,
+                    _ => TrayVisibility::Hide,
+                };
+                let out = shell.tray.apply(TraySurfaceAction::SetVisibility {
+                    id: icon_id,
+                    visibility,
+                });
+                shell.status = out.message;
+            }
+        }
         _ => {}
     }
 }
@@ -8631,6 +9569,15 @@ fn right_click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
     let pt = Point::new(x, y);
     let bh = bar_h(shell);
     if pt.y >= h - bh {
+        let (tray_bar, _) = shell.tray.layout(4);
+        for (slot, icon) in tray_bar.iter().enumerate() {
+            let i = 4 - tray_bar.len() + slot;
+            if tray_rect(i, w, h, bh).contains(pt) {
+                let id = icon.id.clone();
+                shell.open_context_menu(CtxTarget::TrayIcon(id), x, y - 8.0, w, h);
+                return;
+            }
+        }
         let (visible_pins, _, _) = taskbar_pin_layout(shell, w, h, bh);
         for (slot, i) in visible_pins.iter().enumerate() {
             if pinned_rect(slot, h, bh).contains(pt) {
@@ -8662,6 +9609,67 @@ fn right_click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                 shell.quick_focus = QuickFocus::Tile(i);
                 shell.quick_open_tile_settings(tile.kind);
                 return;
+            }
+        }
+        shell.context_menu = None;
+        return;
+    }
+    if shell.view == View::Launcher {
+        let menu = start_menu_rect(w, h, bh);
+        if menu.contains(pt) {
+            for (i, app) in recommended_apps(shell).iter().enumerate() {
+                if recommended_rect(menu, i).contains(pt) {
+                    let exec = app.exec.clone();
+                    shell.open_context_menu(CtxTarget::StartApp(exec), x, y, w, h);
+                    return;
+                }
+            }
+            let body = launcher_body(menu);
+            if start_pinned_mode(shell) {
+                let per_page = shell
+                    .start
+                    .layout()
+                    .visible_pins()
+                    .min(launcher_per_page(body))
+                    .max(1);
+                let page = shell.page;
+                for (i, cell) in shell
+                    .start
+                    .grid()
+                    .iter()
+                    .skip(page * per_page)
+                    .take(per_page)
+                    .enumerate()
+                {
+                    if launcher_cell(body, i).contains(pt) {
+                        match cell {
+                            GridCell::App(pin) => {
+                                let exec = pin.app_id.clone();
+                                shell.open_context_menu(CtxTarget::StartApp(exec), x, y, w, h);
+                            }
+                            GridCell::Folder(folder) => {
+                                let id = folder.id.clone();
+                                shell.open_context_menu(CtxTarget::StartFolder(id), x, y, w, h);
+                            }
+                        }
+                        return;
+                    }
+                }
+            } else {
+                let apps = launcher_visible_apps(shell);
+                let per_page = launcher_per_page(body);
+                for (i, app) in apps
+                    .iter()
+                    .skip(shell.page * per_page)
+                    .take(per_page)
+                    .enumerate()
+                {
+                    if launcher_cell(body, i).contains(pt) {
+                        let exec = app.exec.clone();
+                        shell.open_context_menu(CtxTarget::StartApp(exec), x, y, w, h);
+                        return;
+                    }
+                }
             }
         }
         shell.context_menu = None;
@@ -8848,31 +9856,76 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
         return;
     }
     if status_rect(w, h, bh).contains(pt) {
-        shell.view = if shell.view == View::Quick {
-            View::Desktop
+        // Chevron zone: tray overflow flyout. Rest: Quick Settings.
+        if pt.x < status_rect(w, h, bh).x() + 34.0 {
+            shell.tray_overflow_open = !shell.tray_overflow_open;
         } else {
-            View::Quick
-        };
+            shell.tray_overflow_open = false;
+            shell.view = if shell.view == View::Quick {
+                View::Desktop
+            } else {
+                View::Quick
+            };
+        }
         return;
     }
-    for (i, exec) in ["@notifications", "@clipboard", "@calculator", "@screenshot"]
-        .iter()
-        .enumerate()
     {
-        if tray_rect(i, w, h, bh).contains(pt) {
-            if shell.view
-                == [
-                    View::Notifications,
-                    View::Clipboard,
-                    View::Calculator,
-                    View::Desktop,
-                ][i]
-                && i < 3
-            {
-                shell.view = View::Desktop;
-            } else {
-                shell.launch("Tray", exec);
+        let (tray_bar, _) = shell.tray.layout(4);
+        for (slot, icon) in tray_bar.iter().enumerate() {
+            let i = 4 - tray_bar.len() + slot;
+            if tray_rect(i, w, h, bh).contains(pt) {
+                let already = matches!(
+                    (icon.id.as_str(), shell.view),
+                    ("notifications", View::Notifications)
+                        | ("clipboard", View::Clipboard)
+                        | ("calculator", View::Calculator)
+                );
+                if already {
+                    shell.view = View::Desktop;
+                } else {
+                    let (label, app_id) = (icon.label.clone(), icon.app_id.clone());
+                    shell.launch(&label, &app_id);
+                }
+                return;
             }
+        }
+    }
+    // Tray overflow flyout consumes the click while open: the
+    // visibility chip cycles Show -> Overflow -> Hide, the row
+    // body opens the icon's app.
+    if shell.tray_overflow_open {
+        let rows = tray_overflow_rows(shell);
+        let fly = tray_overflow_flyout(w, h, bh, rows.len());
+        if fly.contains(pt) {
+            let row = ((pt.y - fly.y() - 52.0) / 44.0).floor() as i32;
+            if row >= 0 && (row as usize) < rows.len() {
+                let icon = rows[row as usize].clone();
+                let chip = Rect::new(
+                    fly.right() - 104.0,
+                    fly.y() + 52.0 + row as f32 * 44.0 + 8.0,
+                    92.0,
+                    28.0,
+                );
+                if chip.contains(pt) {
+                    let next = match shell.tray.store.visibility(&icon.id) {
+                        TrayVisibility::Show => TrayVisibility::Overflow,
+                        TrayVisibility::Overflow => TrayVisibility::Hide,
+                        TrayVisibility::Hide => TrayVisibility::Show,
+                    };
+                    let out = shell.tray.apply(TraySurfaceAction::SetVisibility {
+                        id: icon.id.clone(),
+                        visibility: next,
+                    });
+                    shell.status = out.message;
+                } else {
+                    shell.tray_overflow_open = false;
+                    shell.launch(&icon.label, &icon.app_id);
+                }
+            }
+            return;
+        }
+        shell.tray_overflow_open = false;
+        if status_rect(w, h, bh).contains(pt) {
             return;
         }
     }
@@ -8962,7 +10015,53 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
     if shell.view == View::Launcher {
         let menu = start_menu_rect(w, h, bh);
         if !menu.contains(pt) {
+            shell.start_folder_open = None;
             shell.view = View::Desktop;
+            return;
+        }
+        // Folder overlay consumes clicks while open.
+        if let Some(folder_id) = shell.start_folder_open.clone() {
+            let fr = start_folder_rect(menu);
+            let (ungroup_r, close_r) = start_folder_btn_rects(menu);
+            if close_r.contains(pt) {
+                shell.start_folder_open = None;
+                return;
+            }
+            if ungroup_r.contains(pt) {
+                shell.start_folder_open = None;
+                shell.start_apply(StartAction::Ungroup { folder_id });
+                return;
+            }
+            if fr.contains(pt) {
+                if let Some(folder) = shell
+                    .start
+                    .pins
+                    .folders()
+                    .iter()
+                    .find(|f| f.id == folder_id)
+                    .cloned()
+                {
+                    for (i, app_id) in folder.app_ids.iter().enumerate() {
+                        let cell = Rect::new(
+                            fr.x() + 16.0 + (i % 5) as f32 * ((fr.width() - 32.0) / 5.0),
+                            fr.y() + 72.0 + (i / 5) as f32 * 84.0,
+                            (fr.width() - 32.0) / 5.0 - 8.0,
+                            78.0,
+                        );
+                        if cell.contains(pt) {
+                            if let Some(app) =
+                                shell.apps.iter().find(|a| &a.exec == app_id).cloned()
+                            {
+                                shell.start_folder_open = None;
+                                shell.launch_app(&app);
+                            }
+                            return;
+                        }
+                    }
+                }
+                return;
+            }
+            shell.start_folder_open = None;
             return;
         }
         let body0 = launcher_body(menu);
@@ -8970,6 +10069,16 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
         if search_field.contains(pt) {
             let q = shell.query.clone();
             shell.open_search(&q);
+            return;
+        }
+        if start_layout_rect(menu).contains(pt) {
+            let next = match shell.start.layout() {
+                StartLayout::Balanced => StartLayout::MorePins,
+                StartLayout::MorePins => StartLayout::MoreRecommendations,
+                StartLayout::MoreRecommendations => StartLayout::Balanced,
+            };
+            shell.page = 0;
+            shell.start_apply(StartAction::SetLayout(next));
             return;
         }
         let (user_r, settings_r, power_r) = start_footer_rects(menu);
@@ -8984,8 +10093,19 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
         }
         for (i, app) in recommended_apps(shell).iter().enumerate() {
             if recommended_rect(menu, i).contains(pt) {
-                let app = app.clone();
-                shell.launch_app(&app);
+                let (dismiss_r, block_r) = recommended_action_rects(menu, i);
+                if dismiss_r.contains(pt) {
+                    shell.start_apply(StartAction::DismissRecommended {
+                        id: app.exec.clone(),
+                    });
+                } else if block_r.contains(pt) {
+                    shell.start_apply(StartAction::BlockRecommended {
+                        id: app.exec.clone(),
+                    });
+                } else {
+                    let app = app.clone();
+                    shell.launch_app(&app);
+                }
                 return;
             }
         }
@@ -8999,13 +10119,21 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                 return;
             }
         }
-        let apps: Vec<LauncherApp> = launcher_apps(&shell.apps, shell.filter, &shell.query)
-            .into_iter()
-            .cloned()
-            .collect();
-        let per_page = launcher_per_page(body);
-        let pages = apps.len().div_ceil(per_page).max(1);
-        // Paging dots row: left half prev, right half next.
+        let pinned_mode = start_pinned_mode(shell);
+        let cells = shell.start.grid();
+        let apps = launcher_visible_apps(shell);
+        let per_page = if pinned_mode {
+            shell
+                .start
+                .layout()
+                .visible_pins()
+                .min(launcher_per_page(body))
+                .max(1)
+        } else {
+            launcher_per_page(body)
+        };
+        let total = if pinned_mode { cells.len() } else { apps.len() };
+        let pages = total.div_ceil(per_page).max(1);
         let dots = Rect::new(body.center().x - 80.0, body.bottom() - 6.0, 160.0, 28.0);
         if pages > 1 && dots.contains(pt) {
             if pt.x < body.center().x {
@@ -9016,17 +10144,41 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
             shell.selected = shell.page * per_page;
             return;
         }
-        for (i, app) in apps
-            .iter()
-            .skip(shell.page.min(pages - 1) * per_page)
-            .take(per_page)
-            .enumerate()
-        {
-            if launcher_cell(body, i).contains(pt) {
-                shell.selected = shell.page.min(pages - 1) * per_page + i;
-                let app = app.clone();
-                shell.launch_app(&app);
-                return;
+        let page = shell.page.min(pages - 1);
+        if pinned_mode {
+            for (i, cell) in cells
+                .iter()
+                .skip(page * per_page)
+                .take(per_page)
+                .enumerate()
+            {
+                if launcher_cell(body, i).contains(pt) {
+                    shell.selected = page * per_page + i;
+                    match cell {
+                        GridCell::App(pin) => {
+                            if let Some(app) =
+                                shell.apps.iter().find(|a| a.exec == pin.app_id).cloned()
+                            {
+                                shell.launch_app(&app);
+                            } else {
+                                shell.status = format!("{} is no longer installed", pin.label);
+                            }
+                        }
+                        GridCell::Folder(folder) => {
+                            shell.start_folder_open = Some(folder.id.clone());
+                        }
+                    }
+                    return;
+                }
+            }
+        } else {
+            for (i, app) in apps.iter().skip(page * per_page).take(per_page).enumerate() {
+                if launcher_cell(body, i).contains(pt) {
+                    shell.selected = page * per_page + i;
+                    let app = app.clone();
+                    shell.launch_app(&app);
+                    return;
+                }
             }
         }
         return;
@@ -9099,10 +10251,7 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                     return;
                 }
             }
-            let apps: Vec<LauncherApp> = launcher_apps(&shell.apps, shell.filter, &shell.query)
-                .into_iter()
-                .cloned()
-                .collect();
+            let apps: Vec<LauncherApp> = launcher_visible_apps(shell);
             let per_page = launcher_per_page(body);
             let pages = apps.len().div_ceil(per_page).max(1);
             let page = shell.page.min(pages - 1);
@@ -9373,12 +10522,29 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                 return;
             }
             let items: Vec<Notification> = shell.notifications.items().to_vec();
-            let (cards, _) = notif_panel_layout(body, &items);
+            let (cards, _) = notif_panel_layout(shell, body, &items);
             for (i, row) in cards {
                 if !row.contains(pt) {
                     continue;
                 }
                 let n = &items[i];
+                if notif_snooze_rect(row).contains(pt) {
+                    let live: Vec<u64> = items.iter().map(|m| m.id).collect();
+                    let out = shell.notif_surface.apply(
+                        NotificationAction2::Snooze {
+                            id: n.id,
+                            preset: SnoozePreset::OneHour,
+                            now_unix: unix_now(),
+                            tz_offset_secs: tz_offset(),
+                        },
+                        &live,
+                    );
+                    shell.status = out.message;
+                    if shell.toast.is_some_and(|(tid, _)| tid == n.id) {
+                        shell.toast = None;
+                    }
+                    return;
+                }
                 if notif_dismiss_rect(row).contains(pt) {
                     shell.service_send(ServiceCommand::Dismiss { id: n.id as u32 });
                     shell.notifications.dismiss(n.id);
@@ -11579,6 +12745,268 @@ fn view_from_name(name: &str) -> Option<View> {
     })
 }
 
+/// `crabby-shell surfaces ...` — Start / tray+DND / notification
+/// snooze / taskbar-progress through the same shell_surfaces
+/// entry points as the GUI and agent verbs. Reads print state;
+/// writes need `--confirm` (progress reporting is self-expiring
+/// and does not). Exit 0 applied/read, 1 refused, 2 usage.
+fn surfaces_cli(args: &[String]) -> i32 {
+    const USAGE: &str = "usage: crabby-shell surfaces \
+        start list | start pin <exec> <label> --confirm | start unpin <exec> --confirm | \
+        start layout <more-pins|balanced|more-recommendations> --confirm | \
+        start dismiss|block|unblock <exec> --confirm | \
+        tray list | tray visibility <id> <show|overflow|hide> --confirm | \
+        tray dnd <on|off> --confirm | tray dnd-rule <name> <days-mask> <start-min> <end-min> --confirm | \
+        progress list | progress report <window> <app> <state> <percent> [caption] | \
+        progress clear <window> | notifications groups | \
+        notifications snooze <id> <15m|1h|3h|tomorrow> --confirm | \
+        notifications unsnooze <id> --confirm";
+    let confirm = args.iter().any(|a| a == "--confirm");
+    let args: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|a| *a != "--confirm")
+        .collect();
+    let dir = data_dir();
+    let now = unix_now();
+    let need_confirm = |what: &str| -> Option<i32> {
+        if confirm {
+            None
+        } else {
+            eprintln!("surfaces {what}: refused: re-run with --confirm");
+            Some(1)
+        }
+    };
+    let outcome_code = |out: &crabby_shell::shell_surfaces::SurfaceOutcome| -> i32 {
+        println!("{}: {}", out.status.as_str(), out.message);
+        if out.is_applied() {
+            0
+        } else {
+            1
+        }
+    };
+    match args.as_slice() {
+        ["start", "list"] => {
+            let start = StartSurface::load(&dir, &[]);
+            println!("layout {}", start.layout().as_str());
+            for cell in start.grid() {
+                match cell {
+                    GridCell::App(pin) => println!("pin {} {}", pin.app_id, pin.label),
+                    GridCell::Folder(f) => {
+                        println!("folder {} {} {}", f.id, f.name, f.app_ids.join(","))
+                    }
+                }
+            }
+            for item in start.recommended_top(now, 12) {
+                println!("recommended {} {}", item.id, item.label);
+            }
+            0
+        }
+        ["start", op, rest @ ..] => {
+            if let Some(code) = need_confirm("start") {
+                return code;
+            }
+            let (app_id, label, target) = match (*op, rest) {
+                ("pin", [exec, label]) => (*exec, *label, ""),
+                ("unpin" | "dismiss" | "block" | "unblock", [exec]) => (*exec, "", ""),
+                ("layout", [layout]) => ("", *layout, ""),
+                ("group", [dragged, target]) => (*dragged, "", *target),
+                ("ungroup", [folder]) => ("", "", *folder),
+                _ => {
+                    eprintln!("{USAGE}");
+                    return 2;
+                }
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_start_action(
+                op, app_id, label, target, now,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces start: {e}");
+                    return 2;
+                }
+            };
+            let mut start = StartSurface::load(&dir, &[]);
+            let known: std::collections::BTreeSet<String> = merge_launcher_apps(&discover_apps())
+                .iter()
+                .map(|a| a.exec.clone())
+                .collect();
+            outcome_code(&start.apply(action, &known))
+        }
+        ["tray", "list"] => {
+            let tray = TraySurface::load(&dir);
+            let (bar, over) = tray.layout(4);
+            for icon in &bar {
+                println!("taskbar {} {}", icon.id, icon.label);
+            }
+            for icon in &over {
+                println!("overflow {} {}", icon.id, icon.label);
+            }
+            for icon in tray.store.icons() {
+                if tray.store.visibility(&icon.id) == TrayVisibility::Hide
+                    && !bar.iter().any(|b| b.id == icon.id)
+                {
+                    println!("hidden {} {}", icon.id, icon.label);
+                }
+            }
+            println!(
+                "dnd {}",
+                tray.dnd_reason(now, tz_offset(), Settings::load().do_not_disturb)
+            );
+            for rule in &tray.dnd.rules {
+                println!(
+                    "dnd-rule {} days={} {}-{} {}",
+                    rule.name,
+                    rule.days_mask,
+                    rule.start_minute,
+                    rule.end_minute,
+                    if rule.enabled { "on" } else { "off" }
+                );
+            }
+            0
+        }
+        ["tray", "visibility", id, vis] => {
+            if let Some(code) = need_confirm("tray") {
+                return code;
+            }
+            let Some(visibility) = TrayVisibility::parse(vis) else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let mut tray = TraySurface::load(&dir);
+            outcome_code(&tray.apply(TraySurfaceAction::SetVisibility {
+                id: (*id).into(),
+                visibility,
+            }))
+        }
+        ["tray", "dnd", on_off] => {
+            if let Some(code) = need_confirm("tray") {
+                return code;
+            }
+            let mut tray = TraySurface::load(&dir);
+            outcome_code(&tray.apply(TraySurfaceAction::SetManualDnd {
+                on: *on_off == "on",
+            }))
+        }
+        ["tray", "dnd-rule", name, days, start, end] => {
+            if let Some(code) = need_confirm("tray") {
+                return code;
+            }
+            let (Ok(days), Ok(start), Ok(end)) =
+                (days.parse::<u8>(), start.parse::<u16>(), end.parse::<u16>())
+            else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let mut tray = TraySurface::load(&dir);
+            outcome_code(&tray.apply(TraySurfaceAction::AddDndRule {
+                name: (*name).into(),
+                days_mask: days,
+                start_minute: start,
+                end_minute: end,
+            }))
+        }
+        ["progress", "list"] => {
+            let progress = ProgressSurface::load(&dir, now);
+            for app in progress.all_apps() {
+                println!("{} {} {}", app.app_id, app.state.label(), app.tooltip());
+            }
+            0
+        }
+        ["progress", "report", window, app, state, percent, caption @ ..] => {
+            let (Ok(window), Ok(percent)) = (window.parse::<u64>(), percent.parse::<u32>()) else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let state = match *state {
+                "none" => ProgressState::None,
+                "indeterminate" => ProgressState::Indeterminate,
+                "normal" => ProgressState::Normal,
+                "paused" => ProgressState::Paused,
+                "error" => ProgressState::Error,
+                _ => {
+                    eprintln!("{USAGE}");
+                    return 2;
+                }
+            };
+            let mut progress = ProgressSurface::load(&dir, now);
+            outcome_code(&progress.apply(ProgressAction::Report {
+                window_id: window,
+                app_id: (*app).into(),
+                state,
+                fraction: percent.min(100) as f32 / 100.0,
+                caption: (!caption.is_empty()).then(|| caption.join(" ")),
+                now_unix: now,
+            }))
+        }
+        ["progress", "clear", window] => {
+            let Ok(window) = window.parse::<u64>() else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let mut progress = ProgressSurface::load(&dir, now);
+            outcome_code(&progress.apply(ProgressAction::WindowClosed { window_id: window }))
+        }
+        ["notifications", "groups"] => {
+            let center = NotificationCenter::load_from(&notifications_path(), 50);
+            let surface = NotificationSurface::load(&dir);
+            for group in surface.groups(center.items(), now) {
+                println!("{}: {}", group.app, group.summary());
+            }
+            0
+        }
+        ["notifications", "snooze", id, preset] => {
+            if let Some(code) = need_confirm("notifications") {
+                return code;
+            }
+            let (Ok(id), preset) = (
+                id.parse::<u64>(),
+                match *preset {
+                    "15m" => Some(SnoozePreset::FifteenMinutes),
+                    "1h" => Some(SnoozePreset::OneHour),
+                    "3h" => Some(SnoozePreset::ThreeHours),
+                    "tomorrow" => Some(SnoozePreset::TomorrowMorning),
+                    _ => None,
+                },
+            ) else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let Some(preset) = preset else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let center = NotificationCenter::load_from(&notifications_path(), 50);
+            let live: Vec<u64> = center.items().iter().map(|n| n.id).collect();
+            let mut surface = NotificationSurface::load(&dir);
+            outcome_code(&surface.apply(
+                NotificationAction2::Snooze {
+                    id,
+                    preset,
+                    now_unix: now,
+                    tz_offset_secs: tz_offset(),
+                },
+                &live,
+            ))
+        }
+        ["notifications", "unsnooze", id] => {
+            if let Some(code) = need_confirm("notifications") {
+                return code;
+            }
+            let Ok(id) = id.parse::<u64>() else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let mut surface = NotificationSurface::load(&dir);
+            outcome_code(&surface.apply(NotificationAction2::Unsnooze { id }, &[]))
+        }
+        _ => {
+            eprintln!("{USAGE}");
+            2
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // Before the global --help check: session-services parses
@@ -11621,6 +13049,9 @@ fn main() {
     }
     if args.first().map(String::as_str) == Some("settings") {
         std::process::exit(settings_cli(&args[1..]));
+    }
+    if args.first().map(String::as_str) == Some("surfaces") {
+        std::process::exit(surfaces_cli(&args[1..]));
     }
     let mut arg_view: Option<View> = None;
     let mut layer_taskbar_flag = false;
@@ -12443,14 +13874,26 @@ fn main() {
                 Key::Backspace if shell.view == View::Calculator => shell.calc.press("⌫"),
                 Key::Enter if shell.view == View::Calculator => shell.calc.press("="),
                 Key::Enter if shell.view == View::Launcher => {
-                    let apps: Vec<LauncherApp> =
-                        launcher_apps(&shell.apps, shell.filter, &shell.query)
-                            .into_iter()
-                            .cloned()
-                            .collect();
-                    if let Some(app) = apps.get(shell.selected).or_else(|| apps.first()) {
-                        let app = app.clone();
-                        shell.launch_app(&app);
+                    if start_pinned_mode(&shell) {
+                        match shell.start.grid().get(shell.selected).cloned() {
+                            Some(GridCell::App(pin)) => {
+                                if let Some(app) =
+                                    shell.apps.iter().find(|a| a.exec == pin.app_id).cloned()
+                                {
+                                    shell.launch_app(&app);
+                                }
+                            }
+                            Some(GridCell::Folder(folder)) => {
+                                shell.start_folder_open = Some(folder.id.clone());
+                            }
+                            None => {}
+                        }
+                    } else {
+                        let apps = launcher_visible_apps(&shell);
+                        if let Some(app) = apps.get(shell.selected).or_else(|| apps.first()) {
+                            let app = app.clone();
+                            shell.launch_app(&app);
+                        }
                     }
                 }
                 Key::Down | Key::Right | Key::Left | Key::Up | Key::PageDown | Key::PageUp
@@ -12458,7 +13901,11 @@ fn main() {
                 {
                     let body = launcher_body(start_menu_rect(w as f32, h as f32, bar_h(&shell)));
                     let (cols, per_page) = (launcher_cols(body), launcher_per_page(body));
-                    let count = launcher_apps(&shell.apps, shell.filter, &shell.query).len();
+                    let count = if start_pinned_mode(&shell) {
+                        shell.start.grid().len()
+                    } else {
+                        launcher_visible_apps(&shell).len()
+                    };
                     if count > 0 {
                         let delta: i32 = match key {
                             Key::Down => cols as i32,
@@ -12486,8 +13933,26 @@ fn main() {
                         suppressed,
                     } => {
                         let id = notification.id;
+                        let verdict = {
+                            let now = unix_now();
+                            let dnd = shell.tray.dnd_active(
+                                now,
+                                tz_offset(),
+                                shell.settings.do_not_disturb,
+                            );
+                            let reason = (suppressed || dnd).then(|| {
+                                shell.tray.dnd_reason(
+                                    now,
+                                    tz_offset(),
+                                    shell.settings.do_not_disturb,
+                                )
+                            });
+                            shell
+                                .notif_surface
+                                .toast_verdict(&notification, now, reason)
+                        };
                         shell.notifications.upsert(notification);
-                        if !suppressed {
+                        if verdict == ToastVerdict::Show {
                             shell.toast = Some((id, Instant::now()));
                         }
                         shell.persist_notifications();
@@ -12596,6 +14061,9 @@ fn main() {
         {
             shell.refresh_desktop();
             shell.refresh_sys();
+            dirty = true;
+        }
+        if shell.poll_surfaces() {
             dirty = true;
         }
         if shell.view == View::Tasks && shell.last_refresh.elapsed() > Duration::from_secs(2) {

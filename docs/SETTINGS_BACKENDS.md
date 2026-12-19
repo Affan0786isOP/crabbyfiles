@@ -364,3 +364,26 @@ tree (applet backend sync had the same bug).
 Evidence is MockRunner/fixture only. Real GNOME read-back,
 Windows HKCU/ConsentStore, macOS defaults, flatpak uninstall,
 and winget proof on real hosts stay owed.
+
+## Shell-next10 addendum (2026-12-18)
+
+- **Winget uninstall discovery**: the Apps picker discovery is
+  now one shared entry point
+  (`settings_apps::discover_uninstallable_apps`) used by both
+  the row and the confirmed executor: Flatpak roots on Linux,
+  `%LOCALAPPDATA%\Microsoft\WinGet\Packages\<Id>_Microsoft.Winget.Source_<hash>`
+  directory names on Windows (filesystem only, no spawn while
+  rendering; only dotted allowlisted ids parse), honestly
+  empty on macOS. Protected Windows packages (Microsoft.Windows*,
+  VCLibs, UI.Xaml, .NET, Edge, Store, WinGet/AppInstaller,
+  PowerShell, Terminal, WebView2) list as system and refuse in
+  the executor even if crafted as non-system. Uninstall argv is
+  unchanged: `winget uninstall --id <id> --exact
+  --accept-source-agreements`, danger-confirmation gated, data
+  kept, never elevated.
+- **Stepper specs**: registry stepper writes, stored-override
+  overlay, and host-apply replay share one spec table
+  (`settings_registry::stepper_spec`, sourced from the native
+  multitasking/time-language `apply` functions). Non-percent
+  steppers (ms/px/min/days//s) write and replay in native
+  units; percent ranges outside 0..=100 clamp natively.

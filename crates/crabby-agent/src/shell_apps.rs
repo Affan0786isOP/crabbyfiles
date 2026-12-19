@@ -122,6 +122,12 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // list_notifications. (validate_digest_policy
                 // is caller-supplied policy only, plain read.)
                 | "plan_notification_digest"
+                // Shell surfaces: Start/tray state is the app
+                // inventory + routine class; notification groups
+                // name apps/titles like list_notifications.
+                | "start_state"
+                | "tray_state"
+                | "notification_groups"
         ) | (
             "notifications",
             // list/search carry titles/bodies; list_schedules
@@ -1253,6 +1259,46 @@ impl SemanticApp for ShellApp {
                             ("now_unix", "integer", false),
                             ("weekday", "string", false),
                             ("minute_of_day", "integer", false),
+                        ]),
+                    ),
+                    // Shell surfaces (shell-next10).
+                    "start_state" | "tray_state" | "taskbar_progress" => (false, schema(&[])),
+                    "start_apply" => (
+                        true,
+                        schema(&[
+                            ("op", "string", true),
+                            ("app_id", "string", false),
+                            ("label", "string", false),
+                            ("target", "string", false),
+                        ]),
+                    ),
+                    "tray_apply" => (
+                        true,
+                        schema(&[
+                            ("op", "string", true),
+                            ("id", "string", false),
+                            ("visibility", "string", false),
+                            ("name", "string", false),
+                            ("days_mask", "integer", false),
+                            ("start_minute", "integer", false),
+                            ("end_minute", "integer", false),
+                            ("enabled", "boolean", false),
+                            ("on", "boolean", false),
+                        ]),
+                    ),
+                    "snooze_notification" => (
+                        true,
+                        schema(&[("id", "integer", true), ("preset", "string", false)]),
+                    ),
+                    "notification_groups" => (false, schema(&[("query", "string", false)])),
+                    "report_taskbar_progress" => (
+                        true,
+                        schema(&[
+                            ("window_id", "integer", true),
+                            ("app_id", "string", true),
+                            ("state", "string", true),
+                            ("percent", "integer", false),
+                            ("caption", "string", false),
                         ]),
                     ),
                     _ => (true, schema(&[])),
@@ -2397,6 +2443,187 @@ impl SemanticApp for ShellApp {
                         Json::s(grant.dir.to_string_lossy()),
                     )]),
                     "single-use host capture grant; no image returned to the agent",
+                )
+            }
+            // Shell surfaces (shell-next10): same shared entry
+            // points as the GUI; writes confirmation-gated in
+            // the facade (progress reporting control-only).
+            "start_state" => {
+                let view = self.api.start_state(now).map_err(err)?;
+                read(Json::obj(vec![
+                    ("layout", Json::s(view.layout)),
+                    (
+                        "cells",
+                        Json::Arr(view.cells.into_iter().map(Json::s).collect()),
+                    ),
+                    (
+                        "recommended",
+                        Json::Arr(view.recommended.into_iter().map(Json::s).collect()),
+                    ),
+                ]))
+            }
+            "start_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_start_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "app_id").unwrap_or(""),
+                    opt_str(args, "label").unwrap_or(""),
+                    opt_str(args, "target").unwrap_or(""),
+                    now,
+                )
+                .map_err(err)?;
+                let out = self.api.start_apply(action, confirmed, now).map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        ("status", Json::s(out.status.as_str())),
+                        ("message", Json::s(out.message)),
+                    ]),
+                    "Start state can be changed again from Start or shell.start_apply",
+                )
+            }
+            "tray_state" => {
+                let view = self.api.tray_state(now, 0).map_err(err)?;
+                read(Json::obj(vec![
+                    (
+                        "taskbar",
+                        Json::Arr(view.taskbar.into_iter().map(Json::s).collect()),
+                    ),
+                    (
+                        "overflow",
+                        Json::Arr(view.overflow.into_iter().map(Json::s).collect()),
+                    ),
+                    (
+                        "hidden",
+                        Json::Arr(view.hidden.into_iter().map(Json::s).collect()),
+                    ),
+                    ("attention", Json::Num(view.attention as f64)),
+                    ("dnd_active", Json::Bool(view.dnd_active)),
+                    (
+                        "dnd_rules",
+                        Json::Arr(view.dnd_rules.into_iter().map(Json::s).collect()),
+                    ),
+                ]))
+            }
+            "tray_apply" => {
+                use crabby_shell::shell_surfaces::TraySurfaceAction;
+                use crabby_shell::system_tray_model::TrayVisibility;
+                let action = match arg_str(args, "op")? {
+                    "set_visibility" => TraySurfaceAction::SetVisibility {
+                        id: opt_str(args, "id").unwrap_or("").into(),
+                        visibility: TrayVisibility::parse(
+                            opt_str(args, "visibility").unwrap_or(""),
+                        )
+                        .ok_or_else(|| BusError::InvalidInput {
+                            reason: "visibility must be show, overflow, or hide".into(),
+                        })?,
+                    },
+                    "add_dnd_rule" => TraySurfaceAction::AddDndRule {
+                        name: opt_str(args, "name").unwrap_or("").into(),
+                        days_mask: opt_u64(args, "days_mask").unwrap_or(0x7f) as u8,
+                        start_minute: opt_u64(args, "start_minute").unwrap_or(0) as u16,
+                        end_minute: opt_u64(args, "end_minute").unwrap_or(0) as u16,
+                    },
+                    "remove_dnd_rule" => TraySurfaceAction::RemoveDndRule {
+                        name: opt_str(args, "name").unwrap_or("").into(),
+                    },
+                    "set_dnd_rule_enabled" => TraySurfaceAction::SetDndRuleEnabled {
+                        name: opt_str(args, "name").unwrap_or("").into(),
+                        enabled: opt_bool(args, "enabled", true),
+                    },
+                    "set_manual_dnd" => TraySurfaceAction::SetManualDnd {
+                        on: opt_bool(args, "on", false),
+                    },
+                    other => {
+                        return Err(BusError::InvalidInput {
+                            reason: format!("unknown tray action {other:?}"),
+                        })
+                    }
+                };
+                let out = self.api.tray_apply(action, confirmed, now).map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        ("status", Json::s(out.status.as_str())),
+                        ("message", Json::s(out.message)),
+                    ]),
+                    "tray/DND state can be changed again from the tray or shell.tray_apply",
+                )
+            }
+            "snooze_notification" => {
+                use crabby_shell::notification_center_model::SnoozePreset;
+                let preset = match opt_str(args, "preset") {
+                    None | Some("unsnooze") => None,
+                    Some("15m") => Some(SnoozePreset::FifteenMinutes),
+                    Some("1h") => Some(SnoozePreset::OneHour),
+                    Some("3h") => Some(SnoozePreset::ThreeHours),
+                    Some("tomorrow") => Some(SnoozePreset::TomorrowMorning),
+                    Some(other) => {
+                        return Err(BusError::InvalidInput {
+                            reason: format!(
+                                "preset must be 15m, 1h, 3h, tomorrow, or unsnooze, not {other:?}"
+                            ),
+                        })
+                    }
+                };
+                let out = self
+                    .api
+                    .snooze_notification(arg_u64(args, "id")?, preset, confirmed, now, 0)
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        ("status", Json::s(out.status.as_str())),
+                        ("message", Json::s(out.message)),
+                    ]),
+                    "unsnooze restores the notification to the center",
+                )
+            }
+            "notification_groups" => {
+                let groups = self
+                    .api
+                    .notification_groups(opt_str(args, "query").unwrap_or(""), now)
+                    .map_err(err)?;
+                read(Json::obj(vec![(
+                    "groups",
+                    Json::Arr(groups.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "taskbar_progress" => {
+                let apps = self.api.taskbar_progress().map_err(err)?;
+                read(Json::obj(vec![(
+                    "apps",
+                    Json::Arr(apps.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "report_taskbar_progress" => {
+                use crabby_shell::taskbar_progress_model::ProgressState;
+                let state = match arg_str(args, "state")? {
+                    "none" => ProgressState::None,
+                    "indeterminate" => ProgressState::Indeterminate,
+                    "normal" => ProgressState::Normal,
+                    "paused" => ProgressState::Paused,
+                    "error" => ProgressState::Error,
+                    other => {
+                        return Err(BusError::InvalidInput {
+                            reason: format!("unknown progress state {other:?}"),
+                        })
+                    }
+                };
+                let percent = opt_u64(args, "percent").unwrap_or(0).min(100);
+                let out = self
+                    .api
+                    .report_taskbar_progress(
+                        arg_u64(args, "window_id")?,
+                        arg_str(args, "app_id")?,
+                        state,
+                        percent as f32 / 100.0,
+                        opt_str(args, "caption").map(str::to_string),
+                        now,
+                    )
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        ("status", Json::s(out.status.as_str())),
+                        ("message", Json::s(out.message)),
+                    ]),
+                    "report state none or let it expire to clear",
                 )
             }
             other => Err(unknown("shell", other)),

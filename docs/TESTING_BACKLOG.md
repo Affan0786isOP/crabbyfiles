@@ -2258,3 +2258,21 @@ app, the testing still owed before the app can be called done.
       confirmation dialogs, and Partial/Refused status lines
       in Light/Dark/Glass (headless gallery captures seeded
       from the registry pages)
+
+## Shell surfaces wiring (2026-12-18, chief/shell-next10)
+- [x] Offline unit tests: shell_surfaces Start/Tray/
+      Notification/Progress entry points (ghost gates, seeding,
+      persistence, DND schedule, snooze/search/toast verdicts,
+      progress seam roundtrip + stale expiry); agent surface
+      verbs gate/apply; stepper specs (native units/ranges,
+      overlay, replay step size); winget discovery safe-id +
+      protected-system refusal + executor argv (mock runner)
+- [x] Headless Light/Dark/Glass renders: Start pinned/folder/
+      Recommended, tray overflow + progress bar, notification
+      center snooze/grouping (visually verified)
+- [ ] Real-host proof: winget uninstall of a real portable
+      package on Windows (discovery is filesystem-proven only),
+      Flatpak uninstall unchanged, DND schedule suppressing a
+      real D-Bus toast, progress seam from a real suite app
+      reporter, tray overflow/Start folder under real pointer
+      input on Windows/macOS/Linux compositors
