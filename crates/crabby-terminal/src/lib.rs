@@ -36,6 +36,7 @@ pub mod ime_plan;
 pub mod input;
 pub mod keybindings;
 pub mod keyboard;
+pub mod leap15;
 pub mod link_policy;
 pub mod links;
 pub mod macro_plan;
