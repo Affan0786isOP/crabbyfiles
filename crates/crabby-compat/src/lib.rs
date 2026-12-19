@@ -34,6 +34,7 @@ pub mod drag_drop;
 pub mod exec;
 pub mod file_transfer;
 pub mod gaming;
+pub mod gaming_status;
 pub mod guest_agent;
 pub mod guest_agent_client;
 pub mod guest_agent_daemon;
