@@ -68,20 +68,67 @@
 //! one-shot publish ages out into unknown rather than
 //! pinning a stale identity forever.
 //!
-//! Honest limits: there is still no real compositor,
-//! launcher, or window-manager producer in this repo —
-//! nothing observes the focused window and writes this file
-//! on its own (the crabby-wm focus model and the compat
-//! window feeds know window ids/titles, not family app
-//! identities, and wiring either to this seam is owed, not
-//! faked here). The file is owner-only (0600, guarded atomic
-//! write) but not tamper-proof against the account that owns
-//! it, same as the gate seam and usage record: a child who
-//! can write the file can claim a different foreground app,
-//! so this feed is only as trustworthy as the account
-//! boundary around it. Identity is the exact string the
-//! producer published; mapping window titles/classes to
-//! allowed-apps names is the future producer's job.
+//! Identity aliasing: a producer publishes its own identity
+//! vocabulary — a window manager reports `WM_CLASS` values
+//! like `Firefox` or `org.mozilla.firefox` — while the
+//! family allowed-apps list holds user-entered exact
+//! strings (`Browser`, say). An operator-maintained alias
+//! file beside the seam
+//! (`<settings dir>/applets/foreground-app-aliases.txt`)
+//! maps the former to the latter, one mapping per line:
+//!
+//! ```text
+//! # producer identity<TAB>allowed-apps identity
+//! Firefox<TAB>Browser
+//! org.mozilla.firefox<TAB>Browser
+//! ```
+//!
+//! `#` comment lines and blank lines are allowed; both
+//! sides must pass the same identity validation as the seam
+//! (so `none` can be neither side), duplicate producer keys
+//! are corrupt, and the file is capped at
+//! [`MAX_FOREGROUND_APP_ALIASES`] entries and
+//! [`MAX_FOREGROUND_APP_ALIASES_BYTES`] bytes, read through
+//! the same guarded bounded read as the seam (symlink,
+//! non-regular, and oversize refused). Resolution in
+//! [`FileForegroundAppSource`] is exact-match only — no
+//! case folding, no trimming, no title matching — and:
+//!
+//! * alias file absent: the published identity is used
+//!   unchanged (the pre-alias behaviour);
+//! * alias file present and valid: a matching producer
+//!   identity reads as its allowed-apps identity, a
+//!   non-matching one unchanged;
+//! * alias file present but corrupt or unreadable: fail
+//!   closed. A published identity reads as unknown with an
+//!   error naming the alias file — the raw producer
+//!   identity is never silently trusted once the operator
+//!   has configured a mapping. `app none` (and a missing
+//!   seam) still reads as unknown, but a corrupt alias
+//!   file's error is surfaced on that reading too, so the
+//!   broken mapping is visible before an app appears; a
+//!   seam that is itself unusable reports its own error
+//!   and the alias file is not consulted.
+//!
+//! The caller-fixed override ([`FixedForegroundAppSource`])
+//! is not alias-resolved: operator input is already in
+//! allowed-apps vocabulary.
+//!
+//! Honest limits: crabby-wm now reads the focused window's
+//! `WM_CLASS` (see its EWMH module), but wiring it to
+//! publish this seam is separate work, owed, not faked
+//! here; until then the publisher is the CLI/operator or
+//! another session component. The alias file has no writer
+//! or CLI yet — the operator edits it as text — and a
+//! producer identity starting with `#` cannot be an alias
+//! key (the line would read as a comment); such an identity
+//! passes through unmapped. The seam file is owner-only
+//! (0600, guarded atomic write) but neither it nor the
+//! alias file is tamper-proof against the account that owns
+//! them, same as the gate seam and usage record: a child
+//! who can write either can claim a different foreground
+//! app or remap one, so this feed is only as trustworthy
+//! as the account boundary around it.
 
 use std::path::{Path, PathBuf};
 
@@ -110,6 +157,33 @@ const MAX_FOREGROUND_APP_BYTES: usize = 1024;
 /// `family-gate.txt` and `family-usage.txt`).
 pub fn foreground_app_file(roots: &BackendRoots) -> PathBuf {
     roots.state_dir.join("foreground-app.txt")
+}
+
+/// Most alias entries the alias file may carry. Far more
+/// than a family's app list needs; the cap keeps a hostile
+/// or runaway file from being parsed unboundedly.
+pub const MAX_FOREGROUND_APP_ALIASES: usize = 256;
+
+/// Whole-file cap for the alias file. The largest legal
+/// rendering (256 entries of two 96-byte identities) is
+/// under 50 KiB; the headroom is for comments. Anything
+/// bigger is refused whole rather than parsed partially.
+/// (The guarded read underneath additionally bounds at its
+/// own larger cap and refuses symlinks/non-regular files.)
+pub const MAX_FOREGROUND_APP_ALIASES_BYTES: usize = 64 * 1024;
+
+/// Alias file path: `<settings dir>/applets/
+/// foreground-app-aliases.txt`, beside the seam file.
+pub fn foreground_app_aliases_file(roots: &BackendRoots) -> PathBuf {
+    roots.state_dir.join("foreground-app-aliases.txt")
+}
+
+/// Alias file path beside a given seam file: the seam's
+/// directory plus `foreground-app-aliases.txt`. This is how
+/// [`FileForegroundAppSource`] locates the alias file for
+/// whatever seam path it was constructed with.
+pub fn foreground_app_aliases_file_beside(seam_path: &Path) -> PathBuf {
+    seam_path.with_file_name("foreground-app-aliases.txt")
 }
 
 /// Where a reading came from, for reporting.
@@ -234,14 +308,38 @@ impl FileForegroundAppSource {
     pub fn max_age_secs(&self) -> u64 {
         self.max_age_secs
     }
+
+    /// Where this source looks for the operator's
+    /// producer-identity → allowed-apps-identity aliases:
+    /// beside the seam file (see the module docs).
+    pub fn alias_path(&self) -> PathBuf {
+        foreground_app_aliases_file_beside(&self.path)
+    }
+
+    fn load_aliases(&self) -> Result<Option<ForegroundAppAliases>, String> {
+        load_foreground_app_aliases(&self.alias_path())
+    }
+
+    /// Unknown reading for "no identity published" (`app
+    /// none` or no seam file yet). The identity stays
+    /// unknown either way, but a present-but-corrupt alias
+    /// file still surfaces its error here so the operator's
+    /// broken mapping is visible before an app appears.
+    fn unknown_checking_aliases(&self, origin: ForegroundAppOrigin) -> ForegroundAppReading {
+        match self.load_aliases() {
+            Ok(_) => ForegroundAppReading::unknown(origin),
+            Err(error) => ForegroundAppReading::unusable(origin, error),
+        }
+    }
 }
 
 impl ForegroundAppSource for FileForegroundAppSource {
     fn current_foreground_app(&mut self, now_epoch_secs: i64) -> ForegroundAppReading {
         let origin = ForegroundAppOrigin::File;
         let text = match read_bounded_regular(&self.path) {
-            // No producer has published: unknown, not an error.
-            Ok(None) => return ForegroundAppReading::unknown(origin),
+            // No producer has published: unknown, not an
+            // error (unless the alias file is corrupt).
+            Ok(None) => return self.unknown_checking_aliases(origin),
             Ok(Some(text)) => text,
             Err(error) => return ForegroundAppReading::unusable(origin, error),
         };
@@ -285,8 +383,21 @@ impl ForegroundAppSource for FileForegroundAppSource {
             );
         }
         match parsed.app {
-            Some(app) => ForegroundAppReading::known(app, origin),
-            None => ForegroundAppReading::unknown(origin),
+            Some(app) => match self.load_aliases() {
+                // No alias file: producer identity unchanged.
+                Ok(None) => ForegroundAppReading::known(app, origin),
+                // Exact-match mapping; a miss is unchanged.
+                Ok(Some(aliases)) => {
+                    ForegroundAppReading::known(aliases.resolve(&app).to_string(), origin)
+                }
+                // Operator configured a mapping but it is
+                // unusable: fail closed rather than silently
+                // trusting the raw producer identity.
+                Err(error) => ForegroundAppReading::unusable(origin, error),
+            },
+            // `app none` stays none regardless of aliases;
+            // a corrupt alias file's error is still noted.
+            None => self.unknown_checking_aliases(origin),
         }
     }
 }
@@ -365,6 +476,114 @@ pub fn publish_foreground_app(
     let text = render_foreground_app(app, writer_pid, updated_epoch_secs)?;
     write_atomic_0600(path, &text)?;
     Ok(path.to_path_buf())
+}
+
+/// Parsed producer-identity → allowed-apps-identity
+/// aliases, in file order. Producer keys are unique
+/// (duplicates are corrupt at parse time), so resolution
+/// is unambiguous.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ForegroundAppAliases {
+    entries: Vec<(String, String)>,
+}
+
+impl ForegroundAppAliases {
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// `(producer identity, allowed-apps identity)` pairs,
+    /// in file order.
+    pub fn entries(&self) -> &[(String, String)] {
+        &self.entries
+    }
+
+    /// The allowed-apps identity mapped from `producer`,
+    /// if any. Exact match only: no case folding, no
+    /// trimming.
+    pub fn get(&self, producer: &str) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|(key, _)| key == producer)
+            .map(|(_, value)| value.as_str())
+    }
+
+    /// Resolve a published producer identity to the
+    /// identity the allowed-apps check should see: the
+    /// mapped identity on an exact key match, otherwise
+    /// `identity` unchanged.
+    pub fn resolve<'a>(&'a self, identity: &'a str) -> &'a str {
+        self.get(identity).unwrap_or(identity)
+    }
+}
+
+/// Parse alias-file text: one
+/// `<producer-identity><TAB><allowed-apps-identity>`
+/// mapping per line, `#` comment lines and blank lines
+/// allowed, a trailing newline optional, CRLF line endings
+/// tolerated. Neither side is trimmed — identities are
+/// exact strings, spaces included — and both sides must
+/// pass the seam's identity validation (non-empty, at most
+/// 96 bytes, control-free, not the reserved `none`, so
+/// `app none` can never be mapped into an app). A line
+/// without exactly one tab, an invalid side, a duplicate
+/// producer key, more than [`MAX_FOREGROUND_APP_ALIASES`]
+/// entries, or text over
+/// [`MAX_FOREGROUND_APP_ALIASES_BYTES`] is corrupt and
+/// refused whole, with the offending line named.
+pub fn parse_foreground_app_aliases(text: &str) -> Result<ForegroundAppAliases, String> {
+    if text.len() > MAX_FOREGROUND_APP_ALIASES_BYTES {
+        return Err(format!(
+            "alias file exceeds {MAX_FOREGROUND_APP_ALIASES_BYTES} bytes; refusing whole"
+        ));
+    }
+    let mut entries: Vec<(String, String)> = Vec::new();
+    for (index, raw_line) in text.split('\n').enumerate() {
+        let line_no = index + 1;
+        // Tolerate CRLF: a trailing '\r' can never be part
+        // of a legal identity (control character).
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (producer, allowed) = line.split_once('\t').ok_or_else(|| {
+            format!("line {line_no}: expected <producer-identity><TAB><allowed-apps-identity>")
+        })?;
+        validate_app(producer).map_err(|error| format!("line {line_no}: producer {error}"))?;
+        validate_app(allowed).map_err(|error| format!("line {line_no}: allowed-apps {error}"))?;
+        if entries.iter().any(|(key, _)| key == producer) {
+            return Err(format!(
+                "line {line_no}: duplicate producer identity {producer:?}"
+            ));
+        }
+        if entries.len() >= MAX_FOREGROUND_APP_ALIASES {
+            return Err(format!(
+                "line {line_no}: more than {MAX_FOREGROUND_APP_ALIASES} alias entries; refusing whole"
+            ));
+        }
+        entries.push((producer.to_string(), allowed.to_string()));
+    }
+    Ok(ForegroundAppAliases { entries })
+}
+
+/// Load the alias file at `path` through the same guarded
+/// bounded read as the seam: `Ok(None)` when absent (no
+/// mapping configured), `Ok(Some(_))` when present and
+/// valid, and `Err` naming the file when present but
+/// unusable — symlinked, non-regular, oversize, non-UTF-8,
+/// or corrupt. Callers must fail closed on `Err`, never
+/// fall back to the raw producer identity.
+pub fn load_foreground_app_aliases(path: &Path) -> Result<Option<ForegroundAppAliases>, String> {
+    match read_bounded_regular(path)? {
+        None => Ok(None),
+        Some(text) => parse_foreground_app_aliases(&text)
+            .map(Some)
+            .map_err(|error| format!("{}: {error}", path.display())),
+    }
 }
 
 /// A parsed seam file. Freshness is the reader's judgement,
@@ -458,6 +677,10 @@ mod tests {
 
         fn seam(&self) -> PathBuf {
             self.base.join("foreground-app.txt")
+        }
+
+        fn aliases(&self) -> PathBuf {
+            self.base.join("foreground-app-aliases.txt")
         }
     }
 
@@ -632,6 +855,239 @@ mod tests {
                 updated_epoch_secs: 1_000_000,
             }
         );
+    }
+
+    #[test]
+    fn alias_absent_file_leaves_identity_unchanged() {
+        let temp = TempDir::new("alias-absent");
+        let path = temp.seam();
+        assert_eq!(load_foreground_app_aliases(&temp.aliases()).unwrap(), None);
+        publish_foreground_app(&path, Some("Firefox"), 7, 1_000_000).unwrap();
+        let mut source = FileForegroundAppSource::new(path);
+        assert_eq!(source.alias_path(), temp.aliases());
+        let reading = source.current_foreground_app(1_000_000);
+        assert_eq!(reading.app.as_deref(), Some("Firefox"));
+        assert_eq!(reading.error, None);
+    }
+
+    #[test]
+    fn alias_mapping_hit_miss_and_exactness() {
+        let temp = TempDir::new("alias-hit-miss");
+        let path = temp.seam();
+        std::fs::write(
+            temp.aliases(),
+            "Firefox\tBrowser\norg.mozilla.firefox\tBrowser\n",
+        )
+        .unwrap();
+        let mut source = FileForegroundAppSource::new(path.clone());
+        // Hit, both producer spellings.
+        for producer in ["Firefox", "org.mozilla.firefox"] {
+            publish_foreground_app(&path, Some(producer), 7, 1_000_000).unwrap();
+            let reading = source.current_foreground_app(1_000_000);
+            assert_eq!(reading.app.as_deref(), Some("Browser"), "{producer}");
+            assert_eq!(reading.error, None);
+        }
+        // Miss: unchanged. Exact match only — case and
+        // trailing space do not fold onto the key.
+        for producer in ["Paint", "firefox", "Firefox "] {
+            publish_foreground_app(&path, Some(producer), 7, 1_000_000).unwrap();
+            let reading = source.current_foreground_app(1_000_000);
+            assert_eq!(reading.app.as_deref(), Some(producer), "{producer:?}");
+            assert_eq!(reading.error, None);
+        }
+        // An empty (comments-only) alias file maps nothing.
+        std::fs::write(temp.aliases(), "# nothing mapped yet\n").unwrap();
+        publish_foreground_app(&path, Some("Firefox"), 7, 1_000_000).unwrap();
+        assert_eq!(
+            source.current_foreground_app(1_000_000).app.as_deref(),
+            Some("Firefox")
+        );
+    }
+
+    #[test]
+    fn alias_comments_blanks_and_crlf_parse() {
+        let aliases = parse_foreground_app_aliases(
+            "# producer\tallowed\n\nFirefox\tBrowser\r\n   \n# trailing comment\nPaint\tDrawing",
+        )
+        .unwrap();
+        assert_eq!(aliases.len(), 2);
+        assert!(!aliases.is_empty());
+        assert_eq!(
+            aliases.entries(),
+            [
+                ("Firefox".to_string(), "Browser".to_string()),
+                ("Paint".to_string(), "Drawing".to_string()),
+            ]
+        );
+        assert_eq!(aliases.get("Firefox"), Some("Browser"));
+        assert_eq!(aliases.get("firefox"), None);
+        assert_eq!(aliases.resolve("Firefox"), "Browser");
+        assert_eq!(aliases.resolve("Terminal"), "Terminal");
+        assert!(parse_foreground_app_aliases("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn alias_duplicate_producer_is_corrupt_and_fails_closed() {
+        let temp = TempDir::new("alias-duplicate");
+        let path = temp.seam();
+        let text = "Firefox\tBrowser\nFirefox\tWeb\n";
+        let error = parse_foreground_app_aliases(text).unwrap_err();
+        assert!(error.contains("duplicate"), "{error}");
+        assert!(error.contains("line 2"), "{error}");
+        std::fs::write(temp.aliases(), text).unwrap();
+        publish_foreground_app(&path, Some("Firefox"), 7, 1_000_000).unwrap();
+        let mut source = FileForegroundAppSource::new(path);
+        let reading = source.current_foreground_app(1_000_000);
+        // Never the raw identity, never either mapping.
+        assert_eq!(reading.app, None);
+        let error = reading.error.unwrap();
+        assert!(error.contains("foreground-app-aliases.txt"), "{error}");
+        assert!(error.contains("duplicate"), "{error}");
+    }
+
+    #[test]
+    fn alias_invalid_sides_are_corrupt() {
+        for (tag, text) in [
+            ("no-tab", "Firefox Browser\n"),
+            ("empty-producer", "\tBrowser\n"),
+            ("empty-allowed", "Firefox\t\n"),
+            ("none-producer", "none\tBrowser\n"),
+            ("none-allowed", "Firefox\tnone\n"),
+            ("extra-tab", "Firefox\tBrow\tser\n"),
+            ("control", "Fire\u{7}fox\tBrowser\n"),
+        ] {
+            let error = parse_foreground_app_aliases(text).unwrap_err();
+            assert!(error.contains("line 1"), "{tag}: {error}");
+        }
+        let oversize_side = format!("{}\tBrowser\n", "F".repeat(97));
+        assert!(parse_foreground_app_aliases(&oversize_side).is_err());
+        let oversize_allowed = format!("Firefox\t{}\n", "B".repeat(97));
+        assert!(parse_foreground_app_aliases(&oversize_allowed).is_err());
+        // A corrupt alias file fails the reading closed even
+        // when the published identity has no entry at all.
+        let temp = TempDir::new("alias-invalid-e2e");
+        std::fs::write(temp.aliases(), "not a mapping\n").unwrap();
+        publish_foreground_app(&temp.seam(), Some("Paint"), 7, 1_000_000).unwrap();
+        let mut source = FileForegroundAppSource::new(temp.seam());
+        let reading = source.current_foreground_app(1_000_000);
+        assert_eq!(reading.app, None);
+        assert!(reading
+            .error
+            .unwrap()
+            .contains("foreground-app-aliases.txt"));
+    }
+
+    #[test]
+    fn alias_entry_and_byte_caps() {
+        let at_cap: String = (0..MAX_FOREGROUND_APP_ALIASES)
+            .map(|i| format!("Producer{i}\tAllowed{i}\n"))
+            .collect();
+        assert_eq!(
+            parse_foreground_app_aliases(&at_cap).unwrap().len(),
+            MAX_FOREGROUND_APP_ALIASES
+        );
+        let over_cap = format!("{at_cap}OneMore\tAllowed\n");
+        let error = parse_foreground_app_aliases(&over_cap).unwrap_err();
+        assert!(error.contains("alias entries"), "{error}");
+        // Byte cap: comment padding past the cap is refused
+        // whole, at parse level and through the file.
+        let padded = format!(
+            "#{}\nFirefox\tBrowser\n",
+            "x".repeat(MAX_FOREGROUND_APP_ALIASES_BYTES)
+        );
+        assert!(parse_foreground_app_aliases(&padded)
+            .unwrap_err()
+            .contains("exceeds"));
+        let temp = TempDir::new("alias-oversize");
+        std::fs::write(temp.aliases(), &padded).unwrap();
+        publish_foreground_app(&temp.seam(), Some("Firefox"), 7, 1_000_000).unwrap();
+        let mut source = FileForegroundAppSource::new(temp.seam());
+        let reading = source.current_foreground_app(1_000_000);
+        assert_eq!(reading.app, None);
+        assert!(reading.error.unwrap().contains("exceeds"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn alias_symlinked_file_is_refused_and_fails_closed() {
+        let temp = TempDir::new("alias-symlink");
+        let victim = temp.base.join("victim-aliases.txt");
+        std::fs::write(&victim, "Firefox\tBrowser\n").unwrap();
+        std::os::unix::fs::symlink(&victim, temp.aliases()).unwrap();
+        publish_foreground_app(&temp.seam(), Some("Firefox"), 7, 1_000_000).unwrap();
+        let mut source = FileForegroundAppSource::new(temp.seam());
+        let reading = source.current_foreground_app(1_000_000);
+        assert_eq!(reading.app, None);
+        assert!(reading.error.unwrap().contains("symlink"));
+    }
+
+    #[test]
+    fn alias_none_stays_none_and_corrupt_alias_surfaces() {
+        let temp = TempDir::new("alias-none");
+        let path = temp.seam();
+        let mut source = FileForegroundAppSource::new(path.clone());
+        // Valid alias file: none is none, no error.
+        std::fs::write(temp.aliases(), "Firefox\tBrowser\n").unwrap();
+        publish_foreground_app(&path, None, 7, 1_000_000).unwrap();
+        let reading = source.current_foreground_app(1_000_000);
+        assert_eq!(reading.app, None);
+        assert_eq!(reading.error, None);
+        // Corrupt alias file: still none, error noted.
+        std::fs::write(temp.aliases(), "Firefox\tBrowser\nFirefox\tWeb\n").unwrap();
+        let reading = source.current_foreground_app(1_000_000);
+        assert_eq!(reading.app, None);
+        assert!(reading
+            .error
+            .unwrap()
+            .contains("foreground-app-aliases.txt"));
+        // Missing seam with corrupt alias file: unknown,
+        // error noted, so the mapping gets fixed early.
+        std::fs::remove_file(&path).unwrap();
+        let reading = source.current_foreground_app(1_000_000);
+        assert_eq!(reading.app, None);
+        assert!(reading
+            .error
+            .unwrap()
+            .contains("foreground-app-aliases.txt"));
+        // Missing seam with the alias file removed too:
+        // back to the plain no-producer unknown.
+        std::fs::remove_file(temp.aliases()).unwrap();
+        let reading = source.current_foreground_app(1_000_000);
+        assert_eq!(reading.app, None);
+        assert_eq!(reading.error, None);
+    }
+
+    #[test]
+    fn alias_end_to_end_publish_and_read() {
+        let temp = TempDir::new("alias-e2e");
+        let roots = BackendRoots {
+            state_dir: temp.base.clone(),
+            config_home: temp.base.clone(),
+        };
+        assert_eq!(foreground_app_aliases_file(&roots), temp.aliases());
+        assert_eq!(
+            foreground_app_aliases_file_beside(&foreground_app_file(&roots)),
+            temp.aliases()
+        );
+        std::fs::write(
+            foreground_app_aliases_file(&roots),
+            "# WM_CLASS -> family name\norg.mozilla.firefox\tBrowser\n",
+        )
+        .unwrap();
+        // Producer publishes its WM_CLASS identity; the
+        // reading carries the allowed-apps identity.
+        publish_foreground_app(
+            &foreground_app_file(&roots),
+            Some("org.mozilla.firefox"),
+            4242,
+            1_000_000,
+        )
+        .unwrap();
+        let mut feed = ForegroundAppFeed::File(FileForegroundAppSource::for_roots(&roots));
+        let reading = feed.current_foreground_app(1_000_100);
+        assert_eq!(reading.app.as_deref(), Some("Browser"));
+        assert_eq!(reading.origin, ForegroundAppOrigin::File);
+        assert_eq!(reading.error, None);
     }
 
     #[test]
