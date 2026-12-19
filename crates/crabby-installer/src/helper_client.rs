@@ -239,10 +239,19 @@ pub fn plan_argv(inv: &HelperInvocation, socket_path: &Path) -> Vec<String> {
 /// Anything else is a protocol error, not something to render.
 pub fn parse_events(text: &str) -> Result<Vec<HelperEvent>, String> {
     const MAX_EVENTS: usize = 4096;
+    // Total/line/field bounds: the socket reader caps bytes,
+    // but this parser is public and must not allocate
+    // unbounded copies of a hostile stream on its own.
+    if text.len() > 1_048_576 {
+        return Err("helper event stream exceeds bound".into());
+    }
     let mut events = Vec::new();
     for line in text.lines() {
         if line.is_empty() {
             continue;
+        }
+        if line.len() > 4096 {
+            return Err("helper event line exceeds bound".into());
         }
         if events.len() >= MAX_EVENTS {
             return Err("helper event stream exceeds bound".into());
@@ -259,7 +268,13 @@ pub fn parse_events(text: &str) -> Result<Vec<HelperEvent>, String> {
             .ok_or("malformed helper event line")?;
         let mut fields: Vec<(String, String)> = Vec::new();
         for part in parts {
+            if fields.len() >= 32 {
+                return Err("helper event has too many fields".into());
+            }
             let (k, v) = part.split_once('=').ok_or("malformed helper event field")?;
+            if k.len() > 64 || v.len() > 512 {
+                return Err("helper event field exceeds bound".into());
+            }
             if k.is_empty()
                 || !k
                     .bytes()
@@ -331,6 +346,18 @@ fn outcome_inner(
     exit_code: Option<i32>,
     bound: Option<(HelperMode, &str, &str)>,
 ) -> Result<HelperOutcome, String> {
+    // HelperEvent is pub and constructible: duplicate fields
+    // (first verdict wins in field()) must refuse here too,
+    // not only in parse_events.
+    for event in &events {
+        let mut seen: Vec<&str> = Vec::new();
+        for (k, _) in &event.fields {
+            if seen.contains(&k.as_str()) {
+                return Err("duplicate field in helper event".into());
+            }
+            seen.push(k);
+        }
+    }
     let finished: Vec<&HelperEvent> = events.iter().filter(|e| e.kind == "finished").collect();
     if finished.is_empty() {
         return Err("helper event stream has no finished verdict".into());
@@ -352,6 +379,9 @@ fn outcome_inner(
     // alongside a codeless refusal.
     let refused_events = events.iter().filter(|e| e.kind == "refused").count();
     let validated: Vec<&HelperEvent> = events.iter().filter(|e| e.kind == "validated").collect();
+    if validated.len() > 1 {
+        return Err("helper validated the plan more than once".into());
+    }
     if let Some((mode, approved_digest, typed_device)) = bound {
         for event in &validated {
             if event.field("digest") != Some(approved_digest)
@@ -385,7 +415,16 @@ fn outcome_inner(
     if verdict == "refused" {
         // Refusal exit codes are the helper's business (gate
         // refusals exit 1); the verdict itself is the outcome.
+        // But every refused event must carry its code, in
+        // both bound and unbound forms: a codeless refusal
+        // beside a coded one would silently drop a reason.
+        if refused_events == 0 || refusal_codes.len() != refused_events {
+            return Err("helper refused without a code for every refusal".into());
+        }
     } else {
+        if validated.len() > 1 {
+            return Err("helper validated the plan more than once".into());
+        }
         if exit_code != Some(0) {
             return Err(format!(
                 "helper verdict {verdict} but exit code {exit_code:?}; outcome unknown"
@@ -431,6 +470,41 @@ pub fn default_helper_path() -> PathBuf {
 /// Run one invocation end to end. Preflight refusals return
 /// as `Err` with every refusal code, before anything spawns.
 pub fn invoke(request: &HelperRequest, mut inv: HelperInvocation) -> Result<HelperOutcome, String> {
+    // Deadline arithmetic must not overflow (Instant + a
+    // hostile Duration::MAX panics), and a zero timeout
+    // cannot cover a polkit prompt.
+    if inv.timeout.is_zero() || inv.timeout > Duration::from_secs(3600) {
+        return Err("helper timeout must be positive and at most 1h".into());
+    }
+    // argv is built from path display strings: a non-UTF-8
+    // path would silently become a different (replacement-
+    // char) path than the one verified.
+    for (what, path) in [
+        ("helper", Some(&inv.helper_path)),
+        ("audit log", inv.audit_log.as_ref()),
+        ("socket parent", inv.socket_parent.as_ref()),
+    ] {
+        if let Some(path) = path {
+            if path.to_str().is_none() {
+                return Err(format!("{what} path is not valid UTF-8; refusing"));
+            }
+        }
+    }
+    // Secret length floor before any polkit prompt, matching
+    // the helper's own refusal.
+    for (what, secret) in [
+        ("user password", &inv.user_password),
+        ("LUKS passphrase", &inv.secret),
+    ] {
+        if let Some(secret) = secret {
+            if secret.char_len() < crate::helper::MIN_SECRET_CHARS {
+                return Err(format!(
+                    "{what} must be at least {} characters; refusing before launch",
+                    crate::helper::MIN_SECRET_CHARS
+                ));
+            }
+        }
+    }
     if !inv.helper_path.is_absolute() {
         return Err(format!(
             "helper path {} is not absolute; refusing to let PATH choose a privileged binary",
@@ -551,13 +625,40 @@ mod unix {
         if meta.mode() & 0o111 == 0 {
             return Err(format!("{what} {} is not executable", canonical.display()));
         }
+        // Ancestor directories too: a root-owned binary in a
+        // user-writable directory can be renamed away and
+        // replaced between this check and pkexec's exec.
+        let mut ancestor = canonical.parent();
+        while let Some(dir) = ancestor {
+            let dir_meta =
+                std::fs::metadata(dir).map_err(|e| format!("{what} {}: {e}", dir.display()))?;
+            if dir_meta.uid() != 0 || dir_meta.mode() & 0o022 != 0 {
+                return Err(format!(
+                    "{what} directory {} is not root-owned and unwritable by others (uid {}, mode {:o}); refusing pkexec launch",
+                    dir.display(),
+                    dir_meta.uid(),
+                    dir_meta.mode() & 0o7777
+                ));
+            }
+            ancestor = dir.parent();
+        }
         Ok(canonical)
     }
 
     struct PrivateDir(PathBuf);
     impl Drop for PrivateDir {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            // Never recursive-delete through a swapped-in
+            // symlink: only remove the socket entry we know
+            // about and then the (verified plain) directory
+            // itself. Anything else planted inside is left
+            // for inspection rather than deleted blind.
+            if let Ok(md) = std::fs::symlink_metadata(&self.0) {
+                if md.is_dir() && !md.file_type().is_symlink() {
+                    let _ = std::fs::remove_file(self.0.join("helper.sock"));
+                    let _ = std::fs::remove_dir(&self.0);
+                }
+            }
         }
     }
 
@@ -987,11 +1088,36 @@ mod unix {
         // Request write, bounded by the total deadline. EPIPE
         // means the helper refused early and closed: proceed
         // to read its events rather than failing blind.
-        stream
-            .set_write_timeout(Some(remaining(deadline)))
-            .map_err(|e| format!("socket timeout: {e}"))?;
         let request_text = render_request(request);
-        match stream.write_all(request_text.as_bytes()) {
+        // Chunked with the timeout recomputed per chunk: a
+        // peer dribbling reads must not stretch one
+        // SO_SNDTIMEO into an unbounded total write.
+        let write_result = (|| -> std::io::Result<()> {
+            let bytes = request_text.as_bytes();
+            let mut written = 0usize;
+            while written < bytes.len() {
+                if deadline_passed(deadline) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "timed out sending request to helper",
+                    ));
+                }
+                stream.set_write_timeout(Some(remaining(deadline)))?;
+                match stream.write(&bytes[written..]) {
+                    Ok(0) => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::WriteZero,
+                            "request socket write returned zero",
+                        ));
+                    }
+                    Ok(n) => written += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
+        })();
+        match write_result {
             Ok(()) => match stream.shutdown(std::net::Shutdown::Write) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
@@ -1572,6 +1698,36 @@ mod tests {
             assert!(err.contains("boom detail"), "{err}");
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn hostile_event_shapes_and_invocation_bounds_refuse() {
+        // Duplicate verdict field in a constructed event
+        // (parse_events would refuse it; outcome must too).
+        let events = vec![HelperEvent {
+            kind: "finished".into(),
+            fields: vec![
+                ("verdict".into(), "validated".into()),
+                ("verdict".into(), "refused".into()),
+            ],
+        }];
+        assert!(outcome_from_events(events, Some(0)).is_err());
+        // Codeless refusal beside a coded one, refused verdict.
+        let text = "event=refused code=qemu-gate\nevent=refused\nevent=finished verdict=refused\n";
+        assert!(outcome_from_events(parse_events(text).unwrap(), Some(1)).is_err());
+        // Oversized line / field counts.
+        assert!(parse_events(&format!("event=x {}\n", "k=v ".repeat(40))).is_err());
+        assert!(parse_events(&format!("event=x k={}\n", "v".repeat(600))).is_err());
+        // Hostile timeout must refuse, not panic on Instant + MAX.
+        let mut inv =
+            HelperInvocation::new(HelperMode::Validate, PathBuf::from(POLICY_HELPER_PATH));
+        inv.timeout = Duration::MAX;
+        assert!(invoke(&request(false), inv).is_err());
+        // Short secret refuses before launch.
+        let mut inv = HelperInvocation::new(HelperMode::Execute, PathBuf::from(POLICY_HELPER_PATH));
+        inv.user_password = Some(Secret::from_bytes(b"short".to_vec()).unwrap());
+        let err = invoke(&request(false), inv).unwrap_err();
+        assert!(err.contains("at least"), "{err}");
     }
 
     #[test]
