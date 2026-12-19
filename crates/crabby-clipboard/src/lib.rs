@@ -77,9 +77,17 @@
 //! log-template mining with error bursts, embedded-payload
 //! forensics (base64/hex/data-URI sniffing that never
 //! returns decoded content), and date-mention extraction
-//! with a history agenda. Sensitive entries are excluded
-//! from every Leap-15/16 subsystem before any scanning,
-//! with no withheld count reported.
+//! with a history agenda, and Leap-17 depth: numeric-series
+//! statistics from prose, identifier inventory with
+//! checksum validation (DOI/ISBN/ISSN/ORCID/SemVer, masked
+//! UUID), network-address inventory with scope/subnet maths
+//! and masked host parts, geographic-coordinate extraction
+//! with rounded reporting and haversine path maths, a
+//! keys-only dotenv lint that refuses secret-shaped values,
+//! and a report-only SQL snippet inventory/lint that counts
+//! literals without quoting them. Sensitive entries are
+//! excluded from every Leap-15/16/17 subsystem before any
+//! scanning, with no withheld count reported.
 //!
 //! Pure Rust, no new dependencies. The GUI binary (`main.rs`)
 //! captures/copies through the platform clipboard and renders
@@ -119,6 +127,7 @@ pub mod journal;
 pub mod langdetect;
 pub mod leap15;
 pub mod leap16;
+pub mod leap17;
 pub mod lineage;
 pub mod markdown;
 pub mod metrics;
@@ -419,4 +428,20 @@ pub use leap16::{
     TagPreview, TagRule, TagRuleHit, TagRuleIssue, TagRuleIssueKind, MAX_LEAP16_ENTRIES,
     MAX_LEAP16_LISTED, MAX_LEAP16_SCAN_BYTES, MAX_LOG_LINES, MAX_PAYLOAD_DECODED_BYTES,
     MAX_RULE_MATCHERS, MAX_RULE_TAGS, MAX_SHELL_SEGMENTS, MAX_SHELL_TOKENS, MAX_TAG_RULES,
+};
+
+pub use leap17::{
+    env_census_history, env_lint_entry, env_lint_text, geo_census_history, geo_report_entry,
+    geo_report_text, haversine_km, identifier_census_history, identifier_report_entry,
+    identifier_report_text, isbn10_checksum_valid, isbn13_checksum_valid, issn_checksum_valid,
+    network_census_history, network_report_entry, network_report_text, numeric_census_history,
+    numeric_report_entry, numeric_report_text, numeric_summary_lines, orcid_checksum_valid,
+    sql_census_history, sql_report_entry, sql_report_text, EnvCensus, EnvEntryInfo, EnvIssueKind,
+    EnvQuote, EnvReport, EnvValueLen, GeoBBox, GeoCensus, GeoPoint, GeoReport, HistogramBucket,
+    Identifier, IdentifierCensus, IdentifierKind, IdentifierReport, MonotonicKind, NetworkAddress,
+    NetworkCensus, NetworkKind, NetworkReport, NetworkScope, NumericCensus, NumericHit,
+    NumericReport, SqlCensus, SqlFindingKind, SqlPlaceholderStyle, SqlReport, SqlStatementInfo,
+    SqlStatementKind, MAX_ENV_LINES, MAX_GEO_POINTS, MAX_HISTOGRAM_BUCKETS, MAX_LEAP17_ENTRIES,
+    MAX_LEAP17_LISTED, MAX_LEAP17_SCAN_BYTES, MAX_LEAP17_TOKENS, MAX_SERIES_MAGNITUDE,
+    MAX_SERIES_NUMBERS, MAX_SQL_STATEMENTS, MAX_SQL_TOKENS,
 };
