@@ -2355,3 +2355,46 @@ app, the testing still owed before the app can be called done.
       activation on a real display, Light/Dark/Glass status
       lines; CLI `settings undo|redo|journal` against a
       seeded journal on GNOME/Windows/macOS
+
+## Integrator landing on main 4417231e: owed evidence (2026-12-19, chief lane 5 fold-in)
+Branch-side record of what the chief chunks 1-5 + Remy
+Leap-13 landing (`6155e7c6`, then #688/#690 to `4417231e`)
+still owes; `origin/main` carries the same items in its
+swoop/display-gate/integrator sections — at union keep one
+copy, not both. This branch (base `b1c42fc2`, catalog 691
+measured) does not contain that code, so none of it is
+verified here; main measures catalog 761, gallery 2,163
+PNGs on both trees (no screenshot diff).
+- [ ] Chunk 1/2/4 offline test suites (Explorer trash/
+      cleanup + Task Manager report; Browser PSL/CHIPS/
+      forms + Viewer PCX/XMP/metadata; Archive TAR.BZ2 +
+      PDF/Media/Store/Backup/Office) — not completed
+      before landing (load/OOM); chunk 3/5 partial proof
+      only, pre-existing failures distinguished there
+- [ ] Integrator union proof: `files.cleanup_plan`
+      categories/fingerprint/protected-root + kind-aware
+      exclusion targeted tests; office 6-verb bus
+      dispatch; `image_viewer.write_metadata_copy` bus
+      call/undo; `task_manager.process_report` redaction
+      through the bus (catalog pin + check only at
+      landing)
+- [ ] Remy Leap-13 (Paint/Text Editor/Terminal/Calculator/
+      Clock/Clipboard, #685-#690) full offline suites at
+      end gate; Calculator/Clipboard fix commits
+      (55d64c97/86fc6367) targeted proof recorded there
+- [ ] GUI Light/Dark/Glass renders + gallery indexing for
+      the new chunk/Leap-13 surfaces (trash batch/health,
+      CardDAV/scheduling/reminder dialogs, PDF merge/
+      split, XSPF, Store portability, Backup editor,
+      Office TOC/stats/slides, cleanup dialog); gallery
+      stays 2,163 until rendered
+- [ ] Real-hardware proof: Windows/macOS trash + cleanup
+      scan on a large profile, process_report on real
+      Linux/Windows processes, XMP embed on real photos,
+      CardDAV against a real server, advertised-mode
+      display gate on a real X11 session
+- [ ] At union of this lane: catalog pin/docs 691 -> 761
+      in one move with the verb code, release-facts
+      re-run green on the union tree; journal undo/redo
+      surfaces re-checked against the 761 catalog (this
+      lane added no verbs)

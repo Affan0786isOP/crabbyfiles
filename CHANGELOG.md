@@ -7,6 +7,38 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Integrator fold-in note: main 4417231e vs this branch (2026-12-19, chief lane 5)
+- **Main moved while this lane was offline**: `origin/main`
+  is now `4417231e` (integrator landing `6155e7c6` of chief
+  chunks 1-5 + Remy Leap-13 #685-#687/#689, then #688/#690
+  merged; PR queue 0 at claim time). This branch
+  (`chief/0011-lane5`, base `b1c42fc2`) does not contain
+  those landings and is not rebased; the integrator unions
+  at push-last.
+- **Catalog delta, measured both sides**: `origin/main`
+  re-measured **761 typed actions** (`CATALOG_PIN` in
+  `crates/crabby-agent/src/apps.rs` on that tree: 739
+  2026-12-18 fold-in + 6 office verbs +
+  `task_manager.process_report` +
+  `image_viewer.write_metadata_copy` + 14 facade-action
+  descriptors). This branch's tree still measures **691**
+  (its pin, README, architecture, checklist and draft
+  notes agree; `packaging/check-release-facts.py` green:
+  catalog 691, suite 40 rows, 2163 screenshots, 51
+  crates). The +70 difference is exactly the verbs this
+  branch does not have yet; the pin and doc claims move
+  to 761 at union, not before — claiming 761 on this
+  tree would be false. This lane added no agent verbs.
+- **Gallery identical both sides**: 2,163 PNGs on disk in
+  `screenshots/` on this branch and on `origin/main`
+  (no screenshot diff between the trees); Leap-13/chunk
+  surfaces landed without new renders, so Light/Dark/
+  Glass captures for them remain owed (see
+  `docs/TESTING_BACKLOG.md`).
+- CI remains all `disabled_manually`; nothing here
+  re-enables or triggers it, and no outreach, spending,
+  signing or store step is implied by this note.
+
 ### Shell/Settings/Search: journal undo/redo affordances (2026-12-19)
 - **Undo/redo reachable**: the Settings change journal now
   has user surfaces, not just library functions —
