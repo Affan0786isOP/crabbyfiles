@@ -2797,11 +2797,25 @@ impl TaskbarSurface {
         badges
     }
     /// Right-click menu entries from the model (jump recents/
-    /// tasks, new window, pin toggle, clear recents). Close
-    /// entries need a compositor channel and stay out until
-    /// one exists (honest Partial elsewhere, never faked).
+    /// tasks, new window, pin toggle, clear recents, close
+    /// entries when windows are supplied).
     pub fn menu_entries(&self, app_id: &str) -> Vec<PinMenuEntry> {
-        pin_context_menu(app_id, &self.pins, self.jump.get(app_id), None)
+        self.menu_entries_with_windows(app_id, &[])
+    }
+    /// Menu entries including Close window / Close all when
+    /// the app has WM-model windows (shell-next15: these were
+    /// dropped because the group was always None). Closing is
+    /// WindowSurface model state, Partial without a compositor
+    /// channel; the menu never fakes a host close.
+    pub fn menu_entries_with_windows(&self, app_id: &str, window_ids: &[u64]) -> Vec<PinMenuEntry> {
+        let group = (!window_ids.is_empty()).then(|| TaskbarGroup {
+            app_id: app_id.to_string(),
+            windows: window_ids.to_vec(),
+            focused_window: window_ids.first().copied(),
+            urgent: false,
+            all_minimized: false,
+        });
+        pin_context_menu(app_id, &self.pins, self.jump.get(app_id), group.as_ref())
     }
     pub fn apply(&mut self, action: TaskbarPinAction, known: &BTreeSet<String>) -> SurfaceOutcome {
         let (subject, result): (&str, Result<String, String>) = match &action {
@@ -3692,6 +3706,742 @@ impl SessionSurface {
     }
 }
 
+// ---------------------------------------------------------------- quick / switcher / idle / policy audit
+//
+// Shell-next15 model-only audit: Quick Settings had a GUI panel
+// but no agent/CLI path and its layout edits bypassed any shared
+// entry point; the Alt-Tab switcher prefs/tiles were GUI-only;
+// idle timeouts + actuator plans + the session-services status
+// seam were CLI-loop-only with no GUI/agent read; and the policy
+// audit log was written by the session loop but nothing could
+// read, summarize, filter, or prune it. These four surfaces are
+// the single shared entry points (GUI Settings cards, CLI
+// `surfaces quick|switcher|idle|audit ...`, agent verbs).
+// Nothing here spawns a process: quick toggle/slider writes are
+// stored preferences with a Partial host leg (the GUI panel runs
+// the real radio/volume backends; agent/CLI never do), idle
+// actuator output is an allowlisted argv *preview* only, and
+// there is still no credential/unlock verb anywhere.
+
+use crate::idle_actuators::{plan_batch, ActuatorOptions, SessionKind};
+use crate::idle_watcher::{IdleAction, IdleWatcher};
+use crate::policy_audit::{
+    prune_decisions, read_decisions, summarize, AuditEntry, AuditSummary, AuditVerdict,
+};
+use crate::quick_settings_model::{
+    apply_slider, build_panel, settings_health, tile_layout_path, toggle_tile, Availability,
+    PanelContext, SliderKind, TileKind, TileLayout,
+};
+use crate::session_services_status::{load_status, SessionServicesStatus};
+use crate::settings::Settings;
+use crate::settings_applet_backends::{default_roots, BackendRoots};
+use crate::settings_applet_consumers::effective_timeouts_now;
+use crate::settings_power_plans::EffectiveTimeouts;
+use crate::switcher::{
+    prefs_path as switcher_prefs_path, SwitcherGrouping, SwitcherOrder, SwitcherPrefs,
+    SwitcherScope, SwitcherSession, SwitcherTile,
+};
+use crate::taskbar_pins::TaskbarGroup;
+use crate::workspaces::WindowEntry;
+
+fn persist_leg(result: std::io::Result<()>, what: &str) -> SurfaceLeg {
+    match result {
+        Ok(()) => SurfaceLeg {
+            label: "persist".into(),
+            ok: true,
+            detail: format!("{what} saved (atomic, 0600)"),
+        },
+        Err(e) => SurfaceLeg {
+            label: "persist".into(),
+            ok: false,
+            detail: format!("save failed: {e}"),
+        },
+    }
+}
+fn finish_with_leg(subject: &str, message: String, leg: SurfaceLeg) -> SurfaceOutcome {
+    if leg.ok {
+        SurfaceOutcome::applied(message)
+    } else {
+        SurfaceOutcome::from_legs(
+            subject,
+            vec![
+                SurfaceLeg {
+                    label: "model".into(),
+                    ok: true,
+                    detail: message,
+                },
+                leg,
+            ],
+        )
+    }
+}
+
+// ---- Quick Settings ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuickAction {
+    Show {
+        kind: TileKind,
+    },
+    Hide {
+        kind: TileKind,
+    },
+    Move {
+        kind: TileKind,
+        to_index: usize,
+    },
+    ResetLayout,
+    /// Stored-preference toggle (host radio/backend leg is
+    /// Partial for agent/CLI; the GUI panel confirms + runs
+    /// backends through settings_action instead).
+    Toggle {
+        kind: TileKind,
+    },
+    Slider {
+        kind: SliderKind,
+        pct: u8,
+    },
+}
+
+pub struct QuickSurface {
+    pub layout: TileLayout,
+    data_dir: Option<PathBuf>,
+}
+
+impl QuickSurface {
+    pub fn load(data_dir: &Path) -> QuickSurface {
+        QuickSurface {
+            layout: TileLayout::load_from(&tile_layout_path(data_dir)),
+            data_dir: Some(data_dir.to_path_buf()),
+        }
+    }
+    pub fn in_memory() -> QuickSurface {
+        QuickSurface {
+            layout: TileLayout::default(),
+            data_dir: None,
+        }
+    }
+    pub fn data_dir_attached(&self) -> bool {
+        self.data_dir.is_some()
+    }
+    pub fn reload(&mut self) {
+        if let Some(dir) = self.data_dir.clone() {
+            self.layout = TileLayout::load_from(&tile_layout_path(&dir));
+        }
+    }
+    pub fn persist_layout(&self) -> SurfaceLeg {
+        match &self.data_dir {
+            None => SurfaceLeg {
+                label: "persist".into(),
+                ok: true,
+                detail: "in-memory surface".into(),
+            },
+            Some(dir) => persist_leg(
+                self.layout.save_to(&tile_layout_path(dir)),
+                "quick settings tile layout",
+            ),
+        }
+    }
+    /// Panel state rows: header, active modes, every tile
+    /// (visible first, then addable), sliders, health findings.
+    /// No values beyond the tile on/off + detail the panel
+    /// itself shows.
+    pub fn state_rows(&self, settings: &Settings, ctx: &PanelContext) -> Vec<String> {
+        let panel = build_panel(settings, ctx, &self.layout);
+        let mut out = vec![
+            format!("attached:{}", self.data_dir_attached()),
+            format!("header:{}", panel.header),
+            format!("active_modes:{}", panel.active_modes.join(",")),
+            format!(
+                "visible:{}",
+                self.layout
+                    .visible()
+                    .iter()
+                    .map(|k| k.id())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            format!(
+                "addable:{}",
+                self.layout
+                    .addable()
+                    .iter()
+                    .map(|k| k.id())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+        ];
+        for tile in &panel.tiles {
+            let availability = match &tile.availability {
+                Availability::Available => "available".to_string(),
+                Availability::Degraded(why) => format!("degraded:{why}"),
+                Availability::Unavailable(why) => format!("unavailable:{why}"),
+            };
+            out.push(format!(
+                "tile:{}:{}:{}:{}:{}",
+                tile.kind.id(),
+                if tile.on { "on" } else { "off" },
+                tile.detail,
+                availability,
+                tile.deep_link
+            ));
+        }
+        for slider in &panel.sliders {
+            out.push(format!(
+                "slider:{}:{}:{}",
+                slider.kind.label().to_ascii_lowercase(),
+                slider.pct,
+                slider.kind.floor_pct()
+            ));
+        }
+        for finding in settings_health(settings, ctx) {
+            out.push(format!(
+                "health:{}:{:?}:{}:{}",
+                finding.id, finding.severity, finding.message, finding.deep_link
+            ));
+        }
+        out
+    }
+    pub fn apply(
+        &mut self,
+        action: QuickAction,
+        settings: &mut Settings,
+        ctx: &PanelContext,
+        persist_settings: bool,
+    ) -> SurfaceOutcome {
+        match action {
+            QuickAction::Show { kind } => match self.layout.show(kind) {
+                Ok(()) => finish_with_leg(
+                    "quick tile show",
+                    format!("{} added to Quick Settings", kind.label()),
+                    self.persist_layout(),
+                ),
+                Err(e) => SurfaceOutcome::refused(format!("quick tile show refused: {e}")),
+            },
+            QuickAction::Hide { kind } => match self.layout.hide(kind) {
+                Ok(()) => finish_with_leg(
+                    "quick tile hide",
+                    format!("{} removed from Quick Settings", kind.label()),
+                    self.persist_layout(),
+                ),
+                Err(e) => SurfaceOutcome::refused(format!("quick tile hide refused: {e}")),
+            },
+            QuickAction::Move { kind, to_index } => match self.layout.move_tile(kind, to_index) {
+                Ok(()) => finish_with_leg(
+                    "quick tile move",
+                    format!("{} moved to position {}", kind.label(), to_index + 1),
+                    self.persist_layout(),
+                ),
+                Err(e) => SurfaceOutcome::refused(format!("quick tile move refused: {e}")),
+            },
+            QuickAction::ResetLayout => {
+                self.layout.reset();
+                finish_with_leg(
+                    "quick layout reset",
+                    "Quick Settings tiles reset to the default six".into(),
+                    self.persist_layout(),
+                )
+            }
+            QuickAction::Toggle { kind } => {
+                // Caller confirmation is the gate (agent verb /
+                // CLI --confirm / GUI settings_action dialog);
+                // the surface stores the preference only.
+                match toggle_tile(kind, settings, ctx) {
+                    Err(reason) => {
+                        SurfaceOutcome::refused(format!("quick toggle refused: {reason}"))
+                    }
+                    Ok((effect, message)) => {
+                        let mut legs = vec![SurfaceLeg {
+                            label: "stored preference".into(),
+                            ok: true,
+                            detail: message,
+                        }];
+                        if persist_settings {
+                            legs.push(persist_leg(settings.save(), "settings"));
+                        }
+                        legs.push(SurfaceLeg {
+                            label: "host backend".into(),
+                            ok: matches!(effect, crate::settings::Effect::None),
+                            detail: if matches!(effect, crate::settings::Effect::None) {
+                                "no host backend needed".into()
+                            } else {
+                                "stored only: host applies the radio/volume change; nothing was spawned here".into()
+                            },
+                        });
+                        if legs.iter().all(|l| l.ok) {
+                            SurfaceOutcome::applied(legs[0].detail.clone())
+                        } else {
+                            SurfaceOutcome::from_legs("quick toggle", legs)
+                        }
+                    }
+                }
+            }
+            QuickAction::Slider { kind, pct } => {
+                let pct = kind.clamp_pct(i32::from(pct));
+                let effect = apply_slider(kind, settings, pct);
+                let mut legs = vec![SurfaceLeg {
+                    label: "stored preference".into(),
+                    ok: true,
+                    detail: format!("{} {}%", kind.label(), kind.pct(settings)),
+                }];
+                if persist_settings {
+                    legs.push(persist_leg(settings.save(), "settings"));
+                }
+                legs.push(SurfaceLeg {
+                    label: "host backend".into(),
+                    ok: effect.is_none(),
+                    detail: if effect.is_none() {
+                        "no host backend needed".into()
+                    } else {
+                        "stored only: host applies volume/brightness; nothing was spawned here"
+                            .into()
+                    },
+                });
+                if legs.iter().all(|l| l.ok) {
+                    SurfaceOutcome::applied(legs[0].detail.clone())
+                } else {
+                    SurfaceOutcome::from_legs("quick slider", legs)
+                }
+            }
+        }
+    }
+}
+
+// ---- Alt-Tab switcher ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwitcherAction {
+    SetGrouping { grouping: SwitcherGrouping },
+    SetScope { scope: SwitcherScope },
+    SetOrder { order: SwitcherOrder },
+    SetIncludeMinimized { on: bool },
+    SetWrapAround { on: bool },
+    SetShowThumbnails { on: bool },
+    SetQuickSwitchMs { ms: u64 },
+    SetThumbnailWidth { px: u32 },
+    ResetPrefs,
+}
+
+pub struct SwitcherSurface {
+    pub prefs: SwitcherPrefs,
+    data_dir: Option<PathBuf>,
+}
+
+impl SwitcherSurface {
+    pub fn load(data_dir: &Path) -> SwitcherSurface {
+        SwitcherSurface {
+            prefs: SwitcherPrefs::load_from(&switcher_prefs_path(data_dir)),
+            data_dir: Some(data_dir.to_path_buf()),
+        }
+    }
+    pub fn in_memory() -> SwitcherSurface {
+        SwitcherSurface {
+            prefs: SwitcherPrefs::default(),
+            data_dir: None,
+        }
+    }
+    pub fn data_dir_attached(&self) -> bool {
+        self.data_dir.is_some()
+    }
+    pub fn reload(&mut self) {
+        if let Some(dir) = self.data_dir.clone() {
+            self.prefs = SwitcherPrefs::load_from(&switcher_prefs_path(&dir));
+        }
+    }
+    pub fn persist(&self) -> SurfaceLeg {
+        match &self.data_dir {
+            None => SurfaceLeg {
+                label: "persist".into(),
+                ok: true,
+                detail: "in-memory surface".into(),
+            },
+            Some(dir) => persist_leg(
+                write_atomic(&switcher_prefs_path(dir), &self.prefs.to_text()),
+                "switcher prefs",
+            ),
+        }
+    }
+    /// Tiles the strip would show for these windows under the
+    /// persisted prefs (grouping/scope/order/minimized rules
+    /// from the switcher model; thumbnails stay descriptor-only
+    /// without a compositor channel).
+    pub fn preview_tiles(
+        &self,
+        windows: Vec<WindowEntry>,
+        mru: Vec<u64>,
+        current_workspace: usize,
+        focused: Option<u64>,
+    ) -> Vec<SwitcherTile> {
+        SwitcherSession::begin(
+            windows,
+            mru,
+            current_workspace,
+            focused,
+            self.prefs,
+            false,
+            0,
+        )
+        .map(|s| s.tiles().to_vec())
+        .unwrap_or_default()
+    }
+    pub fn state_rows(
+        &self,
+        windows: Vec<WindowEntry>,
+        mru: Vec<u64>,
+        current_workspace: usize,
+        focused: Option<u64>,
+    ) -> Vec<String> {
+        let p = self.prefs;
+        let mut out = vec![
+            format!("attached:{}", self.data_dir_attached()),
+            format!("scope:{}", p.scope.id()),
+            format!("grouping:{}", p.grouping.id()),
+            format!("order:{}", p.order.id()),
+            format!("include_minimized:{}", p.include_minimized),
+            format!("wrap_around:{}", p.wrap_around),
+            format!("show_thumbnails:{}", p.show_thumbnails),
+            format!("thumbnail_width_px:{}", p.thumbnail_width_px),
+            format!("quick_switch_ms:{}", p.quick_switch_ms),
+            "thumbnails:descriptor-only (no compositor capture channel)".into(),
+        ];
+        let tiles = self.preview_tiles(windows, mru, current_workspace, focused);
+        out.push(format!("tiles:{}", tiles.len()));
+        for (i, tile) in tiles.iter().enumerate() {
+            out.push(format!(
+                "tile:{}:{}:{}:{}",
+                tile.window_id,
+                tile.app,
+                tile.group_count(),
+                tile.a11y_label(i, tiles.len())
+            ));
+        }
+        out
+    }
+    pub fn apply(&mut self, action: SwitcherAction) -> SurfaceOutcome {
+        let message = match action {
+            SwitcherAction::SetGrouping { grouping } => {
+                self.prefs.grouping = grouping;
+                format!("switcher grouping {}", grouping.id())
+            }
+            SwitcherAction::SetScope { scope } => {
+                self.prefs.scope = scope;
+                format!("switcher scope {}", scope.id())
+            }
+            SwitcherAction::SetOrder { order } => {
+                self.prefs.order = order;
+                format!("switcher order {}", order.id())
+            }
+            SwitcherAction::SetIncludeMinimized { on } => {
+                self.prefs.include_minimized = on;
+                format!("switcher include minimized {on}")
+            }
+            SwitcherAction::SetWrapAround { on } => {
+                self.prefs.wrap_around = on;
+                format!("switcher wrap around {on}")
+            }
+            SwitcherAction::SetShowThumbnails { on } => {
+                self.prefs.show_thumbnails = on;
+                format!("switcher show thumbnails {on} (descriptor-only until a compositor channel exists)")
+            }
+            SwitcherAction::SetQuickSwitchMs { ms } => {
+                if ms > 2_000 {
+                    return SurfaceOutcome::refused(
+                        "switcher quick-switch refused: at most 2000 ms",
+                    );
+                }
+                self.prefs.quick_switch_ms = ms;
+                format!("switcher quick switch {ms} ms")
+            }
+            SwitcherAction::SetThumbnailWidth { px } => {
+                if !(96..=480).contains(&px) {
+                    return SurfaceOutcome::refused(
+                        "switcher thumbnail width refused: 96..=480 px",
+                    );
+                }
+                self.prefs.thumbnail_width_px = px;
+                format!("switcher thumbnail width {px} px")
+            }
+            SwitcherAction::ResetPrefs => {
+                self.prefs = SwitcherPrefs::default();
+                "switcher prefs reset".into()
+            }
+        };
+        finish_with_leg("switcher prefs", message, self.persist())
+    }
+}
+
+// ---- Idle / session services ----
+
+pub fn session_status_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("session-services-status.txt")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdleAction2 {
+    /// Tighten (agent) or set (confirmed user/CLI) the lock
+    /// idle timeout through LockSurface. Never an unlock.
+    SetLockIdle { secs: i64 },
+}
+
+pub struct IdleSurface {
+    roots: Option<BackendRoots>,
+    data_dir: Option<PathBuf>,
+}
+
+impl IdleSurface {
+    pub fn load(data_dir: &Path) -> IdleSurface {
+        IdleSurface {
+            roots: Some(default_roots()),
+            data_dir: Some(data_dir.to_path_buf()),
+        }
+    }
+    pub fn with_roots(roots: BackendRoots, data_dir: Option<PathBuf>) -> IdleSurface {
+        IdleSurface {
+            roots: Some(roots),
+            data_dir,
+        }
+    }
+    pub fn in_memory() -> IdleSurface {
+        IdleSurface {
+            roots: None,
+            data_dir: None,
+        }
+    }
+    pub fn data_dir_attached(&self) -> bool {
+        self.data_dir.is_some()
+    }
+    pub fn timeouts(&self, on_ac: bool) -> EffectiveTimeouts {
+        match &self.roots {
+            Some(roots) => effective_timeouts_now(roots, on_ac),
+            // Balanced-plan defaults, labelled as unattached.
+            None => EffectiveTimeouts {
+                display_mins: 10,
+                sleep_mins: 30,
+                hibernate_mins: 0,
+            },
+        }
+    }
+    pub fn status(&self) -> Option<Result<SessionServicesStatus, String>> {
+        let dir = self.data_dir.as_ref()?;
+        let path = session_status_path(dir);
+        path.exists().then(|| load_status(&path))
+    }
+    /// Deadline table + allowlisted actuator argv preview.
+    /// Preview only: executing plans is the session-services
+    /// loop's job under its own flags; nothing runs here.
+    pub fn state_rows(
+        &self,
+        lock_policy: &LockPolicy,
+        on_ac: bool,
+        session_kind: SessionKind,
+        hibernate_available: bool,
+    ) -> Vec<String> {
+        let timeouts = self.timeouts(on_ac);
+        let watcher = IdleWatcher::new(timeouts, lock_policy.idle_timeout_secs, on_ac);
+        let kind = match session_kind {
+            SessionKind::X11 => "x11",
+            SessionKind::Wayland => "wayland",
+            SessionKind::LogindOnly => "logind-only",
+            SessionKind::Unknown => "unknown",
+        };
+        let mut out = vec![
+            format!("attached:{}", self.data_dir_attached()),
+            format!("on_ac:{on_ac}"),
+            format!("session_kind:{kind}"),
+            format!("display_off_mins:{}", timeouts.display_mins),
+            format!("sleep_mins:{}", timeouts.sleep_mins),
+            format!("hibernate_mins:{}", timeouts.hibernate_mins),
+            format!("lock_idle_secs:{}", watcher.lock_idle_timeout_secs()),
+            format!("lock_on_sleep:{}", lock_policy.lock_on_sleep),
+        ];
+        let mut deadlines: Vec<(i64, &'static str)> = Vec::new();
+        if timeouts.display_mins > 0 {
+            deadlines.push((i64::from(timeouts.display_mins) * 60, "display-off"));
+        }
+        if lock_policy.idle_timeout_secs > 0 {
+            deadlines.push((lock_policy.idle_timeout_secs, "lock"));
+        }
+        if timeouts.sleep_mins > 0 {
+            deadlines.push((i64::from(timeouts.sleep_mins) * 60, "sleep"));
+        }
+        if timeouts.hibernate_mins > 0 {
+            deadlines.push((i64::from(timeouts.hibernate_mins) * 60, "hibernate"));
+        }
+        deadlines.sort();
+        for (secs, name) in &deadlines {
+            out.push(format!("deadline:{name}:{secs}"));
+        }
+        let batch = plan_batch(
+            &[
+                IdleAction::DisplayOff,
+                IdleAction::Lock,
+                IdleAction::SleepRequest,
+                IdleAction::HibernateRequest,
+            ],
+            session_kind,
+            &ActuatorOptions {
+                hibernate_available,
+                session_id: None,
+                display: None,
+            },
+        );
+        for plan in &batch.plans {
+            out.push(format!(
+                "plan_preview:{}:{}",
+                plan.description,
+                plan.argv.join(" ")
+            ));
+        }
+        for (action, why) in &batch.refusals {
+            out.push(format!("plan_refused:{action:?}:{why}"));
+        }
+        for (action, why) in &batch.coalesced {
+            out.push(format!("plan_coalesced:{action:?}:{why}"));
+        }
+        out.push("execution:session-services loop only; preview never runs".into());
+        match self.status() {
+            Some(Ok(s)) => {
+                out.push(format!("loop_state:{}", s.state.as_str()));
+                out.push(format!("loop_ticks:{}", s.ticks));
+                out.push(format!("loop_executed:{}", s.executed));
+                out.push(format!("loop_refusals:{}", s.refusals));
+                out.push(format!("loop_failures:{}", s.failures));
+                out.push(format!("loop_dry_run:{}", s.dry_run));
+                out.push(format!(
+                    "loop_next_wake_delay_secs:{}",
+                    s.next_wake_delay_secs
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "none".into())
+                ));
+            }
+            Some(Err(e)) => out.push(format!("loop_status_error:{e}")),
+            None => out.push("loop_state:not-published".into()),
+        }
+        out
+    }
+    pub fn apply(
+        &self,
+        action: IdleAction2,
+        lock: &mut LockSurface,
+        allow_weaken: bool,
+    ) -> SurfaceOutcome {
+        match action {
+            IdleAction2::SetLockIdle { secs } => {
+                lock.apply(LockAction::SetIdleTimeout { secs }, allow_weaken)
+            }
+        }
+    }
+}
+
+// ---- Policy audit ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PolicyAuditAction {
+    /// Keep only the newest `keep` decisions (confirmed;
+    /// corrupt logs refuse and are never overwritten).
+    Prune { keep: usize },
+}
+
+pub struct PolicyAuditSurface {
+    roots: Option<BackendRoots>,
+}
+
+impl PolicyAuditSurface {
+    pub fn load() -> PolicyAuditSurface {
+        PolicyAuditSurface {
+            roots: Some(default_roots()),
+        }
+    }
+    pub fn with_roots(roots: BackendRoots) -> PolicyAuditSurface {
+        PolicyAuditSurface { roots: Some(roots) }
+    }
+    pub fn in_memory() -> PolicyAuditSurface {
+        PolicyAuditSurface { roots: None }
+    }
+    pub fn attached(&self) -> bool {
+        self.roots.is_some()
+    }
+    pub fn entries(&self) -> Result<Vec<AuditEntry>, String> {
+        match &self.roots {
+            None => Ok(Vec::new()),
+            Some(roots) => read_decisions(roots).map_err(|e| e.to_string()),
+        }
+    }
+    pub fn summary(&self) -> Result<AuditSummary, String> {
+        Ok(summarize(&self.entries()?))
+    }
+    /// Newest-first filtered rows. Values are the policy
+    /// payloads the log itself stores; agent reads of this
+    /// surface are sensitive-class at the bus.
+    pub fn state_rows(
+        &self,
+        verdict: Option<AuditVerdict>,
+        policy: Option<&str>,
+        actor: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<String>, String> {
+        let entries = self.entries()?;
+        let summary = summarize(&entries);
+        let mut out = vec![
+            format!("attached:{}", self.attached()),
+            format!("total:{}", summary.total),
+            format!("allowed:{}", summary.by_verdict.allowed),
+            format!("denied:{}", summary.by_verdict.denied),
+            format!("unconfigured:{}", summary.by_verdict.unconfigured),
+        ];
+        for (policy_id, counts) in &summary.by_policy {
+            out.push(format!(
+                "policy:{policy_id}:{}:{}:{}",
+                counts.allowed, counts.denied, counts.unconfigured
+            ));
+        }
+        let limit = limit.clamp(1, 200);
+        let mut shown = 0usize;
+        for entry in entries.iter().rev() {
+            if verdict.is_some_and(|v| v != entry.verdict) {
+                continue;
+            }
+            if policy.is_some_and(|p| p != entry.policy_id) {
+                continue;
+            }
+            if actor.is_some_and(|a| a != entry.actor) {
+                continue;
+            }
+            out.push(format!(
+                "entry:{}:{}:{}:{}:{}",
+                entry.secs,
+                entry.actor,
+                entry.policy_id,
+                entry.verdict.as_str(),
+                entry.value.as_deref().unwrap_or("-")
+            ));
+            shown += 1;
+            if shown >= limit {
+                break;
+            }
+        }
+        out.push(format!("shown:{shown}"));
+        Ok(out)
+    }
+    pub fn apply(&self, action: PolicyAuditAction) -> SurfaceOutcome {
+        match action {
+            PolicyAuditAction::Prune { keep } => match &self.roots {
+                None => SurfaceOutcome::unavailable(
+                    "policy audit prune unavailable: no audit store attached",
+                ),
+                Some(roots) => match prune_decisions(roots, keep) {
+                    Ok(removed) => SurfaceOutcome::applied(format!(
+                        "policy audit pruned: {removed} oldest decision(s) removed, newest {keep} kept"
+                    )),
+                    Err(e) => {
+                        SurfaceOutcome::refused(format!("policy audit prune refused: {e}"))
+                    }
+                },
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4498,6 +5248,187 @@ mod tests {
             .is_applied());
         assert!(!session_snapshot_path(&dir).exists());
         assert!(SessionSurface::load(&dir).snapshot.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quick_switcher_idle_audit_surfaces_share_stores() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-surfaces15-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = PanelContext::default();
+        let mut settings = Settings::default();
+        // Quick: layout edits persist; toggle/slider are stored
+        // preferences with a Partial host leg, never a spawn.
+        let mut quick = QuickSurface::load(&dir);
+        assert!(quick
+            .apply(
+                QuickAction::Show {
+                    kind: TileKind::GameMode
+                },
+                &mut settings,
+                &ctx,
+                false,
+            )
+            .is_applied());
+        assert!(QuickSurface::load(&dir)
+            .layout
+            .visible()
+            .contains(&TileKind::GameMode));
+        let before = settings.night_light;
+        let out = quick.apply(
+            QuickAction::Toggle {
+                kind: TileKind::NightLight,
+            },
+            &mut settings,
+            &ctx,
+            false,
+        );
+        assert_eq!(out.status, SurfaceStatus::Partial, "{}", out.message);
+        assert_ne!(settings.night_light, before);
+        let out = quick.apply(
+            QuickAction::Slider {
+                kind: SliderKind::Brightness,
+                pct: 0,
+            },
+            &mut settings,
+            &ctx,
+            false,
+        );
+        assert_eq!(settings.brightness_pct, 5, "brightness floor");
+        assert_eq!(out.status, SurfaceStatus::Partial);
+        let rows = quick.state_rows(&settings, &ctx);
+        assert!(rows.iter().any(|r| r.starts_with("visible:")), "{rows:?}");
+        assert!(rows.iter().any(|r| r.starts_with("tile:wifi:")), "{rows:?}");
+        // Switcher: prefs persist 0600, bounds refuse, tiles
+        // honour grouping.
+        let mut switcher = SwitcherSurface::load(&dir);
+        assert!(switcher
+            .apply(SwitcherAction::SetGrouping {
+                grouping: SwitcherGrouping::ByApp
+            })
+            .is_applied());
+        assert_eq!(
+            SwitcherSurface::load(&dir).prefs.grouping,
+            SwitcherGrouping::ByApp
+        );
+        assert_eq!(
+            switcher
+                .apply(SwitcherAction::SetQuickSwitchMs { ms: 99_999 })
+                .status,
+            SurfaceStatus::Refused
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(switcher_prefs_path(&dir))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let win = |id: u64, app: &str| WindowEntry {
+            id,
+            title: format!("{app} {id}"),
+            app: app.into(),
+            workspace: Some(0),
+            minimized: false,
+            urgent: false,
+        };
+        let tiles = switcher.preview_tiles(
+            vec![win(1, "editor"), win(2, "editor"), win(3, "browser")],
+            vec![1, 2, 3],
+            0,
+            Some(1),
+        );
+        assert_eq!(tiles.len(), 2, "by-app grouping");
+        // Idle: deadlines sorted, argv preview allowlisted,
+        // lock-idle tightening through LockSurface only.
+        let roots = BackendRoots {
+            state_dir: dir.join("applets"),
+            config_home: dir.join("config"),
+        };
+        let idle = IdleSurface::with_roots(roots.clone(), Some(dir.clone()));
+        let mut lock = LockSurface::in_memory();
+        lock.policy.idle_timeout_secs = 900;
+        let rows = idle.state_rows(&lock.policy, true, SessionKind::Wayland, false);
+        assert!(rows.iter().any(|r| r == "deadline:lock:900"), "{rows:?}");
+        assert!(
+            rows.iter()
+                .any(|r| r.starts_with("plan_preview:") && r.contains("loginctl lock-session")),
+            "{rows:?}"
+        );
+        assert!(
+            rows.iter().any(|r| r.starts_with("plan_refused:")),
+            "wayland display-off refused honestly: {rows:?}"
+        );
+        assert!(idle
+            .apply(IdleAction2::SetLockIdle { secs: 300 }, &mut lock, false)
+            .is_applied());
+        assert_eq!(
+            idle.apply(IdleAction2::SetLockIdle { secs: 0 }, &mut lock, false)
+                .status,
+            SurfaceStatus::Refused,
+            "agent weakening refused"
+        );
+        // Policy audit: record through the model, read/filter/
+        // prune through the surface; corrupt log refuses prune.
+        use crate::settings_applet_consumers::PolicyGate;
+        for (i, gate) in [
+            PolicyGate::Allowed(None),
+            PolicyGate::Denied,
+            PolicyGate::Allowed(Some("on".into())),
+        ]
+        .iter()
+        .enumerate()
+        {
+            crate::policy_audit::record_decision(
+                &roots,
+                1000 + i as i64,
+                "agent.access",
+                gate,
+                "session-services",
+            )
+            .unwrap();
+        }
+        let audit = PolicyAuditSurface::with_roots(roots.clone());
+        let rows = audit
+            .state_rows(Some(AuditVerdict::Denied), None, None, 10)
+            .unwrap();
+        assert!(rows.iter().any(|r| r == "total:3"), "{rows:?}");
+        assert_eq!(rows.iter().filter(|r| r.starts_with("entry:")).count(), 1);
+        let out = audit.apply(PolicyAuditAction::Prune { keep: 1 });
+        assert!(out.is_applied(), "{}", out.message);
+        assert_eq!(audit.entries().unwrap().len(), 1);
+        std::fs::write(
+            crate::policy_audit::audit_file(&roots),
+            "not\ta\tvalid\tlog\n",
+        )
+        .unwrap();
+        assert_eq!(
+            audit.apply(PolicyAuditAction::Prune { keep: 0 }).status,
+            SurfaceStatus::Refused,
+            "corrupt audit log is evidence, never pruned"
+        );
+        // Taskbar close entries appear only with windows.
+        let taskbar = TaskbarSurface::in_memory(&[("Files".into(), "files".into())]);
+        assert!(!taskbar
+            .menu_entries("files")
+            .iter()
+            .any(|e| matches!(e, PinMenuEntry::CloseWindow(_))));
+        assert!(taskbar
+            .menu_entries_with_windows("files", &[7])
+            .contains(&PinMenuEntry::CloseWindow(7)));
+        assert!(taskbar
+            .menu_entries_with_windows("files", &[7, 8])
+            .contains(&PinMenuEntry::CloseAllWindows(2)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

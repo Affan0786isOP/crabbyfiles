@@ -140,6 +140,13 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // Saved-session counts/health reveal routine
                 // (when the desktop was last used, crash loops).
                 | "session_state"
+                // Shell-next15: quick/idle reveal routine;
+                // switcher tiles carry titles; audit entries
+                // name actors/policies/values.
+                | "quick_state"
+                | "switcher_state"
+                | "idle_state"
+                | "policy_audit_state"
         ) | (
             "notifications",
             // list/search carry titles/bodies; list_schedules
@@ -195,7 +202,10 @@ fn is_host_confirmation_only(app: &str, name: &str) -> bool {
             | ("shell", "launch_app")
             // Lock-policy and window close/move are system
             // writes: host confirmation, never client-asserted.
-            | ("shell", "lock_policy_apply" | "window_apply")
+            | (
+                "shell",
+                "lock_policy_apply" | "window_apply" | "idle_apply" | "policy_audit_apply"
+            )
             | ("launcher", "launch")
             | ("wm", "close")
             | ("settings", "import")
@@ -1420,7 +1430,43 @@ impl SemanticApp for ShellApp {
                     "desktop_state" | "lock_policy_state" | "window_state" | "tray_status" => {
                         (false, schema(&[]))
                     }
-                    "taskbar_pins" | "digest_state" | "session_state" => (false, schema(&[])),
+                    "taskbar_pins" | "digest_state" | "session_state" | "quick_state"
+                    | "switcher_state" | "idle_state" => (false, schema(&[])),
+                    "policy_audit_state" => (
+                        false,
+                        schema(&[
+                            ("verdict", "string", false),
+                            ("policy", "string", false),
+                            ("actor_filter", "string", false),
+                            ("limit", "integer", false),
+                        ]),
+                    ),
+                    "quick_apply" => (
+                        true,
+                        schema(&[
+                            ("op", "string", true),
+                            ("value", "string", false),
+                            ("percent", "integer", false),
+                            ("index", "integer", false),
+                        ]),
+                    ),
+                    "switcher_apply" => (
+                        true,
+                        schema(&[
+                            ("op", "string", true),
+                            ("value", "string", false),
+                            ("on", "boolean", false),
+                            ("number", "integer", false),
+                        ]),
+                    ),
+                    "idle_apply" => (
+                        true,
+                        schema(&[("op", "string", true), ("secs", "integer", false)]),
+                    ),
+                    "policy_audit_apply" => (
+                        true,
+                        schema(&[("op", "string", true), ("keep", "integer", false)]),
+                    ),
                     "layout_restore_apply" => (true, schema(&[("name", "string", true)])),
                     "session_apply" => (
                         true,
@@ -3069,6 +3115,124 @@ impl SemanticApp for ShellApp {
                         ("message", Json::s(out.message)),
                     ]),
                     "session snapshot can be cleared or recaptured from Settings or shell.session_apply",
+                )
+            }
+            "quick_state" => {
+                let rows = self.api.quick_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "quick_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_quick_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "percent").unwrap_or(0).min(100) as u8,
+                    opt_u64(args, "index").unwrap_or(0) as usize,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self.api.quick_apply(action, confirmed, now).map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "quick tiles/settings can be changed again from Quick Settings or shell.quick_apply; host backend leg is Partial")
+            }
+            "switcher_state" => {
+                let rows = self.api.switcher_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "switcher_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_switcher_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_bool(args, "on", false),
+                    opt_u64(args, "number").unwrap_or(0),
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .switcher_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        ("status", Json::s(out.status.as_str())),
+                        ("message", Json::s(out.message)),
+                    ]),
+                    "switcher prefs can be changed again from the strip or shell.switcher_apply",
+                )
+            }
+            "idle_state" => {
+                let rows = self.api.idle_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "idle_apply" => {
+                use crabby_shell::shell_surfaces::IdleAction2;
+                let action = match arg_str(args, "op")? {
+                    "set_lock_idle" => IdleAction2::SetLockIdle {
+                        secs: opt_u64(args, "secs").unwrap_or(0) as i64,
+                    },
+                    other => {
+                        return Err(BusError::InvalidInput {
+                            reason: format!("unknown idle action {other:?}"),
+                        })
+                    }
+                };
+                let out = self.api.idle_apply(action, confirmed, now).map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "idle lock timeout is tighten-only for agents; the user may weaken it in Settings")
+            }
+            "policy_audit_state" => {
+                let verdict = match opt_str(args, "verdict") {
+                    None => None,
+                    Some(v) => Some(
+                        crabby_shell::policy_audit::AuditVerdict::from_id(v).ok_or_else(|| {
+                            BusError::InvalidInput {
+                                reason: format!(
+                                    "verdict must be allowed, denied, or unconfigured, not {v:?}"
+                                ),
+                            }
+                        })?,
+                    ),
+                };
+                let rows = self
+                    .api
+                    .policy_audit_state(
+                        verdict,
+                        opt_str(args, "policy"),
+                        opt_str(args, "actor_filter"),
+                        opt_u64(args, "limit").unwrap_or(50) as usize,
+                    )
+                    .map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "policy_audit_apply" => {
+                use crabby_shell::shell_surfaces::PolicyAuditAction;
+                let action = match arg_str(args, "op")? {
+                    "prune" => PolicyAuditAction::Prune {
+                        keep: opt_u64(args, "keep").unwrap_or(0) as usize,
+                    },
+                    other => {
+                        return Err(BusError::InvalidInput {
+                            reason: format!("unknown policy audit action {other:?}"),
+                        })
+                    }
+                };
+                let out = self
+                    .api
+                    .policy_audit_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        ("status", Json::s(out.status.as_str())),
+                        ("message", Json::s(out.message)),
+                    ]),
+                    "pruned audit decisions cannot be restored",
                 )
             }
             other => Err(unknown("shell", other)),

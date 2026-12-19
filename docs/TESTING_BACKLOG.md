@@ -2399,3 +2399,29 @@ app, the testing still owed before the app can be called done.
       in a live session; screen-reader/native-speaker i18n
       pass for layouts/session strings; high-DPI renders;
       Windows/macOS/Linux compositors
+
+## Shell quick/switcher/idle/audit + taskbar close (2026-12-19, chief/shell-next15)
+- [x] Offline scoped tests: crabby-shell lib filtered
+      shell_surfaces/agent/policy_audit/core 75 passed;
+      crabby-agent lib filtered catalog/shell 13 passed
+      (catalog pin measured 736, schemas carry no authority
+      keys, no lock/login verb)
+- [x] CLI smoke isolated data/settings dirs: quick state,
+      unconfirmed write refused, show game-mode, night-light
+      toggle Partial stored-only, switcher grouping/state,
+      idle lock 900 + deadline/plan-refusal state, audit
+      state/prune; stores 0600
+- [x] Headless Light/Dark/Glass renders visually verified
+      (all 15 read; Glass cards/menu opaque, no overlap):
+      Settings quick/switcher/idle/audit cards and taskbar
+      close-window menu. Gallery 2199 to 2214 exact
+      (header == refs == disk == TOC == 2214)
+- [ ] Real-host proof: Quick radio/volume/brightness
+      backends on real hardware; switcher live compositor
+      thumbnails/modifier-release/real windows; idle
+      actuators in live X11/Wayland/logind sessions
+      (display blank, suspend/hibernate, inhibitors);
+      policy audit concurrent writers/tamper-proof storage;
+      taskbar close against real compositor windows; GUI
+      pointer/keyboard, screen reader, native-speaker i18n,
+      high-DPI; Windows/macOS/Linux

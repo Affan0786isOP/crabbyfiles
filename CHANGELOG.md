@@ -7,6 +7,50 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Shell quick/switcher/idle/audit surfaces + taskbar close (2026-12-19)
+- **Quick Settings is a shared surface**: the panel was
+  GUI-only and layout edits bypassed any shared entry point.
+  `QuickSurface` drives tile show/hide/move/reset (atomic
+  0600 layout store), toggle/slider as stored preferences
+  with an honest Partial host-backend leg (agent/CLI never
+  spawn radio/volume commands; the GUI panel still runs the
+  real backends), panel state with availability honesty and
+  settings-health findings, the Settings "quick" card, CLI
+  `surfaces quick state|show|hide|move|reset|toggle|slider`,
+  and agent `shell.quick_state`/`quick_apply`.
+- **Alt-Tab switcher prefs are shared**: `SwitcherSurface`
+  persists grouping/scope/order/minimized/wrap/thumbnails/
+  quick-switch/width atomic 0600 (bounds refuse), previews
+  the exact tiles the strip would show (thumbnails stay
+  descriptor-only without a compositor channel), and drives
+  the Settings "switcher" card, CLI `surfaces switcher ...`,
+  and agent `shell.switcher_state` (sensitive: titles) /
+  `switcher_apply`. Strip chips write through the same store.
+- **Idle/session-services state is readable**: `IdleSurface`
+  reports display/lock/sleep/hibernate deadlines from the
+  power plan + lock policy, an allowlisted actuator argv
+  preview (plan only, never executed here; Wayland
+  display-off refused honestly), and the session-services
+  loop status seam counts, behind the Settings "idle" card,
+  CLI `surfaces idle state|lock`, and agent
+  `shell.idle_state`/`idle_apply` (tighten-only; still no
+  credential/unlock verb anywhere).
+- **Policy audit log has a read side**: the session loop
+  recorded decisions nothing could read. `PolicyAuditSurface`
+  summarizes by verdict/policy, filters newest-first, and
+  prunes to the newest N (corrupt logs refuse, evidence
+  preserved) behind the Settings "audit" card, CLI
+  `surfaces audit state|prune`, and agent
+  `shell.policy_audit_state` (sensitive) /
+  `policy_audit_apply` (host-confirmation-only at the bus).
+- **Taskbar close-window menu entries**: right-click menus
+  now include Close window / Close all N windows when the
+  app has WM-model windows (previously dropped); closing is
+  model state, Partial without a compositor channel.
+- Search/Personalization rows deep-link to the four cards;
+  chrome strings localized en/fr/es/de/ar. Catalog pin
+  728 to 736.
+
 ### Shell workspace layouts + session restore GUI (2026-12-19)
 - **Workspace layouts are a shared surface**: the Leap-10
   layout model was agent-only over an in-memory store (saves

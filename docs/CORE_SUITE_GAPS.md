@@ -1969,3 +1969,32 @@ compositor/EWMH window effects and close-window menu
 entries, real-session lock enforcement (compositor
 grab/PAM/logind), real login-restore/host launch-wave
 execution, real-host proof in TESTING_BACKLOG.
+
+## Closed 2026-12-19 (Shell quick/switcher/idle/audit, chief lane 5)
+
+Shell-next14's remaining named debt partially closed plus a
+fresh model-only audit of whole shell surfaces: Quick
+Settings was GUI-only (layout edits bypassed shared entry
+points), Alt-Tab switcher prefs/tiles GUI-only, idle
+deadlines/actuator plans/session-loop status CLI-loop-only
+with no GUI/agent read, and the policy audit log was
+write-only (recorded by the session loop, readable nowhere).
+`QuickSurface`/`SwitcherSurface`/`IdleSurface`/
+`PolicyAuditSurface` in shell_surfaces are the single shared
+entry points for the Settings "quick"/"switcher"/"idle"/
+"audit" cards, CLI `surfaces quick|switcher|idle|audit ...`,
+and eight agent verbs (catalog 728 to 736; switcher/audit
+state sensitive, idle/policy-audit apply host-confirmation
+only at the bus). Quick toggle/slider agent/CLI writes are
+stored preferences with a Partial host leg (nothing spawns;
+GUI panel runs real backends); idle actuator output is an
+allowlisted argv preview only (Wayland display-off refused);
+audit prune refuses corrupt logs. Taskbar right-click menus
+now carry Close window / Close all entries when WM-model
+windows exist (close stays Partial without a compositor
+channel). Search corpus + Personalization rows deep-link to
+the cards; chrome i18n en/fr/es/de/ar. Remaining shell debt:
+real compositor/EWMH window effects, real-session lock
+enforcement (compositor grab/PAM/logind), real
+login-restore/host launch-wave execution, live Quick radio/
+volume backend proof, real-host proof in TESTING_BACKLOG.

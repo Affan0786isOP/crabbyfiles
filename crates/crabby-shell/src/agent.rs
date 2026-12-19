@@ -36,17 +36,22 @@ use crate::notification_center_model::{HistoryFilter, SnoozePreset};
 use crate::notification_digest::{
     plan_notification_digest, validate_digest_policy, DigestClock, DigestPlan, DigestPolicy,
 };
+use crate::policy_audit::AuditVerdict;
+use crate::quick_settings_model::{PanelContext, SliderKind, TileKind};
 use crate::session_restore::{
     assess_session_health, plan_session_restore, RestoreEnvironment, SavedSession, SessionHealth,
     SessionRestorePlan, SessionRestorePolicy,
 };
 use crate::shell_surfaces::{
-    DesktopAction, DesktopSurface, DigestAction, LayoutAction, LayoutSurface, LockAction,
-    LockSurface, NotificationAction2, NotificationSurface, ProgressAction, ProgressSurface,
-    SessionAction, SessionSurface, StartAction, StartSurface, StatusInputs, SurfaceOutcome,
-    TaskbarPinAction, TaskbarSurface, TraySurface, TraySurfaceAction, WindowAction, WindowSurface,
+    DesktopAction, DesktopSurface, DigestAction, IdleAction2, IdleSurface, LayoutAction,
+    LayoutSurface, LockAction, LockSurface, NotificationAction2, NotificationSurface,
+    PolicyAuditAction, PolicyAuditSurface, ProgressAction, ProgressSurface, QuickAction,
+    QuickSurface, SessionAction, SessionSurface, StartAction, StartSurface, StatusInputs,
+    SurfaceOutcome, SwitcherAction, SwitcherSurface, TaskbarPinAction, TaskbarSurface, TraySurface,
+    TraySurfaceAction, WindowAction, WindowSurface,
 };
 use crate::start_menu_model::{GridCell, RecentKind, StartLayout};
+use crate::switcher::{SwitcherGrouping, SwitcherOrder, SwitcherScope};
 use crate::system_tray_model::AgendaEvent;
 use crate::system_tray_model::TrayVisibility;
 use crate::taskbar_progress_model::ProgressState;
@@ -279,6 +284,15 @@ pub struct AgentApi {
     pub windows: WindowSurface,
     /// Taskbar pins/jump lists (shell-next13 shared surface).
     pub taskbar: TaskbarSurface,
+    /// Quick Settings / switcher / idle / policy audit
+    /// (shell-next15 shared surfaces). Quick toggle/slider
+    /// agent writes are stored preferences with a Partial host
+    /// leg; idle output is an argv preview, never executed;
+    /// policy audit reads are sensitive at the bus.
+    pub quick: QuickSurface,
+    pub switcher: SwitcherSurface,
+    pub idle: IdleSurface,
+    pub policy_audit: PolicyAuditSurface,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
     audit_dropped: usize,
@@ -310,6 +324,10 @@ impl AgentApi {
             lock: LockSurface::in_memory(),
             windows: WindowSurface::in_memory(),
             taskbar: TaskbarSurface::in_memory(&[]),
+            quick: QuickSurface::in_memory(),
+            switcher: SwitcherSurface::in_memory(),
+            idle: IdleSurface::in_memory(),
+            policy_audit: PolicyAuditSurface::in_memory(),
             permissions,
             audit: Vec::new(),
             audit_dropped: 0,
@@ -331,6 +349,10 @@ impl AgentApi {
         self.taskbar = TaskbarSurface::load(data_dir, &[]);
         self.layouts = LayoutSurface::load(data_dir);
         self.session = SessionSurface::load(data_dir);
+        self.quick = QuickSurface::load(data_dir);
+        self.switcher = SwitcherSurface::load(data_dir);
+        self.idle = IdleSurface::load(data_dir);
+        self.policy_audit = PolicyAuditSurface::load();
     }
 
     /// True when surfaces are attached to persisted stores
@@ -656,6 +678,40 @@ impl AgentApi {
             "Apply a session action: capture snapshot, clear snapshot, restore-minimized/focus toggles, restore placements (launches Partial host leg; confirmation-gated)",
         ));
         v.last_mut().unwrap().name = "session_apply";
+        // Shell-next15 surfaces: Quick Settings, Alt-Tab
+        // switcher, idle/session-services, policy audit.
+        v.push(read(
+            "Quick Settings state: visible/addable tiles, on/off + availability, sliders, settings health findings",
+        ));
+        v.last_mut().unwrap().name = "quick_state";
+        v.push(control(
+            "Apply a Quick Settings action: show/hide/move/reset tiles, toggle a tile or set a slider as a stored preference (host backend leg Partial, never spawned; confirmation-gated)",
+        ));
+        v.last_mut().unwrap().name = "quick_apply";
+        v.push(read(
+            "Alt-Tab switcher state: persisted prefs and the tiles the strip would show (window titles are personal content; thumbnails descriptor-only)",
+        ));
+        v.last_mut().unwrap().name = "switcher_state";
+        v.push(control(
+            "Apply a switcher pref: grouping/scope/order/minimized/wrap/thumbnails/quick-switch/width/reset (confirmation-gated)",
+        ));
+        v.last_mut().unwrap().name = "switcher_apply";
+        v.push(read(
+            "Idle/session-services state: display/lock/sleep/hibernate deadlines, allowlisted actuator argv preview (never executed here), loop status counts",
+        ));
+        v.last_mut().unwrap().name = "idle_state";
+        v.push(control(
+            "Tighten the idle lock timeout through the lock policy (weakening refused; no unlock verb exists; confirmation-gated)",
+        ));
+        v.last_mut().unwrap().name = "idle_apply";
+        v.push(read(
+            "Policy audit decisions: verdict counts, per-policy counts, newest filtered entries (sensitive read)",
+        ));
+        v.last_mut().unwrap().name = "policy_audit_state";
+        v.push(control(
+            "Prune the policy audit log to the newest N decisions (corrupt log refused, evidence preserved; confirmation-gated)",
+        ));
+        v.last_mut().unwrap().name = "policy_audit_apply";
         v
     }
 
@@ -2479,6 +2535,192 @@ impl AgentApi {
     }
 
     /// Parse helpers for the bus adapter (desktop/lock/window).
+
+    // ----- shell-next15 surfaces -----
+
+    pub fn quick_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("quick settings state")?;
+        self.quick.reload();
+        let settings = crate::settings::Settings::load();
+        // Hardware not probed on this path: availability rows
+        // say so instead of claiming absent hardware.
+        Ok(self.quick.state_rows(&settings, &PanelContext::default()))
+    }
+
+    pub fn quick_apply(
+        &mut self,
+        action: QuickAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("quick_apply", confirmed, now)?;
+        self.quick.reload();
+        let mut settings = crate::settings::Settings::load();
+        let out = self
+            .quick
+            .apply(action, &mut settings, &PanelContext::default(), true);
+        self.log(
+            now,
+            "quick_apply",
+            out.message.clone(),
+            out.is_applied(),
+            "quick tiles/settings can be changed again from Quick Settings or this verb",
+        );
+        Ok(out)
+    }
+
+    pub fn switcher_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("switcher state")?;
+        self.switcher.reload();
+        self.windows.reload();
+        let mgr = self.windows.manager();
+        Ok(self
+            .switcher
+            .state_rows(mgr.windows(), mgr.mru(), mgr.current(), mgr.focused()))
+    }
+
+    pub fn switcher_apply(
+        &mut self,
+        action: SwitcherAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("switcher_apply", confirmed, now)?;
+        self.switcher.reload();
+        let out = self.switcher.apply(action);
+        self.log(
+            now,
+            "switcher_apply",
+            out.message.clone(),
+            out.is_applied(),
+            "switcher prefs can be changed again from the strip or this verb",
+        );
+        Ok(out)
+    }
+
+    pub fn idle_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("idle state")?;
+        self.lock.reload();
+        let on_ac = crate::settings::snapshot().ac_online.unwrap_or(true);
+        Ok(self.idle.state_rows(
+            &self.lock.policy,
+            on_ac,
+            crate::idle_actuators::detect_session_kind_from_env(),
+            false,
+        ))
+    }
+
+    pub fn idle_apply(
+        &mut self,
+        action: IdleAction2,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("idle_apply", confirmed, now)?;
+        self.lock.reload();
+        // Agent path is tighten-only, exactly like
+        // lock_policy_apply; no unlock/credential verb exists.
+        let out = self.idle.apply(action, &mut self.lock, false);
+        self.log(
+            now,
+            "idle_apply",
+            out.message.clone(),
+            out.is_applied(),
+            "idle lock timeout can only be tightened further by an agent; the user may weaken it in Settings",
+        );
+        Ok(out)
+    }
+
+    pub fn policy_audit_state(
+        &mut self,
+        verdict: Option<AuditVerdict>,
+        policy: Option<&str>,
+        actor: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<String>, String> {
+        self.read_gate("policy audit")?;
+        self.policy_audit.state_rows(verdict, policy, actor, limit)
+    }
+
+    pub fn policy_audit_apply(
+        &mut self,
+        action: PolicyAuditAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("policy_audit_apply", confirmed, now)?;
+        let out = self.policy_audit.apply(action);
+        self.log(
+            now,
+            "policy_audit_apply",
+            out.message.clone(),
+            out.is_applied(),
+            "pruned audit decisions cannot be restored",
+        );
+        Ok(out)
+    }
+
+    /// Shared op parsing for GUI/CLI/agent (one grammar).
+    pub fn parse_quick_action(
+        op: &str,
+        value: &str,
+        pct: u8,
+        index: usize,
+    ) -> Result<QuickAction, String> {
+        let tile =
+            || TileKind::from_id(value).ok_or_else(|| format!("unknown quick tile {value:?}"));
+        Ok(match op {
+            "show" => QuickAction::Show { kind: tile()? },
+            "hide" => QuickAction::Hide { kind: tile()? },
+            "move" => QuickAction::Move {
+                kind: tile()?,
+                to_index: index,
+            },
+            "reset" => QuickAction::ResetLayout,
+            "toggle" => QuickAction::Toggle { kind: tile()? },
+            "slider" => QuickAction::Slider {
+                kind: match value {
+                    "volume" => SliderKind::Volume,
+                    "brightness" => SliderKind::Brightness,
+                    other => return Err(format!("unknown quick slider {other:?}")),
+                },
+                pct,
+            },
+            other => return Err(format!("unknown quick action {other:?}")),
+        })
+    }
+
+    pub fn parse_switcher_action(
+        op: &str,
+        value: &str,
+        on: bool,
+        number: u64,
+    ) -> Result<SwitcherAction, String> {
+        Ok(match op {
+            "grouping" => SwitcherAction::SetGrouping {
+                grouping: SwitcherGrouping::from_id(value)
+                    .ok_or_else(|| format!("grouping must be flat or by-app, not {value:?}"))?,
+            },
+            "scope" => SwitcherAction::SetScope {
+                scope: SwitcherScope::from_id(value)
+                    .ok_or_else(|| format!("unknown switcher scope {value:?}"))?,
+            },
+            "order" => SwitcherAction::SetOrder {
+                order: SwitcherOrder::from_id(value)
+                    .ok_or_else(|| format!("unknown switcher order {value:?}"))?,
+            },
+            "include_minimized" => SwitcherAction::SetIncludeMinimized { on },
+            "wrap_around" => SwitcherAction::SetWrapAround { on },
+            "show_thumbnails" => SwitcherAction::SetShowThumbnails { on },
+            "quick_switch_ms" => SwitcherAction::SetQuickSwitchMs { ms: number },
+            "thumbnail_width" => SwitcherAction::SetThumbnailWidth {
+                px: u32::try_from(number).map_err(|_| "thumbnail width too large".to_string())?,
+            },
+            "reset" => SwitcherAction::ResetPrefs,
+            other => return Err(format!("unknown switcher action {other:?}")),
+        })
+    }
+
     pub fn parse_desktop_action(
         op: &str,
         value: &str,
@@ -3259,5 +3501,95 @@ mod tests {
             .snooze_notification(99, Some(SnoozePreset::OneHour), true, 100, 0)
             .unwrap();
         assert_eq!(out.status, crate::shell_surfaces::SurfaceStatus::Refused);
+    }
+
+    #[test]
+    fn quick_switcher_idle_audit_verbs_gate_and_persist() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-agent15-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Read-only: state reads work, writes refuse + audit.
+        let mut api = demo(AgentPermissions::default());
+        api.attach_surfaces(&dir, 1000);
+        assert!(api
+            .quick_state()
+            .unwrap()
+            .iter()
+            .any(|r| r.starts_with("visible:")));
+        assert!(api
+            .switcher_state()
+            .unwrap()
+            .iter()
+            .any(|r| r.starts_with("grouping:")));
+        assert!(api
+            .idle_state()
+            .unwrap()
+            .iter()
+            .any(|r| r.starts_with("lock_idle_secs:")));
+        assert!(api
+            .quick_apply(
+                AgentApi::parse_quick_action("show", "game-mode", 0, 0).unwrap(),
+                true,
+                1000,
+            )
+            .is_err());
+        let perms = AgentPermissions {
+            can_control: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = demo(perms);
+        api.attach_surfaces(&dir, 1000);
+        // Unconfirmed write refuses.
+        assert!(api
+            .switcher_apply(
+                AgentApi::parse_switcher_action("grouping", "by-app", false, 0).unwrap(),
+                false,
+                1001,
+            )
+            .is_err());
+        let out = api
+            .switcher_apply(
+                AgentApi::parse_switcher_action("grouping", "by-app", false, 0).unwrap(),
+                true,
+                1002,
+            )
+            .unwrap();
+        assert!(out.is_applied(), "{}", out.message);
+        // Idle tightening lands; weakening refuses; no unlock verb.
+        api.lock.policy.idle_timeout_secs = 900;
+        let out = api
+            .idle_apply(IdleAction2::SetLockIdle { secs: 300 }, true, 1003)
+            .unwrap();
+        assert!(out.is_applied(), "{}", out.message);
+        let out = api
+            .idle_apply(IdleAction2::SetLockIdle { secs: 0 }, true, 1004)
+            .unwrap();
+        assert_eq!(out.status, crate::shell_surfaces::SurfaceStatus::Refused);
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for verb in [
+            "quick_state",
+            "quick_apply",
+            "switcher_state",
+            "switcher_apply",
+            "idle_state",
+            "idle_apply",
+            "policy_audit_state",
+            "policy_audit_apply",
+        ] {
+            assert!(names.contains(&verb), "missing action {verb}");
+        }
+        assert!(
+            !names
+                .iter()
+                .any(|n| n.contains("unlock") || n.contains("credential")),
+            "no credential/unlock verb may exist"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

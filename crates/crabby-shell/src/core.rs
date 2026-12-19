@@ -1403,6 +1403,16 @@ pub const CHROME_KEYS: &[&str] = &[
     "no_layouts",
     "save_snapshot",
     "clear_snapshot",
+    "window_switcher",
+    "idle_timeouts",
+    "policy_audit",
+    "add_tile",
+    "remove_tile",
+    "reset",
+    "grouping",
+    "scope",
+    "order",
+    "refresh",
 ];
 
 const EN: &[(&str, &str)] = &[
@@ -1457,6 +1467,16 @@ const EN: &[(&str, &str)] = &[
     ("no_layouts", "No workspace layouts yet"),
     ("save_snapshot", "Save snapshot now"),
     ("clear_snapshot", "Clear snapshot"),
+    ("window_switcher", "Window switcher"),
+    ("idle_timeouts", "Idle timeouts"),
+    ("policy_audit", "Policy audit"),
+    ("add_tile", "Add tile"),
+    ("remove_tile", "Remove tile"),
+    ("reset", "Reset"),
+    ("grouping", "Grouping"),
+    ("scope", "Scope"),
+    ("order", "Order"),
+    ("refresh", "Refresh"),
 ];
 
 const FR: &[(&str, &str)] = &[
@@ -1520,6 +1540,16 @@ const FR: &[(&str, &str)] = &[
     ("no_layouts", "Aucune disposition pour le moment"),
     ("save_snapshot", "Enregistrer un instantané"),
     ("clear_snapshot", "Effacer l'instantané"),
+    ("window_switcher", "Sélecteur de fenêtres"),
+    ("idle_timeouts", "Délais d'inactivité"),
+    ("policy_audit", "Audit des politiques"),
+    ("add_tile", "Ajouter"),
+    ("remove_tile", "Retirer"),
+    ("reset", "Réinitialiser"),
+    ("grouping", "Regroupement"),
+    ("scope", "Portée"),
+    ("order", "Ordre"),
+    ("refresh", "Actualiser"),
 ];
 
 const ES: &[(&str, &str)] = &[
@@ -1583,6 +1613,16 @@ const ES: &[(&str, &str)] = &[
     ("no_layouts", "Aún no hay diseños"),
     ("save_snapshot", "Guardar instantánea"),
     ("clear_snapshot", "Borrar instantánea"),
+    ("window_switcher", "Selector de ventanas"),
+    ("idle_timeouts", "Tiempos de inactividad"),
+    ("policy_audit", "Auditoría de políticas"),
+    ("add_tile", "Añadir"),
+    ("remove_tile", "Quitar"),
+    ("reset", "Restablecer"),
+    ("grouping", "Agrupación"),
+    ("scope", "Alcance"),
+    ("order", "Orden"),
+    ("refresh", "Actualizar"),
 ];
 
 const DE: &[(&str, &str)] = &[
@@ -1643,6 +1683,16 @@ const DE: &[(&str, &str)] = &[
     ("no_layouts", "Noch keine Layouts"),
     ("save_snapshot", "Momentaufnahme speichern"),
     ("clear_snapshot", "Momentaufnahme löschen"),
+    ("window_switcher", "Fensterwechsler"),
+    ("idle_timeouts", "Leerlaufzeiten"),
+    ("policy_audit", "Richtlinienprüfung"),
+    ("add_tile", "Kachel hinzufügen"),
+    ("remove_tile", "Kachel entfernen"),
+    ("reset", "Zurücksetzen"),
+    ("grouping", "Gruppierung"),
+    ("scope", "Bereich"),
+    ("order", "Reihenfolge"),
+    ("refresh", "Aktualisieren"),
 ];
 
 const AR: &[(&str, &str)] = &[
@@ -1697,6 +1747,16 @@ const AR: &[(&str, &str)] = &[
     ("no_layouts", "لا تخطيطات بعد"),
     ("save_snapshot", "حفظ لقطة الآن"),
     ("clear_snapshot", "مسح اللقطة"),
+    ("window_switcher", "مبدّل النوافذ"),
+    ("idle_timeouts", "مهلات الخمول"),
+    ("policy_audit", "تدقيق السياسات"),
+    ("add_tile", "إضافة مربع"),
+    ("remove_tile", "إزالة مربع"),
+    ("reset", "إعادة تعيين"),
+    ("grouping", "التجميع"),
+    ("scope", "النطاق"),
+    ("order", "الترتيب"),
+    ("refresh", "تحديث"),
 ];
 
 // ---------- shell accessibility tree ----------

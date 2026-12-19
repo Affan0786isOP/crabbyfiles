@@ -82,7 +82,10 @@
 //!     lock state|set-idle|lock-on-sleep|require|preview|
 //!       media|widgets|dynamic ... |
 //!     windows state|focus|minimize|restore|close|urgent|
-//!       switch|move ...
+//!       switch|move ... |
+//!     quick state|show|hide|move|reset|toggle|slider ... |
+//!     switcher state|grouping|scope|order|... |
+//!     idle state|lock <secs> | audit state|prune <keep>
 //!
 //! Semantic agent CLI (same row ids as the UI; writes need
 //! Privacy > Agent access, consequential ones need --confirm):
@@ -197,10 +200,12 @@ use crabby_shell::settings_profiles::{self, ProfileStore};
 use crabby_shell::settings_registry;
 use crabby_shell::shell_surfaces::{
     desktop_grid, desktop_metas as shared_desktop_metas, DesktopAction, DesktopSurface,
-    DigestAction, LayoutAction, LayoutSurface, LockSurface, NotificationAction2,
-    NotificationSurface, ProgressAction, ProgressSurface, SessionAction, SessionSurface,
-    StartAction, StartSurface, StatusInputs, TaskbarPinAction, TaskbarSurface, ToastVerdict,
-    TraySurface, TraySurfaceAction, WindowAction, WindowSurface, DESKTOP_SUITE_ICONS,
+    DigestAction, IdleAction2, IdleSurface, LayoutAction, LayoutSurface, LockSurface,
+    NotificationAction2, NotificationSurface, PolicyAuditAction, PolicyAuditSurface,
+    ProgressAction, ProgressSurface, QuickAction, QuickSurface, SessionAction, SessionSurface,
+    StartAction, StartSurface, StatusInputs, SwitcherAction, SwitcherSurface, TaskbarPinAction,
+    TaskbarSurface, ToastVerdict, TraySurface, TraySurfaceAction, WindowAction, WindowSurface,
+    DESKTOP_SUITE_ICONS,
 };
 use crabby_shell::start_menu_model::{GridCell, RecentKind, StartLayout};
 use crabby_shell::switcher::{
@@ -535,6 +540,17 @@ struct Shell {
     /// shared surfaces; Settings search "layouts" / "session").
     layouts: LayoutSurface,
     session: SessionSurface,
+    /// Quick/switcher/idle/policy-audit shared surfaces
+    /// (shell-next15; Settings search "quick" / "switcher" /
+    /// "idle" / "audit"). quick_layout/switcher_prefs are draw
+    /// mirrors synced after every surface write.
+    quick: QuickSurface,
+    switcher_surface: SwitcherSurface,
+    idle: IdleSurface,
+    policy_audit: PolicyAuditSurface,
+    audit_denied_only: bool,
+    audit_lines: Vec<String>,
+    idle_lines: Vec<String>,
     /// Selected layout row in the Settings layouts card.
     layout_sel: usize,
     /// Layout rename text entry: (old name, draft).
@@ -763,6 +779,13 @@ impl Shell {
             taskbar,
             layouts: LayoutSurface::load(&data_dir()),
             session: SessionSurface::load(&data_dir()),
+            quick: QuickSurface::load(&data_dir()),
+            switcher_surface: SwitcherSurface::load(&data_dir()),
+            idle: IdleSurface::load(&data_dir()),
+            policy_audit: PolicyAuditSurface::load(),
+            audit_denied_only: false,
+            audit_lines: Vec::new(),
+            idle_lines: Vec::new(),
             layout_sel: 0,
             layout_rename: None,
             last_surface_poll: Instant::now(),
@@ -935,12 +958,14 @@ impl Shell {
         PanelContext::from_snapshot(&self.snapshot)
     }
     fn persist_quick_layout(&mut self, done: String) {
-        self.status = match self
-            .quick_layout
-            .save_to(&quick_model::tile_layout_path(&data_dir()))
-        {
-            Ok(()) => done,
-            Err(e) => format!("Could not save Quick Settings layout: {e}"),
+        // Mirror into the shared surface and persist through it
+        // (atomic 0600); GUI edit gestures mutate the mirror.
+        self.quick.layout = self.quick_layout.clone();
+        let leg = self.quick.persist_layout();
+        self.status = if leg.ok {
+            done
+        } else {
+            format!("Could not save Quick Settings layout: {}", leg.detail)
         };
         // Focus must never point past the edited tile list.
         let n = self.quick_layout.visible().len();
@@ -1422,12 +1447,23 @@ impl Shell {
     }
 
     fn persist_switcher_prefs(&mut self) {
-        if let Err(e) = self
-            .switcher_prefs
-            .save_to(&switcher::prefs_path(&data_dir()))
-        {
-            self.status = format!("Could not save switcher preferences: {e}");
+        // Through the shared surface (atomic 0600 store shared
+        // with CLI/agent); the strip mirror stays in sync.
+        self.switcher_surface.prefs = self.switcher_prefs;
+        let leg = self.switcher_surface.persist();
+        if !leg.ok {
+            self.status = format!("Could not save switcher preferences: {}", leg.detail);
         }
+    }
+    /// Window ids for one taskbar app (WM model), for the
+    /// close-window menu entries.
+    fn taskbar_window_ids(&self, exec: &str, name: &str) -> Vec<u64> {
+        self.workspaces
+            .windows()
+            .iter()
+            .filter(|w| w.app == exec || w.app == name)
+            .map(|w| w.id)
+            .collect()
     }
 
     /// Apply a named Settings profile through the batch
@@ -1550,6 +1586,15 @@ impl Shell {
                     self.category = Category::Personalization;
                     self.settings_query = "session".into();
                     self.settings_scroll = 0;
+                } else if let Some(term) = ["quick", "switcher", "idle", "audit"]
+                    .iter()
+                    .find(|term| link.contains(&format!("shell.{term}.open")))
+                {
+                    self.view = View::Control;
+                    self.category = Category::Personalization;
+                    self.settings_query = (*term).into();
+                    self.settings_scroll = 0;
+                    self.refresh_surface_caches();
                 } else if self.open_settings_link(&link) {
                     self.view = View::Control;
                 } else {
@@ -1817,7 +1862,8 @@ impl Shell {
                     let running = self.launched.iter().any(|n| n == &name);
                     let mut items = vec![MenuItem::new("open", format!("Open {name}"))];
                     let mut recent_idx = 0usize;
-                    for entry in self.taskbar.menu_entries(&exec) {
+                    let window_ids = self.taskbar_window_ids(&exec, &name);
+                    for entry in self.taskbar.menu_entries_with_windows(&exec, &window_ids) {
                         use crabby_shell::taskbar_pins::MenuEntry as PinEntry;
                         match entry {
                             PinEntry::JumpRecent(item) => {
@@ -1857,7 +1903,13 @@ impl Shell {
                             PinEntry::ClearRecent => {
                                 items.push(MenuItem::new("clear_recent", "Clear recent items"))
                             }
-                            PinEntry::CloseWindow(_) | PinEntry::CloseAllWindows(_) => {}
+                            PinEntry::CloseWindow(_) => {
+                                items.push(MenuItem::new("close_window", "Close window"))
+                            }
+                            PinEntry::CloseAllWindows(n) => items.push(MenuItem::new(
+                                "close_all_windows",
+                                format!("Close all {n} windows"),
+                            )),
                         }
                     }
                     items.push(MenuItem::separator());
@@ -2294,7 +2346,110 @@ impl Shell {
                 &known,
             );
         }
+        // Shell-next15 QA seed: quick tiles, switcher grouping,
+        // idle lock timeout, policy audit decisions, all
+        // through the shared surfaces (isolated dirs only).
+        {
+            let ctx = self.quick_context();
+            let mut settings = self.settings.clone();
+            let _ = self.quick.apply(
+                QuickAction::Show {
+                    kind: TileKind::GameMode,
+                },
+                &mut settings,
+                &ctx,
+                false,
+            );
+            let _ = self.quick.apply(
+                QuickAction::Show {
+                    kind: TileKind::HighContrast,
+                },
+                &mut settings,
+                &ctx,
+                false,
+            );
+            self.quick_layout = self.quick.layout.clone();
+            let _ = self.switcher_surface.apply(SwitcherAction::SetGrouping {
+                grouping: SwitcherGrouping::ByApp,
+            });
+            self.switcher_prefs = self.switcher_surface.prefs;
+            let _ = self
+                .idle
+                .apply(IdleAction2::SetLockIdle { secs: 900 }, &mut self.lock, true);
+            let roots = crabby_shell::settings_applet_backends::default_roots();
+            if self
+                .policy_audit
+                .entries()
+                .map(|e| e.is_empty())
+                .unwrap_or(false)
+            {
+                use crabby_shell::settings_applet_consumers::PolicyGate;
+                for (i, gate) in [
+                    PolicyGate::Allowed(None),
+                    PolicyGate::Denied,
+                    PolicyGate::Allowed(Some("on".into())),
+                    PolicyGate::Unconfigured,
+                ]
+                .iter()
+                .enumerate()
+                {
+                    let _ = crabby_shell::policy_audit::record_decision(
+                        &roots,
+                        unix_now() - 3600 + i as i64 * 60,
+                        "agent.access",
+                        gate,
+                        "session-services",
+                    );
+                }
+            }
+            // A window for the first pinned app so the taskbar
+            // close-window menu entry renders in QA shots.
+            if let Some((name, exec)) = self.config.pinned.first().cloned() {
+                let mut wm = self.workspaces.manager().wm().clone();
+                if !wm.windows.iter().any(|w| w.app == exec) {
+                    let ws = wm.workspaces[0].id;
+                    let mon = wm.monitors[0].id;
+                    wm.upsert_external_window(crabby_wm::ExternalWindow {
+                        id: 9004,
+                        title: name,
+                        app: exec,
+                        workspace: ws,
+                        monitor: mon,
+                        rect: Some(crabby_wm::model::Geo::new(60, 60, 900, 640)),
+                        sticky: false,
+                        urgent: false,
+                        minimized: false,
+                        maximized: false,
+                        fullscreen: false,
+                        always_on_top: false,
+                    });
+                    let _ = self.workspaces.commit_wm(wm);
+                }
+            }
+            self.refresh_surface_caches();
+        }
         self.status = "Shell surfaces demo seeded".into();
+    }
+    /// Refresh the file-backed card lines (idle deadlines /
+    /// policy audit) so draw never reads stores per frame.
+    fn refresh_surface_caches(&mut self) {
+        let on_ac = self.snapshot.ac_online.unwrap_or(true);
+        self.idle_lines = self.idle.state_rows(
+            &self.lock.policy,
+            on_ac,
+            crabby_shell::idle_actuators::detect_session_kind_from_env(),
+            false,
+        );
+        self.audit_lines = self
+            .policy_audit
+            .state_rows(
+                self.audit_denied_only
+                    .then_some(crabby_shell::policy_audit::AuditVerdict::Denied),
+                None,
+                None,
+                12,
+            )
+            .unwrap_or_else(|e| vec![format!("audit log unreadable: {e}")]);
     }
     /// Poll the cross-process seams on the existing tick:
     /// progress reports, snooze wake-ups, tray attention badge.
@@ -2310,6 +2465,12 @@ impl Shell {
         // Layouts/session may have been written by agent/CLI.
         self.layouts.reload();
         self.session.reload();
+        self.quick.reload();
+        self.quick_layout = self.quick.layout.clone();
+        self.switcher_surface.reload();
+        self.switcher_prefs = self.switcher_surface.prefs;
+        self.lock.reload();
+        self.refresh_surface_caches();
         // Journal may have been written by agent/CLI.
         self.settings_journal = crabby_shell::settings_change_history::SettingsJournal::load_from(
             &crabby_shell::settings_change_history::journal_path(&data_dir()),
@@ -9815,6 +9976,49 @@ fn shell_settings_rows(shell: &Shell) -> Vec<settings::Row> {
             danger: false,
         },
     });
+    // Quick/switcher/idle/audit cards (shell-next15).
+    for (id, label, desc) in [
+        (
+            "shell.quick.open",
+            shell.locale.t("quick_settings").to_string(),
+            format!(
+                "Quick Settings tiles: {} visible; search quick to edit tiles, sliders and health",
+                shell.quick.layout.visible().len()
+            ),
+        ),
+        (
+            "shell.switcher.open",
+            shell.locale.t("window_switcher").to_string(),
+            format!(
+                "Alt-Tab switcher: {} grouping, {} scope; search switcher to change prefs",
+                shell.switcher_surface.prefs.grouping.id(),
+                shell.switcher_surface.prefs.scope.id()
+            ),
+        ),
+        (
+            "shell.idle.open",
+            shell.locale.t("idle_timeouts").to_string(),
+            format!(
+                "Idle deadlines and actuator preview; lock after {}s; search idle to review",
+                shell.lock.policy.idle_timeout_secs
+            ),
+        ),
+        (
+            "shell.audit.open",
+            shell.locale.t("policy_audit").to_string(),
+            "Policy decisions recorded by session services; search audit to review or prune".into(),
+        ),
+    ] {
+        rows.push(settings::Row {
+            id: id.into(),
+            label,
+            desc,
+            kind: RowKind::Button {
+                label: "Open".into(),
+                danger: false,
+            },
+        });
+    }
     rows.push(settings::Row {
         id: "shell.clear_launch_history".into(),
         label: "Clear Recommended history".into(),
@@ -10445,6 +10649,298 @@ fn draw_session_card(
     );
 }
 
+/// Quick/switcher/idle/audit cards (shell-next15), opened by
+/// Settings search like layouts/session. Opaque in every theme
+/// (Glass included); rects shared by draw and click.
+fn surface_card_term(shell: &Shell) -> Option<&'static str> {
+    match shell.settings_query.trim().to_ascii_lowercase().as_str() {
+        "quick" | "quick settings" => Some("quick"),
+        "switcher" | "alt-tab" | "window switcher" => Some("switcher"),
+        "idle" | "idle timeouts" => Some("idle"),
+        "audit" | "policy audit" => Some("audit"),
+        _ => None,
+    }
+}
+fn surface_card_rect(lay: &SettingsLayout, panel: Rect) -> Rect {
+    Rect::new(
+        lay.detail_x,
+        lay.search.bottom() + 16.0,
+        (panel.right() - lay.detail_x - 24.0).max(320.0),
+        396.0,
+    )
+}
+fn surface_button_rects(card: Rect, n: usize) -> Vec<Rect> {
+    let w = (card.width() - 40.0 - (n.saturating_sub(1)) as f32 * 10.0) / n.max(1) as f32;
+    (0..n)
+        .map(|i| {
+            Rect::new(
+                card.x() + 20.0 + i as f32 * (w + 10.0),
+                card.bottom() - 58.0,
+                w,
+                38.0,
+            )
+        })
+        .collect()
+}
+
+/// Human labels for the shared-surface state rows shown on
+/// Settings cards (the wire rows stay machine-readable for
+/// agent/CLI; cards must not read like a debug dump).
+fn humanize_surface_row(row: &str) -> String {
+    let (key, rest) = row.split_once(':').unwrap_or((row, ""));
+    match key {
+        "header" => rest.to_string(),
+        "visible" => format!("Tiles shown: {}", rest.replace(',', ", ")),
+        "addable" => format!("Can add: {}", rest.replace(',', ", ")),
+        "tile" => {
+            let mut it = rest.splitn(3, ':');
+            let (id, state, detail) = (
+                it.next().unwrap_or(""),
+                it.next().unwrap_or(""),
+                it.next().unwrap_or(""),
+            );
+            let detail = detail.split(':').next().unwrap_or("");
+            let label = id.replace('-', " ");
+            let mut label = label.chars();
+            let label = match label.next() {
+                Some(c) => c.to_uppercase().collect::<String>() + label.as_str(),
+                None => String::new(),
+            };
+            if detail.is_empty() {
+                format!("{label}: {state}")
+            } else {
+                format!("{label}: {state} - {detail}")
+            }
+        }
+        "slider" => {
+            let mut it = rest.split(':');
+            let (id, pct) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
+            format!("{} slider: {pct}%", id.replace('-', " "))
+        }
+        "health" => format!("Settings health: {}", rest.trim()),
+        "scope" => format!("Scope: {}", rest.replace('-', " ")),
+        "grouping" => format!("Grouping: {}", rest.replace('-', " ")),
+        "order" => format!("Order: {rest}"),
+        "include_minimized" => format!(
+            "Include minimized: {}",
+            if rest == "true" { "yes" } else { "no" }
+        ),
+        "wrap_around" => format!("Wrap around: {}", if rest == "true" { "yes" } else { "no" }),
+        "show_thumbnails" => format!(
+            "Thumbnails: {}",
+            if rest == "true" {
+                "shown when available"
+            } else {
+                "off"
+            }
+        ),
+        "thumbnail_width_px" => format!("Thumbnail width: {rest} px"),
+        "quick_switch_ms" => format!("Quick switch: {rest} ms"),
+        "thumbnails" => {
+            "Thumbnails are labels only until a compositor capture channel exists".into()
+        }
+        "tiles" => format!("Windows in switcher now: {rest}"),
+        "tile_preview" => rest.replace(':', " - "),
+        "on_ac" => format!(
+            "Power: {}",
+            if rest == "true" {
+                "plugged in"
+            } else {
+                "on battery"
+            }
+        ),
+        "session_kind" => format!("Session: {rest}"),
+        "display_off_mins" => format!("Display off after: {rest} min"),
+        "sleep_mins" => format!("Sleep after: {rest} min"),
+        "hibernate_mins" => format!("Hibernate after: {rest} min (0 = never)"),
+        "lock_idle_secs" => {
+            if rest == "0" {
+                "Auto-lock: never".into()
+            } else {
+                format!(
+                    "Auto-lock after: {} min idle",
+                    rest.parse::<u64>().unwrap_or(0) / 60
+                )
+            }
+        }
+        "lock_on_sleep" => format!(
+            "Lock on sleep: {}",
+            if rest == "true" { "yes" } else { "no" }
+        ),
+        "deadline" => {
+            let (what, secs) = rest.rsplit_once(':').unwrap_or((rest, "0"));
+            format!(
+                "Next {} in {} min",
+                what.replace('-', " "),
+                secs.parse::<u64>().unwrap_or(0) / 60
+            )
+        }
+        "plan_preview" => format!("Would run: {rest}"),
+        "plan_refused" => format!("Not planned: {}", rest.split(':').nth(1).unwrap_or(rest)),
+        "execution" => "Preview only - the session services loop executes".into(),
+        "loop_state" => format!("Session services loop: {}", rest.replace('-', " ")),
+        "total" => format!("Decisions recorded: {rest}"),
+        "allowed" | "denied" | "unconfigured" => format!("{}: {rest}", key),
+        "policy" => format!("Policy {}", rest.replace(':', " - ")),
+        "entry" => rest.replace(':', " - "),
+        "shown" => format!("Showing newest {rest}"),
+        _ => row.replace('_', " "),
+    }
+}
+
+fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<String>) {
+    match term {
+        "quick" => {
+            let ctx = shell.quick_context();
+            let rows = shell.quick.state_rows(&shell.settings, &ctx);
+            let mut lines: Vec<String> = rows
+                .iter()
+                .filter(|r| {
+                    r.starts_with("header:")
+                        || r.starts_with("visible:")
+                        || r.starts_with("tile:")
+                        || r.starts_with("slider:")
+                        || r.starts_with("health:")
+                })
+                .take(9)
+                .map(|r| humanize_surface_row(r))
+                .collect();
+            if !lines.iter().any(|l| l.starts_with("Settings health:")) {
+                lines.push("Settings health: no contradictions found".into());
+            }
+            lines.push(
+                "Panel edits run host backends; agent/CLI writes are stored preferences (Partial)."
+                    .into(),
+            );
+            (
+                shell.locale.t("quick_settings").into(),
+                lines,
+                vec![
+                    shell.locale.t("add_tile").into(),
+                    shell.locale.t("remove_tile").into(),
+                    shell.locale.t("reset").into(),
+                    "Night light".into(),
+                ],
+            )
+        }
+        "switcher" => {
+            let mgr = shell.workspaces.manager();
+            let rows = shell.switcher_surface.state_rows(
+                mgr.windows(),
+                mgr.mru(),
+                mgr.current(),
+                mgr.focused(),
+            );
+            let lines: Vec<String> = rows
+                .into_iter()
+                .filter(|r| !r.starts_with("attached:"))
+                .take(10)
+                .map(|r| humanize_surface_row(&r))
+                .collect();
+            (
+                shell.locale.t("window_switcher").into(),
+                lines,
+                vec![
+                    shell.locale.t("grouping").into(),
+                    shell.locale.t("scope").into(),
+                    shell.locale.t("order").into(),
+                    shell.locale.t("reset").into(),
+                ],
+            )
+        }
+        "idle" => {
+            let lines: Vec<String> = if shell.idle_lines.is_empty() {
+                vec!["Idle state loads on the next surface poll.".into()]
+            } else {
+                shell
+                    .idle_lines
+                    .iter()
+                    .filter(|r| !r.starts_with("attached:"))
+                    .take(10)
+                    .map(|r| humanize_surface_row(r))
+                    .collect()
+            };
+            (
+                shell.locale.t("idle_timeouts").into(),
+                lines,
+                vec![
+                    "Lock 5 min".into(),
+                    "Lock 15 min".into(),
+                    "Lock never".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+        _ => {
+            let lines: Vec<String> = if shell.audit_lines.is_empty() {
+                vec!["Policy audit loads on the next surface poll.".into()]
+            } else {
+                shell
+                    .audit_lines
+                    .iter()
+                    .filter(|r| !r.starts_with("attached:"))
+                    .take(10)
+                    .map(|r| humanize_surface_row(r))
+                    .collect()
+            };
+            (
+                shell.locale.t("policy_audit").into(),
+                lines,
+                vec![
+                    if shell.audit_denied_only {
+                        "Show all".into()
+                    } else {
+                        "Denied only".into()
+                    },
+                    "Keep newest 100".into(),
+                    "Keep newest 10".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+    }
+}
+fn draw_surface_card(
+    shell: &Shell,
+    text: &Text,
+    p: &mut Painter,
+    lay: &SettingsLayout,
+    panel: Rect,
+    term: &str,
+) {
+    let pal = palette(&shell.theme);
+    let accent = accent_color(&shell.settings);
+    let (title, lines, buttons) = surface_card_content(shell, term);
+    let card = surface_card_rect(lay, panel);
+    p.shadow(
+        card,
+        14.0,
+        Point::new(0.0, 6.0),
+        16.0,
+        Color::BLACK.with_alpha(80),
+    );
+    // Opaque card in every theme, Glass included.
+    p.rounded_rect(card, 14.0, pal.card);
+    p.border(card, 14.0, 1.0, pal.border);
+    text.draw(p, &title, card.x() + 20.0, card.y() + 34.0, 17.0, pal.text);
+    for (i, line) in lines.iter().take(10).enumerate() {
+        text.draw(
+            p,
+            &text.fit(line, 12.5, card.width() - 40.0),
+            card.x() + 20.0,
+            card.y() + 66.0 + i as f32 * 24.0,
+            12.5,
+            if i == 0 { pal.text } else { pal.muted },
+        );
+    }
+    for (btn, label) in surface_button_rects(card, buttons.len())
+        .iter()
+        .zip(&buttons)
+    {
+        card_button(shell, text, p, *btn, label, true, accent);
+    }
+}
+
 fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel: Rect) {
     let pal = palette(&shell.theme);
     let s = &shell.settings;
@@ -10987,6 +11483,9 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
     if session_open(shell) {
         draw_session_card(shell, text, p, &lay, panel);
     }
+    if let Some(term) = surface_card_term(shell) {
+        draw_surface_card(shell, text, p, &lay, panel, term);
+    }
     let hint = if shell.status.is_empty() {
         "Type to search - scroll or PgUp/PgDn - Up/Down category - R resets - saved locally"
             .to_string()
@@ -11258,6 +11757,33 @@ fn execute_menu(shell: &mut Shell, id: &str, target: CtxTarget) {
             CtxTarget::Pinned(i) => {
                 if let Some((name, exec)) = shell.config.pinned.get(i).cloned() {
                     shell.launch(&name, &exec);
+                }
+            }
+            _ => {}
+        },
+        "close_window" | "close_all_windows" => match target {
+            CtxTarget::Pinned(i) => {
+                if let Some((name, exec)) = shell.config.pinned.get(i).cloned() {
+                    let ids = shell.taskbar_window_ids(&exec, &name);
+                    let targets: &[u64] = if id == "close_window" {
+                        &ids[..ids.len().min(1)]
+                    } else {
+                        &ids
+                    };
+                    if targets.is_empty() {
+                        shell.status = format!("{name} has no open windows");
+                    } else {
+                        let mut last = String::new();
+                        for wid in targets {
+                            // Model-only close, Partial without a
+                            // compositor channel (never faked).
+                            last = shell
+                                .workspaces
+                                .apply(WindowAction::Close { id: *wid }, false)
+                                .message;
+                        }
+                        shell.status = last;
+                    }
                 }
             }
             _ => {}
@@ -12469,6 +12995,152 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                     return;
                 }
             }
+
+            if let Some(term) = surface_card_term(shell) {
+                let card = surface_card_rect(&lay, r);
+                if card.contains(pt) {
+                    let (_, _, buttons) = surface_card_content(shell, term);
+                    for (i, btn) in surface_button_rects(card, buttons.len()).iter().enumerate() {
+                        if btn.contains(pt) {
+                            match (term, i) {
+                                ("quick", 0) => {
+                                    if let Some(kind) =
+                                        shell.quick.layout.addable().first().copied()
+                                    {
+                                        let ctx = shell.quick_context();
+                                        let mut settings = shell.settings.clone();
+                                        let out = shell.quick.apply(
+                                            QuickAction::Show { kind },
+                                            &mut settings,
+                                            &ctx,
+                                            false,
+                                        );
+                                        shell.quick_layout = shell.quick.layout.clone();
+                                        shell.status = out.message;
+                                    } else {
+                                        shell.status = "Every Quick Settings tile is shown".into();
+                                    }
+                                }
+                                ("quick", 1) => {
+                                    if let Some(kind) = shell.quick.layout.visible().last().copied()
+                                    {
+                                        let ctx = shell.quick_context();
+                                        let mut settings = shell.settings.clone();
+                                        let out = shell.quick.apply(
+                                            QuickAction::Hide { kind },
+                                            &mut settings,
+                                            &ctx,
+                                            false,
+                                        );
+                                        shell.quick_layout = shell.quick.layout.clone();
+                                        shell.status = out.message;
+                                    }
+                                }
+                                ("quick", 2) => {
+                                    let ctx = shell.quick_context();
+                                    let mut settings = shell.settings.clone();
+                                    let out = shell.quick.apply(
+                                        QuickAction::ResetLayout,
+                                        &mut settings,
+                                        &ctx,
+                                        false,
+                                    );
+                                    shell.quick_layout = shell.quick.layout.clone();
+                                    shell.status = out.message;
+                                }
+                                ("quick", _) => shell.quick_toggle(TileKind::NightLight),
+                                ("switcher", 0) => {
+                                    let grouping = match shell.switcher_surface.prefs.grouping {
+                                        SwitcherGrouping::Flat => SwitcherGrouping::ByApp,
+                                        SwitcherGrouping::ByApp => SwitcherGrouping::Flat,
+                                    };
+                                    let out = shell
+                                        .switcher_surface
+                                        .apply(SwitcherAction::SetGrouping { grouping });
+                                    shell.switcher_prefs = shell.switcher_surface.prefs;
+                                    shell.status = out.message;
+                                }
+                                ("switcher", 1) => {
+                                    let scope = match shell.switcher_surface.prefs.scope {
+                                        SwitcherScope::All => SwitcherScope::CurrentWorkspace,
+                                        SwitcherScope::CurrentWorkspace => SwitcherScope::App,
+                                        SwitcherScope::App => SwitcherScope::All,
+                                    };
+                                    let out = shell
+                                        .switcher_surface
+                                        .apply(SwitcherAction::SetScope { scope });
+                                    shell.switcher_prefs = shell.switcher_surface.prefs;
+                                    shell.status = out.message;
+                                }
+                                ("switcher", 2) => {
+                                    let order = match shell.switcher_surface.prefs.order {
+                                        crabby_shell::switcher::SwitcherOrder::Mru => {
+                                            crabby_shell::switcher::SwitcherOrder::Alphabetical
+                                        }
+                                        crabby_shell::switcher::SwitcherOrder::Alphabetical => {
+                                            crabby_shell::switcher::SwitcherOrder::Creation
+                                        }
+                                        crabby_shell::switcher::SwitcherOrder::Creation => {
+                                            crabby_shell::switcher::SwitcherOrder::Mru
+                                        }
+                                    };
+                                    let out = shell
+                                        .switcher_surface
+                                        .apply(SwitcherAction::SetOrder { order });
+                                    shell.switcher_prefs = shell.switcher_surface.prefs;
+                                    shell.status = out.message;
+                                }
+                                ("switcher", _) => {
+                                    let out =
+                                        shell.switcher_surface.apply(SwitcherAction::ResetPrefs);
+                                    shell.switcher_prefs = shell.switcher_surface.prefs;
+                                    shell.status = out.message;
+                                }
+                                ("idle", 0..=2) => {
+                                    let secs = [300, 900, 0][i];
+                                    // Confirmed user in Settings may
+                                    // weaken; agent path cannot.
+                                    let out = shell.idle.apply(
+                                        IdleAction2::SetLockIdle { secs },
+                                        &mut shell.lock,
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("idle", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Idle state refreshed".into();
+                                }
+                                ("audit", 0) => {
+                                    shell.audit_denied_only = !shell.audit_denied_only;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("audit", 1) => {
+                                    let out = shell
+                                        .policy_audit
+                                        .apply(PolicyAuditAction::Prune { keep: 100 });
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("audit", 2) => {
+                                    let out = shell
+                                        .policy_audit
+                                        .apply(PolicyAuditAction::Prune { keep: 10 });
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                _ => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Policy audit refreshed".into();
+                                }
+                            }
+                            return;
+                        }
+                    }
+                    return;
+                }
+            }
             let searching = !shell.settings_query.trim().is_empty();
             for (i, row) in rows.iter().skip(lay.first).take(lay.visible).enumerate() {
                 let rr = lay.rows[i];
@@ -12501,6 +13173,13 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                         } else if row.id == "shell.session.open" {
                             shell.settings_query = "session".into();
                             shell.settings_scroll = 0;
+                        } else if let Some(term) = ["quick", "switcher", "idle", "audit"]
+                            .iter()
+                            .find(|term| row.id == format!("shell.{term}.open"))
+                        {
+                            shell.settings_query = (*term).into();
+                            shell.settings_scroll = 0;
+                            shell.refresh_surface_caches();
                         } else if let Some(action) = row
                             .id
                             .strip_prefix("shell.shortcut.")
@@ -15102,7 +15781,14 @@ fn surfaces_cli(args: &[String]) -> i32 {
         layouts capture|restore|duplicate|delete <name> --confirm | \
         layouts rename <name> <new-name> --confirm | layouts hotkey <name> <chord|none> --confirm | \
         layouts clear-active --confirm | session state|preview | \
-        session capture|clear|restore --confirm | session minimized|focus <on|off> --confirm";
+        session capture|clear|restore --confirm | session minimized|focus <on|off> --confirm | \
+        quick state | quick show|hide|toggle <tile> --confirm | quick move <tile> <index> --confirm | \
+        quick reset --confirm | quick slider <volume|brightness> <pct> --confirm | \
+        switcher state | switcher grouping <flat|by-app> --confirm | switcher scope <all|workspace|app> --confirm | \
+        switcher order <mru|alphabetical|creation> --confirm | switcher minimized|wrap|thumbnails <on|off> --confirm | \
+        switcher quick-ms <ms> --confirm | switcher width <px> --confirm | switcher reset --confirm | \
+        idle state | idle lock <secs> --confirm | audit state [allowed|denied|unconfigured] | \
+        audit prune <keep> --confirm";
     let confirm = args.iter().any(|a| a == "--confirm");
     let args: Vec<&str> = args
         .iter()
@@ -15938,6 +16624,170 @@ fn surfaces_cli(args: &[String]) -> i32 {
                 }
             }
             outcome_code(&out)
+        }
+        ["quick", "state"] => {
+            let surface = QuickSurface::load(&dir);
+            let settings = Settings::load();
+            for row in surface.state_rows(&settings, &PanelContext::default()) {
+                println!("{row}");
+            }
+            0
+        }
+        ["quick", op, rest @ ..] => {
+            if let Some(code) = need_confirm("quick") {
+                return code;
+            }
+            let (value, pct, index) = match (*op, rest) {
+                ("show" | "hide" | "toggle", [tile]) => (*tile, 0u8, 0usize),
+                ("move", [tile, idx]) => match idx.parse::<usize>() {
+                    Ok(n) => (*tile, 0, n),
+                    Err(_) => {
+                        eprintln!("{USAGE}");
+                        return 2;
+                    }
+                },
+                ("reset", []) => ("", 0, 0),
+                ("slider", [kind, pct]) => match pct.parse::<u8>() {
+                    Ok(n) => (*kind, n, 0),
+                    Err(_) => {
+                        eprintln!("{USAGE}");
+                        return 2;
+                    }
+                },
+                _ => {
+                    eprintln!("{USAGE}");
+                    return 2;
+                }
+            };
+            let action =
+                match crabby_shell::agent::AgentApi::parse_quick_action(op, value, pct, index) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        eprintln!("surfaces quick: {e}");
+                        return 2;
+                    }
+                };
+            let mut surface = QuickSurface::load(&dir);
+            let mut settings = Settings::load();
+            // Stored preference only: host backend leg Partial,
+            // nothing spawns from the CLI either.
+            outcome_code(&surface.apply(action, &mut settings, &PanelContext::default(), true))
+        }
+        ["switcher", "state"] => {
+            let surface = SwitcherSurface::load(&dir);
+            let windows = WindowSurface::load(&dir);
+            let mgr = windows.manager();
+            for row in surface.state_rows(mgr.windows(), mgr.mru(), mgr.current(), mgr.focused()) {
+                println!("{row}");
+            }
+            0
+        }
+        ["switcher", op, rest @ ..] => {
+            if let Some(code) = need_confirm("switcher") {
+                return code;
+            }
+            let (op2, value, on, number) = match (*op, rest) {
+                ("grouping" | "scope" | "order", [v]) => (*op, *v, false, 0u64),
+                ("minimized", [v]) => ("include_minimized", "", *v == "on", 0),
+                ("wrap", [v]) => ("wrap_around", "", *v == "on", 0),
+                ("thumbnails", [v]) => ("show_thumbnails", "", *v == "on", 0),
+                ("quick-ms", [v]) => match v.parse::<u64>() {
+                    Ok(n) => ("quick_switch_ms", "", false, n),
+                    Err(_) => {
+                        eprintln!("{USAGE}");
+                        return 2;
+                    }
+                },
+                ("width", [v]) => match v.parse::<u64>() {
+                    Ok(n) => ("thumbnail_width", "", false, n),
+                    Err(_) => {
+                        eprintln!("{USAGE}");
+                        return 2;
+                    }
+                },
+                ("reset", []) => ("reset", "", false, 0),
+                _ => {
+                    eprintln!("{USAGE}");
+                    return 2;
+                }
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_switcher_action(
+                op2, value, on, number,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces switcher: {e}");
+                    return 2;
+                }
+            };
+            let mut surface = SwitcherSurface::load(&dir);
+            outcome_code(&surface.apply(action))
+        }
+        ["idle", "state"] => {
+            let idle = IdleSurface::load(&dir);
+            let lock = LockSurface::load(&dir);
+            let on_ac = settings::snapshot().ac_online.unwrap_or(true);
+            for row in idle.state_rows(
+                &lock.policy,
+                on_ac,
+                crabby_shell::idle_actuators::detect_session_kind_from_env(),
+                false,
+            ) {
+                println!("{row}");
+            }
+            0
+        }
+        ["idle", "lock", secs] => {
+            if let Some(code) = need_confirm("idle") {
+                return code;
+            }
+            let Ok(secs) = secs.parse::<i64>() else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let idle = IdleSurface::load(&dir);
+            let mut lock = LockSurface::load(&dir);
+            // Confirmed user CLI may weaken, like Settings;
+            // the agent verb is tighten-only.
+            outcome_code(&idle.apply(IdleAction2::SetLockIdle { secs }, &mut lock, true))
+        }
+        ["audit", "state"] | ["audit", "state", _] => {
+            let verdict = match args.as_slice() {
+                ["audit", "state", v] => {
+                    match crabby_shell::policy_audit::AuditVerdict::from_id(v) {
+                        Some(v) => Some(v),
+                        None => {
+                            eprintln!("{USAGE}");
+                            return 2;
+                        }
+                    }
+                }
+                _ => None,
+            };
+            let audit = PolicyAuditSurface::load();
+            match audit.state_rows(verdict, None, None, 50) {
+                Ok(rows) => {
+                    for row in rows {
+                        println!("{row}");
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("surfaces audit: {e}");
+                    1
+                }
+            }
+        }
+        ["audit", "prune", keep] => {
+            if let Some(code) = need_confirm("audit") {
+                return code;
+            }
+            let Ok(keep) = keep.parse::<usize>() else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let audit = PolicyAuditSurface::load();
+            outcome_code(&audit.apply(PolicyAuditAction::Prune { keep }))
         }
         _ => {
             eprintln!("{USAGE}");
