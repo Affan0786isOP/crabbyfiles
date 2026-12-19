@@ -47,7 +47,12 @@ import stat
 import sys
 import tempfile
 
-LINE_RE = re.compile(r"^([0-9a-f]{64})  ([^ \t]+)$")
+# Asset names are a closed charset: shell-glob characters
+# (* ? [ ]) in a listed name act as patterns in
+# verify-release.sh's duplicate/unlisted scans and can hide a
+# stray asset behind a wildcard entry.
+NAME_RE = re.compile(r"^[A-Za-z0-9._][A-Za-z0-9._+-]*$")
+LINE_RE = re.compile(r"^([0-9a-f]{64})  ([A-Za-z0-9._][A-Za-z0-9._+-]*)$")
 
 
 class _Once(argparse.Action):
@@ -216,6 +221,11 @@ def collect(inputs, directory, out_path):
         if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in name):
             raise ValueError(f"asset name {name!r} contains "
                              "control characters")
+        if not NAME_RE.match(name):
+            raise ValueError(
+                f"asset name {name!r} is outside the release "
+                f"charset [A-Za-z0-9._+-] (glob/option-shaped "
+                f"names can hide assets from verifiers)")
         if name.casefold() in folded:
             raise ValueError(
                 f"duplicate asset name {name!r} "

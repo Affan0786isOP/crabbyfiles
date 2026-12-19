@@ -30,6 +30,8 @@ impl Prefs {
         if text.len() > 64 * 1024 {
             return p;
         }
+        // A BOM (Windows-edited prefs) must not eat the first key.
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
@@ -289,6 +291,10 @@ mod tests {
         assert_eq!(q.theme, ThemeChoice::Dark);
         assert_eq!(q.section, Section::Points);
         assert_eq!(q.locale, Locale::De);
+        assert_eq!(
+            Prefs::parse("\u{feff}theme=dark\n").theme,
+            ThemeChoice::Dark
+        );
     }
 
     #[test]

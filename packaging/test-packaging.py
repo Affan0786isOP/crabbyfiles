@@ -1004,6 +1004,32 @@ def test_linux(rows, tmp):
     proc = run(cat_install + ["--list-apps"], env=env2, timeout=10)
     check(proc.returncode != 0 and "catalog" in proc.stderr,
           "linux: oversized catalog refused whole")
+    # Hostile catalog rows: id/binary become prefix path
+    # components on install and uninstall rm, so traversal,
+    # duplicates and unknown groups refuse at load.
+    header = ("id\tbinary\tdisplay\tgroup\tcategories\tcomment\t"
+              "nodisplay\tgeneric\tmimetype\tkeywords\texecargs\t"
+              "package\tterminal\n")
+    row = ("{id}\t{binary}\tX\t{group}\tUtility;\tc\tfalse\tG\t\t"
+           "k\t\tpkg\tfalse\n")
+    for label, text in (
+            ("traversal binary",
+             header + row.format(id="evil", binary="../../evil",
+                                 group="apps")),
+            ("traversal id",
+             header + row.format(id="../evil", binary="crabby-evil",
+                                 group="apps")),
+            ("duplicate id",
+             header + row.format(id="dup", binary="crabby-a",
+                                 group="apps")
+             + row.format(id="dup", binary="crabby-b", group="apps")),
+            ("unknown group",
+             header + row.format(id="odd", binary="crabby-odd",
+                                 group="root"))):
+        (cat_fix / "packaging/suite-apps.tsv").write_text(text)
+        proc = run(cat_install + ["--list-apps"], env=env2, timeout=10)
+        check(proc.returncode != 0 and "catalog" in proc.stderr,
+              f"linux: hostile catalog ({label}) refused")
 
     for label, plant in (("fifo", None), ("oversized", b"x" * 65537)):
         man_prefix = tmp / f"manifest-{label}-prefix"
@@ -1036,6 +1062,14 @@ def test_linux(rows, tmp):
           and (space_prefix / "bin/crabby-widgets").exists(),
           "linux: oversized manifest refuses selective "
           "uninstall before removal")
+    # Unknown ids in a hand-edited manifest are dropped on
+    # prune, not carried forever as phantom installs.
+    space_manifest.write_text("files\nwidgets\nnot-a-real-app\n")
+    proc = run(install + ["--uninstall", "--apps=widgets"],
+               env=space_env, timeout=10)
+    check(proc.returncode == 0
+          and set(space_manifest.read_text().split()) == {"files"},
+          "linux: selective uninstall drops unknown manifest ids")
 
 
 def test_macos(rows, tmp):

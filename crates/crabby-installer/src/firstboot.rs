@@ -17,10 +17,12 @@
 //! atomic, symlinked targets refused) and only then writes the
 //! done marker. A failure returns the error and writes no
 //! marker, so the wizard stays open and the next login retries
-//! instead of silently discarding the choices. System locale/
-//! keymap and default-app (mimeapps) application are still not
-//! wired; the settings file records those choices and the plan
-//! text says so.
+//! instead of silently discarding the choices. The Browser/Mail
+//! default choices are applied to `mimeapps.list` under the
+//! config home (merged, atomically, same symlink refusals).
+//! System locale/keymap application is still not wired (it
+//! needs the privileged helper); the settings file records
+//! those choices and the plan text says so.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -300,12 +302,20 @@ impl FirstBootState {
             ),
             "keep CrabbyFiles/Text Editor/Image Viewer/PDF suite defaults".into(),
         ];
-        if !self.browser_default {
-            plan.push("remove Crabby Browser as http/https default".into());
-        }
-        if !self.mail_default {
-            plan.push("remove Crabby Mail as mailto default".into());
-        }
+        plan.push(if self.browser_default {
+            "make Crabby Browser the text/html + http/https default in mimeapps.list".into()
+        } else {
+            "remove Crabby Browser as text/html + http/https default in mimeapps.list \
+             (other handlers keep their order; no replacement is invented)"
+                .into()
+        });
+        plan.push(if self.mail_default {
+            "make Crabby Mail the mailto default in mimeapps.list".into()
+        } else {
+            "remove Crabby Mail as mailto default in mimeapps.list \
+             (other handlers keep their order; no replacement is invented)"
+                .into()
+        });
         plan.push(format!(
             "privacy: telemetry off (locked), recent files {}, clipboard history {}, agent access {}",
             on_off(self.recent_files),
@@ -339,6 +349,122 @@ pub struct FirstBootApplyReport {
     /// True when an existing settings file was merged into
     /// rather than created fresh.
     pub merged_existing: bool,
+    /// `mimeapps.list` under the config home, when this apply
+    /// wrote it. `None` only when both defaults are off and no
+    /// file existed to remove the Crabby handlers from.
+    pub mimeapps_path: Option<PathBuf>,
+}
+
+/// Default-handler file relative to the config home.
+pub const MIMEAPPS_FILE: &str = "mimeapps.list";
+const BROWSER_DESKTOP: &str = "crabby-browser.desktop";
+const MAIL_DESKTOP: &str = "crabby-mail.desktop";
+/// `(mime type, desktop id, wanted)` rows apply manages in
+/// `[Default Applications]`, matching the shipped skel
+/// `mimeapps.list`. Nothing else in that file is touched.
+fn managed_defaults(state: &FirstBootState) -> [(&'static str, &'static str, bool); 4] {
+    [
+        ("text/html", BROWSER_DESKTOP, state.browser_default),
+        ("x-scheme-handler/http", BROWSER_DESKTOP, state.browser_default),
+        ("x-scheme-handler/https", BROWSER_DESKTOP, state.browser_default),
+        ("x-scheme-handler/mailto", MAIL_DESKTOP, state.mail_default),
+    ]
+}
+
+/// Merge the Browser/Mail choices into `mimeapps.list` text.
+/// Only `[Default Applications]` is managed: a wanted handler
+/// becomes the first entry for its type (existing handlers stay
+/// as fallbacks, in order, deduplicated); an unwanted Crabby
+/// handler is removed from the list (the line goes away only
+/// when nothing remains — no replacement is invented). Later
+/// duplicates of a managed key in the section are dropped,
+/// other sections (`[Added Associations]` included), keys and
+/// comments are kept verbatim.
+pub fn merge_mimeapps(existing: &str, state: &FirstBootState) -> String {
+    let bom = existing.starts_with('\u{feff}');
+    let existing = existing.strip_prefix('\u{feff}').unwrap_or(existing);
+    let mut lines: Vec<String> = existing.lines().map(str::to_string).collect();
+    for (mime, desktop, wanted) in managed_defaults(state) {
+        let mut current: Option<String> = None;
+        let mut done = false;
+        let mut i = 0;
+        while i < lines.len() {
+            if let Some(sec) = section_of(&lines[i]) {
+                current = Some(sec);
+            } else if current.as_deref() == Some("Default Applications") {
+                if let Some((key, value)) = lines[i].split_once('=') {
+                    if key.trim() == mime {
+                        if done {
+                            lines.remove(i);
+                            continue;
+                        }
+                        done = true;
+                        let mut handlers: Vec<&str> = value
+                            .split(';')
+                            .map(str::trim)
+                            .filter(|h| !h.is_empty() && *h != desktop)
+                            .collect();
+                        let mut seen: Vec<&str> = Vec::new();
+                        handlers.retain(|h| {
+                            if seen.contains(h) {
+                                false
+                            } else {
+                                seen.push(h);
+                                true
+                            }
+                        });
+                        if wanted {
+                            handlers.insert(0, desktop);
+                        }
+                        if handlers.is_empty() {
+                            lines.remove(i);
+                            continue;
+                        }
+                        lines[i] = format!("{mime}={};", handlers.join(";"));
+                    }
+                }
+            }
+            i += 1;
+        }
+        if done || !wanted {
+            continue;
+        }
+        // Wanted but absent: insert at the end of the section,
+        // or append the section.
+        let rendered = format!("{mime}={desktop};");
+        match lines
+            .iter()
+            .position(|l| section_of(l).as_deref() == Some("Default Applications"))
+        {
+            Some(h) => {
+                let mut end = h + 1;
+                while end < lines.len() && section_of(&lines[end]).is_none() {
+                    end += 1;
+                }
+                let mut insert_at = end;
+                while insert_at > h + 1 && lines[insert_at - 1].trim().is_empty() {
+                    insert_at -= 1;
+                }
+                lines.insert(insert_at, rendered);
+            }
+            None => {
+                if lines.last().is_some_and(|l| !l.trim().is_empty()) {
+                    lines.push(String::new());
+                }
+                lines.push("[Default Applications]".into());
+                lines.push(rendered);
+            }
+        }
+    }
+    let mut out = String::new();
+    if bom {
+        out.push('\u{feff}');
+    }
+    out.push_str(&lines.join("\n"));
+    if !lines.is_empty() {
+        out.push('\n');
+    }
+    out
 }
 
 /// Resolve the config home the way the hook does:
@@ -401,12 +527,24 @@ fn managed_entries(state: &FirstBootState) -> Vec<(&'static str, &'static str, S
 }
 
 fn section_of(line: &str) -> Option<String> {
-    let t = line.trim();
-    if t.starts_with('[') && t.ends_with(']') && !t.starts_with("[[") {
-        Some(t[1..t.len() - 1].trim().to_string())
-    } else {
-        None
+    // A BOM (Windows-edited file) or a trailing comment
+    // (`[locale] # mine`, valid TOML / desktop-file style)
+    // must not hide the header: missing it would append a
+    // duplicate section, which is invalid TOML.
+    let t = line.trim().trim_start_matches('\u{feff}').trim_start();
+    if !t.starts_with('[') || t.starts_with("[[") {
+        return None;
     }
+    let close = t.find(']')?;
+    let rest = t[close + 1..].trim();
+    if !rest.is_empty() && !rest.starts_with('#') {
+        return None;
+    }
+    let name = t[1..close].trim();
+    if name.is_empty() || name.contains('[') {
+        return None;
+    }
+    Some(name.to_string())
 }
 
 fn key_of(line: &str) -> Option<String> {
@@ -415,7 +553,8 @@ fn key_of(line: &str) -> Option<String> {
         return None;
     }
     let (key, _) = t.split_once('=')?;
-    let key = key.trim();
+    // Quoted TOML keys (`"theme" = ...`) are the same key.
+    let key = key.trim().trim_matches(|c| c == '"' || c == '\'');
     if !key.is_empty()
         && key
             .bytes()
@@ -441,6 +580,8 @@ pub fn merge_settings_toml(existing: &str, state: &FirstBootState) -> String {
     if existing.trim().is_empty() {
         return state.settings_toml();
     }
+    let bom = existing.starts_with('\u{feff}');
+    let existing = existing.strip_prefix('\u{feff}').unwrap_or(existing);
     let mut lines: Vec<String> = existing.lines().map(|l| l.to_string()).collect();
     for (section, key, value) in managed_entries(state) {
         let rendered = format!("{key} = {value}");
@@ -492,7 +633,11 @@ pub fn merge_settings_toml(existing: &str, state: &FirstBootState) -> String {
             }
         }
     }
-    let mut out = lines.join("\n");
+    let mut out = String::new();
+    if bom {
+        out.push('\u{feff}');
+    }
+    out.push_str(&lines.join("\n"));
     out.push('\n');
     out
 }
@@ -563,12 +708,28 @@ fn write_atomic(path: &Path, text: &str, mode: u32) -> Result<(), String> {
     Ok(())
 }
 
-/// Read an existing settings file for merging: regular file
+/// Read an existing settings/mimeapps file for merging: regular file
 /// only, opened `O_NOFOLLOW|O_NONBLOCK` so a planted symlink or
 /// fifo refuses instead of being followed/blocked on, capped
 /// at 1 MiB (anything larger is not a settings file this suite
 /// wrote, and it is left untouched rather than clobbered).
-fn read_existing_settings(path: &Path) -> Result<Option<String>, String> {
+fn existing_mode(path: &Path) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match std::fs::symlink_metadata(path) {
+            Ok(m) => m.mode() & 0o777,
+            Err(_) => 0o644,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        0o644
+    }
+}
+
+fn read_existing_text(path: &Path) -> Result<Option<String>, String> {
     if symlink_or_wrong_kind(path, false) {
         return Err(format!(
             "{} is a symlink or not a regular file; refusing to write through it",
@@ -618,9 +779,9 @@ fn read_existing_settings(path: &Path) -> Result<Option<String>, String> {
 
 impl FirstBootState {
     /// Apply the wizard choices under `config_home`: merge into
-    /// `crabby/settings.toml` (creating `crabby/` if needed),
-    /// then — only after the settings write succeeds — write
-    /// the done marker. Any failure returns the error with no
+    /// `crabby/settings.toml` (creating `crabby/` if needed) and
+    /// `mimeapps.list`, then — only after both writes succeed —
+    /// write the done marker. Any failure returns the error with no
     /// marker written, so finishing can be retried and the
     /// wizard does not silently discard the choices. Re-applying
     /// is idempotent (the merge replaces the same keys).
@@ -649,26 +810,43 @@ impl FirstBootState {
             ));
         }
         let settings_path = config_home.join(SETTINGS_FILE);
-        let existing = read_existing_settings(&settings_path)?;
+        let existing = read_existing_text(&settings_path)?;
         let merged_existing = existing.is_some();
         let text = match &existing {
             Some(text) => merge_settings_toml(text, self),
             None => self.settings_toml(),
         };
+        // Read/validate mimeapps.list before writing anything:
+        // a symlinked or oversized one must fail the apply with
+        // settings untouched and no marker, not half-apply.
+        let mimeapps_path = config_home.join(MIMEAPPS_FILE);
+        let mimeapps_existing = read_existing_text(&mimeapps_path)?;
+        let mimeapps_text = match &mimeapps_existing {
+            Some(text) => Some(merge_mimeapps(text, self)),
+            // No file: create one only to record a wanted
+            // default. Both off needs no file at all.
+            None if self.browser_default || self.mail_default => {
+                Some(merge_mimeapps("", self))
+            }
+            None => None,
+        };
         // Preserve an existing file's permissions (masked to
         // plain rwx bits: no setuid/sticky carry-over); a fresh
-        // settings file is 0644.
-        #[cfg(unix)]
-        let mode = match std::fs::symlink_metadata(&settings_path) {
-            Ok(m) => {
-                use std::os::unix::fs::MetadataExt;
-                m.mode() & 0o777
+        // file is 0644.
+        write_atomic(&settings_path, &text, existing_mode(&settings_path))?;
+        let mimeapps_written = match &mimeapps_text {
+            Some(text) => {
+                write_atomic(&mimeapps_path, text, existing_mode(&mimeapps_path))
+                    .map_err(|e| {
+                        format!(
+                            "settings written to {}, but mimeapps.list failed: {e}",
+                            settings_path.display()
+                        )
+                    })?;
+                Some(mimeapps_path)
             }
-            Err(_) => 0o644,
+            None => None,
         };
-        #[cfg(not(unix))]
-        let mode = 0o644;
-        write_atomic(&settings_path, &text, mode)?;
         // Marker last, only after settings are durably in place.
         let marker_path = config_home.join(DONE_MARKER);
         if symlink_or_wrong_kind(&marker_path, false) {
@@ -689,6 +867,7 @@ impl FirstBootState {
             settings_path,
             marker_path,
             merged_existing,
+            mimeapps_path: mimeapps_written,
         })
     }
 }
@@ -945,6 +1124,93 @@ mod tests {
         assert!(FirstBootState::default()
             .apply(Path::new("relative/config"))
             .is_err());
+    }
+
+    #[test]
+    fn mimeapps_merge_sets_removes_and_preserves() {
+        let both_on = FirstBootState::default();
+        let text = merge_mimeapps(
+            "# mine\n[Default Applications]\ntext/html=firefox.desktop;\nx-scheme-handler/http=crabby-browser.desktop;firefox.desktop;crabby-browser.desktop;\ninode/directory=crabbyfiles.desktop\n\n[Added Associations]\ntext/html=firefox.desktop;\n",
+            &both_on,
+        );
+        // Wanted handler first, fallbacks kept once, other keys
+        // and sections verbatim.
+        assert!(text.contains("text/html=crabby-browser.desktop;firefox.desktop;"), "{text}");
+        assert_eq!(text.matches("x-scheme-handler/http=").count(), 1, "{text}");
+        assert!(text.contains("x-scheme-handler/https=crabby-browser.desktop;"), "{text}");
+        assert!(text.contains("x-scheme-handler/mailto=crabby-mail.desktop;"), "{text}");
+        assert!(text.contains("inode/directory=crabbyfiles.desktop"), "{text}");
+        assert!(text.contains("[Added Associations]\ntext/html=firefox.desktop;"), "{text}");
+        // Idempotent.
+        assert_eq!(merge_mimeapps(&text, &both_on), text);
+        // Both off: Crabby handlers removed, others keep order,
+        // a line with nothing left disappears, no invention.
+        let both_off = FirstBootState {
+            browser_default: false,
+            mail_default: false,
+            ..Default::default()
+        };
+        let text = merge_mimeapps(&text, &both_off);
+        assert!(text.contains("text/html=firefox.desktop;"), "{text}");
+        assert!(!text.contains("x-scheme-handler/https="), "{text}");
+        assert!(!text.contains("x-scheme-handler/mailto="), "{text}");
+        assert!(!text.contains("crabby-browser.desktop"), "{text}");
+        assert!(!text.contains("crabby-mail.desktop"), "{text}");
+        // Fresh file, both on / both off.
+        let fresh = merge_mimeapps("", &both_on);
+        assert!(fresh.starts_with("[Default Applications]\n"), "{fresh}");
+        assert_eq!(merge_mimeapps("", &both_off), "");
+    }
+
+    #[test]
+    fn apply_writes_mimeapps_before_marker_and_refuses_link() {
+        let config = temp_config("mimeapps");
+        // Both off + no file: no mimeapps.list is created.
+        let off = FirstBootState {
+            browser_default: false,
+            mail_default: false,
+            ..Default::default()
+        };
+        let report = off.apply(&config).unwrap();
+        assert_eq!(report.mimeapps_path, None);
+        assert!(!config.join(MIMEAPPS_FILE).exists());
+        // Default (both on): created with the shipped handlers.
+        let report = FirstBootState::default().apply(&config).unwrap();
+        let mime = std::fs::read_to_string(report.mimeapps_path.unwrap()).unwrap();
+        assert!(mime.contains("x-scheme-handler/https=crabby-browser.desktop;"), "{mime}");
+        assert!(mime.contains("x-scheme-handler/mailto=crabby-mail.desktop;"), "{mime}");
+        let _ = std::fs::remove_dir_all(&config);
+        #[cfg(unix)]
+        {
+            // Symlinked mimeapps.list: refused before settings
+            // or marker are written, victim untouched.
+            let config = temp_config("mimeapps-link");
+            let victim = temp_config("mimeapps-victim");
+            std::fs::write(victim.join("keep.txt"), "keep").unwrap();
+            std::os::unix::fs::symlink(victim.join("keep.txt"), config.join(MIMEAPPS_FILE))
+                .unwrap();
+            assert!(FirstBootState::default().apply(&config).is_err());
+            assert_eq!(
+                std::fs::read_to_string(victim.join("keep.txt")).unwrap(),
+                "keep"
+            );
+            assert!(!config.join(SETTINGS_FILE).exists(), "nothing half-applied");
+            assert!(!config.join(DONE_MARKER).exists(), "no marker on failure");
+            let _ = std::fs::remove_dir_all(&config);
+            let _ = std::fs::remove_dir_all(&victim);
+        }
+    }
+
+    #[test]
+    fn merge_settings_bom_and_commented_headers_do_not_duplicate_sections() {
+        let existing = "\u{feff}[locale] # mine\n\"language\" = \"fr_FR.UTF-8\"\n\n[appearance] # look\ntheme = \"dark\"\n";
+        let text = merge_settings_toml(existing, &FirstBootState::default());
+        assert!(text.starts_with('\u{feff}'), "{text:?}");
+        assert_eq!(text.matches("[locale]").count(), 1, "{text}");
+        assert_eq!(text.matches("[appearance]").count(), 1, "{text}");
+        assert_eq!(text.matches("language =").count(), 1, "{text}");
+        assert!(text.contains("language = \"en_US.UTF-8\""), "{text}");
+        assert!(text.contains("theme = \"light\""), "{text}");
     }
 
     #[test]
