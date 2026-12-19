@@ -36,6 +36,17 @@ use crate::model::{
 };
 use crate::wizard_run::InstallStepView;
 
+/// MiB-precision partition size, mirroring the rendered rows:
+/// sub-GiB partitions (512 MiB ESP, 2 MiB bios_grub) must not
+/// be announced as "0 GiB".
+fn format_size_mib(size_mib: u64) -> String {
+    if size_mib >= 1024 && size_mib % 1024 == 0 {
+        format!("{} GiB", size_mib / 1024)
+    } else {
+        format!("{size_mib} MiB")
+    }
+}
+
 /// Accessibility role of one wizard node. The string form is
 /// what the CLI dump prints and what a platform bridge maps
 /// to AT-SPI / UIA / NSAccessibility roles.
@@ -477,7 +488,14 @@ pub fn step_a11y(state: &InstallerState, step: Step) -> StepA11y {
                     let parts = disk
                         .partitions
                         .iter()
-                        .map(|p| format!("{} {} GiB {}", p.name, p.size_gib, p.fs))
+                        .map(|p| {
+                            format!(
+                                "{} {} {}",
+                                p.name,
+                                format_size_mib(p.effective_size_mib()),
+                                p.fs
+                            )
+                        })
                         .collect::<Vec<_>>()
                         .join("; ");
                     node = node.desc(format!("existing partitions: {parts}"));
@@ -521,12 +539,24 @@ pub fn step_a11y(state: &InstallerState, step: Step) -> StepA11y {
                     );
                 }
                 PartitionMode::Manual => {
-                    for (kind, chosen) in [("root", state.manual_root), ("esp", state.manual_esp)] {
-                        let label = if kind == "root" {
-                            "Partition for / (root)"
-                        } else {
-                            "EFI system partition"
-                        };
+                    // Same selection surface as the rendered
+                    // rows: root, ESP (UEFI) or bios_grub
+                    // (BIOS), optional /home and swap.
+                    let boot = if state.requirements.uefi {
+                        ("esp", state.manual_esp, "EFI system partition")
+                    } else {
+                        (
+                            "bios-grub",
+                            state.manual_bios_grub,
+                            "BIOS boot partition (bios_grub, EF02)",
+                        )
+                    };
+                    for (kind, chosen, label) in [
+                        ("root", state.manual_root, "Partition for / (root)"),
+                        boot,
+                        ("home", state.manual_home, "Partition for /home (optional)"),
+                        ("swap", state.manual_swap, "Swap partition (optional)"),
+                    ] {
                         nodes.push(Node::new(
                             format!("partitions:manual-{kind}"),
                             Role::ListBox,
@@ -541,12 +571,44 @@ pub fn step_a11y(state: &InstallerState, step: Step) -> StepA11y {
                                             selected: chosen == Some(i),
                                             disabled: false,
                                         },
-                                        format!("{} {} GiB {}", p.name, p.size_gib, p.fs),
+                                        format!(
+                                            "{} {} {}",
+                                            p.name,
+                                            format_size_mib(p.effective_size_mib()),
+                                            p.fs
+                                        ),
                                     )
                                     .focusable(),
                                 );
                             }
                         }
+                    }
+                    nodes.push(
+                        Node::new(
+                            "partitions:manual-home-format",
+                            Role::Checkbox {
+                                checked: state.manual_home_format,
+                            },
+                            "Format /home partition",
+                        )
+                        .desc("unchecked keeps the existing home filesystem and files")
+                        .focusable(),
+                    );
+                    for (kind, chosen) in [("home", state.manual_home), ("swap", state.manual_swap)]
+                    {
+                        let mut node = Node::new(
+                            format!("partitions:manual-clear-{kind}"),
+                            Role::Button {
+                                enabled: chosen.is_some(),
+                            },
+                            format!("Clear {kind} selection"),
+                        );
+                        if chosen.is_some() {
+                            node = node.focusable();
+                        } else {
+                            node = node.desc("no partition selected");
+                        }
+                        nodes.push(node);
                     }
                 }
                 PartitionMode::EraseDisk => {}
@@ -599,9 +661,9 @@ pub fn step_a11y(state: &InstallerState, step: Step) -> StepA11y {
                 .iter()
                 .map(|p| {
                     format!(
-                        "{} {} GiB {}{}",
+                        "{} {} {}{}",
                         p.mount,
-                        p.size_gib,
+                        format_size_mib(p.effective_size_mib()),
                         p.fs,
                         if p.format { ", will be formatted" } else { "" }
                     )
@@ -890,6 +952,33 @@ mod tests {
         s.step = step;
         s.erase_acknowledged = true;
         s
+    }
+
+    #[test]
+    fn manual_partitions_a11y_covers_home_swap_bios_grub_and_mib_sizes() {
+        let mut s = InstallerState::demo();
+        s.mode = PartitionMode::Manual;
+        s.requirements.uefi = false;
+        s.manual_home = Some(1);
+        let nodes = step_a11y(&s, Step::Partitions).nodes;
+        let ids: Vec<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
+        for want in [
+            "partitions:manual-root",
+            "partitions:manual-bios-grub",
+            "partitions:manual-home",
+            "partitions:manual-swap",
+            "partitions:manual-home-format",
+            "partitions:manual-clear-home",
+            "partitions:manual-clear-swap",
+        ] {
+            assert!(ids.contains(&want), "missing {want} in {ids:?}");
+        }
+        assert!(!ids.contains(&"partitions:manual-esp"));
+        // Sub-GiB partitions are announced in MiB, never 0 GiB.
+        assert!(
+            nodes.iter().all(|n| !n.label.contains(" 0 GiB")),
+            "0 GiB leaked into a11y labels"
+        );
     }
 
     #[test]

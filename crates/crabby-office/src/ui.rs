@@ -616,7 +616,7 @@ impl OfficeApp {
 
     /// Ctrl+F / Find button: in-window Find prompt (Writer).
     pub fn begin_find(&mut self) {
-        if self.mode != AppMode::Writer {
+        if self.mode == AppMode::Sheets {
             self.status = self.locale.t("find.writer.only").into();
             return;
         }
@@ -633,6 +633,23 @@ impl OfficeApp {
         };
         if needle.trim().is_empty() {
             self.status = self.locale.t("find.empty").into();
+            return;
+        }
+        if self.mode == AppMode::Slides {
+            let hits = self.deck.find(&needle);
+            if hits.is_empty() {
+                self.status = self.locale.tf("find.nomatch", &[&needle]);
+                return;
+            }
+            let idx = self.find_cursor % hits.len();
+            self.deck.current = hits[idx].0;
+            self.find_cursor = idx + 1;
+            self.status = format!(
+                "Match {} of {} for {needle:?} on slide {}",
+                idx + 1,
+                hits.len(),
+                hits[idx].0 + 1
+            );
             return;
         }
         let hits = self.doc.find(&needle);
@@ -653,7 +670,7 @@ impl OfficeApp {
     /// (Writer). The model replace-all existed without a GUI;
     /// this wires it with an honest count in the status line.
     pub fn begin_replace(&mut self) {
-        if self.mode != AppMode::Writer {
+        if self.mode == AppMode::Sheets {
             self.status = self.locale.t("replace.writer.only").into();
             return;
         }
@@ -674,7 +691,11 @@ impl OfficeApp {
                 self.status = self.locale.t("replace.empty").into();
                 return;
             }
-            let hits = self.doc.find(&needle).len();
+            let hits = if self.mode == AppMode::Slides {
+                self.deck.find(&needle).len()
+            } else {
+                self.doc.find(&needle).len()
+            };
             self.replace_prompt = Some((needle.clone(), replacement, true));
             self.status = self
                 .locale
@@ -682,7 +703,11 @@ impl OfficeApp {
             return;
         }
         self.replace_prompt = None;
-        let n = self.doc.replace_all(&needle, &replacement);
+        let n = if self.mode == AppMode::Slides {
+            self.deck.replace_all(&needle, &replacement)
+        } else {
+            self.doc.replace_all(&needle, &replacement)
+        };
         if n > 0 {
             self.dirty = true;
         }
@@ -1871,6 +1896,36 @@ impl OfficeApp {
                 self.writer_block = at;
                 self.status = "Inserted a Heading 2.".into();
             }
+            (AppMode::Writer, "toc") => {
+                let at = (self.writer_block + 1).min(self.doc.blocks.len());
+                let n = self.doc.insert_table_of_contents(at);
+                if n == 0 {
+                    self.status = "No headings yet: add Heading 1-3 paragraphs, then insert Contents.".into();
+                } else {
+                    self.dirty = true;
+                    self.status = format!("Inserted Contents with {n} heading(s) (no page numbers: no pagination model).");
+                }
+            }
+            (AppMode::Writer, "stats") => {
+                let st = self.doc.stats();
+                self.status = format!(
+                    "{} words, {} characters ({} without spaces), {} sentences, {} paragraphs, {} headings, {} tables; reading {} min, speaking {} min",
+                    st.words, st.chars, st.chars_no_spaces, st.sentences, st.paragraphs,
+                    st.headings, st.tables, st.reading_minutes, st.speaking_minutes
+                );
+            }
+            (AppMode::Slides, "timing") => {
+                let plan = self.deck.timing_plan(130, 5);
+                let total: u32 = plan.iter().map(|t| t.total_secs).sum();
+                let no_notes = plan.iter().filter(|t| !t.has_notes).count();
+                self.status = format!(
+                    "Estimated talk {}:{:02} at 130 wpm + 5s transitions ({} slides, {} without notes)",
+                    total / 60,
+                    total % 60,
+                    plan.len(),
+                    no_notes
+                );
+            }
             (_, "lint") => self.run_lint(),
             (_, "lint-close") => self.escape(),
             (_, "find") => self.begin_find(),
@@ -2740,6 +2795,8 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                 buttons: vec![
                     b("act:table", "Table", "table"),
                     b("act:heading", "Heading", "heading"),
+                    b("act:toc", "Contents", "heading"),
+                    b("act:stats", "Stats", "lint"),
                 ],
             },
             RibbonGroup {
@@ -2769,6 +2826,7 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                 label: "Review",
                 buttons: vec![
                     b("act:lint", "Lint", "lint"),
+                    b("act:stats", "Stats", "lint"),
                     b("act:find", "Find", "find"),
                     b("act:replace", "Replace", "find"),
                     b("act:undo", "Undo", "undo"),
@@ -2889,6 +2947,9 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                 buttons: vec![
                     b("act:from-start", "From start", "play"),
                     b("act:present", "Present", "play"),
+                    b("act:timing", "Timing", "lint"),
+                    b("act:find", "Find", "find"),
+                    b("act:replace", "Replace", "find"),
                     b("act:undo", "Undo", "undo"),
                 ],
             },
@@ -2919,7 +2980,12 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
             },
             RibbonGroup {
                 label: "Review",
-                buttons: vec![b("act:lint", "Lint", "lint")],
+                buttons: vec![
+                    b("act:lint", "Lint", "lint"),
+                    b("act:timing", "Timing", "lint"),
+                    b("act:find", "Find", "find"),
+                    b("act:replace", "Replace", "find"),
+                ],
             },
         ],
     }

@@ -294,9 +294,10 @@ pub struct FreeBusySummary {
 
 pub struct AgentApi {
     pub store: CalendarStore,
-    /// Tentative scheduling holds (Leap-9) held by the host;
-    /// the store file does not persist them yet, so the facade
-    /// owns the book explicitly (like `journal`).
+    /// Tentative scheduling holds (Leap-9). Persisted via
+    /// `StoreMeta::holds`: hosts call `load_holds_from_meta`
+    /// after opening the store and `save_holds_to_meta`
+    /// before writing it.
     pub holds: HoldBook,
     /// Journal entries (VJOURNAL) held by the host; the event
     /// store does not carry them yet, so the facade owns the
@@ -322,6 +323,16 @@ impl AgentApi {
             next_id: 1,
             audit: Vec::new(),
         }
+    }
+
+    /// Adopt the persisted hold book from store metadata.
+    pub fn load_holds_from_meta(&mut self, meta: &crate::persist::StoreMeta) {
+        self.holds = meta.holds.clone();
+    }
+    /// Write the current hold book back into store metadata
+    /// for the next save.
+    pub fn save_holds_to_meta(&self, meta: &mut crate::persist::StoreMeta) {
+        meta.holds = self.holds.clone();
     }
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {

@@ -31,6 +31,9 @@
 //! see README.
 
 use crate::authentication::SenderAuthentication;
+use crate::carddav::{parse_card_listing, plan_carddav_sync, CardDavPlanOptions, CardDavState};
+use crate::carddav_transport::CardDavSyncModel;
+use crate::contacts::{parse_vcards, AddressBook};
 use crate::deferral::{
     plan_deferral, DeferKind, DeferPolicy, DeferPreset, DeferralEntry, DeferralQueue,
     PlannedDeferral, ZoneClock,
@@ -205,6 +208,19 @@ pub struct SievePreview {
     pub outcome_lines: Vec<String>,
     pub implicit_keep: bool,
     pub stopped: bool,
+}
+
+/// Stateless CardDAV sync preview: what a round would do,
+/// from caller-supplied local vCards, persisted state text
+/// and a server listing document. Nothing is contacted,
+/// stored or mutated; no credentials exist in this facade.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CardDavPreview {
+    pub summary: String,
+    /// One line per non-unchanged action (`Kind uid: reason`).
+    pub action_lines: Vec<String>,
+    pub conflicts: usize,
+    pub truncated: bool,
 }
 
 pub struct AgentApi {
@@ -614,6 +630,69 @@ impl AgentApi {
             implicit_keep: outcome.implicit_keep,
             stopped: outcome.stopped,
         })
+    }
+
+    /// Preview a CardDAV sync round statelessly (swoop):
+    /// plan local vCards + persisted state against a server
+    /// multistatus listing. Audited with counts only; contact
+    /// details in the inputs are never logged.
+    pub fn carddav_sync_preview(
+        &mut self,
+        local_vcards: &str,
+        state_text: &str,
+        listing_xml: &str,
+        allow_deletes: bool,
+        full_listing: bool,
+        now: i64,
+    ) -> Result<CardDavPreview, String> {
+        self.read_gate()?;
+        let fail = |api: &mut Self, msg: String| -> String {
+            api.log(
+                now,
+                "carddav_sync_preview",
+                msg.clone(),
+                false,
+                "no state changed",
+            );
+            msg
+        };
+        let state = CardDavState::parse(state_text)
+            .map_err(|e| fail(self, format!("bad CardDAV state: {e}")))?;
+        let listing = parse_card_listing(listing_xml)
+            .map_err(|e| fail(self, format!("bad CardDAV listing: {e}")))?;
+        let (contacts, _report) = parse_vcards(local_vcards);
+        let mut book = AddressBook::new();
+        for contact in contacts {
+            // Duplicates/invalid are planner Skip rows, so a
+            // refused add must not hide the contact: keep the
+            // first and let the plan speak for the rest via
+            // the listing/state side.
+            let _ = book.add(contact, now);
+        }
+        let plan = plan_carddav_sync(
+            &book,
+            &state,
+            &listing.cards,
+            CardDavPlanOptions {
+                allow_deletes,
+                full_listing,
+            },
+        );
+        let model = CardDavSyncModel::from_plan(&plan);
+        let preview = CardDavPreview {
+            summary: plan.summary(),
+            action_lines: model.rows.iter().map(|r| r.a11y_label.clone()).collect(),
+            conflicts: plan.count(crate::carddav::CardDavActionKind::Conflict),
+            truncated: listing.truncated,
+        };
+        self.log(
+            now,
+            "carddav_sync_preview",
+            format!("preview: {}", preview.summary),
+            true,
+            "read-only preview; nothing contacted or stored",
+        );
+        Ok(preview)
     }
 
     /// Generate a Sieve script from the store's local rules
@@ -1605,6 +1684,13 @@ impl AgentApi {
             info(
                 "sieve_preview",
                 "Preview a Sieve script against a message (body tests need body grant, audited)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "carddav_sync_preview",
+                "Preview a CardDAV contacts sync round from supplied vCards/state/listing (stateless, nothing contacted)",
                 p.can_read,
                 false,
                 read_reason.clone(),

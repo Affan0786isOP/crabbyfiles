@@ -178,9 +178,21 @@ impl<'a> FramebufferConsole<'a> {
             '\n' => self.newline(),
             '\r' => self.col = 0,
             '\t' => {
+                // Bounded: filling spaces toward a tab stop past
+                // the last column used to wrap col to 0 and loop
+                // forever (and on a 0-column console write_char
+                // never advances col at all). Advance to the tab
+                // stop, or to the next line if it is off-screen.
+                if self.cols() == 0 || self.rows() == 0 {
+                    return;
+                }
                 let next = (self.col / 8 + 1) * 8;
-                while self.col < next {
-                    self.write_char(' ');
+                if next >= self.cols() {
+                    self.newline();
+                } else {
+                    while self.col < next {
+                        self.write_char(' ');
+                    }
                 }
             }
             c => {
@@ -473,5 +485,25 @@ mod tests {
         // Top row of 'A' at y=18: x=1 lit.
         let fg = PixelFormat::Bgrx.pack(0xE8, 0xE8, 0xE8);
         assert_eq!(buf[18 * 60 + 1], fg);
+    }
+
+    #[test]
+    fn tab_past_last_column_terminates() {
+        // 10 cols: tab from col 8 targets col 16, off-screen.
+        // This used to wrap and loop forever.
+        let mut buf = [0u32; 60 * 27];
+        let mut c = console(&mut buf);
+        c.write_str("12345678\tX");
+        assert_eq!(c.row, 1);
+        // Tab within the line still advances to the tab stop.
+        let mut buf2 = [0u32; 60 * 27];
+        let mut c2 = console(&mut buf2);
+        c2.write_str("A\t");
+        assert_eq!((c2.col, c2.row), (8, 0));
+        // A console too small for one cell: tab is a no-op.
+        let mut tiny = [0u32; 5 * 5];
+        let mut c3 = FramebufferConsole::new(&mut tiny, 5, 5, 5, PixelFormat::Bgrx).unwrap();
+        c3.write_char('\t');
+        c3.write_char('A');
     }
 }

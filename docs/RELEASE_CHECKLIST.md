@@ -15,13 +15,12 @@ unsigned/pre-release until the publish steps are done for real.
       `packaging/check-suite-catalog.py` green and now checks
       every crate manifest (`crabby-office` 0.1.3 slip fixed).
 - [x] Screenshots: gallery index recounted exact against disk
-      (2,142 PNGs on `main` at refresh; recount at publish),
-      (2,136 PNGs on `main` at refresh; recount at publish),
+      (2,163 PNGs on `main` at refresh; recount at publish),
       sha256 audit = no exact duplicates, no blank frames;
       Light/Dark/Glass for explorer, suite apps (36 via
       `tools/render-suite-screenshots.sh`), shell and Settings.
 - [x] Release facts drift-checked: README agent catalog count
-      matches source (691 typed actions), suite catalog 40 rows,
+      matches source (761 typed actions), suite catalog 40 rows,
       draft notes describe current distro state honestly;
       `packaging/check-release-facts.py` guards the counts.
 - [x] Draft release notes current and honest
@@ -30,9 +29,10 @@ unsigned/pre-release until the publish steps are done for real.
       verification owed (Windows, real Mac, Wayland compositor,
       LAN nearby sharing, real SMB/WebDAV/mail servers).
 - [ ] Full `cargo test --workspace` + fmt/clippy + budgets on
-      the actual release commit (2,878 tests expected: 2,876 on
-      `main` 788fa4f + 2 new suite-ui tests, suite-ui verified
-      31/31 in this prep; workspace rerun still owed).
+      the actual release commit (record the actual count at
+      publish; 2,878 was a historical count from an earlier prep
+      snapshot, not an expected gate value; workspace rerun on
+      the release commit still owed).
 - [ ] ISCC compile + silent-install smoke, clean Windows 10/11
       install/upgrade/uninstall, real-Mac smoke (see sections
       below; none claimed from headless/CI evidence).
@@ -67,7 +67,13 @@ unsigned/pre-release until the publish steps are done for real.
 - [ ] `cargo test --workspace` green (record the count).
 - [ ] `cargo fmt --check` and clippy clean (zero warnings).
 - [ ] Parser fuzz suite passes (`crates/core/tests/fuzz_parsers.rs`).
-- [ ] No new external dependencies (`Cargo.lock` contains only workspace crates).
+- [ ] No new external dependencies beyond the ADR 0002 allowlist
+      (`Cargo.lock` holds the 50 workspace crates plus 62 external
+      pure-Rust crypto crates with transitive deps — 12 direct:
+      11 in `foundation` + `argon2` in `crabby-security` — each
+      exact-pinned, allowlisted in CI and covered by
+      `cargo audit`; any addition updates the allowlist and
+      `docs/DEPENDENCY_AUDIT.md` in the same commit).
 - [ ] Budgets re-measured: binary size, idle RSS, cold start, 100k-folder scroll.
 
 ## Linux

@@ -682,6 +682,220 @@ fn bad_dest_parent(dest: &Path, rel: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Open for reading with `O_NOFOLLOW|O_NONBLOCK` (Unix): a
+/// symlinked source/backup/shortcut is refused by the open
+/// itself, never followed, and a planted fifo refuses instead
+/// of blocking. Callers fstat-check regular-file on the handle.
+fn open_nofollow_read(path: &Path) -> Result<fs::File, String> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "macos")]
+        const FLAGS: i32 = 0x0004 | 0x0100; // O_NONBLOCK | O_NOFOLLOW
+        #[cfg(not(target_os = "macos"))]
+        const FLAGS: i32 = 0o4000 | 0o400000; // O_NONBLOCK | O_NOFOLLOW
+        opts.custom_flags(FLAGS);
+    }
+    let f = opts
+        .open(path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    if !f
+        .metadata()
+        .map_err(|e| format!("stat {}: {e}", path.display()))?
+        .is_file()
+    {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    Ok(f)
+}
+
+/// Mode a copied file lands with: executable bit (any) maps to
+/// 0755, everything else 0644. Source modes are never preserved
+/// beyond that — a payload (or replaced user file) carrying
+/// setuid/setgid/sticky or world-writable bits must not
+/// reproduce them inside the install root.
+fn masked_mode(src_meta: &fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if src_meta.mode() & 0o111 != 0 {
+            0o755
+        } else {
+            0o644
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = src_meta;
+        0o644
+    }
+}
+
+/// Copy `src` to `dst` without following symlinks on either
+/// side and without preserving dangerous mode bits. The source
+/// is opened `O_NOFOLLOW` and fstat-checked; the destination is
+/// `create_new` (a planted symlink/file at `dst` refuses). An
+/// existing plain regular file at `dst` is removed first only
+/// when `replace` is set (staging leftovers, rollback restore);
+/// a symlinked/non-regular `dst` always refuses.
+fn copy_masked(src: &Path, dst: &Path, replace: bool) -> Result<(), String> {
+    let mut input = open_nofollow_read(src)?;
+    let mode = masked_mode(
+        &input
+            .metadata()
+            .map_err(|e| format!("stat {}: {e}", src.display()))?,
+    );
+    if symlink_or_nonfile(dst) {
+        return Err(format!(
+            "destination {} is a symlink or not a regular file; refusing",
+            dst.display()
+        ));
+    }
+    if dst.exists() {
+        if !replace {
+            return Err(format!("destination {} already exists", dst.display()));
+        }
+        fs::remove_file(dst).map_err(|e| format!("remove {}: {e}", dst.display()))?;
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(mode);
+    }
+    let mut out = opts
+        .open(dst)
+        .map_err(|e| format!("create {}: {e}", dst.display()))?;
+    // Exact masked mode regardless of umask (create mode is
+    // umask-filtered; 0755 under umask 027 would land 0750).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        out.set_permissions(fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("chmod {}: {e}", dst.display()))?;
+    }
+    std::io::copy(&mut input, &mut out)
+        .and_then(|_| out.sync_all())
+        .map_err(|e| format!("copy {} -> {}: {e}", src.display(), dst.display()))
+}
+
+/// Atomic text replace inside a directory the caller has
+/// already symlink-checked: temp file `create_new` (planted
+/// symlink at the temp name refuses), sync, rename over the
+/// target (rename replaces a symlink itself, never follows
+/// it), sync the directory. Used for journal, uninstall
+/// manifest and `.desktop` shortcuts, whose previous plain
+/// `fs::write`/`File::create` followed planted symlinks.
+fn write_atomic_text(path: &Path, text: &str) -> Result<(), String> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| format!("{} has no parent directory", path.display()))?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    let write = |tmp: &Path| -> Result<(), String> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o644);
+        }
+        let mut f = opts
+            .open(tmp)
+            .map_err(|e| format!("create {}: {e}", tmp.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(0o644))
+                .map_err(|e| format!("chmod {}: {e}", tmp.display()))?;
+        }
+        f.write_all(text.as_bytes())
+            .and_then(|()| f.sync_all())
+            .map_err(|e| format!("write {}: {e}", tmp.display()))
+    };
+    if let Err(e) = write(&tmp) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("replace {}: {e}", path.display()));
+    }
+    #[cfg(unix)]
+    {
+        if let Ok(d) = fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+    }
+    Ok(())
+}
+
+/// Quote a path for a `.desktop` `Exec=` value (Desktop Entry
+/// spec): a path containing spaces or reserved characters is
+/// double-quoted with `"`, `` ` ``, `$` and `\` backslash-
+/// escaped, so `/home/a b/app` executes that file instead of
+/// `/home/a` with argument `b/app`. Control characters
+/// (including newline, which would inject extra desktop-entry
+/// lines) cannot be represented and refuse.
+fn desktop_exec_value(path: &Path) -> Result<String, String> {
+    let s = path.display().to_string();
+    if s.chars().any(|c| c.is_control()) {
+        return Err(format!(
+            "install path {s:?} contains control characters; cannot write a safe .desktop entry"
+        ));
+    }
+    const RESERVED: &[char] = &[
+        ' ', '"', '\'', '\\', '>', '<', '~', '|', '&', ';', '$', '*', '?', '#', '(', ')', '`',
+    ];
+    if !s.chars().any(|c| RESERVED.contains(&c)) {
+        return Ok(s);
+    }
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        if matches!(c, '"' | '`' | '$' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    Ok(out)
+}
+
+/// The `.desktop` file name for a shortcut, validated as one
+/// plain component: a catalog name containing `/`, `\\`, `..`
+/// or control characters must not escape the shortcuts dir.
+fn desktop_file_name(shortcut_name: &str) -> Result<String, String> {
+    let stem = shortcut_name.replace(' ', "-");
+    if stem.is_empty()
+        || stem == "."
+        || stem == ".."
+        || stem
+            .chars()
+            .any(|c| c.is_control() || c == '/' || c == '\\')
+    {
+        return Err(format!(
+            "shortcut name {shortcut_name:?} cannot form a safe .desktop file name"
+        ));
+    }
+    Ok(format!("{stem}.desktop"))
+}
+
+/// True when `p` is `root` itself or lexically under it with
+/// only plain components below the root (so `root/../victim`,
+/// which string-prefix-matches `root`, is not contained).
+fn contained_in(root: &Path, p: &Path) -> bool {
+    match p.strip_prefix(root) {
+        Ok(rest) => rest.components().all(|c| matches!(c, Component::Normal(_))),
+        Err(_) => false,
+    }
+}
+
 pub fn preflight(manifest: &AppManifest, req: &InstallRequest, files: &[PayloadFile]) -> Preflight {
     let mut pf = Preflight::default();
     if !req.source_dir.is_dir() {
@@ -759,7 +973,13 @@ pub fn preflight(manifest: &AppManifest, req: &InstallRequest, files: &[PayloadF
                 manifest.resolve_components(install_type, req.options.components.as_deref())
             {
                 for s in manifest.selected_shortcuts(&selected, &req.options.tasks) {
-                    let file = dir.join(format!("{}.desktop", s.name.replace(' ', "-")));
+                    let file = match desktop_file_name(&s.name) {
+                        Ok(name) => dir.join(name),
+                        Err(e) => {
+                            pf.err(e);
+                            continue;
+                        }
+                    };
                     if symlink_or_nonfile(&file) {
                         pf.err(format!(
                             "shortcut file {} is a symlink or not a regular file; refusing",
@@ -782,8 +1002,38 @@ pub fn preflight(manifest: &AppManifest, req: &InstallRequest, files: &[PayloadF
         if !seen.insert(f.dest_rel.clone()) {
             pf.err(format!("duplicate destination {:?}", f.dest_rel));
         }
+        if f.dest_rel
+            .components()
+            .next()
+            .is_some_and(|c| c.as_os_str() == META_DIR)
+        {
+            pf.err(format!(
+                "payload destination {:?} is inside the install bookkeeping directory",
+                f.dest_rel
+            ));
+            continue;
+        }
+        // Source side: a symlinked payload file (or symlinked
+        // parent below the payload root) would install the
+        // link target's contents — e.g. a planted link to a
+        // system file — under the payload's name. Refuse; the
+        // payload root itself is the caller's choice and may
+        // be a link.
+        if let Some(bad) = bad_dest_parent(&req.source_dir, &f.source_rel) {
+            pf.err(format!(
+                "payload directory {} is a symlink or not a directory; refusing",
+                bad.display()
+            ));
+            continue;
+        }
         let src = req.source_dir.join(&f.source_rel);
-        match fs::metadata(&src) {
+        match fs::symlink_metadata(&src) {
+            Ok(m) if m.file_type().is_symlink() => {
+                pf.err(format!(
+                    "payload file {} is a symlink; refusing to install its target",
+                    src.display()
+                ));
+            }
             Ok(m) if m.is_file() => {
                 if m.len() == 0 {
                     pf.err(format!("payload file {} is empty", src.display()));
@@ -810,20 +1060,29 @@ pub fn preflight(manifest: &AppManifest, req: &InstallRequest, files: &[PayloadF
                 .into(),
         );
     }
-    if let Ok(old) = read_uninstall_manifest(&req.dest_dir) {
-        pf.existing_version = Some(old.version.clone());
-        if old.app_id != manifest.app_id {
-            pf.err(format!(
-                "{} contains a different app ({}); refusing to overwrite",
-                req.dest_dir.display(),
-                old.app_name
-            ));
-        } else if version_lt(&manifest.version, &old.version) {
-            pf.warn(format!(
-                "downgrade: {} {} is installed, installing {}",
-                old.app_name, old.version, manifest.version
-            ));
+    // An existing but unreadable/corrupt manifest refuses the
+    // install: overwriting bookkeeping we cannot parse would
+    // orphan the previous install's files and sweep nothing.
+    match read_uninstall_manifest(&req.dest_dir) {
+        Err(e) if fs::symlink_metadata(req.dest_dir.join(META_DIR).join(MANIFEST_FILE)).is_ok() => {
+            pf.err(e);
         }
+        Ok(old) => {
+            pf.existing_version = Some(old.version.clone());
+            if old.app_id != manifest.app_id {
+                pf.err(format!(
+                    "{} contains a different app ({}); refusing to overwrite",
+                    req.dest_dir.display(),
+                    old.app_name
+                ));
+            } else if version_lt(&manifest.version, &old.version) {
+                pf.warn(format!(
+                    "downgrade: {} {} is installed, installing {}",
+                    old.app_name, old.version, manifest.version
+                ));
+            }
+        }
+        Err(_) => {}
     }
     pf
 }
@@ -937,7 +1196,7 @@ fn unesc(s: &str) -> String {
 }
 
 fn sha256_file(path: &Path) -> Result<String, String> {
-    let mut f = fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut f = open_nofollow_read(path)?;
     let mut h = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
@@ -1088,13 +1347,17 @@ pub fn install(manifest: &AppManifest, req: &InstallRequest) -> Result<InstallRe
     );
     match result {
         Ok(()) => {
-            let _ = fs::remove_dir_all(&staging);
+            if !symlink_or_nondir(&staging) {
+                let _ = fs::remove_dir_all(&staging);
+            }
             report.manifest_path = Some(meta.join(MANIFEST_FILE));
             Ok(report)
         }
         Err(e) => {
             let rollback = rollback(&req.dest_dir, &journal);
-            let _ = fs::remove_dir_all(&staging);
+            if !symlink_or_nondir(&staging) {
+                let _ = fs::remove_dir_all(&staging);
+            }
             match rollback {
                 Ok(()) => Err(format!("install failed and was rolled back: {e}")),
                 Err(r) => Err(format!(
@@ -1133,7 +1396,14 @@ fn execute_inner(
     }
     for dir in to_create.iter().rev() {
         fs::create_dir(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-        journal.push(JournalEntry::CreatedDir(dir.clone()));
+        // Only dest itself and below are journaled: a journal
+        // must never name a path outside the install root
+        // (read_journal refuses such journals whole), so
+        // created ancestors above dest are left in place on
+        // rollback rather than recorded for removal.
+        if contained_in(dest, dir) {
+            journal.push(JournalEntry::CreatedDir(dir.clone()));
+        }
     }
     for dir in [
         dest.join(META_DIR),
@@ -1155,10 +1425,22 @@ fn execute_inner(
         }
         let src = req.source_dir.join(&f.source_rel);
         let staged = staging.join(&f.dest_rel);
+        if let Some(bad) = bad_dest_parent(staging, &f.dest_rel) {
+            return Err(format!(
+                "staging directory {} is a symlink or not a directory; refusing",
+                bad.display()
+            ));
+        }
         if let Some(parent) = staged.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
         }
-        fs::copy(&src, &staged)
+        if let Some(bad) = bad_dest_parent(staging, &f.dest_rel) {
+            return Err(format!(
+                "staging directory {} is a symlink or not a directory; refusing",
+                bad.display()
+            ));
+        }
+        copy_masked(&src, &staged, true)
             .map_err(|e| format!("stage {} -> {}: {e}", src.display(), staged.display()))?;
         let src_hash = sha256_file(&src)?;
         let staged_hash = sha256_file(&staged)?;
@@ -1180,6 +1462,12 @@ fn execute_inner(
         p
     };
     for f in files {
+        if let Some(bad) = bad_dest_parent(dest, &f.dest_rel) {
+            return Err(format!(
+                "destination directory {} is a symlink or not a directory; refusing",
+                bad.display()
+            ));
+        }
         let target = dest.join(&f.dest_rel);
         if let Some(parent) = target.parent() {
             if !parent.exists() {
@@ -1201,7 +1489,8 @@ fn execute_inner(
         }
         let backup = if target.exists() {
             let b = next_backup(backups);
-            fs::copy(&target, &b).map_err(|e| format!("back up {}: {e}", target.display()))?;
+            copy_masked(&target, &b, true)
+                .map_err(|e| format!("back up {}: {e}", target.display()))?;
             Some(b)
         } else {
             None
@@ -1215,7 +1504,8 @@ fn execute_inner(
         let staged = staging.join(&f.dest_rel);
         // rename within the same tree; fall back to copy+remove.
         if fs::rename(&staged, &target).is_err() {
-            fs::copy(&staged, &target).map_err(|e| format!("install {}: {e}", target.display()))?;
+            copy_masked(&staged, &target, true)
+                .map_err(|e| format!("install {}: {e}", target.display()))?;
             let _ = fs::remove_file(&staged);
         }
         report.installed_files.push(f.dest_rel.clone());
@@ -1230,7 +1520,7 @@ fn execute_inner(
         }
         if target.is_file() {
             let b = next_backup(backups);
-            fs::copy(&target, &b)
+            copy_masked(&target, &b, true)
                 .map_err(|e| format!("back up swept {}: {e}", target.display()))?;
             journal.push(JournalEntry::SweptFile {
                 rel: rel.clone(),
@@ -1246,17 +1536,42 @@ fn execute_inner(
     if req.target == TargetOs::Linux {
         if let Some(dir) = &req.shortcuts_dir {
             fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+            if symlink_or_nondir(dir) {
+                return Err(format!(
+                    "shortcuts directory {} is a symlink or not a directory; refusing",
+                    dir.display()
+                ));
+            }
             for s in manifest.selected_shortcuts(selected, &req.options.tasks) {
-                let file = dir.join(format!("{}.desktop", s.name.replace(' ', "-")));
+                let file = dir.join(desktop_file_name(&s.name)?);
+                if symlink_or_nonfile(&file) {
+                    return Err(format!(
+                        "shortcut file {} is a symlink or not a regular file; refusing",
+                        file.display()
+                    ));
+                }
+                if s.name.chars().any(|c| c.is_control())
+                    || s.comment.chars().any(|c| c.is_control())
+                {
+                    return Err(format!(
+                        "shortcut {:?} name/comment contains control characters; refusing",
+                        s.name
+                    ));
+                }
                 let exec = dest.join(&s.target_rel);
                 let text = format!(
                     "[Desktop Entry]\nType=Application\nName={}\nComment={}\nExec={}\nPath={}\nTerminal=false\n",
                     s.name,
                     s.comment,
-                    exec.display(),
+                    desktop_exec_value(&exec)?,
+                    // Path= is a plain string value (spaces are
+                    // fine unquoted); control characters were
+                    // refused by desktop_exec_value on the same
+                    // dest prefix.
                     dest.display()
                 );
-                fs::write(&file, text).map_err(|e| format!("write {}: {e}", file.display()))?;
+                write_atomic_text(&file, &text)
+                    .map_err(|e| format!("write {}: {e}", file.display()))?;
                 report.shortcut_files.push(file);
             }
         }
@@ -1266,7 +1581,7 @@ fn execute_inner(
     let manifest_text =
         render_uninstall_manifest(manifest, req, selected, &hashes, &report.shortcut_files);
     let manifest_path = dest.join(META_DIR).join(MANIFEST_FILE);
-    fs::write(&manifest_path, manifest_text)
+    write_atomic_text(&manifest_path, &manifest_text)
         .map_err(|e| format!("write {}: {e}", manifest_path.display()))?;
     write_journal(dest, journal, true)?;
     Ok(())
@@ -1298,34 +1613,115 @@ fn write_journal(dest: &Path, journal: &[JournalEntry], committed: bool) -> Resu
     if committed {
         text.push_str("commit\n");
     }
-    let mut f =
-        fs::File::create(&path).map_err(|e| format!("write journal {}: {e}", path.display()))?;
-    f.write_all(text.as_bytes())
-        .and_then(|()| f.sync_all())
-        .map_err(|e| format!("write journal {}: {e}", path.display()))
+    write_atomic_text(&path, &text).map_err(|e| format!("write journal {}: {e}", path.display()))
 }
 
-fn read_journal(dest: &Path) -> Option<(Vec<JournalEntry>, bool)> {
-    let text = crate::read_bounded_text(&dest.join(META_DIR).join(JOURNAL_FILE)).ok()?;
+/// Parse and validate a journal. A journal is only ever
+/// trusted as a whole: every entry must name paths this engine
+/// itself writes — `mkdir` at/under the install root, file/
+/// swept rels that are safe relative paths outside the
+/// bookkeeping dir, backups of the exact
+/// `<root>/.crabby-install/backup/<n>.bak` shape — and the
+/// header/commit structure must be exact. Anything else (a
+/// planted journal naming a victim tree for rollback to delete
+/// or copy over) refuses the whole journal: recovery does not
+/// run, and install does not stack on top of it. `Ok(None)`
+/// means no journal exists.
+fn read_journal(dest: &Path) -> Result<Option<(Vec<JournalEntry>, bool)>, String> {
+    let meta = dest.join(META_DIR);
+    if symlink_or_nondir(&meta) {
+        return Err(format!(
+            "install bookkeeping directory {} is a symlink or not a directory; refusing",
+            meta.display()
+        ));
+    }
+    let path = meta.join(JOURNAL_FILE);
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("stat journal {}: {e}", path.display())),
+        Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
+            return Err(format!(
+                "journal {} is a symlink or not a regular file; refusing",
+                path.display()
+            ));
+        }
+        Ok(_) => {}
+    }
+    let text = crate::read_bounded_text(&path)
+        .map_err(|e| format!("read journal {}: {e}", path.display()))?;
+    let refuse = |why: &str| -> String {
+        format!(
+            "install journal {} refused ({why}); not rolling back a journal this engine did not write",
+            path.display()
+        )
+    };
+    let backup_dir = meta.join("backup");
+    let valid_backup = |b: &Path| -> bool {
+        b.parent() == Some(backup_dir.as_path())
+            && b.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n.strip_suffix(".bak").is_some_and(|stem| {
+                    !stem.is_empty() && stem.bytes().all(|c| c.is_ascii_digit())
+                })
+            })
+    };
+    let valid_rel = |rel: &Path| -> bool {
+        safe_rel_path(rel)
+            && rel
+                .components()
+                .next()
+                .is_some_and(|c| c.as_os_str() != META_DIR)
+    };
+    let mut lines = text.lines();
+    if lines.next() != Some("# crabby install journal v1") {
+        return Err(refuse("missing v1 header"));
+    }
     let mut entries = Vec::new();
     let mut committed = false;
-    for line in text.lines() {
+    for line in lines {
+        if committed {
+            return Err(refuse("entries after commit marker"));
+        }
         let parts: Vec<&str> = line.split('\t').collect();
         match parts.as_slice() {
-            ["mkdir", p] => entries.push(JournalEntry::CreatedDir(PathBuf::from(unesc(p)))),
-            ["file", rel, backup] => entries.push(JournalEntry::InstalledFile {
-                rel: PathBuf::from(unesc(rel)),
-                backup: (*backup != "-").then(|| PathBuf::from(unesc(backup))),
-            }),
-            ["swept", rel, backup] => entries.push(JournalEntry::SweptFile {
-                rel: PathBuf::from(unesc(rel)),
-                backup: PathBuf::from(unesc(backup)),
-            }),
+            ["mkdir", p] => {
+                let p = PathBuf::from(unesc(p));
+                if !contained_in(dest, &p) {
+                    return Err(refuse("mkdir outside install root"));
+                }
+                entries.push(JournalEntry::CreatedDir(p));
+            }
+            ["file", rel, backup] => {
+                let rel = PathBuf::from(unesc(rel));
+                if !valid_rel(&rel) {
+                    return Err(refuse("unsafe file path"));
+                }
+                let backup = if *backup == "-" {
+                    None
+                } else {
+                    let b = PathBuf::from(unesc(backup));
+                    if !valid_backup(&b) {
+                        return Err(refuse("backup outside bookkeeping backup dir"));
+                    }
+                    Some(b)
+                };
+                entries.push(JournalEntry::InstalledFile { rel, backup });
+            }
+            ["swept", rel, backup] => {
+                let rel = PathBuf::from(unesc(rel));
+                let backup = PathBuf::from(unesc(backup));
+                if !valid_rel(&rel) {
+                    return Err(refuse("unsafe swept path"));
+                }
+                if !valid_backup(&backup) {
+                    return Err(refuse("backup outside bookkeeping backup dir"));
+                }
+                entries.push(JournalEntry::SweptFile { rel, backup });
+            }
             ["commit"] => committed = true,
-            _ => {}
+            _ => return Err(refuse("malformed or unknown line")),
         }
     }
-    Some((entries, committed))
+    Ok(Some((entries, committed)))
 }
 
 fn rollback(dest: &Path, journal: &[JournalEntry]) -> Result<(), String> {
@@ -1333,7 +1729,7 @@ fn rollback(dest: &Path, journal: &[JournalEntry]) -> Result<(), String> {
     for entry in journal.iter().rev() {
         match entry {
             JournalEntry::InstalledFile { rel, backup } => {
-                if !safe_rel_path(rel) {
+                if !safe_rel_path(rel) || bad_dest_parent(dest, rel).is_some() {
                     errors.push(format!("refusing unsafe journal path {rel:?}"));
                     continue;
                 }
@@ -1343,12 +1739,22 @@ fn rollback(dest: &Path, journal: &[JournalEntry]) -> Result<(), String> {
                         if let Some(parent) = target.parent() {
                             let _ = fs::create_dir_all(parent);
                         }
-                        if let Err(e) = fs::copy(b, &target) {
+                        if bad_dest_parent(dest, rel).is_some() {
+                            errors.push(format!(
+                                "refusing restore through symlinked parent of {}",
+                                target.display()
+                            ));
+                        } else if let Err(e) = copy_masked(b, &target, true) {
                             errors.push(format!("restore {}: {e}", target.display()));
                         }
                     }
                     None => {
-                        if target.exists() {
+                        if symlink_or_nonfile(&target) {
+                            errors.push(format!(
+                                "refusing to remove symlinked/non-regular {}",
+                                target.display()
+                            ));
+                        } else if target.exists() {
                             if let Err(e) = fs::remove_file(&target) {
                                 errors.push(format!("remove {}: {e}", target.display()));
                             }
@@ -1357,14 +1763,21 @@ fn rollback(dest: &Path, journal: &[JournalEntry]) -> Result<(), String> {
                 }
             }
             JournalEntry::SweptFile { rel, backup } => {
-                if safe_rel_path(rel) {
-                    let target = dest.join(rel);
-                    if let Some(parent) = target.parent() {
-                        let _ = fs::create_dir_all(parent);
-                    }
-                    if let Err(e) = fs::copy(backup, &target) {
-                        errors.push(format!("restore swept {}: {e}", target.display()));
-                    }
+                if !safe_rel_path(rel) || bad_dest_parent(dest, rel).is_some() {
+                    errors.push(format!("refusing unsafe journal path {rel:?}"));
+                    continue;
+                }
+                let target = dest.join(rel);
+                if let Some(parent) = target.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                if bad_dest_parent(dest, rel).is_some() {
+                    errors.push(format!(
+                        "refusing restore through symlinked parent of {}",
+                        target.display()
+                    ));
+                } else if let Err(e) = copy_masked(backup, &target, true) {
+                    errors.push(format!("restore swept {}: {e}", target.display()));
                 }
             }
             JournalEntry::CreatedDir(p) => {
@@ -1372,9 +1785,19 @@ fn rollback(dest: &Path, journal: &[JournalEntry]) -> Result<(), String> {
                 // when empty (remove_dir fails otherwise). The
                 // meta dir goes last via reverse order; clear
                 // its bookkeeping files first.
-                if p.ends_with(META_DIR) {
-                    let _ = fs::remove_dir_all(p.join("staging"));
-                    let _ = fs::remove_dir_all(p.join("backup"));
+                if !contained_in(dest, p) || symlink_or_nondir(p) {
+                    // Never clear/remove through a planted link
+                    // or a path outside the install root, even
+                    // if an in-memory journal somehow named one.
+                    continue;
+                }
+                if p == &dest.join(META_DIR) {
+                    for sub in ["staging", "backup"] {
+                        let sub = p.join(sub);
+                        if !symlink_or_nondir(&sub) {
+                            let _ = fs::remove_dir_all(&sub);
+                        }
+                    }
                     let _ = fs::remove_file(p.join(JOURNAL_FILE));
                     let _ = fs::remove_file(p.join(MANIFEST_FILE));
                 }
@@ -1392,7 +1815,7 @@ fn rollback(dest: &Path, journal: &[JournalEntry]) -> Result<(), String> {
 /// Crash recovery: if an install journal exists without a
 /// commit marker, roll it back. Returns true if a rollback ran.
 pub fn recover(dest: &Path) -> Result<bool, String> {
-    match read_journal(dest) {
+    match read_journal(dest)? {
         Some((entries, false)) => {
             rollback(dest, &entries)?;
             Ok(true)
@@ -1421,6 +1844,12 @@ pub struct UninstallManifest {
     pub planned_reversals: Vec<String>,
     /// Shortcut files actually written at install time.
     pub shortcut_files: Vec<PathBuf>,
+    /// Directory those shortcut files were written into, as
+    /// recorded at install time. Uninstall only removes
+    /// shortcut files directly under this directory (older
+    /// manifests without the record fall back to shape +
+    /// content checks in `uninstall`).
+    pub shortcut_dir: Option<PathBuf>,
 }
 
 fn render_uninstall_manifest(
@@ -1446,6 +1875,14 @@ fn render_uninstall_manifest(
             size
         ));
     }
+    if !shortcut_files.is_empty() {
+        if let Some(dir) = &req.shortcuts_dir {
+            t.push_str(&format!(
+                "shortcut-dir\t{}\n",
+                esc(&dir.display().to_string())
+            ));
+        }
+    }
     for f in shortcut_files {
         t.push_str(&format!(
             "shortcut-file\t{}\n",
@@ -1468,8 +1905,25 @@ pub fn read_uninstall_manifest(dest: &Path) -> Result<UninstallManifest, String>
         ));
     }
     let path = dest.join(META_DIR).join(MANIFEST_FILE);
+    if symlink_or_nonfile(&path) {
+        return Err(format!(
+            "uninstall manifest {} is a symlink or not a regular file; refusing",
+            path.display()
+        ));
+    }
     let text = crate::read_bounded_text(&path)
         .map_err(|e| format!("no uninstall manifest at {}: {e}", path.display()))?;
+    // A manifest is trusted as a whole or not at all: a planted
+    // entry naming a path outside the install root (file rel
+    // traversal, shortcut-file outside the recorded shortcuts
+    // dir or not a `.desktop` name, malformed hash/size) refuses
+    // the whole manifest instead of being acted on piecemeal.
+    let corrupt = |why: &str| -> String {
+        format!(
+            "uninstall manifest at {} is corrupt ({why}); refusing",
+            path.display()
+        )
+    };
     let mut m = UninstallManifest {
         app_name: String::new(),
         version: String::new(),
@@ -1478,29 +1932,87 @@ pub fn read_uninstall_manifest(dest: &Path) -> Result<UninstallManifest, String>
         files: Vec::new(),
         planned_reversals: Vec::new(),
         shortcut_files: Vec::new(),
+        shortcut_dir: None,
     };
-    for line in text.lines() {
+    let mut lines = text.lines();
+    if lines.next() != Some("# crabby uninstall manifest v1") {
+        return Err(corrupt("missing v1 header"));
+    }
+    for line in lines {
         let parts: Vec<&str> = line.split('\t').collect();
         match parts.as_slice() {
             ["app", v] => m.app_name = unesc(v),
             ["version", v] => m.version = unesc(v),
             ["app-id", v] => m.app_id = unesc(v),
             ["components", v] => m.components = split_list(&unesc(v)),
-            ["file", rel, hash, size] => m.files.push(InstalledFile {
-                rel: PathBuf::from(unesc(rel)),
-                sha256: hash.to_string(),
-                size: size.parse().unwrap_or(0),
-            }),
+            ["file", rel, hash, size] => {
+                let rel = PathBuf::from(unesc(rel));
+                if !safe_rel_path(&rel)
+                    || rel
+                        .components()
+                        .next()
+                        .is_some_and(|c| c.as_os_str() == META_DIR)
+                {
+                    return Err(corrupt("unsafe file path"));
+                }
+                if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(corrupt("malformed file hash"));
+                }
+                let size: u64 = size.parse().map_err(|_| corrupt("malformed file size"))?;
+                m.files.push(InstalledFile {
+                    rel,
+                    sha256: hash.to_string(),
+                    size,
+                });
+            }
             ["planned", v] => m.planned_reversals.push(unesc(v)),
-            ["shortcut-file", v] => m.shortcut_files.push(PathBuf::from(unesc(v))),
-            _ => {}
+            ["shortcut-dir", v] => {
+                if m.shortcut_dir.is_some() {
+                    return Err(corrupt("duplicate shortcut-dir"));
+                }
+                let dir = PathBuf::from(unesc(v));
+                if !dir.is_absolute()
+                    || dir
+                        .components()
+                        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+                {
+                    return Err(corrupt("shortcut-dir is not a plain absolute path"));
+                }
+                m.shortcut_dir = Some(dir);
+            }
+            ["shortcut-file", v] => {
+                let f = PathBuf::from(unesc(v));
+                let name_ok = f.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    n.strip_suffix(".desktop").is_some_and(|stem| {
+                        !stem.is_empty() && !stem.chars().any(|c| c.is_control())
+                    })
+                });
+                if !f.is_absolute()
+                    || !name_ok
+                    || f.components()
+                        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+                {
+                    return Err(corrupt(
+                        "shortcut-file is not a plain absolute .desktop path",
+                    ));
+                }
+                m.shortcut_files.push(f);
+            }
+            _ => return Err(corrupt("malformed or unknown line")),
         }
     }
     if m.app_name.is_empty() {
-        return Err(format!(
-            "uninstall manifest at {} is corrupt",
-            path.display()
-        ));
+        return Err(corrupt("missing app name"));
+    }
+    if let Some(dir) = &m.shortcut_dir {
+        if m.shortcut_files
+            .iter()
+            .any(|f| f.parent() != Some(dir.as_path()))
+        {
+            return Err(corrupt(
+                "shortcut-file outside the recorded shortcuts directory",
+            ));
+        }
     }
     Ok(m)
 }
@@ -1578,10 +2090,55 @@ pub fn uninstall(dest: &Path, force: bool, dry_run: bool) -> Result<UninstallRep
             dirs.insert(p);
         }
     }
-    if !dry_run {
-        for f in &manifest.shortcut_files {
+    // Shortcut files live outside the install root, so they get
+    // the strictest containment: recorded-dir parent (checked at
+    // parse), plain `.desktop` name (parse), not a symlink, and
+    // content that actually references this install root — a
+    // planted manifest naming someone else's desktop entry
+    // deletes nothing.
+    let dest_refs: Vec<String> = {
+        let mut v = vec![dest.display().to_string()];
+        if let Ok(canon) = dest.canonicalize() {
+            let c = canon.display().to_string();
+            if !v.contains(&c) {
+                v.push(c);
+            }
+        }
+        v
+    };
+    for f in &manifest.shortcut_files {
+        if symlink_or_nonfile(f) {
+            report.kept.push((
+                f.clone(),
+                "shortcut file is a symlink or not a regular file; left in place".into(),
+            ));
+            continue;
+        }
+        if !f.exists() {
+            continue;
+        }
+        let references_dest = open_nofollow_read(f)
+            .and_then(|file| {
+                let mut buf = Vec::new();
+                file.take(64 * 1024)
+                    .read_to_end(&mut buf)
+                    .map_err(|e| format!("read {}: {e}", f.display()))?;
+                Ok(String::from_utf8_lossy(&buf).into_owned())
+            })
+            .map(|text| dest_refs.iter().any(|d| text.contains(d.as_str())))
+            .unwrap_or(false);
+        if !references_dest {
+            report.kept.push((
+                f.clone(),
+                "shortcut file does not reference this install root; left in place".into(),
+            ));
+            continue;
+        }
+        if !dry_run {
             let _ = fs::remove_file(f);
         }
+    }
+    if !dry_run {
         // Deepest first; remove_dir only succeeds when empty,
         // so user files keep their directories.
         let mut sorted: Vec<PathBuf> = dirs.into_iter().collect();
@@ -1592,7 +2149,9 @@ pub fn uninstall(dest: &Path, force: bool, dry_run: bool) -> Result<UninstallRep
                 let _ = fs::remove_dir(dir);
             }
         }
-        let _ = fs::remove_dir_all(dest.join(META_DIR));
+        if !symlink_or_nondir(&dest.join(META_DIR)) {
+            let _ = fs::remove_dir_all(dest.join(META_DIR));
+        }
         report.root_removed = fs::remove_dir(dest).is_ok();
     }
     Ok(report)
@@ -2027,6 +2586,173 @@ mod tests {
         symlink(&victim, &meta).unwrap();
         assert!(uninstall(&dst, true, false).is_err());
         assert_eq!(fs::read_to_string(victim.join("keep.txt")).unwrap(), "keep");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn planted_journal_and_manifest_paths_refuse_whole() {
+        use std::os::unix::fs::symlink;
+        let base = temp_dir("planted");
+        let (src, dst, victim) = (base.join("payload"), base.join("app"), base.join("victim"));
+        make_payload(&src);
+        fs::create_dir_all(&victim).unwrap();
+        fs::write(victim.join("keep.txt"), "keep").unwrap();
+        fs::write(
+            victim.join("evil.desktop"),
+            "[Desktop Entry]\nExec=/bin/true\n",
+        )
+        .unwrap();
+        install(&test_manifest(), &request(&src, &dst, &["/VERYSILENT"])).unwrap();
+        let meta = dst.join(META_DIR);
+        // Each planted journal must refuse whole: recover errors,
+        // nothing in the victim tree is deleted or copied over,
+        // and the installed file is not rolled back piecemeal.
+        for journal in [
+            format!(
+                "# crabby install journal v1\nmkdir\t{}\n",
+                esc(&victim.join(META_DIR).display().to_string())
+            ),
+            format!(
+                "# crabby install journal v1\nmkdir\t{}\n",
+                esc(&dst.join("../victim").display().to_string())
+            ),
+            format!(
+                "# crabby install journal v1\nfile\tcrabbyfiles\t{}\n",
+                esc(&victim.join("keep.txt").display().to_string())
+            ),
+            "# crabby install journal v1\nfile\t../victim/keep.txt\t-\n".to_string(),
+            format!(
+                "# crabby install journal v1\nswept\tcrabbyfiles\t{}\n",
+                esc(&meta
+                    .join("backup/../../victim/keep.txt")
+                    .display()
+                    .to_string())
+            ),
+            "# crabby install journal v1\ncommit\nfile\tcrabbyfiles\t-\n".to_string(),
+            "file\tcrabbyfiles\t-\n".to_string(),
+            "# crabby install journal v1\nbogus\tx\n".to_string(),
+        ] {
+            fs::write(meta.join(JOURNAL_FILE), &journal).unwrap();
+            assert!(recover(&dst).is_err(), "journal must refuse: {journal:?}");
+            assert_eq!(fs::read_to_string(victim.join("keep.txt")).unwrap(), "keep");
+            assert_eq!(
+                fs::read_to_string(dst.join("crabbyfiles")).unwrap(),
+                "core-v1"
+            );
+        }
+        // Symlinked journal file refuses instead of being read.
+        fs::remove_file(meta.join(JOURNAL_FILE)).unwrap();
+        symlink(victim.join("keep.txt"), meta.join(JOURNAL_FILE)).unwrap();
+        assert!(recover(&dst).is_err());
+        fs::remove_file(meta.join(JOURNAL_FILE)).unwrap();
+
+        // Planted uninstall manifest: shortcut-file outside the
+        // recorded dir / not referencing dest, and traversal
+        // file entries, refuse or keep — never delete victim.
+        let good = fs::read_to_string(meta.join(MANIFEST_FILE)).unwrap();
+        let planted = format!(
+            "{good}shortcut-dir\t{}\nshortcut-file\t{}\n",
+            esc(&base.join("applications").display().to_string()),
+            esc(&victim.join("evil.desktop").display().to_string())
+        );
+        fs::write(meta.join(MANIFEST_FILE), planted).unwrap();
+        assert!(uninstall(&dst, true, false).is_err());
+        assert!(victim.join("evil.desktop").exists());
+        // No recorded dir, shape-valid .desktop that does not
+        // reference this install root: kept, not deleted.
+        let planted = format!(
+            "{good}shortcut-file\t{}\n",
+            esc(&victim.join("evil.desktop").display().to_string())
+        );
+        fs::write(meta.join(MANIFEST_FILE), planted).unwrap();
+        let un = uninstall(&dst, true, false).unwrap();
+        assert!(victim.join("evil.desktop").exists());
+        assert!(
+            un.kept
+                .iter()
+                .any(|(p, _)| p == &victim.join("evil.desktop")),
+            "{:?}",
+            un.kept
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_symlinks_refused_and_modes_masked() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let base = temp_dir("srcmode");
+        let (src, dst, victim) = (base.join("payload"), base.join("app"), base.join("victim"));
+        make_payload(&src);
+        fs::create_dir_all(&victim).unwrap();
+        fs::write(victim.join("secret"), "secret").unwrap();
+        // Symlinked payload file: target contents must not install.
+        fs::remove_file(src.join("crabby-terminal")).unwrap();
+        symlink(victim.join("secret"), src.join("crabby-terminal")).unwrap();
+        assert!(install(&test_manifest(), &request(&src, &dst, &["/VERYSILENT"])).is_err());
+        assert!(!dst.join("crabby-terminal").exists());
+        // Symlinked payload parent.
+        fs::remove_file(src.join("crabby-terminal")).unwrap();
+        fs::write(src.join("crabby-terminal"), "term").unwrap();
+        fs::remove_dir_all(src.join("docs")).unwrap();
+        symlink(&victim, src.join("docs")).unwrap();
+        assert!(install(&test_manifest(), &request(&src, &dst, &["/VERYSILENT"])).is_err());
+        fs::remove_file(src.join("docs")).unwrap();
+        fs::create_dir_all(src.join("docs")).unwrap();
+        fs::write(src.join("docs/guide.md"), "guide").unwrap();
+        // Setuid + world-writable executable and world-writable
+        // data file land masked: 0755 / 0644, no setuid.
+        fs::set_permissions(src.join("crabbyfiles"), fs::Permissions::from_mode(0o4777)).unwrap();
+        fs::set_permissions(src.join("docs/guide.md"), fs::Permissions::from_mode(0o666)).unwrap();
+        install(&test_manifest(), &request(&src, &dst, &["/VERYSILENT"])).unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode(&dst.join("crabbyfiles")), 0o755);
+        assert_eq!(mode(&dst.join("docs/guide.md")), 0o644);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn desktop_exec_quoting_and_name_validation() {
+        assert_eq!(
+            desktop_exec_value(Path::new("/opt/crabby/crabby-terminal")).unwrap(),
+            "/opt/crabby/crabby-terminal"
+        );
+        assert_eq!(
+            desktop_exec_value(Path::new("/home/a b/crabby-terminal")).unwrap(),
+            "\"/home/a b/crabby-terminal\""
+        );
+        assert_eq!(
+            desktop_exec_value(Path::new("/home/a\"b$c/crabby")).unwrap(),
+            "\"/home/a\\\"b\\$c/crabby\""
+        );
+        assert!(desktop_exec_value(Path::new("/home/a\nb/crabby")).is_err());
+        assert_eq!(
+            desktop_file_name("Crabby Terminal").unwrap(),
+            "Crabby-Terminal.desktop"
+        );
+        for bad in ["../evil", "a/b", "a\\b", "..", "", "a\nb"] {
+            assert!(desktop_file_name(bad).is_err(), "{bad:?}");
+        }
+        // End to end: dest with a space produces a quoted Exec.
+        let base = temp_dir("space dest");
+        let (src, dst) = (base.join("payload"), base.join("my app"));
+        make_payload(&src);
+        let shortcuts = base.join("applications");
+        let mut req = request(&src, &dst, &["/VERYSILENT"]);
+        req.shortcuts_dir = Some(shortcuts.clone());
+        install(&test_manifest(), &req).unwrap();
+        let text = fs::read_to_string(shortcuts.join("Crabby-Terminal.desktop")).unwrap();
+        assert!(
+            text.contains(&format!(
+                "Exec=\"{}\"",
+                dst.join("crabby-terminal").display()
+            )),
+            "{text}"
+        );
+        // And uninstall still removes it (content references dest).
+        uninstall(&dst, false, false).unwrap();
+        assert!(!shortcuts.join("Crabby-Terminal.desktop").exists());
         let _ = fs::remove_dir_all(&base);
     }
 }

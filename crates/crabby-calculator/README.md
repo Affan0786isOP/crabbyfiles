@@ -328,6 +328,23 @@ right; click an entry to reuse its result.
   truth tables, and GF(2^8) arithmetic. Agent verbs gain
   read-gated `option_price` / `next_prime` /
   `boolean_table` / `hull_area`.
+- `leap9` — Leap-9 depth: exact rational symbolic
+  polynomials (division/gcd/composition/Taylor shift/
+  rational-root factorisation/resultant), multivariate
+  optimisation (Nelder–Mead, gradient and coordinate
+  descent), ODE systems (RK4, adaptive Dormand–Prince RK45,
+  shooting boundary-value solver), signal processing
+  (window functions, Goertzel/magnitude spectrum/FIR and
+  biquad filters/Savitzky–Golay/resampling), information
+  theory (entropy/KL/JS/mutual information) and conjugate
+  Bayesian posteriors (Beta-Binomial with credible interval,
+  Normal-Normal, Gamma-Poisson), regression depth (ridge,
+  logistic, Huber-robust, k-NN, classification metrics,
+  ROC AUC), SI dimensional analysis with a dimension-checked
+  `Quantity`, and Kalman/alpha–beta trackers with PCA and
+  singular values. Agent verbs gain read-gated
+  `ratpoly_roots` / `spectral_peak` / `entropy` /
+  `units_compatible`.
 - `png` — dependency-free PNG writer for screenshot QA.
 
 ## Tests

@@ -1707,6 +1707,21 @@ impl FtpClient {
     /// advertisement no MFMT is sent and the server stamps the
     /// upload moment, as before.
     pub fn upload_dir(&mut self, local: &Path, remote: &str) -> Result<FtpUploadReport> {
+        self.upload_dir_progress(local, remote, &mut |_, _| true)
+    }
+
+    /// [`FtpClient::upload_dir`] with progress and cooperative
+    /// cancellation between entries: `progress(items_done, 0)`
+    /// (the total is not known before the walk) returning
+    /// `false` stops the walk and sets
+    /// [`FtpUploadReport::cancelled`]. A single file's STOR is
+    /// not interrupted mid-transfer.
+    pub fn upload_dir_progress(
+        &mut self,
+        local: &Path,
+        remote: &str,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Result<FtpUploadReport> {
         if remote.is_empty() || remote.contains(['\r', '\n']) {
             return invalid(format!("bad remote upload path: {remote:?}"));
         }
@@ -1717,7 +1732,7 @@ impl FtpClient {
         let remote = remote.trim_end_matches('/');
         let remote = if remote.is_empty() { "/" } else { remote };
         let mut report = FtpUploadReport::default();
-        self.upload_dir_inner(local, remote, &mut report);
+        self.upload_dir_inner(local, remote, &mut report, progress);
         Ok(report)
     }
 
@@ -1727,6 +1742,7 @@ impl FtpClient {
         local: &Path,
         remote: &str,
         report: &mut FtpUploadReport,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
     ) -> bool {
         match self.ensure_remote_dir(remote, report) {
             DirOutcome::Usable => {}
@@ -1743,6 +1759,13 @@ impl FtpClient {
         let mut entries: Vec<_> = entries.collect();
         entries.sort_by_key(|e| e.as_ref().map(|e| e.file_name()).unwrap_or_default());
         for entry in entries {
+            if !progress(
+                (report.files_uploaded + report.dirs_created + report.dirs_existing) as u64,
+                0,
+            ) {
+                report.cancelled = true;
+                return false;
+            }
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(e) => {
@@ -1782,7 +1805,7 @@ impl FtpClient {
                     .errors
                     .push(format!("{child_remote}: skipped, symlink not followed"));
             } else if file_type.is_dir() {
-                if !self.upload_dir_inner(&entry.path(), &child_remote, report) {
+                if !self.upload_dir_inner(&entry.path(), &child_remote, report, progress) {
                     return false;
                 }
             } else if file_type.is_file() {
@@ -1952,6 +1975,18 @@ impl FtpClient {
     /// LIST-only entries keep the download moment, since their
     /// dates carry no trustworthy instant.
     pub fn download_dir(&mut self, remote: &str, local: &Path) -> Result<FtpDownloadReport> {
+        self.download_dir_progress(remote, local, &mut |_, _| true)
+    }
+
+    /// [`FtpClient::download_dir`] with progress and cooperative
+    /// cancellation between entries (see
+    /// [`FtpClient::upload_dir_progress`]).
+    pub fn download_dir_progress(
+        &mut self,
+        remote: &str,
+        local: &Path,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Result<FtpDownloadReport> {
         if remote.is_empty() || remote.contains(['\r', '\n']) {
             return invalid(format!("bad remote download path: {remote:?}"));
         }
@@ -1964,7 +1999,7 @@ impl FtpClient {
         let remote = if remote.is_empty() { "/" } else { remote };
         let mut report = FtpDownloadReport::default();
         let mut budget = FtpWalkBudget::default();
-        self.download_dir_inner(remote, local, 0, &mut budget, &mut report);
+        self.download_dir_inner(remote, local, 0, &mut budget, &mut report, progress);
         Ok(report)
     }
 
@@ -1976,6 +2011,7 @@ impl FtpClient {
         depth: usize,
         budget: &mut FtpWalkBudget,
         report: &mut FtpDownloadReport,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
     ) -> bool {
         if depth > FTP_WALK_MAX_DEPTH {
             report.errors.push(format!(
@@ -2010,6 +2046,13 @@ impl FtpClient {
             if entry.name == "." || entry.name == ".." {
                 continue;
             }
+            if !progress(
+                (report.files_downloaded + report.dirs_created + report.dirs_existing) as u64,
+                0,
+            ) {
+                report.cancelled = true;
+                return false;
+            }
             if !budget.take() {
                 report.errors.push(format!(
                     "{remote}: stopped, more than {FTP_WALK_MAX_ENTRIES} entries"
@@ -2038,8 +2081,14 @@ impl FtpClient {
                     .errors
                     .push(format!("{child_remote}: skipped, symlink not followed"));
             } else if entry.is_dir {
-                if !self.download_dir_inner(&child_remote, &child_local, depth + 1, budget, report)
-                {
+                if !self.download_dir_inner(
+                    &child_remote,
+                    &child_local,
+                    depth + 1,
+                    budget,
+                    report,
+                    progress,
+                ) {
                     return false;
                 }
             } else if child_local.exists() {
@@ -2192,6 +2241,18 @@ impl FtpClient {
     /// server root `/` (refused outright — recursive delete must
     /// name a real folder).
     pub fn remove_dir_recursive(&mut self, remote: &str) -> Result<FtpDeleteReport> {
+        self.remove_dir_recursive_progress(remote, &mut |_, _| true)
+    }
+
+    /// [`FtpClient::remove_dir_recursive`] with progress and
+    /// cooperative cancellation between entries (see
+    /// [`FtpClient::upload_dir_progress`]). Cancellation never
+    /// removes a parent whose contents remain.
+    pub fn remove_dir_recursive_progress(
+        &mut self,
+        remote: &str,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Result<FtpDeleteReport> {
         let trimmed = remote.trim_end_matches('/');
         if trimmed.is_empty() || trimmed == "." || trimmed == ".." || remote.contains(['\r', '\n'])
         {
@@ -2199,7 +2260,7 @@ impl FtpClient {
         }
         let mut report = FtpDeleteReport::default();
         let mut budget = FtpWalkBudget::default();
-        self.remove_dir_recursive_inner(trimmed, 0, &mut budget, &mut report);
+        self.remove_dir_recursive_inner(trimmed, 0, &mut budget, &mut report, progress);
         Ok(report)
     }
 
@@ -2212,6 +2273,7 @@ impl FtpClient {
         depth: usize,
         budget: &mut FtpWalkBudget,
         report: &mut FtpDeleteReport,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
     ) -> bool {
         if depth > FTP_WALK_MAX_DEPTH {
             report.errors.push(format!(
@@ -2257,10 +2319,14 @@ impl FtpClient {
                 ));
                 continue;
             }
+            if !progress((report.files_deleted + report.dirs_deleted) as u64, 0) {
+                report.cancelled = true;
+                return false;
+            }
             seen.push(entry.name.clone());
             let child = ftp_join(remote, &entry.name);
             if entry.is_dir && !entry.is_symlink {
-                if !self.remove_dir_recursive_inner(&child, depth + 1, budget, report) {
+                if !self.remove_dir_recursive_inner(&child, depth + 1, budget, report, progress) {
                     return false;
                 }
             } else {
@@ -2275,6 +2341,9 @@ impl FtpClient {
                     }
                 }
             }
+        }
+        if report.cancelled {
+            return false;
         }
         if report.errors.len() > errors_before {
             report
@@ -2318,6 +2387,10 @@ pub struct FtpUploadReport {
     /// server with MFMT (only attempted when FEAT advertises it).
     pub mtimes_preserved: usize,
     pub errors: Vec<String>,
+    /// The progress callback requested cancellation; the walk
+    /// stopped between entries and counts describe what was
+    /// already transferred, never a completed tree.
+    pub cancelled: bool,
 }
 
 /// Outcome of a recursive FTP folder download; see
@@ -2339,6 +2412,8 @@ pub struct FtpDownloadReport {
     /// restored on the local copy.
     pub mtimes_preserved: usize,
     pub errors: Vec<String>,
+    /// See [`FtpUploadReport::cancelled`].
+    pub cancelled: bool,
 }
 
 /// Outcome of a recursive FTP folder delete; see
@@ -2350,6 +2425,10 @@ pub struct FtpDeleteReport {
     pub files_deleted: usize,
     pub dirs_deleted: usize,
     pub errors: Vec<String>,
+    /// See [`FtpUploadReport::cancelled`]. A cancelled delete
+    /// leaves every not-yet-removed item (and its parents) in
+    /// place.
+    pub cancelled: bool,
 }
 
 const FTP_WALK_MAX_DEPTH: usize = 64;
@@ -3966,6 +4045,36 @@ mod tests {
         assert!(!commands.iter().any(|c| c == "LIST /pub/Clean/link"));
         assert!(!commands.iter().any(|c| c == "RMD /pub/Photos"));
         assert!(!commands.iter().any(|c| c.contains("evil")));
+    }
+
+    #[test]
+    fn ftp_recursive_walks_cancel_between_entries() {
+        let (port, commands) = mock_ftp_tree();
+        let mut ftp = FtpClient::connect("127.0.0.1", port).unwrap();
+        ftp.login("roshan", "secret").unwrap();
+        // Cancel immediately: nothing deleted, report says so.
+        let report = ftp
+            .remove_dir_recursive_progress("/pub/Clean", &mut |_, _| false)
+            .unwrap();
+        assert!(report.cancelled, "{report:?}");
+        assert_eq!(report.files_deleted, 0);
+        assert_eq!(report.dirs_deleted, 0);
+        // Cancel after one entry: partial counts, parents stay.
+        let mut calls = 0;
+        let report = ftp
+            .remove_dir_recursive_progress("/pub/Clean", &mut |_, _| {
+                calls += 1;
+                calls <= 1
+            })
+            .unwrap();
+        assert!(report.cancelled, "{report:?}");
+        assert!(report.files_deleted < 4, "{report:?}");
+        ftp.quit();
+        let commands = commands.lock().unwrap();
+        assert!(
+            !commands.iter().any(|c| c == "RMD /pub/Clean"),
+            "parent never removed after cancel: {commands:?}"
+        );
     }
 
     #[test]
