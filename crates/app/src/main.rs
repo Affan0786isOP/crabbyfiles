@@ -864,6 +864,7 @@ struct App {
     open_with_dlg: Option<OpenWithDlg>,
     associations: crabby_core::AssociationStore,
     associations_path: PathBuf,
+    file_tools: Option<explorer_depth::FileToolsDlg>,
     git_badges: HashMap<PathBuf, GitBadge>,
     shelf: Vec<PathBuf>,
     shelf_open: bool,
@@ -1068,6 +1069,7 @@ impl App {
             open_with_dlg: None,
             associations: crabby_core::AssociationStore::load_from(&settings::associations_path()),
             associations_path: settings::associations_path(),
+            file_tools: None,
             git_badges: HashMap::new(),
             shelf: Vec::new(),
             shelf_open: false,
@@ -1850,6 +1852,8 @@ impl App {
         if entry.is_dir {
             let path = entry.path.clone();
             self.navigate(path);
+        } else if self.try_open_saved_search(&entry.path.clone()) {
+            // Imported as a collection view (or an error was reported).
         } else if self.try_open_archive(&entry.path.clone()) {
             // Browsing as a virtual folder (or an error was reported).
         } else if self.open_file_with_policy(entry) {
@@ -3162,6 +3166,7 @@ impl App {
 
         self.draw_focus_ring(&mut p, w, h);
         self.draw_overlays(&mut p, text, w, h);
+        self.draw_file_tools(&mut p, text, w, h);
         self.draw_crumb_overflow(&mut p, text, w);
         self.draw_typeahead(&mut p, text, w, h);
         self.draw_candidates(&mut p, text, w, h);
@@ -3593,6 +3598,7 @@ pub(crate) fn menu_icon_for(id: &str) -> Option<MenuIcon> {
         "trash" => MenuIcon::Trash,
         "nearby" => MenuIcon::Share,
         "tags" => MenuIcon::Tag,
+        "file-tools" => MenuIcon::Organize,
         "pin" => MenuIcon::Pin,
         "compare" => MenuIcon::Compare,
         "organize" => MenuIcon::Organize,
@@ -3819,6 +3825,7 @@ impl App {
                 item("nearby", i18n::t("menu.nearby"), ""),
                 item("compare", i18n::t("main.menu_compare"), ""),
                 item("organize", i18n::t("main.menu_auto_organize"), ""),
+                item("file-tools", i18n::t("tools.menu"), ""),
             ];
             // Archive actions: extract for a single archive file,
             // compress for any selection (same group).
@@ -4000,6 +4007,7 @@ impl App {
             "new-folder" => self.new_folder(),
             "paste" => window.request_clipboard_files(),
             "tags" => self.open_tag_dialog(),
+            "file-tools" => self.open_file_tools(),
             "pin" => self.toggle_pin_selected(),
             "compare" => self.open_compare(),
             "organize" => self.open_organize(),
@@ -4142,6 +4150,9 @@ impl App {
                     return;
                 }
             }
+        }
+        if button == MouseButton::Left && self.file_tools_click(x, y, w, h) {
+            return;
         }
         if button == MouseButton::Left && self.crumb_overflow_click(x, y, w) {
             return;

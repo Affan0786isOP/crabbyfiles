@@ -117,6 +117,15 @@
 //!   discovery (.desktop + mimeapps.list), user association
 //!   overrides/always-ask/recents sidecar, handler ranking,
 //!   Exec field-code launch plans (argv only), open decision
+//! - [`xattr`]: native extended attributes (Linux/macOS FFI,
+//!   Finder tags/labels/where-froms/quarantine, freedesktop tags,
+//!   Samba DOSATTRIB, checksum stamps; bplist00 reader/writer)
+//! - [`file_tools`]: split/join with hash-verified manifest and
+//!   secure erase (pass presets, hardlink/symlink/system refusals,
+//!   SSD/CoW honesty caveat)
+//! - [`saved_search`]: Windows `.search-ms` / `.library-ms` and
+//!   macOS `.savedSearch` interop (AQS + Spotlight predicate
+//!   translation with named unsupported clauses)
 
 pub mod agent;
 pub mod archive;
@@ -129,6 +138,7 @@ pub mod dup_detect;
 pub mod dup_plan;
 pub mod duplicates;
 pub mod entry;
+pub mod file_tools;
 pub mod folder_compare;
 pub mod grouping;
 pub mod index;
@@ -153,6 +163,7 @@ pub mod properties;
 pub mod qr;
 pub mod rar;
 pub mod rename;
+pub mod saved_search;
 pub mod search;
 pub mod sevenzip;
 pub mod sftp;
@@ -171,6 +182,7 @@ pub mod watch;
 pub mod watch_coalesce;
 pub mod watch_session;
 pub mod watch_snapshot;
+pub mod xattr;
 pub mod xz;
 pub mod zipcrypto;
 pub mod zstd;

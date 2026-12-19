@@ -27,6 +27,7 @@ use crate::helper::{
     valid_locale, valid_mount, valid_role, valid_timezone, valid_username, ParsedManifest,
     ParsedPartition, JOB_TABLE,
 };
+use crate::install_journal::{classify, verdict_summary, InstallJournal, RecoveryFacts};
 use crate::manifest::{sha256_hex, Refusal};
 use std::collections::BTreeSet;
 use std::io::{Seek, SeekFrom, Write};
@@ -919,6 +920,100 @@ pub fn execute_sandbox(
     target_root: &Path,
     machine_id_hex: &str,
 ) -> Result<SandboxOutcome, Vec<Refusal>> {
+    execute_sandbox_inner(
+        manifest,
+        image,
+        target_root,
+        machine_id_hex,
+        None,
+        &mut None,
+    )
+}
+
+/// [`execute_sandbox`] with the interrupted-install recovery
+/// journal written as the run progresses: created (validated,
+/// dispatched) after preflight passes and before any write,
+/// then saved atomically at every job start/done/failure and
+/// at completion. A pre-existing journal is never overwritten
+/// or deleted — it is recovery evidence — so its presence
+/// refuses with the classifier's verdict for this manifest.
+/// A journal save failure mid-run fails the run rather than
+/// continuing unjournaled. Sandbox form only; real execution
+/// stays gate-refused.
+pub fn execute_sandbox_journaled(
+    manifest: &ParsedManifest,
+    image: &Path,
+    target_root: &Path,
+    machine_id_hex: &str,
+    journal_path: &Path,
+) -> Result<SandboxOutcome, Vec<Refusal>> {
+    if std::fs::symlink_metadata(journal_path).is_ok() {
+        return Err(vec![match InstallJournal::load(journal_path) {
+            Ok(existing) => {
+                let verdict = classify(
+                    &existing,
+                    &RecoveryFacts {
+                        manifest_digest: Some(manifest.digest_hex.clone()),
+                        disk_serial: if manifest.disk_serial.is_empty() {
+                            None
+                        } else {
+                            Some(manifest.disk_serial.clone())
+                        },
+                        target_present: true,
+                    },
+                );
+                refusal(
+                    "journal-exists",
+                    format!(
+                        "recovery journal {} already exists ({}); refusing to                          overwrite recovery evidence — inspect it with                          --journal-status and remove it explicitly to start afresh",
+                        journal_path.display(),
+                        verdict_summary(&verdict)
+                    ),
+                )
+            }
+            Err(e) => refusal(
+                "journal-unreadable",
+                format!(
+                    "recovery journal {} exists but cannot be read exactly ({e});                      refusing to overwrite it",
+                    journal_path.display()
+                ),
+            ),
+        }]);
+    }
+    let mut journal: Option<InstallJournal> = None;
+    let outcome = execute_sandbox_inner(
+        manifest,
+        image,
+        target_root,
+        machine_id_hex,
+        Some(journal_path),
+        &mut journal,
+    )?;
+    if let Some(mut journal) = journal {
+        journal
+            .complete()
+            .and_then(|()| journal.save(journal_path))
+            .map_err(|e| {
+                vec![refusal(
+                    "journal-write-failed",
+                    format!(
+                        "sandbox execution completed but the recovery journal {}                          could not be marked completed ({e}); the journal still                          shows the run in progress",
+                        journal_path.display()
+                    ),
+                )]
+            })?;
+    }
+    Ok(outcome)
+}
+
+fn execute_sandbox_inner(
+    manifest: &ParsedManifest,
+    image: &Path,
+    target_root: &Path,
+    machine_id_hex: &str,
+    journal_path: Option<&Path>,
+    journal_out: &mut Option<InstallJournal>,
+) -> Result<SandboxOutcome, Vec<Refusal>> {
     let mut refusals = Vec::new();
     // LUKS cannot be faked: refuse before touching anything.
     if manifest.encrypt_root || manifest.jobs.iter().any(|j| j.module == "luks") {
@@ -1033,6 +1128,29 @@ pub fn execute_sandbox(
     if !refusals.is_empty() {
         return Err(refusals);
     }
+    // Preflight passed and nothing is written yet: create
+    // the recovery journal now, so a refusal above leaves
+    // no journal behind and every write below is journaled.
+    if let Some(path) = journal_path {
+        let created = InstallJournal::from_parsed(manifest).and_then(|mut journal| {
+            journal.mark_validated()?;
+            journal.mark_dispatched()?;
+            journal.save(path)?;
+            Ok(journal)
+        });
+        match created {
+            Ok(journal) => *journal_out = Some(journal),
+            Err(e) => {
+                return Err(vec![refusal(
+                    "journal-write-failed",
+                    format!(
+                        "recovery journal {} could not be created ({e});                          refusing to execute unjournaled, nothing written",
+                        path.display()
+                    ),
+                )]);
+            }
+        }
+    }
 
     // Weights summed in u64: a hostile weight list cannot
     // wrap the progress denominator.
@@ -1045,6 +1163,7 @@ pub fn execute_sandbox(
     let mut events = Vec::new();
     let mut written: Vec<String> = Vec::new();
     let mut gpt_started = false;
+    let mut journal = journal_out.take();
     let mut run = |events: &mut Vec<String>,
                    written: &mut Vec<String>,
                    gpt_started: &mut bool|
@@ -1084,129 +1203,148 @@ pub fn execute_sandbox(
         // partition table. The partition job's events are
         // emitted when it actually runs, at the end.
         let mut deferred_partition = None;
-        for job in &manifest.jobs {
+        for (index, job) in manifest.jobs.iter().enumerate() {
             if job.module == "partition" {
-                deferred_partition = Some(job);
+                deferred_partition = Some((index, job));
                 continue;
             }
             events.push(event_line("job_started", &[("job", job.module.as_str())]));
-            match job.module.as_str() {
-                "mount" => {
-                    for layout in &layouts {
-                        let mount = &layout.partition.mount;
-                        // Only allowlisted mounts get a
-                        // directory; swap (and root, the
-                        // target root itself) get none.
-                        if mount == "swap" || mount == "/" {
-                            continue;
-                        }
-                        if !valid_mount(mount) {
-                            return Err(format!("mount {mount:?} is not allowlisted; refusing"));
-                        }
-                        let relative = mount.trim_start_matches('/');
-                        create_target_dir(target_root, relative)?;
-                    }
-                }
-                "unpackfs" => {
-                    for dir in ["etc", "usr/bin", "var/lib/crabby", "home", "boot/grub"] {
-                        create_target_dir(target_root, dir)?;
-                    }
-                    // The manifest seals generated-file hashes,
-                    // not bytes: materialise each at its sealed
-                    // mode, empty; config jobs below overwrite
-                    // the ones they own with real content.
-                    for file in &manifest.files {
-                        // Annotated entries are operations, not
-                        // literal filenames: "(append)" content
-                        // appends to the base file (the users
-                        // job writes the real account files),
-                        // "(symlink)" is a symlink whose sealed
-                        // content names the target.
-                        if let Some(base) = file.path.strip_suffix(" (append)") {
-                            write_target_file(
-                                target_root,
-                                base,
-                                "",
-                                parse_mode(&file.mode),
-                                written,
-                            )?;
-                        } else if let Some(base) = file.path.strip_suffix(" (symlink)") {
-                            write_symlink_entry(target_root, base, &manifest.timezone, written)?;
-                        } else {
-                            write_target_file(
-                                target_root,
-                                &file.path,
-                                "",
-                                parse_mode(&file.mode),
-                                written,
-                            )?;
+            if let (Some(journal), Some(path)) = (journal.as_mut(), journal_path) {
+                journal
+                    .job_started(index)
+                    .and_then(|()| journal.save(path))
+                    .map_err(|e| {
+                        format!(
+                            "recovery journal {}: {e}; refusing to continue unjournaled",
+                            path.display()
+                        )
+                    })?;
+            }
+            let step = (|| -> Result<(), String> {
+                match job.module.as_str() {
+                    "mount" => {
+                        for layout in &layouts {
+                            let mount = &layout.partition.mount;
+                            // Only allowlisted mounts get a
+                            // directory; swap (and root, the
+                            // target root itself) get none.
+                            if mount == "swap" || mount == "/" {
+                                continue;
+                            }
+                            if !valid_mount(mount) {
+                                return Err(format!(
+                                    "mount {mount:?} is not allowlisted; refusing"
+                                ));
+                            }
+                            let relative = mount.trim_start_matches('/');
+                            create_target_dir(target_root, relative)?;
                         }
                     }
-                    write_target_file(
-                        target_root,
-                        "var/lib/crabby/install-manifest.txt",
-                        &format!(
-                            "digest_sha256={}\nmode={}\nhostname={}\nusername={}\n",
-                            manifest.digest_hex,
-                            manifest.mode,
-                            manifest.hostname,
-                            manifest.username
-                        ),
-                        0o644,
-                        written,
-                    )?;
-                }
-                "machineid" => {
-                    write_target_file(
-                        target_root,
-                        "etc/machine-id",
-                        &format!("{machine_id_hex}\n"),
-                        0o444,
-                        written,
-                    )?;
-                }
-                "fstab" => {
-                    let mut fstab = String::from(
-                        "# Generated by crabby-installer-helper (sandbox execution)\n",
-                    );
-                    for layout in &layouts {
-                        let p = &layout.partition;
-                        if p.mount.is_empty() {
-                            continue;
+                    "unpackfs" => {
+                        for dir in ["etc", "usr/bin", "var/lib/crabby", "home", "boot/grub"] {
+                            create_target_dir(target_root, dir)?;
                         }
-                        let pass = if p.mount == "/" { 1 } else { 2 };
-                        fstab.push_str(&format!(
-                            "PARTUUID={} {} {} defaults 0 {}\n",
-                            layout.partuuid, p.mount, p.fs, pass
-                        ));
+                        // The manifest seals generated-file hashes,
+                        // not bytes: materialise each at its sealed
+                        // mode, empty; config jobs below overwrite
+                        // the ones they own with real content.
+                        for file in &manifest.files {
+                            // Annotated entries are operations, not
+                            // literal filenames: "(append)" content
+                            // appends to the base file (the users
+                            // job writes the real account files),
+                            // "(symlink)" is a symlink whose sealed
+                            // content names the target.
+                            if let Some(base) = file.path.strip_suffix(" (append)") {
+                                write_target_file(
+                                    target_root,
+                                    base,
+                                    "",
+                                    parse_mode(&file.mode),
+                                    written,
+                                )?;
+                            } else if let Some(base) = file.path.strip_suffix(" (symlink)") {
+                                write_symlink_entry(
+                                    target_root,
+                                    base,
+                                    &manifest.timezone,
+                                    written,
+                                )?;
+                            } else {
+                                write_target_file(
+                                    target_root,
+                                    &file.path,
+                                    "",
+                                    parse_mode(&file.mode),
+                                    written,
+                                )?;
+                            }
+                        }
+                        write_target_file(
+                            target_root,
+                            "var/lib/crabby/install-manifest.txt",
+                            &format!(
+                                "digest_sha256={}\nmode={}\nhostname={}\nusername={}\n",
+                                manifest.digest_hex,
+                                manifest.mode,
+                                manifest.hostname,
+                                manifest.username
+                            ),
+                            0o644,
+                            written,
+                        )?;
                     }
-                    write_target_file(target_root, "etc/fstab", &fstab, 0o644, written)?;
-                }
-                "locale" => {
-                    write_target_file(
-                        target_root,
-                        "etc/locale.conf",
-                        &format!("LANG={}\n", manifest.locale),
-                        0o644,
-                        written,
-                    )?;
-                    write_target_file(
-                        target_root,
-                        "etc/timezone",
-                        &format!("{}\n", manifest.timezone),
-                        0o644,
-                        written,
-                    )?;
-                }
-                "keyboard" => {
-                    write_target_file(
-                        target_root,
-                        "etc/vconsole.conf",
-                        &format!("KEYMAP={}\n", manifest.keyboard),
-                        0o644,
-                        written,
-                    )?;
-                    write_target_file(
+                    "machineid" => {
+                        write_target_file(
+                            target_root,
+                            "etc/machine-id",
+                            &format!("{machine_id_hex}\n"),
+                            0o444,
+                            written,
+                        )?;
+                    }
+                    "fstab" => {
+                        let mut fstab = String::from(
+                            "# Generated by crabby-installer-helper (sandbox execution)\n",
+                        );
+                        for layout in &layouts {
+                            let p = &layout.partition;
+                            if p.mount.is_empty() {
+                                continue;
+                            }
+                            let pass = if p.mount == "/" { 1 } else { 2 };
+                            fstab.push_str(&format!(
+                                "PARTUUID={} {} {} defaults 0 {}\n",
+                                layout.partuuid, p.mount, p.fs, pass
+                            ));
+                        }
+                        write_target_file(target_root, "etc/fstab", &fstab, 0o644, written)?;
+                    }
+                    "locale" => {
+                        write_target_file(
+                            target_root,
+                            "etc/locale.conf",
+                            &format!("LANG={}\n", manifest.locale),
+                            0o644,
+                            written,
+                        )?;
+                        write_target_file(
+                            target_root,
+                            "etc/timezone",
+                            &format!("{}\n", manifest.timezone),
+                            0o644,
+                            written,
+                        )?;
+                    }
+                    "keyboard" => {
+                        write_target_file(
+                            target_root,
+                            "etc/vconsole.conf",
+                            &format!("KEYMAP={}\n", manifest.keyboard),
+                            0o644,
+                            written,
+                        )?;
+                        write_target_file(
                         target_root,
                         "etc/default/keyboard",
                         &format!(
@@ -1216,111 +1354,133 @@ pub fn execute_sandbox(
                         0o644,
                         written,
                     )?;
-                }
-                "users" => {
-                    let user = &manifest.username;
-                    let groups = if manifest.admin {
-                        "sudo,audio,video,plugdev"
-                    } else {
-                        "audio,video,plugdev"
-                    };
-                    write_target_file(
-                        target_root,
-                        "etc/passwd",
-                        &format!(
-                            "root:x:0:0:root:/root:/bin/bash\n\
+                    }
+                    "users" => {
+                        let user = &manifest.username;
+                        let groups = if manifest.admin {
+                            "sudo,audio,video,plugdev"
+                        } else {
+                            "audio,video,plugdev"
+                        };
+                        write_target_file(
+                            target_root,
+                            "etc/passwd",
+                            &format!(
+                                "root:x:0:0:root:/root:/bin/bash\n\
                              {user}:x:1000:1000:{user}:/home/{user}:/bin/bash\n"
-                        ),
-                        0o644,
-                        written,
-                    )?;
-                    // Locked: no secret ever travels in the
-                    // request; first boot sets the password.
-                    write_target_file(
-                        target_root,
-                        "etc/shadow",
-                        &format!("root:!:19000:0:99999:7:::\n{user}:!:19000:0:99999:7:::\n"),
-                        0o640,
-                        written,
-                    )?;
-                    write_target_file(
-                        target_root,
-                        "etc/group",
-                        &format!(
-                            "{user}:x:1000:\nsudo:x:27:{}\n",
-                            if manifest.admin { user.as_str() } else { "" }
-                        ),
-                        0o644,
-                        written,
-                    )?;
-                    write_target_file(
-                        target_root,
-                        "etc/crabby/user-groups.conf",
-                        &format!("user={user}\ngroups={groups}\n"),
-                        0o644,
-                        written,
-                    )?;
-                    create_target_dir(target_root, &format!("home/{user}"))?;
-                }
-                "displaymanager" => {
-                    write_target_file(
-                        target_root,
-                        "etc/crabby/displaymanager.conf",
-                        &format!(
-                            "autologin={}\nuser={}\n",
-                            manifest.autologin, manifest.username
-                        ),
-                        0o644,
-                        written,
-                    )?;
-                }
-                "grub" => {
-                    let root = layouts
-                        .iter()
-                        .find(|l| l.partition.mount == "/")
-                        .map(|l| l.partuuid.as_str())
-                        .unwrap_or("-");
-                    write_target_file(
-                        target_root,
-                        "etc/hostname",
-                        &format!("{}\n", manifest.hostname),
-                        0o644,
-                        written,
-                    )?;
-                    write_target_file(
-                        target_root,
-                        "etc/hosts",
-                        &format!("127.0.0.1 localhost\n127.0.1.1 {}\n", manifest.hostname),
-                        0o644,
-                        written,
-                    )?;
-                    write_target_file(
-                        target_root,
-                        "boot/grub/grub.cfg",
-                        &format!(
-                            "set timeout=5\nmenuentry \"CrabbyFiles\" {{\n    \
+                            ),
+                            0o644,
+                            written,
+                        )?;
+                        // Locked: no secret ever travels in the
+                        // request; first boot sets the password.
+                        write_target_file(
+                            target_root,
+                            "etc/shadow",
+                            &format!("root:!:19000:0:99999:7:::\n{user}:!:19000:0:99999:7:::\n"),
+                            0o640,
+                            written,
+                        )?;
+                        write_target_file(
+                            target_root,
+                            "etc/group",
+                            &format!(
+                                "{user}:x:1000:\nsudo:x:27:{}\n",
+                                if manifest.admin { user.as_str() } else { "" }
+                            ),
+                            0o644,
+                            written,
+                        )?;
+                        write_target_file(
+                            target_root,
+                            "etc/crabby/user-groups.conf",
+                            &format!("user={user}\ngroups={groups}\n"),
+                            0o644,
+                            written,
+                        )?;
+                        create_target_dir(target_root, &format!("home/{user}"))?;
+                    }
+                    "displaymanager" => {
+                        write_target_file(
+                            target_root,
+                            "etc/crabby/displaymanager.conf",
+                            &format!(
+                                "autologin={}\nuser={}\n",
+                                manifest.autologin, manifest.username
+                            ),
+                            0o644,
+                            written,
+                        )?;
+                    }
+                    "grub" => {
+                        let root = layouts
+                            .iter()
+                            .find(|l| l.partition.mount == "/")
+                            .map(|l| l.partuuid.as_str())
+                            .unwrap_or("-");
+                        write_target_file(
+                            target_root,
+                            "etc/hostname",
+                            &format!("{}\n", manifest.hostname),
+                            0o644,
+                            written,
+                        )?;
+                        write_target_file(
+                            target_root,
+                            "etc/hosts",
+                            &format!("127.0.0.1 localhost\n127.0.1.1 {}\n", manifest.hostname),
+                            0o644,
+                            written,
+                        )?;
+                        write_target_file(
+                            target_root,
+                            "boot/grub/grub.cfg",
+                            &format!(
+                                "set timeout=5\nmenuentry \"CrabbyFiles\" {{\n    \
                              linux /boot/vmlinuz root=PARTUUID={root} ro quiet\n    \
                              initrd /boot/initrd.img\n}}\n"
-                        ),
-                        0o644,
-                        written,
-                    )?;
+                            ),
+                            0o644,
+                            written,
+                        )?;
+                    }
+                    "persistence" => {
+                        write_target_file(
+                            target_root,
+                            "etc/crabby/persistence.conf",
+                            "enabled=true\nscope=home\n",
+                            0o644,
+                            written,
+                        )?;
+                    }
+                    "umount" => {}
+                    other => {
+                        return Err(format!(
+                            "job {other} has no sandbox executor; refusing mid-run"
+                        ));
+                    }
                 }
-                "persistence" => {
-                    write_target_file(
-                        target_root,
-                        "etc/crabby/persistence.conf",
-                        "enabled=true\nscope=home\n",
-                        0o644,
-                        written,
-                    )?;
+                Ok(())
+            })();
+            if let Err(message) = step {
+                if let (Some(journal), Some(path)) = (journal.as_mut(), journal_path) {
+                    let _ = journal
+                        .job_failed(index, "sandbox-job-failed")
+                        .and_then(|()| journal.save(path));
                 }
-                "umount" => {}
-                other => {
-                    return Err(format!(
-                        "job {other} has no sandbox executor; refusing mid-run"
-                    ));
-                }
+                return Err(message);
+            }
+            if let (Some(journal), Some(path)) = (journal.as_mut(), journal_path) {
+                journal
+                    .job_done(index)
+                    .and_then(|()| journal.save(path))
+                    .map_err(|e| {
+                        format!(
+                            "recovery journal {}: {e}; job {} completed but is                              not recorded done",
+                            path.display(),
+                            job.module
+                        )
+                    })?;
             }
             done_weight += u64::from(job.weight.max(1));
             let percent = (done_weight.saturating_mul(100) / total_weight.max(1)).to_string();
@@ -1330,10 +1490,39 @@ pub fn execute_sandbox(
             ));
         }
         // Tree complete: now, and only now, write the GPT.
-        if let Some(job) = deferred_partition {
+        if let Some((index, job)) = deferred_partition {
             events.push(event_line("job_started", &[("job", job.module.as_str())]));
+            if let (Some(journal), Some(path)) = (journal.as_mut(), journal_path) {
+                journal
+                    .job_started(index)
+                    .and_then(|()| journal.save(path))
+                    .map_err(|e| {
+                        format!(
+                            "recovery journal {}: {e}; refusing to write the GPT unjournaled",
+                            path.display()
+                        )
+                    })?;
+            }
             *gpt_started = true;
-            write_gpt(image, manifest, &layouts, image_bytes)?;
+            if let Err(message) = write_gpt(image, manifest, &layouts, image_bytes) {
+                if let (Some(journal), Some(path)) = (journal.as_mut(), journal_path) {
+                    let _ = journal
+                        .job_failed(index, "sandbox-job-failed")
+                        .and_then(|()| journal.save(path));
+                }
+                return Err(message);
+            }
+            if let (Some(journal), Some(path)) = (journal.as_mut(), journal_path) {
+                journal
+                    .job_done(index)
+                    .and_then(|()| journal.save(path))
+                    .map_err(|e| {
+                        format!(
+                            "recovery journal {}: {e}; GPT written but partition                              job is not recorded done",
+                            path.display()
+                        )
+                    })?;
+            }
             done_weight += u64::from(job.weight.max(1));
             let percent = (done_weight.saturating_mul(100) / total_weight.max(1)).to_string();
             events.push(event_line(
@@ -1344,7 +1533,7 @@ pub fn execute_sandbox(
         sync_dir_best_effort(Some(target_root));
         Ok(())
     };
-    match run(&mut events, &mut written, &mut gpt_started) {
+    let result = match run(&mut events, &mut written, &mut gpt_started) {
         Ok(()) => Ok(SandboxOutcome {
             events,
             files_written: written,
@@ -1370,7 +1559,9 @@ pub fn execute_sandbox(
             };
             Err(vec![refusal("sandbox-execution-failed", message)])
         }
-    }
+    };
+    *journal_out = journal;
+    result
 }
 
 #[cfg(test)]
@@ -2015,6 +2206,118 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn journaled_execution_records_completed_journal() {
+        use crate::install_journal::{JobPhase, JournalPhase};
+        let manifest = parsed();
+        let dir = temp_dir("journaled-ok");
+        let image = image_in(&dir, 600);
+        let root = dir.join("target");
+        let journal_path = dir.join("install.journal");
+        let outcome =
+            execute_sandbox_journaled(&manifest, &image, &root, MACHINE_ID, &journal_path).unwrap();
+        assert!(!outcome.events.is_empty());
+        let journal = InstallJournal::load(&journal_path).unwrap();
+        assert_eq!(journal.phase, JournalPhase::Completed);
+        assert_eq!(journal.manifest_digest, manifest.digest_hex);
+        assert_eq!(journal.jobs.len(), manifest.jobs.len());
+        assert!(journal.jobs.iter().all(|j| j.phase == JobPhase::Done));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&journal_path)
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn journaled_execution_refuses_existing_journal_untouched() {
+        let manifest = parsed();
+        let dir = temp_dir("journaled-exists");
+        let image = image_in(&dir, 600);
+        let root = dir.join("target");
+        let journal_path = dir.join("install.journal");
+        std::fs::write(&journal_path, "not a journal\n").unwrap();
+        let err = execute_sandbox_journaled(&manifest, &image, &root, MACHINE_ID, &journal_path)
+            .unwrap_err();
+        assert_eq!(err[0].code, "journal-unreadable");
+        assert_eq!(
+            std::fs::read_to_string(&journal_path).unwrap(),
+            "not a journal\n"
+        );
+        assert!(!root.exists(), "nothing executed");
+        // A parseable journal refuses with the verdict and
+        // is likewise left byte-identical.
+        let mut existing = InstallJournal::from_parsed(&manifest).unwrap();
+        existing.mark_validated().unwrap();
+        existing.save(&journal_path).unwrap();
+        let before = std::fs::read(&journal_path).unwrap();
+        let err = execute_sandbox_journaled(&manifest, &image, &root, MACHINE_ID, &journal_path)
+            .unwrap_err();
+        assert_eq!(err[0].code, "journal-exists");
+        assert!(err[0].message.contains("not started"), "{}", err[0].message);
+        assert_eq!(std::fs::read(&journal_path).unwrap(), before);
+        assert!(!root.exists(), "nothing executed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn journaled_preflight_refusal_leaves_no_journal() {
+        let mut manifest = parsed();
+        manifest.encrypt_root = true;
+        let dir = temp_dir("journaled-preflight");
+        let image = image_in(&dir, 600);
+        let root = dir.join("target");
+        let journal_path = dir.join("install.journal");
+        let err = execute_sandbox_journaled(&manifest, &image, &root, MACHINE_ID, &journal_path)
+            .unwrap_err();
+        assert!(err.iter().any(|r| r.code == "luks-unavailable"));
+        assert!(
+            !journal_path.exists(),
+            "preflight refusal writes no journal"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn journaled_mid_run_failure_records_failed_job() {
+        use crate::install_journal::{JobPhase, JournalPhase};
+        let mut manifest = parsed();
+        manifest
+            .files
+            .push(file_entry(&format!("etc/{}", "a".repeat(300)), "0644"));
+        let dir = temp_dir("journaled-failure");
+        let image = image_in(&dir, 600);
+        let root = dir.join("target");
+        let journal_path = dir.join("install.journal");
+        let err = execute_sandbox_journaled(&manifest, &image, &root, MACHINE_ID, &journal_path)
+            .unwrap_err();
+        assert_eq!(err[0].code, "sandbox-execution-failed");
+        assert!(head_is_zero(&image), "GPT untouched on tree failure");
+        let journal = InstallJournal::load(&journal_path).unwrap();
+        assert_eq!(journal.phase, JournalPhase::Failed);
+        assert_eq!(journal.failure_code.as_deref(), Some("sandbox-job-failed"));
+        let failed: Vec<&str> = journal
+            .jobs
+            .iter()
+            .filter(|j| j.phase == JobPhase::Failed)
+            .map(|j| j.module.as_str())
+            .collect();
+        assert_eq!(failed, ["unpackfs"]);
+        // Partition never started (GPT is written last).
+        let partition = journal
+            .jobs
+            .iter()
+            .find(|j| j.module == "partition")
+            .unwrap();
+        assert_eq!(partition.phase, JobPhase::Pending);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn tree_failure_leaves_image_untouched_and_states_partial_tree() {
         // A file entry with an over-long component fails
         // mid-unpackfs, after earlier tree writes. The GPT

@@ -20,6 +20,22 @@ version (currently 0.2.0, pre-release; packaging prep on
   stay exempt snapshots). Mutation fixtures in the checker
   self-test and `test-packaging.py`. Offline only; nothing
   signed, submitted, or published.
+### Journal-wired sandbox execution (2026-12-18)
+- **Recovery journal written during sandbox runs**: the
+  #639 journal/classifier had no writer. New
+  `InstallJournal::from_parsed` and
+  `execute_sandbox_journaled` (helper
+  `--execute-sandbox ... --journal <path>`, strict rc2,
+  sandbox-only) create the journal validated/dispatched
+  after preflight passes (a preflight refusal leaves no
+  journal), save it atomically at every job
+  start/done/failure, and mark it completed at the end.
+  A pre-existing journal is never overwritten — presence
+  refuses with the classifier verdict, corrupt refuses
+  untouched — and a mid-run save failure fails the run
+  rather than continuing unjournaled. Sandbox form only;
+  real execution stays gate-refused, journal placement
+  and resume/power-loss proof owed (gates 3/5).
 
 ### Family-gate seam for login/lock (2026-12-18)
 - **Login/lock consult family decisions**: shell

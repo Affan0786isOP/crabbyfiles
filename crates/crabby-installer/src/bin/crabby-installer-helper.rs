@@ -20,7 +20,7 @@ use crabby_installer::helper::{
     secret_requirement, validate_binding, validate_request, ParsedManifest, PeerCred, Secret,
     SecretRequirement, MAX_REQUEST_BYTES, MAX_SECRET_BYTES,
 };
-use crabby_installer::helper_exec::execute_sandbox;
+use crabby_installer::helper_exec::{execute_sandbox, execute_sandbox_journaled};
 use crabby_installer::manifest::Refusal;
 use crabby_installer::probe::probe_live_system;
 use std::io::Read;
@@ -28,7 +28,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 const USAGE: &str = "usage: crabby-installer-helper (--validate | --execute | \
-                     --execute-sandbox <image> --target-root <dir>) \
+                     --execute-sandbox <image> --target-root <dir> [--journal <path>]) \
                      [--request <file> | --socket <path>] [--audit-log <path>] \
                      [--allow-uid <uid>] [--secret-fd <fd>]\n\
                      One sealed-manifest request per invocation. --validate proves the\n\
@@ -56,6 +56,7 @@ struct Args {
     secret_fd: Option<i32>,
     sandbox_image: Option<PathBuf>,
     target_root: Option<PathBuf>,
+    journal: Option<PathBuf>,
 }
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
@@ -67,6 +68,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut secret_fd: Option<i32> = None;
     let mut sandbox_image: Option<PathBuf> = None;
     let mut target_root: Option<PathBuf> = None;
+    let mut journal: Option<PathBuf> = None;
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
@@ -97,6 +99,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 }
             }
             "--target-root" => take_value(&mut target_root, "--target-root")?,
+            "--journal" => take_value(&mut journal, "--journal")?,
             "--request" => take_value(&mut request, "--request")?,
             "--socket" => take_value(&mut socket, "--socket")?,
             "--audit-log" => take_value(&mut audit_log, "--audit-log")?,
@@ -140,6 +143,9 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     if mode != Mode::ExecuteSandbox && target_root.is_some() {
         return Err("--target-root is only valid with --execute-sandbox".into());
     }
+    if mode != Mode::ExecuteSandbox && journal.is_some() {
+        return Err("--journal is only valid with --execute-sandbox".into());
+    }
     Ok(Args {
         mode,
         request,
@@ -149,6 +155,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         secret_fd,
         sandbox_image,
         target_root,
+        journal,
     })
 }
 
@@ -525,7 +532,17 @@ fn run(args: Args) -> (String, u8) {
                 Ok(machine_id) => {
                     let image = args.sandbox_image.as_ref().expect("sandbox image parsed");
                     let root = args.target_root.as_ref().expect("target root parsed");
-                    match execute_sandbox(m, image, root, &machine_id) {
+                    let outcome = match &args.journal {
+                        Some(journal) => {
+                            events.push_str(&event_line(
+                                "journal",
+                                &[("path", &journal.display().to_string())],
+                            ));
+                            execute_sandbox_journaled(m, image, root, &machine_id, journal)
+                        }
+                        None => execute_sandbox(m, image, root, &machine_id),
+                    };
+                    match outcome {
                         Ok(outcome) => {
                             for event in &outcome.events {
                                 events.push_str(event);
@@ -653,6 +670,40 @@ mod tests {
         ]))
         .is_ok());
         assert!(parse_args(&args(&["--execute-sandbox", "disk.img"])).is_err());
+        let journaled = parse_args(&args(&[
+            "--execute-sandbox",
+            "disk.img",
+            "--target-root",
+            "target",
+            "--journal",
+            "install.journal",
+        ]))
+        .unwrap();
+        assert_eq!(
+            journaled.journal.as_deref(),
+            Some(std::path::Path::new("install.journal"))
+        );
+        assert!(parse_args(&args(&["--validate", "--journal", "j"])).is_err());
+        assert!(parse_args(&args(&["--execute", "--journal", "j"])).is_err());
+        assert!(parse_args(&args(&[
+            "--execute-sandbox",
+            "disk.img",
+            "--target-root",
+            "target",
+            "--journal",
+        ]))
+        .is_err());
+        assert!(parse_args(&args(&[
+            "--execute-sandbox",
+            "disk.img",
+            "--target-root",
+            "target",
+            "--journal",
+            "a",
+            "--journal",
+            "b",
+        ]))
+        .is_err());
         assert!(parse_args(&args(&["--validate", "--target-root", "target"])).is_err());
         assert!(parse_args(&args(&[
             "--execute-sandbox",
