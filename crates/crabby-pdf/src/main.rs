@@ -6540,7 +6540,7 @@ fn parse_args() -> (Option<PathBuf>, Theme) {
             "--help" | "-h" => {
                 println!(
                     "Crabby PDF - reader and editor-lite on the Crabby engine\n\
-                     Usage: crabby-pdf [file.pdf] [--theme light|dark|glass] [--locale en|fr|de|es]"
+                     Usage: crabby-pdf [file.pdf] [--theme light|dark|glass] [--locale en|fr|de|es]\n                     crabby-pdf --merge <out.pdf> <in1.pdf> <in2.pdf> [...]\n                     crabby-pdf --split <in.pdf> <1-3,5> <out-prefix>\n                     crabby-pdf --split-every <in.pdf> <out-prefix>"
                 );
                 std::process::exit(0);
             }
@@ -6561,7 +6561,100 @@ fn parse_args() -> (Option<PathBuf>, Theme) {
     (file, theme)
 }
 
+/// Headless merge/split (merge.rs):
+///   --merge <out.pdf> <in1.pdf> <in2.pdf> [...]
+///   --split <in.pdf> <ranges like 1-3,5> <out-prefix>
+///   --split-every <in.pdf> <out-prefix>
+/// Outputs are new files; sources are never modified, and an
+/// existing output is never overwritten.
+fn merge_split_cli(args: &[String]) -> Option<i32> {
+    let mode = args.first()?.as_str();
+    if !matches!(mode, "--merge" | "--split" | "--split-every") {
+        return None;
+    }
+    let write_new = |path: &std::path::Path, bytes: &[u8]| -> Result<(), String> {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map_err(|e| format!("{}: {e} (refusing to overwrite)", path.display()))?;
+        file.write_all(bytes)
+            .map_err(|e| format!("{}: {e}", path.display()))
+    };
+    let result: Result<String, String> = (|| match mode {
+        "--merge" => {
+            let out = args.get(1).ok_or("usage: --merge <out.pdf> <in.pdf>...")?;
+            let inputs = &args[2..];
+            if inputs.len() < 2 {
+                return Err("--merge needs at least two input PDFs".into());
+            }
+            let mut docs: Vec<Vec<u8>> = Vec::new();
+            for input in inputs {
+                docs.push(std::fs::read(input).map_err(|e| format!("reading {input}: {e}"))?);
+            }
+            let refs: Vec<&[u8]> = docs.iter().map(|d| d.as_slice()).collect();
+            let outcome = crabby_pdf::merge_pdfs(&refs).map_err(|e| e.to_string())?;
+            write_new(std::path::Path::new(out), &outcome.bytes)?;
+            let mut msg = format!(
+                "merged {} documents, {} pages -> {out}",
+                outcome.documents, outcome.pages
+            );
+            for warning in &outcome.warnings {
+                msg.push_str(&format!("\nnote: {warning}"));
+            }
+            Ok(msg)
+        }
+        _ => {
+            let input = args
+                .get(1)
+                .ok_or("usage: --split <in.pdf> <ranges> <prefix>")?;
+            let data = std::fs::read(input).map_err(|e| format!("reading {input}: {e}"))?;
+            let (outcome, prefix) = if mode == "--split-every" {
+                let prefix = args
+                    .get(2)
+                    .ok_or("usage: --split-every <in.pdf> <prefix>")?;
+                (
+                    crabby_pdf::split_every_page(&data).map_err(|e| e.to_string())?,
+                    prefix,
+                )
+            } else {
+                let ranges = args
+                    .get(2)
+                    .ok_or("usage: --split <in.pdf> <ranges> <prefix>")?;
+                let prefix = args
+                    .get(3)
+                    .ok_or("usage: --split <in.pdf> <ranges> <prefix>")?;
+                (
+                    crabby_pdf::split_pdf(&data, ranges).map_err(|e| e.to_string())?,
+                    prefix,
+                )
+            };
+            for (i, bytes) in outcome.outputs.iter().enumerate() {
+                let path = format!("{prefix}-{}.pdf", i + 1);
+                write_new(std::path::Path::new(&path), bytes)?;
+                println!("wrote {path}");
+            }
+            Ok(format!("split into {} files", outcome.outputs.len()))
+        }
+    })();
+    match result {
+        Ok(msg) => {
+            println!("{msg}");
+            Some(0)
+        }
+        Err(e) => {
+            eprintln!("crabby-pdf: {e}");
+            Some(1)
+        }
+    }
+}
+
 fn main() {
+    let cli_args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = merge_split_cli(&cli_args) {
+        std::process::exit(code);
+    }
     let (file, theme) = parse_args();
     let text = Text::load();
     let mut app = App::new(theme, Document::sample());
