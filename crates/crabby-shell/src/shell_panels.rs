@@ -1,4 +1,4 @@
-//! Shell panels (shell-next22/23/24/25): the non-Settings shell surfaces
+//! Shell panels (shell-next22/23/24/25/26): the non-Settings shell surfaces
 //! that had no shared entry point — widgets board, clipboard
 //! history panel, emoji/symbol/GIF picker and the snipping /
 //! screenshot tool. Start, tray, notification center, taskbar
@@ -56,6 +56,13 @@ pub enum PanelKind {
     TrayOverflow,
     NotifGroups,
     SearchProviders,
+    SessionPower,
+    WindowRules,
+    InputMethod,
+    LayoutBackup,
+    Kiosk,
+    Diagnostics,
+    A11yShortcuts,
 }
 
 impl PanelKind {
@@ -77,6 +84,13 @@ impl PanelKind {
             PanelKind::TrayOverflow => "trayoverflow",
             PanelKind::NotifGroups => "notifgroups",
             PanelKind::SearchProviders => "searchproviders",
+            PanelKind::SessionPower => "sessionpower",
+            PanelKind::WindowRules => "windowrules",
+            PanelKind::InputMethod => "inputmethod",
+            PanelKind::LayoutBackup => "layoutbackup",
+            PanelKind::Kiosk => "kiosk",
+            PanelKind::Diagnostics => "shelldiag",
+            PanelKind::A11yShortcuts => "a11yshortcuts",
         }
     }
     /// Guarded applet-backend state file stem.
@@ -98,6 +112,13 @@ impl PanelKind {
             PanelKind::TrayOverflow => "tray_overflow_depth",
             PanelKind::NotifGroups => "notification_grouping_depth",
             PanelKind::SearchProviders => "search_provider_depth",
+            PanelKind::SessionPower => "session_power_depth",
+            PanelKind::WindowRules => "window_rules_depth",
+            PanelKind::InputMethod => "input_method_depth",
+            PanelKind::LayoutBackup => "shell_layout_backup",
+            PanelKind::Kiosk => "kiosk_assigned_access",
+            PanelKind::Diagnostics => "shell_diagnostics_depth",
+            PanelKind::A11yShortcuts => "accessibility_shortcuts_depth",
         }
     }
     pub fn owed(self) -> &'static str {
@@ -150,6 +171,27 @@ impl PanelKind {
             PanelKind::SearchProviders => {
                 "search/indexer host leg owed (provider model stored; no query was run, logged or sent to a web provider)"
             }
+            PanelKind::SessionPower => {
+                "display-manager/session host leg owed (session and power model stored; nobody was signed out, switched, locked, slept, restarted or shut down, no credential was handled)"
+            }
+            PanelKind::WindowRules => {
+                "compositor window host leg owed (window-rule model stored; no window was moved, restyled, focused or launched live)"
+            }
+            PanelKind::InputMethod => {
+                "input-method host leg owed (input-method model stored; nothing was typed, composed or logged)"
+            }
+            PanelKind::LayoutBackup => {
+                "shell layout host leg owed (layout snapshot model stored; no layout was exported, imported or applied, secrets and contents excluded)"
+            }
+            PanelKind::Kiosk => {
+                "compositor/session kiosk host leg owed (assigned-access model stored; kiosk was not enabled, disabled or enforced live)"
+            }
+            PanelKind::Diagnostics => {
+                "shell diagnostics host leg owed (health model stored; no live probe, repair, export or telemetry ran, counters are estimates)"
+            }
+            PanelKind::A11yShortcuts => {
+                "input/accessibility host leg owed (shortcut model stored; no shortcut, contrast, magnifier or narrator changed live)"
+            }
         }
     }
     fn item_key(self) -> &'static str {
@@ -170,6 +212,13 @@ impl PanelKind {
             PanelKind::TrayOverflow => "icon",
             PanelKind::NotifGroups => "group",
             PanelKind::SearchProviders => "provider",
+            PanelKind::SessionPower => "entry",
+            PanelKind::WindowRules => "rule",
+            PanelKind::InputMethod => "method",
+            PanelKind::LayoutBackup => "snapshot",
+            PanelKind::Kiosk => "app",
+            PanelKind::Diagnostics => "component",
+            PanelKind::A11yShortcuts => "shortcut",
         }
     }
 }
@@ -1160,6 +1209,371 @@ pub const SEARCH_PROVIDER_CATALOGUE: &[(&str, &str, &str)] = &[
     ("contacts", "Contacts", "contacts"),
 ];
 
+const SESSIONPOWER_PREFS: &[PrefSpec] = &[
+    PrefSpec {
+        key: "enabled",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "confirm_signout",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "confirm_restart",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "confirm_shutdown",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "fast_user_switching",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "show_switch_user",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "session_restore",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "restore_sensitive_apps",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "restore_on_signin",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "lock_on_sleep",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "idle_lock_minutes",
+        kind: PrefKind::Num(1, 120),
+        default: "15",
+    },
+    PrefSpec {
+        key: "power_menu_order",
+        kind: PrefKind::Choice(&["session-first", "power-first", "alphabetical"]),
+        default: "session-first",
+    },
+    PrefSpec {
+        key: "show_user_picture",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+];
+const WINDOWRULES_PREFS: &[PrefSpec] = &[
+    PrefSpec {
+        key: "enabled",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "remember_position",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "remember_size",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "apply_on_launch",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "focus_mode",
+        kind: PrefKind::Choice(&["default", "activate", "prevent-steal"]),
+        default: "prevent-steal",
+    },
+    PrefSpec {
+        key: "conflict_strategy",
+        kind: PrefKind::Choice(&["ask", "first", "last"]),
+        default: "ask",
+    },
+    PrefSpec {
+        key: "opacity_floor",
+        kind: PrefKind::Num(30, 100),
+        default: "70",
+    },
+    PrefSpec {
+        key: "snap_to_desktop",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+];
+const INPUTMETHOD_PREFS: &[PrefSpec] = &[
+    PrefSpec {
+        key: "enabled",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "candidate_window",
+        kind: PrefKind::Choice(&["below", "above", "floating"]),
+        default: "below",
+    },
+    PrefSpec {
+        key: "candidate_count",
+        kind: PrefKind::Num(3, 9),
+        default: "5",
+    },
+    PrefSpec {
+        key: "composition_mode",
+        kind: PrefKind::Choice(&["preedit", "direct"]),
+        default: "preedit",
+    },
+    PrefSpec {
+        key: "per_app_memory",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "switching_shortcut",
+        kind: PrefKind::Choice(&["super-space", "alt-shift", "ctrl-space"]),
+        default: "super-space",
+    },
+    PrefSpec {
+        key: "show_indicator",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "prediction",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "typed_content_logging",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "keylogging",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+];
+const LAYOUTBACKUP_PREFS: &[PrefSpec] = &[
+    PrefSpec {
+        key: "enabled",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "include_start",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "include_taskbar",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "include_widgets",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "include_desktops",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "include_panels",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "include_secrets",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "include_contents",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "conflict_strategy",
+        kind: PrefKind::Choice(&["ask", "merge", "replace"]),
+        default: "ask",
+    },
+    PrefSpec {
+        key: "auto_backup",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "retention_count",
+        kind: PrefKind::Num(1, 30),
+        default: "5",
+    },
+    PrefSpec {
+        key: "export_format",
+        kind: PrefKind::Choice(&["json-v1"]),
+        default: "json-v1",
+    },
+];
+const KIOSK_PREFS: &[PrefSpec] = &[
+    PrefSpec {
+        key: "enabled",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "mode",
+        kind: PrefKind::Choice(&["single", "multi"]),
+        default: "single",
+    },
+    PrefSpec {
+        key: "exit_gesture",
+        kind: PrefKind::Choice(&["admin-combo", "edge-swipe-admin"]),
+        default: "admin-combo",
+    },
+    PrefSpec {
+        key: "exit_requires_admin",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "lockdown_taskbar",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "lockdown_start",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "lockdown_settings",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "lockdown_shortcuts",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "allow_usb",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "allow_network",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "idle_reset_minutes",
+        kind: PrefKind::Num(0, 120),
+        default: "10",
+    },
+];
+const DIAGNOSTICS_PREFS: &[PrefSpec] = &[
+    PrefSpec {
+        key: "enabled",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "counters_enabled",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "export_redacted",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "include_paths",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "include_contents",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "health_check_on_start",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "retention_days",
+        kind: PrefKind::Num(1, 90),
+        default: "14",
+    },
+    PrefSpec {
+        key: "estimate_labels",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+];
+const A11YSHORTCUTS_PREFS: &[PrefSpec] = &[
+    PrefSpec {
+        key: "enabled",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "high_contrast",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "contrast_theme",
+        kind: PrefKind::Choice(&["aquatic", "desert", "dusk", "night-sky"]),
+        default: "aquatic",
+    },
+    PrefSpec {
+        key: "magnifier_level",
+        kind: PrefKind::Num(100, 800),
+        default: "200",
+    },
+    PrefSpec {
+        key: "narrator_rate",
+        kind: PrefKind::Num(0, 100),
+        default: "50",
+    },
+    PrefSpec {
+        key: "sticky_keys",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "conflict_check",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "show_hints",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+];
+
 fn prefs(kind: PanelKind) -> &'static [PrefSpec] {
     match kind {
         PanelKind::Widgets => WIDGET_PREFS,
@@ -1178,6 +1592,13 @@ fn prefs(kind: PanelKind) -> &'static [PrefSpec] {
         PanelKind::TrayOverflow => TRAYOVERFLOW_PREFS,
         PanelKind::NotifGroups => NOTIFGROUPS_PREFS,
         PanelKind::SearchProviders => SEARCHPROVIDERS_PREFS,
+        PanelKind::SessionPower => SESSIONPOWER_PREFS,
+        PanelKind::WindowRules => WINDOWRULES_PREFS,
+        PanelKind::InputMethod => INPUTMETHOD_PREFS,
+        PanelKind::LayoutBackup => LAYOUTBACKUP_PREFS,
+        PanelKind::Kiosk => KIOSK_PREFS,
+        PanelKind::Diagnostics => DIAGNOSTICS_PREFS,
+        PanelKind::A11yShortcuts => A11YSHORTCUTS_PREFS,
     }
 }
 
@@ -1378,6 +1799,60 @@ impl PanelState {
                 "contacts:contacts:Contacts:true:4".into(),
                 "web:web:Web:false:5".into(),
             ],
+            PanelKind::SessionPower => vec![
+                "lock:Lock:action:shown:no:false".into(),
+                "switch-user:Switch user:action:shown:no:false".into(),
+                "sign-out:Sign out:action:shown:yes:false".into(),
+                "sleep:Sleep:action:shown:no:false".into(),
+                "restart:Restart:action:shown:yes:false".into(),
+                "shutdown:Shut down:action:shown:yes:false".into(),
+                "restore-files:Files:restore:shown:no:false".into(),
+                "restore-bank:Banking app:restore:hidden:yes:true".into(),
+                "user-primary:Primary user:user:shown:no:true".into(),
+                "user-guest:Guest user:user:shown:no:false".into(),
+            ],
+            PanelKind::WindowRules => vec![
+                "rule1:Files:d1:false:100:default:true".into(),
+                "rule2:Terminal:d2:true:95:activate:true".into(),
+                "rule3:Files:d2:false:90:prevent:true".into(),
+                "rule4:Browser:d1:false:100:default:true".into(),
+                "rule5:Notes:d3:false:85:prevent:false".into(),
+            ],
+            PanelKind::InputMethod => vec![
+                "us:English (US):keyboard:true:false".into(),
+                "us-intl:English (Intl):keyboard:true:true".into(),
+                "jp:Japanese:ime:false:false".into(),
+                "zh:Chinese Pinyin:ime:false:false".into(),
+                "hand:Handwriting:handwriting:false:false".into(),
+                "emoji:Emoji:emoji:true:false".into(),
+            ],
+            PanelKind::LayoutBackup => vec![
+                "snap1:Weekly layout:full:42:3:true".into(),
+                "snap2:Start pins:start:12:9:false".into(),
+                "snap3:Work desktops:desktops:4:1:true".into(),
+            ],
+            PanelKind::Kiosk => vec![
+                "browser:Browser:true:primary".into(),
+                "files:Files:false:secondary".into(),
+                "settings:Settings:false:secondary".into(),
+                "terminal:Terminal:false:secondary".into(),
+            ],
+            PanelKind::Diagnostics => vec![
+                "start:Start:ok:128:98".into(),
+                "taskbar:Taskbar:ok:96:97".into(),
+                "notifications:Notifications:degraded:54:82".into(),
+                "search:Search:ok:77:95".into(),
+                "widgets:Widgets:corrupt:31:64".into(),
+                "session:Session:ok:22:99".into(),
+            ],
+            PanelKind::A11yShortcuts => vec![
+                "magnifier:Magnifier:super-plus:true:accessibility".into(),
+                "narrator:Narrator:super-enter:true:accessibility".into(),
+                "contrast:High contrast:alt-shift-print:true:accessibility".into(),
+                "sticky:Sticky keys:shift-x5:false:accessibility".into(),
+                "osk:On-screen keyboard:super-ctrl-o:true:accessibility".into(),
+                "input-contrast:Input contrast:alt-shift-print:true:input".into(),
+            ],
             PanelKind::Oobe => vec![
                 "language:Language:current:no".into(),
                 "keyboard:Keyboard:pending:yes".into(),
@@ -1448,6 +1923,20 @@ fn validate_pref(kind: PanelKind, key: &str, value: &str) -> Result<String, Stri
     if (key == "desktop_folder" || key == "save_folder") && value.split('/').any(|p| p == "..") {
         return Err(format!(
             "{name} {key} refused: parent-directory components are not stored"
+        ));
+    }
+    if matches!(key, "typed_content_logging" | "keylogging") && value == "true" {
+        return Err(format!(
+            "{name} {key} refused: typed content is never logged and no keylogging exists"
+        ));
+    }
+    if matches!(
+        key,
+        "include_secrets" | "include_contents" | "include_paths"
+    ) && value == "true"
+    {
+        return Err(format!(
+            "{name} {key} refused: secrets, contents and paths are always excluded"
         ));
     }
     if key == "query_logging" && value == "true" {
@@ -1820,6 +2309,128 @@ fn validate_item(kind: PanelKind, item: &str) -> Result<String, String> {
                     .unwrap_or(true)
             {
                 return Err(format!("{name} provider refused: malformed search-provider record (queries are never stored)"));
+            }
+            Ok(item.to_string())
+        }
+
+        PanelKind::SessionPower => {
+            let p: Vec<&str> = item.split(':').collect();
+            if p.len() != 6
+                || p[0].is_empty()
+                || p[1].is_empty()
+                || p[1].chars().count() > 48
+                || p[1].contains('/')
+                || !matches!(p[2], "action" | "restore" | "user")
+                || !matches!(p[3], "shown" | "hidden")
+                || !matches!(p[4], "yes" | "no")
+                || !matches!(p[5], "true" | "false")
+            {
+                return Err(format!("{name} entry refused: malformed session/power record (labels only, never credentials)"));
+            }
+            Ok(item.to_string())
+        }
+        PanelKind::WindowRules => {
+            let p: Vec<&str> = item.split(':').collect();
+            if p.len() != 7
+                || p[0].is_empty()
+                || p[1].is_empty()
+                || p[1].chars().count() > 48
+                || p[1].contains('/')
+                || p[2].is_empty()
+                || p[2].chars().count() > 16
+                || !p[2].chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                || !matches!(p[3], "true" | "false")
+                || p[4]
+                    .parse::<u32>()
+                    .map(|n| !(30..=100).contains(&n))
+                    .unwrap_or(true)
+                || !matches!(p[5], "default" | "activate" | "prevent")
+                || !matches!(p[6], "true" | "false")
+            {
+                return Err(format!("{name} rule refused: malformed window-rule record (opacity 30..=100, refusing not clamping; titles never stored)"));
+            }
+            Ok(item.to_string())
+        }
+        PanelKind::InputMethod => {
+            let p: Vec<&str> = item.split(':').collect();
+            if p.len() != 5
+                || p[0].is_empty()
+                || p[1].is_empty()
+                || p[1].chars().count() > 48
+                || !matches!(p[2], "keyboard" | "ime" | "handwriting" | "emoji")
+                || !matches!(p[3], "true" | "false")
+                || !matches!(p[4], "true" | "false")
+            {
+                return Err(format!("{name} method refused: malformed input-method record (typed content is never stored)"));
+            }
+            Ok(item.to_string())
+        }
+        PanelKind::LayoutBackup => {
+            let p: Vec<&str> = item.split(':').collect();
+            if p.len() != 6
+                || p[0].is_empty()
+                || p[1].is_empty()
+                || p[1].chars().count() > 48
+                || p[1].contains('/')
+                || !matches!(
+                    p[2],
+                    "full" | "start" | "taskbar" | "widgets" | "desktops" | "panels"
+                )
+                || p[3].parse::<u32>().map(|n| n > 10000).unwrap_or(true)
+                || p[4].parse::<u32>().map(|n| n > 3650).unwrap_or(true)
+                || !matches!(p[5], "true" | "false")
+            {
+                return Err(format!("{name} snapshot refused: malformed layout-snapshot record (counts only, secrets/contents excluded)"));
+            }
+            Ok(item.to_string())
+        }
+        PanelKind::Kiosk => {
+            let p: Vec<&str> = item.split(':').collect();
+            if p.len() != 4
+                || p[0].is_empty()
+                || p[1].is_empty()
+                || p[1].chars().count() > 48
+                || p[1].contains('/')
+                || !matches!(p[2], "true" | "false")
+                || !matches!(p[3], "primary" | "secondary")
+            {
+                return Err(format!(
+                    "{name} app refused: malformed assigned-access app record"
+                ));
+            }
+            Ok(item.to_string())
+        }
+        PanelKind::Diagnostics => {
+            let p: Vec<&str> = item.split(':').collect();
+            if p.len() != 5
+                || p[0].is_empty()
+                || p[1].is_empty()
+                || p[1].chars().count() > 48
+                || !matches!(p[2], "ok" | "degraded" | "corrupt" | "unknown")
+                || p[3].parse::<u32>().map(|n| n > 100000).unwrap_or(true)
+                || p[4].parse::<u32>().map(|n| n > 100).unwrap_or(true)
+            {
+                return Err(format!("{name} component refused: malformed diagnostics component record (counts and estimates only)"));
+            }
+            Ok(item.to_string())
+        }
+        PanelKind::A11yShortcuts => {
+            let p: Vec<&str> = item.split(':').collect();
+            if p.len() != 5
+                || p[0].is_empty()
+                || p[1].is_empty()
+                || p[1].chars().count() > 48
+                || p[2].is_empty()
+                || p[2].chars().count() > 32
+                || !p[2]
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '+'))
+                || !matches!(p[3], "true" | "false")
+                || !matches!(p[4], "accessibility" | "input")
+            {
+                return Err(format!(
+                    "{name} shortcut refused: malformed accessibility-shortcut record"
+                ));
             }
             Ok(item.to_string())
         }
@@ -2409,6 +3020,218 @@ impl PanelSurface {
                 out.push(format!("web_privacy:web {}, provider {}, safe search {}; queries are never logged or returned to agents", s.pref("web_enabled"), s.pref("web_provider"), s.pref("safe_search")));
                 out.push("indexing_link:indexing scope links to the Search settings surface; highlights and tips are local toggles".into());
                 out.push("privacy:no search query or recent search is stored in the provider model; web results need the indexer/search host leg".into());
+            }
+
+            PanelKind::SessionPower => {
+                let count = |k: &str| {
+                    s.items
+                        .iter()
+                        .filter(|i| i.split(':').nth(2) == Some(k))
+                        .count()
+                };
+                out.push(format!("session:{} action(s), {} restore entr(ies), {} user(s); fast switching {}, restore {}", count("action"), count("restore"), count("user"), s.pref("fast_user_switching"), s.pref("session_restore")));
+                for (idx, item) in s.items.iter().enumerate() {
+                    let p: Vec<&str> = item.split(':').collect();
+                    let label = if redacted && p[2] != "action" {
+                        "<redacted>"
+                    } else {
+                        p[1]
+                    };
+                    out.push(format!(
+                        "entry:{}:{}:{}:{}:confirm {}:sensitive {}:order {}",
+                        p[0],
+                        label,
+                        p[2],
+                        p[3],
+                        p[4],
+                        p[5],
+                        idx + 1
+                    ));
+                }
+                out.push(format!("confirmations:sign-out {}, restart {}, shutdown {}; lock on sleep {}, idle lock {} min", s.pref("confirm_signout"), s.pref("confirm_restart"), s.pref("confirm_shutdown"), s.pref("lock_on_sleep"), s.pref("idle_lock_minutes")));
+                out.push("privacy:user and restore labels are redacted for agents; no credential, unlock, sign-out or power action exists here, plans only".into());
+            }
+            PanelKind::WindowRules => {
+                let mut apps: Vec<&str> = Vec::new();
+                let mut conflicts = 0usize;
+                for item in &s.items {
+                    let app = item.split(':').nth(1).unwrap_or("");
+                    if apps.contains(&app) {
+                        conflicts += 1;
+                    } else {
+                        apps.push(app);
+                    }
+                }
+                out.push(format!(
+                    "rules:{} conflict(s):{} strategy:{}",
+                    s.items.len(),
+                    conflicts,
+                    s.pref("conflict_strategy")
+                ));
+                for item in &s.items {
+                    let p: Vec<&str> = item.split(':').collect();
+                    let label = if redacted { "<redacted>" } else { p[1] };
+                    out.push(format!(
+                        "rule:{}:{}:desktop {}:always-on-top {}:opacity {}:focus {}:enabled {}",
+                        p[0], label, p[2], p[3], p[4], p[5], p[6]
+                    ));
+                }
+                out.push(format!(
+                    "memory:position {}, size {}, apply on launch {}; opacity floor {}",
+                    s.pref("remember_position"),
+                    s.pref("remember_size"),
+                    s.pref("apply_on_launch"),
+                    s.pref("opacity_floor")
+                ));
+                out.push("privacy:app labels are redacted for agents; window titles and contents are never stored".into());
+            }
+            PanelKind::InputMethod => {
+                let enabled = s
+                    .items
+                    .iter()
+                    .filter(|i| i.split(':').nth(3) == Some("true"))
+                    .count();
+                out.push(format!(
+                    "methods:{} enabled:{} candidate {} x{} composition {}",
+                    s.items.len(),
+                    enabled,
+                    s.pref("candidate_window"),
+                    s.pref("candidate_count"),
+                    s.pref("composition_mode")
+                ));
+                for item in &s.items {
+                    let p: Vec<&str> = item.split(':').collect();
+                    out.push(format!(
+                        "method:{}:{}:{}:enabled {}:per-app {}",
+                        p[0], p[1], p[2], p[3], p[4]
+                    ));
+                }
+                out.push(format!(
+                    "switching:{} per-app memory {}, indicator {}, prediction {}",
+                    s.pref("switching_shortcut"),
+                    s.pref("per_app_memory"),
+                    s.pref("show_indicator"),
+                    s.pref("prediction")
+                ));
+                out.push("privacy:typed content is never stored or logged; no keylogging exists in this model".into());
+            }
+            PanelKind::LayoutBackup => {
+                let total: u32 = s
+                    .items
+                    .iter()
+                    .filter_map(|i| i.split(':').nth(3)?.parse::<u32>().ok())
+                    .sum();
+                out.push(format!(
+                    "snapshots:{} modelled_entries:{} format:{} conflict:{}",
+                    s.items.len(),
+                    total,
+                    s.pref("export_format"),
+                    s.pref("conflict_strategy")
+                ));
+                for item in &s.items {
+                    let p: Vec<&str> = item.split(':').collect();
+                    let label = if redacted { "<redacted>" } else { p[1] };
+                    out.push(format!(
+                        "snapshot:{}:{}:scope {}:{} entr(ies):{} day(s) old:verified {}",
+                        p[0], label, p[2], p[3], p[4], p[5]
+                    ));
+                }
+                out.push(format!(
+                    "scope:start {}, taskbar {}, widgets {}, desktops {}, panels {}",
+                    s.pref("include_start"),
+                    s.pref("include_taskbar"),
+                    s.pref("include_widgets"),
+                    s.pref("include_desktops"),
+                    s.pref("include_panels")
+                ));
+                out.push("privacy:secrets and file contents are always excluded; agents see counts only, never layout contents".into());
+            }
+            PanelKind::Kiosk => {
+                let allowed = s
+                    .items
+                    .iter()
+                    .filter(|i| i.split(':').nth(2) == Some("true"))
+                    .count();
+                out.push(format!(
+                    "kiosk:enabled {} mode {} allowed:{} of {}",
+                    s.pref("enabled"),
+                    s.pref("mode"),
+                    allowed,
+                    s.items.len()
+                ));
+                for item in &s.items {
+                    let p: Vec<&str> = item.split(':').collect();
+                    let label = if redacted { "<redacted>" } else { p[1] };
+                    out.push(format!("app:{}:{}:allowed {}:{}", p[0], label, p[2], p[3]));
+                }
+                out.push(format!(
+                    "lockdown:taskbar {}, start {}, settings {}, shortcuts {}; exit {} admin {}",
+                    s.pref("lockdown_taskbar"),
+                    s.pref("lockdown_start"),
+                    s.pref("lockdown_settings"),
+                    s.pref("lockdown_shortcuts"),
+                    s.pref("exit_gesture"),
+                    s.pref("exit_requires_admin")
+                ));
+                out.push("enforcement:model only until the compositor/session leg enforces it; agents cannot enable, disable or weaken kiosk".into());
+            }
+            PanelKind::Diagnostics => {
+                let degraded = s
+                    .items
+                    .iter()
+                    .filter(|i| matches!(i.split(':').nth(2), Some("degraded" | "corrupt")))
+                    .count();
+                out.push(format!(
+                    "components:{} degraded_or_corrupt:{} counters:{}",
+                    s.items.len(),
+                    degraded,
+                    s.pref("counters_enabled")
+                ));
+                for item in &s.items {
+                    let p: Vec<&str> = item.split(':').collect();
+                    out.push(format!(
+                        "component:{}:{}:{}:{} entr(ies):health {}%",
+                        p[0], p[1], p[2], p[3], p[4]
+                    ));
+                }
+                out.push(format!("state_files:corrupt detection is report-only; export redacted {}, paths {}, contents {}", s.pref("export_redacted"), s.pref("include_paths"), s.pref("include_contents")));
+                out.push("privacy:performance counters are labelled estimates; no paths, contents or telemetry are exported".into());
+            }
+            PanelKind::A11yShortcuts => {
+                let mut bindings: Vec<&str> = Vec::new();
+                let mut conflicts = 0usize;
+                for item in &s.items {
+                    if item.split(':').nth(3) != Some("true") {
+                        continue;
+                    }
+                    let b = item.split(':').nth(2).unwrap_or("");
+                    if bindings.contains(&b) {
+                        conflicts += 1;
+                    } else {
+                        bindings.push(b);
+                    }
+                }
+                out.push(format!(
+                    "shortcuts:{} conflict(s):{} high_contrast:{}",
+                    s.items.len(),
+                    conflicts,
+                    s.pref("high_contrast")
+                ));
+                for item in &s.items {
+                    let p: Vec<&str> = item.split(':').collect();
+                    out.push(format!(
+                        "shortcut:{}:{}:{}:enabled {}:source {}",
+                        p[0], p[1], p[2], p[3], p[4]
+                    ));
+                }
+                out.push(format!(
+                    "contrast:{} magnifier {}% narrator rate {} sticky {}",
+                    s.pref("contrast_theme"),
+                    s.pref("magnifier_level"),
+                    s.pref("narrator_rate"),
+                    s.pref("sticky_keys")
+                ));
+                out.push("conflicts:checked against Input; duplicates flagged".into());
             }
             PanelKind::Oobe => {
                 let done = s
@@ -3070,6 +3893,205 @@ impl PanelSurface {
                 out.push(format!("plan_caps:overall cap {}; per-provider caps bound each provider's modelled results, refusing never clamping", s.pref("max_results")));
                 preview(&mut out, "no results were produced");
             }
+
+            (PanelKind::SessionPower, "power-plan") => {
+                out.push(format!("plan_power:menu order {}; lock, switch user, sign out, sleep, restart, shutdown are plans with confirmations, never executed here", s.pref("power_menu_order")));
+                preview(&mut out, "nobody was signed out and no power action ran");
+            }
+            (PanelKind::SessionPower, "switch-plan") => {
+                out.push(format!("plan_switch:fast user switching {}, show switch user {}; the display-manager leg owns other sessions", s.pref("fast_user_switching"), s.pref("show_switch_user")));
+                preview(&mut out, "no user was switched");
+            }
+            (PanelKind::SessionPower, "restore-plan") => {
+                out.push(format!("plan_restore:session restore {}, sensitive apps {}, on sign-in {}; restore list is counts for agents", s.pref("session_restore"), s.pref("restore_sensitive_apps"), s.pref("restore_on_signin")));
+                preview(&mut out, "no app was relaunched");
+            }
+            (PanelKind::SessionPower, "confirm-plan") => {
+                out.push(format!("plan_confirm:sign-out {}, restart {}, shutdown {} confirmations gate the session leg", s.pref("confirm_signout"), s.pref("confirm_restart"), s.pref("confirm_shutdown")));
+                preview(&mut out, "no confirmation dialog was shown live");
+            }
+            (PanelKind::SessionPower, "lock-plan") => {
+                out.push(format!("plan_lock:lock on sleep {}, idle lock {} min; unlocking is a greeter-leg credential flow, never here", s.pref("lock_on_sleep"), s.pref("idle_lock_minutes")));
+                preview(&mut out, "the session was not locked or unlocked");
+            }
+            (PanelKind::SessionPower, "users-plan") => {
+                out.push("plan_users:user entries are labels and presence only; account management links to Accounts settings".into());
+                preview(&mut out, "no account was read or changed");
+            }
+            (PanelKind::WindowRules, "rules-plan") => {
+                out.push(format!("plan_rules:{} rule(s); desktop assignment, always-on-top, opacity and focus apply in the compositor leg", s.items.len()));
+                preview(&mut out, "no window was moved or restyled live");
+            }
+            (PanelKind::WindowRules, "conflicts-plan") => {
+                out.push(format!("plan_conflicts:duplicate-app rules are flagged; strategy {} decides in the compositor leg, ask never guesses", s.pref("conflict_strategy")));
+                preview(&mut out, "no rule was applied or dropped");
+            }
+            (PanelKind::WindowRules, "memory-plan") => {
+                out.push(format!("plan_memory:position {}, size {}; geometry memory is per app, titles never stored", s.pref("remember_position"), s.pref("remember_size")));
+                preview(&mut out, "no window geometry was captured");
+            }
+            (PanelKind::WindowRules, "focus-plan") => {
+                out.push(format!(
+                    "plan_focus:focus mode {}; prevent-steal keeps focus with the user",
+                    s.pref("focus_mode")
+                ));
+                preview(&mut out, "focus was not changed live");
+            }
+            (PanelKind::WindowRules, "opacity-plan") => {
+                out.push(format!(
+                    "plan_opacity:opacity floor {}%; rules below the floor refuse, never clamp",
+                    s.pref("opacity_floor")
+                ));
+                preview(&mut out, "no window opacity changed live");
+            }
+            (PanelKind::WindowRules, "apply-plan") => {
+                out.push(format!("plan_apply:apply on launch {}; preview shows the matching rule before the compositor leg acts", s.pref("apply_on_launch")));
+                preview(&mut out, "nothing was launched");
+            }
+            (PanelKind::InputMethod, "methods-plan") => {
+                out.push(format!("plan_methods:{} input method(s); the input-method leg activates the chosen engine", s.items.len()));
+                preview(&mut out, "no input method was activated live");
+            }
+            (PanelKind::InputMethod, "candidate-plan") => {
+                out.push(format!("plan_candidate:candidate window {} with {} candidate(s); candidates are composition state, never stored", s.pref("candidate_window"), s.pref("candidate_count")));
+                preview(&mut out, "no candidate window was shown");
+            }
+            (PanelKind::InputMethod, "composition-plan") => {
+                out.push(format!("plan_composition:composition {}; preedit text stays in the input leg and is never persisted", s.pref("composition_mode")));
+                preview(&mut out, "nothing was typed or composed");
+            }
+            (PanelKind::InputMethod, "per-app-plan") => {
+                out.push(format!("plan_per_app:per-app input source memory {}; only the chosen method per app would be remembered, never typed content", s.pref("per_app_memory")));
+                preview(&mut out, "no per-app source was switched");
+            }
+            (PanelKind::InputMethod, "switching-plan") => {
+                out.push(format!(
+                    "plan_switching:switching shortcut {}; indicator {}",
+                    s.pref("switching_shortcut"),
+                    s.pref("show_indicator")
+                ));
+                preview(&mut out, "the input source was not switched");
+            }
+            (PanelKind::InputMethod, "privacy-plan") => {
+                out.push("plan_privacy:typed-content logging and keylogging are always off and refuse to enable".into());
+                preview(&mut out, "no keystroke was recorded");
+            }
+            (PanelKind::LayoutBackup, "export-plan") => {
+                out.push(format!("plan_export:{{\"format\":\"{}\",\"start\":{},\"taskbar\":{},\"widgets\":{},\"desktops\":{},\"panels\":{},\"secrets\":false,\"contents\":false}} validated JSON plan, counts only for agents", s.pref("export_format"), s.pref("include_start"), s.pref("include_taskbar"), s.pref("include_widgets"), s.pref("include_desktops"), s.pref("include_panels")));
+                preview(&mut out, "no file was written or exported");
+            }
+            (PanelKind::LayoutBackup, "import-plan") => {
+                out.push(format!("plan_import:import validates the JSON schema first; conflict strategy {} then previews a diff before anything changes", s.pref("conflict_strategy")));
+                preview(&mut out, "no layout was imported or applied");
+            }
+            (PanelKind::LayoutBackup, "diff-plan") => {
+                out.push(format!("plan_diff:{} snapshot(s) modelled; diff preview lists added/removed/changed counts per scope, contents stay local", s.items.len()));
+                preview(&mut out, "no diff was applied");
+            }
+            (PanelKind::LayoutBackup, "conflicts-plan") => {
+                out.push(format!("plan_conflicts:strategy {}; replace needs the user in the panel, agents cannot choose it", s.pref("conflict_strategy")));
+                preview(&mut out, "no conflict was resolved live");
+            }
+            (PanelKind::LayoutBackup, "retention-plan") => {
+                out.push(format!("plan_retention:keep {} snapshot(s), auto backup {}; pruning is a user-confirmed panel action", s.pref("retention_count"), s.pref("auto_backup")));
+                preview(&mut out, "no snapshot was pruned");
+            }
+            (PanelKind::LayoutBackup, "privacy-plan") => {
+                out.push("plan_privacy:secrets, credentials and file contents are always excluded from layout export".into());
+                preview(&mut out, "nothing left this device");
+            }
+            (PanelKind::Kiosk, "kiosk-plan") => {
+                out.push(format!("plan_kiosk:enabled {}, mode {}; enabling or disabling kiosk is a user/admin session-leg action, never an agent action", s.pref("enabled"), s.pref("mode")));
+                preview(&mut out, "kiosk was not enabled or disabled");
+            }
+            (PanelKind::Kiosk, "apps-plan") => {
+                out.push(format!(
+                    "plan_apps:{} app entr(ies); only allowed apps would launch in the session leg",
+                    s.items.len()
+                ));
+                preview(&mut out, "no app was launched or blocked live");
+            }
+            (PanelKind::Kiosk, "exit-plan") => {
+                out.push(format!("plan_exit:exit gesture {}, admin required {}; the exit flow is a credential leg, never modelled here", s.pref("exit_gesture"), s.pref("exit_requires_admin")));
+                preview(&mut out, "no exit was attempted");
+            }
+            (PanelKind::Kiosk, "lockdown-plan") => {
+                out.push(format!("plan_lockdown:taskbar {}, start {}, settings {}, shortcuts {}; enforcement is owed by the compositor/session leg", s.pref("lockdown_taskbar"), s.pref("lockdown_start"), s.pref("lockdown_settings"), s.pref("lockdown_shortcuts")));
+                preview(&mut out, "no lockdown was enforced live");
+            }
+            (PanelKind::Kiosk, "idle-plan") => {
+                out.push(format!(
+                    "plan_idle:idle reset {} min; session data clearing is a session-leg plan",
+                    s.pref("idle_reset_minutes")
+                ));
+                preview(&mut out, "no session was reset");
+            }
+            (PanelKind::Kiosk, "honesty-plan") => {
+                out.push("plan_honesty:this panel stores the assigned-access model only; it does not claim live enforcement".into());
+                preview(&mut out, "nothing was locked down live");
+            }
+            (PanelKind::Diagnostics, "health-plan") => {
+                out.push(format!("plan_health:{} component(s); health percentages are modelled estimates, labelled as such", s.items.len()));
+                preview(&mut out, "no live probe ran");
+            }
+            (PanelKind::Diagnostics, "state-files-plan") => {
+                out.push("plan_state_files:guarded state files refuse symlink/corrupt content; this report counts modelled findings, contents never shown".into());
+                preview(&mut out, "no state file was repaired or deleted");
+            }
+            (PanelKind::Diagnostics, "counters-plan") => {
+                out.push(format!("plan_counters:counters {}, estimate labels {}; counters are estimates, not telemetry", s.pref("counters_enabled"), s.pref("estimate_labels")));
+                preview(&mut out, "no counter was sampled live");
+            }
+            (PanelKind::Diagnostics, "export-plan") => {
+                out.push(format!("plan_export:redacted {}, paths excluded, contents excluded; export is a local plan, nothing is sent", s.pref("export_redacted")));
+                preview(&mut out, "no diagnostic bundle was written or sent");
+            }
+            (PanelKind::Diagnostics, "inventory-plan") => {
+                out.push("plan_inventory:surface inventory counts come from the shell model; version/component rows are labels only".into());
+                preview(&mut out, "no inventory scan ran");
+            }
+            (PanelKind::Diagnostics, "privacy-plan") => {
+                out.push("plan_privacy:paths, contents and credentials never enter diagnostics; retention is local".into());
+                preview(&mut out, "nothing was collected");
+            }
+            (PanelKind::A11yShortcuts, "shortcuts-plan") => {
+                out.push(format!("plan_shortcuts:{} shortcut(s) for magnifier, narrator, contrast and sticky keys; the input leg binds them live", s.items.len()));
+                preview(&mut out, "no shortcut was bound live");
+            }
+            (PanelKind::A11yShortcuts, "conflicts-plan") => {
+                out.push(format!("plan_conflicts:conflict check {}; duplicates against Input bindings are flagged for the user to resolve", s.pref("conflict_check")));
+                preview(&mut out, "no binding was changed");
+            }
+            (PanelKind::A11yShortcuts, "contrast-plan") => {
+                out.push(format!(
+                    "plan_contrast:high contrast {}, theme {}; quick toggle is a user panel action",
+                    s.pref("high_contrast"),
+                    s.pref("contrast_theme")
+                ));
+                preview(&mut out, "contrast was not toggled live");
+            }
+            (PanelKind::A11yShortcuts, "magnifier-plan") => {
+                out.push(format!(
+                    "plan_magnifier:magnifier level {}%; the compositor leg renders magnification",
+                    s.pref("magnifier_level")
+                ));
+                preview(&mut out, "the screen was not magnified");
+            }
+            (PanelKind::A11yShortcuts, "narrator-plan") => {
+                out.push(format!(
+                    "plan_narrator:narrator rate {}; speech output is an accessibility-leg plan",
+                    s.pref("narrator_rate")
+                ));
+                preview(&mut out, "nothing was spoken");
+            }
+            (PanelKind::A11yShortcuts, "sticky-plan") => {
+                out.push(format!(
+                    "plan_sticky:sticky keys {}; hints {}",
+                    s.pref("sticky_keys"),
+                    s.pref("show_hints")
+                ));
+                preview(&mut out, "keyboard behaviour was not changed live");
+            }
             (PanelKind::Oobe, "steps-plan") => {
                 out.push(format!("plan_steps:language, keyboard, network, account, privacy, apps, finish; current {}; completed {}", s.pref("current_step"), s.pref("completed")));
                 preview(
@@ -3129,7 +4151,12 @@ impl PanelSurface {
                 if !allow_loosen
                     && !matches!(
                         kind,
-                        PanelKind::Clipboard | PanelKind::StartRecs | PanelKind::NotifGroups
+                        PanelKind::Clipboard
+                            | PanelKind::StartRecs
+                            | PanelKind::NotifGroups
+                            | PanelKind::SessionPower
+                            | PanelKind::WindowRules
+                            | PanelKind::A11yShortcuts
                     )
                 {
                     return Err(refuse_loosen(name, "removing panel entries"));
@@ -3143,8 +4170,10 @@ impl PanelSurface {
                 apply_move(kind, &mut next, value, *delta)
             }
             PanelAction::Clear { value } => {
-                if matches!(kind, PanelKind::Clipboard | PanelKind::StartRecs)
-                    && value != "confirm-clear"
+                if matches!(
+                    kind,
+                    PanelKind::Clipboard | PanelKind::StartRecs | PanelKind::LayoutBackup
+                ) && value != "confirm-clear"
                 {
                     return Err(format!(
                         "{name} clear-all refused: re-run with the confirm-clear token"
@@ -3153,7 +4182,11 @@ impl PanelSurface {
                 if !allow_loosen
                     && !matches!(
                         kind,
-                        PanelKind::Clipboard | PanelKind::StartRecs | PanelKind::NotifGroups
+                        PanelKind::Clipboard
+                            | PanelKind::StartRecs
+                            | PanelKind::NotifGroups
+                            | PanelKind::SessionPower
+                            | PanelKind::WindowRules
                     )
                 {
                     return Err(refuse_loosen(name, "clearing the panel"));
@@ -3165,10 +4198,14 @@ impl PanelSurface {
                         | PanelKind::Flyout
                         | PanelKind::Oobe
                         | PanelKind::SearchProviders
+                        | PanelKind::InputMethod
+                        | PanelKind::Kiosk
+                        | PanelKind::Diagnostics
+                        | PanelKind::A11yShortcuts
                 ) {
                     return Err(format!(
                         "{name} clear refused: at least one {} must remain; remove entries one at a time or reset",
-                        match kind { PanelKind::TaskView => "desktop", PanelKind::Greeter => "user", PanelKind::Flyout => "device", PanelKind::SearchProviders => "provider (disable providers instead)", _ => "step" }
+                        match kind { PanelKind::TaskView => "desktop", PanelKind::Greeter => "user", PanelKind::Flyout => "device", PanelKind::SearchProviders => "provider (disable providers instead)", PanelKind::InputMethod => "input method (disable methods instead)", PanelKind::Kiosk => "kiosk app (kiosk cannot be cleared)", PanelKind::Diagnostics => "component (diagnostics cannot be cleared)", PanelKind::A11yShortcuts => "shortcut (disable shortcuts instead)", _ => "step" }
                     ));
                 }
                 let n = match kind {
@@ -3181,6 +4218,13 @@ impl PanelSurface {
                     PanelKind::Emoji => {
                         let before = next.items.len();
                         next.items.retain(|i| i.starts_with("fav:"));
+                        before - next.items.len()
+                    }
+                    PanelKind::SessionPower => {
+                        // Clear restore entries; actions/users stay.
+                        let before = next.items.len();
+                        next.items
+                            .retain(|i| i.split(':').nth(2) != Some("restore"));
                         before - next.items.len()
                     }
                     PanelKind::TrayOverflow => {
@@ -3579,6 +4623,185 @@ fn apply_set(
                 *item = validate_item(kind, &candidate)?;
                 return Ok(format!("{name} provider {target} {scope} stored: {value}"));
             }
+
+            (PanelKind::SessionPower, "visibility") | (PanelKind::SessionPower, "confirm") => {
+                let idx = if scope == "visibility" { 3 } else { 4 };
+                if !allow_loosen && scope == "confirm" && value == "no" {
+                    return Err(refuse_loosen(name, "dropping a power confirmation"));
+                }
+                let item = state
+                    .items
+                    .iter_mut()
+                    .find(|i| i.split(':').next() == Some(target))
+                    .ok_or_else(|| {
+                        format!("{name} {scope} refused: no session entry {target:?}")
+                    })?;
+                if !allow_loosen
+                    && scope == "visibility"
+                    && value == "shown"
+                    && item.split(':').nth(5) == Some("true")
+                {
+                    return Err(refuse_loosen(name, "showing a sensitive restore entry"));
+                }
+                let mut p: Vec<String> = item.split(':').map(str::to_string).collect();
+                p[idx] = value.to_string();
+                *item = validate_item(kind, &p.join(":"))?;
+                return Ok(format!(
+                    "{name} entry {target} {scope} stored: {value} (plan only)"
+                ));
+            }
+            (PanelKind::WindowRules, "desktop")
+            | (PanelKind::WindowRules, "ontop")
+            | (PanelKind::WindowRules, "opacity")
+            | (PanelKind::WindowRules, "focus")
+            | (PanelKind::WindowRules, "enabled") => {
+                let idx = match scope {
+                    "desktop" => 2,
+                    "ontop" => 3,
+                    "opacity" => 4,
+                    "focus" => 5,
+                    _ => 6,
+                };
+                if !allow_loosen
+                    && ((scope == "ontop" && value == "true")
+                        || (scope == "enabled" && value == "true")
+                        || matches!(scope, "desktop" | "focus"))
+                {
+                    return Err(refuse_loosen(name, "enabling or retargeting a window rule"));
+                }
+                let floor: i64 = state.pref("opacity_floor").parse().unwrap_or(70);
+                let item = state
+                    .items
+                    .iter_mut()
+                    .find(|i| i.split(':').next() == Some(target))
+                    .ok_or_else(|| format!("{name} {scope} refused: no window rule {target:?}"))?;
+                if !allow_loosen && scope == "opacity" {
+                    let new: i64 = value.parse().unwrap_or(i64::MAX);
+                    let old: i64 = item.split(':').nth(4).unwrap_or("0").parse().unwrap_or(0);
+                    if new < old {
+                        return Err(refuse_loosen(name, "making a window more transparent"));
+                    }
+                }
+                if scope == "opacity" {
+                    let new: i64 = value.parse().unwrap_or(-1);
+                    if new < floor {
+                        return Err(format!("{name} opacity={value} is out of bounds (floor {floor}..=100); refusing, not clamping"));
+                    }
+                }
+                let mut p: Vec<String> = item.split(':').map(str::to_string).collect();
+                p[idx] = value.to_string();
+                *item = validate_item(kind, &p.join(":"))?;
+                return Ok(format!(
+                    "{name} rule {target} {scope} stored: {value} (plan only)"
+                ));
+            }
+            (PanelKind::InputMethod, "enabled") | (PanelKind::InputMethod, "perapp") => {
+                let idx = if scope == "enabled" { 3 } else { 4 };
+                if !allow_loosen && value == "true" {
+                    return Err(refuse_loosen(
+                        name,
+                        "enabling an input method or per-app memory",
+                    ));
+                }
+                let item = state
+                    .items
+                    .iter_mut()
+                    .find(|i| i.split(':').next() == Some(target))
+                    .ok_or_else(|| format!("{name} {scope} refused: no input method {target:?}"))?;
+                let mut p: Vec<String> = item.split(':').map(str::to_string).collect();
+                p[idx] = value.to_string();
+                *item = validate_item(kind, &p.join(":"))?;
+                return Ok(format!(
+                    "{name} method {target} {scope} stored: {value} (plan only)"
+                ));
+            }
+            (PanelKind::LayoutBackup, "verified") => {
+                if !allow_loosen && value == "true" {
+                    return Err(refuse_loosen(name, "marking a layout snapshot verified"));
+                }
+                let item = state
+                    .items
+                    .iter_mut()
+                    .find(|i| i.split(':').next() == Some(target))
+                    .ok_or_else(|| format!("{name} verified refused: no snapshot {target:?}"))?;
+                let mut p: Vec<String> = item.split(':').map(str::to_string).collect();
+                p[5] = value.to_string();
+                *item = validate_item(kind, &p.join(":"))?;
+                return Ok(format!(
+                    "{name} snapshot {target} verified stored: {value} (counts only)"
+                ));
+            }
+            (PanelKind::Kiosk, "allowed") => {
+                if !allow_loosen && value == "true" {
+                    return Err(refuse_loosen(name, "allowing a kiosk app"));
+                }
+                if value == "false"
+                    && state
+                        .items
+                        .iter()
+                        .filter(|i| i.split(':').nth(2) == Some("true"))
+                        .count()
+                        <= 1
+                    && state.items.iter().any(|i| {
+                        i.split(':').next() == Some(target) && i.split(':').nth(2) == Some("true")
+                    })
+                {
+                    return Err(format!(
+                        "{name} allowed refused: at least one allowed app must remain"
+                    ));
+                }
+                let item = state
+                    .items
+                    .iter_mut()
+                    .find(|i| i.split(':').next() == Some(target))
+                    .ok_or_else(|| format!("{name} allowed refused: no kiosk app {target:?}"))?;
+                let mut p: Vec<String> = item.split(':').map(str::to_string).collect();
+                p[2] = value.to_string();
+                *item = validate_item(kind, &p.join(":"))?;
+                return Ok(format!(
+                    "{name} app {target} allowed stored: {value} (model only)"
+                ));
+            }
+            (PanelKind::Diagnostics, "status") | (PanelKind::Diagnostics, "health") => {
+                if !allow_loosen {
+                    return Err(refuse_loosen(
+                        name,
+                        "setting diagnostics health (agents cannot fake a healthy report)",
+                    ));
+                }
+                let idx = if scope == "status" { 2 } else { 4 };
+                let item = state
+                    .items
+                    .iter_mut()
+                    .find(|i| i.split(':').next() == Some(target))
+                    .ok_or_else(|| format!("{name} {scope} refused: no component {target:?}"))?;
+                let mut p: Vec<String> = item.split(':').map(str::to_string).collect();
+                p[idx] = value.to_string();
+                *item = validate_item(kind, &p.join(":"))?;
+                return Ok(format!(
+                    "{name} component {target} {scope} stored: {value} (estimate)"
+                ));
+            }
+            (PanelKind::A11yShortcuts, "enabled") | (PanelKind::A11yShortcuts, "binding") => {
+                if !allow_loosen && (scope == "binding" || value == "true") {
+                    return Err(refuse_loosen(
+                        name,
+                        "enabling or rebinding an accessibility shortcut",
+                    ));
+                }
+                let idx = if scope == "enabled" { 3 } else { 2 };
+                let item = state
+                    .items
+                    .iter_mut()
+                    .find(|i| i.split(':').next() == Some(target))
+                    .ok_or_else(|| format!("{name} {scope} refused: no shortcut {target:?}"))?;
+                let mut p: Vec<String> = item.split(':').map(str::to_string).collect();
+                p[idx] = value.to_string();
+                *item = validate_item(kind, &p.join(":"))?;
+                return Ok(format!(
+                    "{name} shortcut {target} {scope} stored: {value} (plan only)"
+                ));
+            }
             (PanelKind::Oobe, "state") => {
                 if target == "privacy" && value == "skipped" {
                     return Err(format!(
@@ -3689,6 +4912,32 @@ fn apply_set(
                     | "show_highlights"
                     | "show_tips"
                     | "show_recent_searches"
+                    | "fast_user_switching"
+                    | "show_switch_user"
+                    | "session_restore"
+                    | "restore_sensitive_apps"
+                    | "restore_on_signin"
+                    | "show_user_picture"
+                    | "remember_position"
+                    | "remember_size"
+                    | "apply_on_launch"
+                    | "snap_to_desktop"
+                    | "per_app_memory"
+                    | "show_indicator"
+                    | "prediction"
+                    | "include_start"
+                    | "include_taskbar"
+                    | "include_widgets"
+                    | "include_desktops"
+                    | "include_panels"
+                    | "auto_backup"
+                    | "allow_usb"
+                    | "allow_network"
+                    | "counters_enabled"
+                    | "health_check_on_start"
+                    | "high_contrast"
+                    | "sticky_keys"
+                    | "show_hints"
             );
         let weakening = canonical == "false"
             && old == "true"
@@ -3708,6 +4957,18 @@ fn apply_set(
                     | "password_option"
                     | "clear_on_signout"
                     | "quiet_hours_enabled"
+                    | "confirm_signout"
+                    | "confirm_restart"
+                    | "confirm_shutdown"
+                    | "lock_on_sleep"
+                    | "exit_requires_admin"
+                    | "lockdown_taskbar"
+                    | "lockdown_start"
+                    | "lockdown_settings"
+                    | "lockdown_shortcuts"
+                    | "conflict_check"
+                    | "export_redacted"
+                    | "estimate_labels"
             );
         let growing = matches!(
             key,
@@ -3730,6 +4991,12 @@ fn apply_set(
                 | "jump_recent_max"
                 | "max_groups"
                 | "max_results"
+                | "idle_lock_minutes"
+                | "candidate_count"
+                | "retention_count"
+                | "magnifier_level"
+                | "narrator_rate"
+                | "idle_reset_minutes"
         ) && canonical.parse::<i64>().unwrap_or(0) > old.parse::<i64>().unwrap_or(0);
         let exposing = (key == "location_mode" && canonical != "none")
             || (key == "city" && !canonical.is_empty())
@@ -3772,6 +5039,16 @@ fn apply_set(
                     | "expand_default"
                     | "web_provider"
                     | "indexing_scope"
+                    | "power_menu_order"
+                    | "focus_mode"
+                    | "conflict_strategy"
+                    | "candidate_window"
+                    | "composition_mode"
+                    | "switching_shortcut"
+                    | "mode"
+                    | "exit_gesture"
+                    | "contrast_theme"
+                    | "export_format"
             ) && canonical != old)
             || (key == "safe_search" && safe_search_rank(&canonical) > safe_search_rank(&old));
         if enabling || weakening || growing || exposing {
@@ -3835,6 +5112,46 @@ fn apply_set(
                 "{name} completed refused: the privacy step must be done before setup completes"
             ));
         }
+    }
+    if kind == PanelKind::Kiosk && key == "enabled" && !allow_loosen {
+        return Err(refuse_loosen(
+            name,
+            "enabling or disabling kiosk (user/admin only)",
+        ));
+    }
+    if kind == PanelKind::SessionPower
+        && key == "restore_sensitive_apps"
+        && canonical == "true"
+        && state.pref("session_restore") != "true"
+    {
+        return Err(format!(
+            "{name} restore_sensitive_apps refused: enable session restore first"
+        ));
+    }
+    if kind == PanelKind::Kiosk && key == "enabled" && canonical == "true" {
+        if state.pref("exit_requires_admin") != "true" {
+            return Err(format!(
+                "{name} enabled refused: kiosk exit must require an admin"
+            ));
+        }
+        if !state
+            .items
+            .iter()
+            .any(|i| i.split(':').nth(2) == Some("true"))
+        {
+            return Err(format!(
+                "{name} enabled refused: at least one allowed app is required"
+            ));
+        }
+    }
+    if kind == PanelKind::Diagnostics
+        && key == "counters_enabled"
+        && canonical == "true"
+        && state.pref("estimate_labels") != "true"
+    {
+        return Err(format!(
+            "{name} counters_enabled refused: estimate labels must stay on"
+        ));
     }
     state.set_pref(key, canonical.clone());
     let shown = if matches!(
@@ -4323,6 +5640,196 @@ fn apply_add(kind: PanelKind, state: &mut PanelState, value: &str) -> Result<Str
                 "{name} provider provider{next_id} added stored (disabled)"
             ))
         }
+
+        PanelKind::SessionPower => {
+            let parts: Vec<&str> = value.split(':').collect();
+            if parts.len() != 2 || state.items.len() >= 64 {
+                return Err(format!(
+                    "{name} add refused: use <action|restore|user>:<label> (64 entries max)"
+                ));
+            }
+            let next_id = state
+                .items
+                .iter()
+                .filter_map(|i| {
+                    i.split(':')
+                        .next()?
+                        .strip_prefix("entry")?
+                        .parse::<u64>()
+                        .ok()
+                })
+                .max()
+                .unwrap_or(0)
+                + 1;
+            let record = format!("entry{next_id}:{}:{}:shown:yes:false", parts[1], parts[0]);
+            validate_item(kind, &record)?;
+            state.items.push(record);
+            Ok(format!(
+                "{name} entry entry{next_id} added stored (plan only)"
+            ))
+        }
+        PanelKind::WindowRules => {
+            let parts: Vec<&str> = value.split(':').collect();
+            if parts.len() != 2 || state.items.len() >= 128 {
+                return Err(format!(
+                    "{name} add refused: use <app>:<desktop> (128 rules max)"
+                ));
+            }
+            let next_id = state
+                .items
+                .iter()
+                .filter_map(|i| {
+                    i.split(':')
+                        .next()?
+                        .strip_prefix("rule")?
+                        .parse::<u64>()
+                        .ok()
+                })
+                .max()
+                .unwrap_or(0)
+                + 1;
+            let record = format!(
+                "rule{next_id}:{}:{}:false:100:default:true",
+                parts[0], parts[1]
+            );
+            validate_item(kind, &record)?;
+            state.items.push(record);
+            Ok(format!(
+                "{name} rule rule{next_id} added stored (plan only)"
+            ))
+        }
+        PanelKind::InputMethod => {
+            let parts: Vec<&str> = value.split(':').collect();
+            if parts.len() != 2 || state.items.len() >= 32 {
+                return Err(format!("{name} add refused: use <label>:<keyboard|ime|handwriting|emoji> (32 methods max)"));
+            }
+            let next_id = state
+                .items
+                .iter()
+                .filter_map(|i| {
+                    i.split(':')
+                        .next()?
+                        .strip_prefix("method")?
+                        .parse::<u64>()
+                        .ok()
+                })
+                .max()
+                .unwrap_or(0)
+                + 1;
+            let record = format!("method{next_id}:{}:{}:false:false", parts[0], parts[1]);
+            validate_item(kind, &record)?;
+            state.items.push(record);
+            Ok(format!(
+                "{name} method method{next_id} added stored (disabled)"
+            ))
+        }
+        PanelKind::LayoutBackup => {
+            let parts: Vec<&str> = value.split(':').collect();
+            if parts.len() != 2 || state.items.len() >= 64 {
+                return Err(format!("{name} add refused: use <label>:<full|start|taskbar|widgets|desktops|panels> (64 snapshots max)"));
+            }
+            let next_id = state
+                .items
+                .iter()
+                .filter_map(|i| {
+                    i.split(':')
+                        .next()?
+                        .strip_prefix("snap")?
+                        .parse::<u64>()
+                        .ok()
+                })
+                .max()
+                .unwrap_or(0)
+                + 1;
+            let record = format!("snap{next_id}:{}:{}:0:0:false", parts[0], parts[1]);
+            validate_item(kind, &record)?;
+            state.items.push(record);
+            Ok(format!(
+                "{name} snapshot snap{next_id} added stored (counts only)"
+            ))
+        }
+        PanelKind::Kiosk => {
+            if value.is_empty() || value.contains(':') || state.items.len() >= 32 {
+                return Err(format!(
+                    "{name} add refused: use an app label without ':' (32 apps max)"
+                ));
+            }
+            let next_id = state
+                .items
+                .iter()
+                .filter_map(|i| {
+                    i.split(':')
+                        .next()?
+                        .strip_prefix("app")?
+                        .parse::<u64>()
+                        .ok()
+                })
+                .max()
+                .unwrap_or(0)
+                + 1;
+            let record = format!("app{next_id}:{value}:false:secondary");
+            validate_item(kind, &record)?;
+            state.items.push(record);
+            Ok(format!(
+                "{name} app app{next_id} added stored (not allowed)"
+            ))
+        }
+        PanelKind::Diagnostics => {
+            if value.is_empty() || value.contains(':') || state.items.len() >= 64 {
+                return Err(format!(
+                    "{name} add refused: use a component label without ':' (64 components max)"
+                ));
+            }
+            let next_id = state
+                .items
+                .iter()
+                .filter_map(|i| {
+                    i.split(':')
+                        .next()?
+                        .strip_prefix("comp")?
+                        .parse::<u64>()
+                        .ok()
+                })
+                .max()
+                .unwrap_or(0)
+                + 1;
+            let record = format!("comp{next_id}:{value}:unknown:0:0");
+            validate_item(kind, &record)?;
+            state.items.push(record);
+            Ok(format!(
+                "{name} component comp{next_id} added stored (estimate)"
+            ))
+        }
+        PanelKind::A11yShortcuts => {
+            let parts: Vec<&str> = value.split(':').collect();
+            if parts.len() != 2 || state.items.len() >= 64 {
+                return Err(format!(
+                    "{name} add refused: use <label>:<binding> (64 shortcuts max)"
+                ));
+            }
+            let next_id = state
+                .items
+                .iter()
+                .filter_map(|i| {
+                    i.split(':')
+                        .next()?
+                        .strip_prefix("a11y")?
+                        .parse::<u64>()
+                        .ok()
+                })
+                .max()
+                .unwrap_or(0)
+                + 1;
+            let record = format!(
+                "a11y{next_id}:{}:{}:false:accessibility",
+                parts[0], parts[1]
+            );
+            validate_item(kind, &record)?;
+            state.items.push(record);
+            Ok(format!(
+                "{name} shortcut a11y{next_id} added stored (disabled)"
+            ))
+        }
         PanelKind::Oobe => {
             // label (optional extra step, skippable)
             if value.is_empty() || value.contains(':') || value.chars().count() > 40 {
@@ -4358,6 +5865,36 @@ fn apply_add(kind: PanelKind, state: &mut PanelState, value: &str) -> Result<Str
 
 fn apply_remove(kind: PanelKind, state: &mut PanelState, value: &str) -> Result<String, String> {
     let name = kind.name();
+    if kind == PanelKind::SessionPower && value == "lock" {
+        return Err(format!(
+            "{name} remove refused: the lock action cannot be removed"
+        ));
+    }
+    if kind == PanelKind::Kiosk {
+        if let Some(item) = state
+            .items
+            .iter()
+            .find(|i| i.split(':').next() == Some(value))
+        {
+            if item.split(':').nth(2) == Some("true")
+                && state
+                    .items
+                    .iter()
+                    .filter(|i| i.split(':').nth(2) == Some("true"))
+                    .count()
+                    <= 1
+            {
+                return Err(format!(
+                    "{name} remove refused: the last allowed kiosk app cannot be removed"
+                ));
+            }
+        }
+    }
+    if kind == PanelKind::InputMethod && state.items.len() <= 1 {
+        return Err(format!(
+            "{name} remove refused: the last input method cannot be removed"
+        ));
+    }
     if kind == PanelKind::SearchProviders && value == "apps" {
         return Err(format!(
             "{name} remove refused: the apps provider cannot be removed (disable it instead)"
@@ -4525,7 +6062,7 @@ pub fn parse_panel_action(
         }),
         "reset" => Ok(PanelAction::Reset),
         other => Err(format!(
-            "unknown panel op {other:?}: use set|add|remove|move|clear|reset (no capture, paste, insert, share-send, unlock, credential, PIN, print-execute, cancel-execute, launch, open-file, search-execute or power op exists)"
+            "unknown panel op {other:?}: use set|add|remove|move|clear|reset (no capture, paste, insert, share-send, unlock, credential, PIN, print-execute, cancel-execute, launch, open-file, search-execute, power, sign-out, switch-user, kiosk-exit or layout-import-execute op exists)"
         )),
     }
 }
@@ -5681,6 +7218,346 @@ mod tests {
             );
         }
         assert!(parse_panel_action("search", "", "", 0).is_err());
+    }
+
+    #[test]
+    fn shell_next26_session_power_depth() {
+        let mut s = PanelSurface::in_memory(PanelKind::SessionPower);
+        assert_eq!(s.state.items.len(), 10);
+        assert!(s
+            .apply(set("visibility:sleep", "hidden"), true)
+            .is_applied());
+        assert!(s
+            .apply(
+                PanelAction::Add {
+                    value: "restore:Notes".into()
+                },
+                true
+            )
+            .is_applied());
+        assert!(!s
+            .apply(
+                PanelAction::Remove {
+                    value: "lock".into()
+                },
+                true
+            )
+            .is_applied());
+        assert!(s
+            .apply(PanelAction::Clear { value: "".into() }, true)
+            .is_applied());
+        assert!(s
+            .state
+            .items
+            .iter()
+            .all(|i| i.split(':').nth(2) != Some("restore")));
+        assert!(!s.apply(set("idle_lock_minutes", "999"), true).is_applied());
+        let mut a = PanelSurface::in_memory(PanelKind::SessionPower);
+        assert!(!a
+            .apply(set("confirm_shutdown", "false"), false)
+            .is_applied());
+        assert!(!a.apply(set("confirm:shutdown", "no"), false).is_applied());
+        assert!(!a
+            .apply(set("visibility:restore-bank", "shown"), false)
+            .is_applied());
+        assert!(!a
+            .apply(set("restore_sensitive_apps", "true"), false)
+            .is_applied());
+        assert!(
+            !a.apply(set("fast_user_switching", "true"), false)
+                .is_applied()
+                || a.state.pref("fast_user_switching") == "true"
+        );
+        assert!(a.agent_rows().iter().all(|r| !r.contains("Banking")));
+        for plan in [
+            "power-plan",
+            "switch-plan",
+            "restore-plan",
+            "confirm-plan",
+            "lock-plan",
+            "users-plan",
+        ] {
+            assert!(
+                s.plan_rows(plan, "")
+                    .iter()
+                    .any(|r| r.contains("preview only")),
+                "{plan}"
+            );
+        }
+        assert!(parse_panel_action("shutdown", "", "", 0).is_err());
+        assert!(parse_panel_action("sign-out", "", "", 0).is_err());
+    }
+    #[test]
+    fn shell_next26_window_rules_depth() {
+        let mut s = PanelSurface::in_memory(PanelKind::WindowRules);
+        assert!(s.state_rows().iter().any(|r| r.contains("conflict(s):1")));
+        assert!(s.apply(set("ontop:rule1", "true"), true).is_applied());
+        assert!(!s.apply(set("opacity:rule1", "50"), true).is_applied());
+        assert!(s
+            .apply(
+                PanelAction::Add {
+                    value: "Mail:d2".into()
+                },
+                true
+            )
+            .is_applied());
+        let mut a = PanelSurface::in_memory(PanelKind::WindowRules);
+        assert!(!a.apply(set("ontop:rule1", "true"), false).is_applied());
+        assert!(!a.apply(set("desktop:rule1", "d2"), false).is_applied());
+        assert!(a.apply(set("enabled:rule1", "false"), false).is_applied());
+        assert!(a.agent_rows().iter().all(|r| !r.contains("Files")));
+        for plan in [
+            "rules-plan",
+            "conflicts-plan",
+            "memory-plan",
+            "focus-plan",
+            "opacity-plan",
+            "apply-plan",
+        ] {
+            assert!(
+                s.plan_rows(plan, "")
+                    .iter()
+                    .any(|r| r.contains("preview only")),
+                "{plan}"
+            );
+        }
+    }
+    #[test]
+    fn shell_next26_input_method_depth() {
+        let mut s = PanelSurface::in_memory(PanelKind::InputMethod);
+        assert!(s.apply(set("enabled:jp", "true"), true).is_applied());
+        assert!(!s.apply(set("candidate_count", "99"), true).is_applied());
+        assert!(!s
+            .apply(set("typed_content_logging", "true"), true)
+            .is_applied());
+        assert!(!s.apply(set("keylogging", "true"), true).is_applied());
+        assert!(!s
+            .apply(PanelAction::Clear { value: "".into() }, true)
+            .is_applied());
+        let mut a = PanelSurface::in_memory(PanelKind::InputMethod);
+        assert!(!a.apply(set("enabled:jp", "true"), false).is_applied());
+        assert!(!a.apply(set("per_app_memory", "true"), false).is_applied());
+        assert!(!a.apply(set("prediction", "true"), false).is_applied());
+        assert!(a.apply(set("enabled:us-intl", "false"), false).is_applied());
+        for plan in [
+            "methods-plan",
+            "candidate-plan",
+            "composition-plan",
+            "per-app-plan",
+            "switching-plan",
+            "privacy-plan",
+        ] {
+            assert!(
+                s.plan_rows(plan, "")
+                    .iter()
+                    .any(|r| r.contains("preview only")),
+                "{plan}"
+            );
+        }
+    }
+    #[test]
+    fn shell_next26_layout_backup_depth() {
+        let mut s = PanelSurface::in_memory(PanelKind::LayoutBackup);
+        assert!(s
+            .plan_rows("export-plan", "")
+            .iter()
+            .any(|r| r.contains("\"secrets\":false")));
+        assert!(!s.apply(set("include_secrets", "true"), true).is_applied());
+        assert!(!s.apply(set("include_contents", "true"), true).is_applied());
+        assert!(!s
+            .apply(PanelAction::Clear { value: "".into() }, true)
+            .is_applied());
+        assert!(s
+            .apply(
+                PanelAction::Add {
+                    value: "Before update:full".into()
+                },
+                true
+            )
+            .is_applied());
+        let mut a = PanelSurface::in_memory(PanelKind::LayoutBackup);
+        assert!(!a.apply(set("auto_backup", "true"), false).is_applied());
+        assert!(!a
+            .apply(set("conflict_strategy", "replace"), false)
+            .is_applied());
+        assert!(!a.apply(set("verified:snap2", "true"), false).is_applied());
+        assert!(a.agent_rows().iter().all(|r| !r.contains("Weekly")));
+        for plan in [
+            "export-plan",
+            "import-plan",
+            "diff-plan",
+            "conflicts-plan",
+            "retention-plan",
+            "privacy-plan",
+        ] {
+            assert!(
+                s.plan_rows(plan, "")
+                    .iter()
+                    .any(|r| r.contains("preview only")),
+                "{plan}"
+            );
+        }
+    }
+    #[test]
+    fn shell_next26_kiosk_depth() {
+        let mut s = PanelSurface::in_memory(PanelKind::Kiosk);
+        assert_eq!(s.state.pref("enabled"), "false");
+        assert!(s.apply(set("enabled", "true"), true).is_applied());
+        assert!(!s.apply(set("allowed:browser", "false"), true).is_applied());
+        assert!(!s
+            .apply(PanelAction::Clear { value: "".into() }, true)
+            .is_applied());
+        let mut a = PanelSurface::in_memory(PanelKind::Kiosk);
+        assert!(!a.apply(set("enabled", "true"), false).is_applied());
+        assert!(!a.apply(set("lockdown_start", "false"), false).is_applied());
+        assert!(!a
+            .apply(set("exit_requires_admin", "false"), false)
+            .is_applied());
+        assert!(!a.apply(set("allowed:files", "true"), false).is_applied());
+        assert!(!a.apply(set("allow_usb", "true"), false).is_applied());
+        let mut on = PanelSurface::in_memory(PanelKind::Kiosk);
+        assert!(on.apply(set("enabled", "true"), true).is_applied());
+        assert!(!on.apply(set("enabled", "false"), false).is_applied());
+        for plan in [
+            "kiosk-plan",
+            "apps-plan",
+            "exit-plan",
+            "lockdown-plan",
+            "idle-plan",
+            "honesty-plan",
+        ] {
+            assert!(
+                s.plan_rows(plan, "")
+                    .iter()
+                    .any(|r| r.contains("preview only")),
+                "{plan}"
+            );
+        }
+    }
+    #[test]
+    fn shell_next26_diagnostics_depth() {
+        let mut s = PanelSurface::in_memory(PanelKind::Diagnostics);
+        assert!(!s.apply(set("include_paths", "true"), true).is_applied());
+        assert!(!s.apply(set("include_contents", "true"), true).is_applied());
+        assert!(s
+            .apply(
+                PanelAction::Add {
+                    value: "Indexer".into()
+                },
+                true
+            )
+            .is_applied());
+        assert!(!s
+            .apply(PanelAction::Clear { value: "".into() }, true)
+            .is_applied());
+        let mut a = PanelSurface::in_memory(PanelKind::Diagnostics);
+        assert!(!a.apply(set("counters_enabled", "true"), false).is_applied());
+        assert!(!a.apply(set("status:widgets", "ok"), false).is_applied());
+        assert!(!a.apply(set("health:widgets", "100"), false).is_applied());
+        assert!(!a.apply(set("export_redacted", "false"), false).is_applied());
+        for plan in [
+            "health-plan",
+            "state-files-plan",
+            "counters-plan",
+            "export-plan",
+            "inventory-plan",
+            "privacy-plan",
+        ] {
+            assert!(
+                s.plan_rows(plan, "")
+                    .iter()
+                    .any(|r| r.contains("preview only")),
+                "{plan}"
+            );
+        }
+    }
+    #[test]
+    fn shell_next26_accessibility_shortcuts_depth() {
+        let mut s = PanelSurface::in_memory(PanelKind::A11yShortcuts);
+        assert!(s.state_rows().iter().any(|r| r.contains("conflict(s):1")));
+        assert!(s
+            .apply(set("binding:contrast", "alt-shift-c"), true)
+            .is_applied());
+        assert!(s.state_rows().iter().any(|r| r.contains("conflict(s):0")));
+        assert!(!s.apply(set("magnifier_level", "9999"), true).is_applied());
+        let mut a = PanelSurface::in_memory(PanelKind::A11yShortcuts);
+        assert!(!a.apply(set("enabled:sticky", "true"), false).is_applied());
+        assert!(!a
+            .apply(set("binding:contrast", "alt-shift-c"), false)
+            .is_applied());
+        assert!(!a.apply(set("high_contrast", "true"), false).is_applied());
+        assert!(!a.apply(set("conflict_check", "false"), false).is_applied());
+        assert!(a
+            .apply(set("enabled:magnifier", "false"), false)
+            .is_applied());
+        for plan in [
+            "shortcuts-plan",
+            "conflicts-plan",
+            "contrast-plan",
+            "magnifier-plan",
+            "narrator-plan",
+            "sticky-plan",
+        ] {
+            assert!(
+                s.plan_rows(plan, "")
+                    .iter()
+                    .any(|r| r.contains("preview only")),
+                "{plan}"
+            );
+        }
+    }
+    #[test]
+    fn shell_next26_panel_persistence_guards() {
+        let dir = std::env::temp_dir().join(format!("crabby-panels26-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let roots = BackendRoots {
+            state_dir: dir.join("applets"),
+            config_home: dir.clone(),
+        };
+        for (kind, module) in [
+            (PanelKind::SessionPower, "session_power_depth"),
+            (PanelKind::WindowRules, "window_rules_depth"),
+            (PanelKind::InputMethod, "input_method_depth"),
+            (PanelKind::LayoutBackup, "shell_layout_backup"),
+            (PanelKind::Kiosk, "kiosk_assigned_access"),
+            (PanelKind::Diagnostics, "shell_diagnostics_depth"),
+            (PanelKind::A11yShortcuts, "accessibility_shortcuts_depth"),
+        ] {
+            let mut surf = PanelSurface::with_roots(kind, roots.clone());
+            assert!(
+                surf.apply(PanelAction::Reset, true).is_applied(),
+                "{module}"
+            );
+            let path = state_file(&roots, module);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                    0o600,
+                    "{module}"
+                );
+            }
+            assert!(
+                PanelSurface::with_roots(kind, roots.clone())
+                    .load_error
+                    .is_none(),
+                "{module}"
+            );
+            std::fs::write(&path, format!("panel={}\nbogus=1\n", kind.name())).unwrap();
+            let mut corrupt = PanelSurface::with_roots(kind, roots.clone());
+            assert!(corrupt.load_error.is_some(), "{module}");
+            assert!(
+                !corrupt.apply(PanelAction::Reset, true).is_applied(),
+                "{module}"
+            );
+        }
+        let kpath = state_file(&roots, "input_method_depth");
+        std::fs::write(&kpath, "panel=inputmethod\nkeylogging=true\n").unwrap();
+        assert!(PanelSurface::with_roots(PanelKind::InputMethod, roots)
+            .load_error
+            .is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

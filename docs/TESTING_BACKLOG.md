@@ -2522,6 +2522,79 @@ app, the testing still owed before the app can be called done.
       i18n, high-DPI; Windows/macOS/Linux real-host
       equivalents for every leg above. Previews and stored
       prefs here claim none of it.
+## Shell session-power/window-rules/input-method/layout-backup/kiosk/diagnostics/accessibility-shortcuts (2026-12-19, chief/shell-next26)
+- [x] Offline scoped tests + CLI smoke + screenshots
+      (2026-12-19): shell lib filtered (shell_panels,
+      agent::, core::, settings_applet_backends) 89
+      passed (8 new panel tests: session/power
+      visibility/add/clear-restore-only/lock-protected/
+      bounds and confirmation/sensitive-restore/restore
+      tighten-only with redacted user/restore labels and
+      no shutdown/sign-out op in the grammar, window
+      rules conflict detection/opacity-floor/add and
+      always-on-top/desktop tighten-only, input methods
+      enable/bounds/clear-refused and typed-content-
+      logging/keylogging always refused plus per-app/
+      prediction tighten-only, layout backup JSON export
+      plan/secrets-contents refused/clear-confirm-token
+      and auto-backup/replace/verify tighten-only with
+      counts-only agent rows, kiosk user enable/last-
+      allowed-app/clear-refused and agent enable/disable/
+      lockdown/exit/allow-app/USB tighten-only,
+      diagnostics paths/contents refused and counters/
+      fake-health/unredact tighten-only, accessibility
+      shortcuts conflict detection/rebind/bounds and
+      enable/rebind/high-contrast/conflict-check
+      tighten-only, 0600 persistence and corrupt refusal
+      for all seven state files plus hand-edited
+      keylogging refusal); shell bin 36 passed;
+      crabby-agent shell/catalog 13 passed (catalog pin
+      measured 833 = 819 + 14 from the pin test's own
+      left/right output, then updated). CLI smoke in an
+      isolated HOME for all seven panels incl.
+      unconfirmed refusal, out-of-bounds refusal,
+      keylogging/secrets/paths refusals, layout clear
+      confirm token, kiosk enable/clear refusal, adds,
+      binding set, shutdown-op refusal (exit 2) and
+      preview plans; state files 0600. 21 screenshots
+      (session-power-depth/window-rules-depth/
+      input-method-depth/layout-backup-depth/kiosk-depth/
+      shell-diagnostics-depth/accessibility-shortcuts-
+      depth x Light/Dark/Glass, seeded state) read
+      visually (opaque Glass, no overlap/truncation/tofu,
+      seeded state and host-leg notes visible; the
+      accessibility conflicts line was shortened and its
+      trio re-rendered after first read); gallery header
+      == refs == disk == 2361 (2346 headings, 15
+      pre-existing grouped entries untouched, refs/disk
+      sets verified identical, no duplicates).
+      Pre-existing warnings documented, not chased:
+      dead-code warnings in settings.rs/
+      settings_control_applets.rs, crabby-calendar
+      warnings, and the shell-next23 unreachable-pattern
+      warning for virtual desktops in main.rs (untouched,
+      not in touched code).
+- [ ] Real-host proof: display-manager/session leg with
+      live sign-out/switch-user/lock/sleep/restart/
+      shutdown confirmations, fast user switching and
+      session restore; compositor window leg applying
+      per-app desktop/always-on-top/opacity/focus/
+      position-size rules with conflict handling;
+      input-method leg with live candidate windows,
+      composition, per-app source memory and switching
+      shortcuts; layout export/import applied to a real
+      shell profile with diff/conflict resolution; kiosk
+      enforcement (single/multi-app lockdown, exit
+      gesture with admin auth, idle reset) on a real
+      session; diagnostics probes against real state
+      files and counters; accessibility leg binding
+      magnifier/narrator/contrast/sticky shortcuts with
+      Input conflict resolution; GUI pointer/keyboard
+      interaction with the seven cards; screen-reader
+      pass; native-speaker i18n review (en/es/fr/de/ar
+      chrome); high-DPI rendering; Windows/macOS/Linux
+      real-host runs. No live enforcement is claimed
+      until then.
 ## Shell Start-recommendations/taskbar-overflow/notification-grouping/search-provider depth (2026-12-19, chief/shell-next25)
 - [x] Offline scoped tests + CLI smoke + screenshots
       (2026-12-19): shell lib filtered (shell_panels,

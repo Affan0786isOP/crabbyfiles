@@ -669,6 +669,16 @@ struct Shell {
     tray_overflow_depth: PanelSurface,
     notification_grouping_depth: PanelSurface,
     search_provider_depth: PanelSurface,
+    /// Shell-next26 panels (Settings search session-power-depth /
+    /// window-rules-depth / input-method-depth / layout-backup-depth /
+    /// kiosk-depth / shell-diagnostics-depth / accessibility-shortcuts-depth).
+    session_power_depth: PanelSurface,
+    window_rules_depth: PanelSurface,
+    input_method_depth: PanelSurface,
+    shell_layout_backup: PanelSurface,
+    kiosk_assigned_access: PanelSurface,
+    shell_diagnostics_depth: PanelSurface,
+    accessibility_shortcuts_depth: PanelSurface,
     widgets_lines: Vec<String>,
     clipboard_lines: Vec<String>,
     emoji_lines: Vec<String>,
@@ -685,6 +695,13 @@ struct Shell {
     trayoverflow_lines: Vec<String>,
     notifgroups_lines: Vec<String>,
     searchproviders_lines: Vec<String>,
+    sessionpower_lines: Vec<String>,
+    windowrules_lines: Vec<String>,
+    inputmethod_lines: Vec<String>,
+    layoutbackup_lines: Vec<String>,
+    kiosk_lines: Vec<String>,
+    shelldiag_lines: Vec<String>,
+    a11yshortcuts_lines: Vec<String>,
     /// Selected layout row in the Settings layouts card.
     layout_sel: usize,
     /// Layout rename text entry: (old name, draft).
@@ -988,6 +1005,13 @@ impl Shell {
             tray_overflow_depth: PanelSurface::load(PanelKind::TrayOverflow),
             notification_grouping_depth: PanelSurface::load(PanelKind::NotifGroups),
             search_provider_depth: PanelSurface::load(PanelKind::SearchProviders),
+            session_power_depth: PanelSurface::load(PanelKind::SessionPower),
+            window_rules_depth: PanelSurface::load(PanelKind::WindowRules),
+            input_method_depth: PanelSurface::load(PanelKind::InputMethod),
+            shell_layout_backup: PanelSurface::load(PanelKind::LayoutBackup),
+            kiosk_assigned_access: PanelSurface::load(PanelKind::Kiosk),
+            shell_diagnostics_depth: PanelSurface::load(PanelKind::Diagnostics),
+            accessibility_shortcuts_depth: PanelSurface::load(PanelKind::A11yShortcuts),
             widgets_lines: Vec::new(),
             clipboard_lines: Vec::new(),
             emoji_lines: Vec::new(),
@@ -1004,6 +1028,13 @@ impl Shell {
             trayoverflow_lines: Vec::new(),
             notifgroups_lines: Vec::new(),
             searchproviders_lines: Vec::new(),
+            sessionpower_lines: Vec::new(),
+            windowrules_lines: Vec::new(),
+            inputmethod_lines: Vec::new(),
+            layoutbackup_lines: Vec::new(),
+            kiosk_lines: Vec::new(),
+            shelldiag_lines: Vec::new(),
+            a11yshortcuts_lines: Vec::new(),
             layout_sel: 0,
             layout_rename: None,
             last_surface_poll: Instant::now(),
@@ -2775,6 +2806,20 @@ impl Shell {
         self.notifgroups_lines = self.notification_grouping_depth.state_rows();
         self.search_provider_depth.reload();
         self.searchproviders_lines = self.search_provider_depth.state_rows();
+        self.session_power_depth.reload();
+        self.sessionpower_lines = self.session_power_depth.state_rows();
+        self.window_rules_depth.reload();
+        self.windowrules_lines = self.window_rules_depth.state_rows();
+        self.input_method_depth.reload();
+        self.inputmethod_lines = self.input_method_depth.state_rows();
+        self.shell_layout_backup.reload();
+        self.layoutbackup_lines = self.shell_layout_backup.state_rows();
+        self.kiosk_assigned_access.reload();
+        self.kiosk_lines = self.kiosk_assigned_access.state_rows();
+        self.shell_diagnostics_depth.reload();
+        self.shelldiag_lines = self.shell_diagnostics_depth.state_rows();
+        self.accessibility_shortcuts_depth.reload();
+        self.a11yshortcuts_lines = self.accessibility_shortcuts_depth.state_rows();
     }
     /// Poll the cross-process seams on the existing tick:
     /// progress reports, snooze wake-ups, tray attention badge.
@@ -10706,6 +10751,41 @@ fn shell_settings_rows(shell: &Shell) -> Vec<settings::Row> {
             ),
         ),
         (
+            "shell.session-power-depth.open",
+            shell.locale.t("session_power_depth").to_string(),
+            format!("Session and power: {} entr(ies), restore {}, fast switching {}; search session-power-depth for power menu and confirmations", shell.session_power_depth.state.items.len(), shell.session_power_depth.state.pref("session_restore"), shell.session_power_depth.state.pref("fast_user_switching")),
+        ),
+        (
+            "shell.window-rules-depth.open",
+            shell.locale.t("window_rules_depth").to_string(),
+            format!("Window rules: {} rule(s), conflicts {}, focus {}; search window-rules-depth for desktop, opacity and focus rules", shell.window_rules_depth.state.items.len(), shell.window_rules_depth.state.pref("conflict_strategy"), shell.window_rules_depth.state.pref("focus_mode")),
+        ),
+        (
+            "shell.input-method-depth.open",
+            shell.locale.t("input_method_depth").to_string(),
+            format!("Input methods: {} method(s), per-app {}, prediction {}; search input-method-depth for candidate and composition options", shell.input_method_depth.state.items.len(), shell.input_method_depth.state.pref("per_app_memory"), shell.input_method_depth.state.pref("prediction")),
+        ),
+        (
+            "shell.layout-backup-depth.open",
+            shell.locale.t("shell_layout_backup").to_string(),
+            format!("Shell layout backup: {} snapshot(s), conflict {}, auto {}; search layout-backup-depth for export, import and diff plans", shell.shell_layout_backup.state.items.len(), shell.shell_layout_backup.state.pref("conflict_strategy"), shell.shell_layout_backup.state.pref("auto_backup")),
+        ),
+        (
+            "shell.kiosk-depth.open",
+            shell.locale.t("kiosk_assigned_access").to_string(),
+            format!("Kiosk: enabled {}, mode {}, exit admin {}; search kiosk-depth for allowed apps and lockdown", shell.kiosk_assigned_access.state.pref("enabled"), shell.kiosk_assigned_access.state.pref("mode"), shell.kiosk_assigned_access.state.pref("exit_requires_admin")),
+        ),
+        (
+            "shell.shell-diagnostics-depth.open",
+            shell.locale.t("shell_diagnostics_depth").to_string(),
+            format!("Shell diagnostics: {} component(s), counters {}, redacted {}; search shell-diagnostics-depth for health and state-file reports", shell.shell_diagnostics_depth.state.items.len(), shell.shell_diagnostics_depth.state.pref("counters_enabled"), shell.shell_diagnostics_depth.state.pref("export_redacted")),
+        ),
+        (
+            "shell.accessibility-shortcuts-depth.open",
+            shell.locale.t("accessibility_shortcuts_depth").to_string(),
+            format!("Accessibility shortcuts: {} shortcut(s), contrast {}, conflict check {}; search accessibility-shortcuts-depth for magnifier and narrator bindings", shell.accessibility_shortcuts_depth.state.items.len(), shell.accessibility_shortcuts_depth.state.pref("high_contrast"), shell.accessibility_shortcuts_depth.state.pref("conflict_check")),
+        ),
+        (
             "shell.privacy-security.open",
             shell.locale.t("privacy_security").to_string(),
             format!(
@@ -11433,6 +11513,27 @@ fn surface_card_term(shell: &Shell) -> Option<&'static str> {
         "search-provider-depth" | "search providers" | "web search" | "safe search" => {
             Some("search-provider-depth")
         }
+        "session-power-depth" | "session and power" | "power menu" | "switch user" | "sign out" => {
+            Some("session-power-depth")
+        }
+        "window-rules-depth" | "window rules" | "always on top" | "window opacity" => {
+            Some("window-rules-depth")
+        }
+        "input-method-depth" | "input methods" | "ime" | "candidate window" => {
+            Some("input-method-depth")
+        }
+        "layout-backup-depth" | "layout backup" | "export layout" | "restore layout" => {
+            Some("layout-backup-depth")
+        }
+        "kiosk-depth" | "kiosk" | "assigned access" | "single app" => Some("kiosk-depth"),
+        "shell-diagnostics-depth" | "shell diagnostics" | "shell health" | "state file health" => {
+            Some("shell-diagnostics-depth")
+        }
+        "accessibility-shortcuts-depth"
+        | "accessibility shortcuts"
+        | "magnifier shortcut"
+        | "narrator shortcut" => Some("accessibility-shortcuts-depth"),
+
         _ => None,
     }
 }
@@ -13424,6 +13525,97 @@ fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<
             ],
             "Queries never logged; search/indexer leg runs real searches.",
             "Search provider state loads on the next surface poll.",
+        ),
+        "session-power-depth" => group_card21(
+            &shell.sessionpower_lines,
+            &["session:", "entry:", "confirmations:", "privacy:"],
+            shell.locale.t("session_power_depth").into(),
+            vec![
+                "Power plan".into(),
+                "Restore plan".into(),
+                "Lock plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Plans only; session leg owns sign-out, switching and power.",
+            "Session and power state loads on the next surface poll.",
+        ),
+        "window-rules-depth" => group_card21(
+            &shell.windowrules_lines,
+            &["rules:", "rule:", "memory:", "privacy:"],
+            shell.locale.t("window_rules_depth").into(),
+            vec![
+                "Rules plan".into(),
+                "Conflicts plan".into(),
+                "Apply plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Rule model stored; compositor leg applies windows live.",
+            "Window rules state loads on the next surface poll.",
+        ),
+        "input-method-depth" => group_card21(
+            &shell.inputmethod_lines,
+            &["methods:", "method:", "switching:", "privacy:"],
+            shell.locale.t("input_method_depth").into(),
+            vec![
+                "Methods plan".into(),
+                "Candidate plan".into(),
+                "Privacy plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Typed content never stored; input-method leg composes live.",
+            "Input methods state loads on the next surface poll.",
+        ),
+        "layout-backup-depth" => group_card21(
+            &shell.layoutbackup_lines,
+            &["snapshots:", "snapshot:", "scope:", "privacy:"],
+            shell.locale.t("shell_layout_backup").into(),
+            vec![
+                "Export plan".into(),
+                "Diff plan".into(),
+                "Privacy plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Counts and scopes only; secrets and contents always excluded.",
+            "Shell layout backup state loads on the next surface poll.",
+        ),
+        "kiosk-depth" => group_card21(
+            &shell.kiosk_lines,
+            &["kiosk:", "app:", "lockdown:", "enforcement:"],
+            shell.locale.t("kiosk_assigned_access").into(),
+            vec![
+                "Kiosk plan".into(),
+                "Lockdown plan".into(),
+                "Exit plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Model only; compositor/session leg enforces assigned access.",
+            "Kiosk and assigned access state loads on the next surface poll.",
+        ),
+        "shell-diagnostics-depth" => group_card21(
+            &shell.shelldiag_lines,
+            &["components:", "component:", "state_files:", "privacy:"],
+            shell.locale.t("shell_diagnostics_depth").into(),
+            vec![
+                "Health plan".into(),
+                "State files plan".into(),
+                "Export plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Counters are labelled estimates; no telemetry or contents.",
+            "Shell diagnostics state loads on the next surface poll.",
+        ),
+        "accessibility-shortcuts-depth" => group_card21(
+            &shell.a11yshortcuts_lines,
+            &["shortcuts:", "shortcut:", "contrast:", "conflicts:"],
+            shell.locale.t("accessibility_shortcuts_depth").into(),
+            vec![
+                "Shortcuts plan".into(),
+                "Conflicts plan".into(),
+                "Contrast plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Bindings checked against Input; input leg binds live.",
+            "Accessibility shortcuts state loads on the next surface poll.",
         ),
         _ => {
             let lines: Vec<String> = if shell.audit_lines.is_empty() {
@@ -16777,6 +16969,116 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                         shell.search_provider_depth.plan_rows("privacy-plan", "");
                                     shell.status = "Search privacy: queries never logged".into();
                                 }
+                                ("session-power-depth", 0) => {
+                                    shell.sessionpower_lines =
+                                        shell.session_power_depth.plan_rows("power-plan", "");
+                                    shell.status = "Session and power: preview only".into();
+                                }
+                                ("session-power-depth", 1) => {
+                                    shell.sessionpower_lines =
+                                        shell.session_power_depth.plan_rows("restore-plan", "");
+                                    shell.status = "Session restore: preview only".into();
+                                }
+                                ("session-power-depth", 2) => {
+                                    shell.sessionpower_lines =
+                                        shell.session_power_depth.plan_rows("lock-plan", "");
+                                    shell.status = "Lock: preview only".into();
+                                }
+                                ("window-rules-depth", 0) => {
+                                    shell.windowrules_lines =
+                                        shell.window_rules_depth.plan_rows("rules-plan", "");
+                                    shell.status = "Window rules: preview only".into();
+                                }
+                                ("window-rules-depth", 1) => {
+                                    shell.windowrules_lines =
+                                        shell.window_rules_depth.plan_rows("conflicts-plan", "");
+                                    shell.status = "Rule conflicts: preview only".into();
+                                }
+                                ("window-rules-depth", 2) => {
+                                    shell.windowrules_lines =
+                                        shell.window_rules_depth.plan_rows("apply-plan", "");
+                                    shell.status = "Window rules apply: preview only".into();
+                                }
+                                ("input-method-depth", 0) => {
+                                    shell.inputmethod_lines =
+                                        shell.input_method_depth.plan_rows("methods-plan", "");
+                                    shell.status = "Input methods: preview only".into();
+                                }
+                                ("input-method-depth", 1) => {
+                                    shell.inputmethod_lines =
+                                        shell.input_method_depth.plan_rows("candidate-plan", "");
+                                    shell.status = "Candidate window: preview only".into();
+                                }
+                                ("input-method-depth", 2) => {
+                                    shell.inputmethod_lines =
+                                        shell.input_method_depth.plan_rows("privacy-plan", "");
+                                    shell.status =
+                                        "Input privacy: typed content never logged".into();
+                                }
+                                ("layout-backup-depth", 0) => {
+                                    shell.layoutbackup_lines =
+                                        shell.shell_layout_backup.plan_rows("export-plan", "");
+                                    shell.status = "Layout export: preview only".into();
+                                }
+                                ("layout-backup-depth", 1) => {
+                                    shell.layoutbackup_lines =
+                                        shell.shell_layout_backup.plan_rows("diff-plan", "");
+                                    shell.status = "Layout diff: preview only".into();
+                                }
+                                ("layout-backup-depth", 2) => {
+                                    shell.layoutbackup_lines =
+                                        shell.shell_layout_backup.plan_rows("privacy-plan", "");
+                                    shell.status = "Layout backup: secrets excluded".into();
+                                }
+                                ("kiosk-depth", 0) => {
+                                    shell.kiosk_lines =
+                                        shell.kiosk_assigned_access.plan_rows("kiosk-plan", "");
+                                    shell.status = "Kiosk: preview only".into();
+                                }
+                                ("kiosk-depth", 1) => {
+                                    shell.kiosk_lines =
+                                        shell.kiosk_assigned_access.plan_rows("lockdown-plan", "");
+                                    shell.status = "Kiosk lockdown: preview only".into();
+                                }
+                                ("kiosk-depth", 2) => {
+                                    shell.kiosk_lines =
+                                        shell.kiosk_assigned_access.plan_rows("exit-plan", "");
+                                    shell.status = "Kiosk exit: admin plan only".into();
+                                }
+                                ("shell-diagnostics-depth", 0) => {
+                                    shell.shelldiag_lines =
+                                        shell.shell_diagnostics_depth.plan_rows("health-plan", "");
+                                    shell.status = "Shell health: estimates only".into();
+                                }
+                                ("shell-diagnostics-depth", 1) => {
+                                    shell.shelldiag_lines = shell
+                                        .shell_diagnostics_depth
+                                        .plan_rows("state-files-plan", "");
+                                    shell.status = "State files: report only".into();
+                                }
+                                ("shell-diagnostics-depth", 2) => {
+                                    shell.shelldiag_lines =
+                                        shell.shell_diagnostics_depth.plan_rows("export-plan", "");
+                                    shell.status = "Diagnostics export: redacted plan".into();
+                                }
+                                ("accessibility-shortcuts-depth", 0) => {
+                                    shell.a11yshortcuts_lines = shell
+                                        .accessibility_shortcuts_depth
+                                        .plan_rows("shortcuts-plan", "");
+                                    shell.status = "Accessibility shortcuts: preview only".into();
+                                }
+                                ("accessibility-shortcuts-depth", 1) => {
+                                    shell.a11yshortcuts_lines = shell
+                                        .accessibility_shortcuts_depth
+                                        .plan_rows("conflicts-plan", "");
+                                    shell.status = "Shortcut conflicts: preview only".into();
+                                }
+                                ("accessibility-shortcuts-depth", 2) => {
+                                    shell.a11yshortcuts_lines = shell
+                                        .accessibility_shortcuts_depth
+                                        .plan_rows("contrast-plan", "");
+                                    shell.status = "High contrast: preview only".into();
+                                }
                                 ("widgets-board", _)
                                 | ("clipboard-history", _)
                                 | ("emoji-picker", _)
@@ -16792,7 +17094,14 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                 | ("start-recommendations-depth", _)
                                 | ("taskbar-overflow-depth", _)
                                 | ("notification-grouping-depth", _)
-                                | ("search-provider-depth", _) => {
+                                | ("search-provider-depth", _)
+                                | ("session-power-depth", _)
+                                | ("window-rules-depth", _)
+                                | ("input-method-depth", _)
+                                | ("layout-backup-depth", _)
+                                | ("kiosk-depth", _)
+                                | ("shell-diagnostics-depth", _)
+                                | ("accessibility-shortcuts-depth", _) => {
                                     shell.refresh_surface_caches();
                                     shell.status = "Panel refreshed".into();
                                 }
@@ -16886,6 +17195,13 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                             "taskbar-overflow-depth",
                             "notification-grouping-depth",
                             "search-provider-depth",
+                            "session-power-depth",
+                            "window-rules-depth",
+                            "input-method-depth",
+                            "layout-backup-depth",
+                            "kiosk-depth",
+                            "shell-diagnostics-depth",
+                            "accessibility-shortcuts-depth",
                         ]
                         .iter()
                         .find(|term| row.id == format!("shell.{term}.open"))
@@ -19707,7 +20023,27 @@ fn surfaces_cli(args: &[String]) -> i32 {
         startrecs|trayoverflow|notifgroups|searchproviders remove <id> --confirm | \
         startrecs|trayoverflow|notifgroups|searchproviders move <id> <delta> --confirm | \
         startrecs clear confirm-clear --confirm | trayoverflow|notifgroups clear --confirm | \
-        startrecs|trayoverflow|notifgroups|searchproviders reset --confirm";
+        startrecs|trayoverflow|notifgroups|searchproviders reset --confirm | \
+        sessionpower plan <power-plan|switch-plan|restore-plan|confirm-plan|lock-plan|users-plan> | \
+        windowrules plan <rules-plan|conflicts-plan|memory-plan|focus-plan|opacity-plan|apply-plan> | \
+        inputmethod plan <methods-plan|candidate-plan|composition-plan|per-app-plan|switching-plan|privacy-plan> | \
+        layoutbackup plan <export-plan|import-plan|diff-plan|conflicts-plan|retention-plan|privacy-plan> | \
+        kiosk plan <kiosk-plan|apps-plan|exit-plan|lockdown-plan|idle-plan|honesty-plan> | \
+        shelldiag plan <health-plan|state-files-plan|counters-plan|export-plan|inventory-plan|privacy-plan> | \
+        a11yshortcuts plan <shortcuts-plan|conflicts-plan|contrast-plan|magnifier-plan|narrator-plan|sticky-plan> | \
+        sessionpower|windowrules|inputmethod|layoutbackup|kiosk|shelldiag|a11yshortcuts state | \
+        sessionpower|windowrules|inputmethod|layoutbackup|kiosk|shelldiag|a11yshortcuts set <key> <value> --confirm | \
+        sessionpower add <action|restore|user>:<label> --confirm | \
+        windowrules add <app>:<desktop> --confirm | \
+        inputmethod add <label>:<kind> --confirm | \
+        layoutbackup add <label>:<scope> --confirm | \
+        kiosk add <app> --confirm | \
+        shelldiag add <component> --confirm | \
+        a11yshortcuts add <label>:<binding> --confirm | \
+        sessionpower|windowrules|inputmethod|layoutbackup|kiosk|shelldiag|a11yshortcuts remove <id> --confirm | \
+        sessionpower|windowrules|inputmethod|layoutbackup|kiosk|shelldiag|a11yshortcuts move <id> <delta> --confirm | \
+        sessionpower|windowrules clear --confirm | layoutbackup clear confirm-clear --confirm | \
+        sessionpower|windowrules|inputmethod|layoutbackup|kiosk|shelldiag|a11yshortcuts reset --confirm";
     let confirm = args.iter().any(|a| a == "--confirm");
     let args: Vec<&str> = args
         .iter()
@@ -22053,7 +22389,9 @@ fn surfaces_cli(args: &[String]) -> i32 {
         }
         [panel @ ("widgets" | "clipboard" | "emoji" | "snip" | "taskview" | "quickedit"
         | "share" | "greeter" | "printqueue" | "flyout" | "desktopmenu" | "oobe"
-        | "startrecs" | "trayoverflow" | "notifgroups" | "searchproviders"), "state"] => {
+        | "startrecs" | "trayoverflow" | "notifgroups" | "searchproviders"
+        | "sessionpower" | "windowrules" | "inputmethod" | "layoutbackup" | "kiosk"
+        | "shelldiag" | "a11yshortcuts"), "state"] => {
             let kind = match *panel {
                 "widgets" => PanelKind::Widgets,
                 "clipboard" => PanelKind::Clipboard,
@@ -22070,7 +22408,14 @@ fn surfaces_cli(args: &[String]) -> i32 {
                 "startrecs" => PanelKind::StartRecs,
                 "trayoverflow" => PanelKind::TrayOverflow,
                 "notifgroups" => PanelKind::NotifGroups,
-                _ => PanelKind::SearchProviders,
+                "searchproviders" => PanelKind::SearchProviders,
+                "sessionpower" => PanelKind::SessionPower,
+                "windowrules" => PanelKind::WindowRules,
+                "inputmethod" => PanelKind::InputMethod,
+                "layoutbackup" => PanelKind::LayoutBackup,
+                "kiosk" => PanelKind::Kiosk,
+                "shelldiag" => PanelKind::Diagnostics,
+                _ => PanelKind::A11yShortcuts,
             };
             for row in PanelSurface::load(kind).state_rows() {
                 println!("{row}");
@@ -22079,8 +22424,9 @@ fn surfaces_cli(args: &[String]) -> i32 {
         }
         [panel @ ("widgets" | "clipboard" | "emoji" | "snip" | "taskview" | "quickedit"
         | "share" | "greeter" | "printqueue" | "flyout" | "desktopmenu" | "oobe"
-        | "startrecs" | "trayoverflow" | "notifgroups" | "searchproviders"), "plan", what, rest @ ..] =>
-        {
+        | "startrecs" | "trayoverflow" | "notifgroups" | "searchproviders"
+        | "sessionpower" | "windowrules" | "inputmethod" | "layoutbackup" | "kiosk"
+        | "shelldiag" | "a11yshortcuts"), "plan", what, rest @ ..] => {
             let kind = match *panel {
                 "widgets" => PanelKind::Widgets,
                 "clipboard" => PanelKind::Clipboard,
@@ -22097,7 +22443,14 @@ fn surfaces_cli(args: &[String]) -> i32 {
                 "startrecs" => PanelKind::StartRecs,
                 "trayoverflow" => PanelKind::TrayOverflow,
                 "notifgroups" => PanelKind::NotifGroups,
-                _ => PanelKind::SearchProviders,
+                "searchproviders" => PanelKind::SearchProviders,
+                "sessionpower" => PanelKind::SessionPower,
+                "windowrules" => PanelKind::WindowRules,
+                "inputmethod" => PanelKind::InputMethod,
+                "layoutbackup" => PanelKind::LayoutBackup,
+                "kiosk" => PanelKind::Kiosk,
+                "shelldiag" => PanelKind::Diagnostics,
+                _ => PanelKind::A11yShortcuts,
             };
             let arg = rest.join(" ");
             let rows = PanelSurface::load(kind).plan_rows(what, &arg);
@@ -22113,7 +22466,9 @@ fn surfaces_cli(args: &[String]) -> i32 {
         }
         [panel @ ("widgets" | "clipboard" | "emoji" | "snip" | "taskview" | "quickedit"
         | "share" | "greeter" | "printqueue" | "flyout" | "desktopmenu" | "oobe"
-        | "startrecs" | "trayoverflow" | "notifgroups" | "searchproviders"), op, rest @ ..] => {
+        | "startrecs" | "trayoverflow" | "notifgroups" | "searchproviders"
+        | "sessionpower" | "windowrules" | "inputmethod" | "layoutbackup" | "kiosk"
+        | "shelldiag" | "a11yshortcuts"), op, rest @ ..] => {
             if let Some(code) = need_confirm(panel) {
                 return code;
             }
@@ -22156,7 +22511,14 @@ fn surfaces_cli(args: &[String]) -> i32 {
                 "startrecs" => PanelKind::StartRecs,
                 "trayoverflow" => PanelKind::TrayOverflow,
                 "notifgroups" => PanelKind::NotifGroups,
-                _ => PanelKind::SearchProviders,
+                "searchproviders" => PanelKind::SearchProviders,
+                "sessionpower" => PanelKind::SessionPower,
+                "windowrules" => PanelKind::WindowRules,
+                "inputmethod" => PanelKind::InputMethod,
+                "layoutbackup" => PanelKind::LayoutBackup,
+                "kiosk" => PanelKind::Kiosk,
+                "shelldiag" => PanelKind::Diagnostics,
+                _ => PanelKind::A11yShortcuts,
             };
             outcome_code(&PanelSurface::load(kind).apply(action, true))
         }
@@ -23667,10 +24029,12 @@ mod layout_tests {
         // quick-tile-edit/share-sheet/lock-greeter + print-queue-depth/
         // flyout-depth/desktop-menu-depth/oobe-depth + start-recommendations-depth/
         // taskbar-overflow-depth/notification-grouping-depth/search-provider-depth
-        // + clear history.
+        // + session-power-depth/window-rules-depth/input-method-depth/
+        // layout-backup-depth/kiosk-depth/shell-diagnostics-depth/
+        // accessibility-shortcuts-depth + clear history.
         assert_eq!(
             rows.len(),
-            ShellAction::all().len() + 53 + shell.profiles.len()
+            ShellAction::all().len() + 60 + shell.profiles.len()
         );
         assert!(rows.iter().all(|r| r.id.starts_with("shell.")));
         assert!(rows.iter().any(|r| r.id == "shell.profiles.__header"));

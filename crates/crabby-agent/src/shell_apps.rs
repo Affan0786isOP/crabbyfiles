@@ -209,6 +209,13 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "trayoverflow_state"
                 | "notifgroups_state"
                 | "searchproviders_state"
+                | "sessionpower_state"
+                | "windowrules_state"
+                | "inputmethod_state"
+                | "layoutbackup_state"
+                | "kiosk_state"
+                | "shelldiag_state"
+                | "a11yshortcuts_state"
         ) | (
             "notifications",
             // list/search carry titles/bodies; list_schedules
@@ -282,6 +289,13 @@ fn is_host_confirmation_only(app: &str, name: &str) -> bool {
                         | "desktopmenu_apply" | "oobe_apply"
                         | "startrecs_apply" | "trayoverflow_apply"
                         | "notifgroups_apply" | "searchproviders_apply"
+                        | "sessionpower_apply"
+                        | "windowrules_apply"
+                        | "inputmethod_apply"
+                        | "layoutbackup_apply"
+                        | "kiosk_apply"
+                        | "shelldiag_apply"
+                        | "a11yshortcuts_apply"
             )
             | ("launcher", "launch")
             | ("wm", "close")
@@ -1623,7 +1637,14 @@ impl SemanticApp for ShellApp {
                     | "startrecs_state"
                     | "trayoverflow_state"
                     | "notifgroups_state"
-                    | "searchproviders_state" => (false, schema(&[])),
+                    | "searchproviders_state"
+                    | "sessionpower_state"
+                    | "windowrules_state"
+                    | "inputmethod_state"
+                    | "layoutbackup_state"
+                    | "kiosk_state"
+                    | "shelldiag_state"
+                    | "a11yshortcuts_state" => (false, schema(&[])),
                     "sound_apply"
                     | "power_apply"
                     | "focus_apply"
@@ -1661,7 +1682,14 @@ impl SemanticApp for ShellApp {
                     | "startrecs_apply"
                     | "trayoverflow_apply"
                     | "notifgroups_apply"
-                    | "searchproviders_apply" => (
+                    | "searchproviders_apply"
+                    | "sessionpower_apply"
+                    | "windowrules_apply"
+                    | "inputmethod_apply"
+                    | "layoutbackup_apply"
+                    | "kiosk_apply"
+                    | "shelldiag_apply"
+                    | "a11yshortcuts_apply" => (
                         true,
                         schema(&[
                             ("op", "string", true),
@@ -4304,6 +4332,162 @@ impl SemanticApp for ShellApp {
                     .searchproviders_apply(action, confirmed, now)
                     .map_err(err)?;
                 mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling the web provider, query logging or history is user-only in the shell panel; no query was run or logged")
+            }
+            "sessionpower_state" => {
+                let rows = self.api.sessionpower_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "sessionpower_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .sessionpower_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "dropping confirmations, showing sensitive restore entries or enabling restore is user-only; no sign-out, switch, lock or power action ran")
+            }
+            "windowrules_state" => {
+                let rows = self.api.windowrules_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "windowrules_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .windowrules_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        ("status", Json::s(out.status.as_str())),
+                        ("message", Json::s(out.message)),
+                    ]),
+                    "enabling rules or always-on-top is user-only; no window changed live",
+                )
+            }
+            "inputmethod_state" => {
+                let rows = self.api.inputmethod_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "inputmethod_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .inputmethod_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling methods, per-app memory or prediction is user-only; typed content is never logged")
+            }
+            "layoutbackup_state" => {
+                let rows = self.api.layoutbackup_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "layoutbackup_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .layoutbackup_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "choosing replace, verifying snapshots or exposing layout contents is user-only; nothing was exported or imported")
+            }
+            "kiosk_state" => {
+                let rows = self.api.kiosk_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "kiosk_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self.api.kiosk_apply(action, confirmed, now).map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling or disabling kiosk, weakening lockdown or allowing apps is user/admin-only; kiosk was not enforced live")
+            }
+            "shelldiag_state" => {
+                let rows = self.api.shelldiag_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "shelldiag_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .shelldiag_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling counters, unredacting exports or faking health is user-only; counters are estimates")
+            }
+            "a11yshortcuts_state" => {
+                let rows = self.api.a11yshortcuts_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "a11yshortcuts_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .a11yshortcuts_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        ("status", Json::s(out.status.as_str())),
+                        ("message", Json::s(out.message)),
+                    ]),
+                    "enabling or rebinding shortcuts is user-only; no shortcut changed live",
+                )
             }
             other => Err(unknown("shell", other)),
         }

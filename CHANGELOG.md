@@ -7,6 +7,53 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Shell session-power/window-rules/input-method/layout-backup/kiosk/diagnostics/accessibility-shortcuts panels (2026-12-19)
+- **Seven whole shell panels end-to-end** from a full shell
+  audit of base 5a4781dc: session/power existed only as the
+  core SessionAction model plus greeter/power settings,
+  window rules and kiosk/assigned-access did not exist,
+  input methods were keyboard settings rows, layout backup
+  covered workspace layouts only, diagnostics were scattered
+  graphics/privacy rows, and accessibility shortcuts were
+  settings rows; no substitution, existing surfaces not
+  rebuilt. One shared model each (`shell_panels`) across the
+  shell cards "session-power-depth" / "window-rules-depth" /
+  "input-method-depth" / "layout-backup-depth" /
+  "kiosk-depth" / "shell-diagnostics-depth" /
+  "accessibility-shortcuts-depth" (search deep links, chrome
+  i18n en/es/fr/de/ar), CLI `surfaces
+  sessionpower|windowrules|inputmethod|layoutbackup|kiosk|
+  shelldiag|a11yshortcuts state|plan|set|add|remove|move|
+  clear|reset`, and fourteen agent verbs (catalog 819 to
+  833, measured from the pin test; state sensitive,
+  host-confirmation-only, tighten-only). Session/power:
+  sign-out/switch/lock/sleep/restart/shutdown plans (never
+  executed), confirmations, menu ordering, fast user
+  switching, restore list. Window rules: per-app desktop,
+  always-on-top, opacity floor, position/size memory, focus,
+  conflict detection, apply preview. Input methods: methods,
+  candidate window, composition, per-app memory, switching
+  shortcuts; typed content never stored or logged. Layout
+  backup: validated JSON export/import plan, diff preview,
+  conflict strategies, secrets/contents excluded. Kiosk:
+  single/multi-app model, allowed apps, exit plan, lockdown
+  toggles, honest enforcement notes. Diagnostics: component
+  inventory, state-file health report, counters labelled
+  estimates, redacted export plan. Accessibility shortcuts:
+  magnifier/narrator/contrast/sticky bindings with Input
+  conflict detection and high-contrast toggle plan. Guarded
+  applet-backend state files (canonicalized, atomic 0600,
+  symlink/corrupt refused, strict parsers, bounds refuse,
+  never clamp). No credential, unlock, power-execute,
+  sign-out, launch or kiosk-exit verb exists; agents cannot
+  enable/disable kiosk or weaken lockdown, enable session
+  restore of sensitive apps, or expose layout contents
+  beyond counts; app/user/snapshot labels are redacted in
+  agent rows. Execution is preview plans with honest
+  host-leg refusals. Remaining shell backlog: the panel
+  backlog is empty; only host-leg depth, the extension/
+  plugin host product decision and real-host proof remain.
+
 ### Shell Start-recommendations/taskbar-overflow/notification-grouping/search-provider depth panels (2026-12-19)
 - **The four depth candidates named by shell-next24 are now
   dedicated panels**: audit of base bb93129e found Start

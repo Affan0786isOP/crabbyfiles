@@ -2093,6 +2093,98 @@ default-apps registry/xdg-mime, compositor display apply,
 accountsservice/logind), live enforcement and real-host
 proof in TESTING_BACKLOG.
 
+## Closed 2026-12-19 (Shell session-power/window-rules/input-method/layout-backup/kiosk/diagnostics/accessibility-shortcuts, chief/shell-next26)
+
+Full shell audit against base 5a4781dc (every shell module
+and surface re-enumerated; the seven candidates named for
+this bundle were verified, none substituted, existing
+surfaces not rebuilt):
+
+| Area / module(s) | Seam before shell-next26 | Disposition |
+|---|---|---|
+| Start (`start_menu_model`, Start surface) + recommendations depth | card/CLI/agent (next10/25) | covered, not rebuilt |
+| Taskbar/tray (`layer_taskbar`, `system_tray_model`, `taskbar_pins`, `taskbar_progress_model`) + overflow depth | card/CLI/agent (next10/13/25) | covered |
+| Notifications (`notification_center_model`, `notification_digest`) + grouping depth | card/CLI/agent (next10/13/25) | covered |
+| Search (`search_overlay_model`, `start_search_federation`, `settings_search`) + provider depth | card/CLI/agent (next10/13/25) | covered |
+| Widgets board, clipboard, emoji, snip (`capture`) | panels (next22) | covered |
+| Task view/workspaces (`workspaces`, `workspace_layouts`, `switcher`), quick edit (`quick`, `quick_settings_model`), share, greeter (`lock_screen_policy`) | panels/surfaces (next11/14/23) | covered |
+| Print queue, flyouts, desktop menu (`desktop`, `desktop_icon_layout`), OOBE | depth panels (next24) | covered |
+| Settings categories/applets (`settings_*`, applet backends/plans/probes/consumers, apply engine, bundle, change history, deeplink, migration, profiles, registry, policy/audit) | Settings cards + surface/agent seams (next12-21) | covered |
+| Family (`family_gate/session/usage`), idle (`idle_watcher/actuators`), session services/restore (`session_services*`, `session_restore`), config watch, services, suite, tz database | surfaces/CLI/agent seams; models behind covered cards | covered as models; host legs owed |
+| **Session/power/user-switching** (`core` SessionAction model, greeter, `settings_power*`, session restore) | model-only: no combined sign-out/switch/lock/sleep/restart/shutdown plan, confirmation, menu-order, FUS or restore-list panel | **session-power-depth panel built** |
+| **Window management rules** (multitasking settings, workspaces) | no per-app desktop/always-on-top/opacity/focus/position-memory rules, conflict detection or apply preview | **window-rules-depth panel built** |
+| **Input method / IME** (`settings_input` keyboard IME rows, emoji picker) | settings rows only: no methods list, candidate/composition, per-app memory or switching-shortcut panel | **input-method-depth panel built** |
+| **Shell layout backup/restore** (workspace layouts restore) | workspace layouts only: no Start/taskbar/widgets/desktops/panels export/import JSON plan, diff or conflict strategy | **layout-backup-depth panel built** |
+| **Kiosk / assigned access** | absent entirely | **kiosk-depth panel built** |
+| **Shell diagnostics/health** (`settings_graphics_diag`, troubleshoot, privacy diagnostics level) | scattered rows: no shell component inventory, state-file health report, counter model or redacted export plan | **shell-diagnostics-depth panel built** |
+| **Accessibility shortcuts** (`settings_accessibility`, input shortcuts) | settings rows only: no magnifier/narrator/contrast/sticky binding panel or Input conflict detection | **accessibility-shortcuts-depth panel built** |
+| Desktop widgets depth, Start depth, taskbar depth, notification-center depth, search-overlay depth | boards/depth panels next22/25 | covered |
+| Shell extension/plugin model | no plugin host exists; applet backends are first-party modules with guarded state, not third-party extensions | **not built: no extension host to panel; remains a product decision, not a panel gap** |
+
+The seven panels extend `shell_panels` as the single shared
+entry points for the shell cards "session-power-depth" /
+"window-rules-depth" / "input-method-depth" /
+"layout-backup-depth" / "kiosk-depth" /
+"shell-diagnostics-depth" /
+"accessibility-shortcuts-depth" (search deep links, chrome
+i18n en/es/fr/de/ar), CLI `surfaces
+sessionpower|windowrules|inputmethod|layoutbackup|kiosk|
+shelldiag|a11yshortcuts state|plan|set|add|remove|move|
+clear|reset` and fourteen agent verbs (catalog 819 to 833,
+measured from the pin test; state sensitive, apply
+host-confirmation-only, tighten-only). Session/power:
+sign-out/switch-user/lock/sleep/restart/shutdown plans
+(never executed), confirmations, power-menu ordering, fast
+user switching, session-restore list with sensitive entries
+hidden; agents cannot drop confirmations, show sensitive
+restore entries or enable restore, and no credential/
+unlock/power-execute/sign-out verb or CLI op exists
+(asserted in tests). Window rules: per-app desktop
+assignment, always-on-top, opacity (floor refuses, never
+clamps), position/size memory, focus behaviour, duplicate-
+app conflict detection and apply-plan preview; agents can
+only disable/remove rules or move opacity toward opaque.
+Input methods: methods list, candidate-window settings,
+composition options, per-app input-source memory and
+switching shortcuts; typed-content logging and keylogging
+always refuse, typed content is never stored. Layout
+backup: Start pins/taskbar/widgets/desktops/panels scopes
+as a validated JSON export/import plan with diff preview
+and ask/merge/replace conflict strategies; secrets and
+contents always excluded, agents see counts only and
+cannot choose replace or verify snapshots. Kiosk:
+single/multi-app assigned-access model, allowed apps, exit
+gesture plan and lockdown toggles with honest enforcement
+notes; agents cannot enable or disable kiosk, weaken
+lockdown, allow apps or enable kiosk exit. Diagnostics:
+component inventory counts, state-file corrupt-detection
+report model, performance counters labelled estimates and
+a redacted diagnostic export plan; agents cannot enable
+counters, unredact exports or fake component health.
+Accessibility shortcuts: magnifier/narrator/contrast/
+sticky-keys bindings, duplicate-binding conflict detection
+against the Input surface model and a high-contrast quick
+toggle plan; agents can only disable shortcuts. Guarded
+applet-backend state files (`session_power_depth`,
+`window_rules_depth`, `input_method_depth`,
+`shell_layout_backup`, `kiosk_assigned_access`,
+`shell_diagnostics_depth`,
+`accessibility_shortcuts_depth` join
+SURFACE_BACKEND_MODULES; canonicalized, atomic 0600,
+symlink/corrupt refused, strict parsers, bounds refuse
+with friendly wording, never clamp). Agent rows redact
+app/file/user/snapshot labels where personal. Remaining
+shell backlog after this bundle: the dedicated-panel/depth
+panel backlog is empty — every audited shell surface now
+has a card/CLI/agent seam. What remains is only host-leg
+depth (display-manager/session and power, compositor
+window/input-method/kiosk/accessibility legs, layout
+apply, diagnostics probes, plus the earlier Start/taskbar/
+notification/search/indexer/CUPS/flyout/desktop/OOBE legs),
+the shell extension/plugin host product decision (no host
+exists to panel), and real-host proof in TESTING_BACKLOG.
+No live enforcement is claimed.
+
 ## Closed 2026-12-19 (Shell Start-recommendations/taskbar-overflow/notification-grouping/search-provider depth, chief/shell-next25)
 
 Shell-next24's named next largest depth candidates, verified

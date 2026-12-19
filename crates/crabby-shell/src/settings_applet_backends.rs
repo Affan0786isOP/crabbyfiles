@@ -132,6 +132,14 @@ pub const SURFACE_BACKEND_MODULES: &[&str] = &[
     "tray_overflow_depth",
     "notification_grouping_depth",
     "search_provider_depth",
+    // Shell-next26 panels.
+    "session_power_depth",
+    "window_rules_depth",
+    "input_method_depth",
+    "shell_layout_backup",
+    "kiosk_assigned_access",
+    "shell_diagnostics_depth",
+    "accessibility_shortcuts_depth",
 ];
 
 pub fn has_surface_backend(module: &str) -> bool {
@@ -460,6 +468,34 @@ fn default_text(module: &str) -> Option<String> {
             crate::shell_panels::PanelKind::SearchProviders,
         )
         .to_text_for(crate::shell_panels::PanelKind::SearchProviders),
+        "session_power_depth" => crate::shell_panels::PanelState::default_for(
+            crate::shell_panels::PanelKind::SessionPower,
+        )
+        .to_text_for(crate::shell_panels::PanelKind::SessionPower),
+        "window_rules_depth" => crate::shell_panels::PanelState::default_for(
+            crate::shell_panels::PanelKind::WindowRules,
+        )
+        .to_text_for(crate::shell_panels::PanelKind::WindowRules),
+        "input_method_depth" => crate::shell_panels::PanelState::default_for(
+            crate::shell_panels::PanelKind::InputMethod,
+        )
+        .to_text_for(crate::shell_panels::PanelKind::InputMethod),
+        "shell_layout_backup" => crate::shell_panels::PanelState::default_for(
+            crate::shell_panels::PanelKind::LayoutBackup,
+        )
+        .to_text_for(crate::shell_panels::PanelKind::LayoutBackup),
+        "kiosk_assigned_access" => {
+            crate::shell_panels::PanelState::default_for(crate::shell_panels::PanelKind::Kiosk)
+                .to_text_for(crate::shell_panels::PanelKind::Kiosk)
+        }
+        "shell_diagnostics_depth" => crate::shell_panels::PanelState::default_for(
+            crate::shell_panels::PanelKind::Diagnostics,
+        )
+        .to_text_for(crate::shell_panels::PanelKind::Diagnostics),
+        "accessibility_shortcuts_depth" => crate::shell_panels::PanelState::default_for(
+            crate::shell_panels::PanelKind::A11yShortcuts,
+        )
+        .to_text_for(crate::shell_panels::PanelKind::A11yShortcuts),
         _ => return None,
     })
 }
@@ -776,6 +812,62 @@ fn canonical_text(module: &str, text: &str) -> Result<(String, usize), String> {
                 text,
             )?
             .to_text_for(crate::shell_panels::PanelKind::SearchProviders),
+            0,
+        ),
+        "session_power_depth" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::SessionPower,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::SessionPower),
+            0,
+        ),
+        "window_rules_depth" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::WindowRules,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::WindowRules),
+            0,
+        ),
+        "input_method_depth" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::InputMethod,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::InputMethod),
+            0,
+        ),
+        "shell_layout_backup" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::LayoutBackup,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::LayoutBackup),
+            0,
+        ),
+        "kiosk_assigned_access" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::Kiosk,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::Kiosk),
+            0,
+        ),
+        "shell_diagnostics_depth" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::Diagnostics,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::Diagnostics),
+            0,
+        ),
+        "accessibility_shortcuts_depth" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::A11yShortcuts,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::A11yShortcuts),
             0,
         ),
         _ => return Err(format!("{module} has no applet backend")),

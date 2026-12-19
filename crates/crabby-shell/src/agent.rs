@@ -392,6 +392,17 @@ pub struct AgentApi {
     pub tray_overflow_depth: PanelSurface,
     pub notification_grouping_depth: PanelSurface,
     pub search_provider_depth: PanelSurface,
+    /// Shell-next26 panels: session/power, window rules,
+    /// input methods, layout backup, kiosk, diagnostics,
+    /// accessibility shortcuts. Tighten-only; no credential/
+    /// unlock/power/sign-out/launch/kiosk-exit verb.
+    pub session_power_depth: PanelSurface,
+    pub window_rules_depth: PanelSurface,
+    pub input_method_depth: PanelSurface,
+    pub shell_layout_backup: PanelSurface,
+    pub kiosk_assigned_access: PanelSurface,
+    pub shell_diagnostics_depth: PanelSurface,
+    pub accessibility_shortcuts_depth: PanelSurface,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
     audit_dropped: usize,
@@ -478,6 +489,13 @@ impl AgentApi {
             tray_overflow_depth: PanelSurface::in_memory(PanelKind::TrayOverflow),
             notification_grouping_depth: PanelSurface::in_memory(PanelKind::NotifGroups),
             search_provider_depth: PanelSurface::in_memory(PanelKind::SearchProviders),
+            session_power_depth: PanelSurface::in_memory(PanelKind::SessionPower),
+            window_rules_depth: PanelSurface::in_memory(PanelKind::WindowRules),
+            input_method_depth: PanelSurface::in_memory(PanelKind::InputMethod),
+            shell_layout_backup: PanelSurface::in_memory(PanelKind::LayoutBackup),
+            kiosk_assigned_access: PanelSurface::in_memory(PanelKind::Kiosk),
+            shell_diagnostics_depth: PanelSurface::in_memory(PanelKind::Diagnostics),
+            accessibility_shortcuts_depth: PanelSurface::in_memory(PanelKind::A11yShortcuts),
             permissions,
             audit: Vec::new(),
             audit_dropped: 0,
@@ -545,6 +563,13 @@ impl AgentApi {
         self.tray_overflow_depth = PanelSurface::load(PanelKind::TrayOverflow);
         self.notification_grouping_depth = PanelSurface::load(PanelKind::NotifGroups);
         self.search_provider_depth = PanelSurface::load(PanelKind::SearchProviders);
+        self.session_power_depth = PanelSurface::load(PanelKind::SessionPower);
+        self.window_rules_depth = PanelSurface::load(PanelKind::WindowRules);
+        self.input_method_depth = PanelSurface::load(PanelKind::InputMethod);
+        self.shell_layout_backup = PanelSurface::load(PanelKind::LayoutBackup);
+        self.kiosk_assigned_access = PanelSurface::load(PanelKind::Kiosk);
+        self.shell_diagnostics_depth = PanelSurface::load(PanelKind::Diagnostics);
+        self.accessibility_shortcuts_depth = PanelSurface::load(PanelKind::A11yShortcuts);
     }
 
     /// True when surfaces are attached to persisted stores
@@ -1119,6 +1144,13 @@ impl AgentApi {
             ("trayoverflow", "Taskbar overflow depth state: tray always/overflow/hidden counts, sensitive indicators, combine/labels/badges, jump-list counts, alignment and multi-monitor rules (sensitive read; jump-list paths never stored)", "Apply a taskbar overflow action: set a preference or icon visibility (tighten-only for agents; confirmation-gated; cannot always-show sensitive indicators or show labels)"),
             ("notifgroups", "Notification grouping depth state: per-app group counts/priorities/expand/breakthrough, quiet hours, retention and banner-action counts (sensitive read; contents never stored or returned)", "Apply a notification grouping action: set a tightening preference, collapse a group or clear groups (tighten-only for agents; confirmation-gated; cannot enable breakthrough/previews/history)"),
             ("searchproviders", "Search provider depth state: provider registry order/enable/caps, web provider and safe-search, indexing scope, highlights/tips (sensitive read; queries never logged or returned)", "Apply a search provider action: set a tightening preference, disable a provider or lower a cap (tighten-only for agents; confirmation-gated; cannot enable web provider/query logging/history or weaken safe search; no search-execute op exists)"),
+            ("sessionpower", "Session and power depth state: power-menu order, confirmations, fast switching, session-restore and user counts (sensitive read; user/restore labels redacted, no credential handled)", "Apply a session/power action: set a tightening preference, hide an entry or clear restore entries (tighten-only for agents; confirmation-gated; cannot drop confirmations, show sensitive restore entries or enable restore; no sign-out/switch/lock/power op exists)"),
+            ("windowrules", "Window rules depth state: per-app desktop/always-on-top/opacity/focus rules and conflict counts (sensitive read; app labels redacted, titles never stored)", "Apply a window-rule action: disable a rule, remove a rule or raise opacity toward opaque (tighten-only for agents; confirmation-gated; cannot enable rules/always-on-top or retarget desktops; no launch op exists)"),
+            ("inputmethod", "Input method depth state: methods, candidate window, composition, per-app memory and switching shortcut (sensitive read; typed content never stored or logged)", "Apply an input-method action: set a tightening preference or disable a method (tighten-only for agents; confirmation-gated; cannot enable methods, per-app memory or prediction; no keylogging op exists)"),
+            ("layoutbackup", "Shell layout backup state: snapshot counts by scope, export format, conflict strategy and retention (sensitive read; snapshot labels redacted, layout contents never returned)", "Apply a layout-backup action: set a tightening preference (tighten-only for agents; confirmation-gated; cannot enable auto-backup, choose replace, verify snapshots or expose contents; no import/export-execute op exists)"),
+            ("kiosk", "Kiosk/assigned-access state: enabled/mode, allowed-app counts, lockdown toggles and exit plan (sensitive read; app labels redacted, enforcement modelled only)", "Apply a kiosk action: tighten lockdown or deny an app (tighten-only for agents; confirmation-gated; cannot enable/disable kiosk, weaken lockdown, allow apps or enable kiosk exit)"),
+            ("shelldiag", "Shell diagnostics state: component health estimates, state-file findings counts, counter and redacted-export prefs (sensitive read; paths/contents never returned)", "Apply a diagnostics action: set a tightening preference (tighten-only for agents; confirmation-gated; cannot enable counters, unredact exports or fake component health)"),
+            ("a11yshortcuts", "Accessibility shortcuts state: magnifier/narrator/contrast/sticky bindings, conflict counts and contrast prefs (sensitive read)", "Apply an accessibility-shortcut action: disable a shortcut or set a tightening preference (tighten-only for agents; confirmation-gated; cannot enable/rebind shortcuts, enable high contrast or disable conflict checks)"),
             ("greeter", "Lock greeter state: user counts/roles, sign-in option presence flags, lock notification/media/widget exposure prefs (sensitive read; user labels redacted, no credential handled)", "Apply a lock greeter action: set a preference (tighten-only for agents; confirmation-gated; cannot expose lock content or enable sign-in options/power menu; no unlock/credential/power op exists)"),
         ] {
             v.push(read(desc));
@@ -1138,7 +1170,14 @@ impl AgentApi {
                 "startrecs" => "startrecs_state",
                 "trayoverflow" => "trayoverflow_state",
                 "notifgroups" => "notifgroups_state",
-                _ => "searchproviders_state",
+                "searchproviders" => "searchproviders_state",
+                "sessionpower" => "sessionpower_state",
+                "windowrules" => "windowrules_state",
+                "inputmethod" => "inputmethod_state",
+                "layoutbackup" => "layoutbackup_state",
+                "kiosk" => "kiosk_state",
+                "shelldiag" => "shelldiag_state",
+                _ => "a11yshortcuts_state",
             };
             v.push(control(apply_desc));
             v.last_mut().unwrap().name = match name {
@@ -1157,7 +1196,14 @@ impl AgentApi {
                 "startrecs" => "startrecs_apply",
                 "trayoverflow" => "trayoverflow_apply",
                 "notifgroups" => "notifgroups_apply",
-                _ => "searchproviders_apply",
+                "searchproviders" => "searchproviders_apply",
+                "sessionpower" => "sessionpower_apply",
+                "windowrules" => "windowrules_apply",
+                "inputmethod" => "inputmethod_apply",
+                "layoutbackup" => "layoutbackup_apply",
+                "kiosk" => "kiosk_apply",
+                "shelldiag" => "shelldiag_apply",
+                _ => "a11yshortcuts_apply",
             };
         }
         v
@@ -4409,6 +4455,132 @@ impl AgentApi {
         Ok(out)
     }
 
+    pub fn sessionpower_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("Session and power depth state")?;
+        self.session_power_depth.reload();
+        Ok(self.session_power_depth.agent_rows())
+    }
+    pub fn sessionpower_apply(
+        &mut self,
+        action: PanelAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("sessionpower_apply", confirmed, now)?;
+        self.session_power_depth.reload();
+        let out = self.session_power_depth.apply(action, false);
+        self.log(now, "sessionpower_apply", out.message.clone(), out.is_applied(), "prefs can be tightened again from the shell panel or this verb (loosening is user-only; execution is a host-leg plan)");
+        Ok(out)
+    }
+
+    pub fn windowrules_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("Window rules depth state")?;
+        self.window_rules_depth.reload();
+        Ok(self.window_rules_depth.agent_rows())
+    }
+    pub fn windowrules_apply(
+        &mut self,
+        action: PanelAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("windowrules_apply", confirmed, now)?;
+        self.window_rules_depth.reload();
+        let out = self.window_rules_depth.apply(action, false);
+        self.log(now, "windowrules_apply", out.message.clone(), out.is_applied(), "prefs can be tightened again from the shell panel or this verb (loosening is user-only; execution is a host-leg plan)");
+        Ok(out)
+    }
+
+    pub fn inputmethod_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("Input methods depth state")?;
+        self.input_method_depth.reload();
+        Ok(self.input_method_depth.agent_rows())
+    }
+    pub fn inputmethod_apply(
+        &mut self,
+        action: PanelAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("inputmethod_apply", confirmed, now)?;
+        self.input_method_depth.reload();
+        let out = self.input_method_depth.apply(action, false);
+        self.log(now, "inputmethod_apply", out.message.clone(), out.is_applied(), "prefs can be tightened again from the shell panel or this verb (loosening is user-only; execution is a host-leg plan)");
+        Ok(out)
+    }
+
+    pub fn layoutbackup_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("Shell layout backup depth state")?;
+        self.shell_layout_backup.reload();
+        Ok(self.shell_layout_backup.agent_rows())
+    }
+    pub fn layoutbackup_apply(
+        &mut self,
+        action: PanelAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("layoutbackup_apply", confirmed, now)?;
+        self.shell_layout_backup.reload();
+        let out = self.shell_layout_backup.apply(action, false);
+        self.log(now, "layoutbackup_apply", out.message.clone(), out.is_applied(), "prefs can be tightened again from the shell panel or this verb (loosening is user-only; execution is a host-leg plan)");
+        Ok(out)
+    }
+
+    pub fn kiosk_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("Kiosk and assigned access depth state")?;
+        self.kiosk_assigned_access.reload();
+        Ok(self.kiosk_assigned_access.agent_rows())
+    }
+    pub fn kiosk_apply(
+        &mut self,
+        action: PanelAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("kiosk_apply", confirmed, now)?;
+        self.kiosk_assigned_access.reload();
+        let out = self.kiosk_assigned_access.apply(action, false);
+        self.log(now, "kiosk_apply", out.message.clone(), out.is_applied(), "prefs can be tightened again from the shell panel or this verb (loosening is user-only; execution is a host-leg plan)");
+        Ok(out)
+    }
+
+    pub fn shelldiag_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("Shell diagnostics depth state")?;
+        self.shell_diagnostics_depth.reload();
+        Ok(self.shell_diagnostics_depth.agent_rows())
+    }
+    pub fn shelldiag_apply(
+        &mut self,
+        action: PanelAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("shelldiag_apply", confirmed, now)?;
+        self.shell_diagnostics_depth.reload();
+        let out = self.shell_diagnostics_depth.apply(action, false);
+        self.log(now, "shelldiag_apply", out.message.clone(), out.is_applied(), "prefs can be tightened again from the shell panel or this verb (loosening is user-only; execution is a host-leg plan)");
+        Ok(out)
+    }
+
+    pub fn a11yshortcuts_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("Accessibility shortcuts depth state")?;
+        self.accessibility_shortcuts_depth.reload();
+        Ok(self.accessibility_shortcuts_depth.agent_rows())
+    }
+    pub fn a11yshortcuts_apply(
+        &mut self,
+        action: PanelAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("a11yshortcuts_apply", confirmed, now)?;
+        self.accessibility_shortcuts_depth.reload();
+        let out = self.accessibility_shortcuts_depth.apply(action, false);
+        self.log(now, "a11yshortcuts_apply", out.message.clone(), out.is_applied(), "prefs can be tightened again from the shell panel or this verb (loosening is user-only; execution is a host-leg plan)");
+        Ok(out)
+    }
+
     /// Shared panel op parsing for GUI/CLI/agent (one
     /// grammar). No capture, paste, insert, share-send,
     /// credential, PIN or unlock op exists.
@@ -7041,6 +7213,20 @@ mod tests {
             "notifgroups_apply",
             "searchproviders_state",
             "searchproviders_apply",
+            "sessionpower_state",
+            "sessionpower_apply",
+            "windowrules_state",
+            "windowrules_apply",
+            "inputmethod_state",
+            "inputmethod_apply",
+            "layoutbackup_state",
+            "layoutbackup_apply",
+            "kiosk_state",
+            "kiosk_apply",
+            "shelldiag_state",
+            "shelldiag_apply",
+            "a11yshortcuts_state",
+            "a11yshortcuts_apply",
         ] {
             assert!(names.contains(&verb), "missing action {verb}");
         }
