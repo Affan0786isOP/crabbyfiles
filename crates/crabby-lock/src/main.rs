@@ -253,6 +253,7 @@ impl App {
                     can_next: true,
                     can_previous: true,
                     can_play_pause: true,
+                    can_control: true,
                 }),
                 "Sample media (demo)".to_string(),
                 BatteryStatus::new(82, BatteryState::Discharging, Some(215)),
@@ -561,11 +562,15 @@ impl App {
             }
             return;
         }
+        let Some(session) = self.media.clone() else {
+            self.status = "No MPRIS player to control.".into();
+            return;
+        };
         let (Some(conn), Some(bus)) = (&mut self.dbus, self.mpris_bus.clone()) else {
             self.status = "No MPRIS player to control.".into();
             return;
         };
-        match mpris_control(conn, &bus, method) {
+        match mpris_control(conn, &bus, &session, method) {
             Ok(()) => {
                 self.status = format!("Sent {method} to the MPRIS player.");
                 self.refresh_media();
@@ -586,11 +591,15 @@ impl App {
             }
             return;
         }
+        let Some(session) = self.media.clone() else {
+            self.status = "No MPRIS player to control.".into();
+            return;
+        };
         let (Some(conn), Some(bus)) = (&mut self.dbus, self.mpris_bus.clone()) else {
             self.status = "No MPRIS player to control.".into();
             return;
         };
-        match mpris_set_volume(conn, &bus, next) {
+        match mpris_set_volume(conn, &bus, &session, next) {
             Ok(()) => {
                 self.status = format!("MPRIS volume set to {next}%.");
                 self.refresh_media();

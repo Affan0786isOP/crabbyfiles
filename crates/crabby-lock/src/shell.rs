@@ -635,6 +635,7 @@ mod tests {
             can_next: true,
             can_previous: true,
             can_play_pause: true,
+            can_control: true,
         }
     }
 
