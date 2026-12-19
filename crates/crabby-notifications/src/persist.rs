@@ -12,10 +12,20 @@
 //! three-way merges newer on-disk state into the local center
 //! before any save, and fails closed (no save, local state
 //! untouched) when the newer state is unreadable or corrupt.
-//! Honest limit: there is still no lock file, so a writer
-//! racing the final fingerprint-check-to-rename window can
-//! lose an update; the window is milliseconds, not the whole
-//! process lifetime.
+//! Writers serialize on an advisory lock file
+//! (`<store>.lock`, [`acquire_store_lock`]) held across the
+//! whole fingerprint-check/merge/rename sequence, so the
+//! former check-to-rename race window is closed between
+//! cooperating writers. Honest limits: the lock is advisory
+//! (a non-cooperating writer — an old binary, a hand edit —
+//! can still rename underneath us, which the fingerprint
+//! re-check then detects and merges on retry), it relies on
+//! the filesystem honouring `flock`/`LockFileEx` (local
+//! filesystems do; some network shares are best-effort), and
+//! a same-user process that unlinks/recreates the lock file
+//! can split the lock domain, so the lock is mutual
+//! exclusion between cooperating Crabby writers, not a
+//! security boundary against a hostile same-user process.
 
 use std::path::{Path, PathBuf};
 
@@ -498,7 +508,176 @@ fn check_parent_components(parent: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// How long a writer waits for the store lock before failing
+/// closed (no write) instead of overwriting. Holders keep the
+/// lock for one load/merge/save (milliseconds, plus fsync),
+/// so this is generous; a wedged or hostile holder surfaces
+/// as an error, never as a silent clobber or an unbounded hang.
+pub const STORE_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The advisory lock file beside a store: `<store>.lock`.
+/// It is never read, renamed, or deleted by Crabby writers
+/// (deleting it while a holder has it open would let a third
+/// writer lock a fresh inode and split the lock domain); the
+/// kernel releases the lock when the holder's handle closes,
+/// including on process death, so a crash leaves no stale lock.
+pub fn store_lock_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".lock");
+    PathBuf::from(name)
+}
+
+/// RAII guard for the store lock; dropping it (closing the
+/// handle) releases the lock.
+pub struct StoreLock {
+    _file: std::fs::File,
+}
+
+/// Acquire the exclusive store lock with [`STORE_LOCK_TIMEOUT`].
+pub fn acquire_store_lock(path: &Path) -> Result<StoreLock, String> {
+    acquire_store_lock_with_timeout(path, STORE_LOCK_TIMEOUT)
+}
+
+/// Acquire the exclusive store lock, waiting at most `timeout`
+/// for a current holder. Fail-closed: on timeout, a symlinked
+/// or non-regular lock file, or a symlinked store parent, this
+/// errors and the caller must not write. The lock file is
+/// created 0600 with no-follow/non-blocking opens (a planted
+/// symlink or fifo is refused, never followed or blocked on),
+/// and after locking we verify the path still names the inode
+/// we locked, retrying if it was swapped underneath us.
+pub fn acquire_store_lock_with_timeout(
+    path: &Path,
+    timeout: std::time::Duration,
+) -> Result<StoreLock, String> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        check_parent_components(parent)?;
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+        check_parent_components(parent)?;
+    }
+    let lock_path = store_lock_path(path);
+    let deadline = std::time::Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(std::time::Instant::now);
+    loop {
+        // Pre-checks (the no-follow open below closes the race
+        // for the final component; these give precise errors).
+        match std::fs::symlink_metadata(&lock_path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "store lock {} is a symlink; refusing to follow it",
+                    lock_path.display()
+                ));
+            }
+            Ok(meta) if !meta.is_file() => {
+                return Err(format!(
+                    "store lock {} is not a regular file; refusing",
+                    lock_path.display()
+                ));
+            }
+            _ => {}
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+            // O_NOFOLLOW | O_NONBLOCK (same flag values as
+            // `open_store_file`): never follow a planted
+            // symlink, never block opening a planted fifo.
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let flags = 0o400000 | 0o4000;
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            let flags = 0x0100 | 0x0004;
+            opts.custom_flags(flags);
+        }
+        let file = opts
+            .open(&lock_path)
+            .map_err(|e| format!("open store lock {}: {e}", lock_path.display()))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("stat store lock {}: {e}", lock_path.display()))?;
+        if !meta.is_file() {
+            return Err(format!(
+                "store lock {} is not a regular file; refusing",
+                lock_path.display()
+            ));
+        }
+        match file.try_lock() {
+            Ok(()) => {
+                // The path must still name the inode we locked.
+                // If it was unlinked/replaced while we waited, a
+                // writer opening the new path would lock a
+                // different inode and neither of us would exclude
+                // the other; drop and retry on the current path.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let still_ours = std::fs::symlink_metadata(&lock_path)
+                        .map(|m| {
+                            !m.file_type().is_symlink()
+                                && m.dev() == meta.dev()
+                                && m.ino() == meta.ino()
+                        })
+                        .unwrap_or(false);
+                    if !still_ours {
+                        drop(file);
+                        if std::time::Instant::now() >= deadline {
+                            return Err(format!(
+                                "store lock {} kept being replaced; retry",
+                                lock_path.display()
+                            ));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        continue;
+                    }
+                }
+                return Ok(StoreLock { _file: file });
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                drop(file);
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!(
+                        "notification store {} is locked by another writer;                          not overwriting it (retry)",
+                        path.display()
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(format!("lock {}: {e}", lock_path.display()));
+            }
+        }
+    }
+}
+
+/// Save under the store lock. Serializes the rename against
+/// cooperating writers; callers doing load-modify-save must
+/// hold [`acquire_store_lock`] across the whole sequence and
+/// use the locked path internally (as [`StoreSync::save`] and
+/// `post_to_store` do), or a stale load can still overwrite a
+/// newer store even though each individual rename is atomic.
 pub fn save(center: &Center, path: &Path) -> Result<(), String> {
+    // Refuse an unsaveable center before creating the parent
+    // directory or lock file as a side effect.
+    if center.items().len() > DEFAULT_MAX_ITEMS
+        || center.history().len() > DEFAULT_MAX_HISTORY
+        || center.permissions.len() > MAX_PERMISSIONS
+        || center.schedules.len() > 16
+    {
+        return Err(
+            "center exceeds store format caps; refusing to save with silent truncation".into(),
+        );
+    }
+    let _lock = acquire_store_lock(path)?;
+    save_locked(center, path)
+}
+
+/// [`save`] with the store lock already held by the caller.
+pub(crate) fn save_locked(center: &Center, path: &Path) -> Result<(), String> {
     use std::io::Write;
     // Never write a store `load` would refuse, and never
     // clobber the existing store with one: check before any
@@ -983,6 +1162,9 @@ impl StoreSync {
     /// Open the store: absent starts empty, present-but-
     /// unreadable/corrupt is an error (never silently empty).
     pub fn open(path: &Path) -> Result<(Center, StoreSync), String> {
+        // Consistent fingerprint+load pair: no cooperating
+        // writer renames the store between the two reads.
+        let _lock = acquire_store_lock(path)?;
         for _ in 0..3 {
             let fingerprint = store_fingerprint(path)?;
             let center = match fingerprint {
@@ -1012,6 +1194,12 @@ impl StoreSync {
     /// `local` and the sync state untouched, so the caller
     /// must not save and can retry on the next cycle.
     pub fn reload_if_changed(&mut self, local: &mut Center) -> Result<bool, String> {
+        let _lock = acquire_store_lock(&self.path)?;
+        self.reload_if_changed_locked(local)
+    }
+
+    /// [`StoreSync::reload_if_changed`] with the lock held.
+    fn reload_if_changed_locked(&mut self, local: &mut Center) -> Result<bool, String> {
         let fingerprint = store_fingerprint(&self.path)?;
         if fingerprint == self.fingerprint {
             return Ok(false);
@@ -1033,8 +1221,14 @@ impl StoreSync {
     /// the file untouched) when the newer state is unreadable
     /// or corrupt, or when the file keeps changing under us.
     pub fn save(&mut self, local: &mut Center) -> Result<(), String> {
+        // One lock hold across merge + fingerprint re-check +
+        // rename: the check-to-rename window a racing writer
+        // used to slip through no longer exists for cooperating
+        // writers. The retry loop remains as defence against
+        // non-cooperating writers (old binary, hand edit).
+        let _lock = acquire_store_lock(&self.path)?;
         for attempt in 0..3 {
-            match self.reload_if_changed(local) {
+            match self.reload_if_changed_locked(local) {
                 Ok(_) => {}
                 Err(e) if attempt < 2 && e.contains("changed while reloading") => {
                     continue;
@@ -1044,7 +1238,7 @@ impl StoreSync {
             if store_fingerprint(&self.path)? != self.fingerprint {
                 continue; // raced an external writer; merge again
             }
-            save(local, &self.path)?;
+            save_locked(local, &self.path)?;
             self.fingerprint = Some(fingerprint_bytes(serialize(local).as_bytes()));
             self.base = local.clone();
             return Ok(());
@@ -1417,5 +1611,121 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+    #[test]
+    fn depth_store_lock_excludes_writers_and_fails_closed() {
+        let dir = std::env::temp_dir().join(format!("crabby-notify-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("notifications.crabby");
+        save(&Center::default(), &store).unwrap();
+        assert!(
+            store_lock_path(&store).exists(),
+            "lock file created beside store"
+        );
+        // While the lock is held, a second acquisition times
+        // out fail-closed instead of writing through.
+        let held = acquire_store_lock(&store).unwrap();
+        let err = acquire_store_lock_with_timeout(&store, std::time::Duration::from_millis(50))
+            .err()
+            .expect("second lock acquisition must fail while held");
+        assert!(err.contains("locked by another writer"), "{err}");
+        drop(held);
+        // Released on drop: the next writer proceeds.
+        let _again =
+            acquire_store_lock_with_timeout(&store, std::time::Duration::from_millis(50)).unwrap();
+        drop(_again);
+        #[cfg(unix)]
+        {
+            // A planted symlink at the lock path is refused,
+            // never followed onto its target.
+            let victim = dir.join("victim.txt");
+            std::fs::write(&victim, "keep").unwrap();
+            std::fs::remove_file(store_lock_path(&store)).unwrap();
+            std::os::unix::fs::symlink(&victim, store_lock_path(&store)).unwrap();
+            assert!(acquire_store_lock(&store).is_err());
+            assert!(
+                save(&Center::default(), &store).is_err(),
+                "save fails closed"
+            );
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+            std::fs::remove_file(store_lock_path(&store)).unwrap();
+            // Lock file itself is 0600.
+            let _lock = acquire_store_lock(&store).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(store_lock_path(&store))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn depth_concurrent_posters_and_sync_writers_lose_nothing() {
+        // The former check-to-rename race: many writers doing
+        // load-modify-save at once must all land, because the
+        // lock is held across the whole sequence.
+        let dir = std::env::temp_dir().join(format!("crabby-notify-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("notifications.crabby");
+        save(&Center::default(), &store).unwrap();
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let store = store.clone();
+            handles.push(std::thread::spawn(move || {
+                crate::post::post_to_store(
+                    &store,
+                    NewNotification::new(
+                        format!("app{i}"),
+                        format!("App {i}"),
+                        format!("Post {i}"),
+                        "b",
+                    ),
+                    NOW + i,
+                )
+                .unwrap()
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let center = load(&store).unwrap();
+        assert_eq!(center.items().len(), 8, "every concurrent post landed");
+        for i in 0..8 {
+            assert!(
+                center
+                    .items()
+                    .iter()
+                    .any(|n| n.title == format!("Post {i}")),
+                "post {i} lost"
+            );
+        }
+        // A StoreSync holder racing posters merges instead of
+        // clobbering, and its own edit survives too.
+        let (mut local, mut sync) = StoreSync::open(&store).unwrap();
+        let poster_store = store.clone();
+        let poster = std::thread::spawn(move || {
+            crate::post::post_to_store(
+                &poster_store,
+                NewNotification::new("late", "Late", "Late post", "b"),
+                NOW + 100,
+            )
+            .unwrap()
+        });
+        local.focus = FocusMode::Focus;
+        sync.save(&mut local).unwrap();
+        poster.join().unwrap();
+        // One more sync save merges the poster in if it landed
+        // after ours; either way nothing is lost.
+        sync.save(&mut local).unwrap();
+        let center = load(&store).unwrap();
+        assert_eq!(center.items().len(), 9);
+        assert!(center.items().iter().any(|n| n.title == "Late post"));
+        assert_eq!(center.focus, FocusMode::Focus);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

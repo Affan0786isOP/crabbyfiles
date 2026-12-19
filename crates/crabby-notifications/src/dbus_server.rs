@@ -33,16 +33,40 @@
 //!   The creating connection owns its notification: only it
 //!   may `replaces_id` or `CloseNotification` that id, so one
 //!   bus client cannot close or hijack another's notification
-//!   by guessing ids or copying its `app_name`. Honest limit:
-//!   `app_name`/`desktop-entry` remain self-asserted display
-//!   and permission identity (the freedesktop spec has no app
-//!   authentication), so a same-user process can still post a
-//!   *new* notification claiming another app's name; verifying
-//!   the claim against the sender's PID/executable is owed.
+//!   by guessing ids or copying its `app_name`.
+//! - App identity for *new* notifications is verified against
+//!   the sender connection's credentials: the transport asks
+//!   the bus daemon for the sender's PID
+//!   (`org.freedesktop.DBus.GetConnectionUnixProcessID`, set by
+//!   the daemon from the socket credentials, not claimable in
+//!   the body) and reads that process's executable
+//!   (`/proc/<pid>/exe` on Linux, start-time checked against
+//!   PID reuse). Only when the executable name matches the
+//!   claimed `app_name`/`desktop-entry` does the notification
+//!   keep the claimed app identity (and with it that app's
+//!   permission row). A mismatch, a known proxy/interpreter
+//!   executable (`notify-send`, `python3`, portals — the real
+//!   app behind them is not knowable from the connection), or
+//!   unavailable credentials fail closed: the notification is
+//!   still delivered, but under an `unverified-<exe>` app id
+//!   with `(unverified)` in the display name, so it neither
+//!   inherits the claimed app's privileges (focus allow-list,
+//!   banner settings) nor pollutes its permission row, and
+//!   the user can block the unverified identity itself.
+//!   Honest limits: this is name matching, not authentication
+//!   — a same-user process can copy/rename its executable to
+//!   match a claim, legitimate variants (`firefox-esr`
+//!   claiming `firefox`) and proxy-posted notifications land
+//!   as unverified, there is no `.desktop` file / package
+//!   ownership check, and on non-Linux Unix there is no
+//!   `/proc`, so identity there is always unverified. The
+//!   freedesktop spec has no app authentication; this stops
+//!   casual impersonation and privilege inheritance, it does
+//!   not prove provenance.
 //!   Notifications loaded from the shared store have no owner
 //!   connection, so bus clients cannot close/replace them.
 
-use crate::model::{sanitize_text, Center, CloseReason};
+use crate::model::{sanitize_text, Center, CloseReason, NewNotification};
 
 /// Caps for sender-controlled Notify payloads and server-side
 /// queues: a hostile bus client must not grow server memory
@@ -189,6 +213,183 @@ fn hint<'a>(hints: &'a [Value], key: &str) -> Option<&'a Value> {
         })
 }
 
+/// Bus-daemon-reported credentials for one sender connection:
+/// the PID the daemon recorded from the socket credentials
+/// (`GetConnectionUnixProcessID`) and, where the OS exposes
+/// it, that process's executable path (`/proc/<pid>/exe`).
+/// `exe_path: None` means the executable could not be read
+/// (process exited, hidepid, non-Linux Unix) — identity is
+/// then unverified, never assumed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SenderCredentials {
+    pub pid: u32,
+    pub exe_path: Option<String>,
+}
+
+/// Outcome of checking a claimed app identity against the
+/// sender connection's executable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdentityVerdict {
+    /// Executable name matches the claimed app identity.
+    Verified,
+    /// Executable is known and is a different app than claimed.
+    Mismatch,
+    /// No usable credentials, or the executable is a known
+    /// proxy/interpreter whose real client is unknowable.
+    Unverified,
+}
+
+impl IdentityVerdict {
+    pub fn label(self) -> &'static str {
+        match self {
+            IdentityVerdict::Verified => "verified",
+            IdentityVerdict::Mismatch => "mismatch",
+            IdentityVerdict::Unverified => "unverified",
+        }
+    }
+}
+
+/// Slug of an executable path's file name: `/usr/lib/firefox/firefox`
+/// -> `firefox`, `/usr/bin/notify-send` -> `notify-send`.
+/// A trailing ` (deleted)` (Linux `/proc/<pid>/exe` for a
+/// replaced binary) and a `.exe` suffix are stripped.
+pub fn exe_slug(exe_path: &str) -> Option<String> {
+    let base = exe_path.rsplit('/').next().unwrap_or(exe_path);
+    let base = base.strip_suffix(" (deleted)").unwrap_or(base);
+    let base = base.strip_suffix(".exe").unwrap_or(base);
+    if base.trim().is_empty() {
+        return None;
+    }
+    let slug = crate::platform_bridge::slugify_app_id(&crate::platform_bridge::bounded(base, 256));
+    if slug == "unknown-app" {
+        None
+    } else {
+        Some(slug)
+    }
+}
+
+/// Executables that post on behalf of other apps/scripts, so
+/// their name proves nothing about the claimed app. Exact
+/// slugs, plus interpreter families matched by prefix
+/// (`python3`, `python3-12` after slugifying `python3.12`).
+fn is_proxy_exe(slug: &str) -> bool {
+    const PROXIES: &[&str] = &[
+        "notify-send",
+        "gdbus",
+        "dbus-send",
+        "busctl",
+        "xdg-desktop-portal",
+        "xdg-desktop-portal-gtk",
+        "xdg-desktop-portal-kde",
+        "snapd-desktop-integration",
+        "sh",
+        "bash",
+        "zsh",
+        "fish",
+        "dash",
+        "env",
+        "flatpak",
+        "snap",
+    ];
+    if PROXIES.contains(&slug) {
+        return true;
+    }
+    ["python", "perl", "ruby", "node", "php", "lua", "tclsh"]
+        .iter()
+        .any(|family| {
+            slug == *family
+                || slug
+                    .strip_prefix(family)
+                    .is_some_and(|rest| rest.chars().all(|c| c.is_ascii_digit() || c == '-'))
+        })
+}
+
+/// Check a claimed identity against sender credentials.
+/// Verified only on an exact executable-name match with one
+/// of: the claimed app id, the `app_name` slug, the
+/// `desktop-entry` slug, or the desktop-entry's last
+/// dot-component (`org.mozilla.firefox` -> `firefox`).
+/// Suffix/prefix lookalikes (`evil-firefox`, `firefox-esr`
+/// claiming `firefox`) do not verify.
+pub fn classify_sender_identity(
+    claimed_app_id: &str,
+    claimed_app_name: &str,
+    desktop_entry: Option<&str>,
+    credentials: Option<&SenderCredentials>,
+) -> IdentityVerdict {
+    let Some(credentials) = credentials else {
+        return IdentityVerdict::Unverified;
+    };
+    if credentials.pid == 0 {
+        return IdentityVerdict::Unverified;
+    }
+    let Some(exe) = credentials.exe_path.as_deref().and_then(exe_slug) else {
+        return IdentityVerdict::Unverified;
+    };
+    let mut candidates: Vec<String> = vec![
+        claimed_app_id.to_string(),
+        crate::platform_bridge::slugify_app_id(claimed_app_name),
+    ];
+    if let Some(entry) = desktop_entry {
+        let entry = entry
+            .trim()
+            .strip_suffix(".desktop")
+            .unwrap_or(entry.trim());
+        if !entry.is_empty() {
+            candidates.push(crate::platform_bridge::slugify_app_id(entry));
+            if let Some(last) = entry.rsplit('.').next() {
+                candidates.push(crate::platform_bridge::slugify_app_id(last));
+            }
+        }
+    }
+    if candidates.iter().any(|c| c == &exe) {
+        IdentityVerdict::Verified
+    } else if is_proxy_exe(&exe) {
+        IdentityVerdict::Unverified
+    } else {
+        IdentityVerdict::Mismatch
+    }
+}
+
+/// Apply the identity verdict to a new notification. Verified
+/// keeps the claimed identity. Anything else is rewritten to
+/// an `unverified-<exe>` app id (or `unverified-unknown`) with
+/// `(unverified)` appended to the display name, so delivery
+/// continues without inheriting the claimed app's permission
+/// row or privileges. Returns the verdict for logging.
+fn apply_sender_identity(
+    new: &mut NewNotification,
+    desktop_entry: Option<&str>,
+    credentials: Option<&SenderCredentials>,
+) -> IdentityVerdict {
+    let verdict = classify_sender_identity(&new.app_id, &new.app_name, desktop_entry, credentials);
+    if verdict != IdentityVerdict::Verified {
+        let exe = credentials
+            .and_then(|c| c.exe_path.as_deref())
+            .and_then(exe_slug)
+            .unwrap_or_else(|| "unknown".to_string());
+        let mut app_id = format!("unverified-{exe}");
+        app_id.truncate(128);
+        new.app_id = app_id;
+        // Keep the suffix inside the model's 60-char app-name
+        // cap so truncation can never hide the marker.
+        let claimed: String = new.app_name.trim().chars().take(47).collect();
+        new.app_name = if claimed.is_empty() {
+            "Unknown app (unverified)".to_string()
+        } else {
+            format!("{claimed} (unverified)")
+        };
+    }
+    verdict
+}
+
+/// Upper bound on cached per-connection credentials; unique
+/// sender names are never reused within a bus lifetime, so a
+/// cached verdict stays valid for that connection. Cleared
+/// wholesale when full (next posts re-resolve), never grown
+/// by a connection flood.
+pub const MAX_CACHED_CREDENTIALS: usize = 512;
+
 /// Who created a live notification, bound to the item's
 /// identity at creation/last owner replace. The identity
 /// check matters after a shared-store merge reassigns a
@@ -211,6 +412,11 @@ pub struct NotificationServer {
     /// unique names are meaningless across server restarts, so
     /// this is deliberately not persisted.
     owners: HashMap<u64, OwnerRecord>,
+    /// Sender unique name -> resolved credentials (`None` =
+    /// resolution failed; cached too, so a sender cannot force
+    /// a bus round-trip per notification — fail-closed either
+    /// way). Bounded by [`MAX_CACHED_CREDENTIALS`].
+    credentials: HashMap<String, Option<SenderCredentials>>,
     /// Human log lines (Notify/close/action) for the headless
     /// `--serve-dbus` CLI; drained by the caller.
     pub event_log: Vec<String>,
@@ -223,6 +429,7 @@ impl Default for NotificationServer {
             pending_signals: Vec::new(),
             resident_ids: HashSet::new(),
             owners: HashMap::new(),
+            credentials: HashMap::new(),
             event_log: Vec::new(),
         }
     }
@@ -238,6 +445,31 @@ impl NotificationServer {
 
     pub fn drain_signals(&mut self) -> Vec<OutgoingSignal> {
         std::mem::take(&mut self.pending_signals)
+    }
+
+    /// Cached credentials for a sender connection, if the
+    /// transport already resolved them. Outer `None` = not
+    /// resolved yet; inner `None` = resolution failed.
+    pub fn cached_sender_credentials(&self, sender: &str) -> Option<Option<SenderCredentials>> {
+        self.credentials.get(sender).cloned()
+    }
+
+    /// Record resolved (or failed) credentials for a sender
+    /// connection, bounded by [`MAX_CACHED_CREDENTIALS`].
+    pub fn store_sender_credentials(
+        &mut self,
+        sender: &str,
+        credentials: Option<SenderCredentials>,
+    ) {
+        if !is_unique_sender_name(sender) {
+            return;
+        }
+        if self.credentials.len() >= MAX_CACHED_CREDENTIALS
+            && !self.credentials.contains_key(sender)
+        {
+            self.credentials.clear();
+        }
+        self.credentials.insert(sender.to_string(), credentials);
     }
 
     fn push_signal(&mut self, signal: OutgoingSignal) {
@@ -360,7 +592,13 @@ impl NotificationServer {
         ids.len()
     }
 
-    fn notify(&mut self, sender: &str, args: &[Value], now_unix: i64) -> Reply {
+    fn notify(
+        &mut self,
+        sender: &str,
+        args: &[Value],
+        now_unix: i64,
+        credentials: Option<&SenderCredentials>,
+    ) -> Reply {
         if args.len() != 8 {
             return invalid_args(format!("Notify takes 8 arguments, got {}", args.len()));
         }
@@ -451,13 +689,20 @@ impl NotificationServer {
         let mut new = dbus_notify_to_new(&params);
         // desktop-entry is the stable app identity when present;
         // app_name is display text that may be localized.
-        if let Some(entry) = hint(hints, "desktop-entry").and_then(as_str) {
-            if !entry.trim().is_empty() {
-                new.app_id = crate::platform_bridge::slugify_app_id(
-                    &crate::platform_bridge::bounded(entry, 256),
-                );
-            }
+        let desktop_entry = hint(hints, "desktop-entry")
+            .and_then(as_str)
+            .map(|entry| crate::platform_bridge::bounded(entry, 256))
+            .filter(|entry| !entry.trim().is_empty());
+        if let Some(entry) = &desktop_entry {
+            new.app_id = crate::platform_bridge::slugify_app_id(entry);
         }
+        // Verify the claimed identity against the sender
+        // connection's PID/executable before it can touch the
+        // claimed app's permission row. Unverified/mismatched
+        // posts are rewritten to an unverified identity, not
+        // rejected (the freedesktop spec has no authentication
+        // and proxies legitimately post for other apps).
+        let identity = apply_sender_identity(&mut new, desktop_entry.as_deref(), credentials);
         let transient = matches!(hint(hints, "transient"), Some(Value::Bool(true)));
         let resident = matches!(hint(hints, "resident"), Some(Value::Bool(true)));
         // Only the creating connection may replace its live
@@ -493,7 +738,7 @@ impl NotificationServer {
                     // Redacted log: id + app slug + delivery,
                     // never the summary (message content).
                     self.push_log(format!(
-                        "notify id={id} app={} delivery={}{}",
+                        "notify id={id} app={} delivery={} identity={}{}",
                         sanitize_text(
                             &self
                                 .center
@@ -504,6 +749,7 @@ impl NotificationServer {
                             false
                         ),
                         outcome.delivery.label(),
+                        identity.label(),
                         if transient { " transient" } else { "" }
                     ));
                 } else {
@@ -519,9 +765,25 @@ impl NotificationServer {
         }
     }
 
+    /// Dispatch one incoming message with no sender
+    /// credentials: a `Notify` claim is then unverified and
+    /// rewritten accordingly (fail closed). The transport
+    /// uses [`NotificationServer::handle_message_with_identity`].
+    pub fn handle_message(&mut self, msg: &Message, now_unix: i64) -> Reply {
+        self.handle_message_with_identity(msg, now_unix, None)
+    }
+
     /// Dispatch one incoming message. Only method calls to our
     /// object path get replies; everything else is `Reply::None`.
-    pub fn handle_message(&mut self, msg: &Message, now_unix: i64) -> Reply {
+    /// `credentials` are the bus-reported PID/executable for
+    /// the sender connection, used to verify a `Notify` app
+    /// identity claim.
+    pub fn handle_message_with_identity(
+        &mut self,
+        msg: &Message,
+        now_unix: i64,
+        credentials: Option<&SenderCredentials>,
+    ) -> Reply {
         if msg.message_type != MessageType::MethodCall {
             return Reply::None;
         }
@@ -573,7 +835,7 @@ impl NotificationServer {
             Err(e) => return invalid_args(format!("undecodable body: {e}")),
         };
         match (interface, member) {
-            (DBUS_INTERFACE, "Notify") => self.notify(sender, &args, now_unix),
+            (DBUS_INTERFACE, "Notify") => self.notify(sender, &args, now_unix, credentials),
             (DBUS_INTERFACE, "CloseNotification") => match args.as_slice() {
                 [Value::UInt32(id)] => {
                     let id = u64::from(*id);
@@ -672,6 +934,79 @@ pub mod transport {
         }
     }
 
+    /// Parse the start-time field (22) of a `/proc/<pid>/stat`
+    /// line. The comm field in parentheses may contain spaces
+    /// and parentheses, so fields are counted from the last
+    /// `)`: the remainder starts at field 3, making start-time
+    /// index 19 of the remainder.
+    pub fn parse_proc_stat_start_time(stat: &str) -> Option<u64> {
+        let after_comm = stat.rsplit_once(')')?.1;
+        after_comm.split_whitespace().nth(19)?.parse().ok()
+    }
+
+    /// Executable path of `pid` from `/proc/<pid>/exe` (Linux).
+    /// The process start time is read before and after the
+    /// link, so a PID recycled mid-read is detected and
+    /// reported as unknown instead of attributing the new
+    /// process's executable to the bus sender.
+    #[cfg(target_os = "linux")]
+    fn proc_exe_path(pid: u32) -> Option<String> {
+        let start_before = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let start_before = parse_proc_stat_start_time(&start_before)?;
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+        let start_after = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        if parse_proc_stat_start_time(&start_after)? != start_before {
+            return None;
+        }
+        let exe = exe.to_string_lossy().into_owned();
+        if exe.is_empty() || exe.len() > 4096 {
+            None
+        } else {
+            Some(exe)
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn proc_exe_path(_pid: u32) -> Option<String> {
+        // No /proc on macOS/other Unix: identity stays
+        // unverified rather than guessed from the PID alone.
+        None
+    }
+
+    /// Resolve a sender connection's credentials from the bus
+    /// daemon: `GetConnectionUnixProcessID` (the daemon's own
+    /// record from the socket credentials, not sender-claimed)
+    /// plus the process executable where readable. Any failure
+    /// (daemon without the method, sender already gone, exe
+    /// unreadable) yields `None`/exe-less credentials and the
+    /// notification is marked unverified — never assumed.
+    pub fn resolve_sender_credentials(
+        conn: &mut Connection,
+        sender: &str,
+    ) -> Option<SenderCredentials> {
+        if !is_unique_sender_name(sender) {
+            return None;
+        }
+        let values = conn
+            .call_timeout(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                Some("org.freedesktop.DBus"),
+                "GetConnectionUnixProcessID",
+                &[Value::String(sender.to_string())],
+                Duration::from_secs(2),
+            )
+            .ok()?;
+        let pid = match values.into_iter().next() {
+            Some(Value::UInt32(pid)) if pid != 0 => pid,
+            _ => return None,
+        };
+        Some(SenderCredentials {
+            pid,
+            exe_path: proc_exe_path(pid),
+        })
+    }
+
     /// One serve iteration: wait up to `timeout` for a call,
     /// reply, emit queued signals, expire due notifications.
     /// Returns true if a message was handled.
@@ -696,7 +1031,31 @@ pub mod transport {
             };
             if for_us {
                 handled = true;
-                let reply = server.handle_message(&msg, now_unix);
+                // Verify a Notify sender's app-identity claim
+                // against its bus-reported PID/executable
+                // (cached per connection). Resolution failure
+                // is fail-closed unverified, not a serve error.
+                let credentials = if msg.fields.interface.as_deref() == Some(DBUS_INTERFACE)
+                    && msg.fields.member.as_deref() == Some("Notify")
+                {
+                    match msg.fields.sender.as_deref() {
+                        Some(sender) if is_unique_sender_name(sender) => {
+                            match server.cached_sender_credentials(sender) {
+                                Some(cached) => cached,
+                                None => {
+                                    let resolved = resolve_sender_credentials(conn, sender);
+                                    server.store_sender_credentials(sender, resolved.clone());
+                                    resolved
+                                }
+                            }
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let reply =
+                    server.handle_message_with_identity(&msg, now_unix, credentials.as_ref());
                 // FLAG_NO_REPLY_EXPECTED = 1.
                 if msg.flags & 1 == 0 {
                     let outgoing = match reply {
@@ -791,7 +1150,13 @@ mod tests {
     #[test]
     fn notify_round_trip_with_actions_and_hints() {
         let mut server = NotificationServer::default();
-        let reply = server.handle_message(
+        // Verified sender: bus PID whose executable matches
+        // the claimed desktop-entry, so identity is kept.
+        let firefox = SenderCredentials {
+            pid: 4242,
+            exe_path: Some("/usr/lib/firefox/firefox".into()),
+        };
+        let reply = server.handle_message_with_identity(
             &call(
                 "Notify",
                 notify_args(
@@ -804,6 +1169,7 @@ mod tests {
                 ),
             ),
             1000,
+            Some(&firefox),
         );
         assert_eq!(reply, Reply::Return(vec![Value::UInt32(1)]));
         let n = server.center.get(1).unwrap();
@@ -1161,5 +1527,198 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    fn creds(exe: &str) -> SenderCredentials {
+        SenderCredentials {
+            pid: 4242,
+            exe_path: Some(exe.into()),
+        }
+    }
+
+    #[test]
+    fn depth_identity_classification_table() {
+        // Exact matches verify: app_name slug, desktop-entry
+        // slug, and desktop-entry last component.
+        assert_eq!(
+            classify_sender_identity("firefox", "Firefox", None, Some(&creds("/usr/bin/firefox"))),
+            IdentityVerdict::Verified
+        );
+        assert_eq!(
+            classify_sender_identity(
+                "org-mozilla-firefox",
+                "Mozilla Firefox",
+                Some("org.mozilla.firefox"),
+                Some(&creds("/usr/lib/firefox/firefox"))
+            ),
+            IdentityVerdict::Verified
+        );
+        assert_eq!(
+            classify_sender_identity(
+                "org-mozilla-firefox",
+                "Firefox",
+                Some("org.mozilla.firefox.desktop"),
+                Some(&creds("/opt/firefox (deleted)"))
+            ),
+            IdentityVerdict::Verified
+        );
+        // Lookalikes do not verify.
+        for exe in ["/tmp/evil-firefox", "/usr/bin/firefox-esr", "/tmp/firefox2"] {
+            assert_eq!(
+                classify_sender_identity("firefox", "Firefox", None, Some(&creds(exe))),
+                IdentityVerdict::Mismatch,
+                "{exe}"
+            );
+        }
+        // Proxies/interpreters are unverified, not mismatched:
+        // the real client behind them is unknowable.
+        for exe in [
+            "/usr/bin/notify-send",
+            "/usr/bin/python3.12",
+            "/usr/bin/python",
+            "/usr/lib/xdg-desktop-portal",
+            "/bin/bash",
+        ] {
+            assert_eq!(
+                classify_sender_identity("firefox", "Firefox", None, Some(&creds(exe))),
+                IdentityVerdict::Unverified,
+                "{exe}"
+            );
+        }
+        // A proxy claiming itself verifies.
+        assert_eq!(
+            classify_sender_identity(
+                "notify-send",
+                "notify-send",
+                None,
+                Some(&creds("/usr/bin/notify-send"))
+            ),
+            IdentityVerdict::Verified
+        );
+        // Missing/unusable credentials fail closed.
+        assert_eq!(
+            classify_sender_identity("firefox", "Firefox", None, None),
+            IdentityVerdict::Unverified
+        );
+        assert_eq!(
+            classify_sender_identity(
+                "firefox",
+                "Firefox",
+                None,
+                Some(&SenderCredentials {
+                    pid: 0,
+                    exe_path: Some("/usr/bin/firefox".into())
+                })
+            ),
+            IdentityVerdict::Unverified
+        );
+        assert_eq!(
+            classify_sender_identity(
+                "firefox",
+                "Firefox",
+                None,
+                Some(&SenderCredentials {
+                    pid: 7,
+                    exe_path: None
+                })
+            ),
+            IdentityVerdict::Unverified
+        );
+        assert_eq!(exe_slug("/usr/bin/Firefox.exe"), Some("firefox".into()));
+        assert_eq!(exe_slug("/"), None);
+        // /proc stat start-time parsing with a hostile comm.
+        let stat = "123 (weird ) name) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 999 20";
+        #[cfg(unix)]
+        assert_eq!(transport::parse_proc_stat_start_time(stat), Some(999));
+        #[cfg(unix)]
+        assert_eq!(transport::parse_proc_stat_start_time("garbage"), None);
+    }
+
+    #[test]
+    fn depth_unverified_identity_cannot_inherit_claimed_app_privileges() {
+        let mut server = NotificationServer::default();
+        // Firefox is focus-allow-listed; Focus mode is on.
+        server.center.focus = crate::model::FocusMode::Focus;
+        server
+            .center
+            .permission_mut("firefox", "Firefox")
+            .allow_in_focus = true;
+        // An impostor executable claiming Firefox (with
+        // desktop-entry) is delivered, but as unverified-evil:
+        // no firefox permission row is touched and the focus
+        // privilege is not inherited (silent, not banner).
+        let evil = creds("/tmp/evil");
+        let reply = server.handle_message_with_identity(
+            &call(
+                "Notify",
+                notify_args(
+                    vec![],
+                    vec![hint_pair("desktop-entry", Value::String("firefox".into()))],
+                ),
+            ),
+            1000,
+            Some(&evil),
+        );
+        assert_eq!(reply, Reply::Return(vec![Value::UInt32(1)]));
+        let n = server.center.get(1).unwrap();
+        assert_eq!(n.app_id, "unverified-evil");
+        assert_eq!(n.app_name, "Firefox (unverified)");
+        assert!(server.center.permission("unverified-evil").is_some());
+        assert!(
+            server
+                .event_log
+                .iter()
+                .any(|l| l.contains("identity=mismatch")),
+            "{:?}",
+            server.event_log
+        );
+        // The real Firefox (verified exe) keeps its identity
+        // and its focus privilege: banner delivery.
+        let firefox = creds("/usr/lib/firefox/firefox");
+        let reply = server.handle_message_with_identity(
+            &call(
+                "Notify",
+                notify_args(
+                    vec![],
+                    vec![hint_pair("desktop-entry", Value::String("firefox".into()))],
+                ),
+            ),
+            1001,
+            Some(&firefox),
+        );
+        assert_eq!(reply, Reply::Return(vec![Value::UInt32(2)]));
+        assert_eq!(server.center.get(2).unwrap().app_id, "firefox");
+        assert_eq!(server.center.get(2).unwrap().app_name, "Firefox");
+        // No credentials at all (direct caller): unverified-unknown.
+        let reply = server.handle_message(&call("Notify", notify_args(vec![], vec![])), 1002);
+        assert_eq!(reply, Reply::Return(vec![Value::UInt32(3)]));
+        assert_eq!(server.center.get(3).unwrap().app_id, "unverified-unknown");
+        // Blocking the unverified identity blocks the impostor
+        // without blocking real Firefox.
+        server
+            .center
+            .permission_mut("unverified-evil", "Firefox (unverified)")
+            .allowed = false;
+        let reply = server.handle_message_with_identity(
+            &call(
+                "Notify",
+                notify_args(
+                    vec![],
+                    vec![hint_pair("desktop-entry", Value::String("firefox".into()))],
+                ),
+            ),
+            1003,
+            Some(&evil),
+        );
+        assert_eq!(reply, Reply::Return(vec![Value::UInt32(0)]), "suppressed");
+        // Credentials cache is bounded and rejects non-unique names.
+        for i in 0..(MAX_CACHED_CREDENTIALS + 10) {
+            server.store_sender_credentials(&format!(":1.{i}"), None);
+        }
+        assert!(server.credentials.len() <= MAX_CACHED_CREDENTIALS);
+        server.store_sender_credentials("org.example.App", None);
+        assert!(server
+            .cached_sender_credentials("org.example.App")
+            .is_none());
     }
 }
