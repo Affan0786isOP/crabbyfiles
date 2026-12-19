@@ -8,7 +8,7 @@
 //!   crabby-wm --render out.png   (headless screenshot)
 //!   crabby-wm --list-windows     (real X11/EWMH readout)
 //!   crabby-wm --publish-foreground-app FILE [--watch-secs N]
-//!             (foreground-app seam producer, EWMH-fed)
+//!             (foreground-app seam producer, EWMH/Wayland-fed)
 //! Env equivalents: CRABBY_WM_THEME / _VIEW / _RENDER.
 //!
 //! Honest scope: the windows on the canvas are model windows.
@@ -1735,23 +1735,33 @@ Usage: crabby-wm [--theme light|dark|glass]
   --list-windows   List real windows read-only from the
                    X11/EWMH window manager and exit
   --display <name> X display for --list-windows/--control/
-                   --publish-foreground-app
+                   --publish-foreground-app (with the last,
+                   pins the X11 readout even in a Wayland
+                   session)
   --publish-foreground-app <file>
                    Publish the foreground app identity to
                    the shell's foreground-app seam file and
-                   exit: the EWMH active window's WM_CLASS
-                   class (never its title), or explicit
+                   exit. X11: the EWMH active window's
+                   WM_CLASS class. Wayland session (no
+                   --display): the activated toplevel's
+                   app_id via zwlr_foreign_toplevel_manager_v1
+                   (wlroots compositors; GNOME/KDE do not
+                   offer it). Never a window title. Explicit
                    'none' when no identity is established
-                   (no EWMH WM, no/minimized active window,
-                   invalid class). The parent directory
-                   must exist; symlinks are refused. On a
-                   snapshot error, 'none' is still published
-                   (fail closed) and the exit code is 1.
+                   (no EWMH WM / no manager global, no or
+                   minimized active window, invalid class/
+                   app_id). The parent directory must exist;
+                   symlinks are refused. On a readout error,
+                   'none' is still published (fail closed)
+                   and the exit code is 1.
   --watch-secs <n> With --publish-foreground-app only:
-                   re-check every n seconds (5..=120) and
-                   republish on identity change or when the
-                   stamp is 60s old, until killed. A
-                   snapshot error publishes 'none' and
+                   keep publishing until killed, on identity
+                   change or when the stamp is 60s old. X11
+                   re-checks every n seconds (5..=120);
+                   Wayland holds the compositor connection
+                   and wakes on activation changes, using n
+                   as the reconnect cadence after an error.
+                   A readout error publishes 'none' and
                    keeps watching; a publish error exits 1.
   --control <spec> EWMH control request, DRY RUN unless --yes:
                    activate:ID | minimize:ID | close:ID |
@@ -1773,8 +1783,9 @@ Linux, --list-windows reads the real EWMH window list, and
 --control (gated, dry-run by default) can ask the host WM to
 focus/move/restate/close real windows, and
 --publish-foreground-app feeds the shell's foreground-app
-seam from the same EWMH readout. The GUI itself does not
-drive control yet. Closing always asks first.
+seam from the same EWMH readout, or from the compositor's
+foreign-toplevel readout in a Wayland session. The GUI
+itself does not drive control yet. Closing always asks first.
 ";
 
 /// `--control`: dry-run by default. Sending requires `--yes`
@@ -1827,11 +1838,11 @@ fn run_control(spec: &str, yes: bool, display: Option<&str>) -> i32 {
     }
 }
 
-/// One foreground reading: the identity to publish, plus the
-/// snapshot error when the readout itself failed or no EWMH
-/// WM answered. An error reading always carries `None` —
-/// publish explicit `none`, fail closed, never the last
-/// known identity.
+/// One X11 foreground reading: the identity to publish,
+/// plus the snapshot error when the readout itself failed
+/// or no EWMH WM answered. An error reading always carries
+/// `None` — publish explicit `none`, fail closed, never the
+/// last known identity.
 fn read_foreground_identity(display: Option<&str>) -> (Option<String>, Option<String>) {
     match crabby_wm::ewmh_list_windows(display) {
         Ok(snap) if snap.supported => (crabby_wm::foreground_identity_from_snapshot(&snap), None),
@@ -1846,50 +1857,176 @@ fn read_foreground_identity(display: Option<&str>) -> (Option<String>, Option<St
     }
 }
 
-/// `--publish-foreground-app`: one-shot, or a watch loop with
-/// `--watch-secs`. Exit 0 on publish (explicit `none`
-/// included), 1 on snapshot/publish error. On a snapshot
-/// error `none` is still published first (fail closed for
-/// the family gate) and the error is named; in watch mode a
-/// snapshot error keeps watching (the X session may come
-/// back), while a publish error exits — a supervisor should
-/// restart a producer that cannot write its seam.
-fn run_publish_foreground_app(path: &str, display: Option<&str>, watch_secs: Option<u64>) -> i32 {
-    let path = std::path::Path::new(path);
+/// Publish one reading when the seam needs it (identity
+/// change or stamp refresh), naming any readout error that
+/// came with it. `Err` means the publish itself failed and
+/// the producer should exit — a supervisor should restart
+/// a producer that cannot write its seam.
+fn publish_foreground_reading(
+    path: &std::path::Path,
+    pid: u32,
+    published: &mut Option<crabby_wm::PublishedForeground>,
+    identity: Option<String>,
+    readout_error: Option<&str>,
+) -> Result<(), ()> {
+    let now = crabby_wm::now_unix().max(0) as u64;
+    if !crabby_wm::should_publish_foreground(published.as_ref(), identity.as_deref(), now) {
+        return Ok(());
+    }
+    match crabby_wm::publish_foreground_app(path, identity.as_deref(), pid, now) {
+        Ok(_) => {
+            let name = identity.as_deref().unwrap_or("none (explicit)");
+            match readout_error {
+                None => println!("published foreground app {name} to {path:?}"),
+                Some(e) => {
+                    eprintln!("crabby-wm: {e}; published foreground app {name} to {path:?}")
+                }
+            }
+            *published = Some(crabby_wm::PublishedForeground {
+                app: identity,
+                epoch_secs: now,
+            });
+            Ok(())
+        }
+        Err(e) => {
+            match readout_error {
+                None => eprintln!("crabby-wm: could not publish foreground app: {e}"),
+                Some(read_e) => {
+                    eprintln!("crabby-wm: {read_e}; and could not publish foreground app none: {e}")
+                }
+            }
+            Err(())
+        }
+    }
+}
+
+/// `--publish-foreground-app` on X11: one-shot, or a watch
+/// loop re-reading the EWMH snapshot every `watch_secs`.
+/// Exit 0 on publish (explicit `none` included), 1 on
+/// snapshot/publish error. On a snapshot error `none` is
+/// still published first (fail closed for the family gate)
+/// and the error is named; in watch mode a snapshot error
+/// keeps watching (the X session may come back).
+fn run_publish_foreground_app_x11(
+    path: &std::path::Path,
+    display: Option<&str>,
+    watch_secs: Option<u64>,
+) -> i32 {
     let pid = std::process::id();
     let mut published: Option<crabby_wm::PublishedForeground> = None;
     loop {
         let (identity, snapshot_error) = read_foreground_identity(display);
-        let now = crabby_wm::now_unix().max(0) as u64;
-        if crabby_wm::should_publish_foreground(published.as_ref(), identity.as_deref(), now) {
-            match crabby_wm::publish_foreground_app(path, identity.as_deref(), pid, now) {
-                Ok(_) => {
-                    let name = identity.as_deref().unwrap_or("none (explicit)");
-                    match &snapshot_error {
-                        None => println!("published foreground app {name} to {path:?}"),
-                        Some(e) => {
-                            eprintln!("crabby-wm: {e}; published foreground app {name} to {path:?}")
-                        }
-                    }
-                    published = Some(crabby_wm::PublishedForeground {
-                        app: identity,
-                        epoch_secs: now,
-                    });
-                }
-                Err(e) => {
-                    match &snapshot_error {
-                        None => eprintln!("crabby-wm: could not publish foreground app: {e}"),
-                        Some(snap_e) => eprintln!(
-                            "crabby-wm: {snap_e}; and could not publish foreground app none: {e}"
-                        ),
-                    }
-                    return 1;
-                }
-            }
+        if publish_foreground_reading(
+            path,
+            pid,
+            &mut published,
+            identity,
+            snapshot_error.as_deref(),
+        )
+        .is_err()
+        {
+            return 1;
         }
         match watch_secs {
             None => return if snapshot_error.is_some() { 1 } else { 0 },
             Some(secs) => std::thread::sleep(Duration::from_secs(secs)),
+        }
+    }
+}
+
+/// `--publish-foreground-app` on Wayland: one-shot, or a
+/// watch loop holding the compositor connection and waking
+/// on activation changes. Same exit and fail-closed rules
+/// as the X11 producer: an unsupported/unreachable/broken
+/// compositor publishes explicit `none` (exit 1 one-shot);
+/// in watch mode it keeps retrying on the `watch_secs`
+/// cadence (the compositor may come back), and a publish
+/// error exits. While connected, the poll slice is the
+/// watch cadence capped at the seam's stamp-refresh age,
+/// so an unchanged identity is still republished in time
+/// and a change is published as it commits, not at the
+/// next tick.
+fn run_publish_foreground_app_wayland(path: &std::path::Path, watch_secs: Option<u64>) -> i32 {
+    let pid = std::process::id();
+    let mut published: Option<crabby_wm::PublishedForeground> = None;
+    loop {
+        let mut conn = match crabby_wm::WaylandForeground::connect_env(
+            crabby_wm::WAYLAND_FOREGROUND_HANDSHAKE_TIMEOUT,
+        ) {
+            Ok(conn) => conn,
+            Err(e) => {
+                if publish_foreground_reading(path, pid, &mut published, None, Some(&e)).is_err() {
+                    return 1;
+                }
+                match watch_secs {
+                    None => return 1,
+                    Some(secs) => {
+                        std::thread::sleep(Duration::from_secs(secs));
+                        continue;
+                    }
+                }
+            }
+        };
+        if publish_foreground_reading(path, pid, &mut published, conn.identity(), None).is_err() {
+            return 1;
+        }
+        let Some(secs) = watch_secs else {
+            return 0;
+        };
+        loop {
+            let now = crabby_wm::now_unix().max(0) as u64;
+            let stamp_age = published
+                .as_ref()
+                .map(|p| now.saturating_sub(p.epoch_secs))
+                .unwrap_or(crabby_wm::FOREGROUND_REFRESH_SECS);
+            let slice = secs
+                .min(
+                    crabby_wm::FOREGROUND_REFRESH_SECS
+                        .saturating_sub(stamp_age)
+                        .max(1),
+                )
+                .max(1);
+            match conn.poll(Duration::from_secs(slice)) {
+                Ok(_) => {
+                    if publish_foreground_reading(path, pid, &mut published, conn.identity(), None)
+                        .is_err()
+                    {
+                        return 1;
+                    }
+                }
+                Err(e) => {
+                    if publish_foreground_reading(path, pid, &mut published, None, Some(&e))
+                        .is_err()
+                    {
+                        return 1;
+                    }
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_secs(secs));
+    }
+}
+
+/// `--publish-foreground-app`: pick the readout for the
+/// session (see `select_foreground_source`: `--display`
+/// pins X11, a Wayland session uses the compositor's
+/// foreign-toplevel readout, anything else is X11/EWMH)
+/// and run it.
+fn run_publish_foreground_app(path: &str, display: Option<&str>, watch_secs: Option<u64>) -> i32 {
+    let path = std::path::Path::new(path);
+    let wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
+    let session_type = std::env::var("XDG_SESSION_TYPE").ok();
+    match crabby_wm::select_foreground_source(
+        display,
+        wayland_display.as_deref(),
+        session_type.as_deref(),
+    ) {
+        crabby_wm::ForegroundSource::Wayland => {
+            run_publish_foreground_app_wayland(path, watch_secs)
+        }
+        crabby_wm::ForegroundSource::X11 => {
+            run_publish_foreground_app_x11(path, display, watch_secs)
         }
     }
 }

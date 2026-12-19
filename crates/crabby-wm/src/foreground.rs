@@ -35,10 +35,13 @@
 //! Honest limits: `WM_CLASS` is itself app-asserted — any X
 //! client can set any class — so this identity is only as
 //! trustworthy as the X session/account boundary around it,
-//! same as the seam file. X11/EWMH only; Wayland has no
-//! generic active-window readout (see
-//! `docs/WINDOW_MANAGEMENT.md`), so on Wayland this producer
-//! can only publish `none` via the snapshot-error path.
+//! same as the seam file. This module is the X11/EWMH half;
+//! on a Wayland session the producer instead reads the
+//! activated toplevel's `app_id` via
+//! `zwlr_foreign_toplevel_manager_v1`
+//! ([`crate::foreground_wayland`], same seam, same
+//! fail-closed `none` where the manager global is not
+//! offered), unless `--display` pins the X11 readout.
 //! Auto-start is the packaged opt-in systemd user unit
 //! `packaging/linux/systemd/crabby-foreground-app.service`
 //! (packaging enables nothing; an operator enables it
