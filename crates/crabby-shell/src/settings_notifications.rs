@@ -3641,6 +3641,263 @@ pub fn play_notification_sound_with(
     }
 }
 
+// ---------------------------------------------------------------------
+// Host executor round 2: whole Notifications settings -> host
+// ---------------------------------------------------------------------
+// Distinct from `set_do_not_disturb_with` (the transient DND toggle
+// on the running daemon): this applies the stored global / lock
+// screen / per-app preferences. Linux: GNOME notifications schema
+// plus the relocatable per-application schema (read back). Windows:
+// HKCU PushNotifications + per-app Notifications\Settings values
+// Explorer reads. macOS: per-app/banner state lives in the
+// notification-center prefs plist with no stock writer, so those
+// legs are refused by name instead of editing a binary plist.
+// Focus profiles/schedules, banner position/timeout/stacking,
+// history retention and badge styling are Crabby-shell behaviour
+// with no host equivalent and are refused, never dropped.
+
+use crate::settings_backends::{valid_host_token, CommandRunner, HostApply, HostOutcome};
+use crate::settings_personalization::OsKind;
+
+/// GNOME relocatable-schema path segment for an app id: GNOME uses
+/// the desktop id with `.`/`_` kept and other chars folded to `-`.
+pub fn gnome_notification_app_path(app_id: &str) -> Option<String> {
+    let stem = app_id.strip_suffix(".desktop").unwrap_or(app_id);
+    if !valid_host_token(stem) {
+        return None;
+    }
+    Some(format!(
+        "org.gnome.desktop.notifications.application:/org/gnome/desktop/notifications/application/{}/",
+        stem.replace('.', "-")
+    ))
+}
+
+pub fn apply_notifications_host_with(
+    runner: &dyn CommandRunner,
+    os: OsKind,
+    s: &NotificationsSettings,
+) -> HostOutcome {
+    let mut a = HostApply::new();
+    let g = &s.global;
+    match os {
+        OsKind::Linux => {
+            let n = "org.gnome.desktop.notifications";
+            a.gsettings_bool(
+                runner,
+                "banners",
+                n,
+                "show-banners",
+                g.enabled && g.banners_enabled,
+            );
+            a.gsettings_bool(
+                runner,
+                "lock-screen notifications",
+                n,
+                "show-in-lock-screen",
+                g.enabled && s.lock_screen.show_notifications,
+            );
+            a.gsettings_bool(
+                runner,
+                "notification sounds",
+                "org.gnome.desktop.sound",
+                "event-sounds",
+                g.enabled && g.sounds_enabled,
+            );
+            for app in &s.apps {
+                match gnome_notification_app_path(&app.app_id) {
+                    Some(schema) => {
+                        a.gsettings_bool(
+                            runner,
+                            &format!("app {} enabled", app.app_id),
+                            &schema,
+                            "enable",
+                            app.enabled,
+                        );
+                        a.gsettings_bool(
+                            runner,
+                            &format!("app {} banners", app.app_id),
+                            &schema,
+                            "show-banners",
+                            app.enabled && app.banner_style != BannerStyle::None,
+                        );
+                        a.gsettings_bool(
+                            runner,
+                            &format!("app {} lock screen", app.app_id),
+                            &schema,
+                            "show-in-lock-screen",
+                            app.enabled && app.show_on_lock_screen,
+                        );
+                    }
+                    None => a.leg_refused(
+                        &format!("app {}", app.app_id),
+                        "app id is not a safe desktop-id token",
+                    ),
+                }
+            }
+            a.leg_refused(
+                "banner position/timeout/stacking",
+                "GNOME exposes no stock banner geometry setting; Crabby shell applies it",
+            );
+            a.leg_refused("history retention/grouping",
+                "GNOME notification history has no stock retention setting; Crabby center applies it");
+        }
+        OsKind::Windows => {
+            let push = r"HKCU\Software\Microsoft\Windows\CurrentVersion\PushNotifications";
+            a.reg_dword(
+                runner,
+                "toasts master switch",
+                push,
+                "ToastEnabled",
+                u32::from(g.enabled && g.banners_enabled),
+            );
+            let global = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings";
+            a.reg_dword(
+                runner,
+                "lock-screen toasts",
+                global,
+                "NOC_GLOBAL_SETTING_ALLOW_TOASTS_ABOVE_LOCK",
+                u32::from(g.enabled && s.lock_screen.show_notifications),
+            );
+            a.reg_dword(
+                runner,
+                "notification sound",
+                global,
+                "NOC_GLOBAL_SETTING_ALLOW_NOTIFICATION_SOUND",
+                u32::from(g.enabled && g.sounds_enabled),
+            );
+            a.reg_dword(
+                runner,
+                "critical toasts above lock",
+                global,
+                "NOC_GLOBAL_SETTING_ALLOW_CRITICAL_TOASTS_ABOVE_LOCK",
+                u32::from(g.allow_critical_in_dnd),
+            );
+            for app in &s.apps {
+                if valid_host_token(&app.app_id) {
+                    let key = format!(r"{global}\{}", app.app_id);
+                    a.reg_dword(
+                        runner,
+                        &format!("app {} enabled", app.app_id),
+                        &key,
+                        "Enabled",
+                        u32::from(app.enabled),
+                    );
+                    a.reg_dword(
+                        runner,
+                        &format!("app {} banner", app.app_id),
+                        &key,
+                        "ShowBanner",
+                        u32::from(app.enabled && app.banner_style != BannerStyle::None),
+                    );
+                    a.reg_dword(
+                        runner,
+                        &format!("app {} sound", app.app_id),
+                        &key,
+                        "ShowInActionCenter",
+                        u32::from(app.enabled && app.show_in_center),
+                    );
+                } else {
+                    a.leg_refused(
+                        &format!("app {}", app.app_id),
+                        "app id is not a safe registry token",
+                    );
+                }
+            }
+            a.leg_refused(
+                "banner position/timeout/stacking",
+                "Windows exposes no stock banner geometry setting; Crabby shell applies it",
+            );
+            a.leg_refused("history retention/grouping",
+                "Windows notification history has no stock retention setting; Crabby center applies it");
+        }
+        OsKind::MacOs => {
+            // The one user-writable stock key: banner style is not
+            // among them. Sound/alert volume lives in Sound settings.
+            a.leg_refused("banners and per-app notification style",
+                "macOS stores them in the notification-center prefs plist with no stock writer; not editing a binary plist");
+            a.leg_refused(
+                "lock-screen notifications",
+                "no stock macOS command; Crabby lock screen applies its own policy",
+            );
+            a.leg_refused(
+                "notification sounds",
+                "applied through Sound settings, not a notification-center command",
+            );
+        }
+        OsKind::Other => {
+            a.leg_refused(
+                "notification settings",
+                "no host notification backend known for this OS",
+            );
+        }
+    }
+    if os != OsKind::Other {
+        a.leg_refused("focus profiles and schedules",
+            "Focus/DND profiles are Crabby-shell policy; the transient host DND toggle is set_do_not_disturb_with");
+        a.leg_refused(
+            "badge style and counts",
+            "no stock host badge-style setting; Crabby shell renders badges",
+        );
+        if g.new_app_policy == NewAppPolicy::DenyUntilConfigured {
+            a.leg_refused(
+                "new-app default-deny",
+                "no host default-deny switch for unknown apps; Crabby shell enforces it",
+            );
+        }
+    }
+    a.finish("Notifications")
+}
+
+#[cfg(test)]
+mod host_round2_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, HostStatus, MockRunner};
+
+    #[test]
+    fn linux_notifications_gsettings_with_read_back_and_per_app() {
+        let mut s = NotificationsSettings::default();
+        s.apps
+            .push(AppNotificationSettings::new("org.example.mail", "Mail"));
+        let probe = apply_notifications_host_with(&MockRunner::new(), OsKind::Linux, &s);
+        let mut mock = MockRunner::new();
+        for argv in &probe.attempted {
+            if argv.len() == 5 && argv[1] == "set" {
+                mock = mock
+                    .on(
+                        &[&argv[0], &argv[1], &argv[2], &argv[3], &argv[4]],
+                        CommandOutput::ok(""),
+                    )
+                    .on(
+                        &["gsettings", "get", &argv[2], &argv[3]],
+                        CommandOutput::ok(format!("{}\n", argv[4])),
+                    );
+            }
+        }
+        let out = apply_notifications_host_with(&mock, OsKind::Linux, &s);
+        assert_eq!(out.status, HostStatus::Partial, "{}", out.message);
+        assert!(out.applied_legs >= 6, "{}", out.message);
+        assert!(out.message.contains("focus profiles"), "{}", out.message);
+        assert_eq!(
+            gnome_notification_app_path("org.example.mail.desktop").as_deref(),
+            Some("org.gnome.desktop.notifications.application:/org/gnome/desktop/notifications/application/org-example-mail/")
+        );
+        assert_eq!(gnome_notification_app_path("a; rm"), None);
+    }
+
+    #[test]
+    fn windows_and_mac_notifications_honesty() {
+        let s = NotificationsSettings::default();
+        let out = apply_notifications_host_with(&MockRunner::new(), OsKind::Windows, &s);
+        assert!(out.attempted.iter().all(|a| a[0] == "reg"));
+        assert!(out.message.contains("banner position"), "{}", out.message);
+        let out = apply_notifications_host_with(&MockRunner::new(), OsKind::MacOs, &s);
+        assert_eq!(out.status, HostStatus::Refused);
+        assert!(out.attempted.is_empty());
+        let out = apply_notifications_host_with(&MockRunner::new(), OsKind::Other, &s);
+        assert_eq!(out.status, HostStatus::Refused);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -4691,6 +4691,370 @@ pub fn execute_session_action_with(
     }
 }
 
+// ---------------------------------------------------------------------
+// Host executor round 2: whole Power settings -> host
+// ---------------------------------------------------------------------
+// Distinct from `apply_profile_with` / session actions: this
+// applies timeouts, button/lid actions, battery-saver and
+// critical-battery preferences. Linux: GNOME settings-daemon power
+// + session/screensaver schemas (read back) and powerprofilesctl
+// for a forced saver. Windows: `powercfg /change` on the active
+// scheme (unprivileged; hibernate enable/disable is admin and is
+// refused, as are lid/button actions which need scheme GUIDs this
+// layer does not guess). macOS: screensaver idle/lock via
+// defaults; sleep/button/charge settings need admin (`pmset`
+// writes system prefs) and are refused by name. Charge limits,
+// wake timers and per-app background policy have no stock
+// unprivileged writer on any OS and are refused.
+
+use crate::settings_backends::{CommandRunner, HostApply, HostOutcome};
+use crate::settings_personalization::OsKind;
+
+fn gnome_button_action(action: ButtonAction) -> Option<&'static str> {
+    Some(match action {
+        ButtonAction::DoNothing => "nothing",
+        ButtonAction::Sleep => "suspend",
+        ButtonAction::Hibernate => "hibernate",
+        ButtonAction::Shutdown => "shutdown",
+        ButtonAction::Lock => "blank",
+        ButtonAction::TurnOffDisplay => "blank",
+        ButtonAction::Ask => return None,
+    })
+}
+
+fn gnome_critical_action(action: CriticalAction) -> &'static str {
+    match action {
+        CriticalAction::Sleep => "suspend",
+        CriticalAction::Hibernate => "hibernate",
+        CriticalAction::Shutdown => "poweroff",
+        CriticalAction::DoNothing => "nothing",
+    }
+}
+
+/// Minutes -> powercfg minutes (0 = never), capped to a sane day.
+pub fn powercfg_minutes(minutes: Option<u32>) -> u32 {
+    minutes.map_or(0, |m| m.min(24 * 60))
+}
+
+pub fn apply_power_host_with(
+    runner: &dyn CommandRunner,
+    os: OsKind,
+    s: &PowerSettings,
+) -> HostOutcome {
+    let mut a = HostApply::new();
+    match os {
+        OsKind::Linux => {
+            let p = "org.gnome.settings-daemon.plugins.power";
+            // Idle delay is session-wide (no AC/battery split in
+            // GNOME): apply the stricter (smaller, never = large)
+            // screen-off so neither source stays lit past its setting.
+            let screen_off = [
+                s.timeouts.on_ac.screen_off_min,
+                s.timeouts.on_battery.screen_off_min,
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+            a.gsettings(
+                runner,
+                "screen blank delay",
+                "org.gnome.desktop.session",
+                "idle-delay",
+                &format!("uint32 {}", screen_off.map_or(0, |m| m.saturating_mul(60))),
+            );
+            for (label, timeouts, suffix) in [
+                ("AC", &s.timeouts.on_ac, "ac"),
+                ("battery", &s.timeouts.on_battery, "battery"),
+            ] {
+                a.gsettings(
+                    runner,
+                    &format!("sleep timeout ({label})"),
+                    p,
+                    &format!("sleep-inactive-{suffix}-timeout"),
+                    &timeouts
+                        .sleep_min
+                        .map_or(0, |m| m.saturating_mul(60))
+                        .to_string(),
+                );
+                a.gsettings(
+                    runner,
+                    &format!("sleep action ({label})"),
+                    p,
+                    &format!("sleep-inactive-{suffix}-type"),
+                    if timeouts.sleep_min.is_some() {
+                        "suspend"
+                    } else {
+                        "nothing"
+                    },
+                );
+            }
+            a.gsettings_bool(
+                runner,
+                "idle dim",
+                p,
+                "idle-dim",
+                s.timeouts.on_battery.dim_screen_min.is_some(),
+            );
+            for (label, key, action) in [
+                ("power button", "button-power", s.buttons.power_button),
+                ("sleep button", "button-sleep", s.buttons.sleep_button),
+                (
+                    "lid close (AC)",
+                    "lid-close-ac-action",
+                    s.buttons.lid_close_ac,
+                ),
+                (
+                    "lid close (battery)",
+                    "lid-close-battery-action",
+                    s.buttons.lid_close_battery,
+                ),
+            ] {
+                match gnome_button_action(action) {
+                    Some(value) => a.gsettings(runner, label, p, key, value),
+                    None => a.leg_refused(
+                        label,
+                        "GNOME has no ask-on-button action; Crabby shell prompts",
+                    ),
+                }
+            }
+            a.gsettings_bool(
+                runner,
+                "lock on suspend",
+                "org.gnome.desktop.screensaver",
+                "ubuntu-lock-on-suspend",
+                s.timeouts.require_sign_in_on_wake,
+            );
+            a.gsettings_bool(
+                runner,
+                "screensaver lock",
+                "org.gnome.desktop.screensaver",
+                "lock-enabled",
+                s.timeouts.require_sign_in_on_wake,
+            );
+            a.gsettings(
+                runner,
+                "low battery percent",
+                p,
+                "percentage-low",
+                &s.critical.low_pct.to_string(),
+            );
+            a.gsettings(
+                runner,
+                "critical battery percent",
+                p,
+                "percentage-critical",
+                &s.critical.critical_pct.to_string(),
+            );
+            a.gsettings(
+                runner,
+                "critical battery action",
+                p,
+                "critical-battery-action",
+                gnome_critical_action(s.critical.critical_action),
+            );
+            a.gsettings_bool(
+                runner,
+                "battery percentage in tray",
+                "org.gnome.desktop.interface",
+                "show-battery-percentage",
+                s.indicator.show_in_tray,
+            );
+            match s.saver.manual_override {
+                SaverOverride::ForceOn => a.command(
+                    runner,
+                    "battery saver forced on",
+                    &["powerprofilesctl", "set", "power-saver"],
+                ),
+                SaverOverride::ForceOff => a.command(
+                    runner,
+                    "battery saver forced off",
+                    &["powerprofilesctl", "set", "balanced"],
+                ),
+                SaverOverride::Auto => a.leg_refused(
+                    "automatic battery saver threshold",
+                    "GNOME/power-profiles-daemon has no stock auto-threshold setting; Crabby session services enforce it",
+                ),
+            }
+            a.leg_refused("hibernate timeout",
+                "GNOME power settings have no hibernate idle timeout; Crabby session services enforce it");
+        }
+        OsKind::Windows => {
+            for (label, key, minutes) in [
+                (
+                    "monitor timeout (AC)",
+                    "monitor-timeout-ac",
+                    s.timeouts.on_ac.screen_off_min,
+                ),
+                (
+                    "monitor timeout (battery)",
+                    "monitor-timeout-dc",
+                    s.timeouts.on_battery.screen_off_min,
+                ),
+                (
+                    "standby timeout (AC)",
+                    "standby-timeout-ac",
+                    s.timeouts.on_ac.sleep_min,
+                ),
+                (
+                    "standby timeout (battery)",
+                    "standby-timeout-dc",
+                    s.timeouts.on_battery.sleep_min,
+                ),
+                (
+                    "hibernate timeout (AC)",
+                    "hibernate-timeout-ac",
+                    s.timeouts.on_ac.hibernate_min,
+                ),
+                (
+                    "hibernate timeout (battery)",
+                    "hibernate-timeout-dc",
+                    s.timeouts.on_battery.hibernate_min,
+                ),
+                (
+                    "disk timeout (AC)",
+                    "disk-timeout-ac",
+                    s.timeouts.on_ac.sleep_min,
+                ),
+                (
+                    "disk timeout (battery)",
+                    "disk-timeout-dc",
+                    s.timeouts.on_battery.sleep_min,
+                ),
+            ] {
+                let value = powercfg_minutes(minutes).to_string();
+                a.command(runner, label, &["powercfg", "/change", key, &value]);
+            }
+            a.reg_dword(
+                runner,
+                "require sign-in on wake",
+                r"HKCU\Control Panel\Desktop",
+                "DelayLockInterval",
+                if s.timeouts.require_sign_in_on_wake {
+                    0
+                } else {
+                    0xffff_ffff
+                },
+            );
+            a.leg_refused("lid/power/sleep button actions",
+                "Windows button actions are per-scheme GUID values; not guessing GUIDs from a settings write");
+            a.leg_refused("battery saver threshold",
+                "Windows battery-saver threshold has no documented stock command; Crabby session services enforce it");
+            a.leg_refused(
+                "critical battery action",
+                "Windows critical-battery action is a per-scheme GUID value; not guessing GUIDs",
+            );
+        }
+        OsKind::MacOs => {
+            let idle = [
+                s.timeouts.on_ac.screen_off_min,
+                s.timeouts.on_battery.screen_off_min,
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+            .map_or(0, |m| m.saturating_mul(60));
+            a.defaults(
+                runner,
+                "screensaver idle time",
+                "com.apple.screensaver",
+                "idleTime",
+                "-int",
+                &idle.to_string(),
+            );
+            a.defaults_bool(
+                runner,
+                "require password after sleep/screensaver",
+                "com.apple.screensaver",
+                "askForPassword",
+                s.timeouts.require_sign_in_on_wake,
+            );
+            a.leg_refused("sleep/display/button timeouts",
+                "macOS pmset writes system power prefs and needs administrator; refused, not sudo'd");
+            a.leg_refused("battery saver and critical action",
+                "no stock unprivileged macOS command; Crabby session services enforce what they can");
+        }
+        OsKind::Other => {
+            a.leg_refused("power settings", "no host power backend known for this OS");
+        }
+    }
+    if os != OsKind::Other {
+        if s.charge_limit.enabled {
+            a.leg_refused("charge limit",
+                "charge thresholds are firmware/sysfs writes needing privilege or vendor tools; no stock unprivileged writer");
+        }
+        if !s.wake_timers.is_empty() {
+            a.leg_refused("wake timers",
+                "RTC wake programming needs privilege (rtcwake/admin); Crabby session services plan them only");
+        }
+        if !s.app_policies.is_empty() {
+            a.leg_refused("per-app background policy",
+                "no stock host per-app background-power setting; Crabby session services enforce it");
+        }
+        if s.timeouts.dynamic_lock {
+            a.leg_refused(
+                "dynamic lock",
+                "proximity lock is Crabby-shell behaviour with no host setting",
+            );
+        }
+    }
+    a.finish("Power")
+}
+
+#[cfg(test)]
+mod host_round2_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, HostStatus, MockRunner};
+
+    #[test]
+    fn linux_power_gsettings_and_windows_powercfg() {
+        let s = PowerSettings::default();
+        let probe = apply_power_host_with(&MockRunner::new(), OsKind::Linux, &s);
+        let mut mock = MockRunner::new();
+        for argv in &probe.attempted {
+            if argv.len() == 5 && argv[1] == "set" {
+                mock = mock
+                    .on(
+                        &[&argv[0], &argv[1], &argv[2], &argv[3], &argv[4]],
+                        CommandOutput::ok(""),
+                    )
+                    .on(
+                        &["gsettings", "get", &argv[2], &argv[3]],
+                        CommandOutput::ok(format!("{}\n", argv[4])),
+                    );
+            }
+        }
+        let out = apply_power_host_with(&mock, OsKind::Linux, &s);
+        assert!(out.applied_legs >= 12, "{}", out.message);
+        assert!(out.message.contains("hibernate timeout"), "{}", out.message);
+
+        let out = apply_power_host_with(&MockRunner::new(), OsKind::Windows, &s);
+        assert!(out.attempted.iter().filter(|a| a[0] == "powercfg").count() >= 8);
+        assert!(out
+            .attempted
+            .iter()
+            .all(|a| a[0] != "powercfg" || a[1] == "/change"));
+        assert_eq!(powercfg_minutes(None), 0);
+        assert_eq!(powercfg_minutes(Some(99999)), 1440);
+    }
+
+    #[test]
+    fn mac_and_other_power_honesty() {
+        let mut s = PowerSettings::default();
+        s.charge_limit.enabled = true;
+        let out = apply_power_host_with(&MockRunner::new(), OsKind::MacOs, &s);
+        assert!(
+            out.attempted.iter().all(|a| a[0] == "defaults"),
+            "{:?}",
+            out.attempted
+        );
+        assert!(out.message.contains("charge limit"), "{}", out.message);
+        assert!(out.message.contains("pmset"), "{}", out.message);
+        let out = apply_power_host_with(&MockRunner::new(), OsKind::Other, &s);
+        assert_eq!(out.status, HostStatus::Refused);
+        assert!(out.attempted.is_empty());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

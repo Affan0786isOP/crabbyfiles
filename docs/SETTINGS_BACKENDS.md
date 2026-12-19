@@ -364,3 +364,36 @@ tree (applet backend sync had the same bug).
 Evidence is MockRunner/fixture only. Real GNOME read-back,
 Windows HKCU/ConsentStore, macOS defaults, flatpak uninstall,
 and winget proof on real hosts stay owed.
+## Host executors round 2 (remaining Settings surfaces)
+
+Round 1 gave input/accessibility/time/multitasking/privacy/search/
+storage/apps a shared `HostApply` executor. Round 2 does the same
+for the remaining surfaces, each as `apply_*_host_with` in its own
+module, insertions only, no double-applying legs that already had
+executors (theme/wallpaper, volume/enhancements, display mode/
+scale/brightness/night-light, game-mode profile/FPS/capture,
+per-device effects, sign-in probe/profile picture, update check/
+restore point): Notifications (GNOME banners/lock/sound + relocatable
+per-app schema, Windows PushNotifications/per-app values, macOS
+refused - binary prefs plist), Power (GNOME power/session/screensaver,
+Windows `powercfg /change`, macOS screensaver defaults; charge limit/
+wake timers/app policy refused), Personalization extras (effects/
+Start/taskbar/lock/color-filter), Sound remainder (system sounds/
+visual bell/mic consent), Display extras (xrandr orientation/
+arrangement, mutter fractional scaling, sleep/lock; HDR/VRR/ICC
+refused), Devices (bluetoothctl/rfkill, GNOME media-handling, CUPS
+default printer), Gaming remainder (Windows Game Mode/DVR registry),
+Accounts (wake sign-in only; auto-login/sync/PIN refused), System &
+Update (GNOME Software, Windows clipboard history; channel/restart/
+remote refused), Explorer Options (Explorer Advanced / Nautilus+GTK /
+Finder defaults), Environment (user scope only: systemctl --user
+set-environment / HKCU Environment / launchctl setenv; system scope
+refused), Speech (GNOME screen reader / macOS VoiceOver; dictation/
+profiles refused). The `HostApply` allowlist gained powercfg, wpctl,
+pactl, powerprofilesctl, bluetoothctl, rfkill, xrandr, lpoptions and
+launchctl, each runtime-restricted to its unprivileged settings verbs
+before spawn. GNOME legs read back and verify; Windows/macOS legs
+trust tool exit code per precedent; legs with no honest stock command
+are refused by name in a Partial/Refused outcome. MockRunner/fixture
+evidence only; no real Windows/Mac/GNOME run yet, and registry wiring
+of the new entry points is integrator work.

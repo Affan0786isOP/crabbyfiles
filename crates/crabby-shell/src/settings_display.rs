@@ -2645,6 +2645,284 @@ pub fn apply_display_with(
     )
 }
 
+// ---------------------------------------------------------------------
+// Host executor round 2: Display settings remainder -> host
+// ---------------------------------------------------------------------
+// Mode/scale/brightness already have executors and night light is
+// honestly refused there; none are double-applied here. This
+// covers orientation, arrangement, fractional scaling, display
+// sleep/lock, and names the HDR/VRR/color legs that have no stock
+// writer. Linux: xrandr rotate/same-as/right-of with validated
+// connector names, GNOME mutter fractional-scaling experimental
+// feature, session idle-delay + screensaver lock. Windows/macOS:
+// orientation/arrangement need display-config APIs with no stock
+// command, so they are refused; sleep/lock use the documented
+// user values. Monitor positions beyond mirror/extend ordering,
+// ICC assignment, gamma/temperature, HDR peak and VRR are refused.
+
+use crate::settings_backends::{valid_host_token, CommandRunner, HostApply, HostOutcome};
+use crate::settings_personalization::OsKind;
+
+fn xrandr_rotate(orientation: Orientation) -> &'static str {
+    match orientation {
+        Orientation::Landscape => "normal",
+        Orientation::Portrait => "left",
+        Orientation::LandscapeFlipped => "inverted",
+        Orientation::PortraitFlipped => "right",
+    }
+}
+
+pub fn apply_display_extras_host_with(
+    runner: &dyn CommandRunner,
+    os: OsKind,
+    s: &DisplaySettings,
+) -> HostOutcome {
+    let mut a = HostApply::new();
+    match os {
+        OsKind::Linux => {
+            let primary = s.primary().or_else(|| s.monitors.first());
+            for m in &s.monitors {
+                if valid_host_token(&m.id.0) {
+                    a.command(
+                        runner,
+                        &format!("orientation {}", m.id.0),
+                        &[
+                            "xrandr",
+                            "--output",
+                            &m.id.0,
+                            "--rotate",
+                            xrandr_rotate(m.orientation),
+                        ],
+                    );
+                    if !m.enabled {
+                        a.command(
+                            runner,
+                            &format!("disable {}", m.id.0),
+                            &["xrandr", "--output", &m.id.0, "--off"],
+                        );
+                    }
+                } else {
+                    a.leg_refused(
+                        &format!("monitor {}", m.id.0),
+                        "connector name is not a safe token",
+                    );
+                }
+            }
+            match (s.arrangement, primary) {
+                (ArrangementMode::Mirror, Some(p)) if s.monitors.len() > 1 => {
+                    for m in s.monitors.iter().filter(|m| m.id != p.id && m.enabled) {
+                        if valid_host_token(&m.id.0) && valid_host_token(&p.id.0) {
+                            a.command(
+                                runner,
+                                &format!("mirror {} on {}", m.id.0, p.id.0),
+                                &["xrandr", "--output", &m.id.0, "--same-as", &p.id.0],
+                            );
+                        }
+                    }
+                }
+                (ArrangementMode::Extend, Some(p)) if s.monitors.len() > 1 => {
+                    let mut prev = p.id.0.clone();
+                    for m in s.monitors.iter().filter(|m| m.id != p.id && m.enabled) {
+                        if valid_host_token(&m.id.0) && valid_host_token(&prev) {
+                            a.command(
+                                runner,
+                                &format!("extend {} right of {prev}", m.id.0),
+                                &["xrandr", "--output", &m.id.0, "--right-of", &prev],
+                            );
+                            prev = m.id.0.clone();
+                        }
+                    }
+                    a.leg_refused("exact monitor positions",
+                        "extend ordering is applied; exact x/y positions belong to the compositor layout, not xrandr guesses");
+                }
+                (ArrangementMode::PrimaryOnly, Some(p)) => {
+                    for m in s.monitors.iter().filter(|m| m.id != p.id) {
+                        if valid_host_token(&m.id.0) {
+                            a.command(
+                                runner,
+                                &format!("primary-only: off {}", m.id.0),
+                                &["xrandr", "--output", &m.id.0, "--off"],
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let fractional = s.monitors.iter().any(|m| m.advanced.fractional_scaling);
+            a.gsettings(
+                runner,
+                "fractional scaling (mutter experimental)",
+                "org.gnome.mutter",
+                "experimental-features",
+                if fractional {
+                    "['scale-monitor-framebuffer']"
+                } else {
+                    "@as []"
+                },
+            );
+            a.gsettings(
+                runner,
+                "display sleep delay",
+                "org.gnome.desktop.session",
+                "idle-delay",
+                &format!(
+                    "uint32 {}",
+                    u32::from(s.sleep_after_minutes).saturating_mul(60)
+                ),
+            );
+            a.gsettings_bool(
+                runner,
+                "lock when displays sleep",
+                "org.gnome.desktop.screensaver",
+                "lock-enabled",
+                s.lock_on_sleep,
+            );
+        }
+        OsKind::Windows => {
+            let minutes = u32::from(s.sleep_after_minutes).to_string();
+            a.command(
+                runner,
+                "monitor timeout (AC)",
+                &["powercfg", "/change", "monitor-timeout-ac", &minutes],
+            );
+            a.command(
+                runner,
+                "monitor timeout (battery)",
+                &["powercfg", "/change", "monitor-timeout-dc", &minutes],
+            );
+            a.leg_refused("orientation and arrangement",
+                "Windows display topology needs the display-config API; no stock command, not guessing registry topology blobs");
+            a.leg_refused("fractional scaling",
+                "per-display scale is a display-config value with no stock command; apply_display_scale_with covers the primary leg it can");
+            a.leg_refused("lock when displays sleep",
+                "no documented stock value separates display-sleep lock from wake sign-in (Power settings)");
+        }
+        OsKind::MacOs => {
+            a.defaults(
+                runner,
+                "screensaver idle time",
+                "com.apple.screensaver",
+                "idleTime",
+                "-int",
+                &(u32::from(s.sleep_after_minutes).saturating_mul(60)).to_string(),
+            );
+            a.defaults_bool(
+                runner,
+                "require password after sleep/screensaver",
+                "com.apple.screensaver",
+                "askForPassword",
+                s.lock_on_sleep,
+            );
+            a.leg_refused(
+                "orientation and arrangement",
+                "macOS display topology has no stock command (displayplacer is not stock)",
+            );
+            a.leg_refused(
+                "fractional scaling",
+                "macOS scaled resolutions have no stock command",
+            );
+        }
+        OsKind::Other => {
+            a.leg_refused(
+                "display extras",
+                "no host display backend known for this OS",
+            );
+        }
+    }
+    if os != OsKind::Other {
+        a.leg_refused(
+            "HDR mode/peak and SDR brightness",
+            "no stock unprivileged HDR writer on any OS; panel capability is read-only here",
+        );
+        a.leg_refused(
+            "variable refresh rate",
+            "VRR is a compositor/driver mode with no stock settings writer",
+        );
+        a.leg_refused("color space, ICC profile, gamma and temperature",
+            "ICC assignment belongs to colord/ColorSync profile stores; not writing profile blobs from Settings");
+        a.leg_refused("night light",
+            "already honestly refused by apply_night_light_with (compositor gamma path); not double-applied");
+    }
+    a.finish("Display extras")
+}
+
+#[cfg(test)]
+mod host_round2_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, HostStatus, MockRunner};
+
+    fn two() -> DisplaySettings {
+        let infos = vec![
+            MonitorInfo {
+                id: MonitorId::new("eDP-1"),
+                connector: ConnectorKind::from_connector_name("eDP-1"),
+                connected: true,
+                display_name: None,
+                manufacturer: None,
+                modes: vec![DisplayMode::new(
+                    Resolution::new(1920, 1080),
+                    RefreshRate::from_hz(60),
+                )],
+                diagonal_inches: None,
+            },
+            MonitorInfo {
+                id: MonitorId::new("HDMI-A-1"),
+                connector: ConnectorKind::from_connector_name("HDMI-A-1"),
+                connected: true,
+                display_name: None,
+                manufacturer: None,
+                modes: vec![DisplayMode::new(
+                    Resolution::new(2560, 1440),
+                    RefreshRate::from_hz(144),
+                )],
+                diagonal_inches: None,
+            },
+        ];
+        DisplaySettings::from_detected(&infos)
+    }
+
+    #[test]
+    fn linux_orientation_arrangement_and_sleep() {
+        let mut s = two();
+        s.monitors[1].orientation = Orientation::Portrait;
+        let probe = apply_display_extras_host_with(&MockRunner::new(), OsKind::Linux, &s);
+        assert!(probe
+            .attempted
+            .iter()
+            .any(|a| a.contains(&"left".to_string())));
+        assert!(probe
+            .attempted
+            .iter()
+            .any(|a| a.contains(&"--right-of".to_string())));
+        let mut mock = MockRunner::new();
+        for argv in &probe.attempted {
+            let refs: Vec<&str> = argv.iter().map(|x| x.as_str()).collect();
+            mock = mock.on(&refs, CommandOutput::ok(""));
+            if argv.len() == 5 && argv[1] == "set" {
+                mock = mock.on(
+                    &["gsettings", "get", &argv[2], &argv[3]],
+                    CommandOutput::ok(format!("{}\n", argv[4])),
+                );
+            }
+        }
+        let out = apply_display_extras_host_with(&mock, OsKind::Linux, &s);
+        assert!(out.applied_legs >= 5, "{}", out.message);
+        assert!(out.message.contains("HDR"), "{}", out.message);
+    }
+
+    #[test]
+    fn windows_mac_other_display_honesty() {
+        let s = two();
+        let out = apply_display_extras_host_with(&MockRunner::new(), OsKind::Windows, &s);
+        assert!(out.attempted.iter().all(|a| a[0] == "powercfg"));
+        assert!(out.message.contains("orientation"), "{}", out.message);
+        let out = apply_display_extras_host_with(&MockRunner::new(), OsKind::MacOs, &s);
+        assert!(out.attempted.iter().all(|a| a[0] == "defaults"));
+        let out = apply_display_extras_host_with(&MockRunner::new(), OsKind::Other, &s);
+        assert_eq!(out.status, HostStatus::Refused);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

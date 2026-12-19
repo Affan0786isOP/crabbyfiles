@@ -5602,6 +5602,238 @@ pub fn apply_enhancements_with(
     )
 }
 
+// ---------------------------------------------------------------------
+// Host executor round 2: Sound settings remainder -> host
+// ---------------------------------------------------------------------
+// Volume/default-device/balance/mono/enhancements already have
+// executors (`set_output_volume_with` etc.) and are not
+// double-applied here. This covers system sounds, alert choice,
+// visual alerts and microphone privacy. Linux: GNOME sound +
+// accessibility schemas (read back) and wpctl source mute for the
+// global mic switch. Windows: AppEvents scheme, visual-sound
+// accessibility values and the CapabilityAccessManager microphone
+// consent value. macOS: beep/alert defaults; microphone consent is
+// TCC-protected with no stock writer and is refused. Per-app
+// volumes/grants, sample format, exclusive mode and Bluetooth
+// codec/profile have no stock unprivileged writer.
+
+use crate::settings_backends::{valid_host_token, CommandRunner, HostApply, HostOutcome};
+use crate::settings_personalization::OsKind;
+
+pub fn apply_sound_host_with(
+    runner: &dyn CommandRunner,
+    os: OsKind,
+    s: &SoundSettings,
+) -> HostOutcome {
+    let mut a = HostApply::new();
+    let sys = &s.system_sounds;
+    let mic_on =
+        s.mic_privacy.microphone_enabled && s.mic_privacy.access_mode != MicAccessMode::DenyAll;
+    match os {
+        OsKind::Linux => {
+            let sound = "org.gnome.desktop.sound";
+            a.gsettings_bool(runner, "system sounds", sound, "event-sounds", sys.enabled);
+            a.gsettings_bool(
+                runner,
+                "input feedback sounds",
+                sound,
+                "input-feedback-sounds",
+                sys.enabled,
+            );
+            if valid_host_token(&sys.theme) {
+                a.gsettings(runner, "sound theme", sound, "theme-name", &sys.theme);
+            } else {
+                a.leg_refused("sound theme", "theme name is not a safe token");
+            }
+            a.gsettings_bool(
+                runner,
+                "visual bell",
+                "org.gnome.desktop.wm.preferences",
+                "visual-bell",
+                sys.visual_alerts,
+            );
+            a.gsettings(
+                runner,
+                "visual bell type",
+                "org.gnome.desktop.wm.preferences",
+                "visual-bell-type",
+                if sys.visual_alerts {
+                    "fullscreen-flash"
+                } else {
+                    "frame-flash"
+                },
+            );
+            a.command_any(
+                runner,
+                "microphone global switch",
+                &[
+                    &[
+                        "wpctl",
+                        "set-mute",
+                        "@DEFAULT_AUDIO_SOURCE@",
+                        if mic_on { "0" } else { "1" },
+                    ],
+                    &[
+                        "pactl",
+                        "set-source-mute",
+                        "@DEFAULT_SOURCE@",
+                        if mic_on { "0" } else { "1" },
+                    ],
+                ],
+            );
+            a.leg_refused(
+                "alert sound choice",
+                "GNOME alert choice is part of the sound theme, not a separate stock setting",
+            );
+            a.leg_refused("per-app microphone grants",
+                "PipeWire/portal per-app grants have no stock settings writer; Crabby policy model decides");
+        }
+        OsKind::Windows => {
+            a.reg_string(
+                runner,
+                "system sound scheme",
+                r"HKCU\AppEvents\Schemes",
+                "(Default)",
+                if sys.enabled { ".Default" } else { ".None" },
+            );
+            a.reg_string(
+                runner,
+                "visual alerts (SoundSentry)",
+                r"HKCU\Control Panel\Accessibility\SoundSentry",
+                "Flags",
+                if sys.visual_alerts { "3" } else { "2" },
+            );
+            a.reg_string(
+                runner,
+                "microphone consent",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone",
+                "Value",
+                if mic_on { "Allow" } else { "Deny" },
+            );
+            a.leg_refused("alert sound choice and theme",
+                "Windows alert sounds are per-event scheme files; not rewriting scheme event values");
+            a.leg_refused("per-app microphone grants",
+                "per-app consent values are keyed by packaged-app identity this layer does not guess");
+        }
+        OsKind::MacOs => {
+            a.defaults(
+                runner,
+                "alert volume",
+                "com.apple.systemsound",
+                "com.apple.sound.beep.volume",
+                "-float",
+                &format!(
+                    "{:.2}",
+                    f32::from(sys.volume.percent.min(100) as u16) / 100.0
+                ),
+            );
+            a.defaults_bool(
+                runner,
+                "user-interface sound effects",
+                "com.apple.systemsound",
+                "com.apple.sound.uiaudio.enabled",
+                sys.enabled,
+            );
+            match sys.alert_sound {
+                AlertSound::None => a.defaults_delete(runner, "alert sound",
+                    "com.apple.systemsound", "com.apple.sound.beep.sound"),
+                AlertSound::Default => a.leg_refused("alert sound choice",
+                    "default alert sound is the absence of a custom path; nothing honest to write"),
+                _ => a.leg_refused("alert sound choice",
+                    "macOS alert sounds are .aiff paths under /System/Library/Sounds; not guessing a file for this choice"),
+            }
+            a.leg_refused(
+                "microphone consent",
+                "macOS microphone consent is TCC-protected with no stock writer",
+            );
+            a.leg_refused(
+                "visual alerts",
+                "macOS screen-flash alerts have no stock defaults writer",
+            );
+        }
+        OsKind::Other => {
+            a.leg_refused("sound settings", "no host sound backend known for this OS");
+        }
+    }
+    if os != OsKind::Other {
+        if !s.per_app.is_empty() {
+            a.leg_refused(
+                "per-app volumes",
+                "per-app stream volumes belong to live audio streams, not a stored host setting",
+            );
+        }
+        a.leg_refused(
+            "sample format and exclusive mode",
+            "no stock unprivileged host writer; stored preference only",
+        );
+        a.leg_refused(
+            "bluetooth codec/profile preference",
+            "BlueZ/PipeWire codec selection has no stock settings writer",
+        );
+        if sys.mono_audio {
+            a.leg_refused(
+                "mono audio",
+                "already applied by set_mono_audio_with; not double-applied here",
+            );
+        }
+    }
+    a.finish("Sound")
+}
+
+#[cfg(test)]
+mod host_round2_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, HostStatus, MockRunner};
+
+    #[test]
+    fn linux_sound_gsettings_and_mic_switch() {
+        let s = SoundSettings::default();
+        let probe = apply_sound_host_with(&MockRunner::new(), OsKind::Linux, &s);
+        let mut mock = MockRunner::new();
+        for argv in &probe.attempted {
+            if argv.len() == 5 && argv[1] == "set" {
+                mock = mock
+                    .on(
+                        &[&argv[0], &argv[1], &argv[2], &argv[3], &argv[4]],
+                        CommandOutput::ok(""),
+                    )
+                    .on(
+                        &["gsettings", "get", &argv[2], &argv[3]],
+                        CommandOutput::ok(format!("{}\n", argv[4])),
+                    );
+            }
+        }
+        mock = mock.on(
+            &["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "0"],
+            CommandOutput::ok(""),
+        );
+        let out = apply_sound_host_with(&mock, OsKind::Linux, &s);
+        assert!(out.applied_legs >= 6, "{}", out.message);
+        assert!(
+            out.message.contains("alert sound choice"),
+            "{}",
+            out.message
+        );
+    }
+
+    #[test]
+    fn windows_mac_other_sound_honesty() {
+        let mut s = SoundSettings::default();
+        s.mic_privacy.access_mode = MicAccessMode::DenyAll;
+        let out = apply_sound_host_with(&MockRunner::new(), OsKind::Windows, &s);
+        assert!(out.attempted.iter().all(|a| a[0] == "reg"));
+        assert!(out
+            .attempted
+            .iter()
+            .any(|a| a.contains(&"Deny".to_string())));
+        let out = apply_sound_host_with(&MockRunner::new(), OsKind::MacOs, &s);
+        assert!(out.attempted.iter().all(|a| a[0] == "defaults"));
+        assert!(out.message.contains("TCC"), "{}", out.message);
+        let out = apply_sound_host_with(&MockRunner::new(), OsKind::Other, &s);
+        assert_eq!(out.status, HostStatus::Refused);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

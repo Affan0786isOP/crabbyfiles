@@ -1614,6 +1614,18 @@ pub const HOST_BACKEND_PROGRAMS: &[&str] = &[
     "flatpak",
     "winget",
     "osascript",
+    // Round 2 (notifications/power/personalization/sound/display/
+    // devices/gaming/accounts/system-update): each is further
+    // restricted by the runtime guards in `HostApply::run`.
+    "powercfg",
+    "wpctl",
+    "pactl",
+    "powerprofilesctl",
+    "bluetoothctl",
+    "rfkill",
+    "xrandr",
+    "lpoptions",
+    "launchctl",
 ];
 
 /// A token safe to place in an argv for a host tool: bounded, no
@@ -1716,6 +1728,55 @@ impl HostApply {
         // no caller can widen it.
         if argv[0] == "systemctl" && !argv.contains(&"--user") {
             return Err("systemctl without --user refused (privileged)".into());
+        }
+        // Round-2 guards: these tools can do privileged/destructive
+        // things, so only the unprivileged settings verbs pass.
+        let verb_ok = match argv[0] {
+            "powercfg" => matches!(
+                argv.get(1).copied(),
+                Some("/change" | "/query" | "/getactivescheme" | "/list")
+            ),
+            "wpctl" => matches!(
+                argv.get(1).copied(),
+                Some("set-mute" | "set-volume" | "set-default" | "get-volume" | "status")
+            ),
+            "pactl" => matches!(
+                argv.get(1).copied(),
+                Some(
+                    "set-sink-mute"
+                        | "set-source-mute"
+                        | "set-sink-volume"
+                        | "set-source-volume"
+                        | "set-default-sink"
+                        | "set-default-source"
+                        | "info"
+                        | "list"
+                )
+            ),
+            "powerprofilesctl" => matches!(argv.get(1).copied(), Some("set" | "get" | "list")),
+            "bluetoothctl" => matches!(
+                argv.get(1).copied(),
+                Some("power" | "discoverable" | "show" | "devices")
+            ),
+            "rfkill" => {
+                matches!(argv.get(1).copied(), Some("block" | "unblock" | "list"))
+                    && argv
+                        .get(2)
+                        .is_none_or(|d| matches!(*d, "bluetooth" | "wifi" | "wlan"))
+            }
+            "xrandr" => !argv
+                .iter()
+                .any(|a| matches!(*a, "--newmode" | "--addmode" | "--delmode" | "--rmmode")),
+            "lpoptions" => argv.get(1).is_some_and(|a| a.starts_with("-d")),
+            "launchctl" => matches!(argv.get(1).copied(), Some("setenv" | "unsetenv" | "getenv")),
+            _ => true,
+        };
+        if !verb_ok {
+            return Err(format!(
+                "{} {:?} is not an allowed unprivileged settings verb",
+                argv[0],
+                argv.get(1).copied().unwrap_or("")
+            ));
         }
         let owned: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
         self.attempted.push(owned.clone());
@@ -1904,6 +1965,22 @@ impl HostApply {
             "-bool",
             if value { "true" } else { "false" },
         );
+    }
+
+    /// macOS `defaults delete <domain> <key>`; an absent key is
+    /// already the desired state (same precedent as `reg_delete`).
+    pub fn defaults_delete(
+        &mut self,
+        runner: &dyn CommandRunner,
+        label: &str,
+        domain: &str,
+        key: &str,
+    ) {
+        match self.run(runner, &["defaults", "delete", domain, key]) {
+            Ok(out) if out.success => self.leg_applied(label),
+            Ok(_) => self.leg_applied(format!("{label} (already absent)")),
+            Err(e) => self.leg_failed(label, &e),
+        }
     }
 
     pub fn finish(self, what: &str) -> HostOutcome {

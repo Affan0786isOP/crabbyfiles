@@ -2089,6 +2089,157 @@ pub fn set_profile_picture(home: &std::path::Path, source: &std::path::Path) -> 
     )
 }
 
+// ---------------------------------------------------------------------
+// Host executor round 2: Accounts settings -> host
+// ---------------------------------------------------------------------
+// Sign-in probing/configuration and profile pictures already have
+// executors. This applies the stored page remainder and is mostly
+// honest refusal: auto-login is a display-manager/admin change,
+// PIN length has no PIN behind it, sync has no service, and email
+// accounts are app data. The one real host leg is require-sign-in
+// on wake (GNOME screensaver lock / macOS askForPassword /
+// Windows wake sign-in value).
+
+use crate::settings_backends::{CommandRunner, HostApply, HostOutcome};
+use crate::settings_personalization::OsKind;
+
+pub fn apply_accounts_host_with(
+    runner: &dyn CommandRunner,
+    os: OsKind,
+    s: &AccountsSettings,
+) -> HostOutcome {
+    let mut a = HostApply::new();
+    match os {
+        OsKind::Linux => {
+            a.gsettings_bool(
+                runner,
+                "require sign-in on wake",
+                "org.gnome.desktop.screensaver",
+                "lock-enabled",
+                s.sign_in.require_signin_on_wake,
+            );
+            a.gsettings_bool(
+                runner,
+                "lock on suspend",
+                "org.gnome.desktop.screensaver",
+                "ubuntu-lock-on-suspend",
+                s.sign_in.require_signin_on_wake,
+            );
+        }
+        OsKind::Windows => {
+            a.reg_dword(
+                runner,
+                "require sign-in on wake",
+                r"HKCU\Control Panel\Desktop",
+                "DelayLockInterval",
+                if s.sign_in.require_signin_on_wake {
+                    0
+                } else {
+                    0xffff_ffff
+                },
+            );
+        }
+        OsKind::MacOs => {
+            a.defaults_bool(
+                runner,
+                "require password after sleep/screensaver",
+                "com.apple.screensaver",
+                "askForPassword",
+                s.sign_in.require_signin_on_wake,
+            );
+            a.defaults(
+                runner,
+                "password delay after sleep/screensaver",
+                "com.apple.screensaver",
+                "askForPasswordDelay",
+                "-int",
+                if s.sign_in.require_signin_on_wake {
+                    "0"
+                } else {
+                    "86400"
+                },
+            );
+        }
+        OsKind::Other => {
+            a.leg_refused(
+                "accounts settings",
+                "no host accounts backend known for this OS",
+            );
+        }
+    }
+    if os != OsKind::Other {
+        if s.sign_in.auto_login {
+            a.leg_refused(
+                "automatic login",
+                "auto-login is a display-manager/admin configuration; refused, not sudo'd",
+            );
+        }
+        a.leg_refused(
+            "PIN length preference",
+            "stored only; no PIN sign-in exists to apply it to",
+        );
+        if s.sync.enabled {
+            a.leg_refused(
+                "settings/theme/wallpaper sync",
+                "no sync service exists; preferences are inert until one does",
+            );
+        }
+        if !s.email_accounts.is_empty() {
+            a.leg_refused(
+                "email accounts",
+                "mail account data belongs to Crabby Mail, not a host accounts setting",
+            );
+        }
+        if !s.family.is_empty() {
+            a.leg_refused("family grouping",
+                "organizational only in Crabby; family policy is enforced by the family gate, not a host account change");
+        }
+        a.leg_refused(
+            "other users and account type",
+            "creating/removing/retyping users is an admin action; refused, not sudo'd",
+        );
+    }
+    a.finish("Accounts")
+}
+
+#[cfg(test)]
+mod host_round2_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, HostStatus, MockRunner};
+
+    #[test]
+    fn accounts_wake_signin_legs_and_refusals() {
+        let mut s = AccountsSettings::default();
+        s.sign_in.auto_login = true;
+        s.sync.enabled = true;
+        let probe = apply_accounts_host_with(&MockRunner::new(), OsKind::Linux, &s);
+        let mut mock = MockRunner::new();
+        for argv in &probe.attempted {
+            if argv.len() == 5 && argv[1] == "set" {
+                mock = mock
+                    .on(
+                        &[&argv[0], &argv[1], &argv[2], &argv[3], &argv[4]],
+                        CommandOutput::ok(""),
+                    )
+                    .on(
+                        &["gsettings", "get", &argv[2], &argv[3]],
+                        CommandOutput::ok(format!("{}\n", argv[4])),
+                    );
+            }
+        }
+        let out = apply_accounts_host_with(&mock, OsKind::Linux, &s);
+        assert_eq!(out.applied_legs, 2, "{}", out.message);
+        assert!(out.message.contains("automatic login"), "{}", out.message);
+        assert!(out.message.contains("sync"), "{}", out.message);
+        for os in [OsKind::Windows, OsKind::MacOs] {
+            let out = apply_accounts_host_with(&MockRunner::new(), os, &s);
+            assert!(!out.attempted.is_empty(), "{os:?}");
+        }
+        let out = apply_accounts_host_with(&MockRunner::new(), OsKind::Other, &s);
+        assert_eq!(out.status, HostStatus::Refused);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

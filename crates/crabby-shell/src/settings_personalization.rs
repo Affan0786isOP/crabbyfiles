@@ -5638,6 +5638,299 @@ pub fn apply_personalization_with(
 // Tests
 // ---------------------------------------------------------------------
 
+// ---------------------------------------------------------------------
+// Host executor round 2: Personalization extras -> host
+// ---------------------------------------------------------------------
+// `apply_personalization_with` already covers theme/accent/
+// wallpaper/cursor/font. This covers the rest of the page: effects
+// (transparency/animations/reduce-motion), Start recent/recommended,
+// taskbar alignment/auto-hide/labels/clock, lock-screen clock/
+// notifications, and color filters. Linux: GNOME interface /
+// shell / screensaver schemas (read back). Windows: HKCU
+// Personalize/Explorer Advanced values Explorer reads. macOS:
+// defaults for transparency/motion; Start/taskbar/lock extras are
+// Crabby-shell surfaces there and are refused. Opacity/blur
+// percentages, Start layout/icon, taskbar thickness/pins and
+// per-app theme overrides have no host equivalent anywhere.
+
+use crate::settings_backends::{CommandRunner, HostApply, HostOutcome};
+
+pub fn apply_personalization_extras_host_with(
+    runner: &dyn CommandRunner,
+    os: OsKind,
+    s: &PersonalizationSettings,
+) -> HostOutcome {
+    let mut a = HostApply::new();
+    let fx = &s.effects;
+    match os {
+        OsKind::Linux => {
+            let iface = "org.gnome.desktop.interface";
+            a.gsettings_bool(
+                runner,
+                "animations",
+                iface,
+                "enable-animations",
+                fx.animations && !fx.reduce_motion,
+            );
+            a.gsettings_bool(
+                runner,
+                "transparency (GNOME shell)",
+                "org.gnome.shell",
+                "disable-transparency",
+                !fx.transparency,
+            );
+            a.gsettings_bool(
+                runner,
+                "clock in top bar",
+                iface,
+                "clock-show-weekday",
+                s.taskbar.show_clock,
+            );
+            a.gsettings_bool(
+                runner,
+                "recent files in shell search",
+                "org.gnome.desktop.privacy",
+                "remember-recent-files",
+                s.start.show_recent_apps || s.start.show_recommended_files,
+            );
+            a.gsettings_bool(
+                runner,
+                "lock-screen notifications",
+                "org.gnome.desktop.notifications",
+                "show-in-lock-screen",
+                s.lock_screen.show_notifications,
+            );
+            a.gsettings_bool(
+                runner,
+                "lock-screen clock date",
+                iface,
+                "clock-show-date",
+                s.lock_screen.show_date,
+            );
+            a.leg_refused(
+                "taskbar position/alignment/auto-hide/labels",
+                "GNOME has no taskbar; Crabby shell owns its bar geometry",
+            );
+            a.leg_refused("color filter",
+                "GNOME color filters are a magnifier/compositor feature with no stock setting; Crabby compositor applies it");
+        }
+        OsKind::Windows => {
+            let personalize = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+            a.reg_dword(
+                runner,
+                "transparency effects",
+                personalize,
+                "EnableTransparency",
+                u32::from(fx.transparency),
+            );
+            let advanced = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
+            a.reg_dword(
+                runner,
+                "taskbar alignment",
+                advanced,
+                "TaskbarAl",
+                match s.taskbar.alignment {
+                    TaskbarAlignment::Left => 0,
+                    TaskbarAlignment::Center => 1,
+                },
+            );
+            a.reg_dword(
+                runner,
+                "taskbar labels",
+                advanced,
+                "TaskbarGlomLevel",
+                if s.taskbar.combine_buttons { 0 } else { 2 },
+            );
+            a.reg_dword(
+                runner,
+                "recent apps in Start",
+                advanced,
+                "Start_TrackProgs",
+                u32::from(s.start.show_recent_apps),
+            );
+            a.reg_dword(
+                runner,
+                "recommended files in Start",
+                advanced,
+                "Start_IrisRecommendations",
+                u32::from(s.start.show_recommended_files),
+            );
+            a.reg_dword(
+                runner,
+                "recent documents in Start",
+                advanced,
+                "Start_TrackDocs",
+                u32::from(s.start.show_recommended_files),
+            );
+            a.leg_refused("animations/reduce motion",
+                "Windows animation flags live in the binary UserPreferencesMask; not rewriting an undocumented binary blob");
+            // Color filtering: documented Accessibility values.
+            let filter = r"HKCU\Software\Microsoft\ColorFiltering";
+            a.reg_dword(
+                runner,
+                "color filter active",
+                filter,
+                "Active",
+                u32::from(s.color_filter.kind != ColorFilterKind::None),
+            );
+            if s.color_filter.kind != ColorFilterKind::None {
+                a.reg_dword(
+                    runner,
+                    "color filter type",
+                    filter,
+                    "FilterType",
+                    match s.color_filter.kind {
+                        ColorFilterKind::Grayscale => 0,
+                        ColorFilterKind::Inverted => 1,
+                        ColorFilterKind::Protanopia => 3,
+                        ColorFilterKind::Deuteranopia => 4,
+                        ColorFilterKind::Tritanopia => 5,
+                        ColorFilterKind::Warm | ColorFilterKind::None => 0,
+                    },
+                );
+                if s.color_filter.kind == ColorFilterKind::Warm {
+                    a.leg_refused("warm color filter",
+                        "Windows color filtering has no warm/blue-light type; Night Light is a Display setting");
+                }
+            }
+            a.leg_refused(
+                "taskbar position and auto-hide",
+                "stored in the binary StuckRects3 value; not rewriting an undocumented binary blob",
+            );
+            a.leg_refused("lock-screen clock/notifications",
+                "Windows lock-screen content has no documented stock command; Crabby lock screen applies its own");
+        }
+        OsKind::MacOs => {
+            a.defaults_bool(
+                runner,
+                "reduce transparency",
+                "com.apple.universalaccess",
+                "reduceTransparency",
+                !fx.transparency,
+            );
+            a.defaults_bool(
+                runner,
+                "reduce motion",
+                "com.apple.universalaccess",
+                "reduceMotion",
+                fx.reduce_motion || !fx.animations,
+            );
+            a.defaults_bool(
+                runner,
+                "dock auto-hide",
+                "com.apple.dock",
+                "autohide",
+                s.taskbar.auto_hide,
+            );
+            a.defaults(
+                runner,
+                "dock position",
+                "com.apple.dock",
+                "orientation",
+                "-string",
+                match s.taskbar.position {
+                    TaskbarPosition::Bottom => "bottom",
+                    TaskbarPosition::Left => "left",
+                    TaskbarPosition::Right => "right",
+                    TaskbarPosition::Top => "bottom",
+                },
+            );
+            if s.taskbar.position == TaskbarPosition::Top {
+                a.leg_refused(
+                    "dock at top",
+                    "macOS Dock cannot sit at the top; bottom applied instead",
+                );
+            }
+            a.defaults_bool(
+                runner,
+                "recent apps in Dock",
+                "com.apple.dock",
+                "show-recents",
+                s.start.show_recent_apps,
+            );
+            a.leg_refused(
+                "color filter",
+                "macOS color filters have no stock defaults writer; Crabby compositor applies it",
+            );
+            a.leg_refused(
+                "lock-screen clock/notifications",
+                "no stock macOS command; Crabby lock screen applies its own",
+            );
+        }
+        OsKind::Other => {
+            a.leg_refused(
+                "personalization extras",
+                "no host personalization backend known for this OS",
+            );
+        }
+    }
+    if os != OsKind::Other {
+        a.leg_refused("opacity and blur percentages",
+            "host transparency is a boolean everywhere; exact chrome opacity/blur is Crabby-shell rendering");
+        a.leg_refused(
+            "start layout/icon and taskbar thickness/pins",
+            "Crabby-shell surfaces with no host equivalent",
+        );
+        if !s.app_overrides.is_empty() {
+            a.leg_refused(
+                "per-app theme overrides",
+                "no host per-app theme setting; Crabby shell applies overrides to its own windows",
+            );
+        }
+    }
+    a.finish("Personalization extras")
+}
+
+#[cfg(test)]
+mod host_round2_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, HostStatus, MockRunner};
+
+    #[test]
+    fn linux_extras_gsettings_and_windows_registry() {
+        let s = PersonalizationSettings::default();
+        let probe = apply_personalization_extras_host_with(&MockRunner::new(), OsKind::Linux, &s);
+        let mut mock = MockRunner::new();
+        for argv in &probe.attempted {
+            if argv.len() == 5 && argv[1] == "set" {
+                mock = mock
+                    .on(
+                        &[&argv[0], &argv[1], &argv[2], &argv[3], &argv[4]],
+                        CommandOutput::ok(""),
+                    )
+                    .on(
+                        &["gsettings", "get", &argv[2], &argv[3]],
+                        CommandOutput::ok(format!("{}\n", argv[4])),
+                    );
+            }
+        }
+        let out = apply_personalization_extras_host_with(&mock, OsKind::Linux, &s);
+        assert!(out.applied_legs >= 6, "{}", out.message);
+        assert!(out.message.contains("taskbar position"), "{}", out.message);
+
+        let mut s = PersonalizationSettings::default();
+        s.color_filter.kind = ColorFilterKind::Deuteranopia;
+        let out = apply_personalization_extras_host_with(&MockRunner::new(), OsKind::Windows, &s);
+        assert!(out.attempted.iter().all(|a| a[0] == "reg"));
+        assert!(out
+            .attempted
+            .iter()
+            .any(|a| a.contains(&"FilterType".to_string())));
+        assert!(out.message.contains("StuckRects3"), "{}", out.message);
+    }
+
+    #[test]
+    fn mac_and_other_extras_honesty() {
+        let mut s = PersonalizationSettings::default();
+        s.taskbar.position = TaskbarPosition::Top;
+        let out = apply_personalization_extras_host_with(&MockRunner::new(), OsKind::MacOs, &s);
+        assert!(out.attempted.iter().all(|a| a[0] == "defaults"));
+        assert!(out.message.contains("dock at top"), "{}", out.message);
+        let out = apply_personalization_extras_host_with(&MockRunner::new(), OsKind::Other, &s);
+        assert_eq!(out.status, HostStatus::Refused);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
