@@ -28,8 +28,9 @@ gaming import <settings.txt> [--program <exe>] |
   vm control <registry.txt> <name> status|pause|resume|
   powerdown|quit|snapshot-save|snapshot-load|snapshot-delete
   [tag] [--execute] |
-  vm guest <registry.txt> <name> plan|status|serve
-  [--execute] [guest-agent serve flags...] |
+  vm guest <registry.txt> <name> plan |
+  status [--status-file PATH] |
+  serve [--execute] [guest-agent serve flags...] |
   learn show|consent|record-failure|record-success|recommend|
   forget|exclude|include|prune <store>`.
 `run`/`vm-run`/`open` are dry-run by default; only `--execute`
@@ -901,8 +902,9 @@ refuse to launch, and `assoc decide` stays decision-only.
   replace it (plan-time validation only warns), matching the
   swtpm/guest-agent existing-socket refusal.
   The guest-agent channel has the same managed bridge:
-  `vm guest <registry.txt> <name> plan|status|serve
-  [--execute] [guest-agent serve flags...]` resolves the
+  `vm guest <registry.txt> <name> plan |
+  status [--status-file PATH] |
+  serve [--execute] [guest-agent serve flags...]` resolves the
   registered spec's `guest-agent-socket` (a spec registered
   without one is refused with the re-register remedy, since
   its plan has no guest-agent virtio-serial port for QEMU
@@ -914,11 +916,14 @@ refuse to launch, and `assoc decide` stays decision-only.
   this bridge — plus the start-order note (QEMU dials as
   client, chardev `server=off`, so the host serve binds
   before or while the VM runs; `--max-sessions N` survives
-  guest reboots). `status` probes the socket path without
-  connecting (a connect would consume a guest session):
-  absent reports the remedy, a bound socket reports
-  present with the stale-socket caveat, a regular file or
-  symlink is refused with the victim intact. `serve`
+  guest reboots) and the managed status consumer
+  (`status --status-file PATH`, below). `status` probes
+  the socket path without connecting (a connect would
+  consume a guest session): absent reports the remedy, a
+  bound socket reports present with the stale-socket
+  caveat, a regular file or symlink is refused with the
+  victim intact; without `--status-file` that verdict is
+  the whole report, unchanged. `serve`
   dry-runs by default and on `--execute` runs the identical
   session machinery as raw serve (same strict flag parser,
   file inbox/send-file/window-control included) under the
@@ -946,6 +951,30 @@ refuse to launch, and `assoc decide` stays decision-only.
   (listening-to-ended across a real client session,
   symlink/bind/corrupt refusals); no live QEMU guest or
   shell consumer verified yet.
+  The managed route consumes that seam:
+  `vm guest <registry.txt> <name> status
+  --status-file PATH` composes the no-connect socket probe
+  above with strict parsing of the snapshot
+  (`read_serve_status`). Arguments are validated strictly
+  (exit 2) before the registry is read: `--status-file
+  PATH` at most once, and an unknown flag, a repeat, or a
+  missing value is refused. With the flag, the socket
+  verdict prints first, then the snapshot's state and
+  stopped tokens and its session/message/window-control
+  counts, with the last-reported, not-proof-of-life note.
+  A corrupt or missing seam is refused (exit 1) with the
+  socket verdict still printed. Pairs that disagree are
+  flagged rather than reconciled: a `listening`/`serving`
+  snapshot with an absent socket is inconsistent/stale,
+  and an `ended`/`failed` snapshot with a present socket
+  may be looking at a stale socket. Exit 0 requires all
+  three: the socket present, the seam parsing strictly,
+  and the state `listening` or `serving`; anything else
+  exits 1. Even then the snapshot is last-reported state,
+  not proof of life — the socket probe does not connect,
+  so neither half proves a guest is attached. Evidence is
+  fixture/socket CLI tests; a live QEMU guest and a
+  shell/UI consumer are still owed.
 - Failure learning is counts, not a model, and only as good as
   the recorded history. Signatures are stored locally only, in a
   caller-supplied store file; nothing records until consent is

@@ -1821,6 +1821,27 @@ app, the testing still owed before the app can be called done.
       unwritable-seam/bind-failure/corrupt refusals;
       fixture/socket CLI evidence. Shell/UI consumer and
       live guest item below still owed
+- [x] Managed `vm guest status` seam consumer
+      (`vm guest <registry> <name> status
+      --status-file PATH`, 2026-12-18, glint): composes
+      the no-connect socket probe with strict
+      `read_serve_status` parsing of the counts-only
+      snapshot (strict rc2 args before the registry read:
+      `--status-file PATH` once only, unknown/repeat/
+      missing value refused; no flag = unchanged report;
+      `plan` advertises the flag); socket verdict first,
+      then state/stopped + session/message/window-control
+      counts with the last-reported-not-proof-of-life
+      note, corrupt/missing seam refused rc1 with the
+      socket verdict still printed, inconsistent pairs
+      flagged (`listening`/`serving` + absent socket =
+      inconsistent/stale; `ended`/`failed` + present
+      socket = possibly stale socket), exit 0 only for
+      socket present + seam parses + `listening`/`serving`
+      (else 1); fixture/socket CLI evidence. Shell/UI
+      consumer and the live guest item below still owed —
+      the snapshot stays last-reported state, not proof
+      of life
 - [ ] Live guest verification: agent inside a real QEMU guest
       over the virtio-serial chardev (windows/clipboard seams
       fed by a real enumerator/bridge), reconnect across VM
