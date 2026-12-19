@@ -25,6 +25,11 @@
 #    (write/check/absent) is fixture-tested against a temp home
 #    and the QEMU persistence harness builds+verifies its
 #    labelled ext4 fixture image in --dry-run (no ISO boot here)
+#  - power-loss harness fixtures: the five scenario journals
+#    dry-run, strict args/env, overwrite/symlink refusal and
+#    fixture-classify plumbing against a stub installer
+#    (classifier contract only; no QEMU boot here, the green
+#    power-loss run stays owed)
 #  - prose drift: check-doc-drift.py proves the current-state
 #    docs match the catalog count, installer test count, hook,
 #    probe/harness markers, workflow and package list, and its
@@ -1501,6 +1506,188 @@ fi
   || err "LUKS dry-run overwrote plan symlink target"
 rm -rf "$INSTALL_TMP"
 echo "install harness: plan fixtures ok, dry-run disk ok, missing ISO refused; LUKS dry-run plan ok"
+
+# --- QEMU power-loss harness fixtures (gate 3 groundwork) ---
+# Scenario journal fixtures + manifest in --dry-run, strict
+# args/env, overwrite/symlink refusal, and --fixture-classify
+# plumbing. None of this boots QEMU or cuts power: execute_real,
+# guest journal writing and a green power-loss run stay owed
+# (docs/DISTRO_HELPER.md, TESTING_BACKLOG).
+if [ -f "$DISTRO/qemu-powerloss-test.sh" ]; then
+  PL_TMP=$(mktemp -d)
+  for scenario in resume manual-destructive not-started completed corrupt; do
+    set +e
+    env -u CRABBY_INSTALLER_BIN -u CRABBY_POWERLOSS_HARNESS_ACK \
+        QEMU_TIMEOUT_SECS=420 QEMU_MEMORY_MB=2048 KEEP_WORK=0 \
+      sh "$DISTRO/qemu-powerloss-test.sh" --dry-run \
+        "$PL_TMP/$scenario" "$scenario" \
+        > "$PL_TMP/$scenario.log" 2>&1
+    rc=$?
+    set -e
+    [ "$rc" = "0" ] \
+      || err "powerloss dry-run $scenario rc=$rc: $(cat "$PL_TMP/$scenario.log")"
+    [ -f "$PL_TMP/$scenario/install-journal.txt" ] \
+      && [ ! -L "$PL_TMP/$scenario/install-journal.txt" ] \
+      || err "powerloss dry-run $scenario wrote no journal fixture"
+    [ -f "$PL_TMP/$scenario/powerloss-manifest.txt" ] \
+      && [ ! -L "$PL_TMP/$scenario/powerloss-manifest.txt" ] \
+      || err "powerloss dry-run $scenario wrote no manifest"
+    grep -q 'DRY-RUN OK' "$PL_TMP/$scenario.log" \
+      || err "powerloss dry-run $scenario did not report DRY-RUN OK"
+    grep -q "$scenario" "$PL_TMP/$scenario.log" \
+      || err "powerloss dry-run $scenario output does not name the scenario"
+    grep -qx "scenario=$scenario" \
+        "$PL_TMP/$scenario/powerloss-manifest.txt" 2>/dev/null \
+      || err "powerloss manifest does not record scenario=$scenario"
+    grep -q 'execute_real=owed' \
+        "$PL_TMP/$scenario/powerloss-manifest.txt" 2>/dev/null \
+      || err "powerloss manifest $scenario does not state execute_real owed"
+  done
+  # Strict scenario/args/env: a typo must refuse rc2 before
+  # any fixture is written, never run a default scenario.
+  set +e
+  sh "$DISTRO/qemu-powerloss-test.sh" --dry-run \
+      "$PL_TMP/unknown" bogus >/dev/null 2>&1
+  [ "$?" = "2" ] || err "powerloss dry-run accepted an unknown scenario"
+  sh "$DISTRO/qemu-powerloss-test.sh" --dry-run \
+      "$PL_TMP/extra" resume extra >/dev/null 2>&1
+  [ "$?" = "2" ] || err "powerloss dry-run accepted extra arguments"
+  sh "$DISTRO/qemu-powerloss-test.sh" --fixture-classify \
+      "$PL_TMP/fx-extra" extra >/dev/null 2>&1
+  [ "$?" = "2" ] || err "powerloss fixture-classify accepted extra arguments"
+  QEMU_TIMEOUT_SECS=abc sh "$DISTRO/qemu-powerloss-test.sh" \
+      --dry-run "$PL_TMP/bad-timeout" resume >/dev/null 2>&1
+  [ "$?" = "2" ] || err "powerloss harness accepted QEMU_TIMEOUT_SECS=abc"
+  QEMU_MEMORY_MB=abc sh "$DISTRO/qemu-powerloss-test.sh" \
+      --dry-run "$PL_TMP/bad-memory" resume >/dev/null 2>&1
+  [ "$?" = "2" ] || err "powerloss harness accepted QEMU_MEMORY_MB=abc"
+  KEEP_WORK=yes sh "$DISTRO/qemu-powerloss-test.sh" \
+      --dry-run "$PL_TMP/bad-keep" resume >/dev/null 2>&1
+  [ "$?" = "2" ] || err "powerloss harness accepted KEEP_WORK=yes"
+  set -e
+  # Re-running into the same dir must refuse rather than
+  # overwrite the journal fixture (recovery evidence is never
+  # silently replaced); the first journal stays byte-identical.
+  if [ -f "$PL_TMP/resume/install-journal.txt" ]; then
+    PL_JOURNAL_BEFORE=$(cat "$PL_TMP/resume/install-journal.txt")
+    set +e
+    sh "$DISTRO/qemu-powerloss-test.sh" --dry-run \
+        "$PL_TMP/resume" resume >/dev/null 2>&1
+    rc=$?
+    set -e
+    [ "$rc" != "0" ] \
+      || err "powerloss dry-run overwrote an existing journal fixture"
+    [ "$(cat "$PL_TMP/resume/install-journal.txt")" = "$PL_JOURNAL_BEFORE" ] \
+      || err "powerloss dry-run re-run clobbered the journal fixture"
+  fi
+  # A symlinked work dir must refuse with the target untouched:
+  # fixtures land where the spelled path says, never through
+  # a link planted in a work dir.
+  mkdir "$PL_TMP/link-target"
+  printf 'keep\n' > "$PL_TMP/link-target/keep.txt"
+  ln -s "$PL_TMP/link-target" "$PL_TMP/link-work"
+  set +e
+  sh "$DISTRO/qemu-powerloss-test.sh" --dry-run \
+      "$PL_TMP/link-work" resume >/dev/null 2>&1
+  rc=$?
+  set -e
+  [ "$rc" != "0" ] \
+    || err "powerloss dry-run accepted a symlinked work dir"
+  [ "$(cat "$PL_TMP/link-target/keep.txt")" = "keep" ] \
+    || err "powerloss dry-run wrote through symlinked work dir"
+  [ ! -e "$PL_TMP/link-target/install-journal.txt" ] \
+    && [ ! -e "$PL_TMP/link-target/powerloss-manifest.txt" ] \
+    || err "powerloss dry-run left fixtures in the symlink target"
+  # Fixture-classify without a real installer binary refuses
+  # rc2, never a fake green; a missing or symlinked binary
+  # refuses the same way.
+  set +e
+  env -u CRABBY_INSTALLER_BIN \
+    sh "$DISTRO/qemu-powerloss-test.sh" --fixture-classify \
+      "$PL_TMP/fx-unset" >/dev/null 2>&1
+  [ "$?" = "2" ] \
+    || err "powerloss fixture-classify without CRABBY_INSTALLER_BIN not rc2"
+  CRABBY_INSTALLER_BIN=/nonexistent \
+    sh "$DISTRO/qemu-powerloss-test.sh" --fixture-classify \
+      "$PL_TMP/fx-missing" >/dev/null 2>&1
+  [ "$?" = "2" ] \
+    || err "powerloss fixture-classify with missing installer not rc2"
+  set -e
+  # Stub installer: canned verdict lines keyed by the scenario
+  # dir name in the journal path, rc1 with no verdict line for
+  # corrupt (the --journal-status load-refusal shape). This
+  # proves the harness plumbing against the classifier
+  # contract only -- it is NOT the real classifier, and a green
+  # here says nothing about classify() itself; that proof is
+  # the same mode run with the real crabby-installer binary.
+  cat > "$PL_TMP/fake-crabby-installer" <<'EOF'
+#!/bin/sh
+[ "${1:-}" = "--journal-status" ] && [ "$#" = 2 ] || exit 2
+case "$2" in
+  */manual-destructive/*)
+    echo 'verdict: manual intervention required: destructive-job-interrupted: job partition was Started when the install stopped; the disk may be half-rewritten' ;;
+  */not-started/*)
+    echo 'verdict: not started: nothing destructive happened; the install may start from the beginning' ;;
+  */completed/*)
+    echo 'verdict: completed: the install already finished' ;;
+  */corrupt/*)
+    echo "crabby-installer: cannot read install journal $2: corrupt fixture" >&2
+    exit 1 ;;
+  */resume/*)
+    echo 'verdict: resume: continue the install from job 1' ;;
+  *)
+    echo "fake installer: unknown scenario journal path: $2" >&2
+    exit 1 ;;
+esac
+EOF
+  chmod +x "$PL_TMP/fake-crabby-installer"
+  ln -s "$PL_TMP/fake-crabby-installer" "$PL_TMP/linked-installer"
+  set +e
+  CRABBY_INSTALLER_BIN="$PL_TMP/linked-installer" \
+    sh "$DISTRO/qemu-powerloss-test.sh" --fixture-classify \
+      "$PL_TMP/fx-linked" >/dev/null 2>&1
+  [ "$?" = "2" ] \
+    || err "powerloss fixture-classify accepted a symlinked installer"
+  set -e
+  if CRABBY_INSTALLER_BIN="$PL_TMP/fake-crabby-installer" \
+      sh "$DISTRO/qemu-powerloss-test.sh" --fixture-classify \
+        "$PL_TMP/fx" > "$PL_TMP/fx.log" 2>&1; then
+    grep -q 'FIXTURE-CLASSIFY OK' "$PL_TMP/fx.log" \
+      || err "powerloss fixture-classify did not report FIXTURE-CLASSIFY OK"
+  else
+    err "powerloss fixture-classify (stub installer) failed: $(cat "$PL_TMP/fx.log")"
+  fi
+  # Real mode: a missing ISO refuses rc1; a present dummy ISO
+  # without the ack refuses before any boot -- rc1 where
+  # qemu/xorriso are absent, rc2 (execute_real owed) where
+  # they are present. Either way it must not pass, and the
+  # output must say why. No qemu boot is attempted here.
+  set +e
+  env -u CRABBY_POWERLOSS_HARNESS_ACK \
+    sh "$DISTRO/qemu-powerloss-test.sh" "$PL_TMP/no.iso" \
+      > "$PL_TMP/real-missing.log" 2>&1
+  rc=$?
+  set -e
+  [ "$rc" = "1" ] \
+    || err "powerloss real mode missing ISO rc=$rc, want 1"
+  printf 'not an iso\n' > "$PL_TMP/dummy.iso"
+  set +e
+  env -u CRABBY_POWERLOSS_HARNESS_ACK \
+    sh "$DISTRO/qemu-powerloss-test.sh" "$PL_TMP/dummy.iso" \
+      "$PL_TMP/real-log" resume > "$PL_TMP/real-noack.log" 2>&1
+  rc=$?
+  set -e
+  case "$rc" in
+    1|2) ;;
+    *) err "powerloss real mode without ack rc=$rc, want 1 (tools absent) or 2 (owed)" ;;
+  esac
+  grep -qi 'owed\|not installed' "$PL_TMP/real-noack.log" \
+    || err "powerloss real mode refusal does not mention owed/not installed: $(cat "$PL_TMP/real-noack.log")"
+  rm -rf "$PL_TMP"
+  echo "powerloss harness: five scenario dry-runs ok, strict args/env + overwrite/symlink refused, fixture-classify plumbing ok (stub installer), real mode refuses without ack; green power-loss run owed"
+else
+  echo "powerloss harness: qemu-powerloss-test.sh not in this tree yet (fixtures skipped; harness + green power-loss run owed)"
+fi
 # --- guest install probe (fixture installed root, no poweroff) ---
 # Fail-closed: only a non-live boot whose root UUID matches
 # fstab, with the harness token marker and suite binaries,

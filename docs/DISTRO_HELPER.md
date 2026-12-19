@@ -510,6 +510,72 @@ classifying as manual intervention on QEMU (gate 3) and
 real hardware (gate 5) — is owed, and until then no
 interrupted install should be resumed on this evidence.
 
+### Power-loss harness (gate 3 groundwork)
+
+`packaging/distro/qemu-powerloss-test.sh` is the harness
+shape for the owed gate-3 proof: boot the ISO with a blank
+virtual disk, let the installer execute and journal as it
+goes, cut power mid-install (SIGKILL to the whole QEMU
+process group, no guest shutdown, journal left exactly as
+last synced), then reboot and require the recovery surface
+to classify the journal the power loss left behind. The
+scenario matrix is the journal state at the moment of the
+cut, and the expected `--journal-status` verdict for each:
+
+| Scenario | Journal state | Expected verdict |
+| --- | --- | --- |
+| `resume` | `partition` done, `mount` started | `verdict: resume: continue the install from job …` |
+| `manual-destructive` | `partition` started | `verdict: manual intervention required: destructive-job-interrupted: …` |
+| `not-started` | phase `Validated`, nothing dispatched | `verdict: not started: …` |
+| `completed` | phase `Completed`, every job done | `verdict: completed: …` |
+| `corrupt` | truncated/garbage journal | load refuses, exit 1, no verdict line |
+
+A swapped disk is deliberately not a harness scenario:
+identity refusal stays with the recovery re-probe above
+(`IdentityMismatch` when the re-probed serial or presented
+digest differs from the sealed one), and
+`--journal-status` does not re-probe, so no fixture here
+can stand in for it.
+
+Three modes, in the install harness's shape. `--dry-run
+[work-dir] [scenario]` (default `resume`) writes the
+scenario journal fixture and a manifest recording the
+expected verdict, exit code and recovery marker, and
+prints the install boot, power-loss kill and recovery
+boot steps that would run, ending in `DRY-RUN OK`; it
+refuses to overwrite an existing journal and refuses a
+symlinked work dir. `--fixture-classify [work-dir]`
+writes all five scenario journals and asserts the
+`--journal-status` verdicts and exit codes against them,
+ending in `FIXTURE-CLASSIFY OK`; it requires
+`CRABBY_INSTALLER_BIN` to name an executable regular file
+(symlinks refused) and exits 2 without one, never a fake
+green. The distro validator runs that mode against a stub
+installer, which proves the harness plumbing against the
+classifier contract only; proving the classifier itself
+takes the same mode with the real `crabby-installer`
+binary. Real mode, `<iso> [log-dir] [scenario]`, refuses
+with exit 1 on a missing ISO or missing qemu/xorriso, and
+without `CRABBY_POWERLOSS_HARNESS_ACK=execute-real-owed`
+exits 2: `execute_real` and guest journal writing do not
+exist yet, so the run could only time out, and a timeout
+is not evidence. With the ack it boots, cuts power and
+asserts the recovery marker, expected red until the guest
+work lands. Strict args and env (`QEMU_TIMEOUT_SECS`,
+`QEMU_MEMORY_MB`, `KEEP_WORK`) refuse with exit 2, as in
+the install harness.
+
+Honest limits: nothing here has cut power to anything.
+`execute_real`, the guest writing the journal during a
+real install, the recovery boot surface and its markers,
+and a green QEMU power-loss run are all still owed, and
+the harness does not settle journal placement or
+persistence across a reboot (the live-session tmpfs
+caveat above). Dry-run and fixture-classify prove
+fixture/plumbing and the classifier contract only; until
+the green run exists, no interrupted install should be
+resumed on this evidence.
+
 ## Security review (2026-12-18, glint)
 
 Internal review of the validation core (`helper.rs`), sandbox
