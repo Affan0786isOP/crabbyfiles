@@ -7,6 +7,78 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Shell gaming/accessibility/multitasking/input surfaces (2026-12-19)
+- **Gaming & captures is a shared surface**: the 4,017-line
+  `settings_gaming` model had no shared entry point (verified:
+  only lib/registry rows and the compat crate's own parser
+  referenced it). `GamingSurface` drives game mode, game bar
+  and overlay toggles with shortcuts, captures (background
+  recording, max length, audio source, HDR capture plan,
+  replay buffer estimate), GPU preference with a Display
+  surface link, per-game profiles with launch-plan previews,
+  controller settings, FPS limiter, compat profiles, honest
+  anti-cheat notes and an unmeasured (never fabricated)
+  network-latency row, over the guarded backend state file
+  (canonicalized, atomic 0600, corrupt state refuses, bounds
+  refuse, never clamp). Settings "gaming-captures" card, CLI
+  `surfaces gaming ...`, agent `shell.gaming_state`
+  (sensitive) / `gaming_apply` (host-confirmation-only,
+  tighten-only: an agent cannot enable overlay/game-bar/
+  capture/recording or lengthen recording; no launch or
+  recording verb exists; recordings are never retained by
+  settings).
+- **Accessibility & vision is a shared surface**: the
+  2,434-line `settings_accessibility` model was model-only
+  (the ui/app a11y types are separate models).
+  `AccessibilitySurface` drives vision (text size with a
+  Display density link, magnifier zoom/increment/mode/follow,
+  colour filters including protanopia/deuteranopia/
+  tritanopia/achromatopsia with intensity, high-contrast
+  themes, cursor size/colour, text-cursor indicator),
+  hearing (mono audio with a Sound link, captions style with
+  contrast-checked preview, visual alerts/flash), interaction
+  (sticky/filter/toggle keys, on-screen keyboard, eye-control
+  and voice-access plans) and narrator settings (voice/rate/
+  pitch/verbosity) with honest backend notes, behind the
+  Settings "accessibility-vision" card, CLI
+  `surfaces accessibility ...`, and agent
+  `shell.accessibility_state` (sensitive) /
+  `accessibility_apply` (tighten-only: an agent cannot
+  disable or weaken accessibility features, enable flash
+  alerts or destructive voice commands).
+- **Multitasking & windows is a shared surface**: the
+  4,273-line `settings_multitasking` model was reached only
+  by the switcher's Alt-Tab prefs read. `MultitaskingSurface`
+  drives snap windows/layouts with snap assist and computed
+  snap-plan rects, Alt-Tab scope/order plus open-windows-vs-
+  tabs counts, virtual desktop count/names/rename with a
+  Personalization background link, tiling, shake and
+  title-bar minimise behaviours, timeline/activity and
+  cross-device resume prefs, and a Focus surface link,
+  behind the Settings "multitasking-windows" card, CLI
+  `surfaces multitasking ...`, and agent
+  `shell.multitasking_state` (sensitive) /
+  `multitasking_apply` (tighten-only: timeline/resume cannot
+  be enabled by an agent; no window-move or desktop-switch
+  verb exists).
+- **Input & devices is a shared surface**: the 2,716-line
+  `settings_input` model had host-executor helpers nothing
+  drove. `InputSurface` drives keyboard (repeat delay/rate,
+  cursor blink, shortcut remap with conflict detection,
+  touch keyboard), mouse (primary button, pointer
+  speed/precision, scroll lines/page, inactive-window
+  scroll), touchpad (taps, 3/4-finger gestures, sensitivity,
+  palm rejection), pen (handedness, button shortcuts,
+  pressure-curve preview) and touch (feedback, gestures),
+  bounds refusing, behind the Settings "input-devices" card,
+  CLI `surfaces input ...`, and agent `shell.input_state`
+  (sensitive) / `input_apply` (tighten-only: an agent cannot
+  enable devices or remap shortcuts; no credential, unlock
+  or remote-secret verb exists). Catalog pin 767 to 775.
+  No live enforcement is claimed: compositor, libinput,
+  magnifier/filter/narrator, capture and controller host
+  legs are owed (see docs/TESTING_BACKLOG.md).
+
 ### Shell personalization/network/time-language/privacy surfaces (2026-12-19)
 - **Personalization & theme is a shared surface**: the
   6,649-line `settings_personalization` model had no shared

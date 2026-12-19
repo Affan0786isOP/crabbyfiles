@@ -721,6 +721,36 @@ pub fn sync_consumers(
             );
             Ok(())
         }
+        // Shell-next20 surfaces: state only here; the surface
+        // outcome says which host backend leg is still owed.
+        "gaming" => {
+            report.notes.push(
+                "gaming prefs stored; game-mode/overlay/capture/controller host legs not driven from here, nothing is launched or recorded"
+                    .into(),
+            );
+            Ok(())
+        }
+        "accessibility" => {
+            report.notes.push(
+                "accessibility prefs stored; magnifier/filter/narrator/caption host legs not driven from here, nothing is magnified, filtered or spoken"
+                    .into(),
+            );
+            Ok(())
+        }
+        "multitasking" => {
+            report.notes.push(
+                "multitasking prefs stored; compositor snap/tiling/desktop host leg not driven from here, no window is moved"
+                    .into(),
+            );
+            Ok(())
+        }
+        "input" => {
+            report.notes.push(
+                "input prefs stored; libinput/compositor input host leg not driven from here, no device is reconfigured"
+                    .into(),
+            );
+            Ok(())
+        }
         _ => Ok(()),
     }
 }

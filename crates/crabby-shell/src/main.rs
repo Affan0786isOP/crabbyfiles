@@ -206,18 +206,20 @@ use crabby_shell::settings_bundle::{self, AppletActivation, Chrome, Lang};
 use crabby_shell::settings_profiles::{self, ProfileStore};
 use crabby_shell::settings_registry;
 use crabby_shell::shell_surfaces::{
-    desktop_grid, desktop_metas as shared_desktop_metas, AccountsAction, AccountsSurface,
-    AppsAction, AppsSurface, DesktopAction, DesktopSurface, DevicesAction, DevicesSurface,
-    DigestAction, DisplayAction, DisplaySurface, FamilyAction, FamilySurface, FocusAction,
-    FocusSurface, IdleAction2, IdleSurface, LayoutAction, LayoutSurface, LockSurface,
-    NetworkAction, NetworkSurface, NotificationAction2, NotificationSurface, PersonalizationAction,
-    PersonalizationSurface, PlanRequest, PlansSurface, PolicyAction, PolicyAuditAction,
-    PolicyAuditSurface, PolicySurface, PowerAction, PowerSurface, PrivacyAction, PrivacySurface,
-    ProgressAction, ProgressSurface, QuickAction, QuickSurface, SearchAction, SearchSurface,
-    SessionAction, SessionSurface, SoundAction, SoundSurface, StartAction, StartSurface,
-    StatusInputs, SwitcherAction, SwitcherSurface, TaskbarPinAction, TaskbarSurface,
-    TimeLanguageAction, TimeLanguageSurface, ToastVerdict, TraySurface, TraySurfaceAction,
-    UpdateAction, UpdateSurface, WindowAction, WindowSurface, DESKTOP_SUITE_ICONS,
+    desktop_grid, desktop_metas as shared_desktop_metas, AccessibilityAction, AccessibilitySurface,
+    AccountsAction, AccountsSurface, AppsAction, AppsSurface, DesktopAction, DesktopSurface,
+    DevicesAction, DevicesSurface, DigestAction, DisplayAction, DisplaySurface, FamilyAction,
+    FamilySurface, FocusAction, FocusSurface, GamingAction, GamingSurface, IdleAction2,
+    IdleSurface, InputAction, InputSurface, LayoutAction, LayoutSurface, LockSurface,
+    MultitaskingAction, MultitaskingSurface, NetworkAction, NetworkSurface, NotificationAction2,
+    NotificationSurface, PersonalizationAction, PersonalizationSurface, PlanRequest, PlansSurface,
+    PolicyAction, PolicyAuditAction, PolicyAuditSurface, PolicySurface, PowerAction, PowerSurface,
+    PrivacyAction, PrivacySurface, ProgressAction, ProgressSurface, QuickAction, QuickSurface,
+    SearchAction, SearchSurface, SessionAction, SessionSurface, SoundAction, SoundSurface,
+    StartAction, StartSurface, StatusInputs, SwitcherAction, SwitcherSurface, TaskbarPinAction,
+    TaskbarSurface, TimeLanguageAction, TimeLanguageSurface, ToastVerdict, TraySurface,
+    TraySurfaceAction, UpdateAction, UpdateSurface, WindowAction, WindowSurface,
+    DESKTOP_SUITE_ICONS,
 };
 use crabby_shell::start_menu_model::{GridCell, RecentKind, StartLayout};
 use crabby_shell::switcher::{
@@ -609,6 +611,18 @@ struct Shell {
     network_lines: Vec<String>,
     time_language_lines: Vec<String>,
     privacy_lines: Vec<String>,
+    /// Gaming / accessibility / multitasking / input shared
+    /// surfaces (shell-next20; Settings search "gaming-captures"
+    /// / "accessibility-vision" / "multitasking-windows" /
+    /// "input-devices").
+    gaming: GamingSurface,
+    accessibility: AccessibilitySurface,
+    multitasking: MultitaskingSurface,
+    input_surface: InputSurface,
+    gaming_lines: Vec<String>,
+    accessibility_lines: Vec<String>,
+    multitasking_lines: Vec<String>,
+    input_lines: Vec<String>,
     /// Selected layout row in the Settings layouts card.
     layout_sel: usize,
     /// Layout rename text entry: (old name, draft).
@@ -876,6 +890,14 @@ impl Shell {
             network_lines: Vec::new(),
             time_language_lines: Vec::new(),
             privacy_lines: Vec::new(),
+            gaming: GamingSurface::load(),
+            accessibility: AccessibilitySurface::load(),
+            multitasking: MultitaskingSurface::load(),
+            input_surface: InputSurface::load(),
+            gaming_lines: Vec::new(),
+            accessibility_lines: Vec::new(),
+            multitasking_lines: Vec::new(),
+            input_lines: Vec::new(),
             layout_sel: 0,
             layout_rename: None,
             last_surface_poll: Instant::now(),
@@ -2595,6 +2617,14 @@ impl Shell {
         self.time_language_lines = self.time_language.state_rows_at(unix_now());
         self.privacy_surface.reload();
         self.privacy_lines = self.privacy_surface.state_rows_at(unix_now());
+        self.gaming.reload();
+        self.gaming_lines = self.gaming.state_rows();
+        self.accessibility.reload();
+        self.accessibility_lines = self.accessibility.state_rows();
+        self.multitasking.reload();
+        self.multitasking_lines = self.multitasking.state_rows();
+        self.input_surface.reload();
+        self.input_lines = self.input_surface.state_rows();
     }
     /// Poll the cross-process seams on the existing tick:
     /// progress reports, snooze wake-ups, tray attention badge.
@@ -10280,6 +10310,46 @@ fn shell_settings_rows(shell: &Shell) -> Vec<settings::Row> {
             ),
         ),
         (
+            "shell.gaming-captures.open",
+            shell.locale.t("gaming_captures").to_string(),
+            format!(
+                "Gaming: game mode {}, captures {}, {} game profile(s); search gaming-captures for game bar, overlay, captures and controller",
+                shell.gaming.state.settings.game_mode.enabled,
+                shell.gaming.state.settings.captures.enabled,
+                shell.gaming.state.settings.games.len()
+            ),
+        ),
+        (
+            "shell.accessibility-vision.open",
+            shell.locale.t("accessibility_vision").to_string(),
+            format!(
+                "Accessibility: text {}%, magnifier {}, narrator {}; search accessibility-vision for contrast, captions, sticky keys and voice access",
+                shell.accessibility.state.settings.vision.text_scale_pct,
+                shell.accessibility.state.settings.vision.magnifier.enabled,
+                shell.accessibility.state.settings.vision.narrator.enabled
+            ),
+        ),
+        (
+            "shell.multitasking-windows.open",
+            shell.locale.t("multitasking_windows").to_string(),
+            format!(
+                "Multitasking: snap {}, {} desktop(s), Alt-Tab {}; search multitasking-windows for snap layouts, desktops and timeline",
+                shell.multitasking.state.settings.snap.enabled,
+                shell.multitasking.state.settings.workspaces.count,
+                shell.multitasking.state.settings.alt_tab.scope.as_str()
+            ),
+        ),
+        (
+            "shell.input-devices.open",
+            shell.locale.t("input_devices").to_string(),
+            format!(
+                "Input: pointer {}%, layout {}, {} shortcut(s); search input-devices for mouse, touchpad, pen and touch",
+                shell.input_surface.state.settings.pointer.speed_pct,
+                shell.input_surface.state.settings.keyboard.layout,
+                shell.input_surface.state.settings.keyboard.shortcuts.len()
+            ),
+        ),
+        (
             "shell.privacy-security.open",
             shell.locale.t("privacy_security").to_string(),
             format!(
@@ -10957,6 +11027,14 @@ fn surface_card_term(shell: &Shell) -> Option<&'static str> {
         "network-internet" | "network and internet" | "known networks" => Some("network-internet"),
         "time-language" | "time and language" | "additional clocks" => Some("time-language"),
         "privacy-security" | "privacy and security" | "app permissions" => Some("privacy-security"),
+        "gaming-captures" | "gaming" | "game mode" | "game bar" => Some("gaming-captures"),
+        "accessibility-vision" | "accessibility" | "magnifier" | "narrator" => {
+            Some("accessibility-vision")
+        }
+        "multitasking-windows" | "multitasking" | "snap windows" | "virtual desktops" => {
+            Some("multitasking-windows")
+        }
+        "input-devices" | "input" | "touchpad" | "pen settings" => Some("input-devices"),
         _ => None,
     }
 }
@@ -11420,6 +11498,56 @@ fn humanize_surface_row(row: &str) -> String {
         "app_grants" => format!("App permission grants: {rest}"),
         "encryption" => rest.to_string(),
         "protection_health" => format!("Protection health: {rest}"),
+        "game_mode" => format!("Game mode: {}", if rest == "true" { "on" } else { "off" }),
+        "game_bar" => format!("Game bar: {}", if rest == "true" { "on" } else { "off" }),
+        "overlay" => format!("Overlay: {}", if rest == "true" { "on" } else { "off" }),
+        "captures" => format!("Captures: {}", if rest == "true" { "on" } else { "off" }),
+        "background_record" => format!(
+            "Background recording: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "max_record_mins" => format!("Max recording: {rest} min"),
+        "gpu_preference" => format!("GPU preference: {}", rest.replace('-', " ")),
+        "games" => format!("Game profiles: {rest}"),
+        "network_latency" => format!("Network latency: {rest}"),
+        "contrast_mode" => format!("Contrast: {rest}"),
+        "text_scale_pct" => format!("Text size: {rest}%"),
+        "magnifier" => format!("Magnifier: {}", if rest == "true" { "on" } else { "off" }),
+        "color_filter_kind" => format!("Colour filter: {rest}"),
+        "narrator" => format!("Narrator: {}", if rest == "true" { "on" } else { "off" }),
+        "captions" => format!("Captions: {}", if rest == "true" { "on" } else { "off" }),
+        "sticky_keys" => format!("Sticky keys: {}", if rest == "true" { "on" } else { "off" }),
+        "eye_control" => format!("Eye control: {}", if rest == "true" { "on" } else { "off" }),
+        "snap" => format!(
+            "Snap windows: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "snap_assist" => format!("Snap assist: {}", if rest == "true" { "on" } else { "off" }),
+        "alt_tab_scope" => format!("Alt-Tab scope: {}", rest.replace('-', " ")),
+        "alt_tab_tabs" => format!("Alt-Tab tabs: {}", rest.replace('-', " ")),
+        "desktops" => format!("Virtual desktops: {rest}"),
+        "desktop_names" => format!("Desktop names: {}", rest.replace(',', ", ")),
+        "tiling" => format!("Tiling: {rest}"),
+        "timeline" => format!(
+            "Activity timeline: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "cross_device_resume" => format!(
+            "Cross-device resume: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "pointer_speed_pct" => format!("Pointer speed: {rest}%"),
+        "primary_button" => format!("Primary button: {rest}"),
+        "scroll_mode" => format!("Scroll by: {rest}"),
+        "keyboard_layout" => format!("Keyboard layout: {rest}"),
+        "repeat_delay_ms" => format!("Key repeat delay: {rest} ms"),
+        "shortcuts" => format!("Shortcuts: {rest}"),
+        "touchpad" => format!("Touchpad: {}", if rest == "true" { "on" } else { "off" }),
+        "pen_handedness" => format!("Pen handedness: {rest}"),
+        "touch_keyboard" => format!(
+            "Touch keyboard: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
         "load_error" => format!("State file problem: {rest}"),
         _ => row.replace('_', " "),
     }
@@ -12113,6 +12241,174 @@ fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<
                     "Camera off".into(),
                     "Decide plan".into(),
                     "Tracking off".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+        "gaming-captures" => {
+            let lines: Vec<String> = if shell.gaming_lines.is_empty() {
+                vec!["Gaming state loads on the next surface poll.".into()]
+            } else {
+                shell
+                    .gaming_lines
+                    .iter()
+                    .filter(|r| {
+                        [
+                            "game_mode:",
+                            "game_bar:",
+                            "overlay:",
+                            "captures:",
+                            "background_record:",
+                            "max_record_mins:",
+                            "gpu_preference:",
+                            "games:",
+                            "network_latency:",
+                        ]
+                        .iter()
+                        .any(|k| r.starts_with(k))
+                    })
+                    .take(9)
+                    .map(|r| humanize_surface_row(r))
+                    .chain(std::iter::once(
+                        "Stored prefs; host legs launch and record, nothing runs from here.".into(),
+                    ))
+                    .collect()
+            };
+            (
+                shell.locale.t("gaming_captures").into(),
+                lines,
+                vec![
+                    if shell.gaming.state.settings.game_mode.enabled {
+                        "Game mode off".into()
+                    } else {
+                        "Game mode on".into()
+                    },
+                    "Capture plan".into(),
+                    "Overlay preview".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+        "accessibility-vision" => {
+            let lines: Vec<String> = if shell.accessibility_lines.is_empty() {
+                vec!["Accessibility state loads on the next surface poll.".into()]
+            } else {
+                shell
+                    .accessibility_lines
+                    .iter()
+                    .filter(|r| {
+                        [
+                            "contrast_mode:",
+                            "text_scale_pct:",
+                            "magnifier:",
+                            "color_filter_kind:",
+                            "narrator:",
+                            "captions:",
+                            "mono_audio:",
+                            "sticky_keys:",
+                            "eye_control:",
+                        ]
+                        .iter()
+                        .any(|k| r.starts_with(k))
+                    })
+                    .take(9)
+                    .map(|r| humanize_surface_row(r))
+                    .chain(std::iter::once(
+                        "Stored prefs; magnifier, filter and narrator legs apply them.".into(),
+                    ))
+                    .collect()
+            };
+            (
+                shell.locale.t("accessibility_vision").into(),
+                lines,
+                vec![
+                    "Text 125%".into(),
+                    "Contrast plan".into(),
+                    "Magnifier on".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+        "multitasking-windows" => {
+            let lines: Vec<String> = if shell.multitasking_lines.is_empty() {
+                vec!["Multitasking state loads on the next surface poll.".into()]
+            } else {
+                shell
+                    .multitasking_lines
+                    .iter()
+                    .filter(|r| {
+                        [
+                            "snap:",
+                            "snap_assist:",
+                            "alt_tab_scope:",
+                            "alt_tab_tabs:",
+                            "desktops:",
+                            "desktop_names:",
+                            "tiling:",
+                            "timeline:",
+                            "cross_device_resume:",
+                        ]
+                        .iter()
+                        .any(|k| r.starts_with(k))
+                    })
+                    .take(9)
+                    .map(|r| humanize_surface_row(r))
+                    .chain(std::iter::once(
+                        "Stored prefs; compositor leg snaps and switches desktops.".into(),
+                    ))
+                    .collect()
+            };
+            (
+                shell.locale.t("multitasking_windows").into(),
+                lines,
+                vec![
+                    if shell.multitasking.state.settings.snap.snap_assist {
+                        "Snap assist off".into()
+                    } else {
+                        "Snap assist on".into()
+                    },
+                    "Snap plan".into(),
+                    "Desktop plan".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+        "input-devices" => {
+            let lines: Vec<String> = if shell.input_lines.is_empty() {
+                vec!["Input state loads on the next surface poll.".into()]
+            } else {
+                shell
+                    .input_lines
+                    .iter()
+                    .filter(|r| {
+                        [
+                            "pointer_speed_pct:",
+                            "primary_button:",
+                            "scroll_mode:",
+                            "keyboard_layout:",
+                            "repeat_delay_ms:",
+                            "shortcuts:",
+                            "touchpad:",
+                            "pen_handedness:",
+                            "touch_keyboard:",
+                        ]
+                        .iter()
+                        .any(|k| r.starts_with(k))
+                    })
+                    .take(9)
+                    .map(|r| humanize_surface_row(r))
+                    .chain(std::iter::once(
+                        "Stored prefs; libinput leg applies them to real devices.".into(),
+                    ))
+                    .collect()
+            };
+            (
+                shell.locale.t("input_devices").into(),
+                lines,
+                vec![
+                    "Pointer 100%".into(),
+                    "Conflicts plan".into(),
+                    "Repeat plan".into(),
                     shell.locale.t("refresh").into(),
                 ],
             )
@@ -14896,6 +15192,113 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                     shell.refresh_surface_caches();
                                     shell.status = "Privacy refreshed".into();
                                 }
+                                ("gaming-captures", 0) => {
+                                    let on = !shell.gaming.state.settings.game_mode.enabled;
+                                    let out = shell.gaming.apply(
+                                        GamingAction::Set {
+                                            key: "game_mode.enabled".into(),
+                                            value: on.to_string(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("gaming-captures", 1) => {
+                                    shell.gaming_lines = shell.gaming.plan_rows("capture-plan", "");
+                                    shell.status = "Capture plan: preview only".into();
+                                }
+                                ("gaming-captures", 2) => {
+                                    shell.gaming_lines =
+                                        shell.gaming.plan_rows("overlay-preview", "");
+                                    shell.status = "Overlay preview: preview only".into();
+                                }
+                                ("gaming-captures", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Gaming refreshed".into();
+                                }
+                                ("accessibility-vision", 0) => {
+                                    let out = shell.accessibility.apply(
+                                        AccessibilityAction::Set {
+                                            key: "vision.text_scale_pct".into(),
+                                            value: "125".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("accessibility-vision", 1) => {
+                                    shell.accessibility_lines =
+                                        shell.accessibility.plan_rows("contrast-preview", "");
+                                    shell.status = "Contrast preview: preview only".into();
+                                }
+                                ("accessibility-vision", 2) => {
+                                    let out = shell.accessibility.apply(
+                                        AccessibilityAction::Set {
+                                            key: "vision.magnifier.enabled".into(),
+                                            value: "true".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("accessibility-vision", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Accessibility refreshed".into();
+                                }
+                                ("multitasking-windows", 0) => {
+                                    let on = !shell.multitasking.state.settings.snap.snap_assist;
+                                    let out = shell.multitasking.apply(
+                                        MultitaskingAction::Set {
+                                            key: "snap.snap_assist".into(),
+                                            value: on.to_string(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("multitasking-windows", 1) => {
+                                    shell.multitasking_lines =
+                                        shell.multitasking.plan_rows("snap-plan", "halves");
+                                    shell.status = "Snap plan: preview only".into();
+                                }
+                                ("multitasking-windows", 2) => {
+                                    shell.multitasking_lines =
+                                        shell.multitasking.plan_rows("desktop-plan", "");
+                                    shell.status = "Desktop plan: preview only".into();
+                                }
+                                ("multitasking-windows", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Multitasking refreshed".into();
+                                }
+                                ("input-devices", 0) => {
+                                    let out = shell.input_surface.apply(
+                                        InputAction::Set {
+                                            key: "pointer.speed_pct".into(),
+                                            value: "100".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("input-devices", 1) => {
+                                    shell.input_lines =
+                                        shell.input_surface.plan_rows("shortcut-conflicts", "");
+                                    shell.status = "Shortcut conflicts: preview only".into();
+                                }
+                                ("input-devices", 2) => {
+                                    shell.input_lines =
+                                        shell.input_surface.plan_rows("repeat-preview", "");
+                                    shell.status = "Repeat preview: preview only".into();
+                                }
+                                ("input-devices", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Input refreshed".into();
+                                }
                                 _ => {
                                     shell.refresh_surface_caches();
                                     shell.status = "Policy audit refreshed".into();
@@ -14960,6 +15363,10 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                             "network-internet",
                             "time-language",
                             "privacy-security",
+                            "gaming-captures",
+                            "accessibility-vision",
+                            "multitasking-windows",
+                            "input-devices",
                         ]
                         .iter()
                         .find(|term| row.id == format!("shell.{term}.open"))
@@ -17712,7 +18119,17 @@ fn surfaces_cli(args: &[String]) -> i32 {
         privacy diagnostics <local|retention|level> --confirm | privacy activity <enabled|retention|max> --confirm | \
         privacy auto-lock <minutes> --confirm | privacy password-on-wake <on|off> --confirm | \
         privacy access-log <enabled|retention> --confirm | privacy advertising-id|launch-tracking|find-my-device <on|off> --confirm | \
-        privacy grant-temporary <app> <kind> <minutes> --confirm | privacy revoke-temporary <app> <kind> --confirm";
+        privacy grant-temporary <app> <kind> <minutes> --confirm | privacy revoke-temporary <app> <kind> --confirm | \
+        gaming state | gaming plan <launch-plan|capture-plan|overlay-preview|apply-host> [game-id] | \
+        gaming set <canonical-key> <value> --confirm | gaming add-game <id> <title|executable|gpu|compat-or--> [fps] --confirm | \
+        gaming remove-game <id> --confirm | gaming reset --confirm | \
+        accessibility state | accessibility plan <contrast-preview|narrator-plan|magnifier-plan|eye-control-plan|voice-access-plan|apply-host> | \
+        accessibility set <canonical-key> <value> --confirm | accessibility preset <low-vision|hearing|mobility> --confirm | accessibility reset --confirm | \
+        multitasking state | multitasking plan <snap-plan|desktop-plan|alt-tab-plan|resume-plan|apply-host> [layout] | \
+        multitasking set <canonical-key> <value> --confirm | multitasking rename-desktop <index> <name> --confirm | multitasking reset --confirm | \
+        input state | input plan <shortcut-conflicts|pressure-preview|repeat-preview|apply-host> | \
+        input set <canonical-key> <value> --confirm | input add-shortcut <id> <chord|action> --confirm | \
+        input remove-shortcut <id> --confirm | input reset --confirm";
     let confirm = args.iter().any(|a| a == "--confirm");
     let args: Vec<&str> = args
         .iter()
@@ -19803,6 +20220,189 @@ fn surfaces_cli(args: &[String]) -> i32 {
             };
             outcome_code(&PrivacySurface::load().apply(action, true))
         }
+        ["gaming", "state"] => {
+            for row in GamingSurface::load().state_rows() {
+                println!("{row}");
+            }
+            0
+        }
+        ["gaming", "plan", what, rest @ ..] => {
+            let rows = GamingSurface::load().plan_rows(what, rest.first().copied().unwrap_or(""));
+            let refused = rows.iter().any(|r| r.starts_with("plan_refused:"));
+            for row in rows {
+                println!("{row}");
+            }
+            if refused {
+                1
+            } else {
+                0
+            }
+        }
+        ["gaming", op, rest @ ..] => {
+            if let Some(code) = need_confirm("gaming") {
+                return code;
+            }
+            let parsed: Option<(&str, &str, &str, u64, bool)> = match (*op, rest) {
+                ("set", [key, value]) => Some(("set", *key, *value, 0, false)),
+                ("add-game", [id, value]) => Some(("add_game", *id, *value, 0, false)),
+                ("add-game", [id, value, fps]) => fps
+                    .parse()
+                    .ok()
+                    .map(|n| ("add_game", *id, *value, n, false)),
+                ("remove-game", [id]) => Some(("remove_game", *id, "", 0, false)),
+                ("reset", []) => Some(("reset", "", "", 0, false)),
+                _ => None,
+            };
+            let Some((op2, name, value, number, on)) = parsed else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_gaming_action(
+                op2, name, value, number, on,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces gaming: {e}");
+                    return 2;
+                }
+            };
+            outcome_code(&GamingSurface::load().apply(action, true))
+        }
+        ["accessibility", "state"] => {
+            for row in AccessibilitySurface::load().state_rows() {
+                println!("{row}");
+            }
+            0
+        }
+        ["accessibility", "plan", what, rest @ ..] => {
+            let rows =
+                AccessibilitySurface::load().plan_rows(what, rest.first().copied().unwrap_or(""));
+            let refused = rows.iter().any(|r| r.starts_with("plan_refused:"));
+            for row in rows {
+                println!("{row}");
+            }
+            if refused {
+                1
+            } else {
+                0
+            }
+        }
+        ["accessibility", op, rest @ ..] => {
+            if let Some(code) = need_confirm("accessibility") {
+                return code;
+            }
+            let parsed: Option<(&str, &str, &str, u64, bool)> = match (*op, rest) {
+                ("set", [key, value]) => Some(("set", *key, *value, 0, false)),
+                ("preset", [which]) => Some(("preset", "", *which, 0, false)),
+                ("reset", []) => Some(("reset", "", "", 0, false)),
+                _ => None,
+            };
+            let Some((op2, name, value, number, on)) = parsed else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_accessibility_action(
+                op2, name, value, number, on,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces accessibility: {e}");
+                    return 2;
+                }
+            };
+            outcome_code(&AccessibilitySurface::load().apply(action, true))
+        }
+        ["multitasking", "state"] => {
+            for row in MultitaskingSurface::load().state_rows() {
+                println!("{row}");
+            }
+            0
+        }
+        ["multitasking", "plan", what, rest @ ..] => {
+            let rows =
+                MultitaskingSurface::load().plan_rows(what, rest.first().copied().unwrap_or(""));
+            let refused = rows.iter().any(|r| r.starts_with("plan_refused:"));
+            for row in rows {
+                println!("{row}");
+            }
+            if refused {
+                1
+            } else {
+                0
+            }
+        }
+        ["multitasking", op, rest @ ..] => {
+            if let Some(code) = need_confirm("multitasking") {
+                return code;
+            }
+            let parsed: Option<(&str, &str, &str, u64, bool)> = match (*op, rest) {
+                ("set", [key, value]) => Some(("set", *key, *value, 0, false)),
+                ("rename-desktop", [index, name]) => index
+                    .parse()
+                    .ok()
+                    .map(|n| ("rename_desktop", *name, "", n, false)),
+                ("reset", []) => Some(("reset", "", "", 0, false)),
+                _ => None,
+            };
+            let Some((op2, name, value, number, on)) = parsed else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_multitasking_action(
+                op2, name, value, number, on,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces multitasking: {e}");
+                    return 2;
+                }
+            };
+            outcome_code(&MultitaskingSurface::load().apply(action, true))
+        }
+        ["input", "state"] => {
+            for row in InputSurface::load().state_rows() {
+                println!("{row}");
+            }
+            0
+        }
+        ["input", "plan", what, rest @ ..] => {
+            let rows = InputSurface::load().plan_rows(what, rest.first().copied().unwrap_or(""));
+            let refused = rows.iter().any(|r| r.starts_with("plan_refused:"));
+            for row in rows {
+                println!("{row}");
+            }
+            if refused {
+                1
+            } else {
+                0
+            }
+        }
+        ["input", op, rest @ ..] => {
+            if let Some(code) = need_confirm("input") {
+                return code;
+            }
+            let parsed: Option<(&str, &str, &str, u64, bool)> = match (*op, rest) {
+                ("set", [key, value]) => Some(("set", *key, *value, 0, false)),
+                ("add-shortcut", [id, value]) => Some(("add_shortcut", *id, *value, 0, false)),
+                ("remove-shortcut", [id]) => Some(("remove_shortcut", *id, "", 0, false)),
+                ("reset", []) => Some(("reset", "", "", 0, false)),
+                _ => None,
+            };
+            let Some((op2, name, value, number, on)) = parsed else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_input_action(
+                op2, name, value, number, on,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces input: {e}");
+                    return 2;
+                }
+            };
+            outcome_code(&InputSurface::load().apply(action, true))
+        }
         _ => {
             eprintln!("{USAGE}");
             2
@@ -21301,10 +21901,12 @@ mod layout_tests {
         // devices + update-recovery/apps-defaults/
         // display-graphics/accounts-signin +
         // personalization-theme/network-internet/time-language/
-        // privacy-security + clear history.
+        // privacy-security + gaming-captures/
+        // accessibility-vision/multitasking-windows/
+        // input-devices + clear history.
         assert_eq!(
             rows.len(),
-            ShellAction::all().len() + 27 + shell.profiles.len()
+            ShellAction::all().len() + 31 + shell.profiles.len()
         );
         assert!(rows.iter().all(|r| r.id.starts_with("shell.")));
         assert!(rows.iter().any(|r| r.id == "shell.profiles.__header"));

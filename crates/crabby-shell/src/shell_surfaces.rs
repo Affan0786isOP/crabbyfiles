@@ -13959,6 +13959,2166 @@ impl PrivacySurface {
     }
 }
 
+// ---- Gaming / accessibility / multitasking / input ----
+//
+// Shell-next20 model-only audit: settings_gaming (4,017 lines),
+// settings_multitasking (4,273), settings_input (2,716) and
+// settings_accessibility (2,434) were the largest remaining shell
+// models with no shared entry point. Verified before building:
+// gaming was referenced only by lib.rs, registry rows and the
+// compat crate's own parser; multitasking only by lib.rs,
+// registry rows and the switcher's Alt-Tab prefs read (no write
+// path reached snap/workspaces/tiling/shake/backgrounds);
+// input only by lib.rs/registry (host executor helpers existed
+// but nothing drove them); accessibility only by lib.rs/registry
+// (the ui/app a11y types are separate models). Devices/storage/
+// remote/speech already had surfaces from earlier bundles, so
+// they were not rebuilt. The surfaces below are the single
+// shared entry points for the Settings cards, CLI and agent
+// verbs. Each wraps the model plus surface-only preferences the
+// model has no field for (game bar, background/HDR capture;
+// cursor colour, text-cursor indicator, magnifier increment,
+// toggle keys, eye control; Alt-Tab tab counts, timeline,
+// cross-device resume, title-bar behaviours; cursor blink,
+// scroll-by-page, inactive-window scroll, touch keyboard, pen
+// handedness); that state is what the guarded applet-backend
+// file persists. Writes use the models' canonical key grammar:
+// every model key is reachable, unknown/duplicate keys refuse,
+// a supplied value must round-trip to its canonical spelling
+// (lenient model parsers never silently default or clamp), and
+// model validation refuses out-of-bound values, never clamps.
+//
+// Safety: agent writes are tighten-only (overlay/game-bar/
+// capture/recording cannot be enabled or lengthened, timeline/
+// resume cannot be enabled, devices/shortcuts cannot be enabled
+// or remapped, accessibility features cannot be disabled or
+// weakened, flash alerts and destructive voice commands cannot
+// be enabled, agent-permission keys cannot be changed by an
+// agent at all); the confirmed user in Settings/CLI may loosen.
+// Nothing here launches a game, records, overlays, snaps or
+// moves a window, switches desktops, drives libinput, magnifies,
+// filters colour, speaks, or enforces anything: execution is
+// preview plans with honest refusals and host legs named as
+// owed. No credential, unlock, remote-secret or recording verb
+// exists; recordings are never retained by settings.
+
+use crate::settings_accessibility::{
+    contrast_rating, AccessibilitySettings, AgentAction as A11yAgentAction, AgentGrant,
+    CaptionPosition, ColorFilterKind as A11yColorFilterKind, ContrastMode, MagnifierMode,
+    NarratorVerbosity, Permission as A11yPermission, Rgb as A11yRgb, TextUsage,
+};
+use crate::settings_gaming::{
+    format_overlay, is_valid_hotkey, GameProfile, GamingSettings, GpuPreference, OverlaySample,
+};
+use crate::settings_input::{InputSettings, KeyChord, Shortcut};
+use crate::settings_multitasking::{
+    snap_layout, snap_rects, MultitaskingSettings, Rect as MtRect, Severity as MtSeverity,
+    SNAP_LAYOUTS,
+};
+
+/// Surface-only preference kinds, validated strictly.
+#[derive(Clone, Copy)]
+enum ExtraKind20 {
+    Bool,
+    Num(i64, i64),
+    Choice(&'static [&'static str]),
+    Hotkey,
+    Colour,
+}
+
+/// (key, kind, default) for one surface's extra preferences.
+type ExtraSpec20 = &'static [(&'static str, ExtraKind20, &'static str)];
+
+fn extra_default20(spec: ExtraSpec20, key: &str) -> Option<&'static str> {
+    spec.iter().find(|(k, _, _)| *k == key).map(|(_, _, d)| *d)
+}
+
+fn extra_get20(extras: &[(String, String)], spec: ExtraSpec20, key: &str) -> String {
+    extras
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.clone())
+        .unwrap_or_else(|| extra_default20(spec, key).unwrap_or_default().to_string())
+}
+
+/// Validate one extra value; returns its canonical spelling.
+fn extra_validate20(
+    surface: &str,
+    spec: ExtraSpec20,
+    key: &str,
+    value: &str,
+) -> Result<String, String> {
+    let Some((_, kind, _)) = spec.iter().find(|(k, _, _)| *k == key) else {
+        return Err(format!(
+            "{surface} state refused: unknown key surface.{key}"
+        ));
+    };
+    let bad = |want: &str| {
+        Err(format!(
+            "{surface} {key} refused: {value:?} is not {want} (never clamped)"
+        ))
+    };
+    Ok(match kind {
+        ExtraKind20::Bool => match value {
+            "true" | "false" => value.to_string(),
+            _ => return bad("true or false"),
+        },
+        ExtraKind20::Num(lo, hi) => match value.parse::<i64>() {
+            Ok(n) if (*lo..=*hi).contains(&n) && n.to_string() == value => value.to_string(),
+            _ => return bad(&format!("an integer in {lo}..={hi}")),
+        },
+        ExtraKind20::Choice(options) => {
+            if options.contains(&value) {
+                value.to_string()
+            } else {
+                return bad(&format!("one of {}", options.join(", ")));
+            }
+        }
+        ExtraKind20::Hotkey => {
+            if is_valid_hotkey(value) {
+                value.to_string()
+            } else {
+                return bad("a hotkey like Ctrl+Alt+G");
+            }
+        }
+        ExtraKind20::Colour => match A11yRgb::parse_hex(value) {
+            Some(c) if c.to_hex() == value => value.to_string(),
+            _ => return bad("a #rrggbb colour"),
+        },
+    })
+}
+
+/// Full canonical extra lines in spec order (defaults filled).
+fn extra_lines20(extras: &[(String, String)], spec: ExtraSpec20) -> Vec<(String, String)> {
+    spec.iter()
+        .map(|(k, _, _)| (k.to_string(), extra_get20(extras, spec, k)))
+        .collect()
+}
+
+/// Strict-parse supplied surface extras against the spec.
+fn extra_parse20(
+    surface: &str,
+    spec: ExtraSpec20,
+    supplied: &[(String, String)],
+) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::new();
+    for (k, v) in supplied {
+        out.push((k.clone(), extra_validate20(surface, spec, k, v)?));
+    }
+    Ok(out)
+}
+
+/// Like `kv18`, but the gaming model's repeated `compat=` /
+/// `game=` list lines are allowed (every other duplicate
+/// still refuses).
+fn kv20(text: &str, surface: &str) -> Result<Vec<(String, String)>, String> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            return Err(format!("{surface} state refused: malformed line {line:?}"));
+        };
+        let (k, v) = (k.trim().to_string(), v.trim().to_string());
+        if !matches!(k.as_str(), "compat" | "game") && out.iter().any(|(seen, _)| *seen == k) {
+            return Err(format!("{surface} state refused: duplicate key {k:?}"));
+        }
+        out.push((k, v));
+    }
+    Ok(out)
+}
+
+/// Strict model-text check: every supplied key must be a known
+/// canonical key and already carry its canonical value, so a
+/// lenient model parser cannot silently default, clamp or drop
+/// a crafted value.
+fn strict_model20(surface: &str, supplied_text: &str, canonical_text: &str) -> Result<(), String> {
+    let supplied = kv20(supplied_text, surface)?;
+    let canonical = kv20(canonical_text, surface)?;
+    for (k, v) in &supplied {
+        if matches!(k.as_str(), "compat" | "game") {
+            if !canonical.iter().any(|(ck, cv)| ck == k && cv == v) {
+                return Err(format!(
+                    "{surface} state refused: {k} value {v:?} is not a valid canonical value"
+                ));
+            }
+            continue;
+        }
+        match canonical.iter().find(|(ck, _)| ck == k) {
+            None => {
+                return Err(format!("{surface} state refused: unknown key {k:?}"));
+            }
+            Some((_, cv)) if cv != v => {
+                return Err(format!(
+                    "{surface} state refused: {k} value {v:?} is not a valid canonical value"
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Current canonical value of one model/extra key, if known.
+fn key_value20(text: &str, key: &str) -> Option<String> {
+    kv20(text, "surface")
+        .ok()?
+        .into_iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v)
+}
+
+/// Replace (or append) one key in canonical model text.
+fn set_key20(text: &str, key: &str, value: &str) -> String {
+    let mut out = String::new();
+    let mut done = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !done
+            && trimmed
+                .split_once('=')
+                .is_some_and(|(k, _)| k.trim() == key)
+        {
+            out.push_str(&format!("{key}={value}\n"));
+            done = true;
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if !done {
+        out.push_str(&format!("{key}={value}\n"));
+    }
+    out
+}
+
+fn is_true20(v: &str) -> bool {
+    v == "true"
+}
+
+/// Agent tighten-only gate shared by the four surfaces. `old`/
+/// `new` are canonical values. Rules per surface are named in
+/// the section header; agent-permission keys are user-only.
+fn tighten20(
+    surface: &str,
+    key: &str,
+    old: &str,
+    new: &str,
+    allow_loosen: bool,
+) -> Result<(), SurfaceOutcome> {
+    if allow_loosen || old == new {
+        return Ok(());
+    }
+    let refuse = |what: &str| Err(refuse_loosen(surface, what));
+    if key.starts_with("agent.") || key.starts_with("audit.") {
+        return refuse("agent permission or audit change");
+    }
+    match surface {
+        "gaming" => {
+            // Recording/overlay exposure can only shrink.
+            let exposure = [
+                "overlay.enabled",
+                "captures.enabled",
+                "captures.record_desktop_audio",
+                "captures.record_microphone",
+                "game_bar_enabled",
+                "background_record",
+                "hdr_capture",
+                "controller.gyro_enabled",
+            ];
+            if exposure.contains(&key) && is_true20(new) {
+                return refuse("overlay or capture enable");
+            }
+            if ["captures.replay_buffer_secs", "max_record_mins"].contains(&key)
+                && new.parse::<i64>().unwrap_or(0) > old.parse::<i64>().unwrap_or(0)
+            {
+                return refuse("recording length increase");
+            }
+            if key == "game_mode.prefer_game_priority" && is_true20(new) {
+                return refuse("game priority raise");
+            }
+        }
+        "accessibility" => {
+            // Accessibility features cannot be disabled or
+            // weakened by an agent; enabling is welcome.
+            let features = [
+                "vision.magnifier.enabled",
+                "vision.narrator.enabled",
+                "vision.color_filter.enabled",
+                "vision.bold_text",
+                "vision.reduce_motion",
+                "vision.reduce_transparency",
+                "hearing.captions.enabled",
+                "hearing.captions.live_captions",
+                "hearing.mono_audio",
+                "hearing.visual_alerts",
+                "mobility.sticky_keys.enabled",
+                "mobility.filter_keys.enabled",
+                "mobility.mouse_keys.enabled",
+                "mobility.voice_control.enabled",
+                "mobility.on_screen_keyboard",
+                "mobility.dwell_click.enabled",
+                "text_cursor_indicator",
+                "toggle_keys",
+                "eye_control",
+            ];
+            if features.contains(&key) && is_true20(old) && !is_true20(new) {
+                return refuse("accessibility feature disable");
+            }
+            if key == "vision.contrast_mode" && old != "off" && new == "off" {
+                return refuse("contrast disable");
+            }
+            let floors = [
+                "vision.text_scale_pct",
+                "vision.text_spacing_pct",
+                "vision.cursor_size_px",
+                "vision.focus_indicator_px",
+                "vision.magnifier.zoom_pct",
+                "hearing.captions.font_scale_pct",
+            ];
+            if floors.contains(&key)
+                && new.parse::<i64>().unwrap_or(0) < old.parse::<i64>().unwrap_or(0)
+            {
+                return refuse("accessibility size reduction");
+            }
+            if key == "hearing.flash_for_alerts" && is_true20(new) {
+                return refuse("flash alerts enable (photosensitivity)");
+            }
+            if key == "mobility.voice_control.allow_destructive_commands" && is_true20(new) {
+                return refuse("destructive voice commands enable");
+            }
+            if key == "mobility.voice_control.confirm_destructive_commands"
+                && is_true20(old)
+                && !is_true20(new)
+            {
+                return refuse("voice confirmation disable");
+            }
+        }
+        "multitasking" => {
+            let exposure = ["timeline_enabled", "cross_device_resume"];
+            if exposure.contains(&key) && is_true20(new) {
+                return refuse("activity timeline or resume enable");
+            }
+            if key == "timeline_days"
+                && new.parse::<i64>().unwrap_or(0) > old.parse::<i64>().unwrap_or(0)
+            {
+                return refuse("activity retention increase");
+            }
+        }
+        "input" => {
+            let devices = [
+                "touchpad.enabled",
+                "pen.enabled",
+                "touch.enabled",
+                "touch_keyboard_enabled",
+            ];
+            if devices.contains(&key) && is_true20(new) && !is_true20(old) {
+                return refuse("input device enable");
+            }
+            let guards = [
+                "touchpad.palm_rejection",
+                "touchpad.disable_while_typing",
+                "pen.palm_rejection",
+                "touch.palm_rejection",
+            ];
+            if guards.contains(&key) && is_true20(old) && !is_true20(new) {
+                return refuse("palm rejection or typing guard disable");
+            }
+            if key == "keyboard.shortcuts" {
+                return refuse("shortcut remap");
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Shared surface shell: load/reload/attached/commit boilerplate
+/// is written per surface below (state types differ), but the
+/// write path is this one commit helper.
+fn commit20<T: Clone>(
+    roots: &Option<BackendRoots>,
+    module: &str,
+    text: String,
+    next: T,
+    slot: &mut T,
+    message: String,
+    owed: &str,
+) -> SurfaceOutcome {
+    commit18(roots, module, text, next, slot, message, owed)
+}
+
+macro_rules! surface_shell20 {
+    ($name:ident, $state:ty, $module:literal) => {
+        pub struct $name {
+            roots: Option<BackendRoots>,
+            pub state: $state,
+            pub load_error: Option<String>,
+        }
+        impl $name {
+            pub fn load() -> $name {
+                $name::with_roots(default_roots())
+            }
+            pub fn with_roots(roots: BackendRoots) -> $name {
+                let (state, load_error) = match load_module_state(
+                    &roots,
+                    $module,
+                    <$state>::parse_checked,
+                    <$state>::default,
+                ) {
+                    Ok(s) => (s, None),
+                    Err(e) => (<$state>::default(), Some(e)),
+                };
+                $name {
+                    roots: Some(roots),
+                    state,
+                    load_error,
+                }
+            }
+            pub fn in_memory() -> $name {
+                $name {
+                    roots: None,
+                    state: <$state>::default(),
+                    load_error: None,
+                }
+            }
+            pub fn reload(&mut self) {
+                if let Some(roots) = self.roots.clone() {
+                    *self = $name::with_roots(roots);
+                }
+            }
+            pub fn attached(&self) -> bool {
+                self.roots.is_some()
+            }
+        }
+    };
+}
+
+// ---- Gaming ----
+
+const GAMING_EXTRAS20: ExtraSpec20 = &[
+    ("game_bar_enabled", ExtraKind20::Bool, "false"),
+    ("game_bar_shortcut", ExtraKind20::Hotkey, "Ctrl+Alt+G"),
+    ("background_record", ExtraKind20::Bool, "false"),
+    ("max_record_mins", ExtraKind20::Num(1, 240), "30"),
+    ("hdr_capture", ExtraKind20::Bool, "false"),
+    (
+        "capture_audio_source",
+        ExtraKind20::Choice(&["desktop", "desktop-and-mic", "none"]),
+        "desktop",
+    ),
+];
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GamingState {
+    pub settings: GamingSettings,
+    pub extras: Vec<(String, String)>,
+}
+
+impl Default for GamingState {
+    fn default() -> Self {
+        GamingState {
+            settings: GamingSettings::default(),
+            extras: Vec::new(),
+        }
+    }
+}
+
+impl GamingState {
+    pub fn extra(&self, key: &str) -> String {
+        extra_get20(&self.extras, GAMING_EXTRAS20, key)
+    }
+    pub fn to_text(&self) -> String {
+        // Per-game profiles and compat profiles persist in the
+        // model's own repeated game=/compat= lines.
+        let mut s = self.settings.to_text();
+        s.push_str(&surface_lines19(&extra_lines20(
+            &self.extras,
+            GAMING_EXTRAS20,
+        )));
+        s
+    }
+    pub fn parse_checked(text: &str) -> Result<GamingState, String> {
+        let (model, extra) = split_surface19(text, "gaming")?;
+        let settings = GamingSettings::parse(&model);
+        strict_model20("gaming", &model, &settings.to_text())?;
+        let errors = settings.validate();
+        if !errors.is_empty() {
+            return Err(format!("gaming state refused: {errors:?}"));
+        }
+        Ok(GamingState {
+            settings,
+            extras: extra_parse20("gaming", GAMING_EXTRAS20, &extra)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GamingAction {
+    /// Canonical model or surface key (see state rows).
+    Set {
+        key: String,
+        value: String,
+    },
+    AddGame {
+        id: String,
+        title: String,
+        executable: String,
+        gpu: String,
+        fps_override: Option<u16>,
+        compat_profile_id: Option<String>,
+        game_mode_override: Option<bool>,
+    },
+    RemoveGame {
+        id: String,
+    },
+    Reset,
+}
+
+surface_shell20!(GamingSurface, GamingState, "gaming");
+
+impl GamingSurface {
+    pub fn state_rows(&self) -> Vec<String> {
+        let s = &self.state.settings;
+        let mut out = vec![
+            format!("attached:{}", self.attached()),
+            format!("game_mode:{}", s.game_mode.enabled),
+            format!("game_mode_activation:{}", s.game_mode.activation.as_str()),
+            format!("game_bar:{}", self.state.extra("game_bar_enabled")),
+            format!("game_bar_shortcut:{}", self.state.extra("game_bar_shortcut")),
+            format!("overlay:{}", s.overlay.enabled),
+            format!("overlay_position:{}", s.overlay.position.as_str()),
+            format!("overlay_hotkey:{}", s.overlay.toggle_hotkey),
+            format!("captures:{}", s.captures.enabled),
+            format!("background_record:{}", self.state.extra("background_record")),
+            format!("max_record_mins:{}", self.state.extra("max_record_mins")),
+            format!("hdr_capture:{}", self.state.extra("hdr_capture")),
+            format!("capture_audio:{}", self.state.extra("capture_audio_source")),
+            format!("record_microphone:{}", s.captures.record_microphone),
+            format!("replay_buffer_secs:{}", s.captures.replay_buffer_secs),
+            format!(
+                "replay_estimate_mb:{:.1}",
+                s.captures.replay_buffer_estimate_mb()
+            ),
+            format!("gpu_preference:{}", s.gpu.preference.as_str()),
+            "graphics_link:display-graphics".into(),
+            format!("controller_layout:{}", s.controller.layout.as_str()),
+            format!("controller_deadzone_pct:{}", s.controller.deadzone_pct),
+            format!("fps_limiter:{}", s.fps_limiter.mode.as_str()),
+            format!("games:{}", s.games.len()),
+            format!("compat_profiles:{}", s.compat_profiles.len()),
+            format!("default_compat:{}", s.default_compat_profile_id),
+            // Honest read-only notes: nothing is measured or
+            // bypassed here.
+            "network_latency:unmeasured (no probe runs from settings)".into(),
+            "anti_cheat:compatibility is per-title; kernel anti-cheat may refuse compat runtimes, nothing here bypasses it".into(),
+        ];
+        for g in &s.games {
+            out.push(format!("game:{}:{}:{}", g.id, g.title, g.executable));
+        }
+        for (k, v) in kv20(&s.to_text(), "gaming").unwrap_or_default() {
+            out.push(format!("setting:{k}:{v}"));
+        }
+        if let Some(e) = &self.load_error {
+            out.push(format!("load_error:{e}"));
+        }
+        out.push("backend:stored preference; game-mode daemon, overlay renderer, capture encoder and controller host legs apply these, nothing is launched or recorded from here and recordings are never retained by settings".into());
+        out
+    }
+    pub fn plan_rows(&self, what: &str, arg: &str) -> Vec<String> {
+        let mut out = vec![format!("plan:{what}")];
+        match what {
+            "launch-plan" => match self.state.settings.launch_plan(arg, None) {
+                Ok(plan) => {
+                    out.push(format!(
+                        "plan_launch:{} via {} compat, gpu {}, fps cap {}, game mode {} (preview only; executed={})",
+                        plan.game_id,
+                        plan.compat_profile_id,
+                        plan.gpu.as_str(),
+                        plan.fps_cap.map(|n| n.to_string()).unwrap_or_else(|| "none".into()),
+                        plan.game_mode,
+                        plan.executed
+                    ));
+                    out.push("execution:preview only; anti-cheat compatibility is the title's call".into());
+                }
+                Err(errors) => out.push(format!(
+                    "plan_refused:launch plan for {arg:?} refused: {errors:?}"
+                )),
+            },
+            "capture-plan" => {
+                out.push(format!(
+                    "plan_capture:background {}, max {} min, HDR {}, audio {}, replay {}s (~{:.1} MB estimate)",
+                    self.state.extra("background_record"),
+                    self.state.extra("max_record_mins"),
+                    self.state.extra("hdr_capture"),
+                    self.state.extra("capture_audio_source"),
+                    self.state.settings.captures.replay_buffer_secs,
+                    self.state.settings.captures.replay_buffer_estimate_mb()
+                ));
+                out.push("execution:preview only; capture encoder host leg owed, nothing is recorded".into());
+            }
+            "overlay-preview" => {
+                let lines = format_overlay(&self.state.settings.overlay, &OverlaySample::default());
+                if lines.is_empty() {
+                    out.push("plan_overlay:overlay is off; enable it in Settings to preview metrics".into());
+                } else {
+                    for line in lines {
+                        out.push(format!("plan_overlay:{line}"));
+                    }
+                }
+                out.push("execution:preview only; unmeasured metrics show --, never invented numbers".into());
+            }
+            "apply-host" => {
+                out.push("plan_apply:the game-mode/overlay/capture/controller host legs would apply the stored prefs with user confirmation".into());
+                out.push("execution:preview only; nothing was launched or recorded".into());
+            }
+            other => out.push(format!(
+                "plan_refused:unknown gaming plan {other:?}; use launch-plan, capture-plan, overlay-preview or apply-host"
+            )),
+        }
+        out
+    }
+    pub fn apply(&mut self, action: GamingAction, allow_loosen: bool) -> SurfaceOutcome {
+        if let Some(e) = &self.load_error {
+            return SurfaceOutcome::refused(format!("gaming write refused: {e}"));
+        }
+        let mut next = self.state.clone();
+        let result: Result<String, SurfaceOutcome> = (|| match &action {
+            GamingAction::Set { key, value } => {
+                if let Some(extra_key) = key.strip_prefix("surface.") {
+                    let canonical = extra_validate20("gaming", GAMING_EXTRAS20, extra_key, value)
+                        .map_err(SurfaceOutcome::refused)?;
+                    tighten20(
+                        "gaming",
+                        extra_key,
+                        &next.extra(extra_key),
+                        &canonical,
+                        allow_loosen,
+                    )?;
+                    next.extras.retain(|(k, _)| k != extra_key);
+                    next.extras.push((extra_key.to_string(), canonical.clone()));
+                    return Ok(format!("gaming {extra_key} stored: {canonical}"));
+                }
+                let old = key_value20(&next.settings.to_text(), key).ok_or_else(|| {
+                    SurfaceOutcome::refused(format!("gaming key {key:?} refused: unknown key"))
+                })?;
+                tighten20("gaming", key, &old, value, allow_loosen)?;
+                let candidate =
+                    GamingSettings::parse(&set_key20(&next.settings.to_text(), key, value));
+                strict_model20("gaming", &format!("{key}={value}\n"), &candidate.to_text())
+                    .map_err(SurfaceOutcome::refused)?;
+                let errors = candidate.validate();
+                if !errors.is_empty() {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "gaming {key} refused: {errors:?} (never clamped)"
+                    )));
+                }
+                next.settings = candidate;
+                Ok(format!("gaming {key} stored: {value}"))
+            }
+            GamingAction::AddGame {
+                id,
+                title,
+                executable,
+                gpu,
+                fps_override,
+                compat_profile_id,
+                game_mode_override,
+            } => {
+                if !allow_loosen {
+                    return Err(refuse_loosen("gaming", "game profile add"));
+                }
+                next.settings.games.retain(|g| &g.id != id);
+                next.settings.games.push(GameProfile {
+                    id: clean18("gaming", "game id", id, 64).map_err(SurfaceOutcome::refused)?,
+                    title: clean18("gaming", "game title", title, 96)
+                        .map_err(SurfaceOutcome::refused)?,
+                    executable: clean18("gaming", "game executable", executable, 128)
+                        .map_err(SurfaceOutcome::refused)?,
+                    gpu: GpuPreference::from_str(gpu).ok_or_else(|| {
+                        SurfaceOutcome::refused(format!("gpu preference {gpu:?} refused"))
+                    })?,
+                    fps_override: *fps_override,
+                    compat_profile_id: compat_profile_id.clone(),
+                    game_mode_override: *game_mode_override,
+                });
+                let errors = next.settings.validate();
+                if !errors.is_empty() {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "game profile refused: {errors:?}"
+                    )));
+                }
+                Ok(format!("game profile stored: {id}"))
+            }
+            GamingAction::RemoveGame { id } => {
+                let before = next.settings.games.len();
+                next.settings.games.retain(|g| &g.id != id);
+                if next.settings.games.len() == before {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "game profile {id:?} refused: no such profile"
+                    )));
+                }
+                Ok(format!("game profile removed stored: {id}"))
+            }
+            GamingAction::Reset => {
+                if !allow_loosen {
+                    return Err(refuse_loosen("gaming", "reset"));
+                }
+                next = GamingState::default();
+                Ok("gaming section reset stored".into())
+            }
+        })();
+        match result {
+            Ok(message) => commit20(
+                &self.roots,
+                "gaming",
+                next.to_text(),
+                next,
+                &mut self.state,
+                message,
+                "game-mode/overlay/capture/controller host legs owed (nothing was launched or recorded)",
+            ),
+            Err(out) => out,
+        }
+    }
+}
+
+// ---- Accessibility ----
+
+const A11Y_EXTRAS20: ExtraSpec20 = &[
+    ("cursor_colour", ExtraKind20::Colour, "#000000"),
+    ("text_cursor_indicator", ExtraKind20::Bool, "false"),
+    ("text_cursor_colour", ExtraKind20::Colour, "#ff0000"),
+    ("text_cursor_thickness_px", ExtraKind20::Num(1, 8), "2"),
+    ("magnifier_increment_pct", ExtraKind20::Num(5, 100), "25"),
+    (
+        "high_contrast_theme",
+        ExtraKind20::Choice(&["black", "white", "desert", "dusk"]),
+        "black",
+    ),
+    ("toggle_keys", ExtraKind20::Bool, "false"),
+    ("eye_control", ExtraKind20::Bool, "false"),
+    ("voice_access", ExtraKind20::Bool, "false"),
+];
+
+/// The accessibility model ships no text form, so the surface
+/// owns this canonical key grammar for every model field.
+fn a11y_to_text20(s: &AccessibilitySettings) -> String {
+    let v = &s.vision;
+    let h = &s.hearing;
+    let m = &s.mobility;
+    let a = &s.agent;
+    let grants = a
+        .grants
+        .iter()
+        .map(|g| {
+            format!(
+                "{}:{}:{}",
+                g.action.as_str(),
+                g.permission.as_str(),
+                g.expires_at_unix
+                    .map(|n| n.to_string())
+                    .unwrap_or("-".into())
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(";");
+    let pairs: Vec<(String, String)> = vec![
+        (
+            "vision.contrast_mode".into(),
+            v.contrast_mode.as_str().into(),
+        ),
+        (
+            "vision.custom_foreground".into(),
+            v.custom_foreground.to_hex(),
+        ),
+        (
+            "vision.custom_background".into(),
+            v.custom_background.to_hex(),
+        ),
+        ("vision.custom_link".into(), v.custom_link.to_hex()),
+        ("vision.text_scale_pct".into(), v.text_scale_pct.to_string()),
+        ("vision.bold_text".into(), v.bold_text.to_string()),
+        (
+            "vision.text_spacing_pct".into(),
+            v.text_spacing_pct.to_string(),
+        ),
+        ("vision.cursor_size_px".into(), v.cursor_size_px.to_string()),
+        (
+            "vision.focus_indicator_px".into(),
+            v.focus_indicator_px.to_string(),
+        ),
+        ("vision.reduce_motion".into(), v.reduce_motion.to_string()),
+        (
+            "vision.reduce_transparency".into(),
+            v.reduce_transparency.to_string(),
+        ),
+        (
+            "vision.magnifier.enabled".into(),
+            v.magnifier.enabled.to_string(),
+        ),
+        (
+            "vision.magnifier.zoom_pct".into(),
+            v.magnifier.zoom_pct.to_string(),
+        ),
+        (
+            "vision.magnifier.mode".into(),
+            v.magnifier.mode.as_str().into(),
+        ),
+        (
+            "vision.magnifier.lens_width_pct".into(),
+            v.magnifier.lens_width_pct.to_string(),
+        ),
+        (
+            "vision.magnifier.lens_height_pct".into(),
+            v.magnifier.lens_height_pct.to_string(),
+        ),
+        (
+            "vision.magnifier.follow_keyboard_focus".into(),
+            v.magnifier.follow_keyboard_focus.to_string(),
+        ),
+        (
+            "vision.magnifier.follow_text_caret".into(),
+            v.magnifier.follow_text_caret.to_string(),
+        ),
+        (
+            "vision.magnifier.follow_mouse".into(),
+            v.magnifier.follow_mouse.to_string(),
+        ),
+        (
+            "vision.magnifier.smooth_edges".into(),
+            v.magnifier.smooth_edges.to_string(),
+        ),
+        (
+            "vision.narrator.enabled".into(),
+            v.narrator.enabled.to_string(),
+        ),
+        (
+            "vision.narrator.start_at_sign_in".into(),
+            v.narrator.start_at_sign_in.to_string(),
+        ),
+        (
+            "vision.narrator.voice_id".into(),
+            esc18(&v.narrator.voice_id),
+        ),
+        (
+            "vision.narrator.rate_wpm".into(),
+            v.narrator.rate_wpm.to_string(),
+        ),
+        (
+            "vision.narrator.pitch_pct".into(),
+            v.narrator.pitch_pct.to_string(),
+        ),
+        (
+            "vision.narrator.volume_pct".into(),
+            v.narrator.volume_pct.to_string(),
+        ),
+        (
+            "vision.narrator.verbosity".into(),
+            v.narrator.verbosity.as_str().into(),
+        ),
+        (
+            "vision.narrator.announce_punctuation".into(),
+            v.narrator.announce_punctuation.to_string(),
+        ),
+        (
+            "vision.narrator.read_hovered_text".into(),
+            v.narrator.read_hovered_text.to_string(),
+        ),
+        (
+            "vision.narrator.highlight_caret".into(),
+            v.narrator.highlight_caret.to_string(),
+        ),
+        (
+            "vision.color_filter.enabled".into(),
+            v.color_filter.enabled.to_string(),
+        ),
+        (
+            "vision.color_filter.kind".into(),
+            v.color_filter.kind.as_str().into(),
+        ),
+        (
+            "vision.color_filter.intensity_pct".into(),
+            v.color_filter.intensity_pct.to_string(),
+        ),
+        (
+            "hearing.captions.enabled".into(),
+            h.captions.enabled.to_string(),
+        ),
+        (
+            "hearing.captions.live_captions".into(),
+            h.captions.live_captions.to_string(),
+        ),
+        (
+            "hearing.captions.language".into(),
+            esc18(&h.captions.language),
+        ),
+        (
+            "hearing.captions.font_scale_pct".into(),
+            h.captions.font_scale_pct.to_string(),
+        ),
+        (
+            "hearing.captions.foreground".into(),
+            h.captions.foreground.to_hex(),
+        ),
+        (
+            "hearing.captions.background".into(),
+            h.captions.background.to_hex(),
+        ),
+        (
+            "hearing.captions.background_opacity_pct".into(),
+            h.captions.background_opacity_pct.to_string(),
+        ),
+        (
+            "hearing.captions.position".into(),
+            h.captions.position.as_str().into(),
+        ),
+        (
+            "hearing.captions.show_speaker_labels".into(),
+            h.captions.show_speaker_labels.to_string(),
+        ),
+        (
+            "hearing.captions.filter_profanity".into(),
+            h.captions.filter_profanity.to_string(),
+        ),
+        ("hearing.mono_audio".into(), h.mono_audio.to_string()),
+        (
+            "hearing.audio_balance_pct".into(),
+            h.audio_balance_pct.to_string(),
+        ),
+        ("hearing.visual_alerts".into(), h.visual_alerts.to_string()),
+        (
+            "hearing.flash_for_alerts".into(),
+            h.flash_for_alerts.to_string(),
+        ),
+        (
+            "mobility.sticky_keys.enabled".into(),
+            m.sticky_keys.enabled.to_string(),
+        ),
+        (
+            "mobility.sticky_keys.lock_modifier_on_double_press".into(),
+            m.sticky_keys.lock_modifier_on_double_press.to_string(),
+        ),
+        (
+            "mobility.sticky_keys.beep_on_modifier".into(),
+            m.sticky_keys.beep_on_modifier.to_string(),
+        ),
+        (
+            "mobility.sticky_keys.shortcut_enabled".into(),
+            m.sticky_keys.shortcut_enabled.to_string(),
+        ),
+        (
+            "mobility.filter_keys.enabled".into(),
+            m.filter_keys.enabled.to_string(),
+        ),
+        (
+            "mobility.filter_keys.slow_keys_delay_ms".into(),
+            m.filter_keys.slow_keys_delay_ms.to_string(),
+        ),
+        (
+            "mobility.filter_keys.bounce_keys_delay_ms".into(),
+            m.filter_keys.bounce_keys_delay_ms.to_string(),
+        ),
+        (
+            "mobility.filter_keys.repeat_delay_ms".into(),
+            m.filter_keys.repeat_delay_ms.to_string(),
+        ),
+        (
+            "mobility.filter_keys.repeat_rate_per_sec".into(),
+            m.filter_keys.repeat_rate_per_sec.to_string(),
+        ),
+        (
+            "mobility.mouse_keys.enabled".into(),
+            m.mouse_keys.enabled.to_string(),
+        ),
+        (
+            "mobility.mouse_keys.max_speed_px_per_sec".into(),
+            m.mouse_keys.max_speed_px_per_sec.to_string(),
+        ),
+        (
+            "mobility.mouse_keys.acceleration_ms".into(),
+            m.mouse_keys.acceleration_ms.to_string(),
+        ),
+        (
+            "mobility.mouse_keys.ctrl_shift_adjusts_speed".into(),
+            m.mouse_keys.ctrl_shift_adjusts_speed.to_string(),
+        ),
+        (
+            "mobility.voice_control.enabled".into(),
+            m.voice_control.enabled.to_string(),
+        ),
+        (
+            "mobility.voice_control.language".into(),
+            esc18(&m.voice_control.language),
+        ),
+        (
+            "mobility.voice_control.require_wake_phrase".into(),
+            m.voice_control.require_wake_phrase.to_string(),
+        ),
+        (
+            "mobility.voice_control.wake_phrase".into(),
+            esc18(&m.voice_control.wake_phrase),
+        ),
+        (
+            "mobility.voice_control.allow_destructive_commands".into(),
+            m.voice_control.allow_destructive_commands.to_string(),
+        ),
+        (
+            "mobility.voice_control.confirm_destructive_commands".into(),
+            m.voice_control.confirm_destructive_commands.to_string(),
+        ),
+        (
+            "mobility.voice_control.show_command_overlay".into(),
+            m.voice_control.show_command_overlay.to_string(),
+        ),
+        (
+            "mobility.on_screen_keyboard".into(),
+            m.on_screen_keyboard.to_string(),
+        ),
+        (
+            "mobility.dwell_click.enabled".into(),
+            m.dwell_click.enabled.to_string(),
+        ),
+        (
+            "mobility.dwell_click.dwell_time_ms".into(),
+            m.dwell_click.dwell_time_ms.to_string(),
+        ),
+        (
+            "mobility.dwell_click.movement_tolerance_px".into(),
+            m.dwell_click.movement_tolerance_px.to_string(),
+        ),
+        ("agent.enabled".into(), a.enabled.to_string()),
+        (
+            "agent.default_permission".into(),
+            a.default_permission.as_str().into(),
+        ),
+        ("agent.grants".into(), grants),
+        (
+            "agent.allow_background_actions".into(),
+            a.allow_background_actions.to_string(),
+        ),
+        (
+            "agent.session_timeout_minutes".into(),
+            a.session_timeout_minutes.to_string(),
+        ),
+        ("agent.audit.enabled".into(), a.audit.enabled.to_string()),
+        (
+            "agent.audit.log_allowed".into(),
+            a.audit.log_allowed.to_string(),
+        ),
+        (
+            "agent.audit.log_denied".into(),
+            a.audit.log_denied.to_string(),
+        ),
+        ("agent.audit.log_asks".into(), a.audit.log_asks.to_string()),
+        (
+            "agent.audit.log_setting_changes".into(),
+            a.audit.log_setting_changes.to_string(),
+        ),
+        (
+            "agent.audit.redact_sensitive_content".into(),
+            a.audit.redact_sensitive_content.to_string(),
+        ),
+        (
+            "agent.audit.retention_days".into(),
+            a.audit.retention_days.to_string(),
+        ),
+        (
+            "agent.audit.max_entries".into(),
+            a.audit.max_entries.to_string(),
+        ),
+    ];
+    let mut out = String::new();
+    for (k, v) in pairs {
+        out.push_str(&format!("{k}={v}\n"));
+    }
+    out
+}
+
+/// Strict parse of the surface-owned accessibility grammar:
+/// unknown/duplicate keys and non-canonical values refuse.
+fn a11y_parse20(text: &str) -> Result<AccessibilitySettings, String> {
+    let supplied = kv18(text, "accessibility")?;
+    let mut s = AccessibilitySettings::default();
+    for (k, v) in &supplied {
+        let bad = || format!("accessibility state refused: {k} value {v:?} is not valid");
+        let b = |slot: &mut bool| -> Result<(), String> {
+            *slot = bool18("accessibility", k, v)?;
+            Ok(())
+        };
+        macro_rules! num {
+            ($slot:expr) => {
+                $slot = v.parse().map_err(|_| bad())?
+            };
+        }
+        match k.as_str() {
+            "vision.contrast_mode" => {
+                s.vision.contrast_mode = ContrastMode::parse(v).ok_or_else(bad)?
+            }
+            "vision.custom_foreground" => {
+                s.vision.custom_foreground = A11yRgb::parse_hex(v).ok_or_else(bad)?
+            }
+            "vision.custom_background" => {
+                s.vision.custom_background = A11yRgb::parse_hex(v).ok_or_else(bad)?
+            }
+            "vision.custom_link" => s.vision.custom_link = A11yRgb::parse_hex(v).ok_or_else(bad)?,
+            "vision.text_scale_pct" => num!(s.vision.text_scale_pct),
+            "vision.bold_text" => b(&mut s.vision.bold_text)?,
+            "vision.text_spacing_pct" => num!(s.vision.text_spacing_pct),
+            "vision.cursor_size_px" => num!(s.vision.cursor_size_px),
+            "vision.focus_indicator_px" => num!(s.vision.focus_indicator_px),
+            "vision.reduce_motion" => b(&mut s.vision.reduce_motion)?,
+            "vision.reduce_transparency" => b(&mut s.vision.reduce_transparency)?,
+            "vision.magnifier.enabled" => b(&mut s.vision.magnifier.enabled)?,
+            "vision.magnifier.zoom_pct" => num!(s.vision.magnifier.zoom_pct),
+            "vision.magnifier.mode" => {
+                s.vision.magnifier.mode = MagnifierMode::parse(v).ok_or_else(bad)?
+            }
+            "vision.magnifier.lens_width_pct" => num!(s.vision.magnifier.lens_width_pct),
+            "vision.magnifier.lens_height_pct" => num!(s.vision.magnifier.lens_height_pct),
+            "vision.magnifier.follow_keyboard_focus" => {
+                b(&mut s.vision.magnifier.follow_keyboard_focus)?
+            }
+            "vision.magnifier.follow_text_caret" => b(&mut s.vision.magnifier.follow_text_caret)?,
+            "vision.magnifier.follow_mouse" => b(&mut s.vision.magnifier.follow_mouse)?,
+            "vision.magnifier.smooth_edges" => b(&mut s.vision.magnifier.smooth_edges)?,
+            "vision.narrator.enabled" => b(&mut s.vision.narrator.enabled)?,
+            "vision.narrator.start_at_sign_in" => b(&mut s.vision.narrator.start_at_sign_in)?,
+            "vision.narrator.voice_id" => {
+                s.vision.narrator.voice_id = clean18("accessibility", "voice id", &unesc18(v)?, 64)?
+            }
+            "vision.narrator.rate_wpm" => num!(s.vision.narrator.rate_wpm),
+            "vision.narrator.pitch_pct" => num!(s.vision.narrator.pitch_pct),
+            "vision.narrator.volume_pct" => num!(s.vision.narrator.volume_pct),
+            "vision.narrator.verbosity" => {
+                s.vision.narrator.verbosity = NarratorVerbosity::parse(v).ok_or_else(bad)?
+            }
+            "vision.narrator.announce_punctuation" => {
+                b(&mut s.vision.narrator.announce_punctuation)?
+            }
+            "vision.narrator.read_hovered_text" => b(&mut s.vision.narrator.read_hovered_text)?,
+            "vision.narrator.highlight_caret" => b(&mut s.vision.narrator.highlight_caret)?,
+            "vision.color_filter.enabled" => b(&mut s.vision.color_filter.enabled)?,
+            "vision.color_filter.kind" => {
+                s.vision.color_filter.kind = A11yColorFilterKind::parse(v).ok_or_else(bad)?
+            }
+            "vision.color_filter.intensity_pct" => num!(s.vision.color_filter.intensity_pct),
+            "hearing.captions.enabled" => b(&mut s.hearing.captions.enabled)?,
+            "hearing.captions.live_captions" => b(&mut s.hearing.captions.live_captions)?,
+            "hearing.captions.language" => {
+                s.hearing.captions.language =
+                    clean18("accessibility", "caption language", &unesc18(v)?, 16)?
+            }
+            "hearing.captions.font_scale_pct" => num!(s.hearing.captions.font_scale_pct),
+            "hearing.captions.foreground" => {
+                s.hearing.captions.foreground = A11yRgb::parse_hex(v).ok_or_else(bad)?
+            }
+            "hearing.captions.background" => {
+                s.hearing.captions.background = A11yRgb::parse_hex(v).ok_or_else(bad)?
+            }
+            "hearing.captions.background_opacity_pct" => {
+                num!(s.hearing.captions.background_opacity_pct)
+            }
+            "hearing.captions.position" => {
+                s.hearing.captions.position = CaptionPosition::parse(v).ok_or_else(bad)?
+            }
+            "hearing.captions.show_speaker_labels" => {
+                b(&mut s.hearing.captions.show_speaker_labels)?
+            }
+            "hearing.captions.filter_profanity" => b(&mut s.hearing.captions.filter_profanity)?,
+            "hearing.mono_audio" => b(&mut s.hearing.mono_audio)?,
+            "hearing.audio_balance_pct" => num!(s.hearing.audio_balance_pct),
+            "hearing.visual_alerts" => b(&mut s.hearing.visual_alerts)?,
+            "hearing.flash_for_alerts" => b(&mut s.hearing.flash_for_alerts)?,
+            "mobility.sticky_keys.enabled" => b(&mut s.mobility.sticky_keys.enabled)?,
+            "mobility.sticky_keys.lock_modifier_on_double_press" => {
+                b(&mut s.mobility.sticky_keys.lock_modifier_on_double_press)?
+            }
+            "mobility.sticky_keys.beep_on_modifier" => {
+                b(&mut s.mobility.sticky_keys.beep_on_modifier)?
+            }
+            "mobility.sticky_keys.shortcut_enabled" => {
+                b(&mut s.mobility.sticky_keys.shortcut_enabled)?
+            }
+            "mobility.filter_keys.enabled" => b(&mut s.mobility.filter_keys.enabled)?,
+            "mobility.filter_keys.slow_keys_delay_ms" => {
+                num!(s.mobility.filter_keys.slow_keys_delay_ms)
+            }
+            "mobility.filter_keys.bounce_keys_delay_ms" => {
+                num!(s.mobility.filter_keys.bounce_keys_delay_ms)
+            }
+            "mobility.filter_keys.repeat_delay_ms" => {
+                num!(s.mobility.filter_keys.repeat_delay_ms)
+            }
+            "mobility.filter_keys.repeat_rate_per_sec" => {
+                num!(s.mobility.filter_keys.repeat_rate_per_sec)
+            }
+            "mobility.mouse_keys.enabled" => b(&mut s.mobility.mouse_keys.enabled)?,
+            "mobility.mouse_keys.max_speed_px_per_sec" => {
+                num!(s.mobility.mouse_keys.max_speed_px_per_sec)
+            }
+            "mobility.mouse_keys.acceleration_ms" => num!(s.mobility.mouse_keys.acceleration_ms),
+            "mobility.mouse_keys.ctrl_shift_adjusts_speed" => {
+                b(&mut s.mobility.mouse_keys.ctrl_shift_adjusts_speed)?
+            }
+            "mobility.voice_control.enabled" => b(&mut s.mobility.voice_control.enabled)?,
+            "mobility.voice_control.language" => {
+                s.mobility.voice_control.language =
+                    clean18("accessibility", "voice language", &unesc18(v)?, 16)?
+            }
+            "mobility.voice_control.require_wake_phrase" => {
+                b(&mut s.mobility.voice_control.require_wake_phrase)?
+            }
+            "mobility.voice_control.wake_phrase" => {
+                s.mobility.voice_control.wake_phrase = if v.is_empty() {
+                    String::new()
+                } else {
+                    clean18("accessibility", "wake phrase", &unesc18(v)?, 64)?
+                }
+            }
+            "mobility.voice_control.allow_destructive_commands" => {
+                b(&mut s.mobility.voice_control.allow_destructive_commands)?
+            }
+            "mobility.voice_control.confirm_destructive_commands" => {
+                b(&mut s.mobility.voice_control.confirm_destructive_commands)?
+            }
+            "mobility.voice_control.show_command_overlay" => {
+                b(&mut s.mobility.voice_control.show_command_overlay)?
+            }
+            "mobility.on_screen_keyboard" => b(&mut s.mobility.on_screen_keyboard)?,
+            "mobility.dwell_click.enabled" => b(&mut s.mobility.dwell_click.enabled)?,
+            "mobility.dwell_click.dwell_time_ms" => num!(s.mobility.dwell_click.dwell_time_ms),
+            "mobility.dwell_click.movement_tolerance_px" => {
+                num!(s.mobility.dwell_click.movement_tolerance_px)
+            }
+            "agent.enabled" => b(&mut s.agent.enabled)?,
+            "agent.default_permission" => {
+                s.agent.default_permission = A11yPermission::parse(v).ok_or_else(bad)?
+            }
+            "agent.grants" => {
+                s.agent.grants = if v.is_empty() {
+                    Vec::new()
+                } else {
+                    v.split(';')
+                        .map(|entry| {
+                            let f: Vec<&str> = entry.split(':').collect();
+                            if f.len() != 3 {
+                                return Err(bad());
+                            }
+                            Ok(AgentGrant {
+                                action: A11yAgentAction::parse(f[0]).ok_or_else(bad)?,
+                                permission: A11yPermission::parse(f[1]).ok_or_else(bad)?,
+                                expires_at_unix: if f[2] == "-" {
+                                    None
+                                } else {
+                                    Some(f[2].parse().map_err(|_| bad())?)
+                                },
+                            })
+                        })
+                        .collect::<Result<Vec<_>, String>>()?
+                }
+            }
+            "agent.allow_background_actions" => b(&mut s.agent.allow_background_actions)?,
+            "agent.session_timeout_minutes" => num!(s.agent.session_timeout_minutes),
+            "agent.audit.enabled" => b(&mut s.agent.audit.enabled)?,
+            "agent.audit.log_allowed" => b(&mut s.agent.audit.log_allowed)?,
+            "agent.audit.log_denied" => b(&mut s.agent.audit.log_denied)?,
+            "agent.audit.log_asks" => b(&mut s.agent.audit.log_asks)?,
+            "agent.audit.log_setting_changes" => b(&mut s.agent.audit.log_setting_changes)?,
+            "agent.audit.redact_sensitive_content" => {
+                b(&mut s.agent.audit.redact_sensitive_content)?
+            }
+            "agent.audit.retention_days" => num!(s.agent.audit.retention_days),
+            "agent.audit.max_entries" => num!(s.agent.audit.max_entries),
+            other => {
+                return Err(format!(
+                    "accessibility state refused: unknown key {other:?}"
+                ))
+            }
+        }
+    }
+    strict_model20("accessibility", text, &a11y_to_text20(&s))?;
+    if let Err(errors) = s.validate() {
+        return Err(format!("accessibility state refused: {errors:?}"));
+    }
+    Ok(s)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AccessibilityState {
+    pub settings: AccessibilitySettings,
+    pub extras: Vec<(String, String)>,
+}
+
+impl Default for AccessibilityState {
+    fn default() -> Self {
+        AccessibilityState {
+            settings: AccessibilitySettings::default(),
+            extras: Vec::new(),
+        }
+    }
+}
+
+impl AccessibilityState {
+    pub fn extra(&self, key: &str) -> String {
+        extra_get20(&self.extras, A11Y_EXTRAS20, key)
+    }
+    pub fn to_text(&self) -> String {
+        let mut s = a11y_to_text20(&self.settings);
+        s.push_str(&surface_lines19(&extra_lines20(
+            &self.extras,
+            A11Y_EXTRAS20,
+        )));
+        s
+    }
+    pub fn parse_checked(text: &str) -> Result<AccessibilityState, String> {
+        let (model, extra) = split_surface19(text, "accessibility")?;
+        Ok(AccessibilityState {
+            settings: a11y_parse20(&model)?,
+            extras: extra_parse20("accessibility", A11Y_EXTRAS20, &extra)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AccessibilityAction {
+    Set {
+        key: String,
+        value: String,
+    },
+    /// low-vision | hearing | mobility (user-only: a preset
+    /// rewrites a whole section).
+    ApplyPreset {
+        which: String,
+    },
+    Reset,
+}
+
+surface_shell20!(AccessibilitySurface, AccessibilityState, "accessibility");
+
+impl AccessibilitySurface {
+    pub fn state_rows(&self) -> Vec<String> {
+        let s = &self.state.settings;
+        let v = &s.vision;
+        let caption_ratio = s
+            .hearing
+            .captions
+            .foreground
+            .contrast_ratio(s.hearing.captions.background);
+        let custom_ratio = v.custom_foreground.contrast_ratio(v.custom_background);
+        let mut out = vec![
+            format!("attached:{}", self.attached()),
+            format!("enabled_features:{}", s.enabled_features().join(",")),
+            format!("contrast_mode:{}", v.contrast_mode.as_str()),
+            format!(
+                "high_contrast_theme:{}",
+                self.state.extra("high_contrast_theme")
+            ),
+            format!("custom_contrast:{custom_ratio:.2}"),
+            format!("text_scale_pct:{}", v.text_scale_pct),
+            "text_size_link:display-graphics".into(),
+            format!("cursor_size_px:{}", v.cursor_size_px),
+            format!("cursor_colour:{}", self.state.extra("cursor_colour")),
+            format!(
+                "text_cursor_indicator:{}",
+                self.state.extra("text_cursor_indicator")
+            ),
+            format!("magnifier:{}", v.magnifier.enabled),
+            format!("magnifier_zoom_pct:{}", v.magnifier.zoom_pct),
+            format!(
+                "magnifier_increment_pct:{}",
+                self.state.extra("magnifier_increment_pct")
+            ),
+            format!("magnifier_mode:{}", v.magnifier.mode.as_str()),
+            format!("color_filter:{}", v.color_filter.enabled),
+            format!("color_filter_kind:{}", v.color_filter.kind.as_str()),
+            format!(
+                "color_filter_intensity_pct:{}",
+                v.color_filter.intensity_pct
+            ),
+            format!("narrator:{}", v.narrator.enabled),
+            format!("narrator_voice:{}", v.narrator.voice_id),
+            format!("narrator_rate_wpm:{}", v.narrator.rate_wpm),
+            format!("narrator_verbosity:{}", v.narrator.verbosity.as_str()),
+            format!("captions:{}", s.hearing.captions.enabled),
+            format!("caption_contrast:{caption_ratio:.2}"),
+            format!("mono_audio:{}", s.hearing.mono_audio),
+            "mono_link:sound-mic".into(),
+            format!("visual_alerts:{}", s.hearing.visual_alerts),
+            format!("flash_for_alerts:{}", s.hearing.flash_for_alerts),
+            format!("sticky_keys:{}", s.mobility.sticky_keys.enabled),
+            format!("filter_keys:{}", s.mobility.filter_keys.enabled),
+            format!("toggle_keys:{}", self.state.extra("toggle_keys")),
+            format!("on_screen_keyboard:{}", s.mobility.on_screen_keyboard),
+            format!("voice_control:{}", s.mobility.voice_control.enabled),
+            format!("voice_access:{}", self.state.extra("voice_access")),
+            format!("eye_control:{}", self.state.extra("eye_control")),
+        ];
+        for (k, val) in kv20(&a11y_to_text20(s), "accessibility").unwrap_or_default() {
+            out.push(format!("setting:{k}:{val}"));
+        }
+        if let Some(e) = &self.load_error {
+            out.push(format!("load_error:{e}"));
+        }
+        out.push("backend:stored preference; magnifier, colour-filter, narrator/screen-reader, caption and input host legs apply these, nothing is magnified, filtered or spoken from here".into());
+        out
+    }
+    pub fn plan_rows(&self, what: &str, arg: &str) -> Vec<String> {
+        let s = &self.state.settings;
+        let mut out = vec![format!("plan:{what}")];
+        match what {
+            "contrast-preview" => {
+                let fg = s.vision.custom_foreground;
+                let bg = s.vision.custom_background;
+                out.push(format!(
+                    "plan_contrast:custom text {fg} on {bg} is {:.2}:1, rating {:?}",
+                    fg.contrast_ratio(bg),
+                    contrast_rating(fg, bg, TextUsage::Normal)
+                ));
+                out.push(format!(
+                    "plan_contrast:captions {:.2}:1 at {}% font, {} position",
+                    s.hearing
+                        .captions
+                        .foreground
+                        .contrast_ratio(s.hearing.captions.background),
+                    s.hearing.captions.font_scale_pct,
+                    s.hearing.captions.position.as_str()
+                ));
+                out.push("execution:preview only; contrast-checked, nothing is repainted".into());
+            }
+            "narrator-plan" => {
+                out.push(format!(
+                    "plan_narrator:voice {}, {} wpm, pitch {}%, verbosity {} (screen-reader backend leg owed; no speech is produced here)",
+                    s.vision.narrator.voice_id,
+                    s.vision.narrator.rate_wpm,
+                    s.vision.narrator.pitch_pct,
+                    s.vision.narrator.verbosity.as_str()
+                ));
+                out.push("execution:preview only".into());
+            }
+            "magnifier-plan" => {
+                out.push(format!(
+                    "plan_magnifier:{} at {}% in {} mode, increment {}%, follow focus/caret/mouse {}/{}/{}",
+                    s.vision.magnifier.enabled,
+                    s.vision.magnifier.zoom_pct,
+                    s.vision.magnifier.mode.as_str(),
+                    self.state.extra("magnifier_increment_pct"),
+                    s.vision.magnifier.follow_keyboard_focus,
+                    s.vision.magnifier.follow_text_caret,
+                    s.vision.magnifier.follow_mouse
+                ));
+                out.push("execution:preview only; compositor magnifier leg owed".into());
+            }
+            "eye-control-plan" => {
+                out.push(format!(
+                    "plan_eye_control:eye control {}, dwell click {} at {} ms (tracker hardware and driver leg owed; no gaze is read here)",
+                    self.state.extra("eye_control"),
+                    s.mobility.dwell_click.enabled,
+                    s.mobility.dwell_click.dwell_time_ms
+                ));
+                out.push("execution:preview only".into());
+            }
+            "voice-access-plan" => {
+                out.push(format!(
+                    "plan_voice_access:voice access {}, voice control {}, wake phrase required {}, destructive allowed {} (speech backend leg owed; nothing is listened to here)",
+                    self.state.extra("voice_access"),
+                    s.mobility.voice_control.enabled,
+                    s.mobility.voice_control.require_wake_phrase,
+                    s.mobility.voice_control.allow_destructive_commands
+                ));
+                out.push("execution:preview only".into());
+            }
+            "apply-host" => {
+                out.push(format!(
+                    "plan_apply:the accessibility host legs would apply the stored prefs for {arg:?} with user confirmation"
+                ));
+                out.push("execution:preview only; nothing was magnified, filtered or spoken".into());
+            }
+            other => out.push(format!(
+                "plan_refused:unknown accessibility plan {other:?}; use contrast-preview, narrator-plan, magnifier-plan, eye-control-plan, voice-access-plan or apply-host"
+            )),
+        }
+        out
+    }
+    pub fn apply(&mut self, action: AccessibilityAction, allow_loosen: bool) -> SurfaceOutcome {
+        if let Some(e) = &self.load_error {
+            return SurfaceOutcome::refused(format!("accessibility write refused: {e}"));
+        }
+        let mut next = self.state.clone();
+        let result: Result<String, SurfaceOutcome> = (|| match &action {
+            AccessibilityAction::Set { key, value } => {
+                if let Some(extra_key) = key.strip_prefix("surface.") {
+                    let canonical =
+                        extra_validate20("accessibility", A11Y_EXTRAS20, extra_key, value)
+                            .map_err(SurfaceOutcome::refused)?;
+                    tighten20(
+                        "accessibility",
+                        extra_key,
+                        &next.extra(extra_key),
+                        &canonical,
+                        allow_loosen,
+                    )?;
+                    next.extras.retain(|(k, _)| k != extra_key);
+                    next.extras.push((extra_key.to_string(), canonical.clone()));
+                    return Ok(format!("accessibility {extra_key} stored: {canonical}"));
+                }
+                let old = key_value20(&a11y_to_text20(&next.settings), key).ok_or_else(|| {
+                    SurfaceOutcome::refused(format!(
+                        "accessibility key {key:?} refused: unknown key"
+                    ))
+                })?;
+                tighten20("accessibility", key, &old, value, allow_loosen)?;
+                let candidate =
+                    a11y_parse20(&set_key20(&a11y_to_text20(&next.settings), key, value))
+                        .map_err(SurfaceOutcome::refused)?;
+                next.settings = candidate;
+                Ok(format!("accessibility {key} stored: {value}"))
+            }
+            AccessibilityAction::ApplyPreset { which } => {
+                if !allow_loosen {
+                    return Err(refuse_loosen("accessibility", "preset apply"));
+                }
+                next.settings = match which.as_str() {
+                    "low-vision" => AccessibilitySettings::low_vision_preset(),
+                    "hearing" => AccessibilitySettings::hearing_preset(),
+                    "mobility" => AccessibilitySettings::mobility_preset(),
+                    other => {
+                        return Err(SurfaceOutcome::refused(format!(
+                            "accessibility preset {other:?} refused: use low-vision, hearing or mobility"
+                        )))
+                    }
+                };
+                Ok(format!("accessibility preset stored: {which}"))
+            }
+            AccessibilityAction::Reset => {
+                if !allow_loosen {
+                    return Err(refuse_loosen("accessibility", "reset"));
+                }
+                next = AccessibilityState::default();
+                Ok("accessibility section reset stored".into())
+            }
+        })();
+        match result {
+            Ok(message) => commit20(
+                &self.roots,
+                "accessibility",
+                next.to_text(),
+                next,
+                &mut self.state,
+                message,
+                "magnifier/filter/narrator/caption/input host legs owed (nothing was magnified, filtered or spoken)",
+            ),
+            Err(out) => out,
+        }
+    }
+}
+
+// ---- Multitasking ----
+
+const MT_EXTRAS20: ExtraSpec20 = &[
+    (
+        "alt_tab_tabs",
+        ExtraKind20::Choice(&["windows-only", "windows-and-tabs", "tabs-only"]),
+        "windows-only",
+    ),
+    ("alt_tab_tab_count", ExtraKind20::Num(0, 20), "3"),
+    ("timeline_enabled", ExtraKind20::Bool, "false"),
+    ("timeline_days", ExtraKind20::Num(1, 365), "30"),
+    ("cross_device_resume", ExtraKind20::Bool, "false"),
+    ("titlebar_double_click_minimise", ExtraKind20::Bool, "false"),
+    ("titlebar_shake_minimise", ExtraKind20::Bool, "true"),
+    ("snap_bar_on_drag_top", ExtraKind20::Bool, "true"),
+];
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MultitaskingState {
+    pub settings: MultitaskingSettings,
+    pub extras: Vec<(String, String)>,
+}
+
+impl Default for MultitaskingState {
+    fn default() -> Self {
+        MultitaskingState {
+            settings: MultitaskingSettings::default(),
+            extras: Vec::new(),
+        }
+    }
+}
+
+fn mt_errors20(s: &MultitaskingSettings) -> Vec<String> {
+    s.validate()
+        .into_iter()
+        .filter(|i| i.severity == MtSeverity::Error)
+        .map(|i| format!("{}: {}", i.field, i.message))
+        .collect()
+}
+
+impl MultitaskingState {
+    pub fn extra(&self, key: &str) -> String {
+        extra_get20(&self.extras, MT_EXTRAS20, key)
+    }
+    pub fn to_text(&self) -> String {
+        let mut s = self.settings.to_text();
+        s.push_str(&surface_lines19(&extra_lines20(&self.extras, MT_EXTRAS20)));
+        s
+    }
+    pub fn parse_checked(text: &str) -> Result<MultitaskingState, String> {
+        let (model, extra) = split_surface19(text, "multitasking")?;
+        let settings = MultitaskingSettings::parse(&model);
+        strict_model20("multitasking", &model, &settings.to_text())?;
+        let errors = mt_errors20(&settings);
+        if !errors.is_empty() {
+            return Err(format!("multitasking state refused: {errors:?}"));
+        }
+        Ok(MultitaskingState {
+            settings,
+            extras: extra_parse20("multitasking", MT_EXTRAS20, &extra)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MultitaskingAction {
+    Set { key: String, value: String },
+    RenameDesktop { index: usize, name: String },
+    Reset,
+}
+
+surface_shell20!(MultitaskingSurface, MultitaskingState, "multitasking");
+
+impl MultitaskingSurface {
+    pub fn state_rows(&self) -> Vec<String> {
+        let s = &self.state.settings;
+        let warnings = s
+            .validate()
+            .iter()
+            .filter(|i| i.severity == MtSeverity::Warning)
+            .count();
+        let mut out = vec![
+            format!("attached:{}", self.attached()),
+            format!("snap:{}", s.snap.enabled),
+            format!("snap_assist:{}", s.snap.snap_assist),
+            format!("snap_layouts:{}", s.snap.layouts.join(",")),
+            format!("snap_gap_px:{}", s.snap.gap_px),
+            format!("alt_tab:{}", s.alt_tab.enabled),
+            format!("alt_tab_scope:{}", s.alt_tab.scope.as_str()),
+            format!("alt_tab_order:{}", s.alt_tab.order.as_str()),
+            format!("alt_tab_tabs:{}", self.state.extra("alt_tab_tabs")),
+            format!(
+                "alt_tab_tab_count:{}",
+                self.state.extra("alt_tab_tab_count")
+            ),
+            format!("desktops:{}", s.workspaces.count),
+            format!("desktop_names:{}", s.workspaces.names.join(",")),
+            format!("desktop_mode:{}", s.workspaces.mode.as_str()),
+            "desktop_background_link:personalization-theme".into(),
+            format!("tiling:{}", s.tiling.mode.as_str()),
+            format!("shake:{}", s.shake.enabled),
+            format!(
+                "titlebar_shake_minimise:{}",
+                self.state.extra("titlebar_shake_minimise")
+            ),
+            format!(
+                "titlebar_double_click_minimise:{}",
+                self.state.extra("titlebar_double_click_minimise")
+            ),
+            format!("timeline:{}", self.state.extra("timeline_enabled")),
+            format!("timeline_days:{}", self.state.extra("timeline_days")),
+            format!(
+                "cross_device_resume:{}",
+                self.state.extra("cross_device_resume")
+            ),
+            "focus_link:focus".into(),
+            format!("warnings:{warnings}"),
+        ];
+        for (k, v) in kv20(&s.to_text(), "multitasking").unwrap_or_default() {
+            out.push(format!("setting:{k}:{v}"));
+        }
+        if let Some(e) = &self.load_error {
+            out.push(format!("load_error:{e}"));
+        }
+        out.push("backend:stored preference; compositor snap/tiling/desktop host leg applies these, no window is moved and no desktop is created or switched from here".into());
+        out
+    }
+    pub fn plan_rows(&self, what: &str, arg: &str) -> Vec<String> {
+        let s = &self.state.settings;
+        let mut out = vec![format!("plan:{what}")];
+        match what {
+            "snap-plan" => {
+                let id = if arg.is_empty() { "halves" } else { arg };
+                match snap_layout(id) {
+                    Some(layout) => {
+                        let rects = snap_rects(id, MtRect::new(0, 0, 1920, 1080), s.snap.gap_px);
+                        out.push(format!(
+                            "plan_snap:{} ({} zones) on a 1920x1080 work area with {}px gap: {}",
+                            layout.id,
+                            layout.zones.len(),
+                            s.snap.gap_px,
+                            rects
+                                .iter()
+                                .map(|r| format!("{}x{}@{},{}", r.w, r.h, r.x, r.y))
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        ));
+                        out.push("execution:preview only; compositor leg owed".into());
+                    }
+                    None => out.push(format!(
+                        "plan_refused:unknown snap layout {id:?}; layouts are {}",
+                        SNAP_LAYOUTS.iter().map(|l| l.id).collect::<Vec<_>>().join(", ")
+                    )),
+                }
+            }
+            "desktop-plan" => {
+                out.push(format!(
+                    "plan_desktops:{} desktops in {} mode, names [{}], taskbar scope {} (create/rename/switch are compositor actions with user confirmation)",
+                    s.workspaces.count,
+                    s.workspaces.mode.as_str(),
+                    s.workspaces.names.join(", "),
+                    s.workspaces.taskbar_scope.as_str()
+                ));
+                out.push("execution:preview only; per-desktop background lives in Personalization".into());
+            }
+            "alt-tab-plan" => {
+                out.push(format!(
+                    "plan_alt_tab:scope {}, order {}, tabs {} (up to {} per app), thumbnails {} at {}px",
+                    s.alt_tab.scope.as_str(),
+                    s.alt_tab.order.as_str(),
+                    self.state.extra("alt_tab_tabs"),
+                    self.state.extra("alt_tab_tab_count"),
+                    s.alt_tab.show_thumbnails,
+                    s.alt_tab.thumbnail_width_px
+                ));
+                out.push("execution:preview only".into());
+            }
+            "resume-plan" => {
+                out.push(format!(
+                    "plan_resume:cross-device resume {}, timeline {} for {} days (sync/account leg owed; no activity is collected or sent from here)",
+                    self.state.extra("cross_device_resume"),
+                    self.state.extra("timeline_enabled"),
+                    self.state.extra("timeline_days")
+                ));
+                out.push("execution:preview only".into());
+            }
+            "apply-host" => {
+                out.push("plan_apply:the compositor host leg would apply snap, tiling, Alt-Tab and desktop prefs with user confirmation".into());
+                out.push("execution:preview only; no window was moved".into());
+            }
+            other => out.push(format!(
+                "plan_refused:unknown multitasking plan {other:?}; use snap-plan, desktop-plan, alt-tab-plan, resume-plan or apply-host"
+            )),
+        }
+        out
+    }
+    pub fn apply(&mut self, action: MultitaskingAction, allow_loosen: bool) -> SurfaceOutcome {
+        if let Some(e) = &self.load_error {
+            return SurfaceOutcome::refused(format!("multitasking write refused: {e}"));
+        }
+        let mut next = self.state.clone();
+        let result: Result<String, SurfaceOutcome> = (|| match &action {
+            MultitaskingAction::Set { key, value } => {
+                if let Some(extra_key) = key.strip_prefix("surface.") {
+                    let canonical = extra_validate20("multitasking", MT_EXTRAS20, extra_key, value)
+                        .map_err(SurfaceOutcome::refused)?;
+                    tighten20(
+                        "multitasking",
+                        extra_key,
+                        &next.extra(extra_key),
+                        &canonical,
+                        allow_loosen,
+                    )?;
+                    next.extras.retain(|(k, _)| k != extra_key);
+                    next.extras.push((extra_key.to_string(), canonical.clone()));
+                    return Ok(format!("multitasking {extra_key} stored: {canonical}"));
+                }
+                let old = key_value20(&next.settings.to_text(), key).ok_or_else(|| {
+                    SurfaceOutcome::refused(format!(
+                        "multitasking key {key:?} refused: unknown key"
+                    ))
+                })?;
+                tighten20("multitasking", key, &old, value, allow_loosen)?;
+                let candidate =
+                    MultitaskingSettings::parse(&set_key20(&next.settings.to_text(), key, value));
+                strict_model20(
+                    "multitasking",
+                    &format!("{key}={value}\n"),
+                    &candidate.to_text(),
+                )
+                .map_err(SurfaceOutcome::refused)?;
+                let errors = mt_errors20(&candidate);
+                if !errors.is_empty() {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "multitasking {key} refused: {errors:?} (never clamped)"
+                    )));
+                }
+                next.settings = candidate;
+                Ok(format!("multitasking {key} stored: {value}"))
+            }
+            MultitaskingAction::RenameDesktop { index, name } => {
+                let name = clean18("multitasking", "desktop name", name, 32)
+                    .map_err(SurfaceOutcome::refused)?;
+                if name.contains([',', ';', '=']) {
+                    return Err(SurfaceOutcome::refused(
+                        "desktop name refused: reserved character",
+                    ));
+                }
+                if *index >= next.settings.workspaces.count {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "desktop {index} refused: only {} desktops stored",
+                        next.settings.workspaces.count
+                    )));
+                }
+                while next.settings.workspaces.names.len() <= *index {
+                    let n = next.settings.workspaces.names.len() + 1;
+                    next.settings.workspaces.names.push(format!("Desktop {n}"));
+                }
+                next.settings.workspaces.names[*index] = name.clone();
+                let errors = mt_errors20(&next.settings);
+                if !errors.is_empty() {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "desktop rename refused: {errors:?}"
+                    )));
+                }
+                Ok(format!("desktop {} renamed stored: {name}", index + 1))
+            }
+            MultitaskingAction::Reset => {
+                if !allow_loosen {
+                    return Err(refuse_loosen("multitasking", "reset"));
+                }
+                next = MultitaskingState::default();
+                Ok("multitasking section reset stored".into())
+            }
+        })();
+        match result {
+            Ok(message) => commit20(
+                &self.roots,
+                "multitasking",
+                next.to_text(),
+                next,
+                &mut self.state,
+                message,
+                "compositor snap/tiling/desktop host leg owed (no window was moved)",
+            ),
+            Err(out) => out,
+        }
+    }
+}
+
+// ---- Input ----
+
+const INPUT_EXTRAS20: ExtraSpec20 = &[
+    ("cursor_blink_ms", ExtraKind20::Num(0, 2000), "530"),
+    (
+        "scroll_mode",
+        ExtraKind20::Choice(&["lines", "page"]),
+        "lines",
+    ),
+    ("inactive_window_scroll", ExtraKind20::Bool, "true"),
+    ("touch_keyboard_enabled", ExtraKind20::Bool, "false"),
+    ("touch_keyboard_autoshow", ExtraKind20::Bool, "false"),
+    (
+        "pen_handedness",
+        ExtraKind20::Choice(&["right", "left"]),
+        "right",
+    ),
+    ("mouse_pointer_precision", ExtraKind20::Bool, "true"),
+];
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct InputState {
+    pub settings: InputSettings,
+    pub extras: Vec<(String, String)>,
+}
+
+impl Default for InputState {
+    fn default() -> Self {
+        InputState {
+            settings: InputSettings::default(),
+            extras: Vec::new(),
+        }
+    }
+}
+
+impl InputState {
+    pub fn extra(&self, key: &str) -> String {
+        extra_get20(&self.extras, INPUT_EXTRAS20, key)
+    }
+    pub fn to_text(&self) -> String {
+        let mut s = self.settings.to_config_text();
+        s.push_str(&surface_lines19(&extra_lines20(
+            &self.extras,
+            INPUT_EXTRAS20,
+        )));
+        s
+    }
+    pub fn parse_checked(text: &str) -> Result<InputState, String> {
+        let (model, extra) = split_surface19(text, "input")?;
+        let (settings, errors) = InputSettings::from_config_text(&model);
+        if !errors.is_empty() {
+            return Err(format!("input state refused: {errors:?}"));
+        }
+        strict_model20("input", &model, &settings.to_config_text())?;
+        let errors = settings.validate();
+        if !errors.is_empty() {
+            return Err(format!("input state refused: {errors:?}"));
+        }
+        if !settings.keyboard.conflicts().is_empty() {
+            return Err("input state refused: shortcut chords conflict".into());
+        }
+        Ok(InputState {
+            settings,
+            extras: extra_parse20("input", INPUT_EXTRAS20, &extra)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InputAction {
+    Set {
+        key: String,
+        value: String,
+    },
+    AddShortcut {
+        id: String,
+        chord: String,
+        action: String,
+    },
+    RemoveShortcut {
+        id: String,
+    },
+    Reset,
+}
+
+surface_shell20!(InputSurface, InputState, "input");
+
+impl InputSurface {
+    pub fn state_rows(&self) -> Vec<String> {
+        let s = &self.state.settings;
+        let mut out = vec![
+            format!("attached:{}", self.attached()),
+            format!("pointer_speed_pct:{}", s.pointer.speed_pct),
+            format!("primary_button:{}", s.pointer.primary_button.as_str()),
+            format!(
+                "pointer_precision:{}",
+                self.state.extra("mouse_pointer_precision")
+            ),
+            format!("scroll_lines:{}", s.pointer.scroll_lines),
+            format!("scroll_mode:{}", self.state.extra("scroll_mode")),
+            format!(
+                "inactive_window_scroll:{}",
+                self.state.extra("inactive_window_scroll")
+            ),
+            format!("keyboard_layout:{}", s.keyboard.layout),
+            format!("repeat_delay_ms:{}", s.keyboard.repeat_delay_ms),
+            format!("repeat_interval_ms:{}", s.keyboard.repeat_interval_ms),
+            format!("repeat_rate_hz:{:.1}", s.keyboard.repeat_rate_hz()),
+            format!("cursor_blink_ms:{}", self.state.extra("cursor_blink_ms")),
+            format!("shortcuts:{}", s.keyboard.shortcuts.len()),
+            format!("shortcut_conflicts:{}", s.keyboard.conflicts().len()),
+            format!("touchpad:{}", s.touchpad.enabled),
+            format!("touchpad_sensitivity_pct:{}", s.touchpad.sensitivity_pct),
+            format!("touchpad_palm_rejection:{}", s.touchpad.palm_rejection),
+            format!("pen:{}", s.pen.enabled),
+            format!("pen_handedness:{}", self.state.extra("pen_handedness")),
+            format!("pen_curve:{}", s.pen.curve.as_str()),
+            format!("touch:{}", s.touch.enabled),
+            format!("touch_feedback:{}", s.touch.feedback),
+            format!(
+                "touch_keyboard:{}",
+                self.state.extra("touch_keyboard_enabled")
+            ),
+        ];
+        for sc in &s.keyboard.shortcuts {
+            out.push(format!("shortcut:{}:{}:{}", sc.id, sc.chord, sc.action));
+        }
+        for (k, v) in kv20(&s.to_config_text(), "input").unwrap_or_default() {
+            out.push(format!("setting:{k}:{v}"));
+        }
+        if let Some(e) = &self.load_error {
+            out.push(format!("load_error:{e}"));
+        }
+        out.push("backend:stored preference; libinput/compositor input host leg applies these, no device is reconfigured from here".into());
+        out
+    }
+    pub fn plan_rows(&self, what: &str, arg: &str) -> Vec<String> {
+        let s = &self.state.settings;
+        let mut out = vec![format!("plan:{what}")];
+        match what {
+            "shortcut-conflicts" => {
+                let conflicts = s.keyboard.conflicts();
+                if conflicts.is_empty() {
+                    out.push(format!(
+                        "plan_shortcuts:{} shortcuts, no chord conflicts",
+                        s.keyboard.shortcuts.len()
+                    ));
+                } else {
+                    for (a, b) in conflicts {
+                        out.push(format!(
+                            "plan_shortcuts:conflict {} and {} share {}",
+                            a.id, b.id, a.chord
+                        ));
+                    }
+                }
+                out.push("execution:preview only; remapping is a confirmed user action".into());
+            }
+            "pressure-preview" => {
+                out.push(format!(
+                    "plan_pressure:curve {} maps raw 0.25/0.5/0.75 to {:.2}/{:.2}/{:.2}",
+                    s.pen.curve.as_str(),
+                    s.pen.map_pressure(0.25),
+                    s.pen.map_pressure(0.5),
+                    s.pen.map_pressure(0.75)
+                ));
+                out.push("execution:preview only; pen driver leg owed".into());
+            }
+            "repeat-preview" => {
+                out.push(format!(
+                    "plan_repeat:delay {} ms then every {} ms ({:.1} Hz, {} repeats in a 2s hold)",
+                    s.keyboard.repeat_delay_ms,
+                    s.keyboard.repeat_interval_ms,
+                    s.keyboard.repeat_rate_hz(),
+                    s.keyboard.repeat_count(2000)
+                ));
+                out.push(format!(
+                    "plan_repeat:cursor blink {} ms (0 = steady)",
+                    self.state.extra("cursor_blink_ms")
+                ));
+                out.push("execution:preview only".into());
+            }
+            "apply-host" => {
+                out.push(format!(
+                    "plan_apply:the libinput/compositor host leg would apply the stored prefs for {arg:?} with user confirmation"
+                ));
+                out.push("execution:preview only; no device was reconfigured".into());
+            }
+            other => out.push(format!(
+                "plan_refused:unknown input plan {other:?}; use shortcut-conflicts, pressure-preview, repeat-preview or apply-host"
+            )),
+        }
+        out
+    }
+    pub fn apply(&mut self, action: InputAction, allow_loosen: bool) -> SurfaceOutcome {
+        if let Some(e) = &self.load_error {
+            return SurfaceOutcome::refused(format!("input write refused: {e}"));
+        }
+        let mut next = self.state.clone();
+        let result: Result<String, SurfaceOutcome> = (|| match &action {
+            InputAction::Set { key, value } => {
+                if let Some(extra_key) = key.strip_prefix("surface.") {
+                    let canonical = extra_validate20("input", INPUT_EXTRAS20, extra_key, value)
+                        .map_err(SurfaceOutcome::refused)?;
+                    tighten20(
+                        "input",
+                        extra_key,
+                        &next.extra(extra_key),
+                        &canonical,
+                        allow_loosen,
+                    )?;
+                    next.extras.retain(|(k, _)| k != extra_key);
+                    next.extras.push((extra_key.to_string(), canonical.clone()));
+                    return Ok(format!("input {extra_key} stored: {canonical}"));
+                }
+                let old = key_value20(&next.settings.to_config_text(), key).ok_or_else(|| {
+                    SurfaceOutcome::refused(format!("input key {key:?} refused: unknown key"))
+                })?;
+                tighten20("input", key, &old, value, allow_loosen)?;
+                let (candidate, errors) = InputSettings::from_config_text(&set_key20(
+                    &next.settings.to_config_text(),
+                    key,
+                    value,
+                ));
+                if !errors.is_empty() {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "input {key} refused: {errors:?} (never clamped)"
+                    )));
+                }
+                strict_model20(
+                    "input",
+                    &format!("{key}={value}\n"),
+                    &candidate.to_config_text(),
+                )
+                .map_err(SurfaceOutcome::refused)?;
+                let errors = candidate.validate();
+                if !errors.is_empty() {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "input {key} refused: {errors:?} (never clamped)"
+                    )));
+                }
+                if !candidate.keyboard.conflicts().is_empty() {
+                    return Err(SurfaceOutcome::refused(
+                        "input shortcuts refused: chord conflict",
+                    ));
+                }
+                next.settings = candidate;
+                Ok(format!("input {key} stored: {value}"))
+            }
+            InputAction::AddShortcut { id, chord, action } => {
+                if !allow_loosen {
+                    return Err(refuse_loosen("input", "shortcut remap"));
+                }
+                let chord = KeyChord::parse(chord).ok_or_else(|| {
+                    SurfaceOutcome::refused(format!("shortcut chord {chord:?} refused"))
+                })?;
+                if chord.is_reserved() {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "shortcut chord {chord} refused: reserved"
+                    )));
+                }
+                next.settings.keyboard.shortcuts.retain(|s| &s.id != id);
+                next.settings.keyboard.shortcuts.push(Shortcut {
+                    id: clean18("input", "shortcut id", id, 64).map_err(SurfaceOutcome::refused)?,
+                    chord,
+                    action: clean18("input", "shortcut action", action, 128)
+                        .map_err(SurfaceOutcome::refused)?,
+                    enabled: true,
+                });
+                if !next.settings.keyboard.conflicts().is_empty() {
+                    return Err(SurfaceOutcome::refused(
+                        "shortcut refused: chord already bound (conflict detection)",
+                    ));
+                }
+                let errors = next.settings.validate();
+                if !errors.is_empty() {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "shortcut refused: {errors:?}"
+                    )));
+                }
+                Ok(format!("shortcut stored: {id}"))
+            }
+            InputAction::RemoveShortcut { id } => {
+                let before = next.settings.keyboard.shortcuts.len();
+                next.settings.keyboard.shortcuts.retain(|s| &s.id != id);
+                if next.settings.keyboard.shortcuts.len() == before {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "shortcut {id:?} refused: no such shortcut"
+                    )));
+                }
+                Ok(format!("shortcut removed stored: {id}"))
+            }
+            InputAction::Reset => {
+                if !allow_loosen {
+                    return Err(refuse_loosen("input", "reset"));
+                }
+                next = InputState::default();
+                Ok("input section reset stored".into())
+            }
+        })();
+        match result {
+            Ok(message) => commit20(
+                &self.roots,
+                "input",
+                next.to_text(),
+                next,
+                &mut self.state,
+                message,
+                "libinput/compositor input host leg owed (no device was reconfigured)",
+            ),
+            Err(out) => out,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -16002,6 +18162,219 @@ mod tests {
             corrupt
                 .apply(NetworkAction::SetAirplane { on: true }, true)
                 .status,
+            SurfaceStatus::Refused
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn shell_next20_gaming_accessibility_multitasking_input_surfaces() {
+        let dir = std::env::temp_dir().join(format!("crabby-next20-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let roots = crate::settings_applet_backends::BackendRoots {
+            state_dir: dir.join("applets"),
+            config_home: dir.join("config"),
+        };
+        std::fs::create_dir_all(&roots.state_dir).unwrap();
+        std::fs::create_dir_all(&roots.config_home).unwrap();
+        let set = |key: &str, value: &str| (key.to_string(), value.to_string());
+
+        // Gaming: capture/overlay exposure tighten-only, bounds
+        // refuse, game profiles persist, plans preview only.
+        let mut gaming = GamingSurface::with_roots(roots.clone());
+        let (k, v) = set("captures.enabled", "true");
+        assert_eq!(
+            gaming
+                .apply(
+                    GamingAction::Set {
+                        key: k.clone(),
+                        value: v.clone()
+                    },
+                    false
+                )
+                .status,
+            SurfaceStatus::Refused,
+            "agent may not enable captures"
+        );
+        let out = gaming.apply(GamingAction::Set { key: k, value: v }, true);
+        assert!(out.is_applied(), "{}", out.message);
+        let (k, v) = set("overlay.opacity_pct", "5");
+        assert_eq!(
+            gaming
+                .apply(GamingAction::Set { key: k, value: v }, true)
+                .status,
+            SurfaceStatus::Refused,
+            "out-of-bound opacity refused, never clamped"
+        );
+        let (k, v) = set("surface.max_record_mins", "999");
+        assert_eq!(
+            gaming
+                .apply(GamingAction::Set { key: k, value: v }, true)
+                .status,
+            SurfaceStatus::Refused
+        );
+        let (k, v) = set("agent.enabled", "true");
+        assert_eq!(
+            gaming
+                .apply(GamingAction::Set { key: k, value: v }, false)
+                .status,
+            SurfaceStatus::Refused,
+            "agent may not change agent permissions"
+        );
+        assert!(gaming
+            .apply(
+                GamingAction::AddGame {
+                    id: "demo-game".into(),
+                    title: "Demo Game".into(),
+                    executable: "demo".into(),
+                    gpu: "high-performance".into(),
+                    fps_override: Some(120),
+                    compat_profile_id: None,
+                    game_mode_override: Some(true),
+                },
+                true
+            )
+            .is_applied());
+        assert!(gaming
+            .plan_rows("launch-plan", "demo-game")
+            .iter()
+            .any(|r| r.contains("executed=false")));
+        let rows = GamingSurface::with_roots(roots.clone()).state_rows();
+        assert!(rows.iter().any(|r| r == "game:demo-game:Demo Game:demo"));
+        assert!(rows
+            .iter()
+            .any(|r| r.starts_with("network_latency:unmeasured")));
+        assert!(GamingState::parse_checked("captures.password=hunter2\n").is_err());
+        assert!(
+            GamingState::parse_checked("game_mode.enabled=true\ngame_mode.enabled=false\n")
+                .is_err()
+        );
+
+        // Accessibility: features cannot be disabled by an
+        // agent, flash cannot be enabled, contrast previewed.
+        let mut a11y = AccessibilitySurface::with_roots(roots.clone());
+        let (k, v) = set("vision.magnifier.enabled", "true");
+        assert!(a11y
+            .apply(AccessibilityAction::Set { key: k, value: v }, false)
+            .is_applied());
+        let (k, v) = set("vision.magnifier.enabled", "false");
+        assert_eq!(
+            a11y.apply(AccessibilityAction::Set { key: k, value: v }, false)
+                .status,
+            SurfaceStatus::Refused,
+            "agent may not disable the magnifier"
+        );
+        let (k, v) = set("hearing.flash_for_alerts", "true");
+        assert_eq!(
+            a11y.apply(AccessibilityAction::Set { key: k, value: v }, false)
+                .status,
+            SurfaceStatus::Refused
+        );
+        let (k, v) = set("vision.text_scale_pct", "999");
+        assert_eq!(
+            a11y.apply(AccessibilityAction::Set { key: k, value: v }, true)
+                .status,
+            SurfaceStatus::Refused
+        );
+        assert!(a11y
+            .plan_rows("contrast-preview", "")
+            .iter()
+            .any(|r| r.contains("21.00:1")));
+        let rows = AccessibilitySurface::with_roots(roots.clone()).state_rows();
+        assert!(rows.iter().any(|r| r == "magnifier:true"));
+        assert!(AccessibilityState::parse_checked("vision.secret=true\n").is_err());
+
+        // Multitasking: timeline/resume tighten-only, desktop
+        // rename persists, snap plan computes real rects.
+        let mut mt = MultitaskingSurface::with_roots(roots.clone());
+        let (k, v) = set("surface.timeline_enabled", "true");
+        assert_eq!(
+            mt.apply(MultitaskingAction::Set { key: k, value: v }, false)
+                .status,
+            SurfaceStatus::Refused
+        );
+        assert!(mt
+            .apply(
+                MultitaskingAction::RenameDesktop {
+                    index: 0,
+                    name: "Focus".into()
+                },
+                false
+            )
+            .is_applied());
+        let (k, v) = set("snap.gap_px", "99");
+        assert_eq!(
+            mt.apply(MultitaskingAction::Set { key: k, value: v }, true)
+                .status,
+            SurfaceStatus::Refused
+        );
+        assert!(mt
+            .plan_rows("snap-plan", "halves")
+            .iter()
+            .any(|r| r.contains("plan_snap:halves")));
+        let rows = MultitaskingSurface::with_roots(roots.clone()).state_rows();
+        assert!(rows.iter().any(|r| r.starts_with("desktop_names:Focus")));
+
+        // Input: remap is user-only, conflicts refuse, bounds
+        // refuse, device enable is user-only.
+        let mut input = InputSurface::with_roots(roots.clone());
+        assert_eq!(
+            input
+                .apply(
+                    InputAction::AddShortcut {
+                        id: "demo".into(),
+                        chord: "Ctrl+Alt+D".into(),
+                        action: "open-launcher".into(),
+                    },
+                    false
+                )
+                .status,
+            SurfaceStatus::Refused
+        );
+        assert!(input
+            .apply(
+                InputAction::AddShortcut {
+                    id: "demo".into(),
+                    chord: "Ctrl+Alt+D".into(),
+                    action: "open-launcher".into(),
+                },
+                true
+            )
+            .is_applied());
+        assert_eq!(
+            input
+                .apply(
+                    InputAction::AddShortcut {
+                        id: "demo2".into(),
+                        chord: "Ctrl+Alt+D".into(),
+                        action: "open-settings".into(),
+                    },
+                    true
+                )
+                .status,
+            SurfaceStatus::Refused,
+            "conflicting chord refused"
+        );
+        let (k, v) = set("pointer.speed_pct", "9999");
+        assert_eq!(
+            input
+                .apply(InputAction::Set { key: k, value: v }, true)
+                .status,
+            SurfaceStatus::Refused
+        );
+        let rows = InputSurface::with_roots(roots.clone()).state_rows();
+        assert!(rows.iter().any(|r| r.starts_with("shortcut:demo:")));
+        assert!(InputState::parse_checked("pointer.secret=true\n").is_err());
+
+        // Corrupt state refuses writes and is preserved.
+        std::fs::write(
+            crate::settings_applet_backends::state_file(&roots, "gaming"),
+            "surface.max_record_mins=999\n",
+        )
+        .unwrap();
+        let mut corrupt = GamingSurface::with_roots(roots.clone());
+        assert!(corrupt.load_error.is_some());
+        assert_eq!(
+            corrupt.apply(GamingAction::Reset, true).status,
             SurfaceStatus::Refused
         );
         let _ = std::fs::remove_dir_all(&dir);

@@ -2522,6 +2522,43 @@ app, the testing still owed before the app can be called done.
       i18n, high-DPI; Windows/macOS/Linux real-host
       equivalents for every leg above. Previews and stored
       prefs here claim none of it.
+## Shell gaming/accessibility/multitasking/input (2026-12-19, chief/shell-next20)
+- [x] Offline scoped tests + CLI smoke + screenshots
+      (2026-12-19): shell lib filtered (shell_surfaces,
+      agent::, core::, settings_applet_backends,
+      settings_applet_consumers) 92 passed; shell bin 36
+      passed; crabby-agent shell/catalog 13 passed (catalog
+      pin measured 775 = 767 + 8 from the pin test's own
+      left/right output, then updated). CLI smoke in an
+      isolated HOME for all four surfaces incl. unconfirmed
+      refusal, out-of-bound refusals (overlay opacity, text
+      scale, pointer speed), shortcut-conflict refusal,
+      honest launch-plan (executed=false), contrast-preview
+      (21.00:1) and snap-plan previews; state files 0600.
+      12 screenshots (gaming-captures/accessibility-vision/
+      multitasking-windows/input-devices x Light/Dark/Glass,
+      seeded state) read visually (opaque Glass, no overlap/
+      truncation, seeded state and host-leg notes visible);
+      gallery exact 2274 (header == refs == disk == TOC);
+      3 pre-existing media-aac sha256 duplicate groups
+      noted, untouched. Pre-existing unrelated
+      crabby-agent lib failures (calculator programmer
+      decimal; live-undo Wi-Fi nmcli/rfkill absent) not
+      chased.
+- [ ] Real-host proof: compositor snap/tiling/virtual-
+      desktop create/rename/switch and Alt-Tab behaviour on
+      a real compositor; libinput pointer/touchpad/pen/touch
+      apply, gesture recognition and palm rejection on real
+      hardware; magnifier, colour-filter, narrator/screen-
+      reader (AT-SPI/UIA), caption and eye-control backends;
+      game-mode daemon, overlay renderer, capture encoder
+      (background/HDR/audio) and controller input pipeline;
+      GUI pointer/keyboard interaction with the four cards;
+      screen-reader pass over the cards; native-speaker i18n
+      review (en/es/fr/de/ar chrome); high-DPI rendering;
+      Windows/macOS/Linux real-host runs. No live
+      enforcement is claimed until then.
+
 ## Shell personalization/network/time-language/privacy (2026-12-19, chief/shell-next19)
 - [x] Offline scoped tests + CLI smoke + screenshots
       (2026-12-19): shell lib filtered (shell_surfaces,

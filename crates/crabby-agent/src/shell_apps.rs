@@ -174,6 +174,13 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "network_state"
                 | "time_language_state"
                 | "privacy_state"
+                // Shell-next20: gaming profiles/captures,
+                // accessibility needs, window/desktop layout
+                // and input devices are personal/device data.
+                | "gaming_state"
+                | "accessibility_state"
+                | "multitasking_state"
+                | "input_state"
         ) | (
             "notifications",
             // list/search carry titles/bodies; list_schedules
@@ -236,6 +243,8 @@ fn is_host_confirmation_only(app: &str, name: &str) -> bool {
                         | "focus_apply" | "devices_apply" | "update_apply" | "apps_apply"
                         | "display_apply" | "accounts_apply" | "personalization_apply"
                         | "network_apply" | "time_language_apply" | "privacy_apply"
+                        | "gaming_apply" | "accessibility_apply" | "multitasking_apply"
+                        | "input_apply"
             )
             | ("launcher", "launch")
             | ("wm", "close")
@@ -1551,7 +1560,11 @@ impl SemanticApp for ShellApp {
                     | "personalization_state"
                     | "network_state"
                     | "time_language_state"
-                    | "privacy_state" => (false, schema(&[])),
+                    | "privacy_state"
+                    | "gaming_state"
+                    | "accessibility_state"
+                    | "multitasking_state"
+                    | "input_state" => (false, schema(&[])),
                     "sound_apply"
                     | "power_apply"
                     | "focus_apply"
@@ -1563,7 +1576,11 @@ impl SemanticApp for ShellApp {
                     | "personalization_apply"
                     | "network_apply"
                     | "time_language_apply"
-                    | "privacy_apply" => (
+                    | "privacy_apply"
+                    | "gaming_apply"
+                    | "accessibility_apply"
+                    | "multitasking_apply"
+                    | "input_apply" => (
                         true,
                         schema(&[
                             ("op", "string", true),
@@ -3673,6 +3690,88 @@ impl SemanticApp for ShellApp {
                     .privacy_apply(action, confirmed, now)
                     .map_err(err)?;
                 mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "granting or loosening permissions is user-only in Settings; nothing was enforced live")
+            }
+            "gaming_state" => {
+                let rows = self.api.gaming_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "gaming_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_gaming_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0),
+                    opt_bool(args, "on", false),
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self.api.gaming_apply(action, confirmed, now).map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling overlay, capture or recording and launching games are user-only in Settings; nothing was launched or recorded")
+            }
+            "accessibility_state" => {
+                let rows = self.api.accessibility_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "accessibility_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_accessibility_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0),
+                    opt_bool(args, "on", false),
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .accessibility_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "disabling or weakening accessibility features is user-only in Settings; nothing was magnified, filtered or spoken")
+            }
+            "multitasking_state" => {
+                let rows = self.api.multitasking_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "multitasking_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_multitasking_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0),
+                    opt_bool(args, "on", false),
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .multitasking_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling timeline or cross-device resume is user-only in Settings; no window was moved")
+            }
+            "input_state" => {
+                let rows = self.api.input_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "input_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_input_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0),
+                    opt_bool(args, "on", false),
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self.api.input_apply(action, confirmed, now).map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling devices and remapping shortcuts is user-only in Settings; no device was reconfigured")
             }
             other => Err(unknown("shell", other)),
         }

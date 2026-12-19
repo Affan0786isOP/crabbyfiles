@@ -43,17 +43,19 @@ use crate::session_restore::{
     SessionRestorePlan, SessionRestorePolicy,
 };
 use crate::shell_surfaces::{
-    AccountsAction, AccountsSurface, AppsAction, AppsSurface, DesktopAction, DesktopSurface,
-    DevicesAction, DevicesSurface, DigestAction, DisplayAction, DisplaySurface, FamilyAction,
-    FamilySurface, FocusAction, FocusSurface, IdleAction2, IdleSurface, LayoutAction,
-    LayoutSurface, LockAction, LockSurface, NetworkAction, NetworkSurface, NotificationAction2,
-    NotificationSurface, PersonalizationAction, PersonalizationSurface, PlanRequest, PlansSurface,
-    PolicyAction, PolicyAuditAction, PolicyAuditSurface, PolicySurface, PowerAction, PowerSurface,
-    PrivacyAction, PrivacySurface, ProgressAction, ProgressSurface, QuickAction, QuickSurface,
-    SearchAction, SearchSurface, SessionAction, SessionSurface, SoundAction, SoundSurface,
-    StartAction, StartSurface, StatusInputs, SurfaceOutcome, SwitcherAction, SwitcherSurface,
-    TaskbarPinAction, TaskbarSurface, TimeLanguageAction, TimeLanguageSurface, TraySurface,
-    TraySurfaceAction, UpdateAction, UpdateSurface, WindowAction, WindowSurface,
+    AccessibilityAction, AccessibilitySurface, AccountsAction, AccountsSurface, AppsAction,
+    AppsSurface, DesktopAction, DesktopSurface, DevicesAction, DevicesSurface, DigestAction,
+    DisplayAction, DisplaySurface, FamilyAction, FamilySurface, FocusAction, FocusSurface,
+    GamingAction, GamingSurface, IdleAction2, IdleSurface, InputAction, InputSurface, LayoutAction,
+    LayoutSurface, LockAction, LockSurface, MultitaskingAction, MultitaskingSurface, NetworkAction,
+    NetworkSurface, NotificationAction2, NotificationSurface, PersonalizationAction,
+    PersonalizationSurface, PlanRequest, PlansSurface, PolicyAction, PolicyAuditAction,
+    PolicyAuditSurface, PolicySurface, PowerAction, PowerSurface, PrivacyAction, PrivacySurface,
+    ProgressAction, ProgressSurface, QuickAction, QuickSurface, SearchAction, SearchSurface,
+    SessionAction, SessionSurface, SoundAction, SoundSurface, StartAction, StartSurface,
+    StatusInputs, SurfaceOutcome, SwitcherAction, SwitcherSurface, TaskbarPinAction,
+    TaskbarSurface, TimeLanguageAction, TimeLanguageSurface, TraySurface, TraySurfaceAction,
+    UpdateAction, UpdateSurface, WindowAction, WindowSurface,
 };
 use crate::start_menu_model::{GridCell, RecentKind, StartLayout};
 use crate::switcher::{SwitcherGrouping, SwitcherOrder, SwitcherScope};
@@ -333,9 +335,27 @@ pub struct AgentApi {
     pub network: NetworkSurface,
     pub time_language: TimeLanguageSurface,
     pub privacy_surface: PrivacySurface,
+    /// Gaming / accessibility / multitasking / input
+    /// (shell-next20 shared surfaces). Agent writes are
+    /// tighten-only; state is sensitive at the bus; nothing
+    /// launches, records, magnifies, speaks, moves a window or
+    /// reconfigures a device.
+    pub gaming: GamingSurface,
+    pub accessibility: AccessibilitySurface,
+    pub multitasking: MultitaskingSurface,
+    pub input_surface: InputSurface,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
     audit_dropped: usize,
+}
+
+/// Canonical boolean spelling for surface key grammars.
+fn canon_bool20(value: &str) -> String {
+    match value {
+        "on" => "true".to_string(),
+        "off" => "false".to_string(),
+        other => other.to_string(),
+    }
 }
 
 impl AgentApi {
@@ -384,6 +404,10 @@ impl AgentApi {
             network: NetworkSurface::in_memory(),
             time_language: TimeLanguageSurface::in_memory(),
             privacy_surface: PrivacySurface::in_memory(),
+            gaming: GamingSurface::in_memory(),
+            accessibility: AccessibilitySurface::in_memory(),
+            multitasking: MultitaskingSurface::in_memory(),
+            input_surface: InputSurface::in_memory(),
             permissions,
             audit: Vec::new(),
             audit_dropped: 0,
@@ -425,6 +449,10 @@ impl AgentApi {
         self.network = NetworkSurface::load();
         self.time_language = TimeLanguageSurface::load();
         self.privacy_surface = PrivacySurface::load();
+        self.gaming = GamingSurface::load();
+        self.accessibility = AccessibilitySurface::load();
+        self.multitasking = MultitaskingSurface::load();
+        self.input_surface = InputSurface::load();
     }
 
     /// True when surfaces are attached to persisted stores
@@ -919,6 +947,41 @@ impl AgentApi {
             "Apply a privacy action: permission masters/defaults/decisions, diagnostics, activity, auto-lock, access log, tracking flags (tighten-only for agents; confirmation-gated; granting is user-only; portal enforcement leg owed)",
         ));
         v.last_mut().unwrap().name = "privacy_apply";
+        // Shell-next20 surfaces: gaming, accessibility,
+        // multitasking, input (stored prefs + preview plans;
+        // host backend legs owed).
+        v.push(read(
+            "Gaming state: game mode/bar, overlay, captures (background, max length, audio, HDR), GPU preference, controller, FPS limiter, per-game profiles, compat profiles, unmeasured latency and anti-cheat notes (sensitive read)",
+        ));
+        v.last_mut().unwrap().name = "gaming_state";
+        v.push(control(
+            "Apply a gaming action: set a canonical gaming key, add/remove a game profile, reset (tighten-only for agents; confirmation-gated; cannot enable overlay/capture/recording; no launch or recording op exists)",
+        ));
+        v.last_mut().unwrap().name = "gaming_apply";
+        v.push(read(
+            "Accessibility state: vision (contrast, text size, magnifier, colour filters, cursor, text-cursor indicator), hearing (captions, mono, visual alerts), interaction (sticky/filter/toggle keys, on-screen keyboard, eye control, voice access), narrator settings (sensitive read)",
+        ));
+        v.last_mut().unwrap().name = "accessibility_state";
+        v.push(control(
+            "Apply an accessibility action: set a canonical accessibility key, apply a preset, reset (tighten-only for agents; confirmation-gated; cannot disable or weaken accessibility features, enable flash alerts or destructive voice commands)",
+        ));
+        v.last_mut().unwrap().name = "accessibility_apply";
+        v.push(read(
+            "Multitasking state: snap windows/layouts and snap assist, Alt-Tab scope/order/tab counts, virtual desktops, tiling, shake and title-bar behaviours, timeline and cross-device resume prefs (sensitive read)",
+        ));
+        v.last_mut().unwrap().name = "multitasking_state";
+        v.push(control(
+            "Apply a multitasking action: set a canonical multitasking key, rename a desktop, reset (tighten-only for agents; confirmation-gated; cannot enable timeline/resume; no window-move or desktop-switch op exists)",
+        ));
+        v.last_mut().unwrap().name = "multitasking_apply";
+        v.push(read(
+            "Input state: keyboard repeat/blink and shortcuts with conflicts, mouse primary button/speed/precision/scroll, touchpad taps/gestures/sensitivity/palm rejection, pen handedness/buttons/pressure curve, touch feedback/gestures (sensitive read)",
+        ));
+        v.last_mut().unwrap().name = "input_state";
+        v.push(control(
+            "Apply an input action: set a canonical input key, add/remove a shortcut, reset (tighten-only for agents; confirmation-gated; cannot enable devices or remap shortcuts)",
+        ));
+        v.last_mut().unwrap().name = "input_apply";
         v
     }
 
@@ -3668,6 +3731,242 @@ impl AgentApi {
         Ok(out)
     }
 
+    pub fn gaming_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("gaming state")?;
+        self.gaming.reload();
+        Ok(self.gaming.state_rows())
+    }
+
+    pub fn gaming_apply(
+        &mut self,
+        action: GamingAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("gaming_apply", confirmed, now)?;
+        self.gaming.reload();
+        // Agent path is tighten-only; no launch, recording or
+        // credential op exists in the grammar at all.
+        let out = self.gaming.apply(action, false);
+        self.log(
+            now,
+            "gaming_apply",
+            out.message.clone(),
+            out.is_applied(),
+            "gaming prefs can be tightened again from Settings or this verb (enabling overlay/capture/recording is user-only; nothing was launched or recorded)",
+        );
+        Ok(out)
+    }
+
+    pub fn accessibility_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("accessibility state")?;
+        self.accessibility.reload();
+        Ok(self.accessibility.state_rows())
+    }
+
+    pub fn accessibility_apply(
+        &mut self,
+        action: AccessibilityAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("accessibility_apply", confirmed, now)?;
+        self.accessibility.reload();
+        // Agent path cannot disable or weaken accessibility.
+        let out = self.accessibility.apply(action, false);
+        self.log(
+            now,
+            "accessibility_apply",
+            out.message.clone(),
+            out.is_applied(),
+            "accessibility prefs can be strengthened again from Settings or this verb (disabling features is user-only; nothing was magnified, filtered or spoken)",
+        );
+        Ok(out)
+    }
+
+    pub fn multitasking_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("multitasking state")?;
+        self.multitasking.reload();
+        Ok(self.multitasking.state_rows())
+    }
+
+    pub fn multitasking_apply(
+        &mut self,
+        action: MultitaskingAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("multitasking_apply", confirmed, now)?;
+        self.multitasking.reload();
+        let out = self.multitasking.apply(action, false);
+        self.log(
+            now,
+            "multitasking_apply",
+            out.message.clone(),
+            out.is_applied(),
+            "multitasking prefs can be changed again from Settings or this verb (enabling timeline/resume is user-only; no window was moved)",
+        );
+        Ok(out)
+    }
+
+    pub fn input_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("input state")?;
+        self.input_surface.reload();
+        Ok(self.input_surface.state_rows())
+    }
+
+    pub fn input_apply(
+        &mut self,
+        action: InputAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("input_apply", confirmed, now)?;
+        self.input_surface.reload();
+        // Agent path cannot enable devices or remap shortcuts.
+        let out = self.input_surface.apply(action, false);
+        self.log(
+            now,
+            "input_apply",
+            out.message.clone(),
+            out.is_applied(),
+            "input prefs can be changed again from Settings or this verb (enabling devices and remapping shortcuts is user-only; no device was reconfigured)",
+        );
+        Ok(out)
+    }
+
+    /// Shared op parsing for GUI/CLI/agent (one grammar).
+    /// `set` takes name=canonical key, value=canonical value
+    /// (on/off are accepted for boolean keys). No credential,
+    /// unlock, remote-secret, launch or recording op exists.
+    pub fn parse_gaming_action(
+        op: &str,
+        name: &str,
+        value: &str,
+        number: u64,
+        on: bool,
+    ) -> Result<GamingAction, String> {
+        let _ = on;
+        Ok(match op {
+            "set" => GamingAction::Set {
+                key: name.to_string(),
+                value: canon_bool20(value),
+            },
+            "add_game" => {
+                let f: Vec<&str> = value.split('|').collect();
+                if f.len() != 4 {
+                    return Err("add_game value must be title|executable|gpu|compat-or--".into());
+                }
+                GamingAction::AddGame {
+                    id: name.to_string(),
+                    title: f[0].to_string(),
+                    executable: f[1].to_string(),
+                    gpu: f[2].to_string(),
+                    fps_override: u16::try_from(number).ok().filter(|n| *n > 0),
+                    compat_profile_id: (f[3] != "-").then(|| f[3].to_string()),
+                    game_mode_override: None,
+                }
+            }
+            "remove_game" => GamingAction::RemoveGame {
+                id: name.to_string(),
+            },
+            "reset" => GamingAction::Reset,
+            other => {
+                return Err(format!(
+                    "unknown gaming action {other:?} (no launch, recording or credential action exists)"
+                ))
+            }
+        })
+    }
+
+    pub fn parse_accessibility_action(
+        op: &str,
+        name: &str,
+        value: &str,
+        _number: u64,
+        _on: bool,
+    ) -> Result<AccessibilityAction, String> {
+        Ok(match op {
+            "set" => AccessibilityAction::Set {
+                key: name.to_string(),
+                value: canon_bool20(value),
+            },
+            "preset" => AccessibilityAction::ApplyPreset {
+                which: value.to_string(),
+            },
+            "reset" => AccessibilityAction::Reset,
+            other => {
+                return Err(format!(
+                    "unknown accessibility action {other:?} (no credential or unlock action exists)"
+                ))
+            }
+        })
+    }
+
+    pub fn parse_multitasking_action(
+        op: &str,
+        name: &str,
+        value: &str,
+        number: u64,
+        _on: bool,
+    ) -> Result<MultitaskingAction, String> {
+        Ok(match op {
+            "set" => MultitaskingAction::Set {
+                key: name.to_string(),
+                value: canon_bool20(value),
+            },
+            "rename_desktop" => MultitaskingAction::RenameDesktop {
+                index: usize::try_from(number)
+                    .map_err(|_| "desktop index too large".to_string())?,
+                name: if name.is_empty() {
+                    value.to_string()
+                } else {
+                    name.to_string()
+                },
+            },
+            "reset" => MultitaskingAction::Reset,
+            other => {
+                return Err(format!(
+                    "unknown multitasking action {other:?} (no window-move, desktop-switch or credential action exists)"
+                ))
+            }
+        })
+    }
+
+    pub fn parse_input_action(
+        op: &str,
+        name: &str,
+        value: &str,
+        _number: u64,
+        _on: bool,
+    ) -> Result<InputAction, String> {
+        Ok(match op {
+            "set" => InputAction::Set {
+                key: name.to_string(),
+                value: canon_bool20(value),
+            },
+            "add_shortcut" => {
+                let (chord, action) = value
+                    .split_once('|')
+                    .ok_or_else(|| "add_shortcut value must be chord|action".to_string())?;
+                InputAction::AddShortcut {
+                    id: name.to_string(),
+                    chord: chord.to_string(),
+                    action: action.to_string(),
+                }
+            }
+            "remove_shortcut" => InputAction::RemoveShortcut {
+                id: name.to_string(),
+            },
+            "reset" => InputAction::Reset,
+            other => {
+                return Err(format!(
+                    "unknown input action {other:?} (no credential, unlock or remote-secret action exists)"
+                ))
+            }
+        })
+    }
+
     /// Shared op parsing for GUI/CLI/agent (one grammar).
     pub fn parse_personalization_action(
         op: &str,
@@ -5970,6 +6269,11 @@ mod tests {
         assert_eq!(out.status, crate::shell_surfaces::SurfaceStatus::Refused);
         // No credential grammar exists.
         assert!(AgentApi::parse_accounts_action("set_password", "", "x", 0, false).is_err());
+        assert!(AgentApi::parse_gaming_action("record_start", "", "", 0, false).is_err());
+        assert!(AgentApi::parse_gaming_action("launch_game", "x", "", 0, false).is_err());
+        assert!(AgentApi::parse_input_action("remote_secret", "", "x", 0, false).is_err());
+        assert!(AgentApi::parse_multitasking_action("switch_desktop", "", "", 0, false).is_err());
+        assert!(AgentApi::parse_accessibility_action("unlock", "", "", 0, false).is_err());
         assert!(AgentApi::parse_update_action("reset_execute", "", "", 0, false, 1006).is_err());
         let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
         for verb in [
@@ -5989,6 +6293,14 @@ mod tests {
             "time_language_apply",
             "privacy_state",
             "privacy_apply",
+            "gaming_state",
+            "gaming_apply",
+            "accessibility_state",
+            "accessibility_apply",
+            "multitasking_state",
+            "multitasking_apply",
+            "input_state",
+            "input_apply",
         ] {
             assert!(names.contains(&verb), "missing action {verb}");
         }

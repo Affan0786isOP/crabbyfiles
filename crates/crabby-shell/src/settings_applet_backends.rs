@@ -92,6 +92,11 @@ pub const SURFACE_BACKEND_MODULES: &[&str] = &[
     "network",
     "time_language",
     "privacy_security",
+    // Shell-next20: gaming, accessibility, multitasking, input.
+    "gaming",
+    "accessibility",
+    "multitasking",
+    "input",
 ];
 
 pub fn has_surface_backend(module: &str) -> bool {
@@ -340,6 +345,10 @@ fn default_text(module: &str) -> Option<String> {
         "network" => crate::shell_surfaces::NetworkState::default().to_text(),
         "time_language" => crate::shell_surfaces::TimeLanguageState::default().to_text(),
         "privacy_security" => crate::shell_surfaces::PrivacyState::default().to_text(),
+        "gaming" => crate::shell_surfaces::GamingState::default().to_text(),
+        "accessibility" => crate::shell_surfaces::AccessibilityState::default().to_text(),
+        "multitasking" => crate::shell_surfaces::MultitaskingState::default().to_text(),
+        "input" => crate::shell_surfaces::InputState::default().to_text(),
         _ => return None,
     })
 }
@@ -481,6 +490,24 @@ fn canonical_text(module: &str, text: &str) -> Result<(String, usize), String> {
         ),
         "privacy_security" => (
             crate::shell_surfaces::PrivacyState::parse_checked(text)?.to_text(),
+            0,
+        ),
+        // Shell-next20 surfaces: strict shared-state parsers;
+        // bounds and credential-shaped keys refuse.
+        "gaming" => (
+            crate::shell_surfaces::GamingState::parse_checked(text)?.to_text(),
+            0,
+        ),
+        "accessibility" => (
+            crate::shell_surfaces::AccessibilityState::parse_checked(text)?.to_text(),
+            0,
+        ),
+        "multitasking" => (
+            crate::shell_surfaces::MultitaskingState::parse_checked(text)?.to_text(),
+            0,
+        ),
+        "input" => (
+            crate::shell_surfaces::InputState::parse_checked(text)?.to_text(),
             0,
         ),
         _ => return Err(format!("{module} has no applet backend")),

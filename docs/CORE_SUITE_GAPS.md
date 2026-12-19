@@ -2093,6 +2093,51 @@ default-apps registry/xdg-mime, compositor display apply,
 accountsservice/logind), live enforcement and real-host
 proof in TESTING_BACKLOG.
 
+## Closed 2026-12-19 (Shell gaming/accessibility/multitasking/input, chief/shell-next20)
+
+Fresh model-only audit: `settings_multitasking` (4,273
+lines), `settings_gaming` (4,017), `settings_input` (2,716)
+and `settings_accessibility` (2,434) were the largest
+remaining shell models with no shared entry point. Verified
+before building: gaming was referenced only by lib.rs,
+registry rows and the compat crate's own parser;
+multitasking only by lib.rs, registry rows and the
+switcher's Alt-Tab prefs read (no write path reached snap/
+workspaces/tiling/shake/backgrounds); input only by lib.rs/
+registry (host-executor helpers existed but nothing drove
+them); accessibility only by lib.rs/registry (the ui/app
+a11y types are separate models). Devices/storage/remote/
+speech already had surfaces from earlier bundles, so no
+substitutions were needed. `GamingSurface`/
+`AccessibilitySurface`/`MultitaskingSurface`/`InputSurface`
+in shell_surfaces are the single shared entry points for
+the Settings "gaming-captures"/"accessibility-vision"/
+"multitasking-windows"/"input-devices" cards, CLI
+`surfaces gaming|accessibility|multitasking|input ...`
+(canonical key grammar: every model key reachable, unknown/
+duplicate/non-canonical keys refuse, bounds refuse, never
+clamp), and eight agent verbs (catalog 767 to 775; all four
+state verbs sensitive, all apply verbs
+host-confirmation-only, agent writes tighten-only:
+overlay/game-bar/capture/recording cannot be enabled or
+lengthened, accessibility features cannot be disabled or
+weakened and flash/destructive-voice cannot be enabled,
+timeline/cross-device resume cannot be enabled, devices
+cannot be enabled and shortcuts cannot be remapped,
+agent-permission/audit keys are user-only; no credential/
+unlock/remote-secret/launch/recording verb, asserted in
+tests). State persists through guarded backend state files
+(SURFACE_BACKEND_MODULES, canonicalized, atomic 0600,
+symlink/corrupt refused); game launch, capture, overlay,
+snap/desktop switching, magnifier/filter/narrator/caption
+and libinput execution are preview plans with honest
+refusals, recordings are never retained by settings, and
+network latency is reported unmeasured, never fabricated.
+Remaining model-only shell settings are now the smaller
+registry/applet modules (fonts, colour, speech, remote and
+similar sub-1k models) plus host backend legs owed for
+every surface; no live enforcement is claimed.
+
 ## Closed 2026-12-19 (Shell personalization/network/time-language/privacy, chief/shell-next19)
 
 Fresh model-only audit: `settings_personalization` (6,649
