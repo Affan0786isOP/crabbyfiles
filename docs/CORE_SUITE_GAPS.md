@@ -8,6 +8,49 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Closed 2026-12-19 (Backup/Office/Store Leap-37, chief/bos-next22)
+
+- Office: document inspector (hidden metadata/comments/
+  revisions/hidden-text/custom-XML/embedded findings,
+  category totals, exact remove plan, 0600 sidecar)
+  behind Writer Review > Inspector modal, CLI
+  `--inspector/--findings/--remove [--confirm]`, bus
+  `office.writer_inspector_report` sensitive read +
+  `office.writer_inspector_remove` sensitive
+  confirmation-gated. Recorded findings only; package
+  hidden-part extraction and source sanitisation still
+  owed (never claimed).
+- Office: external links manager (kind/state model,
+  legal transitions, break/update plans, credential/
+  token targets refused, 0600 sidecar) behind Writer
+  Review > Links modal, CLI `--external-links/--links/
+  --break/--update [--confirm]`, bus
+  `office.writer_external_links` sensitive read +
+  `office.writer_external_link_update` sensitive
+  confirmation-gated. Nothing fetched; updated links are
+  stale, never verified.
+- Backup: job cloning/templates (sources/destination/
+  schedule/retention/exclusions, clone + instantiate
+  plans, 0600) behind Health dialog template section +
+  two-step clone, CLI `--job-templates/
+  --template-clone/--template-instantiate`, bus
+  `backup.job_templates_list` sensitive read +
+  `backup.job_template_clone` confirmation-gated.
+  Instantiating creates no job and runs nothing.
+- Store: app detail media gallery + permission/privacy
+  declarations (alt text required, remote media refused,
+  completeness plan with gaps, 0600) behind Detail >
+  Media + privacy dialog, CLI `--app-detail/
+  --detail-media/--detail-permission/--detail-privacy/
+  --detail-plan`, bus `store.app_detail_list` sensitive
+  read + `store.app_detail_declare` confirmation-gated.
+  No server/review/permission backend; nothing verified,
+  published or granted. Catalog 810 -> 818 measured.
+  Still open: Office package interop (hidden parts, link
+  parts), daemon/service enforcement + real targets/
+  restores, production Store server/signing/checkout,
+  live-host bus grants, real-host proof.
+
 ## Closed 2026-12-19 (Backup/Office/Store Leap-36, chief/bos-next21)
 
 - Backup: stated-zone daemon tick (fixed/US-DST/EU-DST

@@ -12,8 +12,10 @@ use ui::ThemeKind;
 
 use crate::chart::{analyse_chart, series_from_sheet, ChartReport, ChartSpec};
 use crate::export::{export_docx, export_odp, export_ods, export_odt, export_pptx, export_xlsx};
+use crate::external_links::ExternalLinks;
 use crate::i18n::Locale;
 use crate::import::{import_path, ImportedOffice};
+use crate::inspector::{DocumentInspector, InspectorCategory};
 use crate::lint::{lint_deck, lint_sheets, lint_writer, LintPolicy, LintReport, LintSeverity};
 use crate::mail_merge::{plan_merge, preview_record, FieldMapping, MailMergePlan, MergeSource};
 use crate::pivot::{parse_pivot_spec, pivot_from_sheet, sheet_headers, write_pivot_to_sheet};
@@ -191,6 +193,15 @@ pub struct OfficeApp {
     pub whatif_panel: Option<WhatIfModel>,
     pub whatif_view: usize,
     pub whatif_pending_apply: bool,
+    /// Writer document inspector (Leap-37): hidden
+    /// metadata/comments/revisions report + remove plan.
+    /// Demo apps refuse to apply the remove plan.
+    pub inspector_panel: Option<DocumentInspector>,
+    pub inspector_pending_remove: bool,
+    /// Writer external links manager (Leap-37): recorded
+    /// links with break/update plans. Demo refuses apply.
+    pub links_panel: Option<ExternalLinks>,
+    pub links_pending_break: bool,
 }
 
 /// State behind the mail-merge modal.
@@ -285,6 +296,10 @@ impl OfficeApp {
             whatif_panel: None,
             whatif_view: 0,
             whatif_pending_apply: false,
+            inspector_panel: None,
+            inspector_pending_remove: false,
+            links_panel: None,
+            links_pending_break: false,
         }
     }
 
@@ -672,6 +687,12 @@ impl OfficeApp {
     pub fn escape(&mut self) {
         if self.pending_confirm.take().is_some() {
             self.status = self.locale.t("cancelled.edits").into();
+        } else if self.inspector_panel.take().is_some() {
+            self.inspector_pending_remove = false;
+            self.status = "Document inspector closed. Document unchanged.".into();
+        } else if self.links_panel.take().is_some() {
+            self.links_pending_break = false;
+            self.status = "External links closed. Document unchanged.".into();
         } else if self.whatif_panel.take().is_some() {
             self.whatif_pending_apply = false;
             self.status = "What-if closed. Sheet unchanged.".into();
@@ -1684,6 +1705,133 @@ impl OfficeApp {
         }
     }
 
+    /// Writer Review > Inspector (Leap-37): hidden
+    /// metadata/comments/revisions report over the shared
+    /// model. Seeds the labelled demo findings; real
+    /// findings arrive via the CLI/agent over the same model.
+    pub fn begin_inspector(&mut self) {
+        if self.mode != AppMode::Writer {
+            self.status = self.locale.t("inspector.none").into();
+            return;
+        }
+        self.inspector_panel = Some(DocumentInspector::demo());
+        self.inspector_pending_remove = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("inspector.title"),
+            if self.demo {
+                "(demo findings)"
+            } else {
+                "(demo findings; CLI/agent for real findings)"
+            }
+        );
+    }
+
+    pub fn inspector_lines(&self) -> Vec<String> {
+        match &self.inspector_panel {
+            Some(inspector) => inspector.lines(12),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step remove of recorded comments. Demo refuses
+    /// and persists/applies nothing.
+    pub fn apply_inspector_remove(&mut self) {
+        if self.demo {
+            self.status =
+                "Demo inspector preview (in-memory only): removing is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        let Some(inspector) = &mut self.inspector_panel else {
+            return;
+        };
+        if !self.inspector_pending_remove {
+            match inspector.remove_plan(&[InspectorCategory::Comments]) {
+                Ok(plan) => {
+                    self.inspector_pending_remove = true;
+                    self.status = format!("Review: {} Then confirm.", plan.join(" "));
+                }
+                Err(e) => self.status = format!("Document inspector refused: {e}"),
+            }
+            return;
+        }
+        self.inspector_pending_remove = false;
+        match inspector.apply_remove(&[InspectorCategory::Comments]) {
+            Ok(lines) => {
+                self.status = lines.last().cloned().unwrap_or_default();
+            }
+            Err(e) => self.status = format!("Document inspector refused: {e}"),
+        }
+    }
+
+    /// Writer Review > Links (Leap-37): recorded external
+    /// links with break/update plans over the shared model.
+    pub fn begin_links(&mut self) {
+        if self.mode != AppMode::Writer {
+            self.status = self.locale.t("links.none").into();
+            return;
+        }
+        self.links_panel = Some(ExternalLinks::demo());
+        self.links_pending_break = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("links.title"),
+            if self.demo {
+                "(demo links)"
+            } else {
+                "(demo links; CLI/agent for real links)"
+            }
+        );
+    }
+
+    pub fn links_lines(&self) -> Vec<String> {
+        match &self.links_panel {
+            Some(links) => links.lines(12),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step break of the first breakable recorded link.
+    /// Demo refuses and persists/applies nothing.
+    pub fn apply_links_break(&mut self) {
+        if self.demo {
+            self.status =
+                "Demo links preview (in-memory only): breaking is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        let Some(links) = &mut self.links_panel else {
+            return;
+        };
+        let Some(name) = links
+            .links
+            .iter()
+            .find(|l| l.state != crate::external_links::LinkState::Broken)
+            .map(|l| l.name.clone())
+        else {
+            self.status = "External links: every recorded link is already broken.".into();
+            return;
+        };
+        if !self.links_pending_break {
+            match links.break_plan(&name) {
+                Ok(plan) => {
+                    self.links_pending_break = true;
+                    self.status = format!("Review: {} Then confirm.", plan.join(" "));
+                }
+                Err(e) => self.status = format!("External links refused: {e}"),
+            }
+            return;
+        }
+        self.links_pending_break = false;
+        match links.apply_break(&name) {
+            Ok(lines) => {
+                self.status = lines.last().cloned().unwrap_or_default();
+            }
+            Err(e) => self.status = format!("External links refused: {e}"),
+        }
+    }
+
     /// Writer Insert > Contents: insert a generated table of
     /// contents after the current paragraph (one undo step).
     /// No headings is an honest no-op, never an empty shell.
@@ -2477,6 +2625,14 @@ impl OfficeApp {
         {
             return;
         }
+        if self.inspector_panel.is_some()
+            && !matches!(id, "act:inspector-close" | "act:inspector-remove")
+        {
+            return;
+        }
+        if self.links_panel.is_some() && !matches!(id, "act:links-close" | "act:links-break") {
+            return;
+        }
         if self.rules_panel.is_some()
             && !id.starts_with("rule-row:")
             && !matches!(id, "act:rules-close" | "act:rules-delete")
@@ -3001,6 +3157,12 @@ impl OfficeApp {
             (_, "tracked-close") => self.escape(),
             (_, "tracked-accept-all") => self.resolve_tracked_all(true),
             (_, "tracked-reject-all") => self.resolve_tracked_all(false),
+            (AppMode::Writer, "inspector") => self.begin_inspector(),
+            (_, "inspector-close") => self.escape(),
+            (_, "inspector-remove") => self.apply_inspector_remove(),
+            (AppMode::Writer, "external-links") => self.begin_links(),
+            (_, "links-close") => self.escape(),
+            (_, "links-break") => self.apply_links_break(),
             (AppMode::Sheets, "what-if") => self.begin_what_if(),
             (_, "whatif-close") => self.escape(),
             (_, "whatif-cycle") => self.cycle_what_if(),
@@ -3221,6 +3383,8 @@ impl OfficeApp {
             || self.merge_panel.is_some()
             || self.tracked_panel.is_some()
             || self.whatif_panel.is_some()
+            || self.inspector_panel.is_some()
+            || self.links_panel.is_some()
         {
             return;
         }
@@ -3314,6 +3478,8 @@ impl OfficeApp {
             || self.merge_panel.is_some()
             || self.tracked_panel.is_some()
             || self.whatif_panel.is_some()
+            || self.inspector_panel.is_some()
+            || self.links_panel.is_some()
         {
             return;
         }
@@ -3776,6 +3942,8 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                     b("act:print-pdf", "Print/PDF", "export"),
                     b("act:mail-merge", "Mail merge", "merge"),
                     b("act:tracked-changes", "Changes", "merge"),
+                    b("act:inspector", "Inspector", "lint"),
+                    b("act:external-links", "Links", "find"),
                     b("act:undo", "Undo", "undo"),
                 ],
             },
@@ -8370,6 +8538,138 @@ fn draw_whatif_overlay(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
+fn draw_lines_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+    title_key: &str,
+    note_key: &str,
+    lines: &[String],
+    summary_id: &str,
+    buttons: &[(&str, &str)],
+) {
+    p.fill_rect(
+        Rect::new(0.0, chrome::title_h(), w, h - chrome::title_h()),
+        Color::BLACK.with_alpha(96),
+    );
+    let card_w = 760.0f32.min(w - 48.0);
+    let card_h = 400.0f32.min(h - 100.0);
+    let card = Rect::new((w - card_w) / 2.0, (h - card_h) / 2.0, card_w, card_h);
+    chrome::card(p, card, pal, glass);
+    if glass {
+        // Modal surface is opaque in Glass too.
+        p.rounded_rect(card, 12.0, pal.paper);
+        p.border(card, 12.0, 1.2, pal.border_strong);
+    }
+    let x = card.x() + 24.0;
+    let inner_w = card_w - 48.0;
+    chrome::heading(
+        text,
+        p,
+        &text.fit(app.locale.t(title_key), 17.0, inner_w),
+        x,
+        card.y() + 36.0,
+        pal,
+    );
+    let mut ly = card.y() + 64.0;
+    for line in text.wrap(app.locale.t(note_key), 12.0, inner_w, 3) {
+        text.draw(p, &line, x, ly, 12.0, pal.muted);
+        ly += 18.0;
+    }
+    ly += 8.0;
+    for line in lines {
+        if ly > card.bottom() - 70.0 {
+            break;
+        }
+        for wrapped in text.wrap(line, 13.0, inner_w, 3) {
+            if ly > card.bottom() - 70.0 {
+                break;
+            }
+            text.draw(p, &wrapped, x, ly, 13.0, pal.ink);
+            ly += 20.0;
+        }
+    }
+    app.hits.push_semantic(
+        Rect::new(x, card.y() + 44.0, inner_w, (card_h - 110.0).max(24.0)),
+        summary_id,
+        HitMeta::button(format!("{}: {}", app.locale.t(title_key), lines.join("; ")))
+            .role(ui::Role::Label)
+            .disabled(true),
+    );
+    draw_overlay_buttons(app, text, p, card, pal, buttons);
+}
+
+fn draw_inspector_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.inspector_panel.is_none() {
+        return;
+    }
+    let lines = app.inspector_lines();
+    let remove = app.locale.t("inspector.remove").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "inspector.title",
+        "inspector.note",
+        &lines,
+        "inspector-summary",
+        &[
+            ("act:inspector-remove", &remove),
+            ("act:inspector-close", "Close"),
+        ],
+    );
+}
+
+fn draw_links_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.links_panel.is_none() {
+        return;
+    }
+    let lines = app.links_lines();
+    let break_label = app.locale.t("links.break").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "links.title",
+        "links.note",
+        &lines,
+        "links-summary",
+        &[
+            ("act:links-break", &break_label),
+            ("act:links-close", "Close"),
+        ],
+    );
+}
+
 fn draw_print_overlay(
     app: &mut OfficeApp,
     text: &Text,
@@ -8570,6 +8870,8 @@ pub fn draw(app: &mut OfficeApp, text: &Text, fb: &mut Framebuffer, w: f32, h: f
     draw_merge_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_tracked_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_whatif_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_inspector_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_links_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_print_overlay(app, text, &mut p, w, h, &pal, glass);
     let status = app.status.clone();
     chrome::draw_statusbar(text, &mut p, w, h, &status, &right, app.kind, &pal);
@@ -8691,6 +8993,60 @@ mod tests {
             600.0
         );
         assert!(real.dirty);
+    }
+
+    #[test]
+    fn leap37_inspector_and_links_panels_demo_refuse_real_apply() {
+        let mut app = OfficeApp::new(ThemeKind::Light, AppMode::Writer, true);
+        app.activate("act:inspector");
+        assert!(app.inspector_panel.is_some());
+        assert!(app.inspector_lines().join("\n").contains("revisions: 7"));
+        app.activate("act:inspector-remove");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert_eq!(
+            app.inspector_panel
+                .as_ref()
+                .unwrap()
+                .category_total(InspectorCategory::Comments),
+            3,
+            "demo removes nothing"
+        );
+        app.activate("act:inspector-close");
+        assert!(app.inspector_panel.is_none());
+        app.activate("act:external-links");
+        assert!(app.links_panel.is_some());
+        assert!(app.links_lines().join("\n").contains("Budget workbook"));
+        app.activate("act:links-break");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        app.activate("act:links-close");
+        assert!(app.links_panel.is_none());
+        // Real app: two-step remove + break apply to the model.
+        let mut real = OfficeApp::new(ThemeKind::Light, AppMode::Writer, false);
+        real.begin_inspector();
+        real.apply_inspector_remove();
+        assert!(real.inspector_pending_remove);
+        real.apply_inspector_remove();
+        assert_eq!(
+            real.inspector_panel
+                .as_ref()
+                .unwrap()
+                .category_total(InspectorCategory::Comments),
+            0
+        );
+        real.escape();
+        real.begin_links();
+        real.apply_links_break();
+        assert!(real.links_pending_break);
+        real.apply_links_break();
+        assert_eq!(
+            real.links_panel
+                .as_ref()
+                .unwrap()
+                .get("Budget workbook")
+                .unwrap()
+                .state,
+            crate::external_links::LinkState::Broken
+        );
     }
 
     #[test]

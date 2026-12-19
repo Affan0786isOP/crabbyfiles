@@ -282,6 +282,39 @@ pub enum OfficeAction {
         vars: String,
         goal: String,
     },
+    /// Leap-37 document inspector (read): recorded hidden
+    /// metadata/comments/revisions findings
+    /// (`category:count:detail;...`) + remove plan for
+    /// `categories`. Mutates nothing.
+    InspectorReport {
+        document: String,
+        findings: String,
+        categories: String,
+    },
+    /// Leap-37 document inspector (write): apply the remove
+    /// plan to the recorded findings. Source file unchanged.
+    InspectorRemove {
+        document: String,
+        findings: String,
+        categories: String,
+    },
+    /// Leap-37 external links (read): recorded links
+    /// (`name:kind:state:target;...`) + break plan for
+    /// `name` when given. Mutates/fetches nothing.
+    ExternalLinksList {
+        document: String,
+        links: String,
+        name: String,
+    },
+    /// Leap-37 external links (write): retarget `name` to
+    /// `target` in the recorded model (marked stale, never
+    /// verified). Source file unchanged.
+    ExternalLinkUpdate {
+        document: String,
+        links: String,
+        name: String,
+        target: String,
+    },
 }
 
 impl OfficeAction {
@@ -304,6 +337,8 @@ impl OfficeAction {
                 | Self::SheetDvClear { .. }
                 | Self::SheetPivotMaterialise { .. }
                 | Self::TrackedChangesApply { .. }
+                | Self::InspectorRemove { .. }
+                | Self::ExternalLinkUpdate { .. }
         )
     }
 
@@ -348,6 +383,10 @@ impl OfficeAction {
             Self::TrackedChangesApply { .. } => "writer.tracked_changes_apply",
             Self::WhatIfEvaluate { .. } => "sheets.what_if_evaluate",
             Self::WhatIfGoalSeek { .. } => "sheets.what_if_goal_seek",
+            Self::InspectorReport { .. } => "writer.inspector_report",
+            Self::InspectorRemove { .. } => "writer.inspector_remove",
+            Self::ExternalLinksList { .. } => "writer.external_links",
+            Self::ExternalLinkUpdate { .. } => "writer.external_link_update",
         }
     }
 }
@@ -886,6 +925,67 @@ impl OfficeAgent {
                 let (target, lo, hi) = (num(parts[1])?, num(parts[2])?, num(parts[3])?);
                 let seek = model.goal_seek(parts[0], target, lo, hi)?;
                 Ok(seek.line(target))
+            }
+            OfficeAction::InspectorReport {
+                document,
+                findings,
+                categories,
+            } => {
+                bounded(document)?;
+                bounded(findings)?;
+                bounded(categories)?;
+                let inspector =
+                    crate::inspector::DocumentInspector::parse_spec(document, findings)?;
+                let mut lines = inspector.lines(50);
+                if !categories.trim().is_empty() {
+                    lines.extend(
+                        inspector.remove_plan(&crate::inspector::parse_categories(categories)?)?,
+                    );
+                }
+                Ok(lines.join("\n"))
+            }
+            OfficeAction::InspectorRemove {
+                document,
+                findings,
+                categories,
+            } => {
+                bounded(document)?;
+                bounded(findings)?;
+                bounded(categories)?;
+                let mut inspector =
+                    crate::inspector::DocumentInspector::parse_spec(document, findings)?;
+                let lines =
+                    inspector.apply_remove(&crate::inspector::parse_categories(categories)?)?;
+                Ok(lines.join("\n"))
+            }
+            OfficeAction::ExternalLinksList {
+                document,
+                links,
+                name,
+            } => {
+                bounded(document)?;
+                bounded(links)?;
+                bounded(name)?;
+                let links = crate::external_links::ExternalLinks::parse_spec(document, links)?;
+                let mut lines = links.lines(50);
+                if !name.trim().is_empty() {
+                    lines.extend(links.break_plan(name)?);
+                }
+                Ok(lines.join("\n"))
+            }
+            OfficeAction::ExternalLinkUpdate {
+                document,
+                links,
+                name,
+                target,
+            } => {
+                bounded(document)?;
+                bounded(links)?;
+                bounded(name)?;
+                bounded(target)?;
+                let mut links = crate::external_links::ExternalLinks::parse_spec(document, links)?;
+                let lines = links.apply_update(name, target)?;
+                Ok(lines.join("\n"))
             }
             OfficeAction::MailMergePreview {
                 template,

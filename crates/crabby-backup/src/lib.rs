@@ -259,6 +259,7 @@ pub use signing::{
     RotationReport, RotationRow, SignatureReport, SignatureVerdict, MAX_TRUSTED_KEYS,
     SIGNATURE_NAME,
 };
+pub mod job_templates;
 pub mod recovery_kit;
 pub mod shared_store;
 pub mod target_health;
@@ -267,6 +268,9 @@ pub mod transfer_window;
 pub mod verify_plan;
 pub mod verify_schedule;
 pub mod zone_tick;
+pub use job_templates::{
+    job_templates_path, load_job_templates, save_job_templates, JobTemplate, JobTemplates,
+};
 pub use planning::{
     assess_job, assess_jobs, gfs_prune_candidates, last_success_from_history, plan_gfs_retention,
     CatchUpPolicy, DueAssessment, DueState, GfsDecision, GfsPolicy,
@@ -5544,6 +5548,13 @@ pub struct Args {
     pub target_health: Option<String>,
     pub target_record: Option<String>,
     pub target_check: Option<String>,
+    /// `--job-templates <dir>` (Leap-37): list recorded job
+    /// templates; with `--template-clone <spec>` record one,
+    /// with `--template-instantiate <template>=<new job>`
+    /// print the instantiate plan (creates nothing).
+    pub job_templates: Option<String>,
+    pub template_clone: Option<String>,
+    pub template_instantiate: Option<String>,
     /// `--verify-schedule <job-id>`: print the job's
     /// verification schedule + integrity history (Leap-33);
     /// with `--verify-set <schedule>` set it first.
@@ -6195,12 +6206,32 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
             "--window-metered" => a.window_metered = true,
             "--window-battery" => a.window_battery = true,
             "--window-record" => a.window_record = true,
-            "--service-plan" | "--service-exe" | "--service-jobs" | "--tz-next" | "--tz"
-            | "--tz-due" | "--verify-schedule" | "--verify-set" | "--verify-record"
-            | "--verify-snapshot" | "--verify-tier" | "--recovery-kit" | "--kit-fingerprint"
-            | "--kit-escrow" | "--transfer-window" | "--window-spec" | "--window-at"
-            | "--window-bytes" | "--daemon-zone-plan" | "--daemon-zone-once"
-            | "--target-health" | "--target-record" | "--target-check" => {
+            "--service-plan"
+            | "--service-exe"
+            | "--service-jobs"
+            | "--tz-next"
+            | "--tz"
+            | "--tz-due"
+            | "--verify-schedule"
+            | "--verify-set"
+            | "--verify-record"
+            | "--verify-snapshot"
+            | "--verify-tier"
+            | "--recovery-kit"
+            | "--kit-fingerprint"
+            | "--kit-escrow"
+            | "--transfer-window"
+            | "--window-spec"
+            | "--window-at"
+            | "--window-bytes"
+            | "--daemon-zone-plan"
+            | "--daemon-zone-once"
+            | "--target-health"
+            | "--target-record"
+            | "--target-check"
+            | "--job-templates"
+            | "--template-clone"
+            | "--template-instantiate" => {
                 let flag = arg.clone();
                 let v = it
                     .next()
@@ -6227,6 +6258,9 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                     "--target-health" => a.target_health = Some(v),
                     "--target-record" => a.target_record = Some(v),
                     "--target-check" => a.target_check = Some(v),
+                    "--job-templates" => a.job_templates = Some(v),
+                    "--template-clone" => a.template_clone = Some(v),
+                    "--template-instantiate" => a.template_instantiate = Some(v),
                     "--window-bytes" => {
                         a.window_bytes = Some(v.parse().map_err(|_| {
                             BackupError::Invalid(format!(
@@ -6375,6 +6409,21 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
     if a.target_record.is_some() && a.target_check.is_some() {
         return invalid("--target-record and --target-check cannot be combined");
     }
+    if a.job_templates.is_none() && (a.template_clone.is_some() || a.template_instantiate.is_some())
+    {
+        return invalid("--template-clone/--template-instantiate need --job-templates <dir>");
+    }
+    if a.template_clone.is_some() && a.template_instantiate.is_some() {
+        return invalid("--template-clone and --template-instantiate cannot be combined");
+    }
+    if let Some(spec) = &a.template_clone {
+        crate::job_templates::JobTemplate::parse_spec(spec).map_err(BackupError::Invalid)?;
+    }
+    if let Some(spec) = &a.template_instantiate {
+        if spec.split_once('=').is_none() {
+            return invalid("--template-instantiate wants <template>=<new job name>");
+        }
+    }
     if let Some(spec) = &a.target_record {
         crate::target_health::parse_target_spec(spec).map_err(BackupError::Invalid)?;
     }
@@ -6480,7 +6529,7 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    restore-empty|verified|restored|
                    restore-conflict|jobs-error|editor-new|
                    editor-edit|editor-error|backup-progress|
-                   bundle|rotate|timeline|verify-schedule|recovery-kit|transfer-window|zone-tick|target-health picks the state)
+                   bundle|rotate|timeline|verify-schedule|recovery-kit|transfer-window|zone-tick|target-health|job-templates picks the state)
   --once           Print the demo job list to stdout and exit
   --locale <tag>   UI locale, strict: en, es, fr or de catalogs
                    (fr-FR / de_DE.UTF-8 forms accepted; anything
@@ -6566,6 +6615,15 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    and records the verdict; network
                    targets refuse (no probe backend,
                    nothing is contacted)
+  --job-templates <dir> [--template-clone <spec>]
+                   [--template-instantiate <template>=<job>]
+                   List recorded job templates (Leap-37).
+                   Spec: name|source,source|destination|
+                   schedule|retention|exclusions.
+                   --template-clone records the template;
+                   --template-instantiate prints the exact
+                   instantiate plan only: no job is created,
+                   no jobs file is written, no backup runs
   --verify-schedule <job-id> [--jobs <path>]
                    [--verify-set <daily|weekly|monthly|off|
                    every:<days>d[:tier][@HH:MM+<mins>m]>]

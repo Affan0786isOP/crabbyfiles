@@ -750,6 +750,12 @@ const CATALOG: &[(&str, &str, &str, &str, &str)] = &[
     ("price_status", "Price history open. Local records only; Esc closes.", "Historial de precios abierto. Solo registros locales; Esc cierra.", "Historique des prix ouvert. Enregistrements locaux uniquement ; Échap ferme.", "Preisverlauf offen. Nur lokale Aufzeichnungen; Esc schließt."),
     ("price_record", "Record free catalog price", "Registrar precio gratuito", "Enregistrer le prix gratuit", "Kostenlosen Preis aufzeichnen"),
     ("price_plan", "Plan sale alert...", "Planificar alerta...", "Planifier l'alerte...", "Sale-Alarm planen..."),
+    ("detail_open", "Media + privacy...", "Medios y privacidad...", "Médias et confidentialité...", "Medien + Datenschutz..."),
+    ("detail_title", "App media + declarations", "Medios y declaraciones", "Médias et déclarations", "App-Medien + Erklärungen"),
+    ("detail_note", "Recorded media gallery, permission and privacy declarations for the selected app. No store server, review process or permission backend exists: nothing is verified, published or granted.", "Galería de medios y declaraciones de permisos y privacidad registradas. No hay servidor, revisión ni backend de permisos: nada se verifica, publica ni concede.", "Galerie de médias et déclarations d'autorisations et de confidentialité enregistrées. Aucun serveur, examen ni backend d'autorisations : rien n'est vérifié, publié ni accordé.", "Aufgezeichnete Mediengalerie, Berechtigungs- und Datenschutzerklärungen. Kein Store-Server, Prüfprozess oder Berechtigungs-Backend: nichts wird verifiziert, veröffentlicht oder gewährt."),
+    ("detail_status", "App media + declarations open. Recorded declarations only; Esc closes.", "Medios y declaraciones abiertos. Solo registros locales; Esc cierra.", "Médias et déclarations ouverts. Enregistrements locaux uniquement ; Échap ferme.", "App-Medien + Erklärungen offen. Nur lokale Aufzeichnungen; Esc schließt."),
+    ("detail_record", "Record icon declaration", "Registrar icono", "Enregistrer l'icône", "Symbol-Erklärung aufzeichnen"),
+    ("detail_plan", "Declaration plan...", "Plan de declaración...", "Plan de déclaration...", "Erklärungsplan..."),
     ("artifact_open_status", "Artifact picker open. Verify first; nothing installs until you confirm.", "Selector abierto. Verifica primero; nada se instala hasta confirmar.", "Sélecteur ouvert. Vérifiez d'abord ; rien ne s'installe avant confirmation.", "Artefakt-Auswahl offen. Zuerst prüfen; nichts installiert sich vor Bestätigung."),
 ];
 

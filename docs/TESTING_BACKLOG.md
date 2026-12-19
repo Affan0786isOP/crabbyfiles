@@ -2340,6 +2340,64 @@ app, the testing still owed before the app can be called done.
       flow for the 16 new verbs (catalog/descriptor/dispatch
       unit-covered; no live agent session run)
 
+## Backup + Office + Store Leap-37 inspector/links/templates/detail (2026-12-19, chief/bos-next22)
+- [x] Offline evidence (2026-12-19, cargo --offline -j2,
+      debuginfo=0): crabby-backup 292 lib + 25 bin passed;
+      crabby-office 260 lib + 3 bin passed; crabby-store
+      225 lib + 36 bin passed; crabby-agent catalog pin
+      818 measured (810 base 81234f4a + 8 Leap-37 verbs).
+      New tests run exactly once (inspector 4 +
+      external_links 4 + office GUI 1, job_templates 4 +
+      backup GUI 1, detail_media 4 + store GUI 1).
+      Light/Dark/Glass renders visually read:
+      office-inspector, office-external-links,
+      backup-job-templates, store-app-detail trios (Glass
+      modals opaque, no overlap/truncation of controls);
+      gallery recount exact: header == refs == disk ==
+      TOC == 2271 (Backup 90, Office 99, Store 84).
+      CLI smoke: office --inspector report + remove plan
+      then --confirm (source unchanged), bad-category
+      refusal (exit 2), document-inspector.txt 0600;
+      --external-links update plan (stale, not verified),
+      token-target refusal (exit 2), external-links.txt
+      0600; backup --template-clone +
+      --template-instantiate plan (creates nothing),
+      duplicate-template refusal (exit 2),
+      job-templates.txt 0600; store --detail-media/
+      --detail-permission/--detail-privacy records +
+      --detail-plan with gaps named, remote-media refusal,
+      app-detail.txt 0600.
+      crabby-agent p1_registry 13/14 passed;
+      every_facade_action_registered_exactly_once fails on
+      this base for non-BOS facade verbs not yet bus-wired
+      here (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_* x3,
+      media.export/import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan) — all
+      4 Leap-37 p1 BOS verbs are present on both sides
+      (office inspector/links verbs are in the main
+      catalog)
+- [ ] Office inspector + external links: OOXML/ODF
+      hidden-part and link-part extraction/interop,
+      source-file sanitisation and link rewriting, real
+      findings/links source in the GUI (demo today);
+      live-host bus grants for writer_inspector_* and
+      writer_external_link_*; real pointer/screen
+      reader/high-DPI, native-speaker review of es/fr/de
+- [ ] Backup job templates: instantiating a template
+      into a real job (editor/jobs-file write), sharing
+      templates across machines, daemon/service
+      enforcement and real targets/restores on
+      Windows/macOS/Linux; live-host bus
+      grant/confirmation for job_template_clone; real
+      pointer/screen reader/high-DPI, native review
+- [ ] Store app detail declarations: production Store
+      server/signing/checkout, declaration review and
+      runtime permission enforcement, real media assets;
+      live-host bus grant/confirmation for
+      app_detail_declare; real pointer/screen reader/
+      high-DPI, native review
+
 ## Backup + Office + Store Leap-36 zone-tick/target/what-if/price (2026-12-19, chief/bos-next21)
 - [x] Offline evidence (2026-12-19, cargo --offline -j2,
       debuginfo=0): crabby-backup 288 lib + 24 bin passed;

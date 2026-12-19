@@ -586,6 +586,10 @@ struct App {
     /// destination; demo jobs show the labelled fixture.
     target_pending: bool,
     target_note: String,
+    /// Job templates (Leap-37) in the health dialog:
+    /// two-step clone of the selected job; demo refuses.
+    template_pending: bool,
+    template_note: String,
     service_kind_idx: usize,
     service_interval_idx: usize,
     /// Stated zone for the local due lines (Leap-32).
@@ -708,6 +712,8 @@ impl App {
             zone_tick_note: String::new(),
             target_pending: false,
             target_note: String::new(),
+            template_pending: false,
+            template_note: String::new(),
             service_kind_idx: 0,
             service_interval_idx: 1,
             service_zone_idx: 0,
@@ -1822,6 +1828,11 @@ impl App {
                 HitMeta::button(tr(&self.locale, "health.target_check", &[])),
             );
             self.hits.push_semantic(
+                health_template_rect(d),
+                "health-template-clone",
+                HitMeta::button(tr(&self.locale, "health.template_clone", &[])),
+            );
+            self.hits.push_semantic(
                 health_close_rect(d),
                 "health-close",
                 HitMeta::button(tr(&self.locale, "a11y.close_health", &[])).shortcut("Esc"),
@@ -2226,9 +2237,11 @@ impl App {
             "health-close" => {
                 self.health_dialog = false;
                 self.target_pending = false;
+                self.template_pending = false;
                 self.pending_focus = Some("health-open".into());
             }
             "health-target-check" => self.target_check_action(),
+            "health-template-clone" => self.template_clone_action(),
             "bundle-open" => self.open_bundle(),
             "bundle-close" => {
                 self.bundle_dialog = false;
@@ -4176,6 +4189,93 @@ impl App {
         }
     }
 
+    /// Leap-37 job-template lines for the health dialog:
+    /// demo fixture when demo, recorded book beside the
+    /// selected job otherwise.
+    fn template_lines(&self) -> Vec<String> {
+        let mut lines = vec![tr(&self.locale, "health.template_title", &[])];
+        if !self.real {
+            lines.push(tr(&self.locale, "health.template_demo", &[]));
+            lines.extend(JobTemplates::demo().lines(3));
+        } else {
+            let job = self.selected_job();
+            match load_job_templates(&job.job_dir()) {
+                Ok(Some(book)) => lines.extend(book.lines(3)),
+                Ok(None) => lines.push(format!(
+                    "No job templates recorded for job {} yet; clone records one from its exact sources, destination, schedule and retention.",
+                    job.id
+                )),
+                Err(e) => lines.push(format!(
+                    "Job-templates file refused ({e}); not overwriting it."
+                )),
+            }
+        }
+        if !self.template_note.is_empty() {
+            lines.push(self.template_note.clone());
+        }
+        lines
+    }
+
+    /// Leap-37: two-step clone of the selected job into a
+    /// recorded template in its job directory. Demo
+    /// refuses; no job is created and no backup runs.
+    fn template_clone_action(&mut self) {
+        if !self.real {
+            self.template_note =
+                "Demo template preview (in-memory only): cloning is disabled and nothing persists."
+                    .into();
+            self.status = self.template_note.clone();
+            return;
+        }
+        let job = self.selected_job();
+        let mut book = match load_job_templates(&job.job_dir()) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                self.template_note =
+                    format!("Job-templates file refused ({e}); not overwriting it.");
+                self.status = self.template_note.clone();
+                return;
+            }
+        };
+        let template = JobTemplate {
+            name: format!("{} template", job.name),
+            sources: job
+                .sources
+                .iter()
+                .map(|s| s.display().to_string())
+                .collect(),
+            destination: job.destination.display().to_string(),
+            schedule: job.schedule.label(),
+            retention: job.retention.label(),
+            exclusions: job.excludes.len() as u64,
+        };
+        if !self.template_pending {
+            match book.clone_plan(&template) {
+                Ok(plan) => {
+                    self.template_pending = true;
+                    self.template_note = format!("Review: {} Then confirm.", plan.join(" "));
+                }
+                Err(e) => self.template_note = format!("Job template refused: {e}"),
+            }
+            self.status = self.template_note.clone();
+            return;
+        }
+        self.template_pending = false;
+        match book
+            .apply_clone(template)
+            .and_then(|lines| save_job_templates(&job.job_dir(), &book).map(|_| lines))
+        {
+            Ok(lines) => {
+                self.template_note = lines.join(" ");
+                self.status = self.template_note.clone();
+            }
+            Err(e) => {
+                self.template_note = format!("Job template refused: {e}");
+                self.status = self.template_note.clone();
+            }
+        }
+    }
+
     fn orch_run_action(&mut self) {
         if !self.real {
             self.orch_note =
@@ -4581,6 +4681,7 @@ impl App {
                 ]
             };
             lines.extend(self.target_health_lines());
+            lines.extend(self.template_lines());
             return lines;
         }
         let mut lines = vec![tr(
@@ -4661,6 +4762,7 @@ impl App {
         ));
         lines.push(tr(&self.locale, "health.exports", &[]));
         lines.extend(self.target_health_lines());
+        lines.extend(self.template_lines());
         lines
     }
 
@@ -4904,6 +5006,9 @@ fn health_close_rect(d: Rect) -> Rect {
 }
 fn health_target_rect(d: Rect) -> Rect {
     Rect::new(d.x() + 24.0, d.bottom() - 56.0, 240.0, 36.0)
+}
+fn health_template_rect(d: Rect) -> Rect {
+    Rect::new(d.x() + 276.0, d.bottom() - 56.0, 240.0, 36.0)
 }
 fn timeline_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
     let lines = app.timeline_lines().len().min(12);
@@ -7040,6 +7145,18 @@ fn draw_health_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         app,
         text,
         p,
+        health_template_rect(d),
+        &text.fit(
+            &tr(&app.locale, "health.template_clone", &[]),
+            13.5,
+            health_template_rect(d).width() - 12.0,
+        ),
+        false,
+    );
+    button(
+        app,
+        text,
+        p,
         health_close_rect(d),
         &tr(&app.locale, "action.close", &[]),
         false,
@@ -7479,6 +7596,7 @@ enum RenderState {
     TransferWindow,
     ZoneTick,
     TargetHealth,
+    JobTemplates,
 }
 
 fn parse_render_state(v: &str) -> Option<RenderState> {
@@ -7506,6 +7624,7 @@ fn parse_render_state(v: &str) -> Option<RenderState> {
         "transfer-window" => Some(RenderState::TransferWindow),
         "zone-tick" => Some(RenderState::ZoneTick),
         "target-health" => Some(RenderState::TargetHealth),
+        "job-templates" => Some(RenderState::JobTemplates),
         _ => None,
     }
 }
@@ -7719,6 +7838,20 @@ fn apply_render_state(app: &mut App, state: RenderState) {
         }
         RenderState::TargetHealth => {
             // Health dialog: demo fixture target section
+            // (labelled) or the recorded book in real mode.
+            if !app.real {
+                let last = list_snapshots(&App::demo_job())
+                    .last()
+                    .map(|s| s.manifest.created_unix)
+                    .unwrap_or(0);
+                let base = now_unix().max(last + 3600);
+                app.run_demo_backup_at(base);
+                app.run_demo_backup_at(base + 3600);
+            }
+            app.health_dialog = true;
+        }
+        RenderState::JobTemplates => {
+            // Health dialog: demo fixture template section
             // (labelled) or the recorded book in real mode.
             if !app.real {
                 let last = list_snapshots(&App::demo_job())
@@ -9093,6 +9226,64 @@ fn main() {
             }
         }
         for line in book.lines(now_unix(), 50) {
+            println!("{line}");
+        }
+        return;
+    }
+
+    if let Some(dir) = &args.job_templates {
+        // Leap-37: recorded job templates list / clone /
+        // instantiate plan (creates nothing).
+        let dir = std::path::Path::new(dir);
+        let mut book = match load_job_templates(dir) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        };
+        if let Some(spec) = &args.template_clone {
+            let template = match JobTemplate::parse_spec(spec) {
+                Ok(template) => template,
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            };
+            match book.apply_clone(template) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            match save_job_templates(dir, &book) {
+                Ok(path) => println!("recorded job templates at {}", path.display()),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        if let Some(spec) = &args.template_instantiate {
+            let (template, new_job) = spec.split_once('=').unwrap_or((spec, ""));
+            match book.instantiate_plan(template, new_job) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        for line in book.lines(50) {
             println!("{line}");
         }
         return;
@@ -10655,6 +10846,34 @@ mod gui_wiring_tests {
         assert_eq!(
             parse_render_state("target-health"),
             Some(RenderState::TargetHealth)
+        );
+    }
+
+    #[test]
+    fn leap37_job_templates_health_section_demo_refuses() {
+        let mut app = App::with_jobs_path(ThemeKind::Glass, None);
+        drawn(&mut app);
+        app.activate("health-open");
+        assert!(app.health_dialog);
+        let lines = app.health_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("Job templates")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("Documents nightly")),
+            "{lines:?}"
+        );
+        drawn(&mut app);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"health-template-clone"), "{ids:?}");
+        app.activate("health-template-clone");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+        assert!(!app.health_dialog);
+        assert_eq!(
+            parse_render_state("job-templates"),
+            Some(RenderState::JobTemplates)
         );
     }
 

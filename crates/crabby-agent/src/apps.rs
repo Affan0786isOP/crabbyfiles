@@ -4681,6 +4681,47 @@ impl SemanticApp for OfficeApp {
                     ("goal", "string", true),
                 ]),
             ),
+            desc_sensitive(
+                "office",
+                "writer_inspector_report",
+                "Document inspector report: recorded hidden metadata/comments/revisions findings (category:count:detail;...) plus remove plan for named categories; mutates nothing, source file never rewritten or claimed sanitised (sensitive: document content, explicit grant)",
+                schema(&[
+                    ("document", "string", true),
+                    ("findings", "string", true),
+                    ("categories", "string", false),
+                ]),
+            ),
+            desc_sensitive_mutating(
+                "office",
+                "writer_inspector_remove",
+                "Apply document-inspector remove plan to recorded findings for exact document + categories; confirmation names both; source file unchanged, not a sanitisation proof (sensitive: document content)",
+                schema(&[
+                    ("document", "string", true),
+                    ("findings", "string", true),
+                    ("categories", "string", true),
+                ]),
+            ),
+            desc_sensitive(
+                "office",
+                "writer_external_links",
+                "External links manager: recorded links (name:kind:state:target;...) plus break plan for a named link; nothing fetched or contacted, credential/token targets refuse (sensitive: document content, explicit grant)",
+                schema(&[
+                    ("document", "string", true),
+                    ("links", "string", true),
+                    ("name", "string", false),
+                ]),
+            ),
+            desc_sensitive_mutating(
+                "office",
+                "writer_external_link_update",
+                "Retarget a recorded external link to an exact new target (marked stale, never verified; confirmation names link + target); source file unchanged, nothing fetched (sensitive: document content)",
+                schema(&[
+                    ("document", "string", true),
+                    ("links", "string", true),
+                    ("name", "string", true),
+                    ("target", "string", true),
+                ]),
+            ),
             desc(
                 "office",
                 "slides_set_notes",
@@ -4842,6 +4883,27 @@ impl SemanticApp for OfficeApp {
                 formula: arg_str(args, "formula")?.to_string(),
                 vars: arg_str(args, "vars")?.to_string(),
                 goal: arg_str(args, "goal")?.to_string(),
+            },
+            "writer_inspector_report" => A::InspectorReport {
+                document: arg_str(args, "document")?.to_string(),
+                findings: arg_str(args, "findings")?.to_string(),
+                categories: opt_str(args, "categories").unwrap_or("").to_string(),
+            },
+            "writer_inspector_remove" => A::InspectorRemove {
+                document: arg_str(args, "document")?.to_string(),
+                findings: arg_str(args, "findings")?.to_string(),
+                categories: arg_str(args, "categories")?.to_string(),
+            },
+            "writer_external_links" => A::ExternalLinksList {
+                document: arg_str(args, "document")?.to_string(),
+                links: arg_str(args, "links")?.to_string(),
+                name: opt_str(args, "name").unwrap_or("").to_string(),
+            },
+            "writer_external_link_update" => A::ExternalLinkUpdate {
+                document: arg_str(args, "document")?.to_string(),
+                links: arg_str(args, "links")?.to_string(),
+                name: arg_str(args, "name")?.to_string(),
+                target: arg_str(args, "target")?.to_string(),
             },
             "slides_set_notes" => A::SlideSetNotes {
                 slide: idx("slide")?,
@@ -5794,11 +5856,22 @@ mod catalog_pin_tests {
             "office.sheets_what_if_goal_seek",
             "store.price_history_list",
             "store.price_alert_plan",
+            // Leap-37 BOS: office inspector x2 + external
+            // links x2, backup job templates x2, store app
+            // detail media/declarations x2.
+            "office.writer_inspector_report",
+            "office.writer_inspector_remove",
+            "office.writer_external_links",
+            "office.writer_external_link_update",
+            "backup.job_templates_list",
+            "backup.job_template_clone",
+            "store.app_detail_list",
+            "store.app_detail_declare",
         ] {
             assert!(ids.contains(&verb), "missing {verb}");
         }
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 810; // Leap-36: 802 measured on chief/bos-next20 base 21318f53 + 8 BOS verbs (backup zone tick x2 + target health x2, office what-if x2, store price history x2); Leap-35: 794 measured on chief/bos-next19 base 69178b98 + 8 BOS verbs (office tracked changes x2, backup transfer window x2, store sharing x2 + bundles x2); Leap-34: 787 measured on chief/bos-next18 base b91299b5 + 7 BOS verbs (office mail merge x1, backup recovery kit x2, store storage x2 + gift x2); Leap-33: 778 measured on chief/bos-next17 base 87698291 + 9 BOS verbs (office chart x1, backup verification schedule/history x3, store reviews x3 + download queue x2); Leap-32: 767 measured on chief/bos-next16 base 4b77e9c1 + 11 BOS verbs (office x1, backup x2, store batch x6 + wishlist x2); Leap-31: 755 measured on chief/bos-next15 base dadfb984 + 12 BOS verbs (office x6, backup x4, store x2); Leap-30: 750 measured on chief/bos-next14 base 4ad80849 + 5 BOS verbs (office x3, backup x1, store x1); Leap-29: 746 measured on chief/bos-next13 base 0098a29d + 4 backup shared-store verbs; prior: 730 measured on chief/bos-next12 base f8d30463 (stale 691 pin corrected) + 16 Leap-28 BOS verbs (office x8, backup x5, store x3) + // 645 + 18 Leap-14/Paint facade verbs + 4 Paint pro-tools reads + 7 Text Editor body reads (p1 x9 + shell/search x5 auto-counted since the 645 pin, dispatch now wired; files/office/paint x4 new; notifications.list_redacted wired as sensitive metadata-only read + 16 verbs landed on main since bundle base (9 counted + 7 facade verbs wired here: browser service workers x2, calendar presence x4, mail assess_message_safety) = 691 union)
+    const CATALOG_PIN: usize = 818; // Leap-37: 810 measured on chief/bos-next21 base 81234f4a + 8 BOS verbs (office inspector x2 + external links x2, backup job templates x2, store app detail x2); Leap-36: 802 measured on chief/bos-next20 base 21318f53 + 8 BOS verbs (backup zone tick x2 + target health x2, office what-if x2, store price history x2); Leap-35: 794 measured on chief/bos-next19 base 69178b98 + 8 BOS verbs (office tracked changes x2, backup transfer window x2, store sharing x2 + bundles x2); Leap-34: 787 measured on chief/bos-next18 base b91299b5 + 7 BOS verbs (office mail merge x1, backup recovery kit x2, store storage x2 + gift x2); Leap-33: 778 measured on chief/bos-next17 base 87698291 + 9 BOS verbs (office chart x1, backup verification schedule/history x3, store reviews x3 + download queue x2); Leap-32: 767 measured on chief/bos-next16 base 4b77e9c1 + 11 BOS verbs (office x1, backup x2, store batch x6 + wishlist x2); Leap-31: 755 measured on chief/bos-next15 base dadfb984 + 12 BOS verbs (office x6, backup x4, store x2); Leap-30: 750 measured on chief/bos-next14 base 4ad80849 + 5 BOS verbs (office x3, backup x1, store x1); Leap-29: 746 measured on chief/bos-next13 base 0098a29d + 4 backup shared-store verbs; prior: 730 measured on chief/bos-next12 base f8d30463 (stale 691 pin corrected) + 16 Leap-28 BOS verbs (office x8, backup x5, store x3) + // 645 + 18 Leap-14/Paint facade verbs + 4 Paint pro-tools reads + 7 Text Editor body reads (p1 x9 + shell/search x5 auto-counted since the 645 pin, dispatch now wired; files/office/paint x4 new; notifications.list_redacted wired as sensitive metadata-only read + 16 verbs landed on main since bundle base (9 counted + 7 facade verbs wired here: browser service workers x2, calendar presence x4, mail assess_message_safety) = 691 union)
 }

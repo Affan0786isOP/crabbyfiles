@@ -926,6 +926,61 @@ impl AgentApi {
         Ok(lines)
     }
 
+    /// App detail media + declarations (Leap-37): local
+    /// records only; nothing verified/published/granted.
+    pub fn app_detail_list(&mut self, now: i64) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, _) = self.library_state("app_detail_list", now)?;
+        let detail = crate::detail_media::load_app_detail(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = detail.lines(50);
+        self.log(
+            now,
+            "app_detail_list",
+            detail.summary(),
+            true,
+            "read-only; recorded declarations only, nothing verified",
+        );
+        Ok(lines)
+    }
+
+    pub fn app_detail_declare(
+        &mut self,
+        app_id: &str,
+        category: &str,
+        use_token: &str,
+        purpose: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("app_detail_declare", confirmed, now)?;
+        let (home, _) = self.library_state("app_detail_declare", now)?;
+        let mut detail = crate::detail_media::load_app_detail(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let mut lines = detail.declare_plan(app_id)?;
+        let line = detail.record_privacy(crate::detail_media::PrivacyDeclaration {
+            app_id: app_id.to_string(),
+            category: category.to_string(),
+            use_: crate::detail_media::PrivacyUse::parse(use_token)?,
+            purpose: purpose.to_string(),
+        })?;
+        crate::detail_media::save_app_detail(&home, &detail)
+            .map_err(|e| format!("could not save app detail: {e}"))?;
+        lines.push(format!("Recorded: {line}"));
+        self.log(
+            now,
+            "app_detail_declare",
+            format!("privacy declaration {app_id} {category} {use_token}"),
+            true,
+            "declaration only; nothing verified, published or granted",
+        );
+        Ok(lines)
+    }
+
     /// Gift / redeem code (Leap-34): format validation
     /// only. No account/balance backend exists; codes are
     /// never stored or logged (masked form only).
@@ -2585,6 +2640,24 @@ impl AgentApi {
             mk(
                 "price_alert_plan",
                 "Record a sale-alert plan for an exact app/currency/target price (local record only; nobody notified, nothing bought; needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "app_detail_list",
+                "Recorded app media gallery + permission/privacy declarations; local records only, nothing verified, published or granted (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "app_detail_declare",
+                "Record a privacy declaration for an exact app/category/use (declaration only; nothing verified, published or granted; needs store home)",
                 self.permissions.can_control && self.store_home.is_some(),
                 self.permissions.require_confirmation,
                 disk_reason.clone(),

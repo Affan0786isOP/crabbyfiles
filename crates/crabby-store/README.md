@@ -667,3 +667,18 @@ and bus `store.price_history_list` +
 `store.price_alert_plan`. Local records only: no price
 feed, account or notification backend exists, so nobody
 is notified and nothing is bought.
+
+## Leap-37 app detail media + declarations
+
+Recorded media gallery items (kind, local label, alt
+text, dimensions), permission declarations and privacy
+declarations live in `app-detail.txt` (strict atomic
+0600) behind Detail > Media + privacy, CLI
+`--app-detail` / `--detail-media` /
+`--detail-permission` / `--detail-privacy` /
+`--detail-plan`, and bus `store.app_detail_list` +
+`store.app_detail_declare`. Declarations only: no store
+server, review process or runtime permission backend
+exists, so nothing is verified against an app binary,
+published or granted, and remote media is refused
+(nothing is fetched).

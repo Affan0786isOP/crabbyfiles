@@ -433,6 +433,8 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // Leap-36: zone tick plan names jobs +
                 // schedules; target health names paths.
                 | "zone_tick_plan" | "target_health_list"
+                // Leap-37: templates name sources/destinations.
+                | "job_templates_list"
                 | "plan_shared_store" | "plan_shared_gc"
         ) | (
             "store",
@@ -456,6 +458,8 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "sharing_list" | "bundle_quote"
                 // Leap-36: price history names apps/prices.
                 | "price_history_list"
+                // Leap-37: declarations name apps/permissions.
+                | "app_detail_list"
         ) | ("media", "search" | "player_info" | "queue" | "bookmark")
     )
 }
@@ -10413,6 +10417,13 @@ impl SemanticApp for BackupApp {
                 ),
                 verb("target_health_list", false, &[("job_id", "string", true)]),
                 destructive("target_health_check", &[("job_id", "string", true)]),
+                // Leap-37 job cloning/templates (recorded
+                // template only; instantiating creates no job).
+                verb("job_templates_list", false, &[("job_id", "string", true)]),
+                destructive(
+                    "job_template_clone",
+                    &[("job_id", "string", true), ("name", "string", true)],
+                ),
                 verb(
                     "orchestration_plan",
                     false,
@@ -10788,6 +10799,11 @@ impl SemanticApp for BackupApp {
             "target_health_check" => format!(
                 "Probe the destination target of backup job {} (local metadata only; the target is not written or contacted over a network) and record reachability in its job directory",
                 arg_str(args, "job_id").unwrap_or("?")
+            ),
+            "job_template_clone" => format!(
+                "Clone backup job {} into a recorded template named {:?} in its job directory (exact sources/destination/schedule/retention recorded; no job is created, no jobs file is written and no backup runs)",
+                arg_str(args, "job_id").unwrap_or("?"),
+                arg_str(args, "name").unwrap_or("?")
             ),
             other => format!("backup.{other}"),
         })
@@ -12456,6 +12472,34 @@ impl SemanticApp for BackupApp {
                     "record again to refresh reachability; target was not written",
                 )
             }
+            "job_templates_list" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let lines = self
+                    .api
+                    .job_templates_list(&job_id, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("job_id", Json::s(&job_id)),
+                    ("lines", strs_json(&lines)),
+                    ("note", Json::s("templates only; nothing created")),
+                ]))
+            }
+            "job_template_clone" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let name = arg_str(args, "name")?.to_string();
+                let lines = self
+                    .api
+                    .job_template_clone(&job_id, &name, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("job_id", Json::s(&job_id)),
+                        ("name", Json::s(&name)),
+                        ("lines", strs_json(&lines)),
+                    ]),
+                    "template recorded only; no job created and no backup ran",
+                )
+            }
             "orchestration_plan" => {
                 let mut policy = crabby_backup::orchestration::OrchestrationPolicy::default();
                 policy.now_unix = now.max(0) as u64;
@@ -13641,6 +13685,18 @@ impl SemanticApp for StoreApp {
                         ("target_cents", "integer", true),
                     ],
                 ),
+                // Leap-37 app detail media + declarations
+                // (local records; nothing verified/granted).
+                verb("app_detail_list", false, &[]),
+                destructive(
+                    "app_detail_declare",
+                    &[
+                        ("app_id", "string", true),
+                        ("category", "string", true),
+                        ("use", "string", true),
+                        ("purpose", "string", false),
+                    ],
+                ),
                 // Leap-32 batch bus registration: the six
                 // facade batch verbs. Artifacts are
                 // app_id=/absolute/path file references,
@@ -13802,6 +13858,12 @@ impl SemanticApp for StoreApp {
                 arg_str(args, "app_id").unwrap_or("?"),
                 arg_str(args, "currency").unwrap_or("?"),
                 opt_u64(args, "target_cents").unwrap_or(0)
+            ),
+            "app_detail_declare" => format!(
+                "Record a privacy declaration for {} category {:?} ({}) in the local store home (declaration only; no store server or permission backend exists, nothing is verified, published or granted)",
+                arg_str(args, "app_id").unwrap_or("?"),
+                arg_str(args, "category").unwrap_or("?"),
+                arg_str(args, "use").unwrap_or("?")
             ),
             "install_batch" | "install_batch_on_disk" => {
                 let requested = batch_requested_arg(args).unwrap_or_default();
@@ -15261,6 +15323,35 @@ impl SemanticApp for StoreApp {
                         ("lines", strs_json(&lines)),
                     ]),
                     "record a paused/expired alert to withdraw; nobody was notified",
+                )
+            }
+            "app_detail_list" => {
+                let lines = self.api.app_detail_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s(
+                            "recorded declarations only; nothing verified, published or granted",
+                        ),
+                    ),
+                ]))
+            }
+            "app_detail_declare" => {
+                let app_id = arg_str(args, "app_id")?.to_string();
+                let category = arg_str(args, "category")?.to_string();
+                let use_token = arg_str(args, "use")?.to_string();
+                let purpose = opt_str(args, "purpose").unwrap_or("").to_string();
+                let lines = self
+                    .api
+                    .app_detail_declare(&app_id, &category, &use_token, &purpose, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("app_id", Json::s(&app_id)),
+                        ("lines", strs_json(&lines)),
+                    ]),
+                    "declaration only; nothing verified, published or granted",
                 )
             }
             "reclaim_library" => {

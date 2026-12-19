@@ -7,6 +7,69 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Backup + Office + Store Leap-37 (2026-12-19)
+- **Office document inspector**: recorded hidden metadata /
+  comments / revisions / hidden text / custom XML /
+  embedded-object findings with per-category totals and a
+  remove plan naming the exact document, categories and
+  item counts, from one shared model (`src/inspector.rs`,
+  strict atomic 0600). Writer Review > Inspector modal
+  (two-step remove, en/es/fr/de; demo refuses), CLI
+  `--inspector <document> --findings <spec> [--remove
+  <categories> [--confirm]] [--save-sidecar <dir>]`, bus
+  `office.writer_inspector_report` (sensitive read) +
+  `office.writer_inspector_remove` (sensitive,
+  confirmation-gated). Findings are recorded only — the
+  importer does not yet extract hidden parts from
+  packages, and applying clears the record, never rewrites
+  or claims to sanitise a source file.
+- **Office external links manager**: recorded workbook /
+  image / data / hyperlink / media links (linked/stale/
+  broken, legal transitions only; broken revives only to
+  stale via update, never claimed verified) with break and
+  update plans naming exact targets, from one shared model
+  (`src/external_links.rs`, strict atomic 0600).
+  Credential- or token-bearing targets refuse, so secrets
+  are never stored. Writer Review > Links modal (two-step
+  break, en/es/fr/de; demo refuses), CLI
+  `--external-links <document> --links <spec> [--break
+  <name>|--update <name>=<target> [--confirm]]
+  [--save-sidecar <dir>]`, bus
+  `office.writer_external_links` (sensitive read) +
+  `office.writer_external_link_update` (sensitive,
+  confirmation-gated). Nothing is fetched or contacted;
+  a source file is unchanged.
+- **Backup job cloning / templates**: recorded templates
+  (sources, destination, schedule, retention, exclusion
+  count; secret-like labels refuse) with clone and
+  instantiate plans naming the exact template and new job,
+  from one shared model (`src/job_templates.rs`, strict
+  atomic 0600). Health dialog template section + two-step
+  clone of the selected job (en/es/fr/de; demo fixture
+  refuses), CLI `--job-templates <dir>
+  [--template-clone <spec>] [--template-instantiate
+  <template>=<job>]`, bus `backup.job_templates_list`
+  (sensitive read) + `backup.job_template_clone`
+  (confirmation-gated). Instantiating is a plan only: no
+  job is created, no jobs file is written, no backup runs.
+- **Store app detail media + declarations**: recorded
+  media gallery items (kind, local label, required alt
+  text, dimensions; remote URLs refuse), permission
+  declarations (purpose, required/optional) and privacy
+  declarations (collected/shared/not-collected, purpose
+  required unless not-collected) with a completeness plan
+  naming gaps, from one shared model
+  (`src/detail_media.rs`, strict atomic 0600). Detail >
+  Media + privacy dialog (en/es/fr/de; demo refuses), CLI
+  `--app-detail/--detail-media/--detail-permission/
+  --detail-privacy/--detail-plan`, bus
+  `store.app_detail_list` (sensitive read) +
+  `store.app_detail_declare` (confirmation-gated).
+  Declarations only: no store server, review process or
+  permission backend exists, so nothing is verified,
+  published or granted. Agent catalog 810 -> 818 measured;
+  gallery 2259 -> 2271.
+
 ### Backup + Office + Store Leap-36 (2026-12-19)
 - **Backup stated-zone daemon tick**: the Leap-32 local
   assessment now executes — schedules read as local

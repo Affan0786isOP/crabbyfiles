@@ -809,3 +809,14 @@ What does **not** exist — no compatibility is claimed:
   scenario writes model variable values only (not sheet
   cells), and the GUI panel seeds a labelled demo model
   (real models arrive via CLI/agent).
+
+- Leap-37 document inspector and external links manager
+  are recorded models (0600 sidecars): the importer does
+  not yet extract hidden metadata/comments/revisions or
+  link parts from OOXML/ODF packages, removing findings
+  or breaking/retargeting a link does not rewrite a
+  source file, and nothing is fetched to verify a link
+  target (updated links are stale). Excel/Word
+  inspector and link-part interop is not implemented;
+  the GUI panels seed labelled demo data (real findings
+  and links arrive via CLI/agent).

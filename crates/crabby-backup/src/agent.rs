@@ -2700,6 +2700,20 @@ impl AgentApi {
                 control_reason.clone(),
             ),
             mk(
+                "job_templates_list",
+                "Recorded job templates for a job (sources, destination, schedule, retention, exclusions); templates only, instantiating creates nothing",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "job_template_clone",
+                "Clone a job into a recorded template under an exact new name in its job directory; no job is created and no backup runs",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
                 "orchestration_plan",
                 "Wave plan for due jobs: dependencies, exclusive groups, budgets, deferrals; runs nothing",
                 self.permissions.can_read,
@@ -3351,6 +3365,61 @@ impl AgentApi {
             lines.first().cloned().unwrap_or_default(),
             true,
             "local metadata probe only; target not written",
+        );
+        Ok(lines)
+    }
+
+    /// Recorded job templates for one job (Leap-37).
+    /// Read-only; creates nothing.
+    pub fn job_templates_list(&mut self, job_id: &str, now: i64) -> Result<Vec<String>, String> {
+        self.read_gate("job_templates_list", now)?;
+        let job = self.job(job_id)?.clone();
+        let book = crate::load_job_templates(&job.job_dir())?.unwrap_or_default();
+        let lines = book.lines(50);
+        self.log(
+            now,
+            "job_templates_list",
+            book.summary(),
+            true,
+            "templates only; nothing created",
+        );
+        Ok(lines)
+    }
+
+    /// Clone a job into a recorded template (Leap-37;
+    /// control + confirmation). No job is created, no jobs
+    /// file is written and no backup runs.
+    pub fn job_template_clone(
+        &mut self,
+        job_id: &str,
+        name: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("job_template_clone", confirmed, now)?;
+        let job = self.job(job_id)?.clone();
+        let mut book = crate::load_job_templates(&job.job_dir())?.unwrap_or_default();
+        let template = crate::JobTemplate {
+            name: name.to_string(),
+            sources: job
+                .sources
+                .iter()
+                .map(|s| s.display().to_string())
+                .collect(),
+            destination: job.destination.display().to_string(),
+            schedule: job.schedule.label(),
+            retention: job.retention.label(),
+            exclusions: job.excludes.len() as u64,
+        };
+        let lines = book.apply_clone(template)?;
+        crate::save_job_templates(&job.job_dir(), &book)
+            .map_err(|e| format!("could not save job templates: {e}"))?;
+        self.log(
+            now,
+            "job_template_clone",
+            format!("cloned job {job_id} as template {name:?}"),
+            true,
+            "template recorded only; no job created, no backup ran",
         );
         Ok(lines)
     }

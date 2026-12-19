@@ -98,6 +98,18 @@ struct Args {
     goal: Option<String>,
     table: Option<String>,
     table2: Option<String>,
+    /// `--inspector <document> --findings <spec>`
+    /// (Leap-37): hidden-parts report + remove plan.
+    inspector: Option<String>,
+    findings: Option<String>,
+    remove: Option<String>,
+    /// `--external-links <document> --links <spec>`
+    /// (Leap-37): recorded links + break/update plans.
+    external_links: Option<String>,
+    links: Option<String>,
+    break_link: Option<String>,
+    update_link: Option<String>,
+    confirm: bool,
     revised: Option<String>,
     author: Option<String>,
     resolve: Option<String>,
@@ -141,6 +153,14 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
         goal: None,
         table: None,
         table2: None,
+        inspector: None,
+        findings: None,
+        remove: None,
+        external_links: None,
+        links: None,
+        break_link: None,
+        update_link: None,
+        confirm: false,
         revised: None,
         author: None,
         resolve: None,
@@ -220,6 +240,16 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
             "--author" => a.author = Some(value("--author", inline, &mut it)?),
             "--resolve" => a.resolve = Some(value("--resolve", inline, &mut it)?),
             "--save-sidecar" => a.save_sidecar = Some(value("--save-sidecar", inline, &mut it)?),
+            "--inspector" => a.inspector = Some(value("--inspector", inline, &mut it)?),
+            "--findings" => a.findings = Some(value("--findings", inline, &mut it)?),
+            "--remove" => a.remove = Some(value("--remove", inline, &mut it)?),
+            "--external-links" => {
+                a.external_links = Some(value("--external-links", inline, &mut it)?)
+            }
+            "--links" => a.links = Some(value("--links", inline, &mut it)?),
+            "--break" => a.break_link = Some(value("--break", inline, &mut it)?),
+            "--update" => a.update_link = Some(value("--update", inline, &mut it)?),
+            "--confirm" => a.confirm = true,
             "--open-prompt" => {
                 a.open_prompt = Some(inline.unwrap_or_default());
             }
@@ -251,8 +281,36 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
     {
         return Err("--source/--map/--record need --mail-merge <template>".into());
     }
-    if a.tracked_changes.is_none() && a.whatif.is_none() && a.save_sidecar.is_some() {
-        return Err("--save-sidecar needs --tracked-changes <base> or --whatif <formula>".into());
+    if a.tracked_changes.is_none()
+        && a.whatif.is_none()
+        && a.inspector.is_none()
+        && a.external_links.is_none()
+        && a.save_sidecar.is_some()
+    {
+        return Err(
+            "--save-sidecar needs --tracked-changes, --whatif, --inspector or --external-links"
+                .into(),
+        );
+    }
+    if a.inspector.is_none() && (a.findings.is_some() || a.remove.is_some()) {
+        return Err("--findings/--remove need --inspector <document>".into());
+    }
+    if a.inspector.is_some() && a.findings.is_none() {
+        return Err("--inspector needs --findings category:count:detail;...".into());
+    }
+    if a.external_links.is_none()
+        && (a.links.is_some() || a.break_link.is_some() || a.update_link.is_some())
+    {
+        return Err("--links/--break/--update need --external-links <document>".into());
+    }
+    if a.external_links.is_some() && a.links.is_none() {
+        return Err("--external-links needs --links name:kind:state:target;...".into());
+    }
+    if a.break_link.is_some() && a.update_link.is_some() {
+        return Err("--break and --update cannot be combined".into());
+    }
+    if a.confirm && a.remove.is_none() && a.break_link.is_none() && a.update_link.is_none() {
+        return Err("--confirm needs --remove, --break or --update".into());
     }
     if a.tracked_changes.is_none()
         && (a.revised.is_some() || a.author.is_some() || a.resolve.is_some())
@@ -370,6 +428,29 @@ Usage: crabby-office [--app writer|sheets|slides]
                   var:v1,v2. --save-sidecar <dir>
                   records the model (0600). Preview
                   only: writes no sheet cells
+  --inspector <document>
+                  Document inspector (Leap-37): --findings
+                  category:count:detail;... (metadata|
+                  comments|revisions|hidden-text|
+                  custom-xml|embedded-objects) prints the
+                  hidden-parts report; --remove
+                  comments,metadata prints the remove plan
+                  and only --confirm applies it to the
+                  recorded findings. --save-sidecar <dir>
+                  records the model (0600). A source file
+                  is never rewritten or claimed sanitised
+  --external-links <document>
+                  External links manager (Leap-37):
+                  --links name:kind:state:target;...
+                  (kind workbook|image|data|hyperlink|
+                  media; state linked|stale|broken) lists
+                  recorded links; --break <name> or
+                  --update <name>=<target> prints the plan
+                  and only --confirm applies it to the
+                  recorded model (updated links are stale,
+                  never verified). --save-sidecar <dir>
+                  records the model (0600). Nothing is
+                  fetched; credential/token targets refuse
   --help          This text
   --version       Print version and exit
 
@@ -894,6 +975,106 @@ fn run_whatif(args: &Args) -> i32 {
     }
 }
 
+/// Leap-37: headless `--inspector` over the shared model.
+/// Exit 0, 2 refused. Remove applies only with --confirm.
+fn run_inspector(args: &Args) -> i32 {
+    let Some(document) = &args.inspector else {
+        return 2;
+    };
+    let result = (|| -> Result<Vec<String>, String> {
+        use crabby_office::inspector::{parse_categories, DocumentInspector};
+        let mut inspector =
+            DocumentInspector::parse_spec(document, args.findings.as_deref().unwrap_or_default())?;
+        let mut lines = inspector.lines(200);
+        if let Some(remove) = &args.remove {
+            let categories = parse_categories(remove)?;
+            if args.confirm {
+                lines.extend(inspector.apply_remove(&categories)?);
+            } else {
+                lines.extend(inspector.remove_plan(&categories)?);
+                lines.push(
+                    "plan only: re-run with --confirm to apply to the recorded findings".into(),
+                );
+            }
+        }
+        if let Some(dir) = &args.save_sidecar {
+            let path =
+                crabby_office::inspector::save_inspector(std::path::Path::new(dir), &inspector)?;
+            lines.push(format!("recorded document inspector at {}", path.display()));
+        }
+        Ok(lines)
+    })();
+    match result {
+        Ok(lines) => {
+            for line in lines {
+                println!("{}", term_safe(&line));
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("crabby-office: inspector refused: {e}");
+            2
+        }
+    }
+}
+
+/// Leap-37: headless `--external-links` over the shared
+/// model. Exit 0, 2 refused. Break/update apply only with
+/// --confirm; nothing is fetched.
+fn run_external_links(args: &Args) -> i32 {
+    let Some(document) = &args.external_links else {
+        return 2;
+    };
+    let result = (|| -> Result<Vec<String>, String> {
+        let mut links = crabby_office::external_links::ExternalLinks::parse_spec(
+            document,
+            args.links.as_deref().unwrap_or_default(),
+        )?;
+        let mut lines = links.lines(200);
+        if let Some(name) = &args.break_link {
+            if args.confirm {
+                lines.extend(links.apply_break(name)?);
+            } else {
+                lines.extend(links.break_plan(name)?);
+                lines
+                    .push("plan only: re-run with --confirm to apply to the recorded links".into());
+            }
+        }
+        if let Some(update) = &args.update_link {
+            let (name, target) = update
+                .split_once('=')
+                .ok_or_else(|| format!("--update {update:?} wants name=target"))?;
+            if args.confirm {
+                lines.extend(links.apply_update(name, target)?);
+            } else {
+                lines.extend(links.update_plan(name, target)?);
+                lines
+                    .push("plan only: re-run with --confirm to apply to the recorded links".into());
+            }
+        }
+        if let Some(dir) = &args.save_sidecar {
+            let path = crabby_office::external_links::save_external_links(
+                std::path::Path::new(dir),
+                &links,
+            )?;
+            lines.push(format!("recorded external links at {}", path.display()));
+        }
+        Ok(lines)
+    })();
+    match result {
+        Ok(lines) => {
+            for line in lines {
+                println!("{}", term_safe(&line));
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("crabby-office: external links refused: {e}");
+            2
+        }
+    }
+}
+
 fn main() {
     platform::enable_dpi_awareness();
     let args = match parse_args() {
@@ -925,6 +1106,12 @@ fn main() {
     }
     if args.whatif.is_some() {
         std::process::exit(run_whatif(&args));
+    }
+    if args.inspector.is_some() {
+        std::process::exit(run_inspector(&args));
+    }
+    if args.external_links.is_some() {
+        std::process::exit(run_external_links(&args));
     }
     if args.print_preview.is_some() || args.export_pdf.is_some() {
         std::process::exit(run_print_model(&args));
@@ -1296,6 +1483,18 @@ fn main() {
         // over the labelled Margin demo model.
         app.mode = AppMode::Sheets;
         app.begin_what_if();
+    }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("inspector") {
+        // Screenshot QA (Leap-37): Writer document
+        // inspector over the labelled demo findings.
+        app.mode = AppMode::Writer;
+        app.begin_inspector();
+    }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("external-links") {
+        // Screenshot QA (Leap-37): Writer external links
+        // manager over the labelled demo links.
+        app.mode = AppMode::Writer;
+        app.begin_links();
     }
     if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("unsaved") {
         app.type_text(" (edited)");

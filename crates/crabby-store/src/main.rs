@@ -287,6 +287,13 @@ struct App {
     price_blocked: Option<String>,
     price_demo: bool,
     price_plan_armed: bool,
+    /// App detail media + declarations dialog (Leap-37):
+    /// recorded gallery/permissions/privacy; no backend.
+    media_dialog: bool,
+    app_detail: AppDetail,
+    media_blocked: Option<String>,
+    media_demo: bool,
+    media_plan_armed: bool,
     /// Rollback consent collected in the channel dialog, bound to
     /// one exact (app, from, to) candidate. Both flags start
     /// false, reset on close/cancel/channel switch, and are
@@ -554,6 +561,10 @@ impl App {
             Ok(p) => (p.unwrap_or_default(), None),
             Err(e) => (PriceHistory::default(), Some(e)),
         };
+        let (app_detail, media_blocked) = match load_app_detail(&home) {
+            Ok(d) => (d.unwrap_or_default(), None),
+            Err(e) => (AppDetail::default(), Some(e)),
+        };
         let remote_config = remote_config_from_env().ok().flatten();
         let status = match (&state_note, &remote_config) {
             (Some(note), _) if state_blocked => note.clone(),
@@ -646,6 +657,11 @@ impl App {
             price_blocked,
             price_demo: false,
             price_plan_armed: false,
+            media_dialog: false,
+            app_detail,
+            media_blocked,
+            media_demo: false,
+            media_plan_armed: false,
             artifact_path: String::new(),
             artifact_note: String::new(),
             artifact_pending: None,
@@ -1382,6 +1398,44 @@ impl App {
             );
             return;
         }
+        if self.media_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "media-dialog",
+                HitMeta::button(self.t("detail_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "media-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("detail_title"),
+                    self.media_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "media-record",
+                HitMeta::button(self.t("detail_record")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "media-plan",
+                HitMeta::button(self.t("detail_plan")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "media-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
         if self.wishlist_dialog {
             let d = batch_dialog_rect(self, w, h);
             self.hits.push_semantic(
@@ -1811,6 +1865,13 @@ impl App {
                             HitMeta::button(self.t("price_open")),
                         );
                     }
+                    if let Some(btn) = lay.detail_media {
+                        self.hits.push_semantic(
+                            btn,
+                            "media-open",
+                            HitMeta::button(self.t("detail_open")),
+                        );
+                    }
                     if let Some(btn) = lay.detail_artifact {
                         self.hits.push_semantic(
                             btn,
@@ -2190,6 +2251,14 @@ impl App {
             }
             "price-record" => self.price_record_gui(),
             "price-plan" => self.price_plan_gui(),
+            "media-open" => self.open_media_dialog(),
+            "media-close" => {
+                self.media_dialog = false;
+                self.media_plan_armed = false;
+                self.pending_focus = Some("media-open".into());
+            }
+            "media-record" => self.media_record_gui(),
+            "media-plan" => self.media_plan_gui(),
             "queue-pause-resume" => self.queue_pause_resume_gui(),
             "batch-open" => self.open_batch_dialog(),
             "batch-close" => {
@@ -2303,6 +2372,8 @@ impl App {
                     self.activate("bundles-close");
                 } else if self.price_dialog {
                     self.activate("price-close");
+                } else if self.media_dialog {
+                    self.activate("media-close");
                 } else if self.wishlist_dialog {
                     self.activate("wishlist-close");
                 } else if self.batch_dialog {
@@ -3931,6 +4002,113 @@ impl App {
         self.open_price_dialog();
         self.status =
             "Demo price preview (in-memory only): recording is disabled and nothing persists"
+                .into();
+    }
+
+    fn open_media_dialog(&mut self) {
+        self.media_dialog = true;
+        self.media_plan_armed = false;
+        self.status = self.t("detail_status").to_string();
+        self.pending_focus = Some("media-record".into());
+    }
+
+    fn media_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("detail_note").to_string()];
+        if let Some(blocked) = &self.media_blocked {
+            lines.push(format!(
+                "App-detail file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.app_detail.lines(8));
+        if let Ok(plan) = self.app_detail.declare_plan(&self.selected) {
+            lines.extend(plan);
+        }
+        lines
+    }
+
+    fn media_record_gui(&mut self) {
+        if self.media_demo {
+            self.status =
+                "Demo media preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.media_blocked {
+            self.status = format!("App-detail file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let result = self
+            .app_detail
+            .record_media(MediaItem {
+                app_id: self.selected.clone(),
+                kind: MediaKind::Icon,
+                label: "app-icon.png".into(),
+                alt_text: format!("{} app icon", self.selected),
+                width: 512,
+                height: 512,
+            })
+            .and_then(|line| save_app_detail(&self.home, &self.app_detail).map(|_| line));
+        match result {
+            Ok(line) => {
+                self.status =
+                    format!("Recorded {line} (declaration only; nothing verified or published)")
+            }
+            Err(e) => self.status = format!("App detail refused: {e}"),
+        }
+    }
+
+    fn media_plan_gui(&mut self) {
+        if self.media_demo {
+            self.status =
+                "Demo media preview (in-memory only): recording is disabled and nothing persists"
+                    .into();
+            return;
+        }
+        if let Some(blocked) = &self.media_blocked {
+            self.status = format!("App-detail file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        if !self.media_plan_armed {
+            match self.app_detail.declare_plan(&self.selected) {
+                Ok(_) => {
+                    self.media_plan_armed = true;
+                    self.status = format!(
+                        "Review the declaration plan for {}, then confirm to record a telemetry not-collected privacy declaration locally. Nothing is verified, published or granted.",
+                        self.selected
+                    );
+                }
+                Err(e) => self.status = format!("App detail refused: {e}"),
+            }
+            return;
+        }
+        self.media_plan_armed = false;
+        let result = self
+            .app_detail
+            .record_privacy(PrivacyDeclaration {
+                app_id: self.selected.clone(),
+                category: "telemetry".into(),
+                use_: PrivacyUse::NotCollected,
+                purpose: String::new(),
+            })
+            .and_then(|line| save_app_detail(&self.home, &self.app_detail).map(|_| line));
+        match result {
+            Ok(line) => {
+                self.status =
+                    format!("Recorded {line} (declaration only; nothing verified or granted)")
+            }
+            Err(e) => self.status = format!("App detail refused: {e}"),
+        }
+    }
+
+    fn seed_media_demo(&mut self) {
+        self.persisted = false;
+        self.media_demo = true;
+        self.app_detail = AppDetail::demo();
+        self.selected = "com.example.photo-editor".into();
+        self.view = View::Detail;
+        self.open_media_dialog();
+        self.status =
+            "Demo media preview (in-memory only): recording is disabled and nothing persists"
                 .into();
     }
 
@@ -5943,6 +6121,7 @@ struct Layout {
     detail_sharing: Option<Rect>,
     detail_bundles: Option<Rect>,
     detail_price: Option<Rect>,
+    detail_media: Option<Rect>,
     check_updates: Option<Rect>,
     updates_btn: Option<Rect>,
     channel_btn: Option<Rect>,
@@ -5999,6 +6178,7 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
     let mut detail_sharing = None;
     let mut detail_bundles = None;
     let mut detail_price = None;
+    let mut detail_media = None;
     let mut check_updates = None;
     let mut updates_btn = None;
     let mut channel_btn = None;
@@ -6025,6 +6205,7 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         detail_sharing = Some(Rect::new(cx + 128.0, top_h() + 250.0, 150.0, 38.0));
         detail_bundles = Some(Rect::new(cx + 290.0, top_h() + 250.0, 150.0, 38.0));
         detail_price = Some(Rect::new(cx + 452.0, top_h() + 250.0, 170.0, 38.0));
+        detail_media = Some(Rect::new(cx + 634.0, top_h() + 250.0, 170.0, 38.0));
     } else if app.view == View::Home {
         let cols = 3usize;
         let gap = 14.0;
@@ -6107,6 +6288,7 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         detail_sharing,
         detail_bundles,
         detail_price,
+        detail_media,
         check_updates,
         updates_btn,
         channel_btn,
@@ -6410,6 +6592,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     if app.price_dialog {
         draw_price_dialog(app, text, &mut p, w, h);
+    }
+    if app.media_dialog {
+        draw_media_dialog(app, text, &mut p, w, h);
     }
     // One registry for pointer/keyboard/AT: sync, ring, publish.
     app.sync_a11y(w, h);
@@ -6952,6 +7137,24 @@ fn draw_price_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         [
             (app.t("price_record"), false),
             (app.t("price_plan"), app.price_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_media_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "detail_title",
+        "detail_note",
+        &app.media_lines(),
+        [
+            (app.t("detail_record"), false),
+            (app.t("detail_plan"), app.media_plan_armed),
             (app.t("host_close"), false),
         ],
     );
@@ -7957,6 +8160,9 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
     if let Some(btn) = lay.detail_price {
         draw_button(p, text, app, btn, app.t("price_open"), false);
     }
+    if let Some(btn) = lay.detail_media {
+        draw_button(p, text, app, btn, app.t("detail_open"), false);
+    }
     if let InstallState::Downloading { progress, .. } = &state {
         let elapsed = app.download_secs.get(&entry.id).copied().unwrap_or(0.0);
         draw_progress(
@@ -8179,7 +8385,7 @@ production store server or signing key exists yet)
 
 Usage:
   crabby-store [--theme light|dark|glass] [--locale en|es|fr|de]
-  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|host|artifact|updates-plan|library-detail|batch|wishlist|reviews|queue|storage|gift|sharing|bundles|price]
+  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|host|artifact|updates-plan|library-detail|batch|wishlist|reviews|queue|storage|gift|sharing|bundles|price|media]
   crabby-store --once
   crabby-store --check-updates [--installed <app-id>=<version> ...]
   crabby-store --export-state --out <file> [--home <dir>]
@@ -8267,6 +8473,23 @@ Usage:
                [--home <dir>]  (two-step sale-alert
                plan; --confirm records it locally,
                nobody is notified)
+  crabby-store --app-detail [--app-id <id>] [--home <dir>]
+               (Leap-37 recorded media gallery +
+               permission/privacy declarations; local
+               only, nothing verified/published/granted)
+  crabby-store --detail-media <app-id> --kind
+               screenshot|video|icon|banner --label <name>
+               --alt <text> --width <n> --height <n>
+               [--home <dir>]  (record a media item;
+               remote URLs refuse, nothing is fetched)
+  crabby-store --detail-permission <app-id> --name <name>
+               --purpose <text> [--required] [--home <dir>]
+  crabby-store --detail-privacy <app-id> --category <name>
+               --use collected|shared|not-collected
+               [--purpose <text>] [--home <dir>]
+  crabby-store --detail-plan <app-id> [--home <dir>]
+               (declaration completeness plan with gaps
+               named; plan only, records nothing)
   crabby-store --history [--home <dir>] [--app-id <id>]
                (local activity journal: recorded installs,
                updates, rollbacks, uninstalls and policy
@@ -9009,7 +9232,13 @@ fn run_cli(args: &[String]) -> Option<i32> {
             for flag in [
                 "--present",
                 "--volume-bytes",
-                "--purpose",
+                // Leap-37: --purpose also serves the app
+                // detail declaration recorders.
+                if has("--detail-permission") || has("--detail-privacy") {
+                    "--purpose-with-detail"
+                } else {
+                    "--purpose"
+                },
                 "--max-manifest-age-days",
                 "--target-free-bytes",
             ] {
@@ -9920,6 +10149,89 @@ fn run_cli(args: &[String]) -> Option<i32> {
             }
             return Ok(());
         }
+
+        if has("--app-detail")
+            || has("--detail-media")
+            || has("--detail-permission")
+            || has("--detail-privacy")
+            || has("--detail-plan")
+        {
+            // Leap-37: recorded media gallery + permission/
+            // privacy declarations; local only.
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut detail = load_app_detail(&home)?.unwrap_or_default();
+            if let Some(app_id) = arg_value(args, "--detail-media") {
+                let num = |flag: &str| -> Result<u64, String> {
+                    arg_value(args, flag)
+                        .ok_or_else(|| format!("--detail-media needs {flag} <n>"))?
+                        .parse()
+                        .map_err(|_| format!("{flag} must be a non-negative integer"))
+                };
+                let line = detail.record_media(MediaItem {
+                    app_id: app_id.to_string(),
+                    kind: MediaKind::parse(
+                        arg_value(args, "--kind").ok_or("--detail-media needs --kind <kind>")?,
+                    )?,
+                    label: arg_value(args, "--label")
+                        .ok_or("--detail-media needs --label <name>")?
+                        .to_string(),
+                    alt_text: arg_value(args, "--alt")
+                        .ok_or("--detail-media needs --alt <text>")?
+                        .to_string(),
+                    width: num("--width")?,
+                    height: num("--height")?,
+                })?;
+                save_app_detail(&home, &detail)?;
+                println!("recorded {line}");
+            }
+            if let Some(app_id) = arg_value(args, "--detail-permission") {
+                let line = detail.record_permission(PermissionDeclaration {
+                    app_id: app_id.to_string(),
+                    name: arg_value(args, "--name")
+                        .ok_or("--detail-permission needs --name <name>")?
+                        .to_string(),
+                    purpose: arg_value(args, "--purpose")
+                        .ok_or("--detail-permission needs --purpose <text>")?
+                        .to_string(),
+                    required: has("--required"),
+                })?;
+                save_app_detail(&home, &detail)?;
+                println!("recorded {line}");
+            }
+            if let Some(app_id) = arg_value(args, "--detail-privacy") {
+                let line = detail.record_privacy(PrivacyDeclaration {
+                    app_id: app_id.to_string(),
+                    category: arg_value(args, "--category")
+                        .ok_or("--detail-privacy needs --category <name>")?
+                        .to_string(),
+                    use_: PrivacyUse::parse(
+                        arg_value(args, "--use").ok_or("--detail-privacy needs --use <use>")?,
+                    )?,
+                    purpose: arg_value(args, "--purpose").unwrap_or("").to_string(),
+                })?;
+                save_app_detail(&home, &detail)?;
+                println!("recorded {line}");
+            }
+            if let Some(app_id) = arg_value(args, "--detail-plan") {
+                for line in detail.declare_plan(app_id)? {
+                    println!("{line}");
+                }
+                println!("plan only: nothing was recorded, verified, published or granted");
+                return Ok(());
+            }
+            if let Some(app_id) = arg_value(args, "--app-id") {
+                for line in detail.declare_plan(app_id)? {
+                    println!("{line}");
+                }
+                return Ok(());
+            }
+            for line in detail.lines(128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
         if has("--history") {
             // Local activity journal from the persisted state
             // (real mutations only; preview never journals).
@@ -10496,6 +10808,11 @@ fn run_cli(args: &[String]) -> Option<i32> {
         "--price-history",
         "--price-record",
         "--price-alert",
+        "--app-detail",
+        "--detail-media",
+        "--detail-permission",
+        "--detail-privacy",
+        "--detail-plan",
         "--export-state",
         "--import-state",
         "--plan-updates",
@@ -10582,6 +10899,7 @@ fn main() {
                     Some("sharing") => View::Detail,
                     Some("bundles") => View::Detail,
                     Some("price") => View::Detail,
+                    Some("media") => View::Detail,
                     other => {
                         eprintln!("crabby-store: unknown view {other:?}");
                         std::process::exit(2);
@@ -10770,6 +11088,11 @@ fn main() {
         // Labeled demo fixture with the price dialog up;
         // recording refuses, nothing persists or is bought.
         app.seed_price_demo();
+    }
+    if args.iter().any(|a| a == "media") {
+        // Labeled demo fixture with the media dialog up;
+        // recording refuses, nothing persists.
+        app.seed_media_demo();
     }
     if args.iter().any(|a| a == "queue") {
         // Labeled demo fixture with the download-queue
@@ -12675,6 +12998,38 @@ mod gui_wiring_tests {
         let loaded = load_price_history(&dir).unwrap().unwrap();
         assert_eq!(loaded.observations.len(), 1);
         assert_eq!(loaded.alerts[0].state, AlertState::Armed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap37_media_dialog_demo_refusal_and_persistence() {
+        let (mut app, dir) = a11y_app("leap37-media");
+        app.seed_media_demo();
+        assert!(app.media_dialog);
+        assert_eq!(app.app_detail.media.len(), 2);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"media-dialog"), "{ids:?}");
+        assert!(ids.contains(&"media-plan"), "{ids:?}");
+        assert!(!ids.contains(&"verify-library"), "modal: {ids:?}");
+        app.activate("media-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!app_detail_path(&dir).exists());
+        app.activate("media-close");
+        assert!(!app.media_dialog);
+        // Real record + two-step declaration plan persist.
+        app.media_demo = false;
+        app.app_detail = AppDetail::default();
+        app.selected = "com.crabbyfiles.notes".into();
+        app.media_record_gui();
+        assert!(app.status.contains("Recorded"), "{}", app.status);
+        app.media_plan_gui();
+        assert!(app.media_plan_armed);
+        app.media_plan_gui();
+        assert!(app.status.contains("nothing verified"), "{}", app.status);
+        let loaded = load_app_detail(&dir).unwrap().unwrap();
+        assert_eq!(loaded.media.len(), 1);
+        assert_eq!(loaded.privacy[0].category, "telemetry");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

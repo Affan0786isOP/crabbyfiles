@@ -141,6 +141,11 @@ pub use bundles::{
     bundles_path, load_bundles, money as bundle_money, save_bundles, Bundle,
     BundleItem as AppBundleItem, BundlePlan, BundleQuote, Bundles,
 };
+pub mod detail_media;
+pub use detail_media::{
+    app_detail_path, load_app_detail, save_app_detail, AppDetail, MediaItem, MediaKind,
+    PermissionDeclaration, PrivacyDeclaration, PrivacyUse,
+};
 pub mod price_history;
 pub use price_history::{
     load_price_history, money as price_money, price_history_path, save_price_history, AlertState,

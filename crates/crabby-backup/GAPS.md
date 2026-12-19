@@ -392,3 +392,9 @@ Honest limits / not yet:
   refuse checks because no probe backend exists, and
   capacity/used figures are recorded values, not live
   filesystem measurements.
+- Leap-37 job cloning/templates record reusable job
+  shapes (sources, destination, schedule, retention,
+  exclusion count, 0600) with clone/instantiate plans,
+  but instantiating is a plan only: it creates no job,
+  writes no jobs file and runs no backup. Templates are
+  recorded beside one job, not shared across machines.
