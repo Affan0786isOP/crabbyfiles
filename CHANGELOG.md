@@ -7,6 +7,57 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Mail contacts/import/smart/diagnostics; Calendar resources/sharing/year (2026-12-19)
+- **Contacts completion**: BDAY/ANNIVERSARY (incl. yearless
+  `--MM-DD`), distinct CATEGORIES and PHOTO reference
+  modelling on contacts with vCard round-trip (binary PHOTO
+  preserved verbatim, never decoded); group rename and
+  membership editing, compose-to-group expansion with
+  dedupe and named no-e-mail skips, duplicate detection
+  with a field-level merge plan (conflicts need explicit
+  choices, never auto-merge), and birthday/anniversary
+  records sourced from the real address book (Leap-31 demo
+  records stay labelled).
+- **Mailbox import/export**: mbox Content-Length handling
+  (mboxo/mboxrd `From_` escaping already existed), .eml
+  import with per-message validation, dry-run preview,
+  Message-ID dedupe against the account and within the
+  file, malformed-message quarantine, caps; export
+  folder/thread/selection to mbox or an .eml set with a
+  manifest (counts, byte sizes, FNV-1a integrity
+  checksums). Agent verbs write no files.
+- **Smart folders**: manager over operator searches
+  (from/to/subject/body/date/flag/attachment/size) with
+  live count badges, pin-to-sidebar, edit/duplicate/
+  delete-with-confirm, validated JSON import/export,
+  persisted and re-validated on load (Leap-25 saved
+  searches remain).
+- **Account diagnostics**: redacted per-account health
+  panel (reachability plan states, last sync, folder
+  counts, quota, auth method, TLS version/cipher when
+  recorded else honestly unknown, error history with
+  plain-language explanations and fixes), connection-test
+  plan (DNS/TCP/TLS/auth, session-gated, credentials never
+  shown/logged), exportable redacted report.
+- **Rooms & resources**: local directory (rooms/equipment,
+  capacity, location, features), bookings attached to
+  events, conflict detection, per-resource availability
+  timeline, booking-request plan (iTIP-free local model,
+  nothing sent automatically).
+- **Shared calendar permissions**: owner/editor/viewer/
+  free-busy-only invitees with role + status, permission
+  decision preview (free-busy hides details), delegation
+  (act-on-behalf, editor+), revoke plan; local records
+  only, no server sync claimed.
+- **Year view + activity heatmap**: 12 mini months with
+  today marker and density cells, per-day intensity,
+  busiest-day/active-day/streak stats, click-through to
+  month, category filter honoured.
+- Agent verbs +17 (Mail 9, Calendar 8; mutating
+  always-confirm, all sensitive). Screenshots +21
+  (Mail contacts32/importexport/smart32/diagnostics and
+  Calendar resources/sharing32/year32 trios).
+
 ### Mail S/MIME certs/templates/reminders; Calendar categories/work-hours/agenda (2026-12-19)
 - **S/MIME certificate store + CMS signing construction**:
   public-certificate-only store (PEM/DER import; any

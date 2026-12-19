@@ -165,11 +165,22 @@ pub use leap30::{
 pub mod leap31;
 pub use leap31::{
     apply_template_to_draft, assess_reminders, b64_decode, b64_encode, build_cms_signed_data,
-    build_multipart_signed, build_opaque_signed, import_certificates, parse_public_cert,
-    demo_certificate_der, plan_smime_signing, plan_snooze, render_template, unknown_placeholders, CannedTemplate,
-    CertPurpose, CertStore, CmsSignatureAlg, CmsSignedPlan, CmsSigner, ReminderAssessment,
-    ReminderKind, ReminderRow, ReminderState, RenderedCanned, StoredCert, TemplateLibrary,
-    TemplateValues, MAX_CERTS, MAX_TEMPLATES, TEMPLATE_PLACEHOLDERS,
+    build_multipart_signed, build_opaque_signed, demo_certificate_der, import_certificates,
+    parse_public_cert, plan_smime_signing, plan_snooze, render_template, unknown_placeholders,
+    CannedTemplate, CertPurpose, CertStore, CmsSignatureAlg, CmsSignedPlan, CmsSigner,
+    ReminderAssessment, ReminderKind, ReminderRow, ReminderState, RenderedCanned, StoredCert,
+    TemplateLibrary, TemplateValues, MAX_CERTS, MAX_TEMPLATES, TEMPLATE_PLACEHOLDERS,
+};
+pub mod leap32;
+pub use leap32::{
+    account_diagnostics, apply_contact_merge, apply_mailbox_import, builtin_smart_folders,
+    connection_test_plan, contact_date_records, expand_compose_recipients, explain_error,
+    fnv1a_hex, group_summaries, plan_contact_merge, plan_mailbox_export, plan_mailbox_import,
+    redact_email, rename_group, set_group_membership, split_mbox_content_length, thread_messages,
+    validate_group_name, AccountDiagnostics, ComposeExpansion, ConnectionTestStep,
+    ContactDateRecord, DiagnosticError, ExportManifest, ExportManifestEntry, GroupSummary,
+    ImportPlan, ImportRow, MergeChoice, MergeFieldPlan, MergePlan, SmartFolder, SmartFolderBook,
+    MAX_DIAGNOSTIC_ERRORS, MAX_SMART_FOLDERS,
 };
 pub mod managesieve_client;
 pub use managesieve_client::{
@@ -262,9 +273,9 @@ pub mod contacts;
 pub use contacts::{
     autocomplete, history_counts, import_contacts, normalize_email, parse_contacts_csv,
     parse_vcards, plausible_email, suggest_contacts, write_contacts_csv, write_vcards, AddressBook,
-    AutocompleteHit, Contact, ContactEmail, ContactError, ContactGroup, ContactImportReport,
-    ContactPhone, ContactSuggestion, EmailKind, MAX_AUTOCOMPLETE, MAX_CONTACTS,
-    MAX_EMAILS_PER_CONTACT, MAX_GROUPS, MAX_PHONES_PER_CONTACT, MAX_SUGGESTIONS,
+    AutocompleteHit, Contact, ContactDate, ContactEmail, ContactError, ContactGroup,
+    ContactImportReport, ContactPhone, ContactSuggestion, EmailKind, MAX_AUTOCOMPLETE,
+    MAX_CONTACTS, MAX_EMAILS_PER_CONTACT, MAX_GROUPS, MAX_PHONES_PER_CONTACT, MAX_SUGGESTIONS,
 };
 pub mod conversation;
 pub mod deferral;
@@ -1971,6 +1982,9 @@ pub struct MailStore {
     pub cert_store: CertStore,
     /// Leap-31 canned-response template library.
     pub template_library: TemplateLibrary,
+    /// Leap-32 smart-folder book (pinned/editable/JSON over
+    /// operator queries; Leap-25 saved searches remain).
+    pub smart_folders: SmartFolderBook,
     next_id: u64,
 }
 
@@ -6141,6 +6155,10 @@ impl MailStore {
                 Json::Str(self.template_library.export_json()),
             ),
             (
+                "smart_folders".into(),
+                Json::Str(self.smart_folders.export_json()),
+            ),
+            (
                 "sender_list".into(),
                 Json::Str(self.sender_list.serialize()),
             ),
@@ -6658,6 +6676,10 @@ impl MailStore {
         }
         if let Some(text) = j.get("template_library").and_then(Json::as_str) {
             store.template_library = TemplateLibrary::deserialize(text).0;
+        }
+        if let Some(text) = j.get("smart_folders").and_then(Json::as_str) {
+            // Re-validated on load; invalid rows are dropped.
+            store.smart_folders = SmartFolderBook::deserialize(text).0;
         }
         if let Some(text) = j.get("sender_list").and_then(Json::as_str) {
             store.sender_list = SenderList::deserialize(text);
@@ -7263,6 +7285,14 @@ pub enum ViewChoice {
     Templates,
     /// Snooze + follow-up reminder list (Leap-31).
     Reminders,
+    /// Contacts/groups/birthdays completion (Leap-32).
+    Contacts32,
+    /// Mailbox import/export (Leap-32).
+    ImportExport,
+    /// Smart-folder manager (Leap-32).
+    Smart32,
+    /// Account diagnostics (Leap-32).
+    Diagnostics,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -7355,9 +7385,13 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     "certs" => ViewChoice::Certs,
                     "templates" => ViewChoice::Templates,
                     "reminders" => ViewChoice::Reminders,
+                    "contacts32" => ViewChoice::Contacts32,
+                    "importexport" => ViewChoice::ImportExport,
+                    "smart32" => ViewChoice::Smart32,
+                    "diagnostics" => ViewChoice::Diagnostics,
                     _ => {
                         return Err(format!(
-                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto|certs|templates|reminders)"
+                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto|certs|templates|reminders|contacts32|importexport|smart32|diagnostics)"
                     ))
                     }
                 };
@@ -7407,9 +7441,13 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     "certs" => ViewChoice::Certs,
                     "templates" => ViewChoice::Templates,
                     "reminders" => ViewChoice::Reminders,
+                    "contacts32" => ViewChoice::Contacts32,
+                    "importexport" => ViewChoice::ImportExport,
+                    "smart32" => ViewChoice::Smart32,
+                    "diagnostics" => ViewChoice::Diagnostics,
                     _ => {
                         return Err(format!(
-                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto|certs|templates|reminders)"
+                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto|certs|templates|reminders|contacts32|importexport|smart32|diagnostics)"
                     ))
                     }
                 };
@@ -7424,7 +7462,7 @@ pub const HELP: &str = "\
 Crabby Mail - local-first mail on the Crabby UI engine (P1)
 
 Usage: crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de]
-                   [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto|certs|templates|reminders]
+                   [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto|certs|templates|reminders|contacts32|importexport|smart32|diagnostics]
                    [--render out.png] [--once] [--version]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;

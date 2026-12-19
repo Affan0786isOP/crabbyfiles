@@ -330,6 +330,10 @@ pub struct AgentApi {
     pub category_book: crate::leap31::CategoryBook,
     /// Leap-31 per-calendar working hours held by host.
     pub working_hours: crate::leap31::WorkingHoursBook,
+    /// Leap-32 resource directory + bookings held by host.
+    pub resources: crate::leap32::ResourceBook,
+    /// Leap-32 invitee/delegation book held by host.
+    pub sharing_book: crate::leap32::SharingBook,
     pub permissions: AgentPermissions,
     next_id: u64,
     audit: Vec<AuditEntry>,
@@ -349,6 +353,8 @@ impl AgentApi {
             templates: Vec::new(),
             category_book: crate::leap31::CategoryBook::builtins(),
             working_hours: crate::leap31::WorkingHoursBook::default(),
+            resources: crate::leap32::ResourceBook::demo(),
+            sharing_book: crate::leap32::SharingBook::default(),
             permissions,
             next_id: 1,
             audit: Vec::new(),
@@ -2672,12 +2678,15 @@ impl AgentApi {
 
     /// Leap-31: category book + calendar sets. List/assess
     /// only; assignment and set switching are GUI actions.
-    pub fn category_list(
-        &mut self,
-        now: i64,
-    ) -> Result<crate::leap31::CategoryBook, String> {
+    pub fn category_list(&mut self, now: i64) -> Result<crate::leap31::CategoryBook, String> {
         if let Err(e) = self.read_gate() {
-            self.log(now, "category_list", format!("refused: {e}"), false, "no state changed");
+            self.log(
+                now,
+                "category_list",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
             return Err(e);
         }
         let out = self.category_book.clone();
@@ -2694,7 +2703,13 @@ impl AgentApi {
         now: i64,
     ) -> Result<Vec<String>, String> {
         if let Err(e) = self.read_gate() {
-            self.log(now, "working_hours_assess", format!("refused: {e}"), false, "no state changed");
+            self.log(
+                now,
+                "working_hours_assess",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
             return Err(e);
         }
         let from = DateTime::from_epoch_seconds_utc(from_unix);
@@ -2720,7 +2735,13 @@ impl AgentApi {
         now: i64,
     ) -> Result<crate::leap31::OooPlan, String> {
         if let Err(e) = self.read_gate() {
-            self.log(now, "ooo_plan", format!("refused: {e}"), false, "no state changed");
+            self.log(
+                now,
+                "ooo_plan",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
             return Err(e);
         }
         let block = self
@@ -2730,7 +2751,13 @@ impl AgentApi {
             .cloned()
             .ok_or_else(|| "no out-of-office block at that index".to_string())?;
         let plan = crate::leap31::plan_out_of_office(&self.store, &block, template);
-        self.log(now, "ooo_plan", plan.summary(), true, "plan only; nothing declined or sent");
+        self.log(
+            now,
+            "ooo_plan",
+            plan.summary(),
+            true,
+            "plan only; nothing declined or sent",
+        );
         Ok(plan)
     }
 
@@ -2745,7 +2772,13 @@ impl AgentApi {
         now: i64,
     ) -> Result<crate::leap31::TravelAssessment, String> {
         if let Err(e) = self.read_gate() {
-            self.log(now, "travel_assess", format!("refused: {e}"), false, "no state changed");
+            self.log(
+                now,
+                "travel_assess",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
             return Err(e);
         }
         let buffers: Vec<crate::leap31::TravelBuffer> = self
@@ -2764,7 +2797,13 @@ impl AgentApi {
             DateTime::from_epoch_seconds_utc(from_unix),
             DateTime::from_epoch_seconds_utc(to_unix.max(from_unix)),
         );
-        self.log(now, "travel_assess", assessment.summary(), true, "read-only assessment");
+        self.log(
+            now,
+            "travel_assess",
+            assessment.summary(),
+            true,
+            "read-only assessment",
+        );
         Ok(assessment)
     }
 
@@ -2777,7 +2816,13 @@ impl AgentApi {
         now: i64,
     ) -> Result<crate::leap31::Agenda, String> {
         if let Err(e) = self.read_gate() {
-            self.log(now, "agenda_assess", format!("refused: {e}"), false, "no state changed");
+            self.log(
+                now,
+                "agenda_assess",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
             return Err(e);
         }
         let from = DateTime::midnight(DateTime::from_epoch_seconds_utc(from_unix).date);
@@ -2789,7 +2834,13 @@ impl AgentApi {
             from,
             from.add_days(days.clamp(1, 31)),
         );
-        self.log(now, "agenda_assess", agenda.summary(), true, "read-only assessment");
+        self.log(
+            now,
+            "agenda_assess",
+            agenda.summary(),
+            true,
+            "read-only assessment",
+        );
         Ok(agenda)
     }
 
@@ -2804,7 +2855,13 @@ impl AgentApi {
         now: i64,
     ) -> Result<(String, usize, String), String> {
         if let Err(e) = self.read_gate() {
-            self.log(now, "agenda_export_plan", format!("refused: {e}"), false, "no state changed");
+            self.log(
+                now,
+                "agenda_export_plan",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
             return Err(e);
         }
         let agenda = self.agenda_assess(from_unix, days, now)?;
@@ -2834,17 +2891,19 @@ impl AgentApi {
         now: i64,
     ) -> Result<crate::leap31::BirthdayPlan, String> {
         if let Err(e) = self.read_gate() {
-            self.log(now, "birthday_plan", format!("refused: {e}"), false, "no state changed");
+            self.log(
+                now,
+                "birthday_plan",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
             return Err(e);
         }
         let mut cloned = self.store.clone();
         let from = DateTime::from_epoch_seconds_utc(from_unix).date;
-        let plan = crate::leap31::generate_contact_date_events(
-            &mut cloned,
-            contacts,
-            calendar_id,
-            from,
-        );
+        let plan =
+            crate::leap31::generate_contact_date_events(&mut cloned, contacts, calendar_id, from);
         self.log(
             now,
             "birthday_plan",
@@ -2853,6 +2912,305 @@ impl AgentApi {
             "plan only; nothing created",
         );
         Ok(plan)
+    }
+
+    /// Leap-32 resource directory list. Read only.
+    pub fn resource_list(&mut self, now: i64) -> Result<Vec<crate::leap32::Resource>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "resource_list",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let out = self.resources.resources.clone();
+        self.log(
+            now,
+            "resource_list",
+            self.resources.summary(),
+            true,
+            "read-only list; local model",
+        );
+        Ok(out)
+    }
+
+    /// Leap-32 resource availability/conflict assessment
+    /// for a window. Assess only.
+    pub fn resource_assess(
+        &mut self,
+        resource_id: &str,
+        from_unix: i64,
+        to_unix: i64,
+        now: i64,
+    ) -> Result<Vec<crate::leap32::ResourceConflict>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "resource_assess",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        if self.resources.resource(resource_id).is_none() {
+            return Err(format!("no resource {resource_id}"));
+        }
+        let conflicts = self.resources.conflicts_for(
+            resource_id,
+            DateTime::from_epoch_seconds_utc(from_unix),
+            DateTime::from_epoch_seconds_utc(to_unix.max(from_unix)),
+            "",
+        );
+        self.log(
+            now,
+            "resource_assess",
+            format!("{resource_id}: {} conflict(s) in window", conflicts.len()),
+            true,
+            "assess only",
+        );
+        Ok(conflicts)
+    }
+
+    /// Leap-32 booking-request plan. Plan only; nothing sent.
+    pub fn resource_book_plan(
+        &mut self,
+        resource_id: &str,
+        event_id: &str,
+        from_unix: i64,
+        to_unix: i64,
+        attendees: u32,
+        now: i64,
+    ) -> Result<crate::leap32::BookingPlan, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "resource_book_plan",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let title = self
+            .store
+            .event(event_id)
+            .map(|e| e.title.clone())
+            .unwrap_or_else(|| event_id.to_string());
+        let plan = self.resources.plan_booking(
+            resource_id,
+            event_id,
+            &title,
+            DateTime::from_epoch_seconds_utc(from_unix),
+            DateTime::from_epoch_seconds_utc(to_unix),
+            attendees,
+        )?;
+        self.log(
+            now,
+            "resource_book_plan",
+            plan.summary(),
+            true,
+            "plan only; nothing sent or booked",
+        );
+        Ok(plan)
+    }
+
+    /// Leap-32 confirmed local resource booking.
+    /// Always-confirm; refuses on conflict unless forced.
+    pub fn resource_book_apply(
+        &mut self,
+        resource_id: &str,
+        event_id: &str,
+        from_unix: i64,
+        to_unix: i64,
+        force: bool,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.gate("resource_book_apply", confirmed, now)?;
+        let title = self
+            .store
+            .event(event_id)
+            .map(|e| e.title.clone())
+            .unwrap_or_else(|| event_id.to_string());
+        let id = self.resources.book(
+            resource_id,
+            event_id,
+            &title,
+            DateTime::from_epoch_seconds_utc(from_unix),
+            DateTime::from_epoch_seconds_utc(to_unix),
+            force,
+        )?;
+        self.log(
+            now,
+            "resource_book_apply",
+            format!("booked {resource_id} for {event_id} as {id} (local)"),
+            true,
+            "cancel the booking to undo",
+        );
+        Ok(id)
+    }
+
+    /// Leap-32 sharing assessment: invitees, roles, status,
+    /// delegation, decision previews. Assess only.
+    pub fn sharing_assess(
+        &mut self,
+        calendar_id: &str,
+        now: i64,
+    ) -> Result<Vec<crate::leap32::CalendarInvitee>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "sharing_assess",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let cal = if calendar_id.trim().is_empty() {
+            self.store
+                .calendars
+                .first()
+                .map(|c| c.id.clone())
+                .ok_or("no calendar")?
+        } else {
+            calendar_id.to_string()
+        };
+        let out: Vec<crate::leap32::CalendarInvitee> = self
+            .sharing_book
+            .invitees_for(&cal)
+            .into_iter()
+            .cloned()
+            .collect();
+        self.log(
+            now,
+            "sharing_assess",
+            self.sharing_book.summary(&cal),
+            true,
+            "assess only; local model, no server sync",
+        );
+        Ok(out)
+    }
+
+    /// Leap-32 sharing change plan (grant/revoke decision
+    /// preview). Plan only.
+    pub fn sharing_plan(
+        &mut self,
+        calendar_id: &str,
+        address: &str,
+        role: &str,
+        now: i64,
+    ) -> Result<crate::leap32::SharingPlan, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "sharing_plan",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let new_role = if role.trim().is_empty() || role == "revoke" {
+            None
+        } else {
+            Some(
+                crate::sharing::SharePermission::parse(role)
+                    .ok_or_else(|| format!("unknown role {role:?}"))?,
+            )
+        };
+        let plan = self
+            .sharing_book
+            .plan_change(calendar_id, address, new_role);
+        self.log(
+            now,
+            "sharing_plan",
+            plan.summary(),
+            true,
+            "plan only; nothing granted, revoked, or sent",
+        );
+        Ok(plan)
+    }
+
+    /// Leap-32 apply a sharing role change/revoke.
+    /// Always-confirm; local record only.
+    pub fn sharing_apply(
+        &mut self,
+        calendar_id: &str,
+        address: &str,
+        role: &str,
+        act_on_behalf: bool,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.gate("sharing_apply", confirmed, now)?;
+        let new_role = if role.trim().is_empty() || role == "revoke" {
+            None
+        } else {
+            Some(
+                crate::sharing::SharePermission::parse(role)
+                    .ok_or_else(|| format!("unknown role {role:?}"))?,
+            )
+        };
+        // Split borrow: sharing_book + shares are distinct fields.
+        let mut shares = std::mem::take(&mut self.shares);
+        let result = self.sharing_book.apply_change(
+            &mut shares,
+            calendar_id,
+            address,
+            new_role,
+            act_on_behalf,
+            now,
+        );
+        self.shares = shares;
+        let out = result?;
+        self.log(
+            now,
+            "sharing_apply",
+            out.clone(),
+            true,
+            "revoke or re-grant to undo (local record)",
+        );
+        Ok(out)
+    }
+
+    /// Leap-32 year activity heatmap assessment. Assess only.
+    pub fn year_heatmap_assess(
+        &mut self,
+        year: i32,
+        category: &str,
+        now: i64,
+    ) -> Result<crate::leap32::YearHeatmap, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "year_heatmap_assess",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let today = DateTime::from_epoch_seconds_utc(now).date;
+        let year = if year == 0 { today.year } else { year };
+        let filter = if category.trim().is_empty() {
+            None
+        } else {
+            Some(category)
+        };
+        let heat = crate::leap32::year_heatmap(&self.store, year, today, filter);
+        self.log(
+            now,
+            "year_heatmap_assess",
+            heat.summary(),
+            true,
+            "assess only",
+        );
+        Ok(heat)
     }
 
     /// Preview VAVAILABILITY documents from ICS text
@@ -3809,6 +4167,14 @@ impl AgentApi {
             info("agenda_assess","Assess printable agenda model grouped by day, all-day first; assess only",p.can_read,false,read_reason.clone()),
             info("agenda_export_plan","Plan agenda plain-text/escaped-HTML export; plan only, real printing owed",p.can_read,false,read_reason.clone()),
             info("birthday_plan","Plan birthday/anniversary generation from contact dates with dedupe; plan only, nothing created",p.can_read,false,read_reason.clone()),
+            info("resource_list","List rooms/equipment resources with capacity, location, features; read only, local model",p.can_read,false,read_reason.clone()),
+            info("resource_assess","Assess resource booking conflicts/availability in a window; assess only",p.can_read,false,read_reason.clone()),
+            info("resource_book_plan","Plan a resource booking request with conflicts and capacity check; plan only, nothing sent",p.can_read,false,read_reason.clone()),
+            info("resource_book_apply","Book a resource locally for an event; always-confirm, conflicts refuse unless forced",p.can_control,true,control_reason.clone()),
+            info("sharing_assess","Assess shared-calendar invitees, roles, status and delegation; assess only, no server sync",p.can_read,false,read_reason.clone()),
+            info("sharing_plan","Plan a sharing grant/revoke with permission decision preview (free-busy hides details); plan only",p.can_read,false,read_reason.clone()),
+            info("sharing_apply","Apply a sharing role change or revoke locally; always-confirm, no invite sent",p.can_control,true,control_reason.clone()),
+            info("year_heatmap_assess","Assess year activity heatmap: per-day intensity, busiest day, streaks, category filter; assess only",p.can_read,false,read_reason.clone()),
             info(
                 "list_tasks",
                 "List persisted VTODO tasks, overdue first (descriptions only with details grant; audited)",
@@ -4995,7 +5361,7 @@ mod tests {
         assert!(
             !find("build_itip_message").allowed && find("build_itip_message").requires_confirmation
         );
-        assert_eq!(actions.len(), 79); // +Leap-31 categories/work-hours/agenda (7); +Leap-30 polls/templates/scope (6); +Leap-29 tz/conflict/import-preview (4); +Leap-28 scheduling parse/freebusy plan/webcal (6); +Leap-27 presence publish preview/export (2); +Leap-26 tasks/journal/presence mutations (12); +Leap-25 sharing/free-busy (4); earlier: Leap-22 JSCalendar, Leap-9 scheduling, Leap-11 conflict, Leap-12 availability, Leap-13 transitions, Leap-14 series split, presence (4), Leap-15 preview/iTIP
+        assert_eq!(actions.len(), 87); // +Leap-32 resources/sharing/year (8); +Leap-31 categories/work-hours/agenda (7); +Leap-30 polls/templates/scope (6); +Leap-29 tz/conflict/import-preview (4); +Leap-28 scheduling parse/freebusy plan/webcal (6); +Leap-27 presence publish preview/export (2); +Leap-26 tasks/journal/presence mutations (12); +Leap-25 sharing/free-busy (4); earlier: Leap-22 JSCalendar, Leap-9 scheduling, Leap-11 conflict, Leap-12 availability, Leap-13 transitions, Leap-14 series split, presence (4), Leap-15 preview/iTIP
     }
 
     #[test]
@@ -5964,20 +6330,30 @@ mod tests {
             .unwrap();
         assert!(outside.is_empty(), "no entries configured: {outside:?}");
         assert!(api.ooo_plan(0, "", now).is_err());
-        api.presence.out_of_office.push(crate::presence::OutOfOffice {
-            start: from.add_days(2),
-            end: from.add_days(4),
-            message: String::new(),
-            delegate: Some("maya@example.com".into()),
-            policy: crate::presence::OooDeclinePolicy::DeclineNew,
-        });
+        api.presence
+            .out_of_office
+            .push(crate::presence::OutOfOffice {
+                start: from.add_days(2),
+                end: from.add_days(4),
+                message: String::new(),
+                delegate: Some("maya@example.com".into()),
+                policy: crate::presence::OooDeclinePolicy::DeclineNew,
+            });
         let plan = api.ooo_plan(0, "Away {start} to {end}", now).unwrap();
         assert!(plan.decline_new_meetings);
         let travel = api
-            .travel_assess(30, 30, from.epoch_seconds_as_utc(), from.add_days(7).epoch_seconds_as_utc(), now)
+            .travel_assess(
+                30,
+                30,
+                from.epoch_seconds_as_utc(),
+                from.add_days(7).epoch_seconds_as_utc(),
+                now,
+            )
             .unwrap();
         assert!(travel.summary().contains("travel"));
-        let agenda = api.agenda_assess(from.epoch_seconds_as_utc(), 7, now).unwrap();
+        let agenda = api
+            .agenda_assess(from.epoch_seconds_as_utc(), 7, now)
+            .unwrap();
         assert!(agenda.total_items > 0);
         let (kind, bytes, body) = api
             .agenda_export_plan(from.epoch_seconds_as_utc(), 7, "html", now)
@@ -6007,7 +6383,94 @@ mod tests {
             "agenda_export_plan",
             "birthday_plan",
         ] {
-            assert!(api.actions().iter().any(|a| a.name == name), "{name} advertised");
+            assert!(
+                api.actions().iter().any(|a| a.name == name),
+                "{name} advertised"
+            );
+        }
+    }
+    #[test]
+    fn leap32_verbs_gate_and_work() {
+        let now = 1_797_422_400;
+        let perms = AgentPermissions {
+            can_control: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = demo_api(perms);
+        assert_eq!(api.resource_list(now).unwrap().len(), 3);
+        let from = DateTime::at(Date::new(2026, 12, 21).unwrap(), 10, 0);
+        let to = DateTime::at(Date::new(2026, 12, 21).unwrap(), 11, 0);
+        let event_id = api.store.events[0].id.clone();
+        let plan = api
+            .resource_book_plan(
+                "room-board",
+                &event_id,
+                from.epoch_seconds_as_utc(),
+                to.epoch_seconds_as_utc(),
+                4,
+                now,
+            )
+            .unwrap();
+        assert!(plan.conflicts.is_empty());
+        assert!(api
+            .resource_book_apply(
+                "room-board",
+                &event_id,
+                from.epoch_seconds_as_utc(),
+                to.epoch_seconds_as_utc(),
+                false,
+                false,
+                now
+            )
+            .is_err());
+        api.resource_book_apply(
+            "room-board",
+            &event_id,
+            from.epoch_seconds_as_utc(),
+            to.epoch_seconds_as_utc(),
+            false,
+            true,
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            api.resource_assess(
+                "room-board",
+                from.epoch_seconds_as_utc(),
+                to.epoch_seconds_as_utc(),
+                now
+            )
+            .unwrap()
+            .len(),
+            1
+        );
+        let cal = api.store.calendars[0].id.clone();
+        let plan = api
+            .sharing_plan(&cal, "maya@example.com", "freebusy", now)
+            .unwrap();
+        assert!(plan.preview.hidden.contains(&"titles"));
+        assert!(api
+            .sharing_apply(&cal, "maya@example.com", "editor", true, false, now)
+            .is_err());
+        api.sharing_apply(&cal, "maya@example.com", "editor", true, true, now)
+            .unwrap();
+        assert_eq!(api.sharing_assess(&cal, now).unwrap().len(), 1);
+        let heat = api.year_heatmap_assess(2026, "", now).unwrap();
+        assert_eq!(heat.days.len(), 365);
+        for name in [
+            "resource_list",
+            "resource_assess",
+            "resource_book_plan",
+            "resource_book_apply",
+            "sharing_assess",
+            "sharing_plan",
+            "sharing_apply",
+            "year_heatmap_assess",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name),
+                "{name} advertised"
+            );
         }
     }
 }

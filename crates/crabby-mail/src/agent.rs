@@ -208,7 +208,6 @@ pub struct SievePreview {
     pub stopped: bool,
 }
 
-
 fn parse_snooze_preset(name: &str, custom_unix: i64) -> crate::productivity::SnoozePreset {
     match name {
         "later_today" => crate::productivity::SnoozePreset::LaterToday,
@@ -2570,10 +2569,7 @@ impl AgentApi {
             return Err(e);
         }
         // Leap-31: real certificate-store state feeds readiness.
-        let smime_certs = self
-            .store
-            .cert_store
-            .readiness_inputs(recipients, now);
+        let smime_certs = self.store.cert_store.readiness_inputs(recipients, now);
         let rows = crate::leap30::compose_crypto_inputs(
             recipients,
             &self.keyring,
@@ -2607,12 +2603,15 @@ impl AgentApi {
 
     /// S/MIME certificate list (Leap-31): public certs only,
     /// validity/usage summaries. Assess/list only.
-    pub fn smime_cert_list(
-        &mut self,
-        now: i64,
-    ) -> Result<Vec<crate::leap31::StoredCert>, String> {
+    pub fn smime_cert_list(&mut self, now: i64) -> Result<Vec<crate::leap31::StoredCert>, String> {
         if let Err(e) = self.read_gate() {
-            self.log(now, "smime_cert_list", format!("refused: {e}"), false, "no state changed");
+            self.log(
+                now,
+                "smime_cert_list",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
             return Err(e);
         }
         let out = self.store.cert_store.certs.clone();
@@ -2635,32 +2634,35 @@ impl AgentApi {
         email: &str,
         purpose: &str,
         now: i64,
-    ) -> Result<(Option<crate::leap31::StoredCert>, Vec<String>, crate::leap31::CmsSignedPlan), String>
-    {
+    ) -> Result<
+        (
+            Option<crate::leap31::StoredCert>,
+            Vec<String>,
+            crate::leap31::CmsSignedPlan,
+        ),
+        String,
+    > {
         if let Err(e) = self.read_gate() {
-            self.log(now, "smime_cert_assess", format!("refused: {e}"), false, "no state changed");
+            self.log(
+                now,
+                "smime_cert_assess",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
             return Err(e);
         }
         let purpose = match purpose {
             "encrypt" => crate::leap31::CertPurpose::Encrypt,
             _ => crate::leap31::CertPurpose::Sign,
         };
-        let cert = self
-            .store
-            .cert_store
-            .lookup(email, purpose, now)
-            .cloned();
+        let cert = self.store.cert_store.lookup(email, purpose, now).cloned();
         let warnings = cert
             .as_ref()
             .map(|c| c.warnings(purpose, now))
             .unwrap_or_else(|| vec![format!("no certificate in the store for {email}")]);
-        let plan = crate::leap31::plan_smime_signing(
-            &self.store.cert_store,
-            email,
-            false,
-            false,
-            now,
-        );
+        let plan =
+            crate::leap31::plan_smime_signing(&self.store.cert_store, email, false, false, now);
         self.log(
             now,
             "smime_cert_assess",
@@ -2696,11 +2698,23 @@ impl AgentApi {
         };
         let certs = crate::leap31::import_certificates(pem_text.as_bytes(), identity, handle, now)
             .map_err(|e| {
-                self.log(now, "smime_cert_import", format!("refused: {e}"), false, "no state changed");
+                self.log(
+                    now,
+                    "smime_cert_import",
+                    format!("refused: {e}"),
+                    false,
+                    "no state changed",
+                );
                 e
             })?;
         let added = self.store.cert_store.add(certs).map_err(|e| {
-            self.log(now, "smime_cert_import", format!("refused: {e}"), false, "no state changed");
+            self.log(
+                now,
+                "smime_cert_import",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
             e
         })?;
         self.log(
@@ -2739,7 +2753,13 @@ impl AgentApi {
         now: i64,
     ) -> Result<Vec<crate::leap31::CannedTemplate>, String> {
         if let Err(e) = self.read_gate() {
-            self.log(now, "template_list", format!("refused: {e}"), false, "no state changed");
+            self.log(
+                now,
+                "template_list",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
             return Err(e);
         }
         if self.store.template_library.templates.is_empty() {
@@ -2765,7 +2785,13 @@ impl AgentApi {
         now: i64,
     ) -> Result<crate::leap31::RenderedCanned, String> {
         if let Err(e) = self.read_gate() {
-            self.log(now, "template_render_plan", format!("refused: {e}"), false, "no state changed");
+            self.log(
+                now,
+                "template_render_plan",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
             return Err(e);
         }
         if self.store.template_library.templates.is_empty() {
@@ -2777,10 +2803,8 @@ impl AgentApi {
             .get(id)
             .cloned()
             .ok_or_else(|| format!("no template {id}"))?;
-        let rendered = crate::leap31::render_template(
-            &template,
-            &crate::leap31::TemplateValues::sample(),
-        );
+        let rendered =
+            crate::leap31::render_template(&template, &crate::leap31::TemplateValues::sample());
         self.log(
             now,
             "template_render_plan",
@@ -2798,7 +2822,13 @@ impl AgentApi {
         now: i64,
     ) -> Result<crate::leap31::ReminderAssessment, String> {
         if let Err(e) = self.read_gate() {
-            self.log(now, "reminder_assess", format!("refused: {e}"), false, "no state changed");
+            self.log(
+                now,
+                "reminder_assess",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
             return Err(e);
         }
         let mine: Vec<String> = self
@@ -2815,7 +2845,13 @@ impl AgentApi {
             &refs,
             now,
         );
-        self.log(now, "reminder_assess", assessment.summary(), true, "read-only assessment");
+        self.log(
+            now,
+            "reminder_assess",
+            assessment.summary(),
+            true,
+            "read-only assessment",
+        );
         Ok(assessment)
     }
 
@@ -2828,7 +2864,13 @@ impl AgentApi {
         now: i64,
     ) -> Result<(i64, String), String> {
         if let Err(e) = self.read_gate() {
-            self.log(now, "snooze_plan", format!("refused: {e}"), false, "no state changed");
+            self.log(
+                now,
+                "snooze_plan",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
             return Err(e);
         }
         if self.store.message(message_id).is_none() {
@@ -2836,7 +2878,13 @@ impl AgentApi {
         }
         let preset = parse_snooze_preset(preset, custom_unix);
         let (_, until, label) = crate::leap31::plan_snooze(message_id, preset, now, 0);
-        self.log(now, "snooze_plan", label.clone(), true, "plan only; nothing snoozed");
+        self.log(
+            now,
+            "snooze_plan",
+            label.clone(),
+            true,
+            "plan only; nothing snoozed",
+        );
         Ok((until, label))
     }
 
@@ -2859,6 +2907,315 @@ impl AgentApi {
         self.store.snoozed.snooze(message_id, until);
         self.log(now, "snooze_apply", label, true, "unsnooze to undo");
         Ok(until)
+    }
+
+    /// Leap-32 contact groups list/assess (members,
+    /// reachable, birthday records from real contacts).
+    pub fn contact_group_list(
+        &mut self,
+        now: i64,
+    ) -> Result<Vec<crate::leap32::GroupSummary>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "contact_group_list",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let out = crate::leap32::group_summaries(&self.store.address_book);
+        self.log(
+            now,
+            "contact_group_list",
+            format!(
+                "{} group(s), {} contact date record(s)",
+                out.len(),
+                crate::leap32::contact_date_records(&self.store.address_book).len()
+            ),
+            true,
+            "read-only list",
+        );
+        Ok(out)
+    }
+
+    /// Leap-32 field-level contact merge plan. Plan only;
+    /// never auto-merge.
+    pub fn contact_merge_plan(
+        &mut self,
+        keep_id: &str,
+        other_id: &str,
+        now: i64,
+    ) -> Result<crate::leap32::MergePlan, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "contact_merge_plan",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let plan = crate::leap32::plan_contact_merge(&self.store.address_book, keep_id, other_id)?;
+        self.log(
+            now,
+            "contact_merge_plan",
+            plan.summary(),
+            true,
+            "plan only; nothing merged",
+        );
+        Ok(plan)
+    }
+
+    /// Leap-32 apply a contact merge. Always-confirm.
+    pub fn contact_merge_apply(
+        &mut self,
+        keep_id: &str,
+        other_id: &str,
+        take_other: &[String],
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.gate("contact_merge_apply", confirmed, now)?;
+        let plan = crate::leap32::plan_contact_merge(&self.store.address_book, keep_id, other_id)?;
+        let refs: Vec<&str> = take_other.iter().map(|s| s.as_str()).collect();
+        let id =
+            crate::leap32::apply_contact_merge(&mut self.store.address_book, &plan, &refs, now)?;
+        self.log(
+            now,
+            "contact_merge_apply",
+            plan.summary(),
+            true,
+            "re-import the merged-away vCard to undo",
+        );
+        Ok(id)
+    }
+
+    /// Leap-32 mailbox import dry-run (mbox/eml validation,
+    /// Message-ID dedupe, quarantine). Plan only.
+    pub fn mailbox_import_plan(
+        &mut self,
+        account_id: &str,
+        text: &str,
+        now: i64,
+    ) -> Result<crate::leap32::ImportPlan, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "mailbox_import_plan",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let account = if account_id.trim().is_empty() {
+            self.store
+                .accounts
+                .first()
+                .map(|a| a.id.clone())
+                .ok_or("no account")?
+        } else {
+            account_id.to_string()
+        };
+        let plan = crate::leap32::plan_mailbox_import(&self.store, &account, text)?;
+        self.log(
+            now,
+            "mailbox_import_plan",
+            plan.summary(),
+            true,
+            "dry-run; nothing imported",
+        );
+        Ok(plan)
+    }
+
+    /// Leap-32 confirmed mailbox import into a folder.
+    /// Always-confirm; no file writes (text in, store only).
+    pub fn mailbox_import_apply(
+        &mut self,
+        account_id: &str,
+        folder_id: &str,
+        text: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(usize, usize, usize), String> {
+        self.gate("mailbox_import_apply", confirmed, now)?;
+        let out =
+            crate::leap32::apply_mailbox_import(&mut self.store, account_id, folder_id, text, now)?;
+        self.log(
+            now,
+            "mailbox_import_apply",
+            format!(
+                "imported {}, duplicates {}, unparseable {}",
+                out.0, out.1, out.2
+            ),
+            true,
+            "delete imported messages to undo",
+        );
+        Ok(out)
+    }
+
+    /// Leap-32 export manifest plan for folder/thread/
+    /// selection. Manifest only; no file writes.
+    pub fn mailbox_export_plan(
+        &mut self,
+        scope: &str,
+        id: &str,
+        format: &str,
+        now: i64,
+    ) -> Result<crate::leap32::ExportManifest, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "mailbox_export_plan",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let messages: Vec<&Message> = match scope {
+            "thread" => crate::leap32::thread_messages(&self.store, id),
+            "selection" => self.store.messages.iter().filter(|m| m.id == id).collect(),
+            _ => self.store.folder_messages(id),
+        };
+        let (manifest, _payload) = crate::leap32::plan_mailbox_export(scope, &messages, format);
+        self.log(
+            now,
+            "mailbox_export_plan",
+            manifest.summary(),
+            true,
+            "manifest only; no file written",
+        );
+        Ok(manifest)
+    }
+
+    /// Leap-32 smart-folder list with live counts.
+    pub fn smart_folder_list(
+        &mut self,
+        now: i64,
+    ) -> Result<Vec<(String, String, bool, usize)>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "smart_folder_list",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let out: Vec<(String, String, bool, usize)> = self
+            .store
+            .smart_folders
+            .folders
+            .iter()
+            .map(|f| {
+                (
+                    f.name.clone(),
+                    f.query_text.clone(),
+                    f.pinned,
+                    f.live_count(&self.store),
+                )
+            })
+            .collect();
+        self.log(
+            now,
+            "smart_folder_list",
+            self.store.smart_folders.summary(&self.store),
+            true,
+            "read-only list",
+        );
+        Ok(out)
+    }
+
+    /// Leap-32 assess one smart-folder query (validate +
+    /// live count). Assess only.
+    pub fn smart_folder_assess(
+        &mut self,
+        name: &str,
+        query: &str,
+        now: i64,
+    ) -> Result<(Vec<String>, usize), String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "smart_folder_assess",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let folder = crate::leap32::SmartFolder {
+            name: name.into(),
+            query_text: query.into(),
+            pinned: false,
+            builtin: false,
+        };
+        let problems = folder.validate();
+        let count = if problems.is_empty() {
+            folder.live_count(&self.store)
+        } else {
+            0
+        };
+        self.log(
+            now,
+            "smart_folder_assess",
+            format!(
+                "{name:?} {query:?}: {count} match(es), {} problem(s)",
+                problems.len()
+            ),
+            true,
+            "assess only; nothing saved",
+        );
+        Ok((problems, count))
+    }
+
+    /// Leap-32 redacted account diagnostics + connection
+    /// test plan. Assess only; credentials never shown.
+    pub fn account_diagnostics(
+        &mut self,
+        account_id: &str,
+        now: i64,
+    ) -> Result<
+        (
+            crate::leap32::AccountDiagnostics,
+            Vec<crate::leap32::ConnectionTestStep>,
+        ),
+        String,
+    > {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "account_diagnostics",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let account = if account_id.trim().is_empty() {
+            self.store
+                .accounts
+                .first()
+                .map(|a| a.id.clone())
+                .ok_or("no account")?
+        } else {
+            account_id.to_string()
+        };
+        let diag = crate::leap32::account_diagnostics(&self.store, &account, None, None, &[])?;
+        let steps = crate::leap32::connection_test_plan(&self.store, &account)?;
+        self.log(
+            now,
+            "account_diagnostics",
+            diag.summary(),
+            true,
+            "redacted assess only; no server contacted",
+        );
+        Ok((diag, steps))
     }
 
     /// CardDAV configuration status (Leap-26). Status only:
@@ -3441,6 +3798,69 @@ impl AgentApi {
                 p.can_control,
                 true,
                 control_reason.clone(),
+            ),
+            info(
+                "contact_group_list",
+                "List contact groups with member/reachable counts and birthday records from real contacts; read only",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "contact_merge_plan",
+                "Field-level duplicate-contact merge plan with conflicts; plan only, never auto-merge",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "contact_merge_apply",
+                "Apply a contact merge with explicit field choices; always-confirm",
+                p.can_control,
+                true,
+                control_reason.clone(),
+            ),
+            info(
+                "mailbox_import_plan",
+                "Dry-run mbox/.eml import: per-message validation, Message-ID dedupe, quarantine list; plan only",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "mailbox_import_apply",
+                "Import mbox/.eml text into a folder; always-confirm, no file writes",
+                p.can_control,
+                true,
+                control_reason.clone(),
+            ),
+            info(
+                "mailbox_export_plan",
+                "Export manifest (counts, byte sizes, FNV-1a checksums) for folder/thread/selection to mbox or .eml set; manifest only, no file writes",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "smart_folder_list",
+                "List smart folders (saved operator searches) with pinned state and live counts; read only",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "smart_folder_assess",
+                "Validate a smart-folder operator query and count live matches; assess only",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "account_diagnostics",
+                "Redacted per-account diagnostics (reachability, folders, quota, auth method, TLS summary, error explanations) plus connection-test plan; assess only, credentials never shown",
+                p.can_read,
+                false,
+                read_reason.clone(),
             ),
             info(
                 "carddav_status",
@@ -5230,7 +5650,9 @@ mod tests {
                 now
             )
             .is_err());
-        let (cert, warnings, plan) = api.smime_cert_assess("ada@example.com", "sign", now).unwrap();
+        let (cert, warnings, plan) = api
+            .smime_cert_assess("ada@example.com", "sign", now)
+            .unwrap();
         assert!(cert.is_some());
         assert!(warnings.iter().any(|w| w.contains("chain not validated")));
         assert!(plan.missing_piece.unwrap().contains("keychain"));
@@ -5240,8 +5662,11 @@ mod tests {
         let id = api.list_messages(&inbox).unwrap()[0].id.clone();
         let (until, _) = api.snooze_plan(&id, "tomorrow_morning", 0, now).unwrap();
         assert!(until > now);
-        assert!(api.snooze_apply(&id, "tomorrow_morning", 0, false, now).is_err());
-        api.snooze_apply(&id, "tomorrow_morning", 0, true, now).unwrap();
+        assert!(api
+            .snooze_apply(&id, "tomorrow_morning", 0, false, now)
+            .is_err());
+        api.snooze_apply(&id, "tomorrow_morning", 0, true, now)
+            .unwrap();
         let assessment = api.reminder_assess(now).unwrap();
         assert_eq!(assessment.rows.len(), 1);
         let fp = api.smime_cert_list(now).unwrap()[0].fingerprint.clone();
@@ -5257,7 +5682,59 @@ mod tests {
             "snooze_plan",
             "snooze_apply",
         ] {
-            assert!(api.actions().iter().any(|a| a.name == name), "{name} advertised");
+            assert!(
+                api.actions().iter().any(|a| a.name == name),
+                "{name} advertised"
+            );
+        }
+    }
+    #[test]
+    fn leap32_verbs_gate_and_work() {
+        let now = 1_797_422_400;
+        let perms = AgentPermissions {
+            can_control: true,
+            ..AgentPermissions::default()
+        };
+        let (mut api, account, inbox) = demo_api(perms);
+        assert!(api.contact_group_list(now).is_ok());
+        let text = "From: a@example.com\nSubject: Imported one\nMessage-ID: <leap32-1@example.com>\n\nbody\n";
+        let plan = api.mailbox_import_plan(&account, text, now).unwrap();
+        assert_eq!(plan.importable, 1);
+        assert!(api
+            .mailbox_import_apply(&account, &inbox, text, false, now)
+            .is_err());
+        let (imported, _, _) = api
+            .mailbox_import_apply(&account, &inbox, text, true, now)
+            .unwrap();
+        assert_eq!(imported, 1);
+        let manifest = api
+            .mailbox_export_plan("folder", &inbox, "mbox", now)
+            .unwrap();
+        assert!(!manifest.entries.is_empty());
+        assert!(!api.smart_folder_list(now).unwrap().is_empty());
+        let (problems, _) = api.smart_folder_assess("X", "from:maya", now).unwrap();
+        assert!(problems.is_empty());
+        let (diag, steps) = api.account_diagnostics(&account, now).unwrap();
+        assert!(
+            !diag.redacted_report().contains("demo@example.com")
+                || diag.email_redacted.contains("***")
+        );
+        assert!(!steps.is_empty());
+        for name in [
+            "contact_group_list",
+            "contact_merge_plan",
+            "contact_merge_apply",
+            "mailbox_import_plan",
+            "mailbox_import_apply",
+            "mailbox_export_plan",
+            "smart_folder_list",
+            "smart_folder_assess",
+            "account_diagnostics",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name),
+                "{name} advertised"
+            );
         }
     }
 }

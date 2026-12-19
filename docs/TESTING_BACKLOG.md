@@ -342,6 +342,27 @@ app, the testing still owed before the app can be called done.
       proof: scripted-transport/unit tests and
       Light/Dark/Glass screenshots only.
 
+- [ ] Mail/Calendar Leap-32 live proof: real vCard/CardDAV
+      BDAY/ANNIVERSARY/CATEGORIES/PHOTO interop (Google/
+      iCloud/Thunderbird cards incl. yearless dates and
+      binary photos), group expansion and merge against a
+      real address book, real mbox/.eml files from
+      Thunderbird/Apple Mail/Outlook (mboxo/mboxrd/mboxcl2
+      variants, Content-Length, large files, malformed
+      quarantine review) and export re-import into those
+      clients, smart-folder counts against a large real
+      mailbox, live account diagnostics against providers
+      (reachability, quota, TLS version/cipher recording,
+      auth/TLS/DNS error explanations, connection-test
+      execution in a live session), real resource servers
+      (room mailboxes, booking accept/decline) and sharing
+      servers (CalDAV ACLs, Google/Outlook sharing,
+      delegation, revoke propagation), year heatmap against
+      a large real calendar, and the contacts32/importexport/
+      smart32/diagnostics/resources/sharing32/year32 surfaces
+      on real Windows/macOS incl. high-DPI, screen reader,
+      es/fr/de native review. VM proof: unit tests and
+      Light/Dark/Glass screenshots only.
 - [ ] Mail/Calendar Leap-31 live proof: real S/MIME
       interop (sign/verify opaque + clear-signed against
       Thunderbird/Outlook/Apple Mail, CA chain building

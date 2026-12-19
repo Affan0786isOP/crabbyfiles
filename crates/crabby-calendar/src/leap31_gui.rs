@@ -339,16 +339,20 @@ impl App {
                     .map(|c| c.id.clone())
                     .or_else(|| self.store.calendars.first().map(|c| c.id.clone()))
                     .unwrap_or_else(|| "personal".into());
+                // Leap-32: real records come from the mail
+                // address book via the host bridge
+                // (contact_dates_from_records); these two are
+                // labelled demo records only.
                 let contacts = vec![
                     ContactDate {
-                        name: "Maya Chen".into(),
+                        name: "Maya Chen (demo)".into(),
                         kind: ContactDateKind::Birthday,
                         month: 12,
                         day: 25,
                         year: Some(1990),
                     },
                     ContactDate {
-                        name: "Sam and Jo".into(),
+                        name: "Sam and Jo (demo)".into(),
                         kind: ContactDateKind::Anniversary,
                         month: 6,
                         day: 14,

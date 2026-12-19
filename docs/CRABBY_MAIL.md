@@ -582,3 +582,48 @@ JMAP: `crates/crabby-mail/src/jmap.rs` is a bounded RFC 8620/8621 client plannin
   `smime_cert_import`, `smime_cert_remove`, `snooze_apply`
   (sensitive, always-confirm). Certificate output never
   includes DER or key material.
+
+## Leap-32: contacts completion, import/export, smart folders, diagnostics
+
+- **Contacts** (`src/contacts.rs` + `src/leap32.rs`):
+  `Contact.birthday`/`anniversary` (`ContactDate`, yearless
+  allowed), `categories` distinct from groups, and
+  `photo_ref` (URI modelled; binary PHOTO preserved
+  verbatim in extra lines, never decoded). vCard
+  import/export round-trips BDAY, ANNIVERSARY, CATEGORIES
+  (union of groups+categories written; both parse back)
+  and PHOTO. Groups: rename (refuses merging into an
+  existing name), membership editing, compose expansion
+  with address dedupe and named skips. Duplicates:
+  field-level merge plan with conflict flags; apply takes
+  explicit take-other choices and is always-confirm;
+  planning mutates nothing. Birthday records come from
+  real contacts (`contact_date_records`).
+- **Import/export** (`src/leap32.rs` over `interop`):
+  Content-Length-bounded mbox splitting with separator
+  fallback, dry-run plan (validation, Message-ID dedupe,
+  quarantine with reasons, caps), confirmed apply into a
+  folder. Export folder/thread/selection to mbox or .eml
+  set with manifest JSON (counts, bytes, FNV-1a integrity
+  checksums — not a security hash). The GUI shows the
+  manifest/dry-run before any write; agent verbs return
+  plans/manifests only and write no files.
+- **Smart folders** (`SmartFolderBook`, persisted in the
+  store, re-validated on load): operator queries validated
+  by the search parser, live counts, pinning, edit
+  (built-ins refuse; duplicate first), duplicate, delete
+  with confirmation, JSON import/export with per-row
+  warnings. Leap-25 saved searches remain separate.
+- **Diagnostics**: redacted account panel and report
+  (address shown as first letter + domain; no credentials,
+  no message content), quota/TLS honestly unknown when
+  never recorded, error explanations with suggested fixes,
+  and a DNS/TCP/TLS/auth connection-test *plan* — running
+  it needs a live session and the vault credential, which
+  the model never sees; steps are `planned`, never passes.
+- **Agent facade (Leap-32)**: `contact_group_list`,
+  `contact_merge_plan`, `mailbox_import_plan`,
+  `mailbox_export_plan`, `smart_folder_list`,
+  `smart_folder_assess`, `account_diagnostics` (sensitive
+  reads, assess/plan only) and `contact_merge_apply`,
+  `mailbox_import_apply` (sensitive, always-confirm).

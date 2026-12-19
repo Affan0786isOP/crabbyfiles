@@ -13,7 +13,7 @@
 //! data, and composed mail is never shown as sent before the
 //! server accepts it. HTML-only mail shows as safe text.
 //!
-//!   crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de] [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto|certs|templates|reminders]
+//!   crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de] [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto|certs|templates|reminders|contacts32|importexport|smart32|diagnostics]
 //!   crabby-mail --render out.png   (headless screenshot, demo data)
 //!   crabby-mail --once             (text summary, then exit)
 
@@ -29,6 +29,7 @@ use crabby_mail::*;
 mod leap29_gui;
 mod leap30_gui;
 mod leap31_gui;
+mod leap32_gui;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, Hits, SuiteA11y};
 use crabby_text::{AlphaBitmap, Font};
@@ -36,6 +37,7 @@ use foundation::{Color, Point, Rect};
 use leap29_gui::*;
 use leap30_gui::*;
 use leap31_gui::*;
+use leap32_gui::*;
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
 use ui::{LiveRegion, Role, Theme, ThemeKind};
@@ -1025,6 +1027,8 @@ struct App {
     leap30: Option<Leap30Dialog>,
     /// Leap-31 certs / templates / reminders dialog.
     leap31: Option<Leap31Dialog>,
+    /// Leap-32 contacts/import/smart/diagnostics dialog.
+    leap32: Option<Leap32Dialog>,
     /// Background CardDAV sync result: updated store +
     /// report (the password never comes back).
     carddav_rx: Option<
@@ -1175,6 +1179,7 @@ impl App {
             duplicates: None,
             leap30: None,
             leap31: None,
+            leap32: None,
             carddav_rx: None,
         }
     }
@@ -5196,6 +5201,9 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     if app.leap31.is_some() {
         draw_leap31_dialog(app, text, &mut p, w, h);
     }
+    if app.leap32.is_some() {
+        draw_leap32_dialog(app, text, &mut p, w, h);
+    }
     // Keyboard focus ring from the shared a11y wiring (only
     // visible for keyboard modality / always-visible setting).
     app.a11y.draw_focus_ring(&mut p, &suite::palette(t.kind));
@@ -5713,11 +5721,13 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     draw_leap30_doors(app, text, p, l);
     // Leap-31: Certs + Templates + Reminders doors.
     draw_leap31_doors(app, text, p, l);
+    // Leap-32: Contacts32 + Import/Export + Smart + Diagnostics doors.
+    draw_leap32_doors(app, text, p, l);
 
     // Rules + queue summary pinned to the bottom of the
     // pane (one line since Leap-26 added the Contacts /
     // Delivery row above it).
-    let info_y = l.sidebar.bottom() - 34.0;
+    let info_y = l.sidebar.bottom() - 20.0;
     p.line(
         Point::new(l.sidebar.x() + 20.0, info_y),
         Point::new(l.sidebar.right() - 20.0, info_y),
@@ -5737,7 +5747,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             l.sidebar.width() - 48.0,
         ),
         l.sidebar.x() + 24.0,
-        info_y + 22.0,
+        info_y + 15.0,
         12.5,
         NAVY_MUTED,
     );
@@ -11289,6 +11299,33 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
         }
         return hits;
     }
+    if app.leap32.is_some() {
+        let card = Rect::new(
+            (w - 920.0f32.min(w - 48.0)) / 2.0,
+            (h - 660.0f32.min(h - 48.0)) / 2.0,
+            920.0f32.min(w - 48.0),
+            660.0f32.min(h - 48.0),
+        );
+        let count = match &app.leap32 {
+            Some(Leap32Dialog::Smart(_)) => 5,
+            _ => 4,
+        };
+        let x = card.x() + 28.0;
+        let width = card.width() - 56.0;
+        let bw = (width - (count - 1) as f32 * 10.0) / count as f32;
+        for i in 0..count {
+            btn(
+                &mut hits,
+                Rect::new(x + i as f32 * (bw + 10.0), card.bottom() - 62.0, bw, 38.0),
+                format!("leap32-btn-{i}"),
+                format!(
+                    "Contacts / import-export / smart folders / diagnostics action {}",
+                    i + 1
+                ),
+            );
+        }
+        return hits;
+    }
     if app.leap31.is_some() {
         let card = Rect::new(
             (w - 920.0f32.min(w - 48.0)) / 2.0,
@@ -11860,6 +11897,9 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     let pt = Point::new(x, y);
     let l = layout(w, h);
 
+    if click_leap32(app, pt, w, h) {
+        return;
+    }
     if click_leap31(app, pt, w, h) {
         return;
     }
@@ -12731,6 +12771,25 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         app.open_reminders();
         return;
     }
+    {
+        let doors = leap32_door_rects(app, &l);
+        if doors[0].contains(pt) {
+            app.open_contacts32();
+            return;
+        }
+        if doors[1].contains(pt) {
+            app.open_importexport();
+            return;
+        }
+        if doors[2].contains(pt) {
+            app.open_smart32();
+            return;
+        }
+        if doors[3].contains(pt) {
+            app.open_diagnostics();
+            return;
+        }
+    }
     if click_threaded(app, pt, &l) {
         return;
     }
@@ -13272,6 +13331,18 @@ fn main() {
         if args.view == ViewChoice::Reminders {
             app.seed_demo_reminders();
         }
+        if args.view == ViewChoice::Contacts32 {
+            app.seed_demo_contacts32();
+        }
+        if args.view == ViewChoice::ImportExport {
+            app.seed_demo_importexport();
+        }
+        if args.view == ViewChoice::Smart32 {
+            app.seed_demo_smart32();
+        }
+        if args.view == ViewChoice::Diagnostics {
+            app.seed_demo_diagnostics();
+        }
         if args.view == ViewChoice::Threads {
             app.store.conversation_view.enabled = true;
             app.status = "Conversation view - threaded message list (screenshot demo)".into();
@@ -13599,7 +13670,9 @@ fn main() {
                 modifiers,
             }) => match key {
                 Key::Escape => {
-                    if app.leap31.is_some() {
+                    if app.leap32.is_some() {
+                        app.leap32 = None;
+                    } else if app.leap31.is_some() {
                         app.leap31 = None;
                     } else if app.leap30.is_some() {
                         app.leap30 = None;

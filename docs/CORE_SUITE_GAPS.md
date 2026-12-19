@@ -8,6 +8,38 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Closed 2026-12-19 (Mail/Calendar Leap-32, chief)
+
+- Mail: contacts completion (`src/contacts.rs` BDAY/
+  ANNIVERSARY incl. yearless, distinct CATEGORIES, PHOTO
+  reference with binary preserved verbatim; `src/leap32.rs`
+  group rename/membership, compose expansion with dedupe,
+  field-level merge plan never auto-merge, birthday records
+  from real contacts); mailbox import/export (mbox
+  Content-Length, dry-run validation/dedupe/quarantine,
+  folder/thread/selection export manifest with FNV-1a
+  checksums, agent verbs write no files); smart-folder
+  manager (operator queries, live counts, pin, edit/
+  duplicate/delete-confirm, JSON, persisted re-validated);
+  redacted account diagnostics + connection-test plan
+  (credentials never shown). Calendar: rooms/resources
+  directory + bookings + conflicts + availability +
+  request plan (local, nothing sent); sharing completion
+  (roles/status/delegation/decision preview/revoke plan,
+  local records, no server sync); year view + activity
+  heatmap (density, busiest/streaks, category filter,
+  click-through to month). Seventeen agent verbs (Mail 9,
+  Calendar 8; merge/import/book/share apply
+  always-confirm, rest assess/plan; sensitive; P1 pin
+  367 -> 384). Audit substitutions: contact groups/merge/
+  vCard, mbox/.eml, Leap-25 saved searches, Leap-25 share
+  grants and basic year view already existed; Leap-32
+  built the missing fields/plans/manager/preview/heatmap
+  over them. Still open: real vCard/CardDAV BDAY interop,
+  real mbox from Thunderbird/Apple Mail, live diagnostics
+  against providers, real resource/sharing servers,
+  real-desktop proof (TESTING_BACKLOG).
+
 ## Closed 2026-12-19 (Mail/Calendar Leap-31, chief)
 
 - Mail: S/MIME certificate store (`src/leap31.rs` +

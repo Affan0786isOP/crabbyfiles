@@ -396,6 +396,19 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "reminder_assess"
                 | "snooze_plan"
                 | "snooze_apply"
+                // Leap-32: contact groups/birthdays, import
+                // subjects/senders, export manifest subjects,
+                // smart-folder queries, diagnostics account
+                // metadata are personal.
+                | "contact_group_list"
+                | "contact_merge_plan"
+                | "contact_merge_apply"
+                | "mailbox_import_plan"
+                | "mailbox_import_apply"
+                | "mailbox_export_plan"
+                | "smart_folder_list"
+                | "smart_folder_assess"
+                | "account_diagnostics"
         ) | (
             "calendar",
             "get_event"
@@ -492,6 +505,17 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "agenda_assess"
                 | "agenda_export_plan"
                 | "birthday_plan"
+                // Leap-32: resource bookings, sharing
+                // invitees/roles, heatmap activity are
+                // schedule metadata.
+                | "resource_list"
+                | "resource_assess"
+                | "resource_book_plan"
+                | "resource_book_apply"
+                | "sharing_assess"
+                | "sharing_plan"
+                | "sharing_apply"
+                | "year_heatmap_assess"
         ) | (
             "notes",
             "read_note"
@@ -3677,6 +3701,54 @@ impl SemanticApp for MailApp {
                         ("custom_unix", "integer", false),
                     ],
                 ),
+                // Leap-32 contacts/import/smart/diagnostics.
+                verb("contact_group_list", false, &[]),
+                verb(
+                    "contact_merge_plan",
+                    false,
+                    &[("keep_id", "string", true), ("other_id", "string", true)],
+                ),
+                destructive(
+                    "contact_merge_apply",
+                    &[
+                        ("keep_id", "string", true),
+                        ("other_id", "string", true),
+                        ("take_other", "array", false),
+                    ],
+                ),
+                verb(
+                    "mailbox_import_plan",
+                    false,
+                    &[("account_id", "string", false), ("text", "string", true)],
+                ),
+                destructive(
+                    "mailbox_import_apply",
+                    &[
+                        ("account_id", "string", true),
+                        ("folder_id", "string", true),
+                        ("text", "string", true),
+                    ],
+                ),
+                verb(
+                    "mailbox_export_plan",
+                    false,
+                    &[
+                        ("scope", "string", false),
+                        ("id", "string", true),
+                        ("format", "string", false),
+                    ],
+                ),
+                verb("smart_folder_list", false, &[]),
+                verb(
+                    "smart_folder_assess",
+                    false,
+                    &[("name", "string", true), ("query", "string", true)],
+                ),
+                verb(
+                    "account_diagnostics",
+                    false,
+                    &[("account_id", "string", false)],
+                ),
                 verb(
                     "create_rsvp_draft",
                     true,
@@ -6404,6 +6476,246 @@ impl SemanticApp for MailApp {
                     "unsnooze the message to undo",
                 )
             }
+            "contact_group_list" => {
+                let groups = self.api.contact_group_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("count", Json::Num(groups.len() as f64)),
+                    (
+                        "groups",
+                        Json::Arr(
+                            groups
+                                .iter()
+                                .map(|g| {
+                                    Json::obj(vec![
+                                        ("name", Json::s(&g.name)),
+                                        ("members", Json::Num(g.members as f64)),
+                                        ("with_email", Json::Num(g.with_email as f64)),
+                                        ("without_email", strs_json(&g.without_email)),
+                                        ("summary", Json::s(&g.summary())),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "note",
+                        Json::s("read only; birthday records are sourced from real contacts"),
+                    ),
+                ]))
+            }
+            "contact_merge_plan" => {
+                let plan = self
+                    .api
+                    .contact_merge_plan(arg_str(args, "keep_id")?, arg_str(args, "other_id")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&plan.summary())),
+                    ("reason", Json::s(&plan.reason)),
+                    ("conflicts", Json::Num(plan.conflicts() as f64)),
+                    (
+                        "fields",
+                        Json::Arr(
+                            plan.fields
+                                .iter()
+                                .map(|f| {
+                                    Json::obj(vec![
+                                        ("field", Json::s(f.field)),
+                                        ("keep_value", Json::s(&f.keep_value)),
+                                        ("other_value", Json::s(&f.other_value)),
+                                        ("conflict", Json::Bool(f.conflict)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "note",
+                        Json::s("plan only; never auto-merge, apply is always-confirm"),
+                    ),
+                ]))
+            }
+            "contact_merge_apply" => {
+                let take_other = str_arr(args, "take_other").unwrap_or_default();
+                let id = self
+                    .api
+                    .contact_merge_apply(
+                        arg_str(args, "keep_id")?,
+                        arg_str(args, "other_id")?,
+                        &take_other,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("surviving_id", Json::s(&id)),
+                        ("note", Json::s("merged with explicit field choices")),
+                    ]),
+                    "re-import the merged-away vCard to undo",
+                )
+            }
+            "mailbox_import_plan" => {
+                let plan = self
+                    .api
+                    .mailbox_import_plan(
+                        opt_str(args, "account_id").unwrap_or_default(),
+                        arg_str(args, "text")?,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&plan.summary())),
+                    ("format", Json::s(plan.format)),
+                    ("importable", Json::Num(plan.importable as f64)),
+                    ("duplicates", Json::Num(plan.duplicates as f64)),
+                    (
+                        "quarantine",
+                        Json::Arr(
+                            plan.quarantine
+                                .iter()
+                                .map(|r| {
+                                    Json::obj(vec![
+                                        ("index", Json::Num(r.index as f64)),
+                                        ("subject", Json::s(&r.subject)),
+                                        ("detail", Json::s(&r.detail)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "rows",
+                        Json::Arr(
+                            plan.rows
+                                .iter()
+                                .take(50)
+                                .map(|r| {
+                                    Json::obj(vec![
+                                        ("index", Json::Num(r.index as f64)),
+                                        ("subject", Json::s(&r.subject)),
+                                        ("from", Json::s(&r.from)),
+                                        ("verdict", Json::s(r.verdict)),
+                                        ("detail", Json::s(&r.detail)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("note", Json::s("dry-run only; nothing imported or written")),
+                ]))
+            }
+            "mailbox_import_apply" => {
+                let (imported, duplicates, unparseable) = self
+                    .api
+                    .mailbox_import_apply(
+                        arg_str(args, "account_id")?,
+                        arg_str(args, "folder_id")?,
+                        arg_str(args, "text")?,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("imported", Json::Num(imported as f64)),
+                        ("duplicates", Json::Num(duplicates as f64)),
+                        ("unparseable", Json::Num(unparseable as f64)),
+                        (
+                            "note",
+                            Json::s("imported into the local store; no file writes"),
+                        ),
+                    ]),
+                    "delete the imported messages to undo",
+                )
+            }
+            "mailbox_export_plan" => {
+                let manifest = self
+                    .api
+                    .mailbox_export_plan(
+                        opt_str(args, "scope").unwrap_or("folder"),
+                        arg_str(args, "id")?,
+                        opt_str(args, "format").unwrap_or("mbox"),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&manifest.summary())),
+                    ("manifest_json", Json::s(&manifest.to_json())),
+                    ("count", Json::Num(manifest.entries.len() as f64)),
+                    ("total_bytes", Json::Num(manifest.total_bytes as f64)),
+                    ("note", Json::s("manifest only; no file written, checksums are FNV-1a integrity not security")),
+                ]))
+            }
+            "smart_folder_list" => {
+                let folders = self.api.smart_folder_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("count", Json::Num(folders.len() as f64)),
+                    (
+                        "folders",
+                        Json::Arr(
+                            folders
+                                .iter()
+                                .map(|(name, query, pinned, count)| {
+                                    Json::obj(vec![
+                                        ("name", Json::s(name)),
+                                        ("query", Json::s(query)),
+                                        ("pinned", Json::Bool(*pinned)),
+                                        ("live_count", Json::Num(*count as f64)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                ]))
+            }
+            "smart_folder_assess" => {
+                let (problems, count) = self
+                    .api
+                    .smart_folder_assess(arg_str(args, "name")?, arg_str(args, "query")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("problems", strs_json(&problems)),
+                    ("live_count", Json::Num(count as f64)),
+                    ("note", Json::s("assess only; nothing saved")),
+                ]))
+            }
+            "account_diagnostics" => {
+                let (diag, steps) = self
+                    .api
+                    .account_diagnostics(opt_str(args, "account_id").unwrap_or_default(), now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&diag.summary())),
+                    ("email_redacted", Json::s(&diag.email_redacted)),
+                    ("reachability", Json::s(diag.reachability)),
+                    ("auth_method", Json::s(&diag.auth_method)),
+                    ("tls_summary", Json::s(&diag.tls_summary)),
+                    ("quota_summary", Json::s(&diag.quota_summary)),
+                    ("redacted_report", Json::s(&diag.redacted_report())),
+                    (
+                        "test_plan",
+                        Json::Arr(
+                            steps
+                                .iter()
+                                .map(|s| {
+                                    Json::obj(vec![
+                                        ("step", Json::s(s.step)),
+                                        ("target", Json::s(&s.target)),
+                                        ("state", Json::s(s.state)),
+                                        ("detail", Json::s(&s.detail)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "note",
+                        Json::s(
+                            "redacted assess only; no server contacted, credentials never shown",
+                        ),
+                    ),
+                ]))
+            }
             "carddav_status" => {
                 let config = self.api.carddav_status(now).map_err(classify)?;
                 ok_read(Json::obj(vec![
@@ -7740,6 +8052,62 @@ impl SemanticApp for CalendarApp {
                         ("calendar_id", "string", false),
                         ("from_unix", "integer", false),
                     ],
+                ),
+                // Leap-32 resources/sharing/year.
+                verb("resource_list", false, &[]),
+                verb(
+                    "resource_assess",
+                    false,
+                    &[
+                        ("resource_id", "string", true),
+                        ("from_unix", "integer", false),
+                        ("to_unix", "integer", false),
+                    ],
+                ),
+                verb(
+                    "resource_book_plan",
+                    false,
+                    &[
+                        ("resource_id", "string", true),
+                        ("event_id", "string", true),
+                        ("from_unix", "integer", true),
+                        ("to_unix", "integer", true),
+                        ("attendees", "integer", false),
+                    ],
+                ),
+                destructive(
+                    "resource_book_apply",
+                    &[
+                        ("resource_id", "string", true),
+                        ("event_id", "string", true),
+                        ("from_unix", "integer", true),
+                        ("to_unix", "integer", true),
+                        ("force", "boolean", false),
+                    ],
+                ),
+                verb("sharing_assess", false, &[("calendar_id", "string", false)]),
+                verb(
+                    "sharing_plan",
+                    false,
+                    &[
+                        ("calendar_id", "string", true),
+                        ("address", "string", true),
+                        ("role", "string", false),
+                    ],
+                ),
+                destructive(
+                    "sharing_apply",
+                    &[
+                        ("calendar_id", "string", true),
+                        ("address", "string", true),
+                        ("role", "string", false),
+                        ("act_on_behalf", "boolean", false),
+                    ],
+                ),
+                verb(
+                    "year_heatmap_assess",
+                    false,
+                    &[("year", "integer", false), ("category", "string", false)],
                 ),
                 // Leap-26 tasks / journal / presence mutations.
                 verb("list_tasks", false, &[("at_unix", "integer", false)]),
@@ -10032,6 +10400,210 @@ impl SemanticApp for CalendarApp {
                     (
                         "note",
                         Json::s("plan only; nothing created, generation is a GUI confirm action"),
+                    ),
+                ]))
+            }
+            "resource_list" => {
+                let resources = self.api.resource_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("count", Json::Num(resources.len() as f64)),
+                    (
+                        "resources",
+                        Json::Arr(
+                            resources
+                                .iter()
+                                .map(|r| {
+                                    Json::obj(vec![
+                                        ("id", Json::s(&r.id)),
+                                        ("name", Json::s(&r.name)),
+                                        ("kind", Json::s(r.kind.as_str())),
+                                        ("capacity", Json::Num(r.capacity as f64)),
+                                        ("location", Json::s(&r.location)),
+                                        ("features", strs_json(&r.features)),
+                                        ("summary", Json::s(&r.summary())),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("note", Json::s("local directory; no resource server")),
+                ]))
+            }
+            "resource_assess" => {
+                let conflicts = self
+                    .api
+                    .resource_assess(
+                        arg_str(args, "resource_id")?,
+                        opt_i64(args, "from_unix").unwrap_or(now),
+                        opt_i64(args, "to_unix").unwrap_or(now + 86_400),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("conflict_count", Json::Num(conflicts.len() as f64)),
+                    (
+                        "conflicts",
+                        Json::Arr(
+                            conflicts
+                                .iter()
+                                .map(|c| {
+                                    Json::obj(vec![
+                                        ("resource_name", Json::s(&c.resource_name)),
+                                        ("existing_title", Json::s(&c.existing_title)),
+                                        ("summary", Json::s(&c.summary())),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("note", Json::s("assess only")),
+                ]))
+            }
+            "resource_book_plan" => {
+                let plan = self
+                    .api
+                    .resource_book_plan(
+                        arg_str(args, "resource_id")?,
+                        arg_str(args, "event_id")?,
+                        arg_i64(args, "from_unix")?,
+                        arg_i64(args, "to_unix")?,
+                        opt_i64(args, "attendees").unwrap_or(0).max(0) as u32,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&plan.summary())),
+                    ("conflict_count", Json::Num(plan.conflicts.len() as f64)),
+                    ("capacity_ok", Json::Bool(plan.capacity_ok)),
+                    ("request_text", Json::s(&plan.request_text)),
+                    ("note", Json::s(plan.execution_label)),
+                ]))
+            }
+            "resource_book_apply" => {
+                let id = self
+                    .api
+                    .resource_book_apply(
+                        arg_str(args, "resource_id")?,
+                        arg_str(args, "event_id")?,
+                        arg_i64(args, "from_unix")?,
+                        arg_i64(args, "to_unix")?,
+                        opt_bool(args, "force", false),
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("booking_id", Json::s(&id)),
+                        ("note", Json::s("booked locally; no request sent")),
+                    ]),
+                    "cancel the booking to undo",
+                )
+            }
+            "sharing_assess" => {
+                let invitees = self
+                    .api
+                    .sharing_assess(opt_str(args, "calendar_id").unwrap_or_default(), now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("count", Json::Num(invitees.len() as f64)),
+                    (
+                        "invitees",
+                        Json::Arr(
+                            invitees
+                                .iter()
+                                .map(|i| {
+                                    Json::obj(vec![
+                                        ("calendar_id", Json::s(&i.calendar_id)),
+                                        ("address", Json::s(&i.address)),
+                                        ("role", Json::s(i.role.name())),
+                                        ("status", Json::s(i.status.as_str())),
+                                        ("act_on_behalf", Json::Bool(i.act_on_behalf)),
+                                        (
+                                            "preview",
+                                            Json::s(
+                                                &crabby_calendar::permission_preview(i.role)
+                                                    .summary(),
+                                            ),
+                                        ),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("note", Json::s("assess only; local model, no server sync")),
+                ]))
+            }
+            "sharing_plan" => {
+                let plan = self
+                    .api
+                    .sharing_plan(
+                        arg_str(args, "calendar_id")?,
+                        arg_str(args, "address")?,
+                        opt_str(args, "role").unwrap_or_default(),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&plan.summary())),
+                    ("action", Json::s(plan.action)),
+                    ("preview", Json::s(&plan.preview.summary())),
+                    ("note", Json::s(plan.execution_label)),
+                ]))
+            }
+            "sharing_apply" => {
+                let out = self
+                    .api
+                    .sharing_apply(
+                        arg_str(args, "calendar_id")?,
+                        arg_str(args, "address")?,
+                        opt_str(args, "role").unwrap_or_default(),
+                        opt_bool(args, "act_on_behalf", false),
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("result", Json::s(&out)),
+                        (
+                            "note",
+                            Json::s("local record only; no invite sent, no server ACL changed"),
+                        ),
+                    ]),
+                    "revoke or re-grant to undo",
+                )
+            }
+            "year_heatmap_assess" => {
+                let heat = self
+                    .api
+                    .year_heatmap_assess(
+                        opt_i64(args, "year").unwrap_or(0) as i32,
+                        opt_str(args, "category").unwrap_or_default(),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&heat.summary())),
+                    ("year", Json::Num(heat.year as f64)),
+                    ("total_events", Json::Num(heat.total_events as f64)),
+                    ("active_days", Json::Num(heat.active_days as f64)),
+                    ("longest_streak", Json::Num(heat.longest_streak as f64)),
+                    ("current_streak", Json::Num(heat.current_streak as f64)),
+                    (
+                        "busiest",
+                        heat.busiest
+                            .map(|(d, n)| {
+                                Json::obj(vec![
+                                    ("date", Json::s(&d.iso())),
+                                    ("count", Json::Num(n as f64)),
+                                ])
+                            })
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "note",
+                        Json::s("assess only; counts honour the category filter"),
                     ),
                 ]))
             }

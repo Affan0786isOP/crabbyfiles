@@ -419,3 +419,33 @@ backup x9 / store x8 verbs, no mail/calendar verbs
 missing and no extras; the pin assert sits after set
 equality and is not reached until those lanes wire
 their verbs).
+
+## Update: contacts/import/smart/diagnostics + resources/sharing/year (2026-12-19)
+
+Seventeen facade verbs joined the bus (Mail/Calendar
+Leap-32): `mail.contact_group_list`,
+`mail.contact_merge_plan`, `mail.mailbox_import_plan`,
+`mail.mailbox_export_plan`, `mail.smart_folder_list`,
+`mail.smart_folder_assess`, `mail.account_diagnostics`
+(reads, audited, sensitive; assess/plan only, diagnostics
+redacted, export is a manifest and no agent verb writes
+files), `mail.contact_merge_apply`,
+`mail.mailbox_import_apply` (control, sensitive, always
+confirm via the destructive bus class; merge never
+auto-merges, import dedupes by Message-ID), and
+`calendar.resource_list`, `calendar.resource_assess`,
+`calendar.resource_book_plan`, `calendar.sharing_assess`,
+`calendar.sharing_plan`, `calendar.year_heatmap_assess`
+(reads, audited, sensitive; assess/plan only, booking
+requests and sharing invites are local plans/records,
+nothing sent, no server ACL), `calendar.resource_book_apply`,
+`calendar.sharing_apply` (control, sensitive, always
+confirm via the destructive bus class).
+P1 registry catalog pin 367 -> 384 (measured from the
+actual registry set in the `p1_registry` set-equality
+failure output: actual 384, expected 401; +9 Mail,
++8 Calendar; the 17 missing are other lanes' unwired
+backup x9 / store x8 verbs, no mail/calendar verbs
+missing and no extras; the pin assert sits after set
+equality and is not reached until those lanes wire
+their verbs).

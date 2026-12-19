@@ -412,3 +412,43 @@ owed (TESTING_BACKLOG Calendar section).
   `agenda_assess`, `agenda_export_plan`, `birthday_plan`
   (sensitive reads, assess/plan only; `birthday_plan` runs
   on a cloned store and creates nothing).
+
+## Leap-32: resources, sharing completion, year heatmap
+
+- **Rooms & resources** (`src/leap32.rs`, persisted in
+  store meta JSON, re-validated on load): directory with
+  kind/capacity/location/features/booking address,
+  bookings attached to events, overlap conflict detection
+  (adjacent bookings are fine; force only after the
+  confirming surface shows conflicts), per-resource
+  availability timeline with free slots, and a
+  booking-request plan with request text. iTIP-free local
+  model: nothing is sent automatically and no resource
+  server is claimed.
+- **Sharing completion** (`SharingBook` over the Leap-25
+  `ShareList`, persisted in meta): invitees with
+  owner/editor/viewer/free-busy-only role and
+  invited/accepted/declined/revoked/expired status,
+  delegation (act-on-behalf requires editor+ and accepted
+  status), permission decision preview per role
+  (free-busy sees busy spans only; titles render as
+  "Busy"), grant/revoke plans, and confirmed apply that
+  keeps the invitee book and share list in sync. Local
+  records only: no server ACL, no invite sent, exported
+  copies cannot be recalled (stated in the revoke plan).
+- **Year view + heatmap**: 12 mini months with density
+  cells and today ring, click-through to month view;
+  `year_heatmap` counts occurrences on local wall-clock
+  start dates (multi-day capped at 31 days, cancelled
+  excluded), intensity bands, busiest day, active days,
+  longest/current streaks, category filter honoured.
+- **Birthdays**: real records now come from the mail
+  address book (BDAY/ANNIVERSARY) bridged by the host via
+  `contact_dates_from_records`; the Leap-31 GUI demo
+  records are labelled "(demo)".
+- **Agent facade (Leap-32)**: `resource_list`,
+  `resource_assess`, `resource_book_plan`,
+  `sharing_assess`, `sharing_plan`, `year_heatmap_assess`
+  (sensitive reads, assess/plan only) and
+  `resource_book_apply`, `sharing_apply` (sensitive,
+  always-confirm).

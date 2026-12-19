@@ -105,11 +105,18 @@ pub use leap30::{
 };
 pub mod leap31;
 pub use leap31::{
-    agenda_to_html, agenda_to_text, assess_travel, build_agenda, classify_event_location, contrast_ratio,
-    generate_contact_date_events, html_escape, label_text_for, plan_out_of_office, Agenda,
-    AgendaDay, AgendaItem, BirthdayPlan, CalendarSet, CalendarWorkingHours, Category,
+    agenda_to_html, agenda_to_text, assess_travel, build_agenda, classify_event_location,
+    contrast_ratio, generate_contact_date_events, html_escape, label_text_for, plan_out_of_office,
+    Agenda, AgendaDay, AgendaItem, BirthdayPlan, CalendarSet, CalendarWorkingHours, Category,
     CategoryBook, ContactDate, ContactDateKind, EventLocationKind, OooPlan, TravelAssessment,
     TravelBuffer, TravelConflict, WorkingHoursBook, COLORBLIND_PALETTE, STANDARD_PALETTE,
+};
+pub mod leap32;
+pub use leap32::{
+    contact_dates_from_records, permission_preview, visible_title, year_heatmap, BookingPlan,
+    BookingStatus, CalendarInvitee, HeatDay, InviteStatus, PermissionPreview, Resource,
+    ResourceBook, ResourceBooking, ResourceConflict, ResourceKind, SharingBook, SharingPlan,
+    YearHeatmap, MAX_BOOKINGS, MAX_INVITEES, MAX_RESOURCES,
 };
 pub mod jscalendar;
 pub use journal::{
@@ -246,7 +253,7 @@ pub use graph::{
     GraphWriteQueue, HttpsGraphTransport, GRAPH_BASE, GRAPH_CALENDAR_SCOPE,
     MAX_GRAPH_PENDING_WRITES,
 };
-pub use i18n::{leap30_str, leap31_str, LocaleNames};
+pub use i18n::{leap30_str, leap31_str, leap32_str, LocaleNames};
 pub use ics::{
     merge_import, parse_ics, parse_vtimezone, write_ics, write_invitation_ics, write_vtimezone,
     IcsError, IcsImport, MergeReport, MAX_ICS_BYTES, MAX_ICS_EVENTS,

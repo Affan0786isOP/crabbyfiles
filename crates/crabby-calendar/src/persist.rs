@@ -218,6 +218,10 @@ pub struct StoreMeta {
     pub categories_json: String,
     /// Leap-31 per-calendar working hours as JSON; empty = none.
     pub working_hours_json: String,
+    /// Leap-32 resource directory + bookings as JSON; empty = demo directory.
+    pub resources_json: String,
+    /// Leap-32 sharing invitees/delegation as JSON; empty = none.
+    pub sharing_json: String,
 }
 
 impl Default for StoreMeta {
@@ -237,6 +241,8 @@ impl Default for StoreMeta {
             templates_json: String::new(),
             categories_json: String::new(),
             working_hours_json: String::new(),
+            resources_json: String::new(),
+            sharing_json: String::new(),
         }
     }
 }
@@ -347,6 +353,15 @@ pub fn serialize_store_with_meta(store: &CalendarStore, meta: &StoreMeta) -> Str
             "meta-working-hours\t{}\n",
             escape(&meta.working_hours_json)
         ));
+    }
+    if !meta.resources_json.is_empty() {
+        out.push_str(&format!(
+            "meta-resources\t{}\n",
+            escape(&meta.resources_json)
+        ));
+    }
+    if !meta.sharing_json.is_empty() {
+        out.push_str(&format!("meta-sharing\t{}\n", escape(&meta.sharing_json)));
     }
     if !meta.reminder_state.is_empty() {
         out.push_str(&format!(
@@ -740,6 +755,16 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                 let text = unescape(fields[1]).map_err(&at)?;
                 let (book, _) = crate::leap31::WorkingHoursBook::deserialize(&text);
                 meta.working_hours_json = book.serialize();
+            }
+            "meta-resources" if fields.len() == 2 => {
+                let text = unescape(fields[1]).map_err(&at)?;
+                let (book, _) = crate::leap32::ResourceBook::deserialize(&text);
+                meta.resources_json = book.export_json();
+            }
+            "meta-sharing" if fields.len() == 2 => {
+                let text = unescape(fields[1]).map_err(&at)?;
+                let (book, _) = crate::leap32::SharingBook::deserialize(&text);
+                meta.sharing_json = book.export_json();
             }
             "meta-reminders" if fields.len() == 2 => {
                 meta.reminder_state = unescape(fields[1]).map_err(&at)?;
@@ -1805,6 +1830,8 @@ mod tests {
             templates_json: String::new(),
             categories_json: crate::leap31::CategoryBook::builtins().serialize(),
             working_hours_json: String::new(),
+            resources_json: String::new(),
+            sharing_json: String::new(),
         };
         let (back, back_meta) =
             deserialize_store_with_meta(&serialize_store_with_meta(&store, &meta)).unwrap();

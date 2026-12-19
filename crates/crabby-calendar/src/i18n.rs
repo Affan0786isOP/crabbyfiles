@@ -2605,3 +2605,79 @@ mod leap31_i18n_tests {
         assert_eq!(leap31_str("en", "missing_key"), "missing_key");
     }
 }
+
+/// Leap-32 strings (resources, sharing, year heatmap).
+/// Same contract as `leap31_str`.
+pub fn leap32_str(tag: &str, key: &'static str) -> &'static str {
+    let row: (&str, &str, &str, &str) = match key {
+        "resources" => ("Resources", "Recursos", "Ressources", "Ressourcen"),
+        "resources_title" => ("Rooms and resources", "Salas y recursos", "Salles et ressources", "Räume und Ressourcen"),
+        "resources_hint" => (
+            "Local resource directory with bookings, conflict checks and availability. Booking requests are plans; nothing is sent automatically.",
+            "Directorio local de recursos con reservas, conflictos y disponibilidad. Las solicitudes son planes; nada se envía automáticamente.",
+            "Annuaire local de ressources avec réservations, conflits et disponibilité. Les demandes sont des plans ; rien n'est envoyé automatiquement.",
+            "Lokales Ressourcenverzeichnis mit Buchungen, Konfliktprüfung und Verfügbarkeit. Buchungsanfragen sind Pläne; nichts wird automatisch gesendet.",
+        ),
+        "resource_book" => ("Book resource", "Reservar recurso", "Réserver", "Ressource buchen"),
+        "resource_availability" => ("Availability", "Disponibilidad", "Disponibilité", "Verfügbarkeit"),
+        "sharing32" => ("Sharing", "Compartir", "Partage", "Freigabe"),
+        "sharing32_title" => ("Shared calendar permissions", "Permisos de calendario compartido", "Permissions du calendrier partagé", "Freigabe-Berechtigungen"),
+        "sharing32_hint" => (
+            "Owner, editor, viewer and free-busy-only roles with a decision preview. Free-busy hides titles. Local records only; no server sync and no invite is sent automatically.",
+            "Roles de propietario, editor, lector y solo libre/ocupado con vista previa. Libre/ocupado oculta títulos. Solo registros locales; sin sincronización ni invitaciones automáticas.",
+            "Rôles propriétaire, éditeur, lecteur et libre/occupé avec aperçu de décision. Libre/occupé masque les titres. Enregistrements locaux seulement ; aucune synchronisation ni invitation automatique.",
+            "Rollen Besitzer, Editor, Betrachter und Nur-Frei/Belegt mit Entscheidungsvorschau. Frei/Belegt verbirgt Titel. Nur lokale Einträge; keine Server-Sync, keine automatischen Einladungen.",
+        ),
+        "sharing_grant" => ("Grant role", "Conceder rol", "Accorder le rôle", "Rolle vergeben"),
+        "sharing_revoke" => ("Revoke", "Revocar", "Révoquer", "Widerrufen"),
+        "year32" => ("Year", "Año", "Année", "Jahr"),
+        "year32_title" => ("Year view and activity", "Vista anual y actividad", "Vue annuelle et activité", "Jahresansicht und Aktivität"),
+        "year32_hint" => (
+            "Twelve mini months with event density, today marker and an activity heatmap. Busiest day and streaks honour the category filter.",
+            "Doce mini meses con densidad de eventos, marcador de hoy y mapa de actividad. El día más ocupado y las rachas respetan el filtro de categoría.",
+            "Douze mini-mois avec densité d'événements, marqueur du jour et carte d'activité. Jour le plus chargé et séries respectent le filtre de catégorie.",
+            "Zwölf Mini-Monate mit Ereignisdichte, Heute-Markierung und Aktivitäts-Heatmap. Aktivster Tag und Serien beachten den Kategoriefilter.",
+        ),
+        "year_open_month" => ("Open month", "Abrir mes", "Ouvrir le mois", "Monat öffnen"),
+        "close" => ("Close", "Cerrar", "Fermer", "Schließen"),
+        _ => return key,
+    };
+    match tag {
+        "es" => row.1,
+        "fr" => row.2,
+        "de" => row.3,
+        _ => row.0,
+    }
+}
+
+#[cfg(test)]
+mod leap32_i18n_tests {
+    use super::leap32_str;
+
+    #[test]
+    fn leap32_strings_exist_in_every_locale() {
+        for key in [
+            "resources",
+            "resources_title",
+            "resources_hint",
+            "resource_book",
+            "resource_availability",
+            "sharing32",
+            "sharing32_title",
+            "sharing32_hint",
+            "sharing_grant",
+            "sharing_revoke",
+            "year32",
+            "year32_title",
+            "year32_hint",
+            "year_open_month",
+            "close",
+        ] {
+            for tag in ["en", "es", "fr", "de"] {
+                let s = leap32_str(tag, key);
+                assert!(!s.is_empty() && s != key, "{tag} {key}");
+            }
+        }
+        assert_eq!(leap32_str("en", "missing_key"), "missing_key");
+    }
+}
