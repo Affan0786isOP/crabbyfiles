@@ -969,8 +969,16 @@ fn geo_arg(row: &Json, key: &str) -> crabby_wm::model::Geo {
 
 /// Leap-11 migration plan as JSON: keys/pages/kinds/reasons and
 /// counts only, never old/new values (the bundle text itself is
-/// the export verb's job, behind its sensitive grant).
-fn migration_plan_json(plan: &crabby_shell::settings_migration::MigrationPlan) -> Json {
+/// the export verb's job, behind its sensitive grant). Also
+/// names the follow-through a confirmed apply would run —
+/// applet resync/clear modules and core system-batch steps,
+/// module/step ids only, like `settings.plan_import` — or
+/// `resync_enabled: false` when the host disabled it and an
+/// apply would store only.
+fn migration_plan_json(
+    plan: &crabby_shell::settings_migration::MigrationPlan,
+    follow: &crabby_shell::agent::SettingsImportFollowThroughPlan,
+) -> Json {
     use crabby_shell::settings_migration::ActionKind;
     Json::obj(vec![
         ("summary", Json::s(plan.summary())),
@@ -1055,9 +1063,44 @@ fn migration_plan_json(plan: &crabby_shell::settings_migration::MigrationPlan) -
                     .collect(),
             ),
         ),
+        ("resync_enabled", Json::Bool(follow.resync_enabled)),
+        (
+            "applet_resync_modules",
+            Json::Arr(follow.applet_resync_modules.iter().map(Json::s).collect()),
+        ),
+        (
+            "applet_clear_modules",
+            Json::Arr(follow.applet_clear_modules.iter().map(Json::s).collect()),
+        ),
+        (
+            "system_batch_plan",
+            Json::Arr(
+                follow
+                    .system_batch_plan
+                    .iter()
+                    .map(|step| {
+                        Json::obj(vec![
+                            ("id", Json::s(step.id)),
+                            ("gated", Json::Bool(step.gated)),
+                            (
+                                "unplannable",
+                                step.unplannable
+                                    .as_deref()
+                                    .map(Json::s)
+                                    .unwrap_or(Json::Null),
+                            ),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
         (
             "note",
-            Json::s("dry-run plan; nothing changed, values not returned"),
+            Json::s(if follow.resync_enabled {
+                "dry-run plan; nothing changed, values not returned; a confirmed                  apply persists the document first, then runs the named applet                  resync/clear and system-batch steps"
+            } else {
+                "dry-run plan; nothing changed, values not returned; resync is                  disabled by the host, so a confirmed apply would store only                  and values would apply on restart"
+            }),
         ),
     ])
 }
@@ -1269,22 +1312,19 @@ impl ShellApp {
         }
     }
 
-    /// Persist a bundle mutation in live mode: only the side
-    /// that changed (config for import/rollback, profiles for
-    /// profile migration), atomically. In-process mode keeps
-    /// the mutation in memory, as its descriptor says.
-    fn persist_bundle(&self, config: bool) -> Result<(), BusError> {
+    /// Persist a bundle mutation in live mode (profiles for
+    /// profile migration), atomically. Settings import and
+    /// rollback persist through the facade's persisting entry
+    /// points instead, so the document is saved before any
+    /// applet/host resync runs. In-process mode keeps the
+    /// mutation in memory, as its descriptor says.
+    fn persist_bundle_profiles(&self) -> Result<(), BusError> {
         if !matches!(self.bundle_mode, BundleMode::Live) {
             return Ok(());
         }
-        if config {
-            crabby_shell::settings::write_config_document(&self.api.settings_config)
-                .map_err(|e| err(format!("save settings: {e}")))?;
-        } else {
-            let path = crabby_shell::settings_profiles::profiles_path(&crabby_shell::data_dir());
-            write_text_atomic(&path, &self.api.settings_profiles.serialize())
-                .map_err(|e| err(format!("save settings profiles: {e}")))?;
-        }
+        let path = crabby_shell::settings_profiles::profiles_path(&crabby_shell::data_dir());
+        write_text_atomic(&path, &self.api.settings_profiles.serialize())
+            .map_err(|e| err(format!("save settings profiles: {e}")))?;
         Ok(())
     }
 
@@ -2633,7 +2673,8 @@ impl SemanticApp for ShellApp {
                         opt_bool(args, "allow_deletions", false),
                     )
                     .map_err(err)?;
-                read(migration_plan_json(&plan))
+                let follow = self.api.plan_settings_import_follow_through(&plan);
+                read(migration_plan_json(&plan, &follow))
             }
             "plan_profile_migration" => {
                 self.refresh_bundle_live()?;
@@ -2648,17 +2689,29 @@ impl SemanticApp for ShellApp {
             }
             "apply_settings_import" => {
                 self.refresh_bundle_live()?;
+                // Persist inside the facade call, BEFORE any
+                // applet/host resync: persisting afterwards
+                // left a failed save applied-but-unstored with
+                // no undo token issued.
+                let live = matches!(self.bundle_mode, BundleMode::Live);
                 let summary = self
                     .api
-                    .apply_settings_import(
+                    .apply_settings_import_persisting(
                         arg_str(args, "text")?,
                         opt_str(args, "policy").unwrap_or("prefer-incoming"),
                         opt_bool(args, "allow_deletions", false),
                         confirmed,
                         now,
+                        &mut |config| {
+                            if live {
+                                crabby_shell::settings::write_config_document(config)
+                                    .map_err(|e| format!("save settings: {e}"))
+                            } else {
+                                Ok(())
+                            }
+                        },
                     )
                     .map_err(err)?;
-                self.persist_bundle(true)?;
                 undoable(
                     Json::obj(vec![("summary", Json::s(summary))]),
                     "Roll back the settings import".into(),
@@ -2667,11 +2720,21 @@ impl SemanticApp for ShellApp {
             }
             "rollback_settings_import" => {
                 self.refresh_bundle_live()?;
+                // Persist-first, as apply: a failed save keeps
+                // the snapshot for retry instead of stranding
+                // restored-but-unstored values.
+                let live = matches!(self.bundle_mode, BundleMode::Live);
                 let summary = self
                     .api
-                    .rollback_settings_import(confirmed, now)
+                    .rollback_settings_import_persisting(confirmed, now, &mut |config| {
+                        if live {
+                            crabby_shell::settings::write_config_document(config)
+                                .map_err(|e| format!("save settings: {e}"))
+                        } else {
+                            Ok(())
+                        }
+                    })
                     .map_err(err)?;
-                self.persist_bundle(true)?;
                 mutated(
                     Json::obj(vec![("summary", Json::s(summary))]),
                     "import again to redo",
@@ -2688,7 +2751,7 @@ impl SemanticApp for ShellApp {
                         now,
                     )
                     .map_err(err)?;
-                self.persist_bundle(false)?;
+                self.persist_bundle_profiles()?;
                 mutated(
                     Json::obj(vec![("summary", Json::s(summary))]),
                     "delete imported profiles to undo",
@@ -2745,8 +2808,18 @@ impl SemanticApp for ShellApp {
             }
             Some("rollback_settings_import") => {
                 self.refresh_bundle_live()?;
-                let summary = self.api.rollback_settings_import(true, now).map_err(err)?;
-                self.persist_bundle(true)?;
+                let live = matches!(self.bundle_mode, BundleMode::Live);
+                let summary = self
+                    .api
+                    .rollback_settings_import_persisting(true, now, &mut |config| {
+                        if live {
+                            crabby_shell::settings::write_config_document(config)
+                                .map_err(|e| format!("save settings: {e}"))
+                        } else {
+                            Ok(())
+                        }
+                    })
+                    .map_err(err)?;
                 Ok(Json::obj(vec![("summary", Json::s(summary))]))
             }
             Some("set_workspace_layout_hotkey") => {
@@ -8880,6 +8953,52 @@ mod tests {
             let err = app.call(action, &args, false, 1).err().unwrap();
             assert_eq!(err.code(), "permission_denied", "{action}: {err}");
         }
+    }
+
+    #[test]
+    fn migration_plan_json_names_follow_through() {
+        // Regression: shell.plan_settings_import named only
+        // document actions, never the applet resync/clear
+        // modules or system-batch steps a confirmed apply
+        // would run. The JSON must name them (ids only), and
+        // say resync_enabled:false for a stored-only host.
+        let plan = crabby_shell::settings_migration::MigrationPlan {
+            actions: Vec::new(),
+            conflicts: Vec::new(),
+            refused: Vec::new(),
+            warnings: Vec::new(),
+            unchanged: 0,
+            per_page: Default::default(),
+            blocked: false,
+            requires_confirmation: true,
+        };
+        let follow = crabby_shell::agent::SettingsImportFollowThroughPlan {
+            resync_enabled: true,
+            applet_resync_modules: vec!["fonts".into()],
+            applet_clear_modules: vec!["advanced".into()],
+            system_batch_plan: vec![crabby_shell::settings_bundle::ImportSystemStep {
+                id: "host.gaming",
+                gated: true,
+                unplannable: None,
+            }],
+        };
+        let text = migration_plan_json(&plan, &follow).to_string_compact();
+        assert!(text.contains("\"resync_enabled\":true"), "{text}");
+        assert!(
+            text.contains("\"applet_resync_modules\":[\"fonts\"]"),
+            "{text}"
+        );
+        assert!(
+            text.contains("\"applet_clear_modules\":[\"advanced\"]"),
+            "{text}"
+        );
+        assert!(text.contains("\"id\":\"host.gaming\""), "{text}");
+        assert!(text.contains("\"gated\":true"), "{text}");
+
+        let follow = crabby_shell::agent::SettingsImportFollowThroughPlan::default();
+        let text = migration_plan_json(&plan, &follow).to_string_compact();
+        assert!(text.contains("\"resync_enabled\":false"), "{text}");
+        assert!(text.contains("store only"), "{text}");
     }
 
     #[test]

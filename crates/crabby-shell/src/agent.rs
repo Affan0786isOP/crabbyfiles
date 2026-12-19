@@ -221,6 +221,24 @@ struct ImportFollowThrough {
     batch: Option<crate::settings_apply_engine::BatchReport>,
 }
 
+/// Dry-run naming of the apply follow-through a confirmed
+/// `apply_settings_import` would run for a plan, mirroring
+/// what `settings.plan_import` already names: applet modules
+/// whose backends would resync (set keys), applet modules
+/// whose deleted keys would clear, and the core system-batch
+/// steps (with gated/unplannable flags). Module and step ids
+/// only — never values. Empty step lists with
+/// `resync_enabled: false` mean the host disabled the
+/// follow-through and an apply would store only; a blocked
+/// plan names nothing, because apply refuses it outright.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SettingsImportFollowThroughPlan {
+    pub resync_enabled: bool,
+    pub applet_resync_modules: Vec<String>,
+    pub applet_clear_modules: Vec<String>,
+    pub system_batch_plan: Vec<crate::settings_bundle::ImportSystemStep>,
+}
+
 pub struct AgentApi {
     pub notifications: NotificationCenter,
     pub clipboard: ClipboardHistory,
@@ -484,7 +502,7 @@ impl AgentApi {
         ));
         v.last_mut().unwrap().name = "export_settings_bundle";
         v.push(read(
-            "Dry-run plan for importing a settings bundle (no changes); refuses while Privacy > Agent access is off or agent.access policy is disabled",
+            "Dry-run plan for importing a settings bundle (no changes), naming the applet resync/clear modules and core system-batch steps a confirmed apply would run (or that resync is disabled by the host and an apply would store only); refuses while Privacy > Agent access is off or agent.access policy is disabled",
         ));
         v.last_mut().unwrap().name = "plan_settings_import";
         v.push(read(
@@ -1429,6 +1447,84 @@ impl AgentApi {
         ))
     }
 
+    /// Name the follow-through a confirmed apply of `plan`
+    /// (from [`Self::plan_settings_import`] against the current
+    /// document) would run, without mutating anything: applet
+    /// resync modules for set keys, applet clear modules for
+    /// deletions, and core system-batch steps, computed with
+    /// the same planners the apply itself uses so the preview
+    /// cannot drift from the run. A blocked plan (apply
+    /// refuses) and a host-disabled resync (apply stores only)
+    /// name no steps; `resync_enabled` distinguishes the two
+    /// from a plan that genuinely needs no follow-through.
+    /// Planning the system batch reads the live settings
+    /// snapshot (like `settings.plan_import`); it executes
+    /// nothing and writes nothing.
+    pub fn plan_settings_import_follow_through(
+        &self,
+        plan: &crate::settings_migration::MigrationPlan,
+    ) -> SettingsImportFollowThroughPlan {
+        let mut out = SettingsImportFollowThroughPlan {
+            resync_enabled: self.settings_import_resync,
+            ..SettingsImportFollowThroughPlan::default()
+        };
+        if !self.settings_import_resync || plan.blocked {
+            return out;
+        }
+        use crate::settings_migration::ActionKind;
+        let set_keys: Vec<String> = plan
+            .actions
+            .iter()
+            .filter(|a| a.kind == ActionKind::Set)
+            .map(|a| a.key.clone())
+            .collect();
+        let deleted_keys: Vec<String> = plan
+            .actions
+            .iter()
+            .filter(|a| a.kind == ActionKind::Delete)
+            .map(|a| a.key.clone())
+            .collect();
+        if set_keys.is_empty() && deleted_keys.is_empty() {
+            return out;
+        }
+        // The merged document the apply would store; a plan
+        // that no longer applies cleanly (stale against the
+        // current document) names nothing rather than steps
+        // computed from a document nobody will store.
+        let Ok((merged, _)) =
+            crate::settings_migration::apply_plan(&self.settings_config, plan, 0, "plan")
+        else {
+            return out;
+        };
+        out.applet_resync_modules =
+            crate::settings_bundle::import_applet_resync_plan(&merged, &set_keys)
+                .into_iter()
+                .map(|p| p.module)
+                .collect();
+        out.applet_clear_modules = Self::deleted_applet_modules(&deleted_keys)
+            .into_keys()
+            .collect();
+        let changed: Vec<String> = set_keys
+            .iter()
+            .chain(deleted_keys.iter())
+            .cloned()
+            .collect();
+        let batch_needed = changed.iter().any(|key| {
+            crate::settings_apply_engine::row_id_for_config_key(key).is_some()
+                || crate::settings_apply_engine::host_module_for_config_key(key).is_some()
+        });
+        if batch_needed {
+            let snap = crate::settings::snapshot();
+            out.system_batch_plan = crate::settings_bundle::import_system_batch_plan(
+                &snap,
+                &self.settings_config,
+                &merged,
+                &changed,
+            );
+        }
+        out
+    }
+
     /// Apply a bundle import. Control + confirmation; the
     /// rollback snapshot is kept for `rollback_settings_import`.
     /// After the merged document is stored, the same apply
@@ -1443,11 +1539,12 @@ impl AgentApi {
     /// import; the returned summary names it stored but not
     /// applied instead of claiming plain success, and the
     /// audit entry is marked not-ok. Audit records counts
-    /// only, never values. The host still owns persisting
-    /// `settings_config`; if that persist fails after the
-    /// follow-through ran, backends/host hold the imported
-    /// values while the saved document does not — the kept
-    /// rollback snapshot is the recovery path.
+    /// only, never values. This entry point does not persist:
+    /// hosts with a settings file must use
+    /// [`Self::apply_settings_import_persisting`] so the
+    /// document is saved BEFORE any backend/host follow-through
+    /// runs. Persisting afterwards would leave a failed save
+    /// with applied-but-unstored values and no undo handle.
     pub fn apply_settings_import(
         &mut self,
         text: &str,
@@ -1455,6 +1552,36 @@ impl AgentApi {
         allow_deletions: bool,
         confirmed: bool,
         now: i64,
+    ) -> Result<String, String> {
+        self.apply_settings_import_persisting(
+            text,
+            policy,
+            allow_deletions,
+            confirmed,
+            now,
+            &mut |_| Ok(()),
+        )
+    }
+
+    /// [`Self::apply_settings_import`] with host persistence
+    /// ordered before the follow-through, mirroring the CLI
+    /// import and agent `settings.import` (write the merged
+    /// document, then resync). `persist` receives the merged
+    /// document; if it fails, nothing is stored in memory, no
+    /// rollback snapshot is installed, and no applet/host
+    /// follow-through runs — the error says so and the audit
+    /// entry is not-ok. Only after `persist` succeeds is the
+    /// document stored, the snapshot kept, and the resync /
+    /// system batch run (whose own refusals are then honestly
+    /// stored-but-not-applied, recoverable by rollback).
+    pub fn apply_settings_import_persisting(
+        &mut self,
+        text: &str,
+        policy: &str,
+        allow_deletions: bool,
+        confirmed: bool,
+        now: i64,
+        persist: &mut dyn FnMut(&foundation::Config) -> Result<(), String>,
     ) -> Result<String, String> {
         let roots = self
             .policy_roots
@@ -1473,6 +1600,7 @@ impl AgentApi {
             &runner,
             None,
             crate::settings_personalization::OsKind::current(),
+            persist,
         )?;
         Self::journal_import_batch(batch.as_ref(), now);
         Ok(summary)
@@ -1497,6 +1625,7 @@ impl AgentApi {
         runner: &dyn crate::settings_backends::CommandRunner,
         snap: Option<&crate::settings::Snapshot>,
         os: crate::settings_personalization::OsKind,
+        persist: &mut dyn FnMut(&foundation::Config) -> Result<(), String>,
     ) -> Result<(String, Option<crate::settings_apply_engine::BatchReport>), String> {
         self.gate("apply_settings_import", confirmed, now)?;
         if let Err(e) = self.bundle_gate() {
@@ -1538,6 +1667,24 @@ impl AgentApi {
                     .filter(|a| a.kind == ActionKind::Delete)
                     .map(|a| a.key.clone())
                     .collect();
+                // Persist BEFORE storing/resyncing: a failed
+                // save must leave document, backends and host
+                // exactly as they were, never applied-but-
+                // unstored. Audit detail stays generic (the
+                // host error may carry a path); the returned
+                // error carries it for the caller.
+                if let Err(e) = persist(&config) {
+                    self.log(
+                        now,
+                        "apply_settings_import",
+                        "persist failed; no state changed, no follow-through ran".into(),
+                        false,
+                        "no state changed",
+                    );
+                    return Err(format!(
+                        "settings import not persisted: {e}; no state changed                          and no applet/host follow-through ran"
+                    ));
+                }
                 self.settings_config = config;
                 self.settings_rollback = Some(snapshot);
                 let follow = self.import_follow_through(
@@ -1577,11 +1724,30 @@ impl AgentApi {
     /// restored values resync, keys the import added are
     /// cleared from their backends, and non-applied steps
     /// are reported stored but not applied, never as a
-    /// plain successful rollback.
+    /// plain successful rollback. Does not persist; hosts
+    /// with a settings file must use
+    /// [`Self::rollback_settings_import_persisting`].
     pub fn rollback_settings_import(
         &mut self,
         confirmed: bool,
         now: i64,
+    ) -> Result<String, String> {
+        self.rollback_settings_import_persisting(confirmed, now, &mut |_| Ok(()))
+    }
+
+    /// [`Self::rollback_settings_import`] with host
+    /// persistence ordered before the follow-through, as in
+    /// [`Self::apply_settings_import_persisting`]: `persist`
+    /// receives the restored document first. If it fails, the
+    /// rollback snapshot is kept for retry, the document stays
+    /// imported, and no backend/host resync runs — never
+    /// restored-but-unstored values with the snapshot consumed.
+    /// Hosts with a settings file must use this entry point.
+    pub fn rollback_settings_import_persisting(
+        &mut self,
+        confirmed: bool,
+        now: i64,
+        persist: &mut dyn FnMut(&foundation::Config) -> Result<(), String>,
     ) -> Result<String, String> {
         let roots = self
             .policy_roots
@@ -1597,6 +1763,7 @@ impl AgentApi {
             &runner,
             None,
             crate::settings_personalization::OsKind::current(),
+            persist,
         )?;
         Self::journal_import_batch(batch.as_ref(), now);
         Ok(summary)
@@ -1613,6 +1780,7 @@ impl AgentApi {
         runner: &dyn crate::settings_backends::CommandRunner,
         snap: Option<&crate::settings::Snapshot>,
         os: crate::settings_personalization::OsKind,
+        persist: &mut dyn FnMut(&foundation::Config) -> Result<(), String>,
     ) -> Result<(String, Option<crate::settings_apply_engine::BatchReport>), String> {
         self.gate("rollback_settings_import", confirmed, now)?;
         if let Err(e) = self.bundle_gate() {
@@ -1654,6 +1822,23 @@ impl AgentApi {
                     .filter(|(_, prior)| prior.is_none())
                     .map(|(key, _)| key.clone())
                     .collect();
+                // Persist the restored document BEFORE
+                // storing/resyncing; on failure keep the
+                // snapshot so the rollback can be retried and
+                // leave document/backends/host imported.
+                if let Err(e) = persist(&config) {
+                    self.settings_rollback = Some(snapshot);
+                    self.log(
+                        now,
+                        "rollback_settings_import",
+                        "persist failed; no state changed, no follow-through ran".into(),
+                        false,
+                        "retry rollback_settings_import",
+                    );
+                    return Err(format!(
+                        "settings rollback not persisted: {e}; no state changed,                          no applet/host follow-through ran, and the rollback                          snapshot is kept for retry"
+                    ));
+                }
                 self.settings_config = config;
                 let follow = self.import_follow_through(
                     roots,
@@ -1852,12 +2037,15 @@ impl AgentApi {
     /// fail-closed and is reported, never overwritten.
     /// Non-backend modules plan nothing here — host pages are
     /// the system batch's surface, the rest serve no backend.
-    fn clear_deleted_applets(
-        roots: &crate::settings_applet_backends::BackendRoots,
+    /// Deleted `ext.*` keys grouped by applet backend module
+    /// (native key names), the one grouping both the clear
+    /// follow-through and the dry-run plan naming use, so the
+    /// preview cannot name modules the run would not clear
+    /// (or miss ones it would). Sensitive keys and modules
+    /// without a backend plan nothing.
+    fn deleted_applet_modules(
         deleted_keys: &[String],
-        runner: &dyn crate::settings_backends::CommandRunner,
-        os: crate::settings_personalization::OsKind,
-    ) -> Vec<crate::settings_bundle::ImportResyncOutcome> {
+    ) -> std::collections::BTreeMap<String, Vec<String>> {
         let mut by_module: std::collections::BTreeMap<String, Vec<String>> =
             std::collections::BTreeMap::new();
         for key in deleted_keys {
@@ -1879,6 +2067,15 @@ impl AgentApi {
                 .push(native.to_string());
         }
         by_module
+    }
+
+    fn clear_deleted_applets(
+        roots: &crate::settings_applet_backends::BackendRoots,
+        deleted_keys: &[String],
+        runner: &dyn crate::settings_backends::CommandRunner,
+        os: crate::settings_personalization::OsKind,
+    ) -> Vec<crate::settings_bundle::ImportResyncOutcome> {
+        Self::deleted_applet_modules(deleted_keys)
             .into_iter()
             .map(|(module, keys)| {
                 match crate::settings_applet_backends::clear_module_keys(roots, &module, &keys) {
@@ -1935,7 +2132,13 @@ impl AgentApi {
     ) -> Result<String, String> {
         self.gate("apply_profile_migration", confirmed, now)?;
         if let Err(e) = self.bundle_gate() {
-            self.log(now, "apply_profile_migration", e.clone(), false, "no state changed");
+            self.log(
+                now,
+                "apply_profile_migration",
+                e.clone(),
+                false,
+                "no state changed",
+            );
             return Err(e);
         }
         let parsed = match crate::settings_migration::parse_bundle(text) {
@@ -2833,6 +3036,7 @@ mod tests {
                 &runner,
                 Some(&snap),
                 crate::settings_personalization::OsKind::Other,
+                &mut |_| Ok(()),
             )
             .unwrap();
         assert!(batch.is_none(), "{summary}");
@@ -2886,6 +3090,7 @@ mod tests {
                 &runner,
                 Some(&snap),
                 crate::settings_personalization::OsKind::Other,
+                &mut |_| Ok(()),
             )
             .unwrap();
         assert!(summary.contains("applet resync: advanced:"), "{summary}");
@@ -2912,6 +3117,7 @@ mod tests {
                 &runner,
                 Some(&snap),
                 crate::settings_personalization::OsKind::Other,
+                &mut |_| Ok(()),
             )
             .unwrap();
         assert!(summary.contains("system batch:"), "{summary}");
@@ -2949,6 +3155,7 @@ mod tests {
                 &runner,
                 Some(&snap),
                 os,
+                &mut |_| Ok(()),
             )
             .unwrap();
         assert!(summary.contains("applet resync: fonts:"), "{summary}");
@@ -2976,12 +3183,15 @@ mod tests {
             &runner,
             Some(&snap),
             os,
+            &mut |_| Ok(()),
         )
         .unwrap();
         let state = std::fs::read_to_string(roots.state_dir.join("fonts.txt")).unwrap();
         assert!(state.contains("fonts.show_hidden=true"), "{state}");
         let (summary, _) = api
-            .rollback_settings_import_with(true, 506, &roots, &runner, Some(&snap), os)
+            .rollback_settings_import_with(true, 506, &roots, &runner, Some(&snap), os, &mut |_| {
+                Ok(())
+            })
             .unwrap();
         assert!(summary.contains("applet resync: fonts:"), "{summary}");
         assert!(api
@@ -3017,6 +3227,216 @@ mod tests {
         );
         assert!(!roots.state_dir.join("fonts.txt").exists());
         assert!(!api.audit().last().unwrap().ok);
+        let _ = std::fs::remove_dir_all(roots.state_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn settings_import_persist_failure_applies_nothing() {
+        // Regression (persist ordering): the live host used to
+        // persist AFTER the facade resynced backends/host, so a
+        // persist failure left applied-but-unstored values and
+        // no undo token. Persist must run first; on failure
+        // nothing is stored in memory, no backend is touched,
+        // and no rollback snapshot is installed.
+        let mut api = control_api();
+        let roots = api.policy_roots.clone().unwrap();
+        let bundle = bundle_of(
+            &[(
+                "ext.fonts.fonts.show_hidden",
+                foundation::ConfigValue::String("on".into()),
+            )],
+            &[],
+        );
+        let err = api
+            .apply_settings_import_persisting(
+                &bundle,
+                "prefer-incoming",
+                false,
+                true,
+                508,
+                &mut |_| Err("disk full".to_string()),
+            )
+            .unwrap_err();
+        assert!(err.contains("not persisted"), "{err}");
+        assert!(err.contains("disk full"), "{err}");
+        assert!(api
+            .settings_config
+            .get("ext.fonts.fonts.show_hidden")
+            .is_none());
+        assert!(api.settings_rollback.is_none());
+        assert!(!roots.state_dir.join("fonts.txt").exists());
+        let audit = api.audit().last().unwrap();
+        assert_eq!(audit.action, "apply_settings_import");
+        assert!(!audit.ok, "{audit:?}");
+
+        // Success ordering: the persist callback sees the merged
+        // document before the backend state exists; the resync
+        // runs only after persist returns Ok.
+        let state_file = roots.state_dir.join("fonts.txt");
+        let mut backend_at_persist = Some(true);
+        let mut persisted_value = None;
+        api.apply_settings_import_persisting(
+            &bundle,
+            "prefer-incoming",
+            false,
+            true,
+            509,
+            &mut |config| {
+                backend_at_persist = Some(state_file.exists());
+                persisted_value = config.get("ext.fonts.fonts.show_hidden").cloned();
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(backend_at_persist, Some(false));
+        assert_eq!(
+            persisted_value,
+            Some(foundation::ConfigValue::String("on".into()))
+        );
+        let state = std::fs::read_to_string(&state_file).unwrap();
+        assert!(state.contains("fonts.show_hidden=true"), "{state}");
+        let _ = std::fs::remove_dir_all(roots.state_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn settings_rollback_persist_failure_keeps_snapshot_for_retry() {
+        // Regression: rollback consumed its snapshot and
+        // resynced backends before the host persisted, so a
+        // persist failure stranded restored-but-unstored values
+        // with no way to retry. Persist first; on failure the
+        // snapshot, document and backend all stay imported.
+        let mut api = control_api();
+        let roots = api.policy_roots.clone().unwrap();
+        let bundle = bundle_of(
+            &[(
+                "ext.fonts.fonts.show_hidden",
+                foundation::ConfigValue::String("on".into()),
+            )],
+            &[],
+        );
+        api.apply_settings_import(&bundle, "prefer-incoming", false, true, 510)
+            .unwrap();
+        let state_file = roots.state_dir.join("fonts.txt");
+        assert!(std::fs::read_to_string(&state_file)
+            .unwrap()
+            .contains("fonts.show_hidden=true"));
+
+        let err = api
+            .rollback_settings_import_persisting(true, 511, &mut |_| {
+                Err("read-only filesystem".to_string())
+            })
+            .unwrap_err();
+        assert!(err.contains("not persisted"), "{err}");
+        assert_eq!(
+            api.settings_config.get("ext.fonts.fonts.show_hidden"),
+            Some(&foundation::ConfigValue::String("on".into()))
+        );
+        assert!(api.settings_rollback.is_some(), "snapshot kept for retry");
+        assert!(std::fs::read_to_string(&state_file)
+            .unwrap()
+            .contains("fonts.show_hidden=true"));
+        assert!(!api.audit().last().unwrap().ok);
+
+        // Retry with a working persist: restored document is
+        // persisted before the backend is cleared.
+        let mut backend_at_persist = String::new();
+        let mut persisted_has_key = Some(true);
+        api.rollback_settings_import_persisting(true, 512, &mut |config| {
+            backend_at_persist = std::fs::read_to_string(&state_file).unwrap_or_default();
+            persisted_has_key = Some(config.get("ext.fonts.fonts.show_hidden").is_some());
+            Ok(())
+        })
+        .unwrap();
+        assert!(backend_at_persist.contains("fonts.show_hidden=true"));
+        assert_eq!(persisted_has_key, Some(false));
+        assert!(api
+            .settings_config
+            .get("ext.fonts.fonts.show_hidden")
+            .is_none());
+        assert!(api.settings_rollback.is_none());
+        let state = std::fs::read_to_string(&state_file).unwrap();
+        assert!(!state.contains("fonts.show_hidden=true"), "{state}");
+        let _ = std::fs::remove_dir_all(roots.state_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn plan_settings_import_names_follow_through_steps() {
+        // Regression: plan output named only document actions,
+        // never the applet resync/clear modules or system-batch
+        // steps a confirmed apply would run (settings.plan_import
+        // already names both). The dry run must name them and
+        // mutate nothing.
+        let mut api = control_api();
+        let roots = api.policy_roots.clone().unwrap();
+        api.settings_config.set(
+            "ext.advanced.env.show_system",
+            foundation::ConfigValue::String("on".into()),
+        );
+        let bundle = bundle_of(
+            &[
+                (
+                    "ext.fonts.fonts.show_hidden",
+                    foundation::ConfigValue::String("on".into()),
+                ),
+                (
+                    "ext.gaming.gaming.game_mode.enabled",
+                    foundation::ConfigValue::String("banana".into()),
+                ),
+            ],
+            &["ext.advanced.env.show_system"],
+        );
+        let plan = api
+            .plan_settings_import(&bundle, "prefer-incoming", true)
+            .unwrap();
+        let follow = api.plan_settings_import_follow_through(&plan);
+        assert!(follow.resync_enabled);
+        assert_eq!(follow.applet_resync_modules, vec!["fonts".to_string()]);
+        assert_eq!(follow.applet_clear_modules, vec!["advanced".to_string()]);
+        assert!(
+            follow
+                .system_batch_plan
+                .iter()
+                .any(|s| s.id == "host.gaming"),
+            "{:?}",
+            follow.system_batch_plan
+        );
+        // Dry run mutated nothing.
+        assert!(api
+            .settings_config
+            .get("ext.fonts.fonts.show_hidden")
+            .is_none());
+        assert!(!roots.state_dir.join("fonts.txt").exists());
+
+        // Resync disabled by host: the plan says so and names
+        // no steps the apply would not run.
+        api.settings_import_resync = false;
+        let follow = api.plan_settings_import_follow_through(&plan);
+        assert!(!follow.resync_enabled);
+        assert!(follow.applet_resync_modules.is_empty());
+        assert!(follow.applet_clear_modules.is_empty());
+        assert!(follow.system_batch_plan.is_empty());
+
+        // Blocked plan: apply refuses, so no follow-through is
+        // named as if it would run.
+        api.settings_import_resync = true;
+        api.settings_config.set(
+            "display.brightness_pct",
+            foundation::ConfigValue::Integer(70),
+        );
+        let bundle = bundle_of(
+            &[(
+                "display.brightness_pct",
+                foundation::ConfigValue::Integer(20),
+            )],
+            &[],
+        );
+        let plan = api
+            .plan_settings_import(&bundle, "fail-on-conflict", false)
+            .unwrap();
+        assert!(plan.blocked);
+        let follow = api.plan_settings_import_follow_through(&plan);
+        assert!(follow.applet_resync_modules.is_empty());
+        assert!(follow.system_batch_plan.is_empty());
         let _ = std::fs::remove_dir_all(roots.state_dir.parent().unwrap());
     }
     #[test]
