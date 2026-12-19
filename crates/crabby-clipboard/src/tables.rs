@@ -84,10 +84,32 @@ impl ExtractedTable {
         )
     }
 
+    /// Render guard: fields are pub, so a hand-built grid
+    /// gets the same caps and sensitive re-check as an
+    /// extracted one. Over-cap grids are refused, never
+    /// silently truncated.
+    fn guard_render(&self) -> Result<(), String> {
+        if self.rows.len() > MAX_TABLE_ROWS || self.cols() > MAX_TABLE_COLS {
+            return Err("table exceeds render caps".into());
+        }
+        let cell_ok = |c: &String| c.chars().take(MAX_CELL_CHARS + 1).count() <= MAX_CELL_CHARS;
+        if self.caption.as_ref().is_some_and(|c| !cell_ok(c))
+            || self
+                .header
+                .as_ref()
+                .is_some_and(|h| h.iter().any(|c| !cell_ok(c)))
+            || self.rows.iter().flatten().any(|c| !cell_ok(c))
+        {
+            return Err("cell exceeds render cap".into());
+        }
+        guard_cells(self)
+    }
+
     /// Markdown pipe table. The header (or a synthesised
     /// `Column N` header) is always emitted because
     /// Markdown tables require one.
-    pub fn to_markdown(&self) -> String {
+    pub fn to_markdown(&self) -> Result<String, String> {
+        self.guard_render()?;
         let cols = self.cols().max(1);
         let header: Vec<String> = match &self.header {
             Some(h) => (0..cols)
@@ -109,12 +131,13 @@ impl ExtractedTable {
             out.push_str(&md_row(&cells));
             out.push('\n');
         }
-        out
+        Ok(out)
     }
 
     /// RFC-4180 CSV: CRLF rows, fields quoted when they
     /// contain a comma, quote or line break; quotes doubled.
-    pub fn to_csv(&self) -> String {
+    pub fn to_csv(&self) -> Result<String, String> {
+        self.guard_render()?;
         let cols = self.cols();
         let mut out = String::new();
         if let Some(h) = &self.header {
@@ -123,11 +146,12 @@ impl ExtractedTable {
         for row in &self.rows {
             out.push_str(&csv_row(row, cols));
         }
-        out
+        Ok(out)
     }
 
     /// Tab-separated text for spreadsheet paste.
-    pub fn to_tsv(&self) -> String {
+    pub fn to_tsv(&self) -> Result<String, String> {
+        self.guard_render()?;
         let cols = self.cols();
         let mut out = String::new();
         let push = |row: &[String], out: &mut String| {
@@ -147,7 +171,7 @@ impl ExtractedTable {
         for row in &self.rows {
             push(row, &mut out);
         }
-        out
+        Ok(out)
     }
 }
 
@@ -800,10 +824,20 @@ pub fn extract_html_list(input: &str) -> Result<Vec<ListItem>, String> {
     Ok(items)
 }
 
-/// Render list items as indented Markdown.
-pub fn list_to_markdown(items: &[ListItem]) -> String {
+/// Render list items as indented Markdown. Hand-built
+/// items get the same caps and sensitive re-check as
+/// extracted ones; over-cap input is refused.
+pub fn list_to_markdown(items: &[ListItem]) -> Result<String, String> {
+    if items.len() > MAX_LIST_ITEMS {
+        return Err("list exceeds render cap".into());
+    }
+    if items.iter().any(|i| {
+        i.text.chars().take(MAX_CELL_CHARS + 1).count() > MAX_CELL_CHARS || looks_sensitive(&i.text)
+    }) {
+        return Err("sensitive or over-cap list content is refused".into());
+    }
     let mut out = String::new();
-    for item in items.iter().take(MAX_LIST_ITEMS) {
+    for item in items {
         let indent = "  ".repeat(item.depth.min(MAX_LIST_DEPTH));
         let marker = if item.ordered {
             format!("{}. ", item.number)
@@ -813,7 +847,16 @@ pub fn list_to_markdown(items: &[ListItem]) -> String {
         let text = item.text.replace('\n', " ");
         out.push_str(&format!("{indent}{marker}{text}\n"));
     }
-    out
+    Ok(out)
+}
+
+/// Append to the RTF cell under construction, honouring
+/// the per-cell char cap in O(1) via the running count.
+fn push_cell_char(cell: &mut String, count: &mut usize, c: char) {
+    if *count < MAX_CELL_CHARS {
+        cell.push(c);
+        *count += 1;
+    }
 }
 
 /// Extract a table from RTF: rows end at `\row`, cells at
@@ -828,6 +871,9 @@ pub fn extract_rtf_table(input: &str) -> Result<ExtractedTable, String> {
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut cur_row: Vec<String> = Vec::new();
     let mut cur_cell = String::new();
+    // Incremental char count: recounting the cell per
+    // input char is quadratic over the input cap.
+    let mut cur_cell_chars = 0usize;
     let mut in_table = false;
     let mut truncated_rows = 0usize;
     let mut truncated_cells = 0usize;
@@ -879,7 +925,7 @@ pub fn extract_rtf_table(input: &str) -> Result<ExtractedTable, String> {
                     let hex: String = chars[i + 1..].iter().take(2).collect();
                     if let Ok(n) = u8::from_str_radix(&hex, 16) {
                         if skip_depth.is_none() && in_table {
-                            cur_cell.push(n as char);
+                            push_cell_char(&mut cur_cell, &mut cur_cell_chars, n as char);
                         }
                         i += 3;
                     } else {
@@ -891,10 +937,12 @@ pub fn extract_rtf_table(input: &str) -> Result<ExtractedTable, String> {
                     // Control symbol: \{ \} \\ \~ \- \_ \*
                     if skip_depth.is_none() && in_table {
                         match c2 {
-                            '{' | '}' | '\\' => cur_cell.push(c2),
-                            '~' => cur_cell.push('\u{00a0}'),
+                            '{' | '}' | '\\' => {
+                                push_cell_char(&mut cur_cell, &mut cur_cell_chars, c2)
+                            }
+                            '~' => push_cell_char(&mut cur_cell, &mut cur_cell_chars, '\u{00a0}'),
                             '-' => {}
-                            '_' => cur_cell.push('-'),
+                            '_' => push_cell_char(&mut cur_cell, &mut cur_cell_chars, '-'),
                             _ => {}
                         }
                     }
@@ -944,6 +992,7 @@ pub fn extract_rtf_table(input: &str) -> Result<ExtractedTable, String> {
                                 truncated_cells += 1;
                             }
                             cur_cell.clear();
+                            cur_cell_chars = 0;
                         }
                     }
                     "row" => {
@@ -957,6 +1006,7 @@ pub fn extract_rtf_table(input: &str) -> Result<ExtractedTable, String> {
                                 }
                             }
                             cur_cell.clear();
+                            cur_cell_chars = 0;
                             if !cur_row.is_empty() {
                                 if rows.len() < MAX_TABLE_ROWS {
                                     rows.push(std::mem::take(&mut cur_row));
@@ -970,12 +1020,12 @@ pub fn extract_rtf_table(input: &str) -> Result<ExtractedTable, String> {
                     }
                     "par" | "line" => {
                         if in_table {
-                            cur_cell.push('\n');
+                            push_cell_char(&mut cur_cell, &mut cur_cell_chars, '\n');
                         }
                     }
                     "tab" => {
                         if in_table {
-                            cur_cell.push(' ');
+                            push_cell_char(&mut cur_cell, &mut cur_cell_chars, ' ');
                         }
                     }
                     "u" => {
@@ -984,7 +1034,7 @@ pub fn extract_rtf_table(input: &str) -> Result<ExtractedTable, String> {
                                 let code = if n < 0 { n + 65536 } else { n };
                                 if let Some(ch) = u32::try_from(code).ok().and_then(char::from_u32)
                                 {
-                                    cur_cell.push(ch);
+                                    push_cell_char(&mut cur_cell, &mut cur_cell_chars, ch);
                                 }
                             }
                             // Skip the fallback character.
@@ -998,8 +1048,8 @@ pub fn extract_rtf_table(input: &str) -> Result<ExtractedTable, String> {
             }
             '\r' | '\n' => i += 1,
             _ => {
-                if skip_depth.is_none() && in_table && cur_cell.chars().count() < MAX_CELL_CHARS {
-                    cur_cell.push(c);
+                if skip_depth.is_none() && in_table {
+                    push_cell_char(&mut cur_cell, &mut cur_cell_chars, c);
                 }
                 i += 1;
             }
@@ -1092,10 +1142,10 @@ mod tests {
         assert_eq!(t.caption.as_deref(), Some("Sales & Costs"));
         assert_eq!(t.header.as_ref().unwrap(), &vec!["Name", "Qty"]);
         assert_eq!(t.rows[1][0], "Pears <ripe>");
-        let md = t.to_markdown();
+        let md = t.to_markdown().unwrap();
         assert!(md.contains("| Name | Qty |"));
         assert!(md.contains("| Apples | 3 |"));
-        let csv = t.to_csv();
+        let csv = t.to_csv().unwrap();
         assert!(csv.starts_with("Name,Qty\r\n"));
         assert!(csv.contains("Apples,3\r\n"));
     }
@@ -1120,12 +1170,12 @@ mod tests {
             truncated_cells: 0,
             truncated_rows: 0,
         };
-        assert!(t.to_markdown().contains("a\\|b"));
-        let csv = t.to_csv();
+        assert!(t.to_markdown().unwrap().contains("a\\|b"));
+        let csv = t.to_csv().unwrap();
         assert!(csv.contains("\"c,d\""));
         assert!(csv.contains("\"say \"\"hi\"\"\""));
         assert!(csv.contains("\"line1\nline2\""));
-        assert!(t.to_tsv().contains("line1 line2"));
+        assert!(t.to_tsv().unwrap().contains("line1 line2"));
     }
 
     #[test]
@@ -1149,7 +1199,7 @@ mod tests {
         assert_eq!(items[0].number, 3);
         assert_eq!(items[2].depth, 1);
         assert!(!items[2].ordered);
-        let md = list_to_markdown(&items);
+        let md = list_to_markdown(&items).unwrap();
         assert!(md.contains("3. three"));
         assert!(md.contains("  - sub"));
         assert!(md.contains("5. five"));
@@ -1212,5 +1262,57 @@ mod tests {
         assert_eq!(r.total_rows, 1);
         assert_eq!(r.max_cols, 2);
         assert_eq!(r.list_items, 1);
+    }
+
+    #[test]
+    fn handbuilt_render_refuses_sensitive_and_overcap() {
+        let secret = "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----";
+        let t = ExtractedTable {
+            caption: None,
+            header: None,
+            rows: vec![vec![secret.into()]],
+            truncated_cells: 0,
+            truncated_rows: 0,
+        };
+        assert!(t.to_markdown().is_err());
+        assert!(t.to_csv().is_err());
+        assert!(t.to_tsv().is_err());
+        let big_cell = ExtractedTable {
+            caption: None,
+            header: None,
+            rows: vec![vec!["x".repeat(MAX_CELL_CHARS + 1)]],
+            truncated_cells: 0,
+            truncated_rows: 0,
+        };
+        assert!(big_cell.to_markdown().is_err());
+        let many_rows = ExtractedTable {
+            caption: None,
+            header: None,
+            rows: vec![vec!["x".into()]; MAX_TABLE_ROWS + 1],
+            truncated_cells: 0,
+            truncated_rows: 0,
+        };
+        assert!(many_rows.to_csv().is_err());
+        let items = vec![ListItem {
+            depth: 0,
+            ordered: false,
+            number: 0,
+            text: secret.into(),
+        }];
+        assert!(list_to_markdown(&items).is_err());
+    }
+
+    #[test]
+    fn rtf_huge_cell_capped() {
+        // One cell far past MAX_CELL_CHARS via plain text
+        // and via \'hh escapes: both paths cap.
+        let body = "a".repeat(MAX_CELL_CHARS * 3);
+        let rtf = format!("{{\\rtf1 \\intbl {body}\\cell\\row}}");
+        let t = extract_rtf_table(&rtf).unwrap();
+        assert!(t.rows[0][0].chars().count() <= MAX_CELL_CHARS);
+        let esc = "\\'61".repeat(MAX_CELL_CHARS * 3);
+        let rtf2 = format!("{{\\rtf1 \\intbl {esc}\\cell\\row}}");
+        let t2 = extract_rtf_table(&rtf2).unwrap();
+        assert!(t2.rows[0][0].chars().count() <= MAX_CELL_CHARS);
     }
 }

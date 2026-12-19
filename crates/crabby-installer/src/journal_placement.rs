@@ -178,15 +178,57 @@ fn check_existing_component(path: &Path, md: &std::fs::Metadata) -> Result<(), S
     Ok(())
 }
 
+/// Effective uid via `/proc/self/status` (the pattern the
+/// helper already uses). `None` where unavailable
+/// (non-Linux), in which case the owner pin is skipped and
+/// the mode pin still applies.
+#[cfg(unix)]
+fn effective_uid() -> Option<u32> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find(|l| l.starts_with("Uid:"))?;
+    line.split_whitespace().nth(2)?.parse().ok()
+}
+
+/// Pin for the journal's immediate parent directory: no
+/// group/other permission bits, and owned by the effective
+/// uid where that is knowable. A pre-existing loose or
+/// foreign-owned state directory is refused, never silently
+/// chmodded/chowned — repairing it could mask a planted
+/// directory and would change state the operator may not
+/// own. Pure over (mode, uid, euid) so it is unit-testable
+/// without root.
+#[cfg(unix)]
+fn check_parent_pin(path: &Path, mode: u32, uid: u32, euid: Option<u32>) -> Result<(), String> {
+    if mode & 0o077 != 0 {
+        return Err(format!(
+            "journal-placement: journal parent {path:?} has group/other permission bits (mode {:o}); refusing a loose state directory rather than repairing it",
+            mode & 0o7777
+        ));
+    }
+    if let Some(euid) = euid {
+        if uid != euid {
+            return Err(format!(
+                "journal-placement: journal parent {path:?} is owned by uid {uid}, not the effective uid {euid}; refusing a foreign-owned state directory"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Ensure the parent directory of `journal_path` exists so
 /// the journal can be written there. Missing components
 /// are created with mode 0700 on Unix; existing components
 /// must be plain directories — a symlinked component
 /// (canonical macOS `/tmp`, `/var`, `/etc` links exempt)
 /// or a non-directory component is refused, and nothing is
-/// ever created through a symlinked parent. Idempotent
-/// when the parent already is a real directory; existing
-/// directories are left with their mode unchanged.
+/// ever created through a symlinked parent. The immediate
+/// parent is additionally pinned (Unix): no group/other
+/// permission bits and owned by the effective uid where
+/// knowable, so a pre-planted loose or foreign-owned state
+/// directory cannot host (or replace) the 0600 journal.
+/// Ancestors above the state directory (e.g. `/var/lib`)
+/// are system directories and are not pinned. Idempotent
+/// when the parent already is a real, pinned directory.
 pub fn prepare_journal_parent(journal_path: &Path) -> Result<(), String> {
     let parent = match journal_path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
@@ -237,7 +279,19 @@ pub fn prepare_journal_parent(journal_path: &Path) -> Result<(), String> {
     // swapped while components were being created.
     let md = std::fs::symlink_metadata(parent)
         .map_err(|e| format!("journal-placement: stat journal parent {parent:?}: {e}"))?;
-    check_existing_component(parent, &md)
+    check_existing_component(parent, &md)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // A canonical macOS link parent is a system directory;
+        // its target's mode/owner are the system's, not a
+        // planted state dir, so the pin applies only to a
+        // plain directory parent.
+        if !md.file_type().is_symlink() {
+            check_parent_pin(parent, md.mode(), md.uid(), effective_uid())?;
+        }
+    }
+    Ok(())
 }
 
 /// Warning owed to the operator for a placement, if any.
@@ -360,9 +414,16 @@ mod tests {
         let journal = base.join("state/install-journal.txt");
         prepare_journal_parent(&journal).unwrap();
         prepare_journal_parent(&journal).unwrap();
-        // An already-real parent is accepted as-is.
+        // An already-real parent is accepted as-is when it
+        // satisfies the pin (0700, own uid).
         let plain = base.join("plain/install-journal.txt");
         std::fs::create_dir_all(base.join("plain")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(base.join("plain"), std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
         prepare_journal_parent(&plain).unwrap();
         prepare_journal_parent(&plain).unwrap();
         let _ = std::fs::remove_dir_all(&base);
@@ -411,6 +472,43 @@ mod tests {
         assert!(prepare_journal_parent(Path::new("install-journal.txt")).is_err());
         assert!(prepare_journal_parent(Path::new("/")).is_err());
         assert!(prepare_journal_parent(Path::new("")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_refuses_loose_existing_parent_victim_intact() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = fixture("loose");
+        let state = base.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("sentinel.txt"), "keep\n").unwrap();
+        for mode in [0o755, 0o770, 0o707, 0o777] {
+            std::fs::set_permissions(&state, std::fs::Permissions::from_mode(mode)).unwrap();
+            let journal = state.join("install-journal.txt");
+            let err = prepare_journal_parent(&journal).unwrap_err();
+            assert!(err.contains("group/other"), "{mode:o}: {err}");
+            assert!(!journal.exists());
+        }
+        // Tightening to 0700 makes the same directory acceptable;
+        // refusal never repaired the mode for us.
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+        prepare_journal_parent(&state.join("install-journal.txt")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(state.join("sentinel.txt")).unwrap(),
+            "keep\n"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parent_pin_pure_mode_and_owner() {
+        let path = Path::new("/state");
+        assert!(check_parent_pin(path, 0o40700, 1000, Some(1000)).is_ok());
+        assert!(check_parent_pin(path, 0o40700, 1000, None).is_ok());
+        assert!(check_parent_pin(path, 0o40750, 1000, Some(1000)).is_err());
+        assert!(check_parent_pin(path, 0o40700, 0, Some(1000)).is_err());
+        assert!(check_parent_pin(path, 0o40700, 1000, Some(0)).is_err());
     }
 
     #[test]

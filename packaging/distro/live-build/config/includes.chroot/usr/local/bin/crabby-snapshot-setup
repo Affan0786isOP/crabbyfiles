@@ -83,6 +83,34 @@ while [ "${#PREFIX}" -gt 1 ]; do
   esac
 done
 [ "$PREFIX" = "/" ] && PREFIX=""
+# A relative or symlinked root prefix is refused outright: every
+# target path is built from it, so it must be an absolute,
+# non-symlinked anchor (fixture seam or not).
+if [ -n "$PREFIX" ]; then
+  case "$PREFIX" in
+    /*) ;;
+    *)
+      echo "snapshot setup: REFUSED (CRABBY_ROOT_PREFIX is not absolute: $PREFIX)" >&2
+      exit 3
+      ;;
+  esac
+  _prefix_rest=$PREFIX
+  _prefix_cur=""
+  while [ -n "$_prefix_rest" ]; do
+    _prefix_rest=${_prefix_rest#/}
+    [ -n "$_prefix_rest" ] || break
+    _prefix_comp=${_prefix_rest%%/*}
+    _prefix_cur="$_prefix_cur/$_prefix_comp"
+    if [ -L "$_prefix_cur" ]; then
+      echo "snapshot setup: REFUSED (CRABBY_ROOT_PREFIX has a symlinked component: $_prefix_cur)" >&2
+      exit 3
+    fi
+    case "$_prefix_rest" in
+      */*) _prefix_rest=${_prefix_rest#*/} ;;
+      *) _prefix_rest="" ;;
+    esac
+  done
+fi
 
 MOUNTS_FILE="${CRABBY_MOUNTS_FILE:-/proc/mounts}"
 CMDLINE_FILE="${CRABBY_CMDLINE_FILE:-/proc/cmdline}"
@@ -210,14 +238,59 @@ root_fstype() {
   fi
 }
 
-# 0 live, 1 not live, 2 cannot tell (unreadable/non-regular/
-# oversized cmdline). Exact boot=live token only.
-live_state() {
+# Quote-aware exact-token cmdline scan (parity with the Rust
+# boot_mode parser): quotes group and are stripped
+# (boot="live" is live, label="x boot=live y" is not),
+# tokenizing stops at `--`, and a truncated or
+# unterminated-quote cmdline is ambiguous. Sets
+# CMDLINE_LIVE/CMDLINE_RECOVERY/CMDLINE_SMOKE to 0/1 and
+# CMDLINE_AMBIGUOUS to 0/1; returns 2 when unreadable.
+scan_cmdline() {
+  CMDLINE_LIVE=0; CMDLINE_RECOVERY=0; CMDLINE_SMOKE=0; CMDLINE_AMBIGUOUS=0
   CMDLINE=$(bounded_read "$CMDLINE_FILE" 16384) || return 2
-  CMDLINE=$(printf '%s' "$CMDLINE" | tr '\t\r\n' '   ')
-  case " $CMDLINE " in
-    *" boot=live "*) return 0 ;;
-  esac
+  # bounded_read refuses oversized input, which is exactly the
+  # truncated case: ambiguous, never parsed as a prefix.
+  set -f
+  # shellcheck disable=SC2086 # word splitting is the tokenizer
+  set -- $CMDLINE
+  _tok=""; _inq=0; _count=0
+  for _word in "$@" ""; do
+    if [ -n "$_word" ]; then
+      if [ -n "$_tok" ]; then _tok="$_tok $_word"; else _tok=$_word; fi
+      _rest=$_word
+      while case "$_rest" in *'"'*) true ;; *) false ;; esac; do
+        _rest=${_rest#*'"'}; _inq=$((1 - _inq))
+      done
+      [ "$_inq" = 1 ] && continue
+    elif [ -z "$_tok" ]; then
+      break
+    fi
+    _count=$((_count + 1))
+    if [ "$_count" -gt 512 ]; then CMDLINE_AMBIGUOUS=1; break; fi
+    _clean=$(printf '%s' "$_tok" | tr -d '"')
+    case "$_clean" in
+      --) _tok=""; break ;;
+      boot=live) CMDLINE_LIVE=1 ;;
+      crabby.recovery=1) CMDLINE_RECOVERY=1 ;;
+      crabby.recovery=0) ;;
+      crabby.recovery=*) CMDLINE_AMBIGUOUS=1 ;;
+      crabby.smoke=1) CMDLINE_SMOKE=1 ;;
+      crabby.smoke=0) ;;
+      crabby.smoke=*) CMDLINE_AMBIGUOUS=1 ;;
+    esac
+    _tok=""
+  done
+  set +f
+  [ "$_inq" = 1 ] && CMDLINE_AMBIGUOUS=1
+  return 0
+}
+
+# 0 live, 1 not live, 2 cannot tell (unreadable/non-regular/
+# oversized/ambiguous cmdline). Exact boot=live token only.
+live_state() {
+  scan_cmdline || return 2
+  [ "$CMDLINE_AMBIGUOUS" = 1 ] && return 2
+  [ "$CMDLINE_LIVE" = 1 ] && return 0
   return 1
 }
 
@@ -231,6 +304,49 @@ snapper_config_present() {
     [ -f "$entry" ] && return 0
   done
   return 1
+}
+
+# Snapper root config content: SUBVOLUME="/" and FSTYPE="btrfs"
+# must actually be present; a file with the right name but
+# other content is not a ready root config.
+snapper_config_valid() {
+  [ -f "$CONFIG_FILE" ] && [ ! -L "$CONFIG_FILE" ] || return 1
+  CONTENT=$(bounded_read "$CONFIG_FILE" 65536) || return 1
+  _sub=0; _fs=0
+  OLDIFS=$IFS; IFS='
+'
+  for line in $CONTENT; do
+    IFS=$OLDIFS
+    case "$line" in
+      'SUBVOLUME="/"') _sub=1 ;;
+      "SUBVOLUME='/'") _sub=1 ;;
+      'SUBVOLUME=/') _sub=1 ;;
+      'FSTYPE="btrfs"') _fs=1 ;;
+      "FSTYPE='btrfs'") _fs=1 ;;
+      'FSTYPE=btrfs') _fs=1 ;;
+    esac
+    IFS='
+'
+  done
+  IFS=$OLDIFS
+  [ "$_sub" = 1 ] && [ "$_fs" = 1 ]
+}
+
+# Timeshift minimal validity: JSON object with a non-empty
+# backup-device choice, plus the binary.
+timeshift_config_valid() {
+  [ -f "$TIMESHIFT_JSON" ] && [ ! -L "$TIMESHIFT_JSON" ] || return 1
+  CONTENT=$(bounded_read "$TIMESHIFT_JSON" 262144) || return 1
+  TRIMMED=$(printf '%s' "$CONTENT" | tr -d ' \t\r\n')
+  case "$TRIMMED" in '{'*'}') ;; *) return 1 ;; esac
+  printf '%s' "$CONTENT" | grep -Eq \
+    '"backup_device_(uuid|path)"[[:space:]]*:[[:space:]]*"[^"]+'
+}
+timeshift_ready() {
+  timeshift_present && timeshift_config_valid
+}
+snapper_ready() {
+  snapper_present && snapper_config_valid && snapshots_ready
 }
 
 snapshots_ready() {
@@ -276,9 +392,13 @@ print_status() {
   echo "snapshot setup: root fstype: $(root_fstype)"
   SNAPPER_READY=0
   TIMESHIFT_READY=0
-  if snapper_config_present && snapshots_ready; then
+  if snapper_ready; then
     echo "snapper: configured (root)"
     SNAPPER_READY=1
+  elif snapper_config_present && ! snapper_config_valid; then
+    echo "snapper: config present but not a valid btrfs root config (SUBVOLUME=\"/\" and FSTYPE=\"btrfs\" required; not ready)"
+  elif snapper_config_valid && ! snapper_present; then
+    echo "snapper: root config present but snapper binary missing (not ready)"
   elif snapper_config_present; then
     echo "snapper: config present, .snapshots missing (not ready)"
   elif snapper_present; then
@@ -297,9 +417,13 @@ print_status() {
       echo "snapper: .snapshots is a non-empty plain directory (subvolume conversion owed; manual conversion required)"
       ;;
   esac
-  if [ -f "$TIMESHIFT_JSON" ]; then
+  if timeshift_ready; then
     echo "timeshift: configured"
     TIMESHIFT_READY=1
+  elif [ -f "$TIMESHIFT_JSON" ] && ! timeshift_config_valid; then
+    echo "timeshift: config present but not valid (no backup device choice; not ready)"
+  elif timeshift_config_valid && ! timeshift_present; then
+    echo "timeshift: config present but timeshift binary missing (not ready)"
   elif timeshift_present; then
     echo "timeshift: installed, not configured (backup device choice required)"
   else
@@ -434,9 +558,9 @@ check_convert_guards() {
     REFUSAL_SHORT="root fstype is $FSTYPE, not btrfs"
     return 1
   fi
-  if ! snapper_config_present; then
-    REFUSAL_REASON="no snapper config present: run --apply first (conversion needs a staged config)"
-    REFUSAL_SHORT="no snapper config present"
+  if ! snapper_config_valid; then
+    REFUSAL_REASON="no valid snapper root config present: run --apply first (conversion needs a staged config)"
+    REFUSAL_SHORT="no valid snapper root config present"
     return 1
   fi
   if ! btrfs_present; then
@@ -656,18 +780,29 @@ EOF
     echo "snapshot setup: failed to chmod temp config $TMP_CONFIG" >&2
     exit 1
   }
-  # Re-check the target right before the rename: an entry
-  # that appeared since check_apply is never overwritten.
-  if [ -e "$CONFIG_FILE" ] || [ -L "$CONFIG_FILE" ]; then
+  # No-clobber install: hardlink the temp into place (ln fails
+  # if the target appeared since check_apply, unlike mv which
+  # would overwrite it), fsync, then unlink the temp name.
+  dd if=/dev/null of="$TMP_CONFIG" conv=notrunc,fsync >/dev/null 2>&1 || {
     rm -f "$TMP_CONFIG"
-    echo "snapshot setup: REFUSED (existing snapper config entry: $CONFIG_FILE (never overwrite))" >&2
-    exit 3
-  fi
-  mv "$TMP_CONFIG" "$CONFIG_FILE" 2>/dev/null || {
-    rm -f "$TMP_CONFIG"
-    echo "snapshot setup: failed to rename temp config to $CONFIG_FILE" >&2
+    echo "snapshot setup: failed to fsync temp config $TMP_CONFIG" >&2
     exit 1
   }
+  if ! ln "$TMP_CONFIG" "$CONFIG_FILE" 2>/dev/null; then
+    rm -f "$TMP_CONFIG"
+    if [ -e "$CONFIG_FILE" ] || [ -L "$CONFIG_FILE" ]; then
+      echo "snapshot setup: REFUSED (existing snapper config entry: $CONFIG_FILE (never overwrite))" >&2
+      exit 3
+    fi
+    echo "snapshot setup: failed to install temp config to $CONFIG_FILE" >&2
+    exit 1
+  fi
+  rm -f "$TMP_CONFIG"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import os,sys; fd=os.open(sys.argv[1],os.O_RDONLY); os.fsync(fd); os.close(fd)' "$CONFIGS_DIR" 2>/dev/null || true
+  else
+    sync 2>/dev/null || true
+  fi
   echo "snapshot setup: wrote snapper config $CONFIG_FILE (0644)"
   create_snapshots_dir
   case "$?" in
@@ -704,20 +839,43 @@ EOF
 # (config written, /.snapshots missing) is completed, config
 # untouched.
 boot_apply() {
-  BOOT_CMDLINE=$(bounded_read "$CMDLINE_FILE" 16384) || BOOT_CMDLINE=""
-  BOOT_CMDLINE=$(printf '%s' "$BOOT_CMDLINE" | tr '\t\r\n' '   ')
-  case " $BOOT_CMDLINE " in
-    *" crabby.recovery=1 "*|*" crabby.smoke=1 "*)
-      echo "snapshot setup: boot: skipped (recovery/smoke boot)"
+  # Recovery/smoke detection delegates to crabby-recovery
+  # --boot-status when present (CRABBY_RECOVERY_BIN overrides;
+  # empty forces the exact-token fallback below).
+  RECOVERY_BIN="${CRABBY_RECOVERY_BIN-$(command -v crabby-recovery 2>/dev/null || true)}"
+  if [ -n "$RECOVERY_BIN" ] && [ -x "$RECOVERY_BIN" ]; then
+    BOOT_OUT=$("$RECOVERY_BIN" --boot-status --cmdline-file "$CMDLINE_FILE" 2>/dev/null)
+    case "$BOOT_OUT" in
+      *"boot mode: recovery"*|*"boot mode: inconsistent"*|*"boot mode: unknown"*)
+        echo "snapshot setup: boot: skipped (recovery/smoke boot)"
+        exit 0
+        ;;
+      *"boot mode: normal"*)
+        case "$BOOT_OUT" in
+          *"smoke boot: yes"*)
+            echo "snapshot setup: boot: skipped (recovery/smoke boot)"
+            exit 0
+            ;;
+        esac
+        ;;
+      *)
+        echo "snapshot setup: boot: skipped (boot mode verdict unparseable)"
+        exit 0
+        ;;
+    esac
+  else
+    if scan_cmdline; then
+      if [ "$CMDLINE_RECOVERY" = 1 ] || [ "$CMDLINE_SMOKE" = 1 ] \
+         || [ "$CMDLINE_AMBIGUOUS" = 1 ]; then
+        echo "snapshot setup: boot: skipped (recovery/smoke boot)"
+        exit 0
+      fi
+    else
+      echo "snapshot setup: boot: skipped (cannot read kernel command line)"
       exit 0
-      ;;
-  esac
-  if snapper_config_present && snapshots_ready; then
-    # Opportunistically finish the subvolume form earlier
-    # staging may have left owed: convert an empty plain
-    # /.snapshots when every conversion guard passes. Never
-    # fail the boot for conversion; only non-root exits 1,
-    # consistent with the rest of boot-apply.
+    fi
+  fi
+  if snapper_ready; then
     BOOT_STATE=$(snapshots_state)
     if [ "$BOOT_STATE" = "subvolume" ]; then
       echo "snapshot setup: boot: already ready (snapper); nothing written"
@@ -739,11 +897,11 @@ boot_apply() {
     fi
     exit 0
   fi
-  if [ -f "$TIMESHIFT_JSON" ]; then
+  if timeshift_ready; then
     echo "snapshot setup: boot: already ready (timeshift); snapper not staged"
     exit 0
   fi
-  if snapper_config_present && ! snapshots_ready; then
+  if snapper_config_valid && ! snapshots_ready; then
     if check_apply repair; then
       umask 022
       create_snapshots_dir

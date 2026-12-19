@@ -62,6 +62,9 @@ pub struct PngMeta {
     pub gamma: Option<u32>,
     pub has_transparency: bool,
     pub animated: bool,
+    /// An IEND chunk was seen. Without it the stream is
+    /// truncated however cleanly it ends.
+    pub seen_iend: bool,
     pub truncated: bool,
 }
 
@@ -99,19 +102,40 @@ impl PngMeta {
     }
 }
 
-/// CRC-32 (IEEE, as PNG uses), table-free bitwise over
-/// bounded input — chunk data is capped by the byte cap
-/// and we only CRC chunks we walk.
-pub fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
-    for &b in bytes {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+const CRC_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+            k += 1;
         }
+        table[i] = crc;
+        i += 1;
     }
-    !crc
+    table
+};
+
+/// Feed bytes into a running CRC-32 state (pre-final-xor),
+/// so chunk CRCs need no copy of kind+data.
+fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
+    for &b in bytes {
+        crc = CRC_TABLE[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    crc
+}
+
+/// CRC-32 (IEEE, as PNG uses), table-driven over bounded
+/// input — chunk data is capped by the byte cap and we
+/// only CRC chunks we walk.
+pub fn crc32(bytes: &[u8]) -> u32 {
+    !crc32_update(0xFFFF_FFFF, bytes)
 }
 
 const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
@@ -154,6 +178,7 @@ pub fn png_metadata(bytes: &[u8]) -> Result<PngMeta, String> {
         gamma: None,
         has_transparency: false,
         animated: false,
+        seen_iend: false,
         truncated: false,
     };
     let mut pos = 8usize;
@@ -189,16 +214,35 @@ pub fn png_metadata(bytes: &[u8]) -> Result<PngMeta, String> {
             bytes[data_end + 2],
             bytes[data_end + 3],
         ]);
-        let mut crc_input = Vec::with_capacity(4 + len);
-        crc_input.extend_from_slice(kind_bytes);
-        crc_input.extend_from_slice(data);
-        let crc_ok = crc32(&crc_input) == stored_crc;
+        let crc_ok = !crc32_update(crc32_update(0xFFFF_FFFF, kind_bytes), data) == stored_crc;
         match kind.as_str() {
-            "IHDR" if len >= 13 => {
+            "IHDR" => {
+                // IHDR is first, unique, exactly 13 bytes,
+                // with spec-valid field combinations;
+                // anything else is corrupt, not "intact".
+                if seen_ihdr || !meta.chunks.is_empty() || len != 13 {
+                    return Err("corrupt PNG IHDR".into());
+                }
                 meta.width = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
                 meta.height = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
                 meta.bit_depth = data[8];
                 meta.color_type = data[9];
+                let depth_ok = match meta.color_type {
+                    0 => matches!(meta.bit_depth, 1 | 2 | 4 | 8 | 16),
+                    2 | 4 | 6 => matches!(meta.bit_depth, 8 | 16),
+                    3 => matches!(meta.bit_depth, 1 | 2 | 4 | 8),
+                    _ => false,
+                };
+                if meta.width == 0
+                    || meta.height == 0
+                    || !depth_ok
+                    || data[10] != 0 // compression method
+                    || data[11] != 0 // filter method
+                    || data[12] > 1
+                // interlace method
+                {
+                    return Err("corrupt PNG IHDR".into());
+                }
                 meta.interlaced = data[12] != 0;
                 seen_ihdr = true;
             }
@@ -229,6 +273,9 @@ pub fn png_metadata(bytes: &[u8]) -> Result<PngMeta, String> {
             meta.has_transparency = true;
         }
         let is_iend = kind == "IEND";
+        if is_iend {
+            meta.seen_iend = true;
+        }
         meta.chunks.push(PngChunk { kind, len, crc_ok });
         pos = data_end + 4;
         if is_iend {
@@ -237,6 +284,10 @@ pub fn png_metadata(bytes: &[u8]) -> Result<PngMeta, String> {
     }
     if !seen_ihdr {
         return Err("PNG has no IHDR".into());
+    }
+    if !meta.seen_iend {
+        // Stream ended (cleanly or not) before IEND.
+        meta.truncated = true;
     }
     Ok(meta)
 }
@@ -266,6 +317,10 @@ pub struct JpegMeta {
     pub segments: usize,
     pub exif: Option<ExifSummary>,
     pub has_jfif: bool,
+    /// A start-of-scan segment was seen (image data began).
+    pub seen_sos: bool,
+    /// An end-of-image marker terminated the scan data.
+    pub seen_eoi: bool,
     pub truncated: bool,
 }
 
@@ -452,7 +507,9 @@ fn parse_exif(tiff_data: &[u8]) -> Option<ExifSummary> {
 }
 
 /// Walk JPEG segments to SOS, harvesting SOF dimensions
-/// and the EXIF APP1 summary. Entropy data is not scanned.
+/// and the EXIF APP1 summary, then scan entropy data
+/// for the terminating EOI (stuffed/restart markers
+/// honoured) so a missing scan or EOI reads truncated.
 pub fn jpeg_metadata(bytes: &[u8]) -> Result<JpegMeta, String> {
     if bytes.len() > MAX_IMAGE_META_BYTES {
         return Err("image exceeds metadata byte cap".into());
@@ -468,10 +525,12 @@ pub fn jpeg_metadata(bytes: &[u8]) -> Result<JpegMeta, String> {
         segments: 0,
         exif: None,
         has_jfif: false,
+        seen_sos: false,
+        seen_eoi: false,
         truncated: false,
     };
     let mut pos = 2usize;
-    while pos + 4 <= bytes.len() {
+    while pos + 2 <= bytes.len() {
         if meta.segments >= MAX_JPEG_SEGMENTS {
             meta.truncated = true;
             break;
@@ -480,12 +539,57 @@ pub fn jpeg_metadata(bytes: &[u8]) -> Result<JpegMeta, String> {
             return Err("corrupt JPEG segment marker".into());
         }
         let marker = bytes[pos + 1];
-        if marker == 0xD9 || marker == 0xDA {
-            break; // EOI / SOS: header walk ends
+        if marker == 0xD9 {
+            meta.seen_eoi = true;
+            break; // EOI before any scan: not intact
+        }
+        if marker == 0xDA {
+            // SOS: skip its header segment, then scan the
+            // entropy data for EOI. In entropy data 0xFF is
+            // stuffed as FF00 and restart markers are
+            // FFD0-D7, so FFD9 unambiguously ends the image
+            // (progressive scans repeat SOS; keep scanning
+            // past later segment markers to the final EOI).
+            meta.seen_sos = true;
+            if pos + 4 > bytes.len() {
+                meta.truncated = true;
+                break;
+            }
+            let sos_len = u16::from_be_bytes([bytes[pos + 2], bytes[pos + 3]]) as usize;
+            if sos_len < 2 {
+                return Err("corrupt JPEG segment length".into());
+            }
+            let mut scan = match pos.checked_add(2 + sos_len) {
+                Some(e) if e <= bytes.len() => e,
+                _ => {
+                    meta.truncated = true;
+                    break;
+                }
+            };
+            while scan + 1 < bytes.len() {
+                if bytes[scan] == 0xFF {
+                    match bytes[scan + 1] {
+                        0x00 | 0xD0..=0xD7 => scan += 2, // stuffed / restart
+                        0xD9 => {
+                            meta.seen_eoi = true;
+                            break;
+                        }
+                        0xFF => scan += 1, // fill byte
+                        _ => scan += 2,    // later segment marker (progressive)
+                    }
+                } else {
+                    scan += 1;
+                }
+            }
+            break;
         }
         if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
             pos += 2; // standalone markers carry no length
             continue;
+        }
+        if pos + 4 > bytes.len() {
+            meta.truncated = true;
+            break;
         }
         let seg_len = u16::from_be_bytes([bytes[pos + 2], bytes[pos + 3]]) as usize;
         if seg_len < 2 {
@@ -518,6 +622,11 @@ pub fn jpeg_metadata(bytes: &[u8]) -> Result<JpegMeta, String> {
     }
     if meta.width == 0 || meta.height == 0 {
         return Err("JPEG has no frame header".into());
+    }
+    if !meta.seen_sos || !meta.seen_eoi {
+        // No scan data, or scan data never terminated:
+        // truncated however cleanly the headers ended.
+        meta.truncated = true;
     }
     Ok(meta)
 }
@@ -679,7 +788,7 @@ pub fn image_meta_report(bytes: &[u8]) -> Result<ImageMetaReport, String> {
             detail: m.summary(),
             has_gps: false,
             text_chunks: m.text_chunks.len(),
-            intact: m.all_crc_ok() && !m.truncated,
+            intact: m.all_crc_ok() && m.seen_iend && !m.truncated,
         })
     } else if bytes.starts_with(&[0xFF, 0xD8]) {
         let m = jpeg_metadata(bytes)?;
@@ -690,7 +799,7 @@ pub fn image_meta_report(bytes: &[u8]) -> Result<ImageMetaReport, String> {
             detail: m.summary(),
             has_gps: m.exif.as_ref().is_some_and(|e| e.has_gps),
             text_chunks: 0,
-            intact: !m.truncated,
+            intact: m.seen_sos && m.seen_eoi && !m.truncated,
         })
     } else {
         Err("unsupported image format for metadata".into())
@@ -862,5 +971,77 @@ mod tests {
         assert!(r.intact);
         assert_eq!(r.text_chunks, 1);
         assert!(image_meta_report(b"GIF89a....").is_err());
+    }
+
+    #[test]
+    fn png_missing_iend_not_intact() {
+        let full = sample_png();
+        let iend_len = 12; // len+kind+crc, no data
+        let no_iend = &full[..full.len() - iend_len];
+        let m = png_metadata(no_iend).unwrap();
+        assert!(!m.seen_iend);
+        assert!(m.truncated);
+        assert!(!image_meta_report(no_iend).unwrap().intact);
+        assert!(image_meta_report(&full).unwrap().intact);
+    }
+
+    #[test]
+    fn png_invalid_ihdr_refused() {
+        let ihdr_png = |w: u32, h: u32, depth: u8, color: u8| {
+            let mut png = PNG_SIGNATURE.to_vec();
+            let mut ihdr = Vec::new();
+            ihdr.extend_from_slice(&w.to_be_bytes());
+            ihdr.extend_from_slice(&h.to_be_bytes());
+            ihdr.extend_from_slice(&[depth, color, 0, 0, 0]);
+            png.extend(chunk(b"IHDR", &ihdr));
+            png.extend(chunk(b"IEND", &[]));
+            png
+        };
+        assert!(png_metadata(&ihdr_png(0, 3, 8, 6)).is_err()); // zero width
+        assert!(png_metadata(&ihdr_png(4, 0, 8, 6)).is_err()); // zero height
+        assert!(png_metadata(&ihdr_png(4, 3, 3, 6)).is_err()); // bad bit depth
+        assert!(png_metadata(&ihdr_png(4, 3, 8, 1)).is_err()); // bad color type
+        assert!(png_metadata(&ihdr_png(4, 3, 1, 2)).is_err()); // invalid combo
+        assert!(png_metadata(&ihdr_png(4, 3, 8, 6)).is_ok());
+        // IHDR not first.
+        let mut png = PNG_SIGNATURE.to_vec();
+        png.extend(chunk(b"gAMA", &45455u32.to_be_bytes()));
+        png.extend(&sample_png()[8..]);
+        assert!(png_metadata(&png).is_err());
+    }
+
+    #[test]
+    fn jpeg_missing_sos_or_eoi_not_intact() {
+        // Headers + SOS marker only (the sample): no scan
+        // data, no EOI.
+        let m = jpeg_metadata(&sample_jpeg_with_exif()).unwrap();
+        assert!(m.truncated);
+        assert!(!image_meta_report(&sample_jpeg_with_exif()).unwrap().intact);
+        // SOS with header + entropy (stuffed FF, restart)
+        // + EOI: intact.
+        let mut jpg = sample_jpeg_with_exif();
+        jpg.truncate(jpg.len() - 2); // drop bare SOS marker
+        jpg.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 1, 1, 0, 0, 63, 0]);
+        jpg.extend_from_slice(&[0x11, 0xFF, 0x00, 0x22, 0xFF, 0xD0, 0x33]);
+        jpg.extend_from_slice(&[0xFF, 0xD9]);
+        let m2 = jpeg_metadata(&jpg).unwrap();
+        assert!(m2.seen_sos && m2.seen_eoi && !m2.truncated);
+        assert!(image_meta_report(&jpg).unwrap().intact);
+        // Entropy without EOI: truncated.
+        let no_eoi = &jpg[..jpg.len() - 2];
+        let m3 = jpeg_metadata(no_eoi).unwrap();
+        assert!(m3.seen_sos && !m3.seen_eoi && m3.truncated);
+        // EOI with no SOS at all: not intact.
+        let mut hdr_only = sample_jpeg_with_exif();
+        hdr_only.truncate(hdr_only.len() - 2);
+        hdr_only.extend_from_slice(&[0xFF, 0xD9]);
+        let m4 = jpeg_metadata(&hdr_only).unwrap();
+        assert!(!m4.seen_sos && m4.seen_eoi && m4.truncated);
+    }
+
+    #[test]
+    fn crc32_known_vector() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32(b""), 0);
     }
 }

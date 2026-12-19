@@ -2375,16 +2375,10 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
     let mut fb = Framebuffer::new(w, h);
     draw(app, text, &mut fb, w as f32, h as f32, 1.0);
     let png = encode_png_argb(fb.pixels(), w, h);
-    // Never panic on a render path; never follow a symlink.
-    if std::fs::symlink_metadata(path)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false)
-    {
-        eprintln!("refusing to write render through a symlink");
-        std::process::exit(1);
-    }
-    if let Err(e) = std::fs::write(path, png) {
-        eprintln!("write screenshot png: {e}");
+    // Never panic on a render path; never follow a symlink
+    // (destination or any parent component).
+    if let Err(e) = write_render_png(path, &png) {
+        eprintln!("{e}");
         std::process::exit(1);
     }
     println!("rendered {path} ({w}x{h})");
@@ -2399,7 +2393,14 @@ fn wipe_secret(s: &mut String) {
 }
 
 fn main() {
-    let args = match parse_args(std::env::args().skip(1)) {
+    let argv = match utf8_args(std::env::args_os().skip(1)) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("crabby-security: {e}");
+            std::process::exit(2);
+        }
+    };
+    let args = match parse_args(argv.into_iter()) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("crabby-security: {e}");

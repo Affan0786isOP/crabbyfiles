@@ -10,6 +10,7 @@
 //! tools on Windows) — the plan lists that as an explicit step
 //! instead of pretending the host side alone is seamless.
 
+use crate::exec::shell_escape_posix;
 use crate::vfio::{plan_passthrough, IommuGroup, PassthroughRequest, PciAddress};
 use std::path::PathBuf;
 
@@ -297,6 +298,119 @@ fn valid_tag(tag: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
 }
 
+/// Structural maxima for a spec, independent of host size: a
+/// stored/relayed spec asking for more than this is corrupt or
+/// hostile, not a big VM. (256 vCPUs, 1 TiB RAM, 64 TiB disk,
+/// 16 shared folders — far above any desktop guest.)
+pub const MAX_VCPUS: u32 = 256;
+pub const MAX_RAM_MIB: u32 = 1024 * 1024;
+pub const MAX_DISK_GIB: u32 = 64 * 1024;
+pub const MAX_SHARED_FOLDERS: usize = 16;
+
+/// Lexically normalized path components: `.` dropped, `..`
+/// pops the previous component (clamped at the root for
+/// absolute paths), doubled separators collapsed. A leading
+/// `/` marker keeps absolute and relative spellings distinct.
+/// This is spelling normalization only; symlink/hardlink
+/// identity is [`same_existing_file`]'s job.
+fn normalized_components(path: &std::path::Path) -> Vec<std::ffi::OsString> {
+    use std::path::Component;
+    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    if path.is_absolute() {
+        parts.push(std::ffi::OsString::from("/"));
+    }
+    for component in path.components() {
+        match component {
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => {
+                if parts.last().is_some_and(|last| last != "/" && last != "..") {
+                    parts.pop();
+                } else if !path.is_absolute() {
+                    parts.push(std::ffi::OsString::from(".."));
+                }
+            }
+            Component::Normal(part) => parts.push(part.to_os_string()),
+            Component::Prefix(prefix) => parts.push(prefix.as_os_str().to_os_string()),
+        }
+    }
+    parts
+}
+
+/// True when normalized `ancestor` equals or contains
+/// normalized `descendant`, component-wise (`/vm` contains
+/// `/vm/disk.qcow2`, never `/vm2/disk.qcow2`).
+fn normalized_ancestor_or_equal(ancestor: &std::path::Path, descendant: &std::path::Path) -> bool {
+    let anc = normalized_components(ancestor);
+    let desc = normalized_components(descendant);
+    desc.len() >= anc.len() && desc[..anc.len()] == anc[..]
+}
+
+/// True when both paths exist and are the same file by
+/// device+inode, so hardlinks (different canonical paths, one
+/// inode) and symlinked-parent aliases count as one file.
+/// Canonical-path equality alone misses hardlinks.
+fn same_existing_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata(a), std::fs::metadata(b)) {
+            (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(ca), Ok(cb)) => ca == cb,
+            _ => false,
+        }
+    }
+}
+
+/// Two spec paths collide when their normalized spellings are
+/// equal (`/vm/sub/../disk` vs `/vm/disk`) or they already
+/// exist as the same file (hardlink/symlink alias).
+fn paths_collide(a: &std::path::Path, b: &std::path::Path) -> bool {
+    normalized_components(a) == normalized_components(b) || same_existing_file(a, b)
+}
+
+/// Sensitive share *descendants* beyond the whole-root check
+/// in [`sensitive_share_root`]: a writable share anywhere
+/// under `/proc`, `/sys`, `/dev`, or `/root` hands the guest
+/// kernel/device/root-owned files to modify, and a credential
+/// directory (`.ssh`, `.gnupg`) must not be shared at any
+/// depth, read-only included — the guest would read private
+/// keys. Checked on the normalized spelling and, when the
+/// path exists, its canonical form (a symlink into `/root`
+/// or `~/.ssh` is the same exposure).
+fn sensitive_share_descendant(path: &std::path::Path, read_only: bool) -> bool {
+    fn check(components: &[std::ffi::OsString], read_only: bool) -> bool {
+        let names: Vec<&str> = components.iter().filter_map(|c| c.to_str()).collect();
+        if names.iter().any(|name| matches!(*name, ".ssh" | ".gnupg")) {
+            return true;
+        }
+        !read_only
+            && names.first() == Some(&"/")
+            && names
+                .get(1)
+                .is_some_and(|first| matches!(*first, "proc" | "sys" | "dev" | "root"))
+    }
+    if check(&normalized_components(path), read_only) {
+        return true;
+    }
+    match std::fs::canonicalize(path) {
+        Ok(canonical) => check(&normalized_components(&canonical), read_only),
+        Err(_) => false,
+    }
+}
+
+/// Shell-escape a path for a printed operator step, so a
+/// stored path containing `;`, `$(...)`, or backticks stays
+/// one quoted argument when the step is pasted into a shell.
+fn esc_step_path(path: &std::path::Path) -> String {
+    shell_escape_posix(&path.to_string_lossy())
+}
+
 /// True when `path` names a sensitive host root that must never
 /// be shared with a guest whole (`/`, `/etc`, a user home, kernel
 /// filesystems, ...). The check runs on the lexically normalized
@@ -489,6 +603,30 @@ pub fn validate_vm_spec(spec: &SeamlessVmSpec, host: &HostCaps) -> VmValidation 
     if spec.vcpus == 0 {
         v.errors.push("vCPUs must be at least 1".into());
     }
+    if spec.vcpus > MAX_VCPUS {
+        v.errors.push(format!(
+            "{} vCPUs exceeds the structural maximum of {MAX_VCPUS}",
+            spec.vcpus
+        ));
+    }
+    if spec.ram_mib > MAX_RAM_MIB {
+        v.errors.push(format!(
+            "guest RAM {} MiB exceeds the structural maximum of {MAX_RAM_MIB} MiB (1 TiB)",
+            spec.ram_mib
+        ));
+    }
+    if spec.disk_gib > MAX_DISK_GIB {
+        v.errors.push(format!(
+            "disk of {} GiB exceeds the structural maximum of {MAX_DISK_GIB} GiB (64 TiB)",
+            spec.disk_gib
+        ));
+    }
+    if spec.shared_folders.len() > MAX_SHARED_FOLDERS {
+        v.errors.push(format!(
+            "{} shared folders exceeds the structural maximum of {MAX_SHARED_FOLDERS}",
+            spec.shared_folders.len()
+        ));
+    }
     if host.host_cpus > 0 && spec.vcpus > host.host_cpus {
         v.warnings.push(format!(
             "{} vCPUs on a {}-CPU host will oversubscribe",
@@ -524,14 +662,33 @@ pub fn validate_vm_spec(spec: &SeamlessVmSpec, host: &HostCaps) -> VmValidation 
         v.errors
             .push("VM name must not contain commas or newlines (argv safety)".into());
     }
-    if spec.disk_path.to_string_lossy().contains([',', '\n', '\r']) {
-        v.errors
-            .push("disk image path must not contain commas or newlines (argv safety)".into());
+    match spec.disk_path.to_str() {
+        None => v.errors.push("disk image path is not valid UTF-8".into()),
+        Some(shown) => {
+            if !spec.disk_path.is_absolute() {
+                v.errors
+                    .push(format!("disk image path {shown:?} must be absolute"));
+            }
+            if shown.contains(',') || shown.chars().any(|c| c.is_control()) {
+                v.errors.push(
+                    "disk image path must not contain commas or control                      characters (argv safety)"
+                        .into(),
+                );
+            }
+            if shown.ends_with('/') || spec.disk_path.file_name().is_none() {
+                v.errors
+                    .push(format!("disk image path {shown:?} must name a file"));
+            }
+        }
     }
     if let Some(socket) = &spec.guest_agent_socket {
         // Same rules as the standalone channel plan
         // (virtio_serial.rs): the path lands in a QEMU chardev
         // fragment and must fit sun_path.
+        if socket.to_str().is_none() {
+            v.errors
+                .push("guest-agent socket path is not valid UTF-8".into());
+        }
         let s = socket.to_string_lossy();
         if !socket.is_absolute() {
             v.errors
@@ -660,9 +817,25 @@ pub fn validate_vm_spec(spec: &SeamlessVmSpec, host: &HostCaps) -> VmValidation 
                 folder.tag
             ));
         }
-        if shown.contains([',', '\n', '\r']) {
+        if p.to_str().is_none() {
             v.errors.push(format!(
-                "shared folder {:?} path must not contain commas or newlines (argv safety)",
+                "shared folder {:?} path is not valid UTF-8",
+                folder.tag
+            ));
+        }
+        if shown.contains(',') || shown.chars().any(|c| c.is_control()) {
+            v.errors.push(format!(
+                "shared folder {:?} path must not contain commas or control \
+                 characters (argv safety)",
+                folder.tag
+            ));
+        }
+        if sensitive_share_descendant(p, folder.read_only) {
+            v.errors.push(format!(
+                "shared folder {:?} path {shown:?} is inside a sensitive host \
+                 tree (writable shares under /proc, /sys, /dev, or /root, and \
+                 .ssh/.gnupg credential directories at any access level, are \
+                 never shared with a guest)",
                 folder.tag
             ));
         }
@@ -814,14 +987,10 @@ pub fn validate_vm_spec(spec: &SeamlessVmSpec, host: &HostCaps) -> VmValidation 
         // String equality plus canonical equality when both exist, so a
         // symlinked/hardlinked vars image pointing at the code image (or
         // the shared template) is refused too.
-        let same_file = fw.code_path == fw.vars_path
-            || match (
-                std::fs::canonicalize(&fw.code_path),
-                std::fs::canonicalize(&fw.vars_path),
-            ) {
-                (Ok(a), Ok(b)) => a == b,
-                _ => false,
-            };
+        // Normalized spelling, canonical form, and device+inode:
+        // a vars image hardlinked to the code image has a
+        // different canonical path but is the same file.
+        let same_file = paths_collide(&fw.code_path, &fw.vars_path);
         if same_file {
             v.errors.push(
                 "firmware code and vars must be different files; the vars image is writable per-VM state"
@@ -960,6 +1129,95 @@ pub fn validate_vm_spec(spec: &SeamlessVmSpec, host: &HostCaps) -> VmValidation 
              make frames flow"
                 .into(),
         );
+    }
+    // Cross-field collisions: every per-VM file/socket the plan
+    // hands QEMU or a daemon must be a distinct path (normalized
+    // spelling and, when they exist, device+inode). Two seams
+    // on one path means QEMU binds over the disk, the vars
+    // image doubles as a socket, and so on.
+    let mut unique_paths: Vec<(&str, &std::path::Path)> =
+        vec![("disk image", spec.disk_path.as_path())];
+    if let Some(fw) = &spec.firmware {
+        unique_paths.push(("firmware code", fw.code_path.as_path()));
+        unique_paths.push(("firmware vars", fw.vars_path.as_path()));
+    }
+    if let Some(socket) = &spec.qmp_socket {
+        unique_paths.push(("QMP socket", socket.as_path()));
+    }
+    if let Some(socket) = &spec.spice_socket {
+        unique_paths.push(("SPICE socket", socket.as_path()));
+    }
+    if let Some(socket) = &spec.guest_agent_socket {
+        unique_paths.push(("guest-agent socket", socket.as_path()));
+    }
+    if let Some(socket) = &spec.tpm_socket {
+        unique_paths.push(("TPM socket", socket.as_path()));
+    }
+    if let Some(lg) = &spec.looking_glass {
+        unique_paths.push(("Looking Glass shm", lg.shm_path.as_path()));
+    }
+    for (i, (label_a, path_a)) in unique_paths.iter().enumerate() {
+        for (label_b, path_b) in &unique_paths[i + 1..] {
+            // Code/vars already got their specific error above.
+            if (*label_a, *label_b) == ("firmware code", "firmware vars") {
+                continue;
+            }
+            if paths_collide(path_a, path_b) {
+                v.errors.push(format!(
+                    "{label_a} path {} collides with {label_b} path {}; \
+                     per-VM files and sockets must be distinct paths",
+                    path_a.display(),
+                    path_b.display()
+                ));
+            }
+        }
+    }
+    // A shared folder must not contain (or be) the disk, vars,
+    // code, sockets, or shm file: the guest would reach the
+    // VM's own image/state through the share. Canonical form
+    // of an existing share is checked too, so a symlinked
+    // share root cannot spell past the containment.
+    for folder in &spec.shared_folders {
+        let share_canonical = std::fs::canonicalize(&folder.host_path).ok();
+        for (label, path) in &unique_paths {
+            let contained = normalized_ancestor_or_equal(&folder.host_path, path)
+                || share_canonical.as_deref().is_some_and(|canonical| {
+                    normalized_ancestor_or_equal(canonical, path)
+                        || std::fs::canonicalize(path)
+                            .is_ok_and(|target| normalized_ancestor_or_equal(canonical, &target))
+                });
+            if contained {
+                v.errors.push(format!(
+                    "shared folder {:?} path {} contains the {label} path {}; \
+                     the guest must not reach the VM's own files through a share",
+                    folder.tag,
+                    folder.host_path.display(),
+                    path.display()
+                ));
+            }
+        }
+    }
+    // Nested/overlapping shares with mixed access: a read-only
+    // share inside a writable one (or vice versa) makes the
+    // effective access whichever mount the guest uses, so the
+    // ro promise would be false.
+    for (i, a) in spec.shared_folders.iter().enumerate() {
+        for b in &spec.shared_folders[i + 1..] {
+            if a.read_only != b.read_only
+                && (normalized_ancestor_or_equal(&a.host_path, &b.host_path)
+                    || normalized_ancestor_or_equal(&b.host_path, &a.host_path))
+            {
+                v.errors.push(format!(
+                    "shared folders {:?} ({}) and {:?} ({}) overlap with mixed \
+                     read-only/read-write access; nested shares must agree on \
+                     access or not overlap",
+                    a.tag,
+                    if a.read_only { "ro" } else { "rw" },
+                    b.tag,
+                    if b.read_only { "ro" } else { "rw" },
+                ));
+            }
+        }
     }
     if spec.seamless_windows && !spec.shared_clipboard {
         v.warnings.push(
@@ -1164,7 +1422,12 @@ pub fn build_vm_plan_with_iommu(
         }
         NetworkMode::HostOnly => {
             argv.push("-netdev".into());
-            argv.push("socket,id=net0,listen=:0".into());
+            // Loopback only: a bare "listen=:0" would bind
+            // every host interface, exposing the guest's raw
+            // Ethernet segment to the LAN. Port 0 keeps the
+            // ephemeral-port behavior; see vm_network for the
+            // honest limits of this mode.
+            argv.push("socket,id=net0,listen=127.0.0.1:0".into());
             argv.push("-device".into());
             argv.push("virtio-net-pci,netdev=net0".into());
         }
@@ -1281,7 +1544,7 @@ pub fn build_vm_plan_with_iommu(
     let mut steps = vec![
         format!(
             "Create the disk image if missing: qemu-img create -f qcow2 {} {}G (not run by Crabby)",
-            spec.disk_path.display(),
+            esc_step_path(&spec.disk_path),
             spec.disk_gib
         ),
         if vdagent_channel {
@@ -1302,7 +1565,7 @@ pub fn build_vm_plan_with_iommu(
         steps.push(format!(
             "Connect a SPICE client to unix socket {} (QEMU creates it; \
              keep its parent directory owner-only, there is no ticket)",
-            socket.display()
+            esc_step_path(socket)
         ));
     }
     if let Some(socket) = &spec.guest_agent_socket {
@@ -1313,9 +1576,9 @@ pub fn build_vm_plan_with_iommu(
              client) — the \
              guest-side agent binary is still owed, so no live session \
              is claimed",
-            socket.display(),
+            esc_step_path(socket),
             crate::virtio_serial::GUEST_AGENT_PORT_NAME,
-            socket.display()
+            esc_step_path(socket)
         ));
         steps.push(match spec.guest {
             GuestOs::Linux => format!(
@@ -1338,8 +1601,10 @@ pub fn build_vm_plan_with_iommu(
             SharedFolderBackend::Virtiofs => steps.push(format!(
                 "Shared folder {:?} via virtiofs: vm-run --execute starts its \
                  virtiofsd daemon before QEMU; mount in the Linux \
-                 guest: mount -t virtiofs {} /mnt/{}",
-                folder.tag, folder.tag, folder.tag
+                 guest: mount -t virtiofs {} {}",
+                folder.tag,
+                shell_escape_posix(&folder.tag),
+                shell_escape_posix(&format!("/mnt/{}", folder.tag))
             )),
         }
     }
@@ -1374,10 +1639,10 @@ pub fn build_vm_plan_with_iommu(
              (looking-glass prepare --width {} --height {} --shm {} --execute), \
              run the Looking Glass host service in the guest on a passed-through \
              GPU, and start the host client separately; Crabby spawns neither",
-            lg.shm_path.display(),
+            esc_step_path(&lg.shm_path),
             lg.width,
             lg.height,
-            lg.shm_path.display()
+            esc_step_path(&lg.shm_path)
         ));
     }
     if spec.shared_folders.is_empty() {
@@ -1388,14 +1653,14 @@ pub fn build_vm_plan_with_iommu(
             "QMP monitor socket at {} (created by QEMU at start, parent \
              directory must exist); qmp exec/set-password connect there — \
              socket file permissions are the only access control",
-            socket.display()
+            esc_step_path(socket)
         ));
     }
     if let Some(fw) = &spec.firmware {
         steps.push(format!(
             "UEFI firmware: code {} read-only, per-VM vars {} (copy the OVMF vars template there first if missing; never share one vars file between VMs){}",
-            fw.code_path.display(),
-            fw.vars_path.display(),
+            esc_step_path(&fw.code_path),
+            esc_step_path(&fw.vars_path),
             if fw.secure_boot {
                 "; Secure Boot via SMM, keys must be enrolled in the vars image"
             } else {
@@ -1406,7 +1671,7 @@ pub fn build_vm_plan_with_iommu(
     if let Some(socket) = &spec.tpm_socket {
         steps.push(format!(
             "TPM 2.0 via swtpm: vm-run --execute --tpm-state-dir DIR spawns the guarded swtpm supervisor serving {} before QEMU and stops it after",
-            socket.display()
+            esc_step_path(socket)
         ));
     }
     if spec.guest == GuestOs::Windows {
@@ -2490,6 +2755,180 @@ mod tests {
         assert!(problems[1].contains("SPICE"), "{problems:?}");
         assert_eq!(std::fs::read(&qmp).unwrap(), b"victim");
         assert!(spice.symlink_metadata().unwrap().file_type().is_symlink());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cross_field_collisions_and_share_containment_refused() {
+        let base = || SeamlessVmSpec::windows_default("win", PathBuf::from("/vm/win.qcow2"));
+        // Disk == QMP socket (normalized spelling), vars == disk,
+        // spice == guest-agent, LG == qmp: all collisions.
+        let mut spec = base();
+        spec.qmp_socket = Some(PathBuf::from("/vm/sub/../win.qcow2"));
+        let v = validate_vm_spec(&spec, &host());
+        assert!(v.errors.iter().any(|e| e.contains("collides")), "{v:?}");
+
+        let mut spec = base();
+        spec.firmware = Some(FirmwareSpec {
+            code_path: PathBuf::from("/usr/share/OVMF/OVMF_CODE.fd"),
+            vars_path: PathBuf::from("/vm/win.qcow2"),
+            secure_boot: false,
+        });
+        assert!(!validate_vm_spec(&spec, &host()).is_ok());
+
+        let mut spec = base();
+        spec.spice_socket = Some(PathBuf::from("/run/user/1000/same.sock"));
+        spec.guest_agent_socket = Some(PathBuf::from("/run/user/1000/./same.sock"));
+        let v = validate_vm_spec(&spec, &host());
+        assert!(v.errors.iter().any(|e| e.contains("collides")), "{v:?}");
+
+        let mut spec = base();
+        spec.qmp_socket = Some(PathBuf::from("/run/user/1000/qmp.sock"));
+        spec.looking_glass = Some(LookingGlassVm {
+            shm_path: PathBuf::from("/run/user/1000/qmp.sock"),
+            width: 1920,
+            height: 1080,
+        });
+        assert!(!validate_vm_spec(&spec, &host()).is_ok());
+
+        // Share containing the disk, and share == vars parent.
+        let mut spec = base();
+        spec.shared_folders.push(SharedFolder {
+            host_path: PathBuf::from("/vm"),
+            tag: "vmshare".into(),
+            read_only: true,
+            backend: SharedFolderBackend::NineP,
+        });
+        let v = validate_vm_spec(&spec, &host());
+        assert!(
+            v.errors.iter().any(|e| e.contains("contains the disk")),
+            "{v:?}"
+        );
+        // Sibling prefix is not containment.
+        spec.shared_folders[0].host_path = PathBuf::from("/vm2");
+        assert!(validate_vm_spec(&spec, &host()).is_ok());
+
+        // Mixed ro/rw nested shares refused; same-access nested ok.
+        let mut spec = base();
+        spec.shared_folders = vec![
+            SharedFolder {
+                host_path: PathBuf::from("/home/u/data"),
+                tag: "data".into(),
+                read_only: false,
+                backend: SharedFolderBackend::NineP,
+            },
+            SharedFolder {
+                host_path: PathBuf::from("/home/u/data/inner"),
+                tag: "inner".into(),
+                read_only: true,
+                backend: SharedFolderBackend::NineP,
+            },
+        ];
+        let v = validate_vm_spec(&spec, &host());
+        assert!(v.errors.iter().any(|e| e.contains("mixed")), "{v:?}");
+        spec.shared_folders[1].read_only = false;
+        assert!(validate_vm_spec(&spec, &host()).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sensitive_descendants_caps_and_path_shape_refused() {
+        let share = |path: &str, read_only: bool| {
+            let mut spec = SeamlessVmSpec::windows_default("win", PathBuf::from("/vm/win.qcow2"));
+            spec.shared_folders.push(SharedFolder {
+                host_path: PathBuf::from(path),
+                tag: "share".into(),
+                read_only,
+                backend: SharedFolderBackend::NineP,
+            });
+            validate_vm_spec(&spec, &host())
+        };
+        for path in ["/proc/1", "/sys/kernel", "/dev/shm/x", "/root/docs"] {
+            assert!(!share(path, false).is_ok(), "rw {path}");
+        }
+        for path in [
+            "/home/u/.ssh",
+            "/home/u/.ssh/keys",
+            "/home/u/.gnupg/private",
+        ] {
+            assert!(!share(path, true).is_ok(), "ro {path}");
+            assert!(!share(path, false).is_ok(), "rw {path}");
+        }
+        assert!(share("/home/u/Documents", false).is_ok());
+
+        // Structural maxima.
+        let mut spec = SeamlessVmSpec::windows_default("win", PathBuf::from("/vm/win.qcow2"));
+        spec.vcpus = MAX_VCPUS + 1;
+        assert!(!validate_vm_spec(&spec, &host()).is_ok());
+        spec.vcpus = 4;
+        spec.ram_mib = MAX_RAM_MIB + 1;
+        assert!(!validate_vm_spec(&spec, &host()).is_ok());
+        spec.ram_mib = 8192;
+        spec.disk_gib = MAX_DISK_GIB + 1;
+        assert!(!validate_vm_spec(&spec, &host()).is_ok());
+        spec.disk_gib = 64;
+        spec.shared_folders = (0..=MAX_SHARED_FOLDERS)
+            .map(|i| SharedFolder {
+                host_path: PathBuf::from(format!("/home/u/share{i}")),
+                tag: format!("share{i}"),
+                read_only: true,
+                backend: SharedFolderBackend::NineP,
+            })
+            .collect();
+        assert!(!validate_vm_spec(&spec, &host()).is_ok());
+
+        // Relative / control-char disk and share paths.
+        let spec = SeamlessVmSpec::windows_default("win", PathBuf::from("relative.qcow2"));
+        assert!(!validate_vm_spec(&spec, &host()).is_ok());
+        let spec = SeamlessVmSpec::windows_default("win", PathBuf::from("/vm/bad\u{1b}.qcow2"));
+        assert!(!validate_vm_spec(&spec, &host()).is_ok());
+        assert!(!share("/home/u/bad\u{7}", true).is_ok());
+        assert!(!share("relative/share", true).is_ok());
+        // Non-UTF8 disk/share/guest-agent paths.
+        use std::os::unix::ffi::OsStringExt;
+        let bad = PathBuf::from(std::ffi::OsString::from_vec(b"/vm/bad\xff.qcow2".to_vec()));
+        let spec = SeamlessVmSpec::windows_default("win", bad.clone());
+        assert!(!validate_vm_spec(&spec, &host()).is_ok());
+        let mut spec = SeamlessVmSpec::windows_default("win", PathBuf::from("/vm/win.qcow2"));
+        spec.guest_agent_socket = Some(bad);
+        assert!(!validate_vm_spec(&spec, &host()).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn operator_steps_shell_escape_hostile_paths() {
+        // `;`, `$(...)`, and backticks in a stored disk path must
+        // reach the printed qemu-img step as one quoted argument.
+        let spec = SeamlessVmSpec::windows_default("win", PathBuf::from("/vm/a;$(id)`id`.qcow2"));
+        let plan = build_vm_plan(&spec, &host(), "qemu-system-x86_64").unwrap();
+        let step = &plan.steps[0];
+        assert!(step.contains("'/vm/a;$(id)`id`.qcow2'"), "{step}");
+        assert!(!step.contains("qcow2 /vm/a;"), "{step}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn firmware_vars_hardlink_to_code_refused() {
+        let base =
+            std::env::temp_dir().join(format!("crabby-vm-fw-hardlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let code = base.join("OVMF_CODE.fd");
+        let vars = base.join("vars.fd");
+        std::fs::write(&code, b"code").unwrap();
+        std::fs::hard_link(&code, &vars).unwrap();
+        let mut spec = SeamlessVmSpec::windows_default("win", PathBuf::from("/vm/win.qcow2"));
+        spec.firmware = Some(FirmwareSpec {
+            code_path: code,
+            vars_path: vars,
+            secure_boot: false,
+        });
+        let v = validate_vm_spec(&spec, &host());
+        assert!(
+            v.errors.iter().any(|e| e.contains("different files")),
+            "{v:?}"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

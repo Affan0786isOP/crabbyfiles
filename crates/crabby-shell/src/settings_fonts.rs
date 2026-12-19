@@ -279,6 +279,9 @@ impl FontInventory {
                     "hidden" => false,
                     _ => return None,
                 };
+                if it.next().is_some() {
+                    return None;
+                }
                 inv.install(FontFace {
                     family: unesc(family),
                     style: unesc(style),
@@ -353,22 +356,48 @@ impl FontsSettings {
         lines.join("\n")
     }
 
-    pub fn from_text(text: &str) -> FontsSettings {
+    /// Counted parse for the backend boundary: oversize is
+    /// an error (never silently defaults), an invalid
+    /// boolean or preview is counted (never silently
+    /// false/ignored), and inventory corruption adds up.
+    pub fn from_text_counted(text: &str) -> Result<(FontsSettings, usize), String> {
+        if text.len() > MAX_TEXT_BYTES + 4096 {
+            return Err(format!(
+                "fonts settings text is {} bytes (max {})",
+                text.len(),
+                MAX_TEXT_BYTES + 4096
+            ));
+        }
         let mut s = FontsSettings::default();
+        let mut skipped = 0usize;
         let mut rest = Vec::new();
         for line in text.lines() {
             match line.trim().split_once('=') {
                 Some(("fonts.preview", v)) => {
-                    let _ = s.set_preview(&unesc(v));
+                    if s.set_preview(&unesc(v)).is_err() {
+                        skipped += 1;
+                    }
                 }
-                Some(("fonts.show_hidden", v)) => s.show_hidden = v == "true",
+                Some(("fonts.show_hidden", v)) => match v.trim() {
+                    "true" => s.show_hidden = true,
+                    "false" => s.show_hidden = false,
+                    _ => skipped += 1,
+                },
                 _ => rest.push(line),
             }
         }
-        if let Ok((inv, _)) = FontInventory::from_text(&rest.join("\n")) {
-            s.inventory = inv;
-        }
-        s
+        let (inv, inv_skipped) =
+            FontInventory::from_text(&rest.join("\n")).map_err(|e| e.to_string())?;
+        s.inventory = inv;
+        skipped += inv_skipped;
+        Ok((s, skipped))
+    }
+
+    /// Lossy convenience parse; backend uses counted.
+    pub fn from_text(text: &str) -> FontsSettings {
+        Self::from_text_counted(text)
+            .map(|(s, _)| s)
+            .unwrap_or_default()
     }
 }
 
@@ -491,5 +520,20 @@ mod rows_tests {
         let rows = FontsSettings::default().rows();
         assert!(rows.iter().any(|r| r.id == "fonts.show_hidden"));
         assert!(rows.iter().any(|r| r.id == "fonts.preview"));
+    }
+}
+
+#[cfg(test)]
+mod integrity_tests {
+    use super::*;
+
+    #[test]
+    fn counted_parse_garbage_bool_preview_and_oversize() {
+        let long_preview = "x".repeat(MAX_PREVIEW_LEN + 1);
+        let text = format!("fonts.show_hidden=banana\nfonts.preview={long_preview}\n");
+        let (s, skipped) = FontsSettings::from_text_counted(&text).unwrap();
+        assert_eq!(skipped, 2);
+        assert!(!s.show_hidden);
+        assert!(FontsSettings::from_text_counted(&"x".repeat(MAX_TEXT_BYTES + 4097)).is_err());
     }
 }
