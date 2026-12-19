@@ -31,6 +31,10 @@ gaming import <settings.txt> [--program <exe>] |
   vm guest <registry.txt> <name> plan |
   status [--status-file PATH] |
   serve [--execute] [guest-agent serve flags...] |
+  vm disk <registry.txt> <name> plan|status|inspect|
+  snapshot-create <snap>|snapshot-revert <snap>|
+  snapshot-delete <snap>|clone <dest.qcow2>|resize <gib>
+  [--image-registry FILE --state stopped [--execute]] |
   learn show|consent|record-failure|record-success|recommend|
   forget|exclude|include|prune <store>`.
 `run`/`vm-run`/`open` are dry-run by default; only `--execute`
@@ -999,6 +1003,47 @@ refuse to launch, and `assoc decide` stays decision-only.
   refuses the write rather than silently dropping lines, and the
   write is atomic owner-only with symlinked targets refused. The
   shell UI does not call this yet.
+
+## Managed VM disk bridge (`vm disk`)
+
+`vm disk <registry.txt> <name> plan|status|inspect` resolves a
+registered VM to its saved disk path and probes that path
+read-only: `plan` renders the disk plan and exits 0, `status`
+exits 0 only when the disk is ready, and `inspect` adds the
+image-inspection detail (format, header verification, sizes,
+backing file, warnings) behind the verdict, with the same
+exit rule. A missing disk is reported not-ready; a symlinked
+disk path is refused rather than followed. Nothing is created
+or modified by these actions.
+
+The mutating actions — `snapshot-create <snap>`,
+`snapshot-revert <snap>`, `snapshot-delete <snap>`,
+`clone <dest.qcow2>`, and grow-only `resize <gib>` — are the
+managed counterpart of raw `image snapshot-*|clone|resize`:
+instead of retyping the disk path and image-registry id, the
+operator names the VM, and the bridge resolves the image
+registry entry registered for the spec's exact disk path
+(snapshots are then resolved by name within that image). A
+disk with no exact-path entry, or an unknown snapshot name,
+is refused with the remedy rather than guessed at. Mutating
+actions require `--image-registry FILE` and `--state stopped`,
+are dry-run unless `--execute`, and delegate to the same
+vmimage `qemu-img` argv plans, guarded executor, and
+exit-0-only image-registry write-back (snapshot create/delete)
+as the raw image CLI. Argument validation is strict (exit 2:
+unknown or repeated flags, missing values, mutating flags on
+read-only actions, missing `--image-registry`/`--state`, a
+`--state` other than exactly `stopped`, an invalid snapshot
+name, a non-canonical resize size) and happens before either
+registry is read.
+
+Honest limits: `--state stopped` is operator-asserted, not
+probed — the bridge has no live VM-state source, so asserting
+it for a running VM is exactly as dangerous as with the raw
+image CLI. Evidence is fixture disks/registries and a fake
+`qemu-img` on PATH for dry runs; live `qemu-img` execution
+against a real image and any live QEMU guest proof are still
+owed.
 
 ## Screenshots
 
