@@ -47,7 +47,7 @@ use crabby_installer::model::{
     LANGUAGES, TIMEZONES,
 };
 use crabby_installer::persistence::{
-    check_conf, read_conf_file, status_from_facts, Encryption, PersistencePlan, TEMPLATE_CONF,
+    check_conf, read_conf_file, status_from_reads, Encryption, PersistencePlan, TEMPLATE_CONF,
 };
 use crabby_installer::recovery_surface::{
     notice_lines, probe_recovery_path, probe_recovery_path_reprobed, RecoveryKind, RecoveryNotice,
@@ -698,7 +698,7 @@ impl App {
                 "toggle:autologin" => s.user.autologin = !s.user.autologin,
                 "toggle:admin" => s.user.admin = !s.user.admin,
                 "alongside:-" => s.alongside_gib = s.alongside_gib.saturating_sub(8).max(8),
-                "alongside:+" => s.alongside_gib = (s.alongside_gib + 8).min(400),
+                "alongside:+" => s.alongside_gib = s.alongside_gib.saturating_add(8).min(400),
                 "toggle:persist" => {
                     s.persistence = if s.persistence.is_some() {
                         None
@@ -725,7 +725,7 @@ impl App {
                 }
                 "persist:+" => {
                     if let Some(p) = &mut s.persistence {
-                        p.size_gib = (p.size_gib + 4).min(128);
+                        p.size_gib = p.size_gib.saturating_add(4).min(128);
                     }
                 }
                 "nav:back" => {
@@ -2507,7 +2507,18 @@ fn draw_partitions(
                     if part.uuid.is_empty() {
                         String::new()
                     } else {
-                        format!("  uuid:{}", &part.uuid[..part.uuid.len().min(13)])
+                        format!(
+                            "  uuid:{}",
+                            part.uuid.get(..part.uuid.len().min(13)).unwrap_or(
+                                &part.uuid[..part
+                                    .uuid
+                                    .char_indices()
+                                    .map(|(i, _)| i)
+                                    .take_while(|i| *i <= 13)
+                                    .last()
+                                    .unwrap_or(0)]
+                            )
+                        )
                     }
                 );
                 text.draw(
@@ -3738,6 +3749,31 @@ mod cli_tests {
     }
 
     #[test]
+    fn invoke_manifest_refuses_symlink_and_fifo() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-invoke-manifest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("manifest.txt");
+        std::fs::write(&real, "sealed\n").unwrap();
+        assert_eq!(super::read_invoke_manifest(&real).unwrap(), "sealed\n");
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.txt");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert!(super::read_invoke_manifest(&link).is_err());
+            let fifo = dir.join("fifo");
+            assert!(std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success());
+            assert!(super::read_invoke_manifest(&fifo).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn recovery_manifest_read_is_bounded_and_verified() {
         let dir =
             std::env::temp_dir().join(format!("crabby-recovery-manifest-{}", std::process::id()));
@@ -4178,6 +4214,24 @@ fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
     std::fs::write(dest, png).map_err(|e| format!("write screenshot png: {e}"))
 }
 
+/// Read the `--invoke-helper` manifest file: O_NOFOLLOW
+/// regular file only, hard-capped, UTF-8.
+fn read_invoke_manifest(path: &std::path::Path) -> Result<String, String> {
+    use crabby_installer::helper::MAX_REQUEST_BYTES;
+    use std::io::Read;
+    let file = crabby_installer::open_nofollow_regular_file(path)
+        .map_err(|e| format!("manifest {}: {e}", path.display()))?;
+    let mut text = String::new();
+    let n = file
+        .take(MAX_REQUEST_BYTES as u64 + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| format!("manifest {}: {e}", path.display()))?;
+    if n > MAX_REQUEST_BYTES {
+        return Err(format!("manifest exceeds {MAX_REQUEST_BYTES} bytes"));
+    }
+    Ok(text)
+}
+
 /// GUI-side gate-1 helper invocation (`helper_client`):
 /// preflight locally, launch the helper under pkexec, send
 /// the sealed request over its one-shot socket, render the
@@ -4185,9 +4239,7 @@ fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
 /// invocation failed, 2 usage error. `--dry-run` prints the
 /// exact argv plan (never any secret) and spawns nothing.
 fn run_invoke_helper_cli(args: &[String]) -> i32 {
-    use crabby_installer::helper::{
-        HelperRequest, Secret, SecretPresence, MAX_REQUEST_BYTES, MAX_SECRET_BYTES,
-    };
+    use crabby_installer::helper::{HelperRequest, Secret, SecretPresence, MAX_SECRET_BYTES};
     use crabby_installer::helper_client::{
         default_helper_path, invoke, plan_argv, preflight_secrets, HelperInvocation, HelperMode,
     };
@@ -4298,42 +4350,15 @@ fn run_invoke_helper_cli(args: &[String]) -> i32 {
         eprintln!("crabby-installer: {usage}");
         return 2;
     };
-    // Bounded regular-file manifest read: a fifo/huge manifest
-    // must not hang or load whole before preflight.
-    let manifest_text = {
-        use std::io::Read;
-        let meta = match std::fs::symlink_metadata(&manifest) {
-            Ok(m) if m.is_file() => m,
-            Ok(_) => {
-                eprintln!(
-                    "crabby-installer: manifest {} is not a regular file",
-                    manifest.display()
-                );
-                return 1;
-            }
-            Err(e) => {
-                eprintln!("crabby-installer: manifest {}: {e}", manifest.display());
-                return 1;
-            }
-        };
-        if meta.len() > MAX_REQUEST_BYTES as u64 {
-            eprintln!("crabby-installer: manifest exceeds {MAX_REQUEST_BYTES} bytes");
+    // Bounded nofollow regular-file manifest read: a
+    // symlink/fifo/huge manifest must not be followed, hang,
+    // or load whole before preflight (single open, no
+    // stat-then-open swap window).
+    let manifest_text = match read_invoke_manifest(&manifest) {
+        Ok(text) => text,
+        Err(e) => {
+            eprintln!("crabby-installer: {e}");
             return 1;
-        }
-        let mut text = String::new();
-        match std::fs::File::open(&manifest).and_then(|f| {
-            f.take(MAX_REQUEST_BYTES as u64 + 1)
-                .read_to_string(&mut text)
-        }) {
-            Ok(n) if n <= MAX_REQUEST_BYTES => text,
-            Ok(_) => {
-                eprintln!("crabby-installer: manifest exceeds {MAX_REQUEST_BYTES} bytes");
-                return 1;
-            }
-            Err(e) => {
-                eprintln!("crabby-installer: manifest {}: {e}", manifest.display());
-                return 1;
-            }
         }
     };
     let request = HelperRequest {
@@ -4904,6 +4929,19 @@ fn launch_recovery_placement(
 /// `CRABBY_INSTALLER_THEME` validation: an invalid value is a
 /// usage error (rc2), exactly like an invalid `--theme`, never
 /// silently ignored in favour of the default.
+/// Environment value, refusing non-UTF-8 instead of silently
+/// treating it as unset (`env::var(..).ok()` did exactly
+/// that, while an invalid UTF-8 value was rc2).
+fn env_utf8(name: &str) -> Result<Option<String>, String> {
+    match std::env::var_os(name) {
+        None => Ok(None),
+        Some(v) => v
+            .into_string()
+            .map(Some)
+            .map_err(|_| format!("{name} is not valid UTF-8")),
+    }
+}
+
 fn env_theme(value: Option<String>) -> Result<Option<ThemeKind>, String> {
     match value {
         None => Ok(None),
@@ -5020,19 +5058,23 @@ fn main() {
     if args.persistence_status {
         // Read-only probe: cmdline + mounts + label presence.
         // Never mounts, unlocks or writes anything.
+        // A failed fact read is unknown/inconsistent with a
+        // nonzero exit, never empty-facts "not active" rc0.
         let cmdline =
-            crabby_installer::read_kernel_text(std::path::Path::new("/proc/cmdline"), 256 * 1024)
-                .unwrap_or_default();
+            crabby_installer::read_kernel_text(std::path::Path::new("/proc/cmdline"), 256 * 1024);
         let mounts = crabby_installer::read_kernel_text(
             std::path::Path::new("/proc/mounts"),
             4 * 1024 * 1024,
-        )
-        .unwrap_or_default();
-        let label_present = std::path::Path::new("/dev/disk/by-label/persistence").exists();
-        println!(
-            "{}",
-            status_from_facts(&cmdline, &mounts, label_present).render()
         );
+        let label_present = std::path::Path::new("/dev/disk/by-label/persistence").exists();
+        let status = status_from_reads(cmdline, mounts, label_present);
+        println!("{}", status.render());
+        if matches!(
+            status,
+            crabby_installer::persistence::PersistenceStatus::Inconsistent(_)
+        ) {
+            std::process::exit(1);
+        }
         return;
     }
     if let Some(file) = &args.check_persistence {
@@ -5179,14 +5221,14 @@ fn main() {
         return;
     }
 
-    let env_theme = match env_theme(std::env::var("CRABBY_INSTALLER_THEME").ok()) {
+    let env_theme = match env_utf8("CRABBY_INSTALLER_THEME").and_then(env_theme) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("crabby-installer: {e}");
             std::process::exit(2);
         }
     };
-    let env_step = match env_step(std::env::var("CRABBY_INSTALLER_STEP").ok()) {
+    let env_step = match env_utf8("CRABBY_INSTALLER_STEP").and_then(env_step) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("crabby-installer: {e}");
@@ -5233,8 +5275,13 @@ fn main() {
     // cannot be read or verified surfaces as a corrupt-style
     // refusal notice (never a silent fallback).
     if mode == GuiMode::Installer {
-        let env_journal = std::env::var(JOURNAL_ENV).ok();
-        let env_state_dir = std::env::var(STATE_DIR_ENV).ok();
+        let (env_journal, env_state_dir) = match (env_utf8(JOURNAL_ENV), env_utf8(STATE_DIR_ENV)) {
+            (Ok(j), Ok(s)) => (j, s),
+            (Err(e), _) | (_, Err(e)) => {
+                eprintln!("crabby-installer: {e}");
+                std::process::exit(2);
+            }
+        };
         match launch_recovery_placement(
             args.recovery_journal.as_deref(),
             env_journal.as_deref(),
@@ -5287,10 +5334,16 @@ fn main() {
         ThemeKind::Glass => ThemeChoice::Glass,
     };
     let text = Text::load();
-    let render = args
-        .render
-        .clone()
-        .or_else(|| std::env::var("CRABBY_INSTALLER_RENDER").ok());
+    let render = match args.render.clone() {
+        Some(p) => Some(p),
+        None => match env_utf8("CRABBY_INSTALLER_RENDER") {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("crabby-installer: {e}");
+                std::process::exit(2);
+            }
+        },
+    };
     if let Some(path) = render {
         let (w, h) = (1280u32, 820u32);
         let mut fb = Framebuffer::new(w, h);

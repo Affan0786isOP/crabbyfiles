@@ -25,6 +25,13 @@ static mut HEAP_BASE: u64 = 0;
 /// Initialize the heap over `[base, base+len)` (identity-mapped
 /// frames). Returns false if the arena is unusable.
 pub fn init(base: u64, len: usize, serial: &mut Serial) -> bool {
+    // Null/misaligned/wrapping arena, or re-init over live
+    // allocations, must fail rather than construct a wild slice.
+    let already = unsafe { (*core::ptr::addr_of!(HEAP)).is_some() };
+    if already || base == 0 || base % 4096 != 0 || base.checked_add(len as u64).is_none() {
+        let _ = writeln!(serial, "heap: init refused base={:#x} len={}", base, len);
+        return false;
+    }
     let arena = unsafe { core::slice::from_raw_parts_mut(base as *mut u8, len) };
     match Heap::new(arena) {
         Ok(heap) => {

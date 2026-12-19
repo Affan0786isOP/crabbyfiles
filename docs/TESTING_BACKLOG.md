@@ -2355,3 +2355,84 @@ app, the testing still owed before the app can be called done.
       scan on a large profile, process_report on real
       Linux/Windows processes, XMP embed on real
       JPEG/PNG/WebP photos, CardDAV against a real server
+
+## Integrator union: lane 5 onto main bad4bee4 (2026-12-19)
+- [ ] Full `cargo test -p crabby-shell` suite at end gate
+      on the union tree (targeted journal/search/registry/
+      deeplink/apply-engine subsets run offline at union;
+      CI stays disabled_manually)
+- [ ] Real-host proof: journal undo/redo on applet-backend
+      pages (advanced / explorer_options / speech) resyncs
+      backend state and re-runs the host executor on
+      GNOME/Windows/macOS; host-page undo re-applies;
+      backend-write undo stored-only copy in the GUI
+- [ ] Remy Leap-12 surfaces (Paint/Text Editor/Terminal/
+      Calculator/Clock/Clipboard): full offline suites per
+      crate at end gate, Light/Dark/Glass renders for new
+      UI states, real-input proof on Windows/macOS
+- [ ] Compat union status bridges (VM/prefix/profile/
+      gaming/learn/image): live QEMU guest + real
+      Proton/Wine prefix proof; fixture/status-seam
+      evidence only so far
+- [ ] Agent catalog bus dispatch for every verb counted in
+      the 761 pin (facade-only verbs still owed dispatch
+      tests where noted in `crates/crabby-agent/src/apps.rs`)
+- [ ] Light/Dark/Glass captures owed for Leap-14 and Glint
+      depth-superset surfaces landed on main without
+      renders (gallery still 2,163); #695 Clock landed in
+      bad4bee4, its surfaces included
+
+## Settings round-2 registry wiring (2026-12-19, chief lane 5)
+- [ ] Real-host proof for the twelve round-2 surfaces:
+      GNOME gsettings/dbus writes + read-back from the
+      Settings GUI, Windows HKCU/ConsentStore legs, macOS
+      defaults legs (MockRunner/fixture only so far)
+- [ ] Visual pass on a real display: round-2 apply-button
+      rows + confirmation dialogs + Partial/Refused status
+      lines in Light/Dark/Glass; headless gallery captures
+      for the new host pages
+- [ ] Full `cargo test -p crabby-shell` suite at end gate
+      (targeted settings_registry/settings_apply_engine
+      subsets run offline this cycle)
+
+## Shell/Settings/Search depth: journal + deep links (2026-12-19, chief lane 5)
+- [ ] Undo/redo GUI affordances (Ctrl+Z / Ctrl+Shift+Z /
+      Ctrl+Y, Search actions, CLI) real-input proof with
+      Light/Dark/Glass status lines (see affordances
+      section below)
+- [ ] Real-host proof: undo on a host-module page re-applies
+      through the executor on GNOME/Windows/macOS;
+      backend-write row undo stored-only copy verified in
+      the GUI
+- [ ] Full `cargo test -p crabby-shell` suite at end gate
+      (targeted settings subsets run offline this cycle;
+      one pre-existing failure in
+      `config_change_batch_dry_run_and_journal` from the
+      round-2 batch mapping was fixed this cycle)
+
+## Settings journal undo/redo affordances (2026-12-19, chief lane 5)
+- [x] Offline unit tests: journal status labels skip
+      redacted entries and track the cursor (no secret text
+      in labels); Search journal actions offered only when
+      the host corpus reports undo/redo available (builtin
+      agent corpus offers none)
+- [ ] Real-input proof: Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y in
+      Settings and Search "Undo last settings change"
+      activation on a real display, Light/Dark/Glass status
+      lines; CLI `settings undo|redo|journal` against a
+      seeded journal on GNOME/Windows/macOS
+
+## Shell/Settings/Search hostile-input hardening (2026-12-19, chief lane 5)
+- [ ] Real-input proof: Search overlay with a host corpus
+      containing duplicate installed-app/recent ids and
+      control-char subtitles renders one cleaned row per
+      id in Light/Dark/Glass; Settings journal status
+      labels match the entry undo/redo actually restores
+      when redacted entries sit at the cursor
+- [ ] Planted-file proof on a real profile: oversized /
+      FIFO / corrupt `settings-journal.txt` and
+      `search-history.txt` read as empty-or-valid-prefix
+      without blocking Settings/Search startup
+- [ ] Full `cargo test -p crabby-shell` suite at end gate
+      (targeted journal/search/registry subsets run
+      offline this cycle; see commit message for results)

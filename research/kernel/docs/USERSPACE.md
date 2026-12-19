@@ -53,6 +53,16 @@ Each process root is built fresh:
    R+W+NX), 8-page stack R+W+NX under a guard page at fixed
    `USER_STACK_TOP`, brk pages R+W+NX as they grow.
 
+An image whose segment pages overlap the user stack, its guard
+page, or the LAPIC/IOAPIC MMIO pages is refused before mapping:
+otherwise the stack mapping would silently overwrite image pages,
+or an image page could replace the uncacheable MMIO mapping and
+turn timer EOI into a write to a user frame. Forged brk fields
+likewise cannot drive mapping sync; the shell checks brk
+invariants and mapped-range consistency before mapping or
+unmapping, and a brk query never reports a forged break outside
+the user window.
+
 Intermediate entries on the path to a user leaf get U/S set
 (`paging::map_page_4k` upgrades them); leaves decide access, so
 identity leaves sharing the PDPT stay supervisor-only. Before a
@@ -73,8 +83,10 @@ no relocations — image must be position-independent). Rejected,
 not ignored: `PT_INTERP`, `PT_DYNAMIC`, `PT_TLS`, W+X (segment or
 shared page), write/execute-only segments (x86 has no
 read-disable to honor), segments/entry outside the user window,
-file ranges outside the image, incongruent alignment, >16 load
-segments, >16 MiB mapped span. All offset arithmetic is
+file ranges outside the image, wrapping `file_offset + filesz`,
+entry outside an executable file-backed segment, an `AT_PHDR`
+table outside a file-backed segment, incongruent alignment, >16
+load segments, >16 MiB mapped span. All offset arithmetic is
 overflow-checked; a hostile ELF is the expected input class.
 
 Load plan is page-granular (`elf::page_info`): union permissions

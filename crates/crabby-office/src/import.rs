@@ -4051,8 +4051,9 @@ fn import_odt(pkg: &Package, title: Option<&str>, w: &mut Warnings) -> Result<Do
 
 /// Convert an ODF `table:formula` (`of:=SUM([.A1:.A3])`,
 /// `oooc:=A1+B1`) to a Crabby formula, or `None` when it uses
-/// constructs the evaluator cannot run (external references,
-/// array constants...). Cross-sheet refs convert to
+/// constructs the evaluator cannot run (external references
+/// ...). Array constants convert (`{1|2;3|4}` OpenFormula to
+/// `{1,2;3,4}`); cross-sheet refs convert to
 /// `Sheet!A1` form (Leap-23). Callers keep the cached cell
 /// value and warn on `None`.
 fn odf_formula_to_crabby(formula: &str) -> Option<String> {
@@ -4064,6 +4065,9 @@ fn odf_formula_to_crabby(formula: &str) -> Option<String> {
     let mut out = String::new();
     let chars: Vec<char> = body.chars().collect();
     let mut i = 0;
+    // Inside `{...}`: `|` is the column separator and `;` the
+    // row separator (outside, `;` separates arguments).
+    let mut array_depth = 0usize;
     while i < chars.len() {
         match chars[i] {
             '"' => {
@@ -4079,6 +4083,7 @@ fn odf_formula_to_crabby(formula: &str) -> Option<String> {
                     i += 1;
                 }
             }
+            '[' if array_depth > 0 => return None, // no refs in a constant
             '[' => {
                 // Bracketed reference: [.A1], [$Sheet1.$A$1],
                 // [.A1:.A3], ['My Sheet'.A1]...
@@ -4089,7 +4094,29 @@ fn odf_formula_to_crabby(formula: &str) -> Option<String> {
                 i = end + 1;
             }
             ';' => {
+                out.push(if array_depth > 0 { ';' } else { ',' });
+                i += 1;
+            }
+            '|' if array_depth > 0 => {
                 out.push(',');
+                i += 1;
+            }
+            '|' => return None,
+            ',' if array_depth > 0 => return None,
+            '{' => {
+                if array_depth > 0 {
+                    return None; // nested array constant
+                }
+                array_depth += 1;
+                out.push('{');
+                i += 1;
+            }
+            '}' => {
+                if array_depth == 0 {
+                    return None;
+                }
+                array_depth -= 1;
+                out.push('}');
                 i += 1;
             }
             c if c.is_ascii_alphabetic() => {
@@ -4104,6 +4131,17 @@ fn odf_formula_to_crabby(formula: &str) -> Option<String> {
                     i += 1;
                 }
                 let ident: String = chars[start..i].iter().collect();
+                if array_depth > 0
+                    && (ident.eq_ignore_ascii_case("TRUE") || ident.eq_ignore_ascii_case("FALSE"))
+                    && chars.get(i) == Some(&'(')
+                    && chars.get(i + 1) == Some(&')')
+                {
+                    // A boolean constant, however the writer
+                    // spelled it; Crabby constants are bare.
+                    out.push_str(&ident.to_ascii_uppercase());
+                    i += 2;
+                    continue;
+                }
                 // Implemented COM.MICROSOFT.* spellings map
                 // back to the bare Crabby name; anything else
                 // copies verbatim (and keeps its cached value
@@ -4154,12 +4192,14 @@ fn odf_formula_to_crabby(formula: &str) -> Option<String> {
                     None => out.push_str(&ident),
                 }
             }
-            '{' | '}' => return None, // array constants
             c => {
                 out.push(c);
                 i += 1;
             }
         }
+    }
+    if array_depth != 0 {
+        return None;
     }
     Some(out)
 }
@@ -6350,6 +6390,28 @@ mod tests {
             odf_formula_to_crabby("of:=COM.MICROSOFT.SORT([.A1:.A3])").as_deref(),
             Some("SORT(A1:A3)")
         );
+        // Array constants: OpenFormula `{1|2;3|4}` converts,
+        // argument `;` still becomes `,`, boolean constants
+        // normalise to bare TRUE/FALSE, and malformed arrays
+        // (nested, ref element, comma separator, unclosed)
+        // refuse so the caller keeps the cached value.
+        assert_eq!(
+            odf_formula_to_crabby("of:=SUM({1|2;3|4};[.A1])").as_deref(),
+            Some("SUM({1,2;3,4},A1)")
+        );
+        assert_eq!(
+            odf_formula_to_crabby("of:=INDEX({TRUE()|FALSE};1)").as_deref(),
+            Some("INDEX({TRUE,FALSE},1)")
+        );
+        assert_eq!(
+            odf_formula_to_crabby("of:=CONCAT({\"a|b;c\"};[.A1])").as_deref(),
+            Some("CONCAT({\"a|b;c\"},A1)")
+        );
+        assert_eq!(odf_formula_to_crabby("of:=SUM({{1|2}})"), None);
+        assert_eq!(odf_formula_to_crabby("of:=SUM({[.A1]|2})"), None);
+        assert_eq!(odf_formula_to_crabby("of:=SUM({1,2})"), None);
+        assert_eq!(odf_formula_to_crabby("of:=SUM({1|2)"), None);
+        assert_eq!(odf_formula_to_crabby("of:=SUM(A1|B1)"), None);
         assert_eq!(normalize_xlsx_formula("_xlfn.XLOOKUPX(A1)"), None);
         assert_eq!(normalize_xlsx_formula("_xlfn.MAXIFSX(A1)"), None);
         // LibreOffice ODS spelling maps back; the prefix text

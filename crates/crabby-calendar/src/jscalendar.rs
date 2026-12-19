@@ -334,7 +334,10 @@ fn parse_str(b: &[u8], pos: &mut usize) -> JsCalResult<String> {
 pub fn parse_local_datetime(s: &str) -> JsCalResult<DateTime> {
     let bad = || JsCalError::Malformed(format!("LocalDateTime {s}"));
     let b = s.as_bytes();
+    // Fixed-offset slicing below is only safe on ASCII: a
+    // multibyte char straddling an offset would panic.
     if b.len() < 19
+        || !b[..19].is_ascii()
         || b[4] != b'-'
         || b[7] != b'-'
         || b[10] != b'T'
@@ -499,6 +502,36 @@ fn int_list(v: Option<&JVal>) -> Vec<i64> {
         .unwrap_or_default()
 }
 
+/// Validate a JSCalendar integer list against its RFC 5545
+/// range. Out-of-range entries are dropped with one loss note
+/// per field -- never wrapped by a narrowing cast into a
+/// different, plausible-looking recurrence (byHour 256 must
+/// not become hour 0).
+fn ranged_list<T>(
+    values: Vec<i64>,
+    field: &str,
+    valid: impl Fn(i64) -> bool,
+    losses: &mut Vec<String>,
+) -> Vec<T>
+where
+    T: TryFrom<i64>,
+{
+    let mut out = Vec::new();
+    let mut dropped = 0usize;
+    for n in values {
+        match valid(n).then(|| T::try_from(n).ok()).flatten() {
+            Some(v) => out.push(v),
+            None => dropped += 1,
+        }
+    }
+    if dropped > 0 {
+        losses.push(format!(
+            "{dropped} out-of-range {field} value(s) dropped on import"
+        ));
+    }
+    out
+}
+
 /// RecurrenceRule object (RFC 8984 section 4.3.1) <-> local rule.
 /// `rscale`/`skip` (RFC 7529) have no local equivalent: reported.
 pub fn parse_recurrence_rule(j: &JVal, losses: &mut Vec<String>) -> JsCalResult<RecurrenceRule> {
@@ -510,13 +543,15 @@ pub fn parse_recurrence_rule(j: &JVal, losses: &mut Vec<String>) -> JsCalResult<
         freq_from(freq_s).ok_or_else(|| JsCalError::Unsupported(format!("frequency {freq_s}")))?;
     let mut rule = RecurrenceRule::new(freq);
     if let Some(i) = j.get("interval").and_then(JVal::as_i64) {
-        if i < 1 {
+        // `as u32` would wrap a hostile huge interval back to
+        // a small plausible one; refuse instead.
+        rule.interval = u32::try_from(i).map_err(|_| JsCalError::Malformed("interval".into()))?;
+        if rule.interval < 1 {
             return Err(JsCalError::Malformed("interval".into()));
         }
-        rule.interval = i as u32;
     }
     if let Some(c) = j.get("count").and_then(JVal::as_i64) {
-        rule.count = Some(c.max(0) as u32);
+        rule.count = Some(u32::try_from(c).map_err(|_| JsCalError::Malformed("count".into()))?);
     }
     if let Some(u) = j.get("until").and_then(JVal::as_str) {
         rule.until = Some(parse_local_datetime(u)?);
@@ -532,17 +567,26 @@ pub fn parse_recurrence_rule(j: &JVal, losses: &mut Vec<String>) -> JsCalResult<
             let day = d.get("day").and_then(JVal::as_str).unwrap_or_default();
             let wd =
                 weekday_from(day).ok_or_else(|| JsCalError::Malformed(format!("byDay {day}")))?;
-            let ordinal = d.get("nthOfPeriod").and_then(JVal::as_i64).map(|n| n as i8);
+            let ordinal = match d.get("nthOfPeriod").and_then(JVal::as_i64) {
+                Some(n) if (-53..=53).contains(&n) && n != 0 => Some(n as i8),
+                Some(_) => {
+                    losses.push("out-of-range nthOfPeriod dropped on import".into());
+                    None
+                }
+                None => None,
+            };
             rule.by_weekday.push(WeekdayRule {
                 weekday: wd,
                 ordinal,
             });
         }
     }
-    rule.by_month_day = int_list(j.get("byMonthDay"))
-        .iter()
-        .map(|n| *n as i8)
-        .collect();
+    rule.by_month_day = ranged_list(
+        int_list(j.get("byMonthDay")),
+        "byMonthDay",
+        |n| (-31..=31).contains(&n) && n != 0,
+        losses,
+    );
     // byMonth is strings in JSCalendar ("1".."12", leap "5L").
     if let Some(months) = j.get("byMonth").and_then(JVal::as_arr) {
         for m in months {
@@ -552,27 +596,42 @@ pub fn parse_recurrence_rule(j: &JVal, losses: &mut Vec<String>) -> JsCalResult<
             }
         }
     }
-    rule.by_year_day = int_list(j.get("byYearDay"))
-        .iter()
-        .map(|n| *n as i16)
-        .collect();
-    rule.by_week_no = int_list(j.get("byWeekNo"))
-        .iter()
-        .map(|n| *n as i8)
-        .collect();
-    rule.by_hour = int_list(j.get("byHour")).iter().map(|n| *n as u8).collect();
-    rule.by_minute = int_list(j.get("byMinute"))
-        .iter()
-        .map(|n| *n as u8)
-        .collect();
-    rule.by_second = int_list(j.get("bySecond"))
-        .iter()
-        .map(|n| *n as u8)
-        .collect();
-    rule.by_set_pos = int_list(j.get("bySetPosition"))
-        .iter()
-        .map(|n| *n as i16)
-        .collect();
+    rule.by_year_day = ranged_list(
+        int_list(j.get("byYearDay")),
+        "byYearDay",
+        |n| (-366..=366).contains(&n) && n != 0,
+        losses,
+    );
+    rule.by_week_no = ranged_list(
+        int_list(j.get("byWeekNo")),
+        "byWeekNo",
+        |n| (-53..=53).contains(&n) && n != 0,
+        losses,
+    );
+    rule.by_hour = ranged_list(
+        int_list(j.get("byHour")),
+        "byHour",
+        |n| (0..=23).contains(&n),
+        losses,
+    );
+    rule.by_minute = ranged_list(
+        int_list(j.get("byMinute")),
+        "byMinute",
+        |n| (0..=59).contains(&n),
+        losses,
+    );
+    rule.by_second = ranged_list(
+        int_list(j.get("bySecond")),
+        "bySecond",
+        |n| (0..=60).contains(&n),
+        losses,
+    );
+    rule.by_set_pos = ranged_list(
+        int_list(j.get("bySetPosition")),
+        "bySetPosition",
+        |n| (-366..=366).contains(&n) && n != 0,
+        losses,
+    );
     if let Some(w) = j.get("firstDayOfWeek").and_then(JVal::as_str) {
         rule.week_start = weekday_from(w);
     }
@@ -858,7 +917,17 @@ pub fn event_from_jscalendar(j: &JVal, calendar_id: &str) -> JsCalResult<(Event,
         _ => EventStatus::Confirmed,
     };
     ev.busy = opt_s(j, "freeBusyStatus").as_deref() != Some("free");
-    ev.sequence = j.get("sequence").and_then(JVal::as_i64).unwrap_or(0).max(0) as u32;
+    // Saturate, never wrap: a hostile sequence above u32::MAX
+    // must not come back as a small number that loses every
+    // update comparison.
+    ev.sequence = match j.get("sequence").and_then(JVal::as_i64) {
+        Some(n) if n > i64::from(u32::MAX) => {
+            losses.push("sequence above u32::MAX saturated on import".into());
+            u32::MAX
+        }
+        Some(n) => n.max(0) as u32,
+        None => 0,
+    };
     if let Some(JVal::Obj(kw)) = j.get("keywords") {
         ev.categories = kw
             .iter()

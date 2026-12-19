@@ -290,17 +290,35 @@ pub fn parse_madt(bytes: &[u8]) -> Result<MadtInfo, MadtError> {
                 if address == 0 || address % 4096 != 0 {
                     return Err(MadtError::BadEntry);
                 }
+                // Duplicate GSI base or address is ambiguous IRQ
+                // routing (last-wins would reroute to a forged
+                // IOAPIC): reject the table, do not guess.
+                let gsi_base = u32::from_le_bytes(e[8..12].try_into().unwrap());
+                if info.ioapics[..info.ioapic_count]
+                    .iter()
+                    .flatten()
+                    .any(|p| p.gsi_base == gsi_base || p.address == address)
+                {
+                    return Err(MadtError::BadEntry);
+                }
                 if info.ioapic_count < info.ioapics.len() {
                     info.ioapics[info.ioapic_count] = Some(IoApicInfo {
                         id: e[2],
                         address,
-                        gsi_base: u32::from_le_bytes(e[8..12].try_into().unwrap()),
+                        gsi_base,
                     });
                     info.ioapic_count += 1;
                 }
             }
             2 => {
                 // Interrupt Source Override: bus, source, gsi, flags.
+                if info.overrides[..info.override_count]
+                    .iter()
+                    .flatten()
+                    .any(|p| p.source_irq == e[3])
+                {
+                    return Err(MadtError::BadEntry);
+                }
                 if info.override_count < info.overrides.len() {
                     let iflags = u16::from_le_bytes(e[8..10].try_into().unwrap());
                     info.overrides[info.override_count] = Some(IrqOverride {
@@ -468,5 +486,66 @@ mod tests {
         let sum: u8 = b.iter().fold(0u8, |a, &x| a.wrapping_add(x));
         b[9] = 0u8.wrapping_sub(sum);
         assert_eq!(parse_madt(&b), Err(MadtError::BadEntry));
+    }
+}
+
+#[cfg(test)]
+mod hostile_round3_tests {
+    use super::*;
+    fn madt(entries: &[(u8, &[u8])]) -> [u8; 256] {
+        let mut b = [0u8; 256];
+        let total = 44 + entries.iter().map(|(_, e)| e.len()).sum::<usize>();
+        b[0..4].copy_from_slice(b"APIC");
+        b[4..8].copy_from_slice(&(total as u32).to_le_bytes());
+        b[8] = 5;
+        b[10..16].copy_from_slice(b"CRABBY");
+        b[36..40].copy_from_slice(&0xFEE0_0000u32.to_le_bytes());
+        let mut off = 44;
+        for (_, e) in entries {
+            b[off..off + e.len()].copy_from_slice(e);
+            off += e.len();
+        }
+        let s: u8 = b[..total].iter().fold(0u8, |a, &x| a.wrapping_add(x));
+        b[9] = 0u8.wrapping_sub(s);
+        b
+    }
+    fn ioapic(id: u8, addr: u32, gsi: u32) -> [u8; 12] {
+        let mut e = [0u8; 12];
+        e[0] = 1;
+        e[1] = 12;
+        e[2] = id;
+        e[4..8].copy_from_slice(&addr.to_le_bytes());
+        e[8..12].copy_from_slice(&gsi.to_le_bytes());
+        e
+    }
+    fn override_irq(src: u8, gsi: u32) -> [u8; 10] {
+        let mut e = [0u8; 10];
+        e[0] = 2;
+        e[1] = 10;
+        e[3] = src;
+        e[4..8].copy_from_slice(&gsi.to_le_bytes());
+        e
+    }
+    #[test]
+    fn madt_duplicate_ioapic_and_override_rejected() {
+        // Same GSI base twice: ioapic_for_gsi would pick the last,
+        // silently rerouting IRQs to a second (forged) IOAPIC.
+        let a = ioapic(2, 0xFEC0_0000, 0);
+        let c = ioapic(3, 0xFEC1_0000, 0);
+        let b = madt(&[(1, &a), (1, &c)]);
+        let len = u32::from_le_bytes(b[4..8].try_into().unwrap()) as usize;
+        assert_eq!(parse_madt(&b[..len]), Err(MadtError::BadEntry));
+        // Same IOAPIC address claimed by two entries.
+        let c = ioapic(3, 0xFEC0_0000, 24);
+        let b = madt(&[(1, &a), (1, &c)]);
+        let len = u32::from_le_bytes(b[4..8].try_into().unwrap()) as usize;
+        assert_eq!(parse_madt(&b[..len]), Err(MadtError::BadEntry));
+        // Duplicate ISA override source: first-wins vs last-wins
+        // ambiguity for IRQ routing.
+        let o1 = override_irq(1, 5);
+        let o2 = override_irq(1, 9);
+        let b = madt(&[(1, &a), (2, &o1), (2, &o2)]);
+        let len = u32::from_le_bytes(b[4..8].try_into().unwrap()) as usize;
+        assert_eq!(parse_madt(&b[..len]), Err(MadtError::BadEntry));
     }
 }

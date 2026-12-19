@@ -24,7 +24,9 @@ use crate::{Category, Check, Status};
 
 fn kv_fields(text: &str) -> Vec<(String, String)> {
     // "Key : Value" (PowerShell Format-List) and "Key: Value".
-    text.lines()
+    bounded(text)
+        .lines()
+        .take(10_000)
         .filter_map(|line| {
             let (k, v) = line.split_once(':')?;
             let k = k.trim();
@@ -73,6 +75,7 @@ fn truthy(v: Option<&str>) -> Option<bool> {
 pub fn check_from_netsh_profiles(text: &str) -> Check {
     let text = bounded(text);
     let mut states: Vec<(String, Option<bool>)> = Vec::new();
+    let mut conflict = false;
     for line in text.lines().take(1000) {
         let line = line.trim();
         let lower = line.to_ascii_lowercase();
@@ -81,13 +84,19 @@ pub fn check_from_netsh_profiles(text: &str) -> Check {
         } else if line.starts_with("State") && line[5..].starts_with(char::is_whitespace) {
             if let Some(cur) = states.last_mut() {
                 let v = line[5..].trim();
-                cur.1 = if v.eq_ignore_ascii_case("ON") {
+                let value = if v.eq_ignore_ascii_case("ON") {
                     Some(true)
                 } else if v.eq_ignore_ascii_case("OFF") {
                     Some(false)
                 } else {
                     None
                 };
+                // Duplicate State lines in one profile are
+                // conflicting evidence, not last-wins.
+                if cur.1.is_some() {
+                    conflict = true;
+                }
+                cur.1 = value;
             }
         }
     }
@@ -119,7 +128,17 @@ pub fn check_from_netsh_profiles(text: &str) -> Check {
         })
         .collect::<Vec<_>>()
         .join(", ");
-    if known.len() == states.len() && states.len() >= 3 && known.iter().all(|on| *on) {
+    let exact_profiles = {
+        let mut names: Vec<String> = states.iter().map(|(n, _)| n.to_ascii_lowercase()).collect();
+        names.sort();
+        names
+            == [
+                "domain profile settings",
+                "private profile settings",
+                "public profile settings",
+            ]
+    };
+    if !conflict && exact_profiles && known.len() == states.len() && known.iter().all(|on| *on) {
         Check::new(
             "firewall",
             Category::Firewall,
@@ -252,6 +271,20 @@ pub fn check_from_bitlocker_status(text: &str) -> Check {
             Some("Turn on BitLocker for the system drive and back up the recovery key.".into()),
         );
     }
+    if lower.contains("encryption in progress")
+        || lower.contains("used space only")
+        || lower.contains("partially encrypted")
+    {
+        return Check::new(
+            "disk-encryption",
+            Category::DiskEncryption,
+            "Disk encryption (BitLocker)",
+            Status::Attention,
+            "BitLocker encryption is partial or still in progress on at least one volume.",
+            "manage-bde -status",
+            Some("Let encryption finish, then confirm protection is on.".into()),
+        );
+    }
     if lower.contains("fully encrypted") && lower.contains("protection on") {
         Check::new(
             "disk-encryption",
@@ -292,7 +325,14 @@ pub fn check_from_bitlocker_status(text: &str) -> Check {
 /// Accepts ISO dates anywhere in the text (ConvertTo-Json emits
 /// "\/Date(...)\/" on old PowerShell and ISO strings on new).
 pub fn latest_hotfix_epoch(text: &str) -> Option<i64> {
-    let text = bounded(text);
+    // Bind dates to InstalledOn fields: any ISO date elsewhere
+    // in tool output (names, descriptions) is not install time.
+    let owned: String = bounded(text)
+        .lines()
+        .filter(|l| l.to_ascii_lowercase().contains("installedon"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text = owned.as_str();
     let bytes = text.as_bytes();
     let mut best: Option<i64> = None;
     if bytes.len() < 10 {
@@ -401,17 +441,25 @@ pub fn check_from_hotfix(text: &str, now_unix: u64) -> Check {
 /// `socketfilterfw --getglobalstate` -> firewall check.
 pub fn check_from_socketfilterfw(text: &str) -> Check {
     let lower = bounded(text).to_ascii_lowercase();
-    let on = lower.contains("state = 1")
-        || lower.contains("state = 2")
-        || lower.contains("firewall is enabled");
-    let off = lower.contains("state = 0") || lower.contains("firewall is disabled");
+    // Exact state values: "State = 10" is not "State = 1".
+    let state_value = lower.lines().find_map(|line| {
+        let (_, v) = line.split_once("state =")?;
+        let digits: String = v
+            .trim()
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        digits.parse::<i64>().ok()
+    });
+    let on = matches!(state_value, Some(1 | 2)) || lower.contains("firewall is enabled");
+    let off = state_value == Some(0) || lower.contains("firewall is disabled");
     if on && !off {
         Check::new(
             "firewall",
             Category::Firewall,
             "Firewall (macOS Application Firewall)",
             Status::Protected,
-            if lower.contains("state = 2") {
+            if state_value == Some(2) {
                 "Application Firewall is on and blocking all incoming connections. pf rules were not inspected here."
             } else {
                 "Application Firewall is on. Per-app rules and pf were not inspected here."
@@ -481,8 +529,23 @@ pub fn check_from_fdesetup(text: &str) -> Check {
 /// `csrutil status` -> SIP check (Account category: system integrity).
 pub fn check_from_csrutil(text: &str) -> Check {
     let lower = bounded(text).to_ascii_lowercase();
+    if lower.contains("custom configuration") {
+        return Check::new(
+            "sip",
+            Category::Account,
+            "System Integrity Protection (SIP)",
+            Status::Attention,
+            "SIP reports a custom configuration; some protections may be disabled individually.",
+            "csrutil status: custom configuration",
+            Some(
+                "Review csrutil status output; re-enable SIP fully unless deliberately customized."
+                    .into(),
+            ),
+        );
+    }
     if lower.contains("system integrity protection status: enabled")
         && !lower.contains("status: disabled")
+        && !lower.contains("disabled")
     {
         Check::new(
             "sip",
@@ -557,7 +620,11 @@ pub fn check_from_spctl(text: &str) -> Check {
 /// separately by the caller when known.
 pub fn check_from_softwareupdate_history(text: &str, now_unix: u64) -> Check {
     let mut latest: Option<i64> = None;
-    for token in bounded(text).split_whitespace().take(100_000) {
+    for token in bounded(text)
+        .lines()
+        .take(10_000)
+        .filter_map(|line| line.split_whitespace().last())
+    {
         let parts: Vec<&str> = token.split('/').collect();
         if parts.len() == 3 {
             if let (Ok(m), Ok(d), Ok(y)) = (
@@ -627,7 +694,8 @@ fn run_capture(prog: &str, args: &[&str]) -> Result<String, String> {
     // cwd-planted "powershell"/"spctl" must never run as a
     // security probe.
     let (stdout, code) = crate::run_bounded(std::path::Path::new(prog), args, None, 30)?;
-    if code == Some(0) || !stdout.trim().is_empty() {
+    // Nonzero exit output is error/partial text, not authority.
+    if code == Some(0) {
         Ok(stdout)
     } else {
         Err(format!("{prog} exited with code {:?}", code))
@@ -934,7 +1002,8 @@ mod hostile_tests {
     #[test]
     fn hotfix_dates_validated_no_panic() {
         assert!(latest_hotfix_epoch("x 2026-02-30 y").is_none());
-        assert!(latest_hotfix_epoch("caf\u{e9} 2026-01-15").is_some());
+        assert!(latest_hotfix_epoch("InstalledOn caf\u{e9} 2026-01-15").is_some());
+        assert!(latest_hotfix_epoch("Description 2026-01-15").is_none());
         assert!(latest_hotfix_epoch(&"9".repeat(100_000)).is_none());
         assert!(latest_hotfix_epoch("9999-01-01").is_none());
     }
@@ -955,5 +1024,29 @@ mod hostile_tests {
     fn defender_duplicate_field_not_protected() {
         let text = "AntivirusEnabled : True\nAntivirusEnabled : False\nRealTimeProtectionEnabled : True\nAMServiceEnabled : True\nAntivirusSignatureAge : 1\n";
         assert_ne!(check_from_defender_status(text).status, Status::Protected);
+    }
+
+    #[test]
+    fn hostile_winmac_conflicts_not_protected() {
+        let dup = "Domain Profile Settings:\nState OFF\nState ON\nPrivate Profile Settings:\nState ON\nPublic Profile Settings:\nState ON\n";
+        assert_ne!(check_from_netsh_profiles(dup).status, Status::Protected);
+        let fake = "A Profile Settings:\nState ON\nB Profile Settings:\nState ON\nC Profile Settings:\nState ON\n";
+        assert_ne!(check_from_netsh_profiles(fake).status, Status::Protected);
+        let partial = "Volume C: Fully Encrypted Protection On\nVolume D: Encryption in Progress\n";
+        assert_eq!(
+            check_from_bitlocker_status(partial).status,
+            Status::Attention
+        );
+        assert_ne!(
+            check_from_socketfilterfw("State = 10").status,
+            Status::Protected
+        );
+        assert_eq!(
+            check_from_csrutil(
+                "System Integrity Protection status: enabled (Custom Configuration).\nKext Signing: disabled"
+            )
+            .status,
+            Status::Attention
+        );
     }
 }

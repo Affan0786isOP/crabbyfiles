@@ -59,11 +59,18 @@ impl Json {
         }
     }
     pub fn as_i64(&self) -> Option<i64> {
-        self.as_f64().filter(|n| n.fract() == 0.0).map(|n| n as i64)
+        // Beyond 2^53 an f64 cannot name an exact integer;
+        // refuse rather than let `as` saturate to i64::MAX,
+        // a value a verb would then act on as if requested.
+        self.as_f64()
+            .filter(|n| n.is_finite() && n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0)
+            .map(|n| n as i64)
     }
     pub fn as_u64(&self) -> Option<u64> {
         self.as_f64()
-            .filter(|n| *n >= 0.0 && n.fract() == 0.0)
+            .filter(|n| {
+                n.is_finite() && *n >= 0.0 && n.fract() == 0.0 && *n < 9_007_199_254_740_992.0
+            })
             .map(|n| n as u64)
     }
     pub fn as_arr(&self) -> Option<&[Json]> {
@@ -137,6 +144,61 @@ impl Json {
             }
         }
     }
+}
+
+/// Read one newline-delimited frame into `line`, bounded at
+/// [`MAX_JSON_BYTES`] + terminator. Returns `false` only at
+/// EOF with no data. An oversized line is truncated to the
+/// cap (so [`Json::parse`] refuses it) and its remainder is
+/// drained in fixed chunks without allocating, so a hostile
+/// peer streaming one endless line cannot grow memory, and
+/// the next frame still starts at a line boundary. Mirrors
+/// the IPC transport's bounded read.
+pub(crate) fn read_frame_line<R: std::io::BufRead>(
+    input: &mut R,
+    line: &mut String,
+) -> std::io::Result<bool> {
+    line.clear();
+    // Byte-based, not read_line: invalid UTF-8 is a malformed
+    // frame the caller answers with a parse error, not an I/O
+    // error that kills the session -- and never lossy-decoded,
+    // which would silently rewrite argument strings.
+    let mut bytes: Vec<u8> = Vec::new();
+    let read = {
+        let mut limited = std::io::Read::take(&mut *input, (MAX_JSON_BYTES + 2) as u64);
+        std::io::BufRead::read_until(&mut limited, b'\n', &mut bytes)?
+    };
+    if read == 0 {
+        return Ok(false);
+    }
+    if !bytes.ends_with(b"\n") && bytes.len() > MAX_JSON_BYTES {
+        // Oversized frame: drain to the newline (or EOF)
+        // chunk-wise; the truncated prefix stays for the
+        // parse error.
+        loop {
+            let buf = input.fill_buf()?;
+            if buf.is_empty() {
+                break;
+            }
+            match buf.iter().position(|b| *b == b'\n') {
+                Some(i) => {
+                    input.consume(i + 1);
+                    break;
+                }
+                None => {
+                    let n = buf.len();
+                    input.consume(n);
+                }
+            }
+        }
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => *line = text,
+        // Unparseable sentinel (control char): Json::parse
+        // refuses it, the session continues at the next line.
+        Err(_) => line.push('\u{0}'),
+    }
+    Ok(true)
 }
 
 fn write_escaped(out: &mut String, s: &str) {
@@ -217,7 +279,12 @@ impl Parser<'_> {
                     self.expect(b':')?;
                     self.ws();
                     let val = self.value(depth + 1)?;
-                    map.insert(key, val);
+                    // Duplicate keys: last-wins would let one
+                    // frame carry two tokens / _dry_run values
+                    // for different readers. Refuse outright.
+                    if map.insert(key, val).is_some() {
+                        return Err("duplicate object key".into());
+                    }
                     self.ws();
                     match self.peek()? {
                         b',' => self.pos += 1,
@@ -294,29 +361,51 @@ impl Parser<'_> {
                         b'u' => {
                             let hi = self.hex4()?;
                             if (0xD800..0xDC00).contains(&hi) {
-                                // Surrogate pair.
+                                // Surrogate pair; an unpaired
+                                // surrogate must not silently
+                                // rewrite the string (U+FFFD
+                                // substitution would change the
+                                // argument the host acts on).
                                 if self.bytes.get(self.pos) == Some(&b'\\')
                                     && self.bytes.get(self.pos + 1) == Some(&b'u')
                                 {
                                     self.pos += 2;
                                     let lo = self.hex4()?;
-                                    let c =
-                                        0x10000 + ((hi - 0xD800) << 10) + lo.saturating_sub(0xDC00);
-                                    out.push(char::from_u32(c).unwrap_or('\u{FFFD}'));
+                                    if !(0xDC00..0xE000).contains(&lo) {
+                                        return Err("unpaired surrogate in string".into());
+                                    }
+                                    let c = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
+                                    out.push(
+                                        char::from_u32(c).ok_or("unpaired surrogate in string")?,
+                                    );
                                 } else {
-                                    out.push('\u{FFFD}');
+                                    return Err("unpaired surrogate in string".into());
                                 }
+                            } else if (0xDC00..0xE000).contains(&hi) {
+                                return Err("unpaired surrogate in string".into());
                             } else {
-                                out.push(char::from_u32(hi).unwrap_or('\u{FFFD}'));
+                                out.push(char::from_u32(hi).ok_or("invalid \\u escape")?);
                             }
                         }
                         _ => return Err("invalid string escape".into()),
                     }
                 }
                 _ => {
-                    // Copy one UTF-8 char verbatim.
-                    let rest = &self.bytes[self.pos..];
-                    let text = std::str::from_utf8(rest)
+                    // Copy one UTF-8 char verbatim. Decode only
+                    // that char: validating the whole remaining
+                    // input per char made a long string O(n^2)
+                    // (a 1 MiB frame could pin the parser).
+                    let len = match b {
+                        0x00..=0x7f => 1,
+                        0xc0..=0xdf => 2,
+                        0xe0..=0xef => 3,
+                        _ => 4,
+                    };
+                    let slice = self
+                        .bytes
+                        .get(self.pos..self.pos + len)
+                        .ok_or("unexpected end")?;
+                    let text = std::str::from_utf8(slice)
                         .map_err(|_| "invalid utf-8 in string".to_string())?;
                     let c = text.chars().next().ok_or("unexpected end")?;
                     if (c as u32) < 0x20 {
@@ -345,9 +434,18 @@ impl Parser<'_> {
             return Err(format!("invalid json at offset {start}"));
         }
         let text = std::str::from_utf8(&self.bytes[start..self.pos]).unwrap();
-        text.parse::<f64>()
-            .map(Json::Num)
-            .map_err(|_| format!("invalid number {text:?}"))
+        // Reject overflow to infinity (1e999): Num(inf) would
+        // serialize back as null, silently changing the value's
+        // type between plan, hash, and execution.
+        match text.parse::<f64>() {
+            Ok(n) if n.is_finite() => Ok(Json::Num(n)),
+            // Do not reflect an unbounded hostile token into
+            // the error reply / logs.
+            _ => Err(format!(
+                "invalid number at offset {start} ({} bytes)",
+                text.len()
+            )),
+        }
     }
 }
 
@@ -365,10 +463,81 @@ mod tests {
     }
 
     #[test]
+    fn rejects_non_finite_and_saturating_numbers() {
+        // 1e999 overflows f64 to infinity: not a JSON number
+        // this bus can represent, and must not become Num(inf)
+        // (which serializes back as null, a silent type change).
+        assert!(Json::parse("1e999").is_err());
+        assert!(Json::parse("-1e999").is_err());
+        // Beyond 2^53 an f64 cannot name an exact integer;
+        // as_u64/as_i64 must refuse instead of saturating to
+        // u64::MAX / i64::MAX, which verbs would act on.
+        assert_eq!(Json::Num(1e30).as_u64(), None);
+        assert_eq!(Json::Num(-1e30).as_i64(), None);
+        assert_eq!(Json::Num(f64::INFINITY).as_u64(), None);
+        assert_eq!(Json::Num(42.0).as_u64(), Some(42));
+        assert_eq!(Json::Num(-42.0).as_i64(), Some(-42));
+    }
+
+    #[test]
+    fn frame_line_read_is_bounded_and_resyncs() {
+        // One endless/oversized line must not be buffered
+        // whole, and must not swallow the following frame.
+        let mut input = std::io::Cursor::new(
+            format!("{}\n{{\"a\":1}}\n", "x".repeat(MAX_JSON_BYTES + 100)).into_bytes(),
+        );
+        let mut line = String::new();
+        assert!(read_frame_line(&mut input, &mut line).unwrap());
+        assert!(line.len() <= MAX_JSON_BYTES + 2, "{}", line.len());
+        assert!(Json::parse(line.trim()).is_err());
+        assert!(read_frame_line(&mut input, &mut line).unwrap());
+        assert_eq!(line.trim(), "{\"a\":1}");
+        assert!(!read_frame_line(&mut input, &mut line).unwrap());
+    }
+
+    #[test]
     fn rejects_garbage_and_deep_nesting() {
         assert!(Json::parse("{").is_err());
         assert!(Json::parse("{} extra").is_err());
         let deep = "[".repeat(200) + &"]".repeat(200);
         assert!(Json::parse(&deep).is_err());
+    }
+
+    #[test]
+    fn large_integral_numbers_serialize_without_saturating() {
+        // 1e30 as i64 saturates to i64::MAX: two distinct
+        // argument values would serialize (and plan-hash)
+        // identically, and the value would silently change.
+        let a = Json::parse("1e30").unwrap();
+        let b = Json::parse("2e30").unwrap();
+        assert_ne!(a.to_string_compact(), b.to_string_compact());
+        assert_eq!(Json::parse(&a.to_string_compact()).unwrap(), a);
+        assert_eq!(Json::Num(42.0).to_string_compact(), "42");
+    }
+
+    #[test]
+    fn duplicate_keys_and_unpaired_surrogates_are_refused() {
+        // Last-wins duplicate keys let one frame carry two
+        // different tokens / _dry_run values for different
+        // readers; unpaired surrogates silently rewrite the
+        // argument string the host acts on.
+        assert!(Json::parse(r#"{"a":1,"a":2}"#).is_err());
+        assert!(Json::parse(r#""\ud800""#).is_err());
+        assert!(Json::parse(r#""\udc00""#).is_err());
+        assert!(Json::parse(r#""\ud800\u0041""#).is_err());
+        assert_eq!(
+            Json::parse(r#""\ud83d\ude00""#).unwrap(),
+            Json::s("\u{1f600}")
+        );
+    }
+
+    #[test]
+    fn frame_line_invalid_utf8_is_a_parse_error_not_eof_or_lossy() {
+        let mut input = std::io::Cursor::new(vec![b'\"', 0xff, b'\"', b'\n', b'{', b'}', b'\n']);
+        let mut line = String::new();
+        assert!(read_frame_line(&mut input, &mut line).unwrap());
+        assert!(Json::parse(line.trim()).is_err(), "{line:?}");
+        assert!(read_frame_line(&mut input, &mut line).unwrap());
+        assert_eq!(line.trim(), "{}");
     }
 }

@@ -201,10 +201,29 @@ fn serve_ipc(args: &[String]) -> i32 {
                 return ApprovalDecision::Deny;
             }
             eprint!("approve? [y/N] ");
+            // Bounded answer read: store only the first bytes,
+            // drain the rest of the line so a long paste cannot
+            // park unbounded input in memory or smuggle the
+            // next prompt's answer in its remainder.
             let mut line = String::new();
-            if std::io::stdin().read_line(&mut line).is_ok()
-                && matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
             {
+                use std::io::Read as _;
+                let stdin = std::io::stdin();
+                let mut lock = stdin.lock();
+                let mut byte = [0u8; 1];
+                loop {
+                    match lock.read(&mut byte) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) if byte[0] == b'\n' => break,
+                        Ok(_) => {
+                            if line.len() < 16 {
+                                line.push(byte[0] as char);
+                            }
+                        }
+                    }
+                }
+            }
+            if matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
                 ApprovalDecision::Approve
             } else {
                 ApprovalDecision::Deny

@@ -60,8 +60,8 @@ pub use png::{encode_png_argb, encode_png_rgba};
 pub use probe::{probe_linux, Probe, Readout};
 pub use tray::{
     demo_registry, TrayCategory, TrayItem, TrayRegistry, TrayStatus, ITEM_INTERFACE, MAX_ID_CHARS,
-    MAX_MENU_ITEMS, MAX_MENU_ITEM_CHARS, MAX_TITLE_CHARS, MAX_TOOLTIP_CHARS, MENU_INTERFACE,
-    WATCHER_PATH, WATCHER_SERVICE,
+    MAX_MENU_ITEMS, MAX_MENU_ITEM_CHARS, MAX_TITLE_CHARS, MAX_TOOLTIP_CHARS, MAX_TRAY_ITEMS,
+    MENU_INTERFACE, WATCHER_PATH, WATCHER_SERVICE,
 };
 
 pub fn now_unix() -> i64 {
@@ -74,21 +74,55 @@ pub fn now_unix() -> i64 {
 /// Local UTC offset in minutes: env CRABBY_TZ_OFFSET_SECS, else
 /// the system `date +%z`, else UTC. (Same approach as
 /// crabby-clock; no timezone database, fixed offset only.)
+pub(crate) fn parse_offset_hhmm(s: &str) -> Option<i32> {
+    let s = s.trim();
+    let b = s.as_bytes();
+    if b.len() != 5 || !(b[0] == b'+' || b[0] == b'-') || !b[1..].iter().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let h = i32::from(b[1] - b'0') * 10 + i32::from(b[2] - b'0');
+    let m = i32::from(b[3] - b'0') * 10 + i32::from(b[4] - b'0');
+    if h > 14 || m > 59 || (h == 14 && m > 0) {
+        return None;
+    }
+    let sign = if b[0] == b'-' { -1 } else { 1 };
+    Some(sign * (h * 60 + m))
+}
+
 pub fn discover_offset_min() -> i32 {
     if let Ok(v) = std::env::var("CRABBY_TZ_OFFSET_SECS") {
-        if let Ok(secs) = v.parse::<i32>() {
-            return secs / 60;
+        if let Ok(secs) = v.trim().parse::<i64>() {
+            if (-14 * 3600..=14 * 3600).contains(&secs) {
+                return (secs / 60) as i32;
+            }
         }
     }
-    if let Ok(out) = std::process::Command::new("date").arg("+%z").output() {
-        let s = String::from_utf8_lossy(&out.stdout);
-        let s = s.trim();
-        if s.len() == 5 {
-            let sign = if s.starts_with('-') { -1 } else { 1 };
-            if let (Ok(h), Ok(m)) = (s[1..3].parse::<i32>(), s[3..5].parse::<i32>()) {
-                return sign * (h * 60 + m);
+    #[cfg(unix)]
+    let date = "/bin/date";
+    #[cfg(not(unix))]
+    let date = "date";
+    if let Ok(out) = std::process::Command::new(date).arg("+%z").output() {
+        if out.stdout.len() <= 64 {
+            if let Ok(s) = String::from_utf8(out.stdout) {
+                if let Some(min) = parse_offset_hhmm(&s) {
+                    return min;
+                }
             }
         }
     }
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_offset_hhmm;
+    #[test]
+    fn depth_offset_parse_is_strict_and_never_slices_unicode() {
+        assert_eq!(parse_offset_hhmm("-0500"), Some(-300));
+        assert_eq!(parse_offset_hhmm("+1400"), Some(840));
+        assert_eq!(parse_offset_hhmm("+9999"), None);
+        assert_eq!(parse_offset_hhmm("ééx"), None);
+        assert_eq!(parse_offset_hhmm("0500"), None);
+    }
 }

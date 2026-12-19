@@ -47,6 +47,8 @@ pub const MAX_TOKENS: usize = 16;
 pub const MAX_HISTORY: usize = 32;
 pub const MAX_INSTALLED_APPS: usize = 2_048;
 pub const MAX_RECENTS: usize = 512;
+/// Ranked settings hits materialized as overlay rows.
+pub const MAX_SETTING_HITS: usize = 512;
 /// Per-group caps in the All view; a filtered tab shows more.
 pub const GROUP_CAP_ALL: usize = 6;
 pub const GROUP_CAP_FILTERED: usize = 24;
@@ -164,6 +166,11 @@ pub enum Intent {
     RunQuery {
         query: String,
     },
+    /// Undo/redo the last journaled Settings change. Only
+    /// offered when the host corpus says the journal can.
+    SettingsJournal {
+        undo: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -226,6 +233,11 @@ pub struct SearchCorpus {
     pub include_suite_apps: bool,
     /// Include shell actions + panel openers.
     pub include_actions: bool,
+    /// (can_undo, can_redo) for the Settings change journal,
+    /// supplied by the host from the live journal. `None`
+    /// (builtin/agent corpus) offers no journal action: a
+    /// labels-only corpus must not promise a host write.
+    pub settings_journal: Option<(bool, bool)>,
 }
 
 impl SearchCorpus {
@@ -239,6 +251,7 @@ impl SearchCorpus {
             recents: Vec::new(),
             include_suite_apps: true,
             include_actions: true,
+            settings_journal: None,
         }
     }
 }
@@ -272,9 +285,15 @@ fn tokens(query: &str) -> Vec<String> {
 /// semantics). Per token: title prefix > title word prefix >
 /// title substring > keyword prefix > subtitle substring.
 fn score_candidate(toks: &[String], title: &str, keywords: &str, subtitle: &str) -> Option<u32> {
-    let title_f = fold(title);
-    let keywords_f = fold(keywords);
-    let subtitle_f = fold(subtitle);
+    // Caller-supplied keywords/subtitles are folded capped:
+    // an installed-app or recent entry carrying megabytes of
+    // keyword text must not be re-folded on every keystroke.
+    fn fold_capped(s: &str) -> String {
+        fold(&s.chars().take(1024).collect::<String>())
+    }
+    let title_f = fold_capped(title);
+    let keywords_f = fold_capped(keywords);
+    let subtitle_f = fold_capped(subtitle);
     let mut total = 0u32;
     for tok in toks {
         let s = if title_f.starts_with(tok.as_str()) {
@@ -313,7 +332,13 @@ pub fn highlight_ranges(title: &str, query: &str) -> Vec<(usize, usize)> {
     if toks.is_empty() {
         return Vec::new();
     }
-    let folded: Vec<char> = fold(title).chars().collect();
+    // Bounded: titles reaching here are already cleaned to
+    // <=256 chars by `search`, but this is a public helper —
+    // a hostile title must not make highlighting quadratic
+    // over megabytes. Ranges past the cap are simply absent.
+    let folded: Vec<char> = fold(&title.chars().take(1024).collect::<String>())
+        .chars()
+        .collect();
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     for tok in &toks {
         let needle: Vec<char> = tok.chars().collect();
@@ -343,7 +368,10 @@ pub fn frecency_boost(opens: u32, last_opened_unix: i64, now_unix: i64) -> u32 {
     if opens == 0 {
         return 0;
     }
-    let age = (now_unix - last_opened_unix).max(0) as f64;
+    // Saturating: recents are caller-supplied, and a planted
+    // i64::MIN timestamp must not overflow-panic (debug) or
+    // wrap into a fresh-looking boost (release).
+    let age = now_unix.saturating_sub(last_opened_unix).max(0) as f64;
     let decay = 0.5f64.powf(age / RECENT_HALF_LIFE_SECS);
     let raw = (opens as f64).ln_1p() * 18.0 * decay;
     raw.round().clamp(0.0, 60.0) as u32
@@ -415,15 +443,29 @@ pub fn search(
     }
 
     if filter.accepts(ResultKind::Setting) && !corpus.settings_rows.is_empty() {
-        for hit in crate::settings_registry::search(query, &corpus.settings_rows) {
+        // Hits arrive ranked; cap how many become overlay
+        // rows (a caller corpus at the registry scan bound
+        // must not materialize thousands of highlighted
+        // rows per keystroke — the group cap displays at
+        // most GROUP_CAP_FILTERED, and `total` then counts
+        // this capped set, an honest bound). Labels are
+        // caller-supplied display text, cleaned like every
+        // other title; an unusable label drops the row.
+        for hit in crate::settings_registry::search(query, &corpus.settings_rows)
+            .into_iter()
+            .take(MAX_SETTING_HITS)
+        {
+            let Some(title) = clean(&hit.row.label, 256) else {
+                continue;
+            };
             let link = crate::settings_registry::deep_link(hit.category, &hit.row.id);
             push(SearchResult {
                 kind: ResultKind::Setting,
                 id: link.clone(),
-                title: hit.row.label.clone(),
+                highlights: highlight_ranges(&title, query),
+                title,
                 subtitle: format!("Settings · {}", hit.category.label()),
                 score: hit.score,
-                highlights: highlight_ranges(&hit.row.label, query),
                 intent: Intent::OpenSetting { link },
             });
         }
@@ -469,18 +511,50 @@ pub fn search(
         }
     }
 
+    if filter.accepts(ResultKind::Action) && corpus.include_actions {
+        if let Some((can_undo, can_redo)) = corpus.settings_journal {
+            for (undo, available, title, id) in [
+                (true, can_undo, "Undo last settings change", "settings:undo"),
+                (false, can_redo, "Redo settings change", "settings:redo"),
+            ] {
+                if !available {
+                    continue;
+                }
+                if let Some(score) =
+                    score_candidate(&toks, title, id, "Settings journal undo redo history")
+                {
+                    push(SearchResult {
+                        kind: ResultKind::Action,
+                        id: id.to_string(),
+                        title: title.to_string(),
+                        subtitle: "Settings journal".to_string(),
+                        score,
+                        highlights: highlight_ranges(title, query),
+                        intent: Intent::SettingsJournal { undo },
+                    });
+                }
+            }
+        }
+    }
+
     if filter.accepts(ResultKind::Recent) {
         for item in corpus.recents.iter().take(MAX_RECENTS) {
             let (Some(id), Some(title)) = (clean(&item.id, 512), clean(&item.title, 256)) else {
                 continue;
             };
-            if let Some(base) = score_candidate(&toks, &title, "", &item.subtitle) {
+            // Subtitle is displayed verbatim, so it gets the
+            // same control-char/length cleaning as the title;
+            // a hostile recent must not inject terminal
+            // escapes or a megabyte-long row. An unusable
+            // subtitle degrades to a plain label, not a drop.
+            let subtitle = clean(&item.subtitle, 256).unwrap_or_else(|| "Recent".to_string());
+            if let Some(base) = score_candidate(&toks, &title, "", &subtitle) {
                 let score = base + frecency_boost(item.opens, item.last_opened_unix, now_unix);
                 push(SearchResult {
                     kind: ResultKind::Recent,
                     id: id.clone(),
                     title: title.clone(),
-                    subtitle: item.subtitle.clone(),
+                    subtitle,
                     score,
                     highlights: highlight_ranges(&title, query),
                     intent: Intent::OpenRecent { id },
@@ -502,7 +576,13 @@ pub fn search(
                 .then_with(|| a.title.cmp(&b.title))
                 .then_with(|| a.id.cmp(&b.id))
         });
-        results.dedup_by(|a, b| a.id == b.id && a.kind == b.kind);
+        // Collapse duplicate ids (a caller corpus can repeat
+        // an installed app / recent / setting) keeping the
+        // best-ranked copy. `dedup_by` alone would miss
+        // duplicates separated by score in the sort above,
+        // leaving two Enter targets with one id.
+        let mut seen = std::collections::HashSet::new();
+        results.retain(|r| seen.insert(r.id.clone()));
         let total = results.len();
         results.truncate(cap);
         groups.push(ResultGroup {
@@ -575,13 +655,22 @@ pub fn tab_counts(groups: &[ResultGroup]) -> Vec<(SearchFilter, usize)> {
 // ---------------------------------------------------------------- history
 
 fn esc(s: &str) -> String {
-    s.replace('%', "%25")
+    // A leading '#' would be read back as a comment line and
+    // silently drop the entry, so escape it too. (Safe for
+    // old files: a literal "%23" query was stored "%2523".)
+    let s = s
+        .replace('%', "%25")
         .replace('\t', "%09")
         .replace('\n', "%0A")
-        .replace('\r', "%0D")
+        .replace('\r', "%0D");
+    match s.strip_prefix('#') {
+        Some(rest) => format!("%23{rest}"),
+        None => s,
+    }
 }
 fn unesc(s: &str) -> String {
-    s.replace("%09", "\t")
+    s.replace("%23", "#")
+        .replace("%09", "\t")
         .replace("%0A", "\n")
         .replace("%0D", "\r")
         .replace("%25", "%")
@@ -651,14 +740,37 @@ impl SearchHistory {
         out
     }
     /// Corrupt or over-long lines are skipped, never fatal.
+    /// Bounded: at most MAX_HISTORY entries can survive, so
+    /// scanning stops once the file has offered far more
+    /// candidate lines than that (a planted multi-megabyte
+    /// history must not be folded line by line at startup).
     pub fn parse(text: &str) -> SearchHistory {
+        // File order is most-recent-first, so collect forward
+        // and stop at MAX_HISTORY valid distinct entries;
+        // scanning is capped so a planted file with millions
+        // of corrupt/duplicate lines is not folded whole.
         let mut history = SearchHistory::new();
-        for line in text.lines().rev() {
+        let mut scanned = 0usize;
+        for line in text.lines() {
+            if history.entries.len() >= MAX_HISTORY {
+                break;
+            }
+            scanned += 1;
+            if scanned > MAX_HISTORY * 16 {
+                break;
+            }
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            history.record(&unesc(line));
+            let Some(q) = clean(&unesc(line), MAX_QUERY_CHARS) else {
+                continue;
+            };
+            let folded = fold(&q);
+            if history.entries.iter().any(|e| fold(e) == folded) {
+                continue;
+            }
+            history.entries.push(q);
         }
         history
     }
@@ -672,7 +784,30 @@ impl SearchHistory {
         )
     }
     pub fn load(path: &Path) -> SearchHistory {
-        std::fs::read_to_string(path)
+        // Bounded, regular files only (same rule as the
+        // settings journal): MAX_HISTORY short queries fit in
+        // a few KiB; a planted oversized file or FIFO at the
+        // history path reads as empty instead of being
+        // slurped or blocking startup.
+        use std::io::Read;
+        const MAX_HISTORY_BYTES: u64 = 256 * 1024;
+        match std::fs::metadata(path) {
+            Ok(m) if m.is_file() && m.len() <= MAX_HISTORY_BYTES => {}
+            _ => return SearchHistory::default(),
+        }
+        let Ok(mut f) = std::fs::File::open(path) else {
+            return SearchHistory::default();
+        };
+        let mut buf = Vec::new();
+        if f.by_ref()
+            .take(MAX_HISTORY_BYTES + 1)
+            .read_to_end(&mut buf)
+            .is_err()
+            || buf.len() as u64 > MAX_HISTORY_BYTES
+        {
+            return SearchHistory::default();
+        }
+        String::from_utf8(buf)
             .map(|t| SearchHistory::parse(&t))
             .unwrap_or_default()
     }
@@ -831,9 +966,15 @@ impl SearchOverlay {
             });
         }
         if self.filter.accepts(ResultKind::Recent) && !corpus.recents.is_empty() {
+            // Same bounds and cleaning as `search`: capped
+            // scan, cleaned display fields (never the raw
+            // caller strings), duplicate ids collapsed to
+            // their best-ranked entry so Enter cannot be
+            // ambiguous between two rows with one id.
             let mut items: Vec<&RecentItem> = corpus
                 .recents
                 .iter()
+                .take(MAX_RECENTS)
                 .filter(|r| clean(&r.id, 512).is_some() && clean(&r.title, 256).is_some())
                 .collect();
             items.sort_by(|a, b| {
@@ -841,19 +982,25 @@ impl SearchOverlay {
                     .cmp(&frecency_boost(a.opens, a.last_opened_unix, now_unix))
                     .then_with(|| b.last_opened_unix.cmp(&a.last_opened_unix))
                     .then_with(|| a.title.cmp(&b.title))
+                    .then_with(|| a.id.cmp(&b.id))
             });
+            let mut seen = std::collections::HashSet::new();
+            items.retain(|r| seen.insert(clean(&r.id, 512).unwrap_or_default()));
             let total = items.len();
             let results = items
                 .into_iter()
                 .take(GROUP_CAP_ALL)
-                .map(|r| SearchResult {
-                    kind: ResultKind::Recent,
-                    id: r.id.clone(),
-                    title: r.title.clone(),
-                    subtitle: r.subtitle.clone(),
-                    score: frecency_boost(r.opens, r.last_opened_unix, now_unix),
-                    highlights: Vec::new(),
-                    intent: Intent::OpenRecent { id: r.id.clone() },
+                .map(|r| {
+                    let id = clean(&r.id, 512).unwrap_or_default();
+                    SearchResult {
+                        kind: ResultKind::Recent,
+                        title: clean(&r.title, 256).unwrap_or_default(),
+                        subtitle: clean(&r.subtitle, 256).unwrap_or_else(|| "Recent".to_string()),
+                        score: frecency_boost(r.opens, r.last_opened_unix, now_unix),
+                        highlights: Vec::new(),
+                        intent: Intent::OpenRecent { id: id.clone() },
+                        id,
+                    }
                 })
                 .collect();
             groups.push(ResultGroup {
@@ -977,6 +1124,31 @@ mod tests {
             },
         ];
         c
+    }
+
+    #[test]
+    fn settings_journal_actions_only_when_host_says_available() {
+        let c = corpus();
+        let groups = search(&c, "undo settings", SearchFilter::All, 0);
+        assert!(!groups
+            .iter()
+            .flat_map(|g| &g.results)
+            .any(|r| matches!(r.intent, Intent::SettingsJournal { .. })));
+        let mut c = corpus();
+        c.settings_journal = Some((true, false));
+        let groups = search(&c, "undo settings", SearchFilter::All, 0);
+        let hits: Vec<_> = groups
+            .iter()
+            .flat_map(|g| &g.results)
+            .filter(|r| matches!(r.intent, Intent::SettingsJournal { .. }))
+            .collect();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].intent, Intent::SettingsJournal { undo: true });
+        let groups = search(&c, "redo settings", SearchFilter::All, 0);
+        assert!(!groups
+            .iter()
+            .flat_map(|g| &g.results)
+            .any(|r| matches!(r.intent, Intent::SettingsJournal { undo: false })));
     }
 
     #[test]
@@ -1268,5 +1440,97 @@ mod tests {
         overlay.close();
         assert_eq!(overlay.visible_count(&c, 0), 0);
         assert_eq!(overlay.select(&c, 0, 0), None);
+    }
+
+    #[test]
+    fn hostile_corpus_duplicates_timestamps_and_subtitles() {
+        // Extreme timestamps cannot overflow or fake freshness.
+        assert_eq!(frecency_boost(5, i64::MIN, i64::MAX), 0);
+        assert_eq!(
+            frecency_boost(5, i64::MAX, i64::MIN),
+            frecency_boost(5, 0, 0)
+        );
+        let mut c = SearchCorpus::default();
+        c.include_suite_apps = false;
+        c.include_actions = false;
+        // Same id twice with different scores/titles: one row.
+        c.installed_apps = vec![
+            InstalledApp {
+                id: "dup".into(),
+                name: "Report".into(),
+                keywords: String::new(),
+            },
+            InstalledApp {
+                id: "dup".into(),
+                name: "Quarterly Report Archive".into(),
+                keywords: "report".into(),
+            },
+        ];
+        c.recents = vec![RecentItem {
+            id: "doc:9".into(),
+            title: "Report".into(),
+            subtitle: "evil\u{1b}[31m".into(),
+            opens: 3,
+            last_opened_unix: i64::MIN,
+        }];
+        let groups = search(&c, "report", SearchFilter::All, 1_000_000);
+        let apps = groups.iter().find(|g| g.kind == ResultKind::App).unwrap();
+        assert_eq!(apps.total, 1);
+        assert_eq!(apps.results.len(), 1);
+        assert_eq!(apps.results[0].title, "Report", "best copy kept");
+        let recents = groups
+            .iter()
+            .find(|g| g.kind == ResultKind::Recent)
+            .unwrap();
+        assert_eq!(recents.results[0].subtitle, "Recent");
+        assert!(!recents.results[0].subtitle.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn history_hash_query_roundtrips_and_parse_is_bounded() {
+        let mut h = SearchHistory::new();
+        h.record("#crabby");
+        h.record("a%23b");
+        assert_eq!(SearchHistory::parse(&h.to_text()), h);
+        // A planted file with far more lines than the cap
+        // still yields a bounded, newest-first history.
+        let mut text = String::from("# crabby search history v1\n");
+        for i in 0..5000 {
+            text.push_str(&format!("query{i}\n"));
+        }
+        let parsed = SearchHistory::parse(&text);
+        assert_eq!(parsed.entries().len(), MAX_HISTORY);
+        // File order is most-recent-first: the head survives.
+        assert_eq!(parsed.entries()[0], "query0");
+    }
+
+    #[test]
+    fn settings_hits_capped_and_labels_cleaned() {
+        // Caller-supplied settings rows: hits materialized
+        // as overlay rows are capped, and a label carrying
+        // control characters never reaches the display.
+        let (cat, proto) = builtin_settings_rows().into_iter().next().unwrap();
+        let mut c = SearchCorpus::default();
+        c.include_suite_apps = false;
+        c.include_actions = false;
+        c.settings_rows = (0..(MAX_SETTING_HITS + 200))
+            .map(|i| {
+                let mut row = proto.clone();
+                row.id = format!("ext.test.row{i}");
+                row.label = format!("Brightness {i}");
+                row.desc = String::new();
+                (cat, row)
+            })
+            .collect();
+        let groups = search(&c, "brightness", SearchFilter::Only(ResultKind::Setting), 0);
+        assert_eq!(groups[0].total, MAX_SETTING_HITS);
+        // A control-char label drops its row entirely.
+        let mut evil = proto;
+        evil.id = "ext.test.evil".into();
+        evil.label = "Brightness\u{1b}[31m".into();
+        evil.desc = String::new();
+        c.settings_rows = vec![(cat, evil)];
+        let groups = search(&c, "brightness", SearchFilter::Only(ResultKind::Setting), 0);
+        assert!(groups.is_empty(), "evil label must not render: {groups:?}");
     }
 }

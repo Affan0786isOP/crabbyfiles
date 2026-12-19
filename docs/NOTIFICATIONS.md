@@ -42,7 +42,10 @@ center instead of owning its own list.
   updates a live item in place (freedesktop semantics).
 - **Persistence** with `--store PATH`: inbox, history,
   permissions and focus settings in one escaped text file,
-  atomic write-temp-then-rename, malformed lines skipped.
+  atomic write-temp-then-rename (unique temp, `0600` on
+  Unix), malformed individual lines skipped. The shared
+  store is lock-serialized and three-way merged between
+  cooperating writers; see "Shared store" below.
 - **Themes** Light / Dark / Glass, same tokens as the
   explorer and suite apps. Glass is chrome-only; dialogs and
   the banner toast are opaque. No emojis; icons are
@@ -51,6 +54,112 @@ center instead of owning its own list.
   QA; never the default, never mixed with a real store.
   `--render out.png` renders one frame headlessly;
   `--tab`, `--focus` and `--dialog` select the QA state.
+
+## Shared store: locking, fingerprint, three-way merge
+
+The GUI, `--serve-dbus`, `--post` / `post_to_store`, and
+`persist::save` share one store file. Long-lived holders
+(the GUI and the D-Bus server) hold a `StoreSync`: the last
+on-disk state (`base`) plus a content fingerprint of it
+(byte length + FNV-1a hash of the bytes, not mtime, so a
+same-length/same-mtime rewrite is still detected). The GUI
+gates its per-tick check on a cheap stat and re-checks the
+fingerprint at least every 2 seconds; the server reloads
+before serving each loop iteration. Neither reloads by
+blindly replacing its center: a changed file is three-way
+merged (`base` / local / disk), preserving unsaved local
+edits, and every save merges first.
+
+### Advisory lock file
+
+Writers serialize on `<store>.lock`
+(`persist::acquire_store_lock`), held across the whole
+sequence that must not interleave: `StoreSync::open`
+(fingerprint + load), `reload_if_changed`, `StoreSync::save`
+(merge + fingerprint re-check + rename), `persist::save`,
+and `post_to_store` (load + post + save). Plain read-only
+`load` / `store_fingerprint` / `--summary` do not take the
+lock; they rely on atomic rename for a complete old-or-new
+file.
+
+- The lock is the OS advisory lock on an open handle
+  (`flock` / `LockFileEx` via `File::try_lock`), polled for
+  at most `STORE_LOCK_TIMEOUT` (5 seconds). On timeout the
+  operation fails closed with an error and writes nothing,
+  rather than overwriting or hanging unboundedly.
+- On Unix the lock file is created `0600` and opened
+  `O_NOFOLLOW | O_NONBLOCK`; a planted symlink or fifo at
+  the lock path is refused, never followed or blocked on,
+  as is any non-regular lock file or a symlinked store
+  parent component (macOS canonical `/tmp`/`/var`/`/etc`
+  links exempt). After acquiring, the path is re-verified
+  to still name the locked inode (device + inode); if it
+  was swapped while waiting, the handle is dropped and
+  acquisition retries within the same deadline.
+- Crabby writers never read, rename, or delete the lock
+  file: deleting it under a holder would let a third writer
+  lock a fresh inode and split the lock domain. The kernel
+  releases the lock when the holder's handle closes,
+  including on process death, so a crash leaves no stale
+  lock to clean up.
+- Honest limits: the lock is advisory, so a non-cooperating
+  writer (an old binary, a hand edit) can still rename the
+  store underneath a holder; the fingerprint re-check then
+  detects it and the merge/retry path (bounded, then an
+  error) handles it. It depends on the filesystem honouring
+  `flock`/`LockFileEx` (local filesystems do; some network
+  shares are best-effort), the `0600`/`O_NOFOLLOW`/inode
+  checks are Unix-only, and a hostile same-user process
+  that unlinks/recreates the lock file after the inode
+  check can still split the domain. It is mutual exclusion
+  between cooperating Crabby writers, not a security
+  boundary against a same-user process.
+
+### Merge rules
+
+`merge_centers(base, local, disk)` fails toward
+privacy/restriction on true conflicts:
+
+- A row changed on only one side takes that side, including
+  its deletion. Delete-vs-modify deletes: an item/history
+  row deleted on one side stays deleted even if the other
+  side modified it.
+- Both sides adding different rows under the same id (both
+  allocated from the same base) keeps both, for live items
+  and history alike: the disk row keeps the id it was
+  already published under and the local row is reassigned a
+  free id. (This is also why D-Bus ownership records bind
+  app/title/creation time, not just the id; see below.)
+- Both sides modifying one live item keeps the newer
+  content (disk on a creation-time tie; on a tie, read is
+  OR-merged and the later snooze wins). Both sides
+  modifying one history row keeps the disk row.
+- Permission conflicts merge restrictively: `allowed`,
+  `banners`, `allow_in_focus`, and `keep_history` are
+  AND-merged, so a block on either side wins. Focus
+  conflicts take the stricter mode (Do Not Disturb over
+  Focus over Off); a quiet-hours window enabled on either
+  side stays enabled; a focus schedule enabled on either
+  side stays enabled with the stricter mode. Merged counts
+  are capped to the store format, keeping the newest rows
+  and the most restrictive permission rows.
+
+### Fail-closed reads
+
+Only a genuinely absent store (no directory entry at all)
+starts empty. A present-but-unreadable newer store fails
+closed and is never treated as absent or overwritten: a
+symlink (including a dangling symlink, which is not
+"absent"), a fifo or other non-regular file, an oversized
+store (4 MiB cap), or a bad header all error. Malformed
+individual lines inside an otherwise valid store are still
+skipped, so "corrupt" here means unreadable as a store, not
+every hand-edited line. On a reload error the local center
+and the sync fingerprint are left untouched: the GUI keeps
+its local state, refuses to persist over the unreadable
+store, and retries on a later tick; `--serve-dbus` stops
+rather than overwriting it; `StoreSync::open` and
+`post_to_store` return the error.
 
 ## Semantic agent API
 
@@ -75,12 +184,14 @@ access is deny-by-default.
 
 ## Platform bridges
 
-Update (branch `feat/shell-wm-control-ewmh-layer-notify-portal`,
-see `docs/SHELL_WM_CONTROL.md`): the Linux D-Bus server is wired
-(`src/dbus_server.rs`, `--serve-dbus`, polite opt-in name
-ownership, `ActionInvoked`/`NotificationClosed`); Windows/macOS
-remain stubs. The GUI and server centers are not merged yet.
-The text below predates the transport landing.
+The Linux D-Bus server is wired (`src/dbus_server.rs`,
+`--serve-dbus`, polite opt-in name ownership,
+`ActionInvoked`/`NotificationClosed`; see also
+`docs/SHELL_WM_CONTROL.md`); Windows/macOS remain stubs.
+The GUI does not serve D-Bus itself: GUI and server are
+separate processes with separate in-memory centers that
+stay consistent through the shared store above, not one
+merged center.
 
 ### Linux: freedesktop D-Bus server (wired, opt-in)
 
@@ -103,11 +214,85 @@ Already real in `src/platform_bridge.rs`:
 - `DBUS_SESSION_BUS_ADDRESS` parsing (path and abstract).
 
 Wire transport: Crabby's own pure-Rust D-Bus codec
-(`platform::dbus`/`dbus_client`, no external crate) now carries
+(`platform::dbus`/`dbus_client`, no external crate) carries
 auth, marshalling, name ownership and signal emission;
 `dbus_server` dispatches Notify into `Center::post` and emits
-signals on close/action/expire. Remaining: icons/image-data,
-merging the GUI center with the server center.
+signals on close/action/expire. Remaining: icons/image-data
+(accepted and ignored, not advertised), and serving from
+the GUI/shell process instead of the headless server.
+
+#### Sender identity (Notify)
+
+`Notify` and `CloseNotification` require the bus-authenticated
+unique sender name (`:1.N`, stamped by the bus daemon in the
+header); a well-known name or free-form sender is refused
+with `AccessDenied`, and identity claimed in the body
+(`app_name`, `desktop-entry`) never substitutes for it.
+
+For each `Notify`, the transport resolves the sender
+connection's credentials (cached per unique sender name,
+failures cached too, cache bounded at 512 entries): it asks
+the bus daemon for the sender's PID
+(`org.freedesktop.DBus.GetConnectionUnixProcessID`, the
+daemon's record from the socket credentials, 2-second
+timeout) and, on Linux, reads `/proc/<pid>/exe`, checking
+`/proc/<pid>/stat` start-time before and after the link so
+a PID recycled mid-read is reported unknown instead of
+attributing the new process's executable to the sender. On
+non-Linux Unix there is no `/proc`, so the executable is
+always unknown there.
+
+Only a `Verified` verdict keeps the claimed app identity
+and with it that app's permission row: the executable slug
+must exactly match the claimed app id, the `app_name` slug,
+the `desktop-entry` slug, or the desktop-entry's last
+dot-component (`org.mozilla.firefox` -> `firefox`).
+Suffix/prefix lookalikes (`evil-firefox`, `firefox-esr`
+claiming `firefox`) do not verify. A mismatch, unavailable
+credentials (no PID, process exited, unreadable exe,
+non-Linux Unix), or a known proxy/interpreter executable
+(`notify-send`, `python3`, portals, shells, ...) that does
+not itself exactly match the claim is delivered under an
+`unverified-<exe>` app id (`unverified-unknown` when no
+executable is known) with `(unverified)` in the display
+name. It gets its own default-allow permission row, which
+the user can block, but inherits none of the claimed app's
+privileges (allowed/banners/focus allow-list/history) and
+does not pollute the claimed app's row; if that unverified
+row is blocked, the post is suppressed like any blocked app.
+
+Honest limits: this is executable-name matching, not
+authentication. A same-user process can copy/rename its
+executable to match a claim, legitimate variants and
+proxy-posted notifications land as unverified, and there
+is no `.desktop`-file or package-ownership check. The
+freedesktop spec has no app authentication; this stops
+casual impersonation and privilege inheritance, it does
+not prove provenance.
+
+#### Creator ownership (replace / close)
+
+The creating connection owns its live notification. The
+server records, per live id, the creator's unique sender
+name bound to the item's app id, title, and creation time
+at creation/last owner replace (so a shared-store merge
+that reassigns a colliding id cannot transfer ownership to
+whoever now holds that id). Only that connection may
+`replaces_id` or `CloseNotification` the id:
+
+- A `replaces_id` naming another sender's (or an ownerless
+  store-loaded) notification is ignored and the post lands
+  as a fresh item; copying an `app_name` cannot hijack it.
+  The model additionally requires the replacing post's app
+  id to match the live item's.
+- A non-owner `CloseNotification` is a silent no-op with
+  the same reply as an unknown id, so existence is not
+  leaked; no signal or history entry is produced.
+- Ownership is session-scoped and deliberately not
+  persisted (unique names are meaningless across restarts):
+  notifications loaded from the shared store have no owner
+  connection, so bus clients cannot close or replace them,
+  and owner records are pruned when items leave the inbox.
 
 ### Windows: WinRT toast (stub)
 
@@ -132,41 +317,53 @@ error.
 
 - Banners are drawn by this window, not the OS; there is no
   always-on-top overlay or shell integration yet.
-- Action buttons record the invocation in history; app
-  callbacks are not wired (they arrive with the bridges).
+- Action buttons in the GUI record the invocation in
+  history only; the D-Bus server emits `ActionInvoked`
+  (reachable headlessly via `--serve-dbus` stdin commands),
+  but the GUI center is not connected to the bus, so a GUI
+  click does not reach the posting app.
 - No sound engine, so no per-app sound settings yet.
-- Quiet-hours clock uses UTC minutes until the suite shares
-  a local-offset helper (crabby-clock has one to extract).
+- Quiet-hours/schedules use a fixed local UTC offset
+  (discovered, or `--offset-min`); there is no DST/timezone
+  database, so the offset can be wrong across a DST change
+  until rediscovered.
+- Live session-bus evidence is still owed: sender-identity,
+  ownership, and store-concurrency behaviour are covered by
+  unit tests with fabricated credentials/messages and
+  temporary stores, but a recorded run against a real
+  session bus with real clients (and an incumbent daemon
+  holding the name) has not been captured for this doc.
 - The shell's built-in notification list still exists; this
   crate does not yet replace it (integration step below).
 
 ## Integration steps for the coordinator
 
-1. Add `crates/crabby-notifications` to root workspace
-   members; drop the crate's `[workspace]` table and
-   `Cargo.lock`.
-2. Point Crabby Shell's tray badge at this center's unread
+1. Point Crabby Shell's tray badge at this center's unread
    count and open this app (or an embedded panel) from the
    tray, retiring the shell-local list.
-3. Decide the D-Bus transport route (audited crate vs
-   in-tree protocol) — the model and conversion layer are
-   ready either way.
-4. Extract the shared local-offset helper from crabby-clock
-   for quiet hours, and the shared suite `chrome` module
-   (this crate carries its own copy, like the other suite
-   apps).
+2. Serve D-Bus from the GUI/shell process (or embed the
+   server center) so GUI action clicks emit `ActionInvoked`
+   to the posting app, instead of the headless server only.
+3. Extract the shared suite `chrome` module (this crate
+   carries its own copy, like the other suite apps).
 
 ## Notifications bundle (2026-12-17)
 
 - Posting API for suite apps: `Poster` (in-process),
   `post_to_store` (cross-process shared store), CLI `--post`;
   60s same app+group+title coalescing; delivery obeys per-app
-  prefs and focus/DND. Other lanes: call `post_to_store(
-  &default_store_path(), NewNotification::new(...), now)` or
+  prefs and focus/DND. Other lanes: resolve
+  `default_store_path()` (an `Option`; `None` means no
+  absolute store base is known) and call
+  `post_to_store(&path, NewNotification::new(...), now)`, or
   shell out to `--post`; do not keep a private toast list.
-- GUI, `--serve-dbus` and `--post` share one store file; GUI
-  reloads on mtime change, server saves after each call.
-  Last-writer-wins, no lock file yet.
+- GUI, `--serve-dbus` and `--post` share one store file
+  under the advisory `<store>.lock`, with content-
+  fingerprint three-way merge on reload/save (see "Shared
+  store" above); the GUI merges external writes on its
+  tick, the server reloads before serving and saves after
+  handled calls. No last-writer-wins between cooperating
+  writers.
 - Agent bus gains `notifications.post` (can_post, deny-by-
   default, confirmation required, 10/minute rate cap,
   attribution forced to Crabby Agent, never critical) and
@@ -175,6 +372,7 @@ error.
   atomic 0600 unique-temp; corrupt stores are never clobbered.
 - Chrome i18n En/Fr/De/Es (`--locale`), content untranslated;
   semantic a11y tree (`--dump-a11y`, `inbox_tree`).
-- Still owed: store locking, app action callbacks, sound,
+- Still owed: GUI-to-bus action callbacks, sound,
   Windows/macOS transport, real AT bridge, shell tray reading
-  unread from this center instead of its own list.
+  unread from this center instead of its own list, and
+  recorded live session-bus evidence (see honest limits).

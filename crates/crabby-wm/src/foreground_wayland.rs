@@ -1,5 +1,7 @@
-//! Wayland foreground-app producer: the activated
-//! toplevel's `app_id` via `zwlr_foreign_toplevel_manager_v1`.
+//! Wayland foreground-app producer: a toplevel's `app_id`
+//! via `zwlr_foreign_toplevel_manager_v1`, falling back to
+//! `ext_foreign_toplevel_list_v1` where only the latter is
+//! offered.
 //!
 //! The X11 producer ([`crate::foreground`]) reads the EWMH
 //! active window's `WM_CLASS` class. On a Wayland session
@@ -10,27 +12,42 @@
 //! compositors (Sway, Hyprland, labwc, Wayfire, river, …)
 //! instead advertise `zwlr_foreign_toplevel_manager_v1`: one
 //! handle per toplevel carrying `app_id` and a state array
-//! whose `activated` bit is focus. This module speaks that
-//! wire protocol directly over the compositor socket — pure
+//! whose `activated` bit is focus. Other compositors may
+//! offer only the standardized, read-only
+//! `ext_foreign_toplevel_list_v1`: one handle per mapped
+//! toplevel carrying `app_id` — but no state at all, so no
+//! activated/minimized bit exists to read. The zwlr manager
+//! is therefore always preferred when both are advertised;
+//! the ext list is bound only when zwlr is absent (or
+//! advertised at the unusable version 0), and there an
+//! identity is established only by a sole mapped toplevel
+//! (see below). This module speaks both wire protocols
+//! directly over the compositor socket — pure
 //! std, no spawn, no libwayland, no new dependency (the same
 //! approach and socket/framing guards as
 //! `crates/crabby-compat/src/wayland_enum.rs`, whose crate
 //! `crabby-wm` must not depend on; the protocol subset is
 //! re-implemented here for `app_id` only).
 //!
-//! Identity rules are the seam's, unchanged: the activated
+//! Identity rules are the seam's, unchanged: the qualifying
 //! toplevel's `app_id` (never its title — title events are
 //! not even parsed, let alone stored, so content cannot
-//! claim another app's identity by titling itself), passed
-//! through [`normalize_identity`]. Everything short of
-//! exactly one activated, non-minimized toplevel with a
-//! valid `app_id` is the explicit `none`: no manager global
-//! (GNOME/KDE today), no activated toplevel, several
-//! activated toplevels (ambiguous — never guess which),
-//! a minimized activated toplevel, a missing/invalid
-//! `app_id` (empty, reserved `none`, control characters,
-//! over the seam's byte bound, non-UTF-8), or any
-//! connection/protocol error. Unsupported and error cases
+//! claim another app's identity by titling itself; the ext
+//! handle's stable `identifier` is likewise never read),
+//! passed through [`normalize_identity`]. On zwlr,
+//! everything short of exactly one activated, non-minimized
+//! toplevel with a valid `app_id` is the explicit `none`.
+//! On the ext list there is no focus state to consult, so
+//! everything short of exactly one mapped toplevel in total
+//! with a valid `app_id` is `none`: zero toplevels prove
+//! nothing is foregrounded, and two or more are ambiguous —
+//! never guess which one holds focus. Either way `none`
+//! also covers: neither global offered (GNOME/Mutter
+//! today), no/several activated toplevels, a minimized
+//! activated toplevel, a missing/invalid `app_id` (empty,
+//! reserved `none`, control characters, over the seam's
+//! byte bound, non-UTF-8), or any connection/protocol
+//! error. Unsupported and error cases
 //! additionally surface an error string so the CLI can exit
 //! 1 one-shot, exactly like a failed EWMH snapshot, while
 //! still publishing `none` first.
@@ -48,8 +65,15 @@
 //!
 //! Honest limits: `app_id` is app-asserted, like `WM_CLASS`;
 //! the identity is only as trustworthy as the session/account
-//! boundary. Compositors without the manager global get
-//! `none`, never a fallback guess. The connect itself is a
+//! boundary. Compositors offering neither global get `none`,
+//! never a fallback guess. The ext-list sole-toplevel rule
+//! is weaker than zwlr's activated bit: the protocol cannot
+//! say whether that one mapped toplevel actually holds
+//! keyboard focus (focus could in principle sit on the
+//! desktop/another surface class), only that no second
+//! mapped toplevel competes for the identity — which is
+//! exactly why two or more publish `none` rather than a
+//! guess, and why zwlr wins whenever it is offered. The connect itself is a
 //! plain blocking Unix-socket connect (local sockets refuse
 //! or accept immediately in practice); every read after it
 //! is deadline-bounded and every count/size is capped, so a
@@ -72,11 +96,46 @@ use std::time::Instant;
 
 use crate::foreground::normalize_identity;
 
-/// The manager global this producer binds.
+/// The zwlr manager global, preferred when offered: it
+/// carries the activated/minimized state the ext list lacks.
 pub const MANAGER_INTERFACE: &str = "zwlr_foreign_toplevel_manager_v1";
-/// Highest manager version bound (v3 adds handle destroy;
-/// every event used here exists since v1).
+/// The ext list global, bound only when the zwlr manager
+/// is absent: mapped toplevels with `app_id`, no state.
+pub const EXT_LIST_INTERFACE: &str = "ext_foreign_toplevel_list_v1";
+/// Highest zwlr manager version bound (v3 adds handle
+/// destroy; every event used here exists since v1).
 const MANAGER_MAX_VERSION: u32 = 3;
+/// Highest ext list version bound (v1 is the only version;
+/// every event used here exists since v1).
+const EXT_LIST_MAX_VERSION: u32 = 1;
+
+/// Which foreign-toplevel protocol a connection bound (or
+/// a bind decision selected).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToplevelProtocol {
+    /// `zwlr_foreign_toplevel_manager_v1`: activated state.
+    ZwlrManager,
+    /// `ext_foreign_toplevel_list_v1`: sole-toplevel rule.
+    ExtList,
+}
+
+impl ToplevelProtocol {
+    /// The registry interface name for this protocol.
+    pub fn interface(self) -> &'static str {
+        match self {
+            ToplevelProtocol::ZwlrManager => MANAGER_INTERFACE,
+            ToplevelProtocol::ExtList => EXT_LIST_INTERFACE,
+        }
+    }
+
+    /// Highest version of this protocol the producer binds.
+    fn max_version(self) -> u32 {
+        match self {
+            ToplevelProtocol::ZwlrManager => MANAGER_MAX_VERSION,
+            ToplevelProtocol::ExtList => EXT_LIST_MAX_VERSION,
+        }
+    }
+}
 /// Overall budget for the connect handshake (registry,
 /// bind, initial toplevel burst).
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -207,10 +266,16 @@ struct Toplevel {
 pub enum Feed {
     /// Nothing; keep reading.
     Continue,
-    /// Registry phase finished and the manager global is
-    /// advertised: bind it (name, advertised version), then
-    /// sync again for the initial toplevel burst.
-    BindManager { name: u32, version: u32 },
+    /// Registry phase finished and a usable global is
+    /// advertised: bind it (protocol, name, advertised
+    /// version), then sync again for the initial toplevel
+    /// burst. Zwlr is selected over ext when both are
+    /// offered, because only zwlr reports activation.
+    Bind {
+        protocol: ToplevelProtocol,
+        name: u32,
+        version: u32,
+    },
     /// Initial burst finished; [`ForegroundTracker::identity`]
     /// is established and live events follow.
     Ready,
@@ -232,7 +297,10 @@ enum Phase {
 /// streams drive it directly in tests.
 pub struct ForegroundTracker {
     phase: Phase,
-    manager: Option<(u32, u32)>, // (global name, version)
+    zwlr: Option<(u32, u32)>, // (global name, version)
+    ext: Option<(u32, u32)>,  // (global name, version)
+    bound: Option<ToplevelProtocol>,
+    bound_name: Option<u32>,
     handles: BTreeMap<u32, Toplevel>,
 }
 
@@ -246,17 +314,37 @@ impl ForegroundTracker {
     pub fn new() -> Self {
         ForegroundTracker {
             phase: Phase::Registry,
-            manager: None,
+            zwlr: None,
+            ext: None,
+            bound: None,
+            bound_name: None,
             handles: BTreeMap::new(),
         }
     }
 
+    /// The protocol this tracker bound, once the registry
+    /// phase selected one; `None` before that.
+    pub fn protocol(&self) -> Option<ToplevelProtocol> {
+        self.bound
+    }
+
     /// The foreground identity the committed state
-    /// establishes, or `None` (publish explicit `none`):
-    /// exactly one activated, non-minimized toplevel with a
-    /// valid `app_id`, and nothing else qualifies. Titles
-    /// are never stored, so they cannot qualify either.
+    /// establishes, or `None` (publish explicit `none`).
+    /// Zwlr: exactly one activated, non-minimized toplevel
+    /// with a valid `app_id`, and nothing else qualifies.
+    /// Ext list (no activation state exists): exactly one
+    /// mapped toplevel in total with a valid `app_id` —
+    /// zero proves nothing foregrounded, two or more are
+    /// ambiguous. Titles (and ext identifiers) are never
+    /// stored, so they cannot qualify either.
     pub fn identity(&self) -> Option<String> {
+        if self.bound == Some(ToplevelProtocol::ExtList) {
+            if self.handles.len() != 1 {
+                return None;
+            }
+            let only = &self.handles.values().next()?.committed;
+            return only.app_id.as_deref().and_then(normalize_identity);
+        }
         let mut activated = self
             .handles
             .values()
@@ -290,20 +378,39 @@ impl ForegroundTracker {
             };
         }
         if id == ID_SYNC1 && opcode == 0 && self.phase == Phase::Registry {
-            let (name, version) = self.manager.ok_or_else(|| {
-                format!(
-                    "compositor does not offer {MANAGER_INTERFACE}; \
-                     Wayland foreground readout is unavailable on this \
-                     compositor (publishing explicit none)"
-                )
-            })?;
-            if version == 0 {
+            // Prefer zwlr (it reports activation); fall back
+            // to the ext list only when zwlr is absent or
+            // advertised at the unusable version 0. A
+            // version-0 advertisement of the only protocol
+            // on offer is an error, not an empty desktop.
+            let usable = |g: Option<(u32, u32)>| g.filter(|(_, v)| *v > 0);
+            let (protocol, name, version) = if let Some((name, version)) = usable(self.zwlr) {
+                (ToplevelProtocol::ZwlrManager, name, version)
+            } else if let Some((name, version)) = usable(self.ext) {
+                (ToplevelProtocol::ExtList, name, version)
+            } else if self.zwlr.is_some() {
                 return Err(format!(
                     "compositor advertised {MANAGER_INTERFACE} version 0; refusing"
                 ));
-            }
+            } else if self.ext.is_some() {
+                return Err(format!(
+                    "compositor advertised {EXT_LIST_INTERFACE} version 0; refusing"
+                ));
+            } else {
+                return Err(format!(
+                    "compositor offers neither {MANAGER_INTERFACE} nor \
+                         {EXT_LIST_INTERFACE}; Wayland foreground readout is \
+                         unavailable on this compositor (publishing explicit none)"
+                ));
+            };
+            self.bound = Some(protocol);
+            self.bound_name = Some(name);
             self.phase = Phase::Initial;
-            return Ok(Feed::BindManager { name, version });
+            return Ok(Feed::Bind {
+                protocol,
+                name,
+                version,
+            });
         }
         if id == ID_SYNC2 && opcode == 0 && self.phase == Phase::Initial {
             // The sync callback is the initial burst's atomic
@@ -337,21 +444,40 @@ impl ForegroundTracker {
                 let name = cur.u32()?;
                 let interface = cur.string()?;
                 let version = cur.u32()?;
-                if interface == MANAGER_INTERFACE && self.phase == Phase::Registry {
-                    self.manager = Some((name, version));
+                if self.phase == Phase::Registry {
+                    if interface == MANAGER_INTERFACE {
+                        self.zwlr = Some((name, version));
+                    } else if interface == EXT_LIST_INTERFACE {
+                        self.ext = Some((name, version));
+                    }
                 }
                 Ok(Feed::Continue)
             }
             // global_remove(name)
             1 => {
                 let name = cur.u32()?;
-                if self.manager.is_some_and(|(n, _)| n == name) {
-                    if self.phase == Phase::Registry {
-                        self.manager = None;
-                        return Ok(Feed::Continue);
+                if self.phase == Phase::Registry {
+                    // Withdrawn before selection: that
+                    // protocol is simply not on offer; the
+                    // other may still be selected.
+                    if self.zwlr.is_some_and(|(n, _)| n == name) {
+                        self.zwlr = None;
                     }
+                    if self.ext.is_some_and(|(n, _)| n == name) {
+                        self.ext = None;
+                    }
+                    return Ok(Feed::Continue);
+                }
+                // After binding, only removal of the bound
+                // global ends the readout; removal of the
+                // unbound alternative changes nothing.
+                if self.bound_name == Some(name) {
+                    let interface = self
+                        .bound
+                        .map(ToplevelProtocol::interface)
+                        .unwrap_or(MANAGER_INTERFACE);
                     return Err(format!(
-                        "compositor removed the {MANAGER_INTERFACE} global; \
+                        "compositor removed the {interface} global; \
                          foreground readout is gone (publishing explicit none)"
                     ));
                 }
@@ -361,6 +487,9 @@ impl ForegroundTracker {
         }
     }
 
+    /// Events on the bound manager/list object. Both
+    /// protocols use the same opcodes here: `toplevel`
+    /// (0, new handle id) and `finished` (1).
     fn feed_manager(&mut self, opcode: u16, body: &[u8]) -> Result<Feed, String> {
         match opcode {
             // toplevel(new handle id)
@@ -390,16 +519,23 @@ impl ForegroundTracker {
                 );
                 Ok(Feed::Continue)
             }
-            // finished: the manager will send no more events.
+            // finished: the manager/list will send no more
+            // events.
             1 => Err(format!(
-                "compositor finished {MANAGER_INTERFACE}; \
-                 foreground readout is gone (publishing explicit none)"
+                "compositor finished {}; \
+                 foreground readout is gone (publishing explicit none)",
+                self.bound
+                    .map(ToplevelProtocol::interface)
+                    .unwrap_or(MANAGER_INTERFACE)
             )),
             _ => Ok(Feed::Continue),
         }
     }
 
     fn feed_handle(&mut self, id: u32, opcode: u16, body: &[u8]) -> Result<Feed, String> {
+        if self.bound == Some(ToplevelProtocol::ExtList) {
+            return self.feed_ext_handle(id, opcode, body);
+        }
         // closed: final event, commits at once (no `done`
         // follows it).
         if opcode == 6 {
@@ -445,6 +581,58 @@ impl ForegroundTracker {
             }
             // output_enter/leave, parent, future events: no
             // identity state.
+            _ => Ok(Feed::Continue),
+        }
+    }
+}
+
+impl ForegroundTracker {
+    /// `ext_foreign_toplevel_handle_v1` events: closed (0),
+    /// done (1), title (2), app_id (3), identifier (4).
+    /// There is no state event — no activated/minimized bit
+    /// exists in this protocol — so identity rests on the
+    /// sole-mapped-toplevel rule in
+    /// [`ForegroundTracker::identity`]. Title and identifier
+    /// are deliberately not parsed or stored.
+    fn feed_ext_handle(&mut self, id: u32, opcode: u16, body: &[u8]) -> Result<Feed, String> {
+        // closed: final event, commits at once (no `done`
+        // follows it). Removing a handle can restore a sole
+        // toplevel, so it is an identity change in Live.
+        if opcode == 0 {
+            self.handles.remove(&id);
+            return Ok(if self.phase == Phase::Live {
+                Feed::Updated
+            } else {
+                Feed::Continue
+            });
+        }
+        let top = self.handles.get_mut(&id).expect("checked by caller");
+        match opcode {
+            // done: commit the staged change atomically.
+            1 => {
+                top.committed = top.pending.clone();
+                Ok(if self.phase == Phase::Live {
+                    Feed::Updated
+                } else {
+                    Feed::Continue
+                })
+            }
+            // title: deliberately not parsed or stored.
+            2 => Ok(Feed::Continue),
+            // app_id(string): same staging rules as zwlr —
+            // null/non-UTF-8/oversized stages an invalid
+            // identity overwriting any previous valid one;
+            // truncated/malformed is a protocol error.
+            3 => {
+                let mut cur = Cursor::new(body);
+                top.pending.app_id = cur.app_id()?.filter(|s| s.len() <= MAX_STORED_APP_ID_BYTES);
+                Ok(Feed::Continue)
+            }
+            // identifier: a stable per-toplevel id, never
+            // read — identity is app_id only, and storing a
+            // tracking id would buy nothing.
+            4 => Ok(Feed::Continue),
+            // Future events: no identity state.
             _ => Ok(Feed::Continue),
         }
     }
@@ -584,13 +772,17 @@ impl WaylandForeground {
                 ));
             }
             match conn.tracker.feed(id, opcode, &body)? {
-                Feed::BindManager { name, version } => {
+                Feed::Bind {
+                    protocol,
+                    name,
+                    version,
+                } => {
                     // wl_registry.bind(name, interface, version, new_id),
                     // then sync for the initial burst.
                     let mut bind = Vec::new();
                     bind.extend_from_slice(&name.to_ne_bytes());
-                    push_string(&mut bind, MANAGER_INTERFACE);
-                    bind.extend_from_slice(&version.min(MANAGER_MAX_VERSION).to_ne_bytes());
+                    push_string(&mut bind, protocol.interface());
+                    bind.extend_from_slice(&version.min(protocol.max_version()).to_ne_bytes());
                     bind.extend_from_slice(&ID_MANAGER.to_ne_bytes());
                     conn.send(ID_REGISTRY, 0, &bind)?;
                     conn.send(ID_DISPLAY, 0, &ID_SYNC2.to_ne_bytes())?;
@@ -612,6 +804,12 @@ impl WaylandForeground {
     /// explicit `none`.
     pub fn identity(&self) -> Option<String> {
         self.tracker.identity()
+    }
+
+    /// Which foreign-toplevel protocol this connection
+    /// bound (zwlr preferred, ext list as fallback).
+    pub fn protocol(&self) -> Option<ToplevelProtocol> {
+        self.tracker.protocol()
     }
 
     /// Wait up to `timeout` for compositor events, folding
@@ -759,6 +957,10 @@ impl WaylandForeground {
         self.tracker.identity()
     }
 
+    pub fn protocol(&self) -> Option<ToplevelProtocol> {
+        self.tracker.protocol()
+    }
+
     pub fn poll(&mut self, _timeout: Duration) -> Result<bool, String> {
         Err("Wayland foreground readout needs a Unix socket; unsupported on this platform".into())
     }
@@ -832,7 +1034,8 @@ mod tests {
         let bind = feed(&mut tracker, msg(ID_SYNC1, 0, &0u32.to_ne_bytes())).unwrap();
         assert_eq!(
             bind,
-            Feed::BindManager {
+            Feed::Bind {
+                protocol: ToplevelProtocol::ZwlrManager,
                 name: 7,
                 version: 3
             }
@@ -858,6 +1061,46 @@ mod tests {
 
     fn done(handle: u32) -> (u32, u16, Vec<u8>) {
         msg(handle, 5, &[])
+    }
+
+    // ext_foreign_toplevel_handle_v1 opcodes: closed 0,
+    // done 1, title 2, app_id 3, identifier 4.
+    fn ext_done(handle: u32) -> (u32, u16, Vec<u8>) {
+        msg(handle, 1, &[])
+    }
+
+    fn ext_app_id(handle: u32, app: &str) -> (u32, u16, Vec<u8>) {
+        string_event(handle, 3, app)
+    }
+
+    /// Drive a tracker through an ext-only registry + bind
+    /// decision; returns it in the initial-burst phase.
+    fn bound_ext_tracker() -> ForegroundTracker {
+        let mut tracker = ForegroundTracker::new();
+        feed(&mut tracker, global(1, "wl_compositor", 4)).unwrap();
+        feed(&mut tracker, global(9, EXT_LIST_INTERFACE, 1)).unwrap();
+        let bind = feed(&mut tracker, msg(ID_SYNC1, 0, &0u32.to_ne_bytes())).unwrap();
+        assert_eq!(
+            bind,
+            Feed::Bind {
+                protocol: ToplevelProtocol::ExtList,
+                name: 9,
+                version: 1
+            }
+        );
+        assert_eq!(tracker.protocol(), Some(ToplevelProtocol::ExtList));
+        tracker
+    }
+
+    /// A live ext tracker whose initial burst is `burst`.
+    fn live_ext_tracker(burst: Vec<(u32, u16, Vec<u8>)>) -> ForegroundTracker {
+        let mut tracker = bound_ext_tracker();
+        for m in burst {
+            feed(&mut tracker, m).unwrap();
+        }
+        let ready = feed(&mut tracker, msg(ID_SYNC2, 0, &0u32.to_ne_bytes())).unwrap();
+        assert_eq!(ready, Feed::Ready);
+        tracker
     }
 
     #[test]
@@ -1093,6 +1336,248 @@ mod tests {
     }
 
     #[test]
+    fn ext_sole_toplevel_app_id_chosen_never_title_or_identifier() {
+        // Title and identifier both name another app;
+        // identity is the sole toplevel's app_id only.
+        let tracker = live_ext_tracker(vec![
+            toplevel(H1),
+            string_event(H1, 4, "firefox-stable-id"),
+            string_event(H1, 2, "Firefox"),
+            ext_app_id(H1, "org.example.Reader"),
+            ext_done(H1),
+        ]);
+        assert_eq!(tracker.identity().as_deref(), Some("org.example.Reader"));
+        // Initial burst commits at the sync boundary even
+        // without a done, exactly like zwlr.
+        let tracker = live_ext_tracker(vec![toplevel(H1), ext_app_id(H1, "crabby-paint")]);
+        assert_eq!(tracker.identity().as_deref(), Some("crabby-paint"));
+    }
+
+    #[test]
+    fn ext_zero_or_multiple_toplevels_publish_none() {
+        // No toplevels: supported empty desktop, explicit
+        // none (not an error).
+        let tracker = live_ext_tracker(vec![]);
+        assert_eq!(tracker.identity(), None);
+        // Two mapped toplevels: no activation state exists
+        // to say which is foregrounded — ambiguous, none,
+        // never a guess at either app_id.
+        let mut tracker = live_ext_tracker(vec![
+            toplevel(H1),
+            ext_app_id(H1, "crabby-paint"),
+            ext_done(H1),
+            toplevel(H2),
+            ext_app_id(H2, "org.example.Reader"),
+            ext_done(H2),
+        ]);
+        assert_eq!(tracker.identity(), None);
+        // One closes (final event, commits at once): the
+        // sole survivor's identity is established.
+        assert_eq!(feed(&mut tracker, msg(H2, 0, &[])).unwrap(), Feed::Updated);
+        assert_eq!(tracker.identity().as_deref(), Some("crabby-paint"));
+        // A second toplevel appearing live makes it
+        // ambiguous again immediately, before its app_id
+        // or done arrive.
+        feed(&mut tracker, toplevel(H2)).unwrap();
+        assert_eq!(tracker.identity(), None);
+        feed(&mut tracker, ext_app_id(H2, "org.example.Reader")).unwrap();
+        feed(&mut tracker, ext_done(H2)).unwrap();
+        assert_eq!(tracker.identity(), None);
+        // Both close: back to explicit none.
+        feed(&mut tracker, msg(H1, 0, &[])).unwrap();
+        assert_eq!(tracker.identity().as_deref(), Some("org.example.Reader"));
+        feed(&mut tracker, msg(H2, 0, &[])).unwrap();
+        assert_eq!(tracker.identity(), None);
+    }
+
+    #[test]
+    fn ext_app_id_change_is_atomic_until_done() {
+        let mut tracker = live_ext_tracker(vec![
+            toplevel(H1),
+            ext_app_id(H1, "crabby-paint"),
+            ext_done(H1),
+        ]);
+        feed(&mut tracker, ext_app_id(H1, "org.example.Other")).unwrap();
+        assert_eq!(tracker.identity().as_deref(), Some("crabby-paint"));
+        assert_eq!(feed(&mut tracker, ext_done(H1)).unwrap(), Feed::Updated);
+        assert_eq!(tracker.identity().as_deref(), Some("org.example.Other"));
+    }
+
+    #[test]
+    fn ext_invalid_app_id_publishes_none_not_title() {
+        for bad in ["", "   ", "none", "a\tb", "a\nb", "a\u{7}b"] {
+            let tracker = live_ext_tracker(vec![
+                toplevel(H1),
+                string_event(H1, 2, "crabby-paint"),
+                ext_app_id(H1, bad),
+                ext_done(H1),
+            ]);
+            assert_eq!(tracker.identity(), None, "{bad:?}");
+        }
+        // Over the seam's 96-byte bound.
+        let tracker = live_ext_tracker(vec![
+            toplevel(H1),
+            ext_app_id(H1, &"P".repeat(97)),
+            ext_done(H1),
+        ]);
+        assert_eq!(tracker.identity(), None);
+        // Non-UTF-8 app_id: explicit unknown, not a lossy
+        // repair and not a protocol error.
+        let tracker = live_ext_tracker(vec![
+            toplevel(H1),
+            raw_string_event(H1, 3, b"paint\xff"),
+            ext_done(H1),
+        ]);
+        assert_eq!(tracker.identity(), None);
+        // No app_id at all on the sole handle.
+        let tracker = live_ext_tracker(vec![
+            toplevel(H1),
+            string_event(H1, 2, "crabby-paint"),
+            string_event(H1, 4, "crabby-paint-id"),
+            ext_done(H1),
+        ]);
+        assert_eq!(tracker.identity(), None);
+        // A valid app_id replaced by an invalid one: the
+        // invalid one wins on commit.
+        let mut tracker = live_ext_tracker(vec![
+            toplevel(H1),
+            ext_app_id(H1, "crabby-paint"),
+            ext_done(H1),
+        ]);
+        feed(&mut tracker, ext_app_id(H1, "bad\tid")).unwrap();
+        feed(&mut tracker, ext_done(H1)).unwrap();
+        assert_eq!(tracker.identity(), None);
+    }
+
+    #[test]
+    fn protocol_selection_prefers_zwlr_and_falls_back_to_ext() {
+        // Both offered: zwlr wins (only it reports
+        // activation), whichever order they arrive in.
+        for globals in [
+            vec![
+                global(7, MANAGER_INTERFACE, 3),
+                global(9, EXT_LIST_INTERFACE, 1),
+            ],
+            vec![
+                global(9, EXT_LIST_INTERFACE, 1),
+                global(7, MANAGER_INTERFACE, 3),
+            ],
+        ] {
+            let mut tracker = ForegroundTracker::new();
+            for g in globals {
+                feed(&mut tracker, g).unwrap();
+            }
+            assert_eq!(
+                feed(&mut tracker, msg(ID_SYNC1, 0, &0u32.to_ne_bytes())).unwrap(),
+                Feed::Bind {
+                    protocol: ToplevelProtocol::ZwlrManager,
+                    name: 7,
+                    version: 3
+                }
+            );
+        }
+        // Zwlr advertised at unusable version 0, ext
+        // usable: fall back to ext rather than failing.
+        let mut tracker = ForegroundTracker::new();
+        feed(&mut tracker, global(7, MANAGER_INTERFACE, 0)).unwrap();
+        feed(&mut tracker, global(9, EXT_LIST_INTERFACE, 1)).unwrap();
+        assert_eq!(
+            feed(&mut tracker, msg(ID_SYNC1, 0, &0u32.to_ne_bytes())).unwrap(),
+            Feed::Bind {
+                protocol: ToplevelProtocol::ExtList,
+                name: 9,
+                version: 1
+            }
+        );
+        // Ext withdrawn before the sync, zwlr present:
+        // zwlr is selected. And the reverse withdrawal
+        // leaves ext.
+        let mut tracker = ForegroundTracker::new();
+        feed(&mut tracker, global(7, MANAGER_INTERFACE, 3)).unwrap();
+        feed(&mut tracker, global(9, EXT_LIST_INTERFACE, 1)).unwrap();
+        feed(&mut tracker, msg(ID_REGISTRY, 1, &9u32.to_ne_bytes())).unwrap();
+        assert!(matches!(
+            feed(&mut tracker, msg(ID_SYNC1, 0, &0u32.to_ne_bytes())).unwrap(),
+            Feed::Bind {
+                protocol: ToplevelProtocol::ZwlrManager,
+                ..
+            }
+        ));
+        let mut tracker = ForegroundTracker::new();
+        feed(&mut tracker, global(7, MANAGER_INTERFACE, 3)).unwrap();
+        feed(&mut tracker, global(9, EXT_LIST_INTERFACE, 1)).unwrap();
+        feed(&mut tracker, msg(ID_REGISTRY, 1, &7u32.to_ne_bytes())).unwrap();
+        assert!(matches!(
+            feed(&mut tracker, msg(ID_SYNC1, 0, &0u32.to_ne_bytes())).unwrap(),
+            Feed::Bind {
+                protocol: ToplevelProtocol::ExtList,
+                ..
+            }
+        ));
+        // Version 0 is the only offer: an error naming that
+        // interface, for either protocol.
+        let mut tracker = ForegroundTracker::new();
+        feed(&mut tracker, global(9, EXT_LIST_INTERFACE, 0)).unwrap();
+        let err = feed(&mut tracker, msg(ID_SYNC1, 0, &0u32.to_ne_bytes())).unwrap_err();
+        assert!(err.contains(EXT_LIST_INTERFACE), "{err}");
+        assert_eq!(tracker.identity(), None);
+        // Neither offered: error naming both.
+        let mut tracker = ForegroundTracker::new();
+        feed(&mut tracker, global(1, "wl_compositor", 4)).unwrap();
+        let err = feed(&mut tracker, msg(ID_SYNC1, 0, &0u32.to_ne_bytes())).unwrap_err();
+        assert!(err.contains(MANAGER_INTERFACE), "{err}");
+        assert!(err.contains(EXT_LIST_INTERFACE), "{err}");
+    }
+
+    #[test]
+    fn ext_finished_and_bound_global_removal_are_errors() {
+        // Ext list finished after binding.
+        let mut tracker = live_ext_tracker(vec![]);
+        let err = feed(&mut tracker, msg(ID_MANAGER, 1, &[])).unwrap_err();
+        assert!(err.contains("finished"), "{err}");
+        assert!(err.contains(EXT_LIST_INTERFACE), "{err}");
+        // Bound ext global removed after binding.
+        let mut tracker = live_ext_tracker(vec![]);
+        let err = feed(&mut tracker, msg(ID_REGISTRY, 1, &9u32.to_ne_bytes())).unwrap_err();
+        assert!(err.contains("removed"), "{err}");
+        assert!(err.contains(EXT_LIST_INTERFACE), "{err}");
+        // Removal of the unbound alternative while zwlr is
+        // bound changes nothing.
+        let mut tracker = ForegroundTracker::new();
+        feed(&mut tracker, global(7, MANAGER_INTERFACE, 3)).unwrap();
+        feed(&mut tracker, global(9, EXT_LIST_INTERFACE, 1)).unwrap();
+        feed(&mut tracker, msg(ID_SYNC1, 0, &0u32.to_ne_bytes())).unwrap();
+        feed(&mut tracker, msg(ID_SYNC2, 0, &0u32.to_ne_bytes())).unwrap();
+        assert_eq!(
+            feed(&mut tracker, msg(ID_REGISTRY, 1, &9u32.to_ne_bytes())).unwrap(),
+            Feed::Continue
+        );
+        // Ext advertised then removed before the sync, with
+        // nothing else offered: unsupported.
+        let mut tracker = ForegroundTracker::new();
+        feed(&mut tracker, global(9, EXT_LIST_INTERFACE, 1)).unwrap();
+        feed(&mut tracker, msg(ID_REGISTRY, 1, &9u32.to_ne_bytes())).unwrap();
+        assert!(feed(&mut tracker, msg(ID_SYNC1, 0, &0u32.to_ne_bytes())).is_err());
+    }
+
+    #[test]
+    fn ext_protocol_violations_are_errors() {
+        // Handle id in the client-allocated range.
+        let mut tracker = bound_ext_tracker();
+        let err = feed(&mut tracker, toplevel(10)).unwrap_err();
+        assert!(err.contains("server-allocated range"), "{err}");
+        // Duplicate handle id.
+        let mut tracker = bound_ext_tracker();
+        feed(&mut tracker, toplevel(H1)).unwrap();
+        assert!(feed(&mut tracker, toplevel(H1)).is_err());
+        // Truncated app_id string is a protocol error.
+        let mut tracker = bound_ext_tracker();
+        feed(&mut tracker, toplevel(H1)).unwrap();
+        let truncated = msg(H1, 3, &64u32.to_ne_bytes());
+        assert!(feed(&mut tracker, truncated).is_err());
+    }
+
+    #[test]
     fn source_selection_matrix() {
         // Explicit --display pins X11 even in a Wayland
         // session.
@@ -1266,7 +1751,94 @@ mod tests {
                 .err()
                 .expect("unsupported compositor must error");
             assert!(err.contains(MANAGER_INTERFACE), "{err}");
+            assert!(err.contains(EXT_LIST_INTERFACE), "{err}");
             server.join().unwrap();
+            let _ = std::fs::remove_dir_all(socket.parent().unwrap());
+        }
+
+        /// Fixture compositor offering only the ext list:
+        /// handshake binds it (never zwlr), the sole
+        /// toplevel's app_id is the identity, a second
+        /// toplevel makes it ambiguous `none` via live
+        /// `poll`, and its close restores the sole identity.
+        #[test]
+        fn live_socket_ext_only_handshake_then_poll_sees_ambiguity() {
+            let (socket, listener) = temp_socket("ext-live");
+            let (signal_tx, signal_rx) = mpsc::channel::<()>();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut received = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut phase = 0;
+                loop {
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    received.extend_from_slice(&buf[..n]);
+                    if phase == 0 && received.len() >= 24 {
+                        phase = 1;
+                        let mut out = wire(&global(1, "wl_compositor", 4));
+                        out.extend(wire(&global(9, EXT_LIST_INTERFACE, 1)));
+                        out.extend(wire(&msg(ID_SYNC1, 0, &0u32.to_ne_bytes())));
+                        stream.write_all(&out).unwrap();
+                    }
+                    // Bind (ext interface name) + sync: 24
+                    // initial + 56 bind + 12 sync = 92 bytes.
+                    if phase == 1 && received.len() >= 92 {
+                        let mut out = Vec::new();
+                        for m in [
+                            toplevel(H1),
+                            string_event(H1, 4, "firefox-stable-id"),
+                            string_event(H1, 2, "Firefox"),
+                            ext_app_id(H1, "crabby-paint"),
+                            ext_done(H1),
+                            msg(ID_SYNC2, 0, &0u32.to_ne_bytes()),
+                        ] {
+                            out.extend(wire(&m));
+                        }
+                        stream.write_all(&out).unwrap();
+                        // Second toplevel: ambiguous.
+                        let _ = signal_rx.recv_timeout(Duration::from_secs(5));
+                        let mut out = Vec::new();
+                        for m in [
+                            toplevel(H2),
+                            ext_app_id(H2, "org.example.Reader"),
+                            ext_done(H2),
+                        ] {
+                            out.extend(wire(&m));
+                        }
+                        stream.write_all(&out).unwrap();
+                        // It closes: sole identity restored.
+                        let _ = signal_rx.recv_timeout(Duration::from_secs(5));
+                        stream.write_all(&wire(&msg(H2, 0, &[]))).unwrap();
+                        break;
+                    }
+                }
+                received
+            });
+            let mut conn = WaylandForeground::connect(&socket, Duration::from_secs(5)).unwrap();
+            assert_eq!(conn.protocol(), Some(ToplevelProtocol::ExtList));
+            assert_eq!(conn.identity().as_deref(), Some("crabby-paint"));
+            assert!(!conn.poll(Duration::from_millis(50)).unwrap());
+            signal_tx.send(()).unwrap();
+            assert!(conn.poll(Duration::from_secs(5)).unwrap());
+            assert_eq!(conn.identity(), None);
+            signal_tx.send(()).unwrap();
+            assert!(conn.poll(Duration::from_secs(5)).unwrap());
+            assert_eq!(conn.identity().as_deref(), Some("crabby-paint"));
+            let received = server.join().unwrap();
+            // The bind named the ext list, never zwlr.
+            assert!(received
+                .windows(EXT_LIST_INTERFACE.len())
+                .any(|w| w == EXT_LIST_INTERFACE.as_bytes()));
+            assert!(!received
+                .windows(MANAGER_INTERFACE.len())
+                .any(|w| w == MANAGER_INTERFACE.as_bytes()));
+            drop(conn);
             let _ = std::fs::remove_dir_all(socket.parent().unwrap());
         }
     }

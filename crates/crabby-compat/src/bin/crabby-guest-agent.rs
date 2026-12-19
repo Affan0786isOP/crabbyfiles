@@ -399,6 +399,77 @@ fn caps_label(caps_bits: u32) -> String {
     }
 }
 
+/// Open the virtio-serial device, proving the opened handle
+/// is the character device the pre-open stat approved. The
+/// spelled path legitimately is a symlink (`/dev/virtio-ports/*`
+/// -> `../vport*`), so links are followed — but the open is
+/// `O_NONBLOCK` (a fifo swapped in after the stat refuses
+/// instead of blocking the open forever) and the handle is
+/// re-stat'ed for type + `(dev, ino)` identity against the
+/// pre-open stat (a different character device swapped in
+/// refuses). `O_NONBLOCK` is cleared again before the session
+/// loop, which expects blocking reads.
+#[cfg(unix)]
+fn open_device(device: &std::path::Path) -> Result<std::fs::File, String> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+    let metadata = std::fs::metadata(device).map_err(|e| {
+        format!(
+            "cannot stat {}: {e} (is the virtio-serial guest-agent port present? \
+             or pass --socket)",
+            device.display()
+        )
+    })?;
+    if !metadata.file_type().is_char_device() {
+        return Err(format!(
+            "{} is not a character device; refusing to open it as the \
+             virtio-serial port",
+            device.display()
+        ));
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const O_NONBLOCK: i32 = 0o4000;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    const O_NONBLOCK: i32 = 0x0004;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(O_NONBLOCK)
+        .open(device)
+        .map_err(|e| format!("cannot open {}: {e}", device.display()))?;
+    let opened = file
+        .metadata()
+        .map_err(|e| format!("cannot stat {}: {e}", device.display()))?;
+    if !opened.file_type().is_char_device()
+        || (opened.dev(), opened.ino()) != (metadata.dev(), metadata.ino())
+    {
+        return Err(format!(
+            "{} changed while opening; refusing to use it as the virtio-serial port",
+            device.display()
+        ));
+    }
+    // Clear O_NONBLOCK for the blocking session loop (the
+    // crate has no libc dependency; fcntl is declared
+    // directly, the same FFI pattern as the Wayland pipe).
+    extern "C" {
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    }
+    const F_GETFL: i32 = 3;
+    const F_SETFL: i32 = 4;
+    use std::os::unix::io::AsRawFd;
+    let raw = file.as_raw_fd();
+    // SAFETY: raw is a live descriptor owned by `file`;
+    // F_GETFL/F_SETFL take no pointer argument.
+    let flags = unsafe { fcntl(raw, F_GETFL) };
+    if flags < 0 || unsafe { fcntl(raw, F_SETFL, flags & !O_NONBLOCK) } < 0 {
+        return Err(format!(
+            "cannot restore blocking mode on {}: {}",
+            device.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(file)
+}
+
 #[cfg(unix)]
 fn connect(
     args: &Args,
@@ -406,8 +477,17 @@ fn connect(
     use std::os::unix::fs::FileTypeExt;
     use std::os::unix::net::UnixStream;
     if let Some(socket) = &args.socket {
-        let metadata = std::fs::metadata(socket)
+        // symlink_metadata: a linked socket path would send
+        // the session to whatever endpoint the link names
+        // (same refusal as QMP/SPICE/guest-agent client).
+        let metadata = std::fs::symlink_metadata(socket)
             .map_err(|e| format!("cannot stat {}: {e}", socket.display()))?;
+        if metadata.file_type().is_symlink() {
+            return Err(format!(
+                "{} is a symlink; refusing to connect through it",
+                socket.display()
+            ));
+        }
         if !metadata.file_type().is_socket() {
             return Err(format!(
                 "{} exists but is not a socket; refusing to connect",
@@ -425,25 +505,7 @@ fn connect(
             .device
             .clone()
             .unwrap_or_else(|| PathBuf::from(DEFAULT_DEVICE_PATH));
-        let metadata = std::fs::metadata(&device).map_err(|e| {
-            format!(
-                "cannot stat {}: {e} (is the virtio-serial guest-agent port present? \
-                 or pass --socket)",
-                device.display()
-            )
-        })?;
-        if !metadata.file_type().is_char_device() {
-            return Err(format!(
-                "{} is not a character device; refusing to open it as the \
-                 virtio-serial port",
-                device.display()
-            ));
-        }
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&device)
-            .map_err(|e| format!("cannot open {}: {e}", device.display()))?;
+        let file = open_device(&device)?;
         let reader = file
             .try_clone()
             .map_err(|e| format!("cannot clone device: {e}"))?;
@@ -1807,6 +1869,50 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn connect_refuses_symlinked_socket_and_non_device() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-guest-agent-connect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Symlink to a real listening socket: refused, and
+        // nothing connects to the listener.
+        let real = dir.join("real.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&real).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let link = dir.join("link.sock");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let args = Args {
+            socket: Some(link),
+            device: None,
+            config: GuestAgentConfig::default(),
+            reconnect: Duration::ZERO,
+            probe: false,
+            execute: true,
+        };
+        let err = connect(&args).err().expect("symlinked socket refused");
+        assert!(err.contains("symlink"), "{err}");
+        assert!(listener.accept().is_err(), "nothing connected");
+        // Device open: regular file and fifo refuse without
+        // blocking; a symlink to a character device (the
+        // /dev/virtio-ports shape) opens.
+        let regular = dir.join("regular");
+        std::fs::write(&regular, b"x").unwrap();
+        assert!(open_device(&regular).is_err());
+        let fifo = dir.join("pipe");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(open_device(&fifo).is_err());
+        let dev_link = dir.join("port");
+        std::os::unix::fs::symlink("/dev/null", &dev_link).unwrap();
+        assert!(open_device(&dev_link).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn reconnect_sleep_respects_max_secs_deadline() {

@@ -1368,12 +1368,17 @@ pub fn execute_delete_prefix(
 
 /// Iterative post-order removal: explicit stack, so a pathologically
 /// deep prefix cannot overflow the call stack. Every node is checked
-/// with `symlink_metadata` immediately before removal, so interior
-/// symlinks are unlinked, never followed — including one swapped in
-/// mid-delete. (The root itself was canonicalized and name-checked by
-/// the caller; a hostile local actor swapping the root between that
-/// check and here, keeping the name, is out of scope for a
-/// user-invoked CLI — there is no fd-relative unlink in std.)
+/// with `symlink_metadata` immediately before removal, so a symlink
+/// at the node itself is unlinked, never followed — including one
+/// swapped in mid-delete. Honest limit: std has no fd-relative
+/// unlink (`unlinkat` needs a dirfd), so an intermediate directory
+/// component swapped for a symlink between listing and removal
+/// could still redirect a child's unlink into the link target, as
+/// could swapping the root (canonicalized and name-checked by the
+/// caller) between that check and here. Closing that needs
+/// dirfd-relative traversal, which pure std cannot express; the
+/// per-node check narrows it to a hostile local actor racing a
+/// user-invoked delete inside a tree they can already write.
 fn remove_tree(root: &Path, report: &mut PrefixDeleteReport) -> std::io::Result<()> {
     // (path, children_expanded)
     let mut stack: Vec<(std::path::PathBuf, bool)> = vec![(root.to_path_buf(), false)];

@@ -287,6 +287,16 @@ fn utf8_args<I: Iterator<Item = std::ffi::OsString>>(args: I) -> Result<Vec<Stri
     .collect()
 }
 
+/// `--request <file>`: the named file itself, never a
+/// symlink target, fifo, or device. The privileged helper
+/// must not block on a planted fifo or read a swapped-in
+/// link; stdin/socket request paths are unaffected.
+fn read_request_file(path: &std::path::Path) -> Result<String, String> {
+    let file = crabby_installer::open_nofollow_regular_file(path)
+        .map_err(|e| format!("request file {}: {e}", path.display()))?;
+    read_bounded(file)
+}
+
 fn read_bounded<R: Read>(reader: R) -> Result<String, String> {
     let mut buf = Vec::new();
     reader
@@ -560,10 +570,7 @@ fn run(args: Args) -> (String, u8) {
             }
         }
     } else if let Some(file) = &args.request {
-        match std::fs::File::open(file)
-            .map_err(|e| format!("request file {}: {e}", file.display()))
-            .and_then(read_bounded)
-        {
+        match read_request_file(file) {
             Ok(text) => text,
             Err(e) => {
                 events.push_str(&event_line("refused", &[("code", "request-read")]));
@@ -660,13 +667,14 @@ fn run(args: Args) -> (String, u8) {
             }
         },
     }
-    // The secrets' only job today is proving the plumbing:
-    // real execution is still gate-refused below and the
-    // sandbox executor never receives them, so they are
-    // cleared (overwritten) and dropped here, never stored
-    // or logged.
-    secrets.clear();
-    drop(secrets);
+    // The user password's one consumer is the sandbox
+    // executor below, which hashes it (SHA-512-crypt) into
+    // the target shadow entry; both secrets are cleared
+    // immediately after that block, whatever the outcome.
+    // Real execution is still gate-refused and the LUKS
+    // passphrase has no cryptsetup consumer yet, so in
+    // every other mode they are cleared unused. Neither is
+    // ever stored or logged.
 
     let validated = refusals.is_empty();
     if validated {
@@ -679,8 +687,14 @@ fn run(args: Args) -> (String, u8) {
             refusals.extend(execution_gate_refusals());
         }
         if args.mode == Mode::ExecuteSandbox {
-            match draw_machine_id() {
-                Ok(machine_id) => {
+            // Validation already enforced the two-secret
+            // presence rules, so the user password is here;
+            // refuse rather than execute without it if that
+            // invariant is ever broken. The executor hashes
+            // it into the target shadow entry; only the hash
+            // reaches the tree.
+            match (draw_machine_id(), secrets.user_password.as_ref()) {
+                (Ok(machine_id), Some(user_password)) => {
                     let image = args.sandbox_image.as_ref().expect("sandbox image parsed");
                     let root = args.target_root.as_ref().expect("target root parsed");
                     let outcome = match &args.journal {
@@ -705,15 +719,25 @@ fn run(args: Args) -> (String, u8) {
                                     code: "journal-parent",
                                     message: e,
                                 }]),
-                                Ok(()) if args.resume => {
-                                    execute_sandbox_resume(m, image, root, &machine_id, journal)
-                                }
-                                Ok(()) => {
-                                    execute_sandbox_journaled(m, image, root, &machine_id, journal)
-                                }
+                                Ok(()) if args.resume => execute_sandbox_resume(
+                                    m,
+                                    image,
+                                    root,
+                                    &machine_id,
+                                    user_password,
+                                    journal,
+                                ),
+                                Ok(()) => execute_sandbox_journaled(
+                                    m,
+                                    image,
+                                    root,
+                                    &machine_id,
+                                    user_password,
+                                    journal,
+                                ),
                             }
                         }
-                        None => execute_sandbox(m, image, root, &machine_id),
+                        None => execute_sandbox(m, image, root, &machine_id, user_password),
                     };
                     match outcome {
                         Ok(outcome) => {
@@ -724,13 +748,24 @@ fn run(args: Args) -> (String, u8) {
                         Err(rs) => refusals.extend(rs),
                     }
                 }
-                Err(e) => refusals.push(Refusal {
+                (Err(e), _) => refusals.push(Refusal {
                     code: "machine-id-entropy",
                     message: e,
+                }),
+                (Ok(_), None) => refusals.push(Refusal {
+                    code: "user-password-missing",
+                    message: "execution requires the user password on \
+                              --user-password-fd; it is never in the plan"
+                        .into(),
                 }),
             }
         }
     }
+    // Both secrets are cleared (overwritten) as soon as
+    // their one possible consumer above has run, whatever
+    // the outcome, and dropped before events/audit finish.
+    secrets.clear();
+    drop(secrets);
     for r in &refusals {
         events.push_str(&event_line("refused", &[("code", r.code)]));
         eprintln!("refused [{}] {}", r.code, r.message);
@@ -1182,5 +1217,31 @@ mod tests {
             "t"
         ]))
         .is_err());
+    }
+
+    #[test]
+    fn request_file_refuses_symlink_and_fifo() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-helper-request-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("request.txt");
+        std::fs::write(&real, "hello\n").unwrap();
+        assert_eq!(read_request_file(&real).unwrap(), "hello\n");
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.txt");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert!(read_request_file(&link).is_err());
+            let fifo = dir.join("fifo");
+            assert!(std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success());
+            // Must refuse promptly, never block on open.
+            assert!(read_request_file(&fifo).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

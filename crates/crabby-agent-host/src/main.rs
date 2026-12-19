@@ -228,7 +228,10 @@ impl App {
             match options.open(&path) {
                 Ok(mut file) => {
                     use std::io::Write;
-                    break match file.write_all(text.as_bytes()) {
+                    break match file
+                        .write_all(text.as_bytes())
+                        .and_then(|()| file.sync_all())
+                    {
                         Ok(()) => Ok(path),
                         Err(e) => {
                             // Do not leave a partial audit export
@@ -449,7 +452,16 @@ fn draw_status(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pa
             }
         )
     };
-    chrome::draw_statusbar(text, p, w, h, &app.status, &right, app.kind, pal);
+    chrome::draw_statusbar(
+        text,
+        p,
+        w,
+        h,
+        &sanitize_display_bounded(&app.status, 256).0,
+        &right,
+        app.kind,
+        pal,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1758,6 +1770,7 @@ fn parse_gui_args(args: &[String]) -> Result<GuiArgs, String> {
         help: false,
         host_args: Vec::new(),
     };
+    let mut seen: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
@@ -1776,17 +1789,40 @@ fn parse_gui_args(args: &[String]) -> Result<GuiArgs, String> {
         if inline.is_some() && matches!(key.as_str(), "--help" | "-h" | "--demo" | "--no-live") {
             return Err(format!("{key} takes no value"));
         }
+        if matches!(
+            key.as_str(),
+            "--help" | "-h" | "--demo" | "--no-live" | "--view" | "--theme" | "--render"
+        ) {
+            let canon = if key == "-h" { "--help" } else { key.as_str() };
+            if seen.iter().any(|k| k == canon) {
+                return Err(format!("duplicate {canon}"));
+            }
+            seen.push(canon.to_string());
+        }
+        // A value-taking flag must not swallow the next flag.
+        let take_value =
+            |inline: Option<String>, i: &mut usize, flag: &str| -> Result<String, String> {
+                match inline {
+                    Some(v) if !v.is_empty() => Ok(v),
+                    Some(_) => Err(format!("{flag} needs a non-empty value")),
+                    None => {
+                        *i += 1;
+                        let v = args
+                            .get(*i)
+                            .cloned()
+                            .ok_or_else(|| format!("{flag} needs a value"))?;
+                        if v.starts_with("--") {
+                            return Err(format!("{flag} needs a value, got {v}"));
+                        }
+                        Ok(v)
+                    }
+                }
+            };
         match key.as_str() {
             "--help" | "-h" => out.help = true,
             "--demo" => out.demo = true,
             "--view" => {
-                let v = match inline {
-                    Some(v) => v,
-                    None => {
-                        i += 1;
-                        args.get(i).cloned().ok_or("--view needs a value")?
-                    }
-                };
+                let v = take_value(inline, &mut i, "--view")?;
                 out.view = match v.as_str() {
                     "approvals" => View::Approvals,
                     "audit" => View::Audit,
@@ -1796,26 +1832,14 @@ fn parse_gui_args(args: &[String]) -> Result<GuiArgs, String> {
             }
             "--no-live" => out.no_live = true,
             "--theme" => {
-                let v = match inline {
-                    Some(v) => v,
-                    None => {
-                        i += 1;
-                        args.get(i).cloned().ok_or("--theme needs a value")?
-                    }
-                };
+                let v = take_value(inline, &mut i, "--theme")?;
                 out.theme = Some(
                     chrome::theme_from_str(&v)
                         .ok_or_else(|| format!("unknown theme {v:?} (light|dark|glass)"))?,
                 );
             }
             "--render" => {
-                out.render = Some(match inline {
-                    Some(v) => v,
-                    None => {
-                        i += 1;
-                        args.get(i).cloned().ok_or("--render needs a path")?
-                    }
-                });
+                out.render = Some(take_value(inline, &mut i, "--render")?);
             }
             _ => {
                 // Host option: pass through verbatim (including
@@ -1869,7 +1893,17 @@ fn help_text() -> String {
 
 fn main() {
     platform::enable_dpi_awareness();
-    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let raw: Vec<String> = match std::env::args_os()
+        .skip(1)
+        .map(|a| a.into_string())
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(v) => v,
+        Err(_) => {
+            eprintln!("crabby-agent-host: arguments must be valid UTF-8");
+            std::process::exit(2);
+        }
+    };
     let gui = match parse_gui_args(&raw) {
         Ok(g) => g,
         Err(e) => {
@@ -1881,14 +1915,21 @@ fn main() {
         eprintln!("{}", help_text());
         return;
     }
-    let kind = gui
-        .theme
-        .or_else(|| {
-            std::env::var("CRABBY_AGENT_HOST_THEME")
-                .ok()
-                .and_then(|v| chrome::theme_from_str(&v))
-        })
-        .unwrap_or(ThemeKind::Light);
+    let kind = match gui.theme {
+        Some(t) => t,
+        None => match std::env::var("CRABBY_AGENT_HOST_THEME") {
+            Ok(v) => match chrome::theme_from_str(&v) {
+                Some(t) => t,
+                None => {
+                    eprintln!(
+                        "crabby-agent-host: unknown CRABBY_AGENT_HOST_THEME {v:?} (light|dark|glass)"
+                    );
+                    std::process::exit(2);
+                }
+            },
+            Err(_) => ThemeKind::Light,
+        },
+    };
     let demo = gui.demo || gui.render.is_some();
     let text = Text::load();
 
@@ -2032,7 +2073,19 @@ fn main() {
                 let _ = std::fs::create_dir_all(parent);
             }
         }
-        std::fs::write(path, png).expect("write screenshot png");
+        // Never write through a planted symlink at the render
+        // destination, and never panic on an unwritable path.
+        if std::fs::symlink_metadata(path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            eprintln!("crabby-agent-host: refusing to render through symlinked path {path}");
+            std::process::exit(2);
+        }
+        if let Err(e) = std::fs::write(path, png) {
+            eprintln!("crabby-agent-host: cannot write screenshot {path}: {e}");
+            std::process::exit(2);
+        }
         eprintln!("rendered {path} ({w}x{h})");
         return;
     }

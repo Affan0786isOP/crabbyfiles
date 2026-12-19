@@ -198,6 +198,8 @@ impl AgentApi {
 
     pub fn list(&mut self, now: i64) -> Result<&[Notification], String> {
         self.gate_read("list", now)?;
+        let n = self.center.items().len();
+        self.log(now, "list", format!("{n} live"), true, "read only");
         Ok(self.center.items())
     }
 
@@ -216,6 +218,7 @@ impl AgentApi {
             );
             return Err("search query is empty".into());
         }
+        self.log(now, "search", "search".into(), true, "read only");
         let mut results = self.center.search(&query);
         results.truncate(MAX_SEARCH_RESULTS);
         Ok(results)
@@ -226,6 +229,8 @@ impl AgentApi {
     /// snooze) without reading message content.
     pub fn list_redacted(&mut self, now: i64) -> Result<Vec<RedactedNotification>, String> {
         self.gate_read("list_redacted", now)?;
+        let n = self.center.items().len();
+        self.log(now, "list_redacted", format!("{n} live"), true, "read only");
         Ok(self
             .center
             .items()
@@ -245,11 +250,14 @@ impl AgentApi {
 
     pub fn history(&mut self, now: i64) -> Result<&[HistoryEntry], String> {
         self.gate_read("history", now)?;
+        let n = self.center.history().len();
+        self.log(now, "history", format!("{n} entries"), true, "read only");
         Ok(self.center.history())
     }
 
     pub fn summary(&mut self, now: i64) -> Result<Summary, String> {
         self.gate_read("summary", now)?;
+        self.log(now, "summary", "counts".into(), true, "read only");
         Ok(Summary {
             live: self.center.items().len(),
             unread: self.center.unread(now),
@@ -280,8 +288,9 @@ impl AgentApi {
             confirmed,
             now,
         )?;
-        self.post_times
-            .retain(|t| *t <= now && now.saturating_sub(*t) < 60);
+        // Future timestamps count too: alternating caller clocks
+        // must not erase the rate window.
+        self.post_times.retain(|t| now.saturating_sub(*t) < 60);
         if self.post_times.len() >= MAX_AGENT_POSTS_PER_MINUTE {
             self.log(
                 now,
@@ -299,6 +308,13 @@ impl AgentApi {
         }
         new.actions.clear();
         new.replaces_id = None;
+        new.source = crate::model::Source::Local;
+        new.category = None;
+        new.group_key = None;
+        new.expires_in_secs = match new.expires_in_secs {
+            Some(secs) if secs > 0 => Some(secs.min(7 * 24 * 3600)),
+            _ => None,
+        };
         match crate::post::post_coalescing(&mut self.center, new, now) {
             Ok(outcome) => {
                 self.post_times.push(now);
@@ -472,6 +488,14 @@ impl AgentApi {
     /// the user's routine, e.g. work hours).
     pub fn list_schedules(&mut self, now: i64) -> Result<&[FocusSchedule], String> {
         self.gate_read("list_schedules", now)?;
+        let n = self.center.schedules.len();
+        self.log(
+            now,
+            "list_schedules",
+            format!("{n} schedules"),
+            true,
+            "read only",
+        );
         Ok(self.center.schedules.schedules())
     }
 
@@ -641,6 +665,13 @@ impl AgentApi {
                 reason: reason(p.can_read, "read notifications"),
             },
             ActionInfo {
+                name: "search",
+                description: "Search live notifications (non-empty query, capped results)",
+                allowed: p.can_read,
+                requires_confirmation: false,
+                reason: reason(p.can_read, "read notifications"),
+            },
+            ActionInfo {
                 name: "summary",
                 description: "Live/unread/snoozed/critical counts and focus mode",
                 allowed: p.can_read,
@@ -659,7 +690,7 @@ impl AgentApi {
                 description: "Post a notification as Crabby Agent (confirmation required, rate-capped, never critical; delivery obeys per-app prefs and focus/DND)",
                 allowed: p.can_post,
                 requires_confirmation: p.require_confirmation,
-                reason: reason(p.can_post, "post"),
+                reason: confirm_reason(p.can_post, "post"),
             },
             ActionInfo {
                 name: "health",
@@ -905,6 +936,49 @@ mod tests {
             let _ = denied.list(NOW + i as i64);
         }
         assert_eq!(denied.audit().len(), MAX_AUDIT_ENTRIES);
+    }
+
+    #[test]
+    fn depth_agent_post_cannot_forge_source() {
+        let perms = AgentPermissions {
+            can_post: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = AgentApi::new(Center::default(), perms);
+        let mut fake = NewNotification::new("x", "y", "Hi", "b");
+        fake.source = crate::model::Source::WindowsToast;
+        let out = api.post(fake, true, NOW).unwrap();
+        assert_eq!(
+            api.center.get(out.id.unwrap()).unwrap().source,
+            crate::model::Source::Local
+        );
+    }
+
+    #[test]
+    fn depth_successful_reads_are_audited_and_rate_clock_cannot_rewind() {
+        let mut api = seeded(AgentPermissions::read_only());
+        assert!(api.list(NOW).is_ok());
+        assert!(api.summary(NOW).is_ok());
+        assert_eq!(api.audit().len(), 2);
+        assert!(api.audit().iter().all(|a| a.ok));
+        assert!(api.actions().iter().any(|a| a.name == "search"));
+        let perms = AgentPermissions {
+            can_post: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = AgentApi::new(Center::default(), perms);
+        for i in 0..MAX_AGENT_POSTS_PER_MINUTE {
+            api.post(
+                NewNotification::new("x", "y", format!("n{i}"), ""),
+                true,
+                NOW + 1000,
+            )
+            .unwrap();
+        }
+        // Rewinding the caller clock must not reset the cap.
+        assert!(api
+            .post(NewNotification::new("x", "y", "spam", ""), true, NOW)
+            .is_err());
     }
 
     #[test]

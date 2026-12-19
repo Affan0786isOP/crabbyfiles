@@ -363,7 +363,7 @@ impl VorbisSetup {
         }
         let channels = id_packet[11] as u16;
         let sample_rate = u32::from_le_bytes(id_packet[12..16].try_into().unwrap());
-        if channels == 0 || channels > 64 || sample_rate == 0 {
+        if channels == 0 || channels > 64 || !(1_000..=768_000).contains(&sample_rate) {
             return Err(DecodeError::Invalid(format!(
                 "Vorbis identification header: {channels} channels, {sample_rate} Hz"
             )));
@@ -385,14 +385,23 @@ impl VorbisSetup {
         // ---- codebooks ----
         let codebook_count = r.need(8)? as usize + 1;
         let mut codebooks = Vec::with_capacity(codebook_count);
+        let mut total_entries = 0usize;
         for _ in 0..codebook_count {
             if r.need(24)? != 0x56_4342 {
                 return Err(bad("codebook sync pattern mismatch"));
             }
             let dimensions = r.need(16)?;
             let entries = r.need(24)?;
-            if dimensions > 1024 || entries > 1 << 22 {
+            // Ordered lengths encode millions of entries in
+            // a few bits; without a tight cap a tiny setup
+            // packet amplifies into huge length tables and
+            // decode maps. Real books are far smaller.
+            if dimensions > 1024 || entries > 262_144 {
                 return Err(bad("codebook dimensions/entries implausible"));
+            }
+            total_entries += entries as usize;
+            if total_entries > 1_048_576 {
+                return Err(bad("codebook entries total implausible"));
             }
             let mut lengths = vec![0u8; entries as usize];
             if r.flag()? {
@@ -438,10 +447,13 @@ impl VorbisSetup {
                 } else {
                     (entries as usize).saturating_mul(dimensions as usize)
                 };
-                if count > 1 << 24 {
+                if count > 1 << 22 {
                     return Err(bad("codebook multiplicand count implausible"));
                 }
-                multiplicands.reserve(count);
+                // Reserve only what the remaining packet bits
+                // could actually supply.
+                let remaining = (setup_packet.len() * 8).saturating_sub(r.bits_read());
+                multiplicands.reserve(count.min(remaining / value_bits.max(1) as usize + 1));
                 for _ in 0..count {
                     multiplicands.push(r.need(value_bits)?);
                 }
@@ -960,7 +972,9 @@ fn render_line(x0: u32, y0: i32, x1: u32, y1: i32, y: &mut [i32]) {
     if (x0 as usize) < y.len() {
         y[x0 as usize] = value;
     }
-    for x in x0 + 1..x1 {
+    // x1 can be 32768 (range_bits 15) while the curve is
+    // at most 4096 long; never iterate past the output.
+    for x in x0 + 1..x1.min(y.len() as u32) {
         err += ady_base;
         if err >= adx {
             err -= adx;
@@ -1593,6 +1607,13 @@ impl VorbisDecoder {
                 }
             }
             self.frames_queued += (pcm.len() / self.setup.channels as usize) as u64;
+            for s in &mut pcm {
+                *s = if s.is_finite() {
+                    s.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+            }
             self.queue = pcm;
         }
     }

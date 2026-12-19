@@ -491,7 +491,12 @@ fn parse_ics_datetime(value: &str) -> Option<(DateTime, bool)> {
         )?;
         return Some((DateTime::midnight(date), true));
     }
-    if v.len() == 15 && v.as_bytes()[8] == b'T' {
+    if v.len() == 15
+        && v.as_bytes()[8] == b'T'
+        && v.bytes()
+            .enumerate()
+            .all(|(i, b)| i == 8 || b.is_ascii_digit())
+    {
         let date = Date::new(
             v[0..4].parse().ok()?,
             v[4..6].parse().ok()?,

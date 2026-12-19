@@ -10,8 +10,12 @@
 //! Coalescing: a repost with the same app + group key + title
 //! within [`COALESCE_WINDOW_SECS`] replaces the live item in
 //! place instead of stacking duplicates (progress updates).
-//! Honest limit: the store file is last-writer-wins; concurrent
-//! posters can lose each other's post (no lock file yet).
+//! Cross-process posters serialize on the store lock file
+//! (see `persist::acquire_store_lock`) held across
+//! load-post-save, so concurrent posters cannot lose each
+//! other's post; a non-cooperating writer (old binary, hand
+//! edit) is still caught by the fingerprint re-check and
+//! merged on retry.
 
 use std::path::{Path, PathBuf};
 
@@ -114,24 +118,6 @@ impl<'a> Poster<'a> {
 /// Cross-process post into the shared store (created if absent,
 /// parent directories created). Returns the delivery outcome so
 /// callers can tell banner/silent/suppressed apart.
-/// Bounded fingerprint of the current store bytes (FNV-1a over
-/// at most the store cap), for optimistic-concurrency retries.
-/// `None` = absent/unreadable (load decides which).
-fn store_fingerprint(store: &Path) -> Option<(u64, u64)> {
-    use std::io::Read;
-    let file = std::fs::File::open(store).ok()?;
-    let mut buf = Vec::new();
-    file.take(persist::MAX_STORE_BYTES + 1)
-        .read_to_end(&mut buf)
-        .ok()?;
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in &buf {
-        hash ^= u64::from(*b);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    Some((buf.len() as u64, hash))
-}
-
 pub fn post_to_store(
     store: &Path,
     new: NewNotification,
@@ -148,19 +134,22 @@ pub fn post_to_store_with_offset(
     now_unix: i64,
     offset_min: i32,
 ) -> Result<PostOutcome, String> {
-    // Optimistic concurrency: if another poster/GUI rewrote the
-    // store between our load and save, reload and re-post on
-    // top of their state instead of clobbering it. Bounded
-    // retries; a tiny race window remains between the final
-    // fingerprint check and the atomic rename (no lock file
-    // yet — honest limit in the README).
+    // Serialize load-post-save on the store lock: no
+    // cooperating poster/GUI/server can rename the store
+    // between our load and our save, so the old
+    // fingerprint-check-to-rename race window is closed. The
+    // fingerprint re-check + bounded retry remain as defence
+    // against non-cooperating writers (old binary, hand edit)
+    // that ignore the advisory lock.
+    let _lock = persist::acquire_store_lock(store)?;
     for _attempt in 0..3 {
-        let before = store_fingerprint(store);
-        // Corrupt/oversized store errors out (never clobbered);
-        // only a genuinely absent store starts empty.
+        // Corrupt/oversized/symlinked store errors out (never
+        // clobbered); only a genuinely absent store (no
+        // directory entry at all) starts empty.
+        let before = persist::store_fingerprint(store)?;
         let mut center = match persist::load(store) {
             Ok(center) => center,
-            Err(e) if store.exists() => return Err(e),
+            Err(e) if persist::store_entry_exists(store) => return Err(e),
             Err(_) => Center::default(),
         };
         center.set_clock_from_unix(now_unix, offset_min);
@@ -171,10 +160,10 @@ pub fn post_to_store_with_offset(
                     .map_err(|e| format!("create {}: {e}", parent.display()))?;
             }
         }
-        if store_fingerprint(store) != before {
+        if persist::store_fingerprint(store)? != before {
             continue; // someone else wrote; merge on retry
         }
-        persist::save(&center, store)?;
+        persist::save_locked(&center, store)?;
         return Ok(outcome);
     }
     Err("notification store kept changing under concurrent posters; retry".into())
@@ -193,10 +182,11 @@ pub fn store_summary_line_with_offset(
 ) -> Result<String, String> {
     let mut center = match persist::load(store) {
         Ok(center) => center,
-        Err(e) if store.exists() => return Err(e),
+        Err(e) if persist::store_entry_exists(store) => return Err(e),
         Err(_) => Center::default(),
     };
     center.set_clock_from_unix(now_unix, offset_min);
+    center.expire_due(now_unix);
     Ok(format!(
         "live={} unread={} snoozed={} critical={} history={} focus={}",
         center.items().len(),

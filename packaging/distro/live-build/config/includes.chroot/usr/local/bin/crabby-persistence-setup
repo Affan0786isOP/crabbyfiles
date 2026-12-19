@@ -18,6 +18,8 @@ usage() {
 case "${1:-}" in
   --check)
     [ "$#" -le 2 ] || usage
+    # An explicit empty path is not "check the template".
+    if [ "$#" = 2 ] && [ -z "$2" ]; then usage; fi
     if command -v crabby-installer >/dev/null 2>&1; then
       if [ -n "${2:-}" ]; then
         exec crabby-installer --check-persistence "$2"
@@ -31,6 +33,11 @@ case "${1:-}" in
     [ "$#" -le 1 ] || usage
     if command -v crabby-installer >/dev/null 2>&1; then
       crabby-installer --persistence-plan
+      PLAN_RC=$?
+      if [ "$PLAN_RC" != 0 ]; then
+        echo "setup: REFUSED in this prototype (dry-run only; see PERSISTENCE.md gates)"
+        exit "$PLAN_RC"
+      fi
     else
       echo "persistence: home-only union (/home/crabby union), LUKS by default, opt-in boot entry"
     fi

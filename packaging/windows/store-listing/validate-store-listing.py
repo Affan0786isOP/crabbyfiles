@@ -112,15 +112,19 @@ def png_size(path):
             return None
         size = None
         seen_idat = False
+        idat_bytes = 0
         first = True
         while True:
             header = read_exact(8)
             if header is None:
                 return None
             length, tag = struct.unpack(">I", header[:4])[0], header[4:]
-            if length > MAX_PNG_BYTES or not tag.isalpha():
+            if length > MAX_PNG_BYTES or not tag.isalpha() \
+                    or not chr(tag[2]).isupper():
                 return None
             if first and (tag != b"IHDR" or length != 13):
+                return None
+            if not first and tag == b"IHDR":
                 return None
             crc = zlib.crc32(tag)
             remaining = length
@@ -139,13 +143,27 @@ def png_size(path):
                 return None
             if first:
                 size = struct.unpack(">II", ihdr[:8])
-                if size[0] == 0 or size[1] == 0:
+                bit_depth, color_type, compression, filter_m, \
+                    interlace = ihdr[8:13]
+                # Valid IHDR field combinations only: a CRC-valid
+                # header with color type 99 / bit depth 99 is not
+                # a PNG any decoder accepts.
+                valid_depths = {
+                    0: (1, 2, 4, 8, 16), 2: (8, 16), 3: (1, 2, 4, 8),
+                    4: (8, 16), 6: (8, 16)}
+                if size[0] == 0 or size[1] == 0 \
+                        or size[0] >= 2 ** 31 or size[1] >= 2 ** 31 \
+                        or bit_depth not in valid_depths.get(
+                            color_type, ()) \
+                        or compression != 0 or filter_m != 0 \
+                        or interlace not in (0, 1):
                     return None
                 first = False
             elif tag == b"IDAT":
                 seen_idat = True
+                idat_bytes += length
             elif tag == b"IEND":
-                if length != 0 or not seen_idat:
+                if length != 0 or not seen_idat or idat_bytes == 0:
                     return None
                 # Nothing may trail IEND.
                 return size if os.read(fd, 1) == b"" else None
@@ -162,18 +180,36 @@ def _repo_path(repo, rel):
     outside the repo must not let an external PNG stand in for a
     checked-in screenshot/icon (false submittable verdict).
     """
-    if not isinstance(rel, str) or not rel:
+    if not isinstance(rel, str) or not rel or "\\" in rel:
         return None
     candidate = Path(rel)
     if candidate.is_absolute():
         return None
-    base = Path(repo).resolve()
-    resolved = (base / candidate).resolve()
+    try:
+        base = Path(repo).resolve()
+        resolved = (base / candidate).resolve()
+    except RuntimeError:
+        # Symlink loop: resolve() raises RuntimeError, which
+        # tracebacked instead of listing a problem.
+        return None
     try:
         resolved.relative_to(base)
     except ValueError:
         return None
     return resolved
+
+
+def _https_url_ok(url):
+    """Plain https://host[:port][/path]: real DNS labels, an
+    in-range port, no userinfo/control/backslash. The old regex
+    accepted https://.. and https://host:99999/."""
+    match = re.fullmatch(
+        r"https://([A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
+        r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+)"
+        r"(?::([0-9]{1,5}))?(/[A-Za-z0-9._~%/-]*)?", url)
+    if not match:
+        return False
+    return not match.group(2) or 1 <= int(match.group(2)) <= 65535
 
 
 def validate(listing, repo=REPO):
@@ -225,10 +261,7 @@ def validate(listing, repo=REPO):
     for field in ("privacy_url", "support_url"):
         url = listing.get(field, "")
         if url:
-            need(isinstance(url, str)
-                 and re.fullmatch(
-                     r"https://[A-Za-z0-9.-]+(?::[0-9]+)?"
-                     r"(?:/[^\s]*)?", url) is not None,
+            need(isinstance(url, str) and _https_url_ok(url),
                  f"{field} must be an https URL with a host")
     need(re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+",
                       listing["support_email"]) is not None,
@@ -259,22 +292,31 @@ def validate(listing, repo=REPO):
     need(1 <= len(shots) <= 10, f"{len(shots)} screenshots (want 1..10)")
     need(len(shots) == len(set(shots)),
          "screenshots contain duplicates")
+    seen_shots = set()
     for shot in shots:
         path = _repo_path(repo, shot)
         if path is None:
             problems.append(
-                f"screenshot path escapes the repo: {shot}")
+                f"screenshot path escapes the repo: {shot!r}")
             continue
+        # Aliases of one file (./shot.png, a symlink inside the
+        # repo) are one screenshot, not several.
+        if str(path) in seen_shots:
+            problems.append(
+                f"screenshots contain duplicates: {shot!r} "
+                "resolves to an earlier screenshot")
+            continue
+        seen_shots.add(str(path))
         if not path.is_file():
-            problems.append(f"screenshot missing: {shot}")
+            problems.append(f"screenshot missing: {shot!r}")
             continue
         size = png_size(path)
         if size is None:
-            problems.append(f"screenshot not a PNG: {shot}")
+            problems.append(f"screenshot not a PNG: {shot!r}")
             continue
         w, h = size
         need(1366 <= w <= 3840 and 768 <= h <= 2160,
-             f"screenshot {shot} is {w}x{h}; Store desktop "
+             f"screenshot {shot!r} is {w}x{h}; Store desktop "
              "screenshots must be 1366x768..3840x2160 "
              "(recapture at a larger window size)")
 
@@ -282,12 +324,12 @@ def validate(listing, repo=REPO):
     logo = _repo_path(repo, logo_rel)
     need(logo is not None and logo.is_file()
          and png_size(logo) == (300, 300),
-         f"store logo must be an existing 300x300 PNG: {logo_rel}")
+         f"store logo must be an existing 300x300 PNG: {logo_rel!r}")
     icon_rel = listing["icons"].get("app_icon_512", "")
     icon = _repo_path(repo, icon_rel)
     size = png_size(icon) if icon is not None and icon.is_file() else None
     need(size is not None and size[0] >= 512 and size[1] >= 512,
-         f"app icon must be an existing PNG >=512x512: {icon_rel}")
+         f"app icon must be an existing PNG >=512x512: {icon_rel!r}")
     return problems
 
 
@@ -298,9 +340,24 @@ def main(argv):
               file=sys.stderr)
         return 2
     path = Path(args[0]) if args else HERE / "listing.json"
+
+    def no_duplicate_keys(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"duplicate JSON key {key!r}")
+            obj[key] = value
+        return obj
+
     try:
-        listing = json.loads(read_text_bounded(path))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
+        # Duplicate keys last-win in json.loads (a bad first
+        # privacy_url hidden by a good second); deep nesting
+        # raises RecursionError and huge ints ValueError --
+        # all listed problems, never tracebacks.
+        listing = json.loads(read_text_bounded(path),
+                             object_pairs_hook=no_duplicate_keys)
+    except (OSError, UnicodeDecodeError, ValueError,
+            RecursionError) as e:
         print(f"Store listing NOT submittable: cannot read "
               f"{path}: {e}")
         return 1

@@ -32,6 +32,30 @@ use std::collections::HashMap;
 const MAX_ENTRIES: usize = 262_144;
 /// Longest destination we accept, in UTF-16 code units.
 const MAX_DST_UNITS: usize = 32;
+/// Codespace ranges retained. `decode` scans them per glyph,
+/// so an unbounded list (millions of planted ranges in a
+/// 64 MiB stream) makes extraction quadratic.
+const MAX_CODESPACES: usize = 1024;
+/// Bytes retained per hex/literal token. Sources are at most
+/// 4 bytes and destinations at most `MAX_DST_UNITS` UTF-16
+/// units (64 bytes); retaining a megabyte-long planted token
+/// whole only to reject it in `insert` is the allocation the
+/// cap exists to prevent. Oversize tokens keep a marker
+/// length past every legal use, so they are dropped, never
+/// truncated into a valid-looking mapping.
+const MAX_TOKEN_BYTES: usize = 128;
+/// Tokens retained from one CMap stream. The entry cap alone
+/// does not bound tokenisation: a 64 MiB stream of `<00>`
+/// fragments is millions of heap tokens before the parser
+/// drops a single entry. A full legitimate map needs at most
+/// ~2 tokens per entry plus codespaces, so this is generous;
+/// mappings past the cap are dropped like entries past
+/// `MAX_ENTRIES`.
+const MAX_TOKENS: usize = 1_200_000;
+/// Decoded-text cap for one `decode` call: a destination can
+/// expand one source byte to `MAX_DST_UNITS` UTF-16 units, so
+/// output is not bounded by input size.
+const MAX_DECODED_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug, Default)]
 pub struct ToUnicode {
@@ -59,7 +83,7 @@ impl ToUnicode {
     pub fn decode(&self, bytes: &[u8]) -> String {
         let mut out = String::new();
         let mut i = 0;
-        while i < bytes.len() {
+        while i < bytes.len() && out.len() < MAX_DECODED_BYTES {
             let mut chosen: Option<(u8, &String)> = None;
             for &len in &self.code_lengths {
                 let len = len as usize;
@@ -182,7 +206,7 @@ enum Tok {
 fn tokenize(data: &[u8]) -> Vec<Tok> {
     let mut toks = Vec::new();
     let mut i = 0;
-    while i < data.len() {
+    while i < data.len() && toks.len() < MAX_TOKENS {
         match data[i] {
             b'%' => {
                 while i < data.len() && data[i] != b'\n' {
@@ -205,14 +229,24 @@ fn tokenize(data: &[u8]) -> Vec<Tok> {
                     .position(|&c| c == b'>')
                     .map(|e| i + e)
                     .unwrap_or(data.len());
-                toks.push(Tok::Hex(crate::scan::decode_hex_bytes(&data[i + 1..end])));
+                let raw = &data[i + 1..end];
+                let decoded = crate::scan::decode_hex_bytes(raw);
+                toks.push(Tok::Hex(if decoded.len() > MAX_TOKEN_BYTES {
+                    vec![0; MAX_TOKEN_BYTES + 1]
+                } else {
+                    decoded
+                }));
                 i = (end + 1).min(data.len());
             }
             b'(' => {
                 // Literal-string destination (rare; spec says hex,
                 // but a few producers emit UTF-16BE literals).
                 let (bytes, used) = crate::scan::read_literal(data, i + 1);
-                toks.push(Tok::Hex(bytes));
+                toks.push(Tok::Hex(if bytes.len() > MAX_TOKEN_BYTES {
+                    vec![0; MAX_TOKEN_BYTES + 1]
+                } else {
+                    bytes
+                }));
                 i += 1 + used;
             }
             b'[' => {
@@ -236,7 +270,7 @@ fn tokenize(data: &[u8]) -> Vec<Tok> {
                     i += 1; // stray delimiter byte; never spin
                 } else {
                     toks.push(Tok::Word(
-                        String::from_utf8_lossy(&data[start..i]).into_owned(),
+                        String::from_utf8_lossy(&data[start..i.min(start + 64)]).into_owned(),
                     ));
                 }
             }
@@ -279,7 +313,12 @@ pub fn parse_cmap(data: &[u8]) -> ToUnicode {
                 "begincodespacerange" => {
                     if let (Some(Tok::Hex(lo)), Some(Tok::Hex(hi))) = (toks.get(i), toks.get(i + 1))
                     {
-                        if !lo.is_empty() && lo.len() <= 4 && lo.len() == hi.len() {
+                        if !lo.is_empty()
+                            && lo.len() <= 4
+                            && lo.len() == hi.len()
+                            && code_value(lo) <= code_value(hi)
+                            && cmap.codespaces.len() < MAX_CODESPACES
+                        {
                             let len = lo.len() as u8;
                             cmap.codespaces.push((len, code_value(lo), code_value(hi)));
                             if !cmap.code_lengths.contains(&len) {
@@ -464,5 +503,26 @@ mod tests {
         // No codespace section: lengths inferred from bfchar srcs.
         let cmap = parse_cmap(b"1 beginbfchar <0001> <0058> endbfchar");
         assert_eq!(cmap.decode(&[0, 1]), "X");
+    }
+
+    #[test]
+    fn token_flood_is_capped() {
+        let mut data = Vec::new();
+        for _ in 0..(MAX_TOKENS + 100_000) {
+            data.extend_from_slice(b"<00> ");
+        }
+        assert_eq!(tokenize(&data).len(), MAX_TOKENS);
+    }
+
+    #[test]
+    fn codespace_flood_is_capped() {
+        let mut cmap_text = String::from("begincodespacerange\n");
+        for i in 0..5000u32 {
+            cmap_text.push_str(&format!("<{:04X}> <{:04X}>\n", i % 65536, i % 65536));
+        }
+        cmap_text.push_str("endcodespacerange\n1 beginbfchar <0001> <0041> endbfchar");
+        let cmap = parse_cmap(cmap_text.as_bytes());
+        assert!(cmap.codespaces.len() <= MAX_CODESPACES);
+        assert_eq!(cmap.decode(&[0, 1]), "A");
     }
 }

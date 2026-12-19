@@ -124,7 +124,7 @@ impl SessionKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DesktopSession {
     /// Desktop-file id (file stem), e.g. `crabby-shell`.
     pub id: String,
@@ -135,6 +135,21 @@ pub struct DesktopSession {
     pub exec: String,
     /// Source path of the desktop file, or "sample" for fallback.
     pub source: String,
+}
+
+/// Debug never carries the `Exec=` line: it is model text
+/// that can embed arguments/tokens and is excluded from the
+/// agent tree for the same reason.
+impl std::fmt::Debug for DesktopSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DesktopSession")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("exec", &"<redacted>")
+            .field("source", &self.source)
+            .finish()
+    }
 }
 
 impl DesktopSession {
@@ -841,6 +856,8 @@ impl GreeterController {
 
     pub fn submit(&mut self, auth: &mut dyn LoginAuthenticator, now_unix: i64) -> SubmitResult {
         let Some(username) = self.current_user().map(|u| u.username.clone()) else {
+            // Nothing may stay entered with nobody to submit to.
+            self.entry.clear();
             return SubmitResult::NoUserSelected;
         };
         if self.phase == GreeterPhase::SignedInDemo {
@@ -874,6 +891,9 @@ impl GreeterController {
             .unwrap_or_default();
         let remaining = self.lockout_state(&username).remaining_secs(now_unix);
         if remaining > 0 {
+            // A credential typed during lockout must not sit
+            // in the field until the lockout expires.
+            self.entry.clear();
             self.announcement = format!(
                 "Too many attempts. Try again in {}.",
                 crate::time::format_countdown(remaining)
@@ -1490,5 +1510,56 @@ mod family_gate_tests {
             c.entry.push(ch);
         }
         assert_eq!(c.submit(&mut demo, 0), SubmitResult::AcceptedDemo);
+    }
+}
+
+#[cfg(test)]
+mod hostile_submit_tests {
+    use super::*;
+
+    #[test]
+    fn debug_never_leaks_session_exec() {
+        let s = DesktopSession {
+            id: "x".into(),
+            name: "X".into(),
+            kind: SessionKind::Wayland,
+            exec: "run --token=secret-exec-value".into(),
+            source: "/usr/share/wayland-sessions/x.desktop".into(),
+        };
+        assert!(!format!("{s:?}").contains("secret-exec-value"));
+    }
+
+    #[test]
+    fn locked_out_and_no_user_submits_clear_entry() {
+        let mut c = GreeterController::new(
+            sample_users(),
+            sample_sessions(),
+            "s".into(),
+            "s".into(),
+        );
+        let mut reject = DemoAuthenticator::new(true, "demo");
+        for i in 0..4 {
+            for ch in "secret".chars() {
+                c.entry.push(ch);
+            }
+            c.submit(&mut reject, 1_000 + i);
+        }
+        // Locked out now: a typed entry submitted during the
+        // lockout must not sit in the field until it expires.
+        for ch in "secret".chars() {
+            c.entry.push(ch);
+        }
+        assert!(matches!(
+            c.submit(&mut reject, 1_004),
+            SubmitResult::LockedOut { .. }
+        ));
+        assert_eq!(c.entry.len(), 0, "locked-out submit clears the entry");
+        // No user selected: same, nothing is left entered.
+        let mut empty = GreeterController::new(vec![], sample_sessions(), "s".into(), "s".into());
+        for ch in "secret".chars() {
+            empty.entry.push(ch);
+        }
+        assert_eq!(empty.submit(&mut reject, 1_000), SubmitResult::NoUserSelected);
+        assert_eq!(empty.entry.len(), 0);
     }
 }

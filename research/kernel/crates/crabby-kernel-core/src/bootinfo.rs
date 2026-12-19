@@ -97,6 +97,14 @@ impl BootInfo {
         if self.version != BOOT_INFO_VERSION {
             return Err(BootInfoError::UnsupportedVersion(self.version));
         }
+        // Reserved fields are part of the ABI: nonzero means a
+        // different (forged/future) layout than we parse.
+        if self._reserved0 != 0 || self._reserved1 != 0 || self._reserved2 != 0 {
+            return Err(BootInfoError::BadMagic);
+        }
+        if self.framebuffer_present > 1 {
+            return Err(BootInfoError::BadFramebuffer);
+        }
         if self.framebuffer_present != 0 {
             let fb = &self.framebuffer;
             // stride * height * 4 must fit inside the reported size,
@@ -124,7 +132,11 @@ impl BootInfo {
         // UEFI memory descriptor v1 is 40 bytes; descriptor size may
         // be larger (future fields) but never smaller.
         if self.memory_map_addr == 0
+            // efi_main allocates a 64 KiB map buffer; a larger
+            // claimed map slices past that allocation.
+            || self.memory_map_size > 64 * 1024
             || self.memory_descriptor_size < 40
+            || self.memory_descriptor_size > 1024
             || self.memory_map_size < self.memory_descriptor_size
             // Only descriptor version 1 is understood; a forged
             // version would be parsed with v1 offsets anyway.
@@ -236,5 +248,37 @@ mod tests {
         b.framebuffer.base = 0x8000_0001;
         b.framebuffer.size_bytes = 4096;
         assert_eq!(b.validate(), Err(BootInfoError::BadFramebuffer));
+    }
+}
+
+#[cfg(test)]
+mod hostile_round3_tests {
+    use super::*;
+    fn valid() -> BootInfo {
+        let mut b = BootInfo::new();
+        b.memory_map_addr = 0x1000;
+        b.memory_map_size = 40 * 16;
+        b.memory_descriptor_size = 40;
+        b.memory_descriptor_version = 1;
+        b
+    }
+    #[test]
+    fn reserved_and_present_flag_forgery_rejected() {
+        let mut b = valid();
+        b._reserved0 = 1;
+        assert!(b.validate().is_err());
+        let mut b = valid();
+        b.framebuffer_present = 2;
+        assert!(b.validate().is_err());
+        // Map larger than the 64 KiB buffer efi_main allocated:
+        // kernel_main would slice past the allocation.
+        let mut b = valid();
+        b.memory_map_size = 40 * 4096;
+        assert_eq!(b.validate(), Err(BootInfoError::BadMemoryMap));
+        // Absurd descriptor stride.
+        let mut b = valid();
+        b.memory_descriptor_size = 8192;
+        b.memory_map_size = 8192;
+        assert_eq!(b.validate(), Err(BootInfoError::BadMemoryMap));
     }
 }
