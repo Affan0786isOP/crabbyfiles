@@ -2286,8 +2286,31 @@ pub const MAX_EXPRESSION_DEPTH: usize = 128;
 /// recursive constructs. Binary operators and commas unwind
 /// the current run, so long flat expressions stay shallow.
 /// Conservative: malformed input may over-estimate.
+///
+/// The per-level runs are tracked as a running sum (kept in
+/// sync on every push/pop/increment/reset below) rather than
+/// re-summed per token, and the scan returns as soon as the
+/// depth exceeds `MAX_EXPRESSION_DEPTH` — the only caller
+/// checks `> MAX_EXPRESSION_DEPTH`, so the exact depth past
+/// the cap does not matter. Without this, the guard itself
+/// was quadratic on exactly the input it exists to reject
+/// (`"(".repeat(1_000_000)`).
 fn token_recursion_depth(toks: &[Tok]) -> usize {
+    // Set the innermost level's run, adjusting the running sum.
+    fn set_last(levels: &mut [usize], levels_sum: &mut usize, value: usize) {
+        let last = levels.last_mut().unwrap();
+        *levels_sum = *levels_sum - *last + value;
+        *last = value;
+    }
+    // Extend the innermost level's run by one.
+    fn bump_last(levels: &mut [usize], levels_sum: &mut usize) {
+        *levels.last_mut().unwrap() += 1;
+        *levels_sum += 1;
+    }
+
     let mut levels: Vec<usize> = vec![0];
+    // Invariant: levels_sum == levels.iter().sum().
+    let mut levels_sum = 0usize;
     let mut max_depth = 0usize;
     let mut expect_operand = true;
     for (i, tok) in toks.iter().enumerate() {
@@ -2298,57 +2321,60 @@ fn token_recursion_depth(toks: &[Tok]) -> usize {
             }
             Tok::RParen => {
                 if levels.len() > 1 {
-                    levels.pop();
+                    levels_sum -= levels.pop().unwrap();
                 }
                 expect_operand = false;
             }
             Tok::Plus | Tok::Minus if expect_operand => {
-                *levels.last_mut().unwrap() += 1;
+                bump_last(&mut levels, &mut levels_sum);
             }
             Tok::Plus | Tok::Minus | Tok::Star | Tok::Slash | Tok::Percent | Tok::Comma => {
-                *levels.last_mut().unwrap() = 0;
+                set_last(&mut levels, &mut levels_sum, 0);
                 expect_operand = true;
             }
             Tok::Caret => {
-                *levels.last_mut().unwrap() += 1;
+                bump_last(&mut levels, &mut levels_sum);
                 expect_operand = true;
             }
             Tok::Bang => expect_operand = false,
             Tok::Num(_) => {
                 if !expect_operand {
-                    *levels.last_mut().unwrap() = 0;
+                    set_last(&mut levels, &mut levels_sum, 0);
                 }
                 expect_operand = false;
             }
             Tok::Ident(name) => {
                 if name == "mod" {
-                    *levels.last_mut().unwrap() = 0;
+                    set_last(&mut levels, &mut levels_sum, 0);
                     expect_operand = true;
                 } else if matches!(
                     name.as_str(),
                     "pi" | "e" | "tau" | "phi" | "egamma" | "catalan" | "apery" | "x"
                 ) {
                     if !expect_operand {
-                        *levels.last_mut().unwrap() = 0;
+                        set_last(&mut levels, &mut levels_sum, 0);
                     }
                     expect_operand = false;
                 } else if matches!(toks.get(i + 1), Some(Tok::LParen)) {
                     if !expect_operand {
-                        *levels.last_mut().unwrap() = 0;
+                        set_last(&mut levels, &mut levels_sum, 0);
                     }
                     expect_operand = true;
                 } else if expect_operand {
                     // Bare function argument recurses with no
                     // parenthesis: `sqrt sqrt sqrt 16`.
-                    *levels.last_mut().unwrap() += 1;
+                    bump_last(&mut levels, &mut levels_sum);
                     expect_operand = true;
                 } else {
-                    *levels.last_mut().unwrap() = 1;
+                    set_last(&mut levels, &mut levels_sum, 1);
                     expect_operand = true;
                 }
             }
         }
-        let depth = (levels.len() - 1) + levels.iter().sum::<usize>();
+        let depth = (levels.len() - 1) + levels_sum;
+        if depth > MAX_EXPRESSION_DEPTH {
+            return depth;
+        }
         max_depth = max_depth.max(depth);
     }
     max_depth
@@ -3334,6 +3360,32 @@ mod tests {
         assert_eq!(ev(&("1+".repeat(2000) + "1")), 2001.0);
         assert_eq!(ev(&("sqrt(4)+".repeat(500) + "0")), 1000.0);
         assert_eq!(ev(&("(".repeat(100) + "1" + &")".repeat(100))), 1.0);
+    }
+
+    #[test]
+    fn proof_depth_guard_rejects_huge_nesting_without_quadratic_scan() {
+        // Regression: token_recursion_depth used to re-sum all
+        // nesting levels per token and only check the cap after
+        // a full scan, so the anti-stack-overflow guard itself
+        // hung (~5e11 additions) on a million open parens. It
+        // must now return the depth error promptly; if this
+        // regresses, this test effectively never finishes.
+        for deep in [
+            "(".repeat(1_000_000),
+            "(-".repeat(500_000),
+            "-".repeat(1_000_000) + "1",
+            "sqrt(".repeat(500_000),
+        ] {
+            match evaluate(&deep, AngleMode::Deg) {
+                Err(CalcError::Domain(msg)) => {
+                    assert!(msg.contains("too deeply nested"), "{msg}");
+                }
+                other => panic!("expected depth error, got {other:?}"),
+            }
+        }
+        // Under-cap nesting still evaluates exactly as before.
+        assert_eq!(ev(&("(".repeat(100) + "1" + &")".repeat(100))), 1.0);
+        assert_eq!(ev(&("(-".repeat(40) + "1" + &")".repeat(40))), 1.0);
     }
 
     #[test]
