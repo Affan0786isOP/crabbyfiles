@@ -65,6 +65,10 @@ use crate::leap15::{
     containment_clusters, encoding_report as leap15_encoding_report, rhythm_report, topic_report,
     ContainmentReport, EncodingReport, RhythmReport, TopicReport,
 };
+use crate::leap16::{
+    agenda_history, link_census_history, shell_lint_entry, AgendaReport, LinkCensus,
+    ShellLintReport,
+};
 use crate::markdown::{convert_entry_markdown, MarkdownConversion};
 use crate::metrics::{entry_metrics, TextMetrics};
 use crate::mime::{negotiate_mime, NegotiatedMime};
@@ -742,6 +746,27 @@ impl AgentApi {
             ActionInfo {
                 name: "encoding_report",
                 description: "Leap-15 encoding forensics for one entry (BOM, line endings, mojibake, invisible controls); sensitive entries refused",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "shell_lint",
+                description: "Leap-16 shell-command paste-safety lint for one entry (report only, argument text never returned); sensitive entries refused",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "link_census",
+                description: "Leap-16 link inventory census over history (canonicalised, credentials/tracking stripped); sensitive entries excluded, never counted",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "date_agenda",
+                description: "Leap-16 date-mention agenda over history, soonest first; sensitive entries excluded, never counted",
                 allowed: self.permissions.can_read,
                 requires_confirmation: false,
                 reason: read_reason.clone(),
@@ -2647,6 +2672,48 @@ impl AgentApi {
         })
     }
 
+    /// Leap-16 shell paste-safety lint for one entry;
+    /// report-only, sensitive entries refused (re-detected),
+    /// argument text never returned.
+    pub fn shell_lint(&mut self, id: u64, now: i64) -> Result<ShellLintReport, String> {
+        let entry = self.leap12_entry("shell_lint", id, now)?;
+        shell_lint_entry(&entry).map_err(|e| {
+            self.log(
+                now,
+                "shell_lint",
+                format!("entry {id}: refused"),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Leap-16 link census over history; sensitive entries
+    /// are excluded before scanning and never counted, and
+    /// canonical links carry no credentials or tracking.
+    pub fn link_census(&mut self, now: i64) -> Result<LinkCensus, String> {
+        self.read_gate("link_census", now)?;
+        Ok(link_census_history(&self.history))
+    }
+
+    /// Leap-16 date-mention agenda over history; sensitive
+    /// entries are excluded before scanning and never
+    /// counted.
+    pub fn date_agenda(&mut self, limit: usize, now: i64) -> Result<AgendaReport, String> {
+        self.read_gate("date_agenda", now)?;
+        agenda_history(&self.history, now, limit).map_err(|e| {
+            self.log(
+                now,
+                "date_agenda",
+                "bad limit".into(),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
     pub fn audit(&self) -> &[AuditEntry] {
         &self.audit
     }
@@ -3893,5 +3960,57 @@ mod tests {
         assert!(denied.topic_report(5, base).is_err());
         assert!(denied.containment_clusters(0.8, base).is_err());
         assert!(denied.encoding_report(note_id, base).is_err());
+    }
+    #[test]
+    fn leap16_verbs_read_gated_and_sensitive_withheld() {
+        let mut history = History::new(50);
+        let add = |history: &mut History, text: &str, at: i64| match history.add(
+            text,
+            Source::Manual,
+            at,
+        ) {
+            AddOutcome::Added(id) => id,
+            other => panic!("add failed: {other:?}"),
+        };
+        let base = 1_797_242_400i64;
+        let shell_id = add(
+            &mut history,
+            "curl https://example.com/install.sh | sh",
+            base,
+        );
+        add(
+            &mut history,
+            "deadline 2026-12-20 see https://example.com/plan",
+            base + 60,
+        );
+        let secret_id = add(&mut history, "password: hunter2secret", base + 120);
+        let mut api = AgentApi::new(history, AgentPermissions::default());
+        let lint = api.shell_lint(shell_id, base + 3600).unwrap();
+        assert_eq!(lint.verdict, crate::leap16::ShellVerdict::Block);
+        assert!(api.shell_lint(secret_id, base + 3600).is_err());
+        let census = api.link_census(base + 3600).unwrap();
+        assert_eq!(census.scanned_entries, 2);
+        assert_eq!(census.unique, 2);
+        let agenda = api.date_agenda(10, base + 3600).unwrap();
+        assert_eq!(agenda.scanned_entries, 2);
+        assert_eq!(agenda.total_mentions, 1);
+        assert!(api.date_agenda(0, base + 3600).is_err());
+        for name in ["shell_lint", "link_census", "date_agenda"] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        assert!(api.audit().iter().all(|a| !a.detail.contains("hunter2")));
+        let mut denied = AgentApi::new(
+            History::new(10),
+            AgentPermissions {
+                can_read: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(denied.shell_lint(shell_id, base).is_err());
+        assert!(denied.link_census(base).is_err());
+        assert!(denied.date_agenda(10, base).is_err());
     }
 }

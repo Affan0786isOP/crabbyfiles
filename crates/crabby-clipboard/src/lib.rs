@@ -70,9 +70,16 @@
 //! extraction with co-occurrence, line-containment
 //! clustering with keeper recommendation, snapshot-diff
 //! auditing, encoding forensics with repair plans, and
-//! value-density eviction simulation. Sensitive entries
-//! are excluded from every Leap-15 subsystem before any
-//! scanning, with no withheld count reported.
+//! value-density eviction simulation, and Leap-16 depth:
+//! shell-command parsing with a report-only paste-safety
+//! lint, link inventory with canonicalisation and domain
+//! census, a tagging-rules engine with dry-run preview,
+//! log-template mining with error bursts, embedded-payload
+//! forensics (base64/hex/data-URI sniffing that never
+//! returns decoded content), and date-mention extraction
+//! with a history agenda. Sensitive entries are excluded
+//! from every Leap-15/16 subsystem before any scanning,
+//! with no withheld count reported.
 //!
 //! Pure Rust, no new dependencies. The GUI binary (`main.rs`)
 //! captures/copies through the platform clipboard and renders
@@ -111,6 +118,7 @@ pub mod interchange;
 pub mod journal;
 pub mod langdetect;
 pub mod leap15;
+pub mod leap16;
 pub mod lineage;
 pub mod markdown;
 pub mod metrics;
@@ -396,4 +404,19 @@ pub use leap15::{
     EvictionSimulation, InterArrivalStats, KindTopics, LineEnding, NextKindPrediction, RepairStep,
     RhythmReport, SnapshotChange, SnapshotDiff, SnapshotFlag, TermPair, TopicReport, TopicTerm,
     MAX_CONTAINMENT_ENTRIES, MAX_LEAP15_ENTRIES, MAX_LEAP15_LISTED, MAX_LEAP15_SCAN_BYTES,
+};
+
+pub use leap16::{
+    agenda_history, extract_date_mentions_entry, extract_date_mentions_text, extract_links_entry,
+    extract_links_text, link_census_history, lint_tag_rules, log_census_history, log_report_entry,
+    log_report_text, payload_census_history, preview_tag_rules, scan_payloads_entry,
+    scan_payloads_text, shell_lint_entry, shell_lint_history, shell_lint_text,
+    tag_proposal_for_entry, AgendaItem, AgendaReport, DateMention, DomainCount, EmbeddedPayload,
+    EntryTagProposal, ExtractedLink, LinkCensus, LinkFlag, LinkInventory, LinkKind, LogBurst,
+    LogCensus, LogLevel, LogReport, LogTemplate, MentionKind, PayloadCensus, PayloadEncoding,
+    PayloadKind, PayloadReport, ShellFinding, ShellFindingKind, ShellHistoryHit,
+    ShellHistoryReport, ShellLintReport, ShellSegment, ShellSeverity, ShellVerdict, TagMatcher,
+    TagPreview, TagRule, TagRuleHit, TagRuleIssue, TagRuleIssueKind, MAX_LEAP16_ENTRIES,
+    MAX_LEAP16_LISTED, MAX_LEAP16_SCAN_BYTES, MAX_LOG_LINES, MAX_PAYLOAD_DECODED_BYTES,
+    MAX_RULE_MATCHERS, MAX_RULE_TAGS, MAX_SHELL_SEGMENTS, MAX_SHELL_TOKENS, MAX_TAG_RULES,
 };
