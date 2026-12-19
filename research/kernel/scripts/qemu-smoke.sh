@@ -24,8 +24,16 @@
 # qemu-system-x86 ovmf), python3 (monitor key injection).
 # Override firmware paths with OVMF_CODE / OVMF_VARS if your distro
 # puts them elsewhere. Takes no arguments. Exit 2 = a requirement
-# is missing (nothing was tested); exit 1 = built/booted but the
-# markers did not all appear; exit 0 = PASS.
+# is missing or an input path is unusable (nothing was tested);
+# exit 1 = built/booted but the verdict failed (a required marker
+# missing as an exact serial line, or a FAIL/PANIC/EXCEPTION/
+# NO-KEY marker present even if every OK marker also appeared);
+# exit 0 = PASS. Firmware/EFI inputs and the serial log are size-
+# capped: a hostile or runaway image/log must fail the test, not
+# fill the disk or memory. Offline regression tests for this
+# script's verdict logic: scripts/test-scripts.sh (stubbed
+# cargo/QEMU; it does not boot anything and proves nothing about
+# the kernel).
 #
 # Deliberately not `set -e`: the verdict flow must survive a
 # nonzero injector/QEMU status to print the serial log and the
@@ -63,6 +71,47 @@ for tool in qemu-system-x86_64 python3 cargo; do
     fi
 done
 
+# A missing UEFI target is a missing requirement (exit 2), not a
+# build failure (exit 1): check before cargo gets a chance to fail
+# with a less clear error. `rustc --print target-libdir` prints the
+# would-be path even when the target is not installed, so test the
+# directory. Skipped if rustc itself is absent (cargo will fail).
+if command -v rustc >/dev/null 2>&1; then
+    uefi_libdir="$(rustc --print target-libdir --target x86_64-unknown-uefi 2>/dev/null || true)"
+    if [ -z "$uefi_libdir" ] || [ ! -d "$uefi_libdir" ]; then
+        echo "SKIP-FAIL: x86_64-unknown-uefi target not installed (rustup target add x86_64-unknown-uefi)" >&2
+        exit 2
+    fi
+fi
+
+# Byte size of a regular file, following symlinks (firmware is
+# commonly a symlink into /usr/share). GNU stat, BSD stat fallback;
+# prints nothing on failure. Never `wc -c < file`: that reads the
+# whole file, which is exactly the unbounded read the caps exist
+# to prevent on a hostile multi-GiB input.
+file_size() {
+    stat -c%s "$1" 2>/dev/null || stat -f%z "$1" 2>/dev/null || true
+}
+
+# Refuse oversized inputs before copying/booting them. Real OVMF
+# split images are 2-16 MiB and BOOTX64.EFI is ~142 KiB; 64 MiB is
+# generous headroom, not a tight fit.
+MAX_INPUT_BYTES=67108864
+check_input_size() {
+    # $1 = path, $2 = label, $3 = exit code on refusal
+    size="$(file_size "$1")"
+    case "$size" in
+        ''|*[!0-9]*)
+            echo "FAIL: cannot determine size of $2: $1" >&2
+            exit "$3"
+            ;;
+    esac
+    if [ "$size" -eq 0 ] || [ "$size" -gt "$MAX_INPUT_BYTES" ]; then
+        echo "FAIL: $2 is $size bytes (allowed 1..$MAX_INPUT_BYTES): $1" >&2
+        exit "$3"
+    fi
+}
+
 # Split CODE/VARS pflash images only. A unified OVMF.fd (e.g.
 # /usr/share/qemu/OVMF.fd) is a -bios image: deriving VARS from it
 # by name substitution yields the same file, and booting it as
@@ -97,10 +146,14 @@ if [ ! -f "$OVMF_VARS_SRC" ] || [ ! -r "$OVMF_VARS_SRC" ]; then
     echo "SKIP-FAIL: OVMF VARS firmware not found/readable: $OVMF_VARS_SRC" >&2
     exit 2
 fi
-if [ "$OVMF_VARS_SRC" = "$OVMF_CODE" ]; then
+# String equality is not enough: a symlink or hardlink alias of
+# CODE as VARS is the same wrong image. -ef compares device+inode.
+if [ "$OVMF_VARS_SRC" = "$OVMF_CODE" ] || [ "$OVMF_VARS_SRC" -ef "$OVMF_CODE" ]; then
     echo "SKIP-FAIL: OVMF_CODE and OVMF_VARS are the same file; split images required" >&2
     exit 2
 fi
+check_input_size "$OVMF_CODE" "OVMF CODE firmware" 2
+check_input_size "$OVMF_VARS_SRC" "OVMF VARS firmware" 2
 
 echo "== building BOOTX64.EFI =="
 cargo build --release -p crabby-boot-uefi --target x86_64-unknown-uefi || exit 1
@@ -110,6 +163,10 @@ if [ ! -f "$EFI" ]; then
     echo "FAIL: built image not found at $EFI" >&2
     exit 1
 fi
+# CARGO_TARGET_DIR is caller-controlled; whatever cargo left there
+# (or a symlink planted there) is copied onto the ESP next, so cap
+# it before the copy.
+check_input_size "$EFI" "built BOOTX64.EFI" 1
 
 ESP_DIR="$(mktemp -d)" || exit 1
 IMG_DIR="$(mktemp -d)" || { rm -rf "$ESP_DIR"; exit 1; }
@@ -118,24 +175,26 @@ MON="$ESP_DIR/monitor.sock"
 QEMU_PID=""
 
 # Paths interpolated into QEMU -drive/-serial/-monitor options are
-# comma-separated option strings: a comma in any of them (via
-# TMPDIR or the firmware env overrides) would inject extra QEMU
-# options. Refuse rather than quote-and-hope.
+# comma-separated option strings: a comma (or newline) in any of
+# them (via TMPDIR or the firmware env overrides) would inject
+# extra QEMU options. Refuse rather than quote-and-hope. Nothing
+# has booted yet, so this is exit 2 (unusable input), not a verdict.
 for p in "$ESP_DIR" "$IMG_DIR" "$LOG" "$OVMF_CODE"; do
     case "$p" in
-        *,*)
-            echo "FAIL: path contains a comma, cannot pass safely to QEMU: $p" >&2
+        *,*|*"
+"*)
+            echo "SKIP-FAIL: path contains a comma/newline, cannot pass safely to QEMU: $p" >&2
             rm -rf "$ESP_DIR" "$IMG_DIR" "$LOG"
-            exit 1
+            exit 2
             ;;
     esac
 done
 # Unix socket paths are capped (~107 bytes); a deep TMPDIR would
 # make sendkey silently never connect and burn the full timeout.
 if [ "${#MON}" -gt 100 ]; then
-    echo "FAIL: monitor socket path too long (${#MON} chars); set a shorter TMPDIR" >&2
+    echo "SKIP-FAIL: monitor socket path too long (${#MON} chars); set a shorter TMPDIR" >&2
     rm -rf "$ESP_DIR" "$IMG_DIR" "$LOG"
-    exit 1
+    exit 2
 fi
 
 stop_qemu() {
@@ -159,6 +218,13 @@ cleanup() {
     rm -rf "$ESP_DIR" "$IMG_DIR" "$LOG" "$LOG.debugcon"
 }
 trap cleanup EXIT
+# Ctrl-C / SIGTERM must not orphan QEMU holding the ESP/monitor:
+# run the same cleanup, then exit with the conventional codes.
+# (cleanup is idempotent: QEMU_PID is cleared, rm -rf of already
+# removed mktemp paths is a no-op; the EXIT trap re-running it is
+# harmless.)
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 mkdir -p "$ESP_DIR/EFI/BOOT" || exit 1
 cp "$EFI" "$ESP_DIR/EFI/BOOT/BOOTX64.EFI" || exit 1
@@ -203,17 +269,47 @@ import os, socket, sys, time
 log_path, mon_path, qemu_pid = sys.argv[1], sys.argv[2], int(sys.argv[3])
 # Generous deadline: TCG on a loaded host can take over a minute
 # just to get through OVMF; the loop exits as soon as the marker
-# appears, so this only bounds genuine hangs.
-deadline = time.time() + 180
+# appears, so this only bounds genuine hangs. Monotonic clock: a
+# wall-clock jump must not extend or shorten the bound.
+deadline = time.monotonic() + 180
 sock = None
 last_send = 0.0
 
-def log_text():
+# Bounded, incremental log reading. The serial log is guest-
+# controlled output: re-reading the whole file every poll is
+# O(n^2) and unbounded in memory if the kernel spews. Read only
+# new bytes (capped per poll), keep a small tail for marker
+# search (markers are short; the tail overlaps polls so a marker
+# split across reads is still seen), and fail outright past a
+# total cap no honest boot log approaches.
+MAX_LOG_BYTES = 16 * 1024 * 1024
+offset = 0
+tail = ""
+
+def poll_log():
+    global offset, tail
     try:
-        with open(log_path, "rb") as f:
-            return f.read().decode("utf-8", "replace")
+        size = os.path.getsize(log_path)
     except OSError:
-        return ""
+        return tail
+    if size > MAX_LOG_BYTES:
+        print("FAIL: serial log exceeds %d bytes; refusing to "
+              "keep reading a spewing guest" % MAX_LOG_BYTES,
+              file=sys.stderr)
+        sys.exit(1)
+    if size < offset:  # truncated/rotated under us: start over
+        offset = 0
+        tail = ""
+    if size > offset:
+        try:
+            with open(log_path, "rb") as f:
+                f.seek(offset)
+                chunk = f.read(min(size - offset, 262144))
+        except OSError:
+            return tail
+        offset += len(chunk)
+        tail = (tail + chunk.decode("utf-8", "replace"))[-65536:]
+    return tail
 
 def qemu_alive():
     try:
@@ -222,8 +318,8 @@ def qemu_alive():
         return False
     return True
 
-while time.time() < deadline:
-    text = log_text()
+while time.monotonic() < deadline:
+    text = poll_log()
     if "CRABBY-KERNEL-CPU-IRQ-OK" in text:
         sys.exit(0)
     if "CRABBY-KERNEL-FAIL" in text or "CRABBY-KERNEL-EXCEPTION" in text \
@@ -233,7 +329,7 @@ while time.time() < deadline:
         # QEMU died (bad firmware/device config): fail now with the
         # log instead of burning the whole deadline.
         sys.exit(1)
-    if "CRABBY-KERNEL-IRQ-READY" in text and time.time() - last_send >= 1.5:
+    if "CRABBY-KERNEL-IRQ-READY" in text and time.monotonic() - last_send >= 1.5:
         try:
             if sock is None:
                 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -241,8 +337,13 @@ while time.time() < deadline:
                 sock.connect(mon_path)
                 sock.recv(4096)  # monitor banner/prompt
             sock.sendall(b"sendkey a\n")
-            last_send = time.time()
+            last_send = time.monotonic()
         except OSError:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
             sock = None
     time.sleep(0.2)
 sys.exit(1)
@@ -250,8 +351,29 @@ PYEOF
 INJECT_STATUS=$?
 
 stop_qemu
-cat "$LOG"
+# Bounded log display: the log is guest-controlled and may be
+# arbitrarily large (the injector caps its own reading, but QEMU
+# keeps writing until stopped). Show head+tail past 1 MiB instead
+# of cat-ing without limit.
+LOG_SIZE="$(file_size "$LOG")"
+case "$LOG_SIZE" in ''|*[!0-9]*) LOG_SIZE=0 ;; esac
+if [ "$LOG_SIZE" -le 1048576 ]; then
+    cat "$LOG"
+else
+    echo "(serial log is $LOG_SIZE bytes; showing first/last 64 KiB)" >&2
+    head -c 65536 "$LOG"
+    echo
+    echo "(... truncated ...)"
+    tail -c 65536 "$LOG"
+    echo
+fi
 
+# Verdict. Markers must appear as exact serial lines (the kernel
+# prints each OK marker alone on a CRLF line): a substring match
+# would also accept CRABBY-KERNEL-PCI-OKAY, NOT-CRABBY-KERNEL-PCI-OK,
+# or a marker quoted inside some other line. Marker names contain
+# only [A-Z-], so they are safe as literal regex text.
+CR="$(printf '\r')"
 MISSING=""
 for marker in CRABBY-KERNEL-PCI-OK CRABBY-KERNEL-VIRTIO-PROBE-OK \
               CRABBY-KERNEL-NVME-PROBE-OK CRABBY-KERNEL-HEAP-OK \
@@ -259,11 +381,26 @@ for marker in CRABBY-KERNEL-PCI-OK CRABBY-KERNEL-VIRTIO-PROBE-OK \
               CRABBY-KERNEL-ELF-OK CRABBY-KERNEL-SYSCALL-OK \
               CRABBY-KERNEL-PREEMPT-OK CRABBY-KERNEL-CPU-IRQ-OK \
               CRABBY-KERNEL-HELLO-OK; do
-    grep -qF "$marker" "$LOG" || MISSING="$MISSING $marker"
+    grep -qE "^${marker}${CR}?$" "$LOG" || MISSING="$MISSING $marker"
 done
-if [ -z "$MISSING" ]; then
+# A failure marker anywhere in the log fails the run even if every
+# OK marker also appeared (e.g. panic after HELLO-OK, or a FAIL
+# line the injector saw but the old verdict ignored). CPU-OK-NO-KEY
+# alongside CPU-IRQ-OK is a contradictory log, not a pass.
+BAD=""
+if grep -qE "^CRABBY-KERNEL-(FAIL|PANIC|EXCEPTION)([ :].*)?${CR}?$" "$LOG"; then
+    BAD="failure marker (FAIL/PANIC/EXCEPTION) present"
+fi
+if grep -qE "^CRABBY-KERNEL-CPU-OK-NO-KEY( .*)?${CR}?$" "$LOG"; then
+    BAD="${BAD:+$BAD; }CPU-OK-NO-KEY present (keyboard IRQ not proven)"
+fi
+if [ "$LOG_SIZE" -gt 16777216 ]; then
+    BAD="${BAD:+$BAD; }serial log exceeds 16 MiB cap"
+fi
+if [ -z "$MISSING" ] && [ -z "$BAD" ]; then
     echo "PASS: PCI enum + virtio/NVMe probe + heap + sched + userspace ELF/syscall/preempt + GDT/IDT/paging/stack + APIC timer + PS/2 IRQ verified"
     exit 0
 fi
-echo "FAIL: missing markers:$MISSING (injector status $INJECT_STATUS)" >&2
+[ -n "$MISSING" ] && echo "FAIL: missing markers:$MISSING (injector status $INJECT_STATUS)" >&2
+[ -n "$BAD" ] && echo "FAIL: $BAD (injector status $INJECT_STATUS)" >&2
 exit 1

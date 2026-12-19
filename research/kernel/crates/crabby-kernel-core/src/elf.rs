@@ -121,6 +121,22 @@ impl LoadSegment {
     }
 }
 
+/// Does this segment satisfy every invariant `parse` enforces?
+/// `ElfImage`/`LoadSegment` fields are pub, so consumers of a
+/// hand-built image must re-check instead of trusting them.
+pub(crate) fn segment_is_valid(seg: &LoadSegment) -> bool {
+    seg.memsz > 0
+        && seg.filesz <= seg.memsz
+        && seg.flags & !(pf::R | pf::W | pf::X) == 0
+        && seg.readable()
+        && !(seg.writable() && seg.executable())
+        && seg.vaddr >= USER_VA_MIN
+        && seg
+            .vaddr
+            .checked_add(seg.memsz)
+            .is_some_and(|end| end <= USER_VA_MAX)
+}
+
 /// A validated image, ready for the shell to map.
 #[derive(Debug, Clone, Copy)]
 pub struct ElfImage {
@@ -371,6 +387,9 @@ pub struct PageInfo {
 /// the shell zeroes every frame before copying, so nothing leaks
 /// from a previous occupant.
 pub fn page_info(image: &ElfImage, va: u64) -> Option<PageInfo> {
+    if !va.is_multiple_of(PAGE_SIZE) {
+        return None;
+    }
     let page_end = va.checked_add(PAGE_SIZE)?;
     let mut info = PageInfo {
         va,
@@ -378,7 +397,14 @@ pub fn page_info(image: &ElfImage, va: u64) -> Option<PageInfo> {
         copies: [None; MAX_LOAD_SEGMENTS],
         copy_count: 0,
     };
-    for seg in image.segments.iter().flatten() {
+    // Only the first segment_count slots are live, and only
+    // segments parse() would have accepted contribute flags/copies.
+    let live = image.segment_count.min(MAX_LOAD_SEGMENTS);
+    for seg in image.segments[..live]
+        .iter()
+        .flatten()
+        .filter(|s| segment_is_valid(s))
+    {
         if va >= seg.page_end() || page_end <= seg.page_start() {
             continue;
         }
@@ -407,6 +433,18 @@ pub fn page_info(image: &ElfImage, va: u64) -> Option<PageInfo> {
 
 /// Number of pages the shell will map for this image.
 pub fn mapped_page_count(image: &ElfImage) -> u64 {
+    // Forged map bounds must not turn this into an unbounded loop:
+    // parse() guarantees an aligned span of at most
+    // MAX_IMAGE_BYTES inside user space.
+    if !image.map_start.is_multiple_of(PAGE_SIZE)
+        || !image.map_end.is_multiple_of(PAGE_SIZE)
+        || image.map_start < USER_VA_MIN
+        || image.map_end > USER_VA_MAX
+        || image.map_end <= image.map_start
+        || image.map_end - image.map_start > MAX_IMAGE_BYTES
+    {
+        return 0;
+    }
     let mut n = 0;
     let mut va = image.map_start;
     while va < image.map_end {
@@ -440,6 +478,9 @@ pub mod auxv {
 pub enum StackError {
     BufferTooSmall,
     ArgTooLong,
+    /// Hand-built image fields (entry/phdr/phnum) or argv0 that
+    /// parse() would never have produced.
+    InvalidImage,
 }
 
 /// Build the initial user stack image in `buf`, which the shell maps
@@ -457,19 +498,31 @@ pub fn build_initial_stack(
     if argv0.len() > 128 {
         return Err(StackError::ArgTooLong);
     }
+    // Auxv values come from pub image fields: a forged entry or
+    // phdr pointing into kernel space must not reach userland,
+    // and an interior NUL would silently truncate argv0.
+    if argv0.contains(&0)
+        || !(USER_VA_MIN..USER_VA_MAX).contains(&image.entry)
+        || (image.phdr_vaddr != 0 && !(USER_VA_MIN..USER_VA_MAX).contains(&image.phdr_vaddr))
+        || image.phnum > MAX_PROGRAM_HEADERS
+        || (image.phnum > 0 && image.phent_size != 56)
+    {
+        return Err(StackError::InvalidImage);
+    }
     // The buffer maps below stack_top inside user space; a
     // stack_top too small (or in kernel space) would underflow
     // the RSP/argv pointer arithmetic below.
     if stack_top > USER_VA_MAX || stack_top < USER_VA_MIN.saturating_add(buf.len() as u64) {
         return Err(StackError::BufferTooSmall);
     }
+    // Strings region: argv0 + NUL at the very top. Size is
+    // checked before zeroing so an error leaves buf untouched.
+    let str_len = argv0.len() + 1;
+    if buf.len() < str_len + 8 * 24 + 16 {
+        return Err(StackError::BufferTooSmall);
+    }
     for b in buf.iter_mut() {
         *b = 0;
-    }
-    // Strings region: argv0 + NUL at the very top.
-    let str_len = argv0.len() + 1;
-    if buf.len() < str_len + 8 * 24 {
-        return Err(StackError::BufferTooSmall);
     }
     let str_off = buf.len() - str_len;
     buf[str_off..str_off + argv0.len()].copy_from_slice(argv0);
@@ -490,9 +543,13 @@ pub fn build_initial_stack(
     // auxv pairs, AT_NULL pair.
     let words = 1 + 2 + 1 + aux.len() * 2 + 2;
     let mut sp_off = str_off - words * 8;
-    // Align RSP to 16 (stack_top is page-aligned, so align offset).
-    sp_off &= !0xF;
-    let rsp_va = stack_top - (buf.len() - sp_off) as u64;
+    // Align RSP to 16 in VA space: stack_top/buf geometry is
+    // caller-supplied and need not be page-aligned, so aligning
+    // only the offset could return a misaligned RSP.
+    let rsp_va_unaligned = stack_top - (buf.len() - sp_off) as u64;
+    let align_down = (rsp_va_unaligned % 16) as usize;
+    sp_off -= align_down;
+    let rsp_va = rsp_va_unaligned - align_down as u64;
     let mut put = |idx: usize, val: u64| {
         buf[sp_off + idx * 8..sp_off + idx * 8 + 8].copy_from_slice(&val.to_le_bytes());
     };
@@ -726,5 +783,58 @@ mod hostile_tests {
         let mut buf = [0u8; 4096];
         assert!(build_initial_stack(&mut buf, 0x1000, &img, b"init").is_err());
         assert!(build_initial_stack(&mut buf, u64::MAX, &img, b"init").is_err());
+    }
+    #[test]
+    fn forged_image_fields_do_not_drive_mapping() {
+        let mut segments = [None; MAX_LOAD_SEGMENTS];
+        // W+X kernel-space segment past the live count.
+        segments[1] = Some(LoadSegment {
+            vaddr: 0xFFFF_8000_0000_0000,
+            memsz: 0x1000,
+            file_offset: 0,
+            filesz: 0x1000,
+            flags: pf::R | pf::W | pf::X,
+        });
+        segments[0] = Some(LoadSegment {
+            vaddr: 0x400000,
+            memsz: 0x100,
+            file_offset: 0,
+            filesz: 0x100,
+            flags: pf::R | pf::X,
+        });
+        let mut img = ElfImage {
+            entry: 0x400000,
+            is_dyn: false,
+            load_bias: 0,
+            segments,
+            segment_count: 1,
+            map_start: 0,
+            map_end: u64::MAX & !0xFFF,
+            phdr_vaddr: 0xFFFF_8000_0000_0000,
+            phent_size: 56,
+            phnum: 1,
+        };
+        assert!(page_info(&img, 0x400001).is_none()); // unaligned va
+        assert_eq!(page_info(&img, 0x400000).unwrap().flags, pf::R | pf::X);
+        // Forged map span: bounded answer, not an endless loop.
+        assert_eq!(mapped_page_count(&img), 0);
+        // Forged auxv entry/phdr and interior-NUL argv0 refused,
+        // and a too-small buffer is left untouched on error.
+        let mut buf = [0xAAu8; 4096];
+        assert_eq!(
+            build_initial_stack(&mut buf, 0x7FFF_0000, &img, b"init"),
+            Err(StackError::InvalidImage)
+        );
+        img.phdr_vaddr = 0;
+        assert_eq!(
+            build_initial_stack(&mut buf, 0x7FFF_0000, &img, b"in\0it"),
+            Err(StackError::InvalidImage)
+        );
+        let mut tiny = [0xAAu8; 64];
+        assert!(build_initial_stack(&mut tiny, 0x7FFF_0000, &img, b"init").is_err());
+        assert!(tiny.iter().all(|&b| b == 0xAA));
+        // Unaligned stack_top still yields a 16-aligned RSP.
+        let rsp = build_initial_stack(&mut buf, 0x7FFF_0003, &img, b"init").unwrap();
+        assert_eq!(rsp % 16, 0);
     }
 }

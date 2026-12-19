@@ -78,7 +78,7 @@ probe decode against a synthetic config space, the boundary-tag
 heap allocator, scheduler policy (RR/priority/aging/sleep/
 preemption contract), ELF64 parsing + load planning, syscall
 dispatch + user-pointer validation, and TSS field offsets.
-**141 unit tests, all passing** (`cargo test` in this directory;
+**161 unit tests, all passing** (`cargo test` in this directory;
 count re-verified 2026-12-19 — it drifts as core models land, so
 trust `cargo test` over this number).
 
@@ -199,11 +199,24 @@ decision point, not a silent drift.
 
 ```sh
 cd research/kernel
-cargo test                                   # 141 host tests
+cargo test                                   # 161 host tests
+./scripts/test-scripts.sh                    # offline script/verdict tests (stubbed QEMU; boots nothing)
 rustup target add x86_64-unknown-uefi        # one-time
 cargo build --release -p crabby-boot-uefi --target x86_64-unknown-uefi
 ./scripts/qemu-smoke.sh                      # needs qemu-system-x86_64 + OVMF + python3
 ```
+
+`qemu-smoke.sh` exit 2 means a requirement is missing or an
+input is unusable (no qemu/OVMF/UEFI target, oversize or
+comma-bearing firmware path) and **nothing was tested** — it is
+not a pass and not a boot failure. Exit 1 is a real verdict
+failure: a required marker missing as an exact serial line, or a
+FAIL/PANIC/EXCEPTION/NO-KEY marker present even alongside every
+OK marker. On a host without qemu/OVMF/the UEFI target, QEMU
+boot evidence is owed, not implied by `cargo test` or
+`test-scripts.sh` passing; the dated 2026-12-16 QEMU results
+above are the last boot evidence recorded here, and real
+hardware remains untested.
 
 Tested with rustc 1.100.1 (stable) on x86_64 Linux. The boot crate
 also compiles on the host as a stub that prints build instructions,

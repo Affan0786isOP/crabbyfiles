@@ -134,6 +134,9 @@ impl<const N: usize> Scheduler<N> {
     }
 
     pub fn spawn(&mut self, name: &'static str, priority: u8) -> Result<TaskId, SchedError> {
+        if name.is_empty() {
+            return Err(SchedError::InvalidTask);
+        }
         if priority >= PRIORITY_LEVELS {
             return Err(SchedError::InvalidPriority);
         }
@@ -158,7 +161,11 @@ impl<const N: usize> Scheduler<N> {
     pub fn set_current(&mut self, id: TaskId) -> Result<(), SchedError> {
         match self.task(id) {
             None => return Err(SchedError::InvalidTask),
-            Some(t) if t.state == TaskState::Exited => return Err(SchedError::InvalidTask),
+            // Bootstrap only: a sleeping/blocked/exited task must
+            // go through wake/pick, not be declared running.
+            Some(t) if !matches!(t.state, TaskState::Ready | TaskState::Running) => {
+                return Err(SchedError::InvalidTask)
+            }
             _ => {}
         }
         // Demote any previous runner: exactly one Running task.
@@ -332,11 +339,16 @@ impl<const N: usize> Scheduler<N> {
             .get_mut(id)
             .and_then(|t| t.as_mut())
             .ok_or(SchedError::InvalidTask)?;
-        if matches!(t.state, TaskState::Blocked | TaskState::Sleeping) {
-            t.state = TaskState::Ready;
-            t.wait_ticks = 0;
+        match t.state {
+            TaskState::Blocked | TaskState::Sleeping => {
+                t.state = TaskState::Ready;
+                t.wait_ticks = 0;
+                Ok(())
+            }
+            TaskState::Ready | TaskState::Running => Ok(()),
+            // Waking an exited task must not report success.
+            TaskState::Exited => Err(SchedError::InvalidTask),
         }
-        Ok(())
     }
 
     pub fn exit_current(&mut self) -> Result<Option<TaskId>, SchedError> {
@@ -359,6 +371,9 @@ impl<const N: usize> Scheduler<N> {
             .get_mut(id)
             .and_then(|t| t.as_mut())
             .ok_or(SchedError::InvalidTask)?;
+        if t.state == TaskState::Exited {
+            return Err(SchedError::InvalidTask);
+        }
         let was_current = self.current == Some(id);
         t.state = TaskState::Exited;
         if was_current {
@@ -555,5 +570,19 @@ mod hostile_tests {
         assert_eq!(s.runnable_count(), 2);
         s.kill(b).unwrap();
         assert!(s.set_current(b).is_err());
+        // Double-kill / wake-exited are errors, not silent success.
+        assert!(s.kill(b).is_err());
+        assert!(s.wake(b).is_err());
+    }
+    #[test]
+    fn set_current_rejects_sleeping_and_blocked() {
+        let mut s = Scheduler::<4>::new();
+        let idle = s.spawn("idle", PRIORITY_IDLE).unwrap();
+        let a = s.spawn("a", 2).unwrap();
+        assert_eq!(s.pick_next(), Some(a));
+        s.sleep_current(100).unwrap();
+        assert!(s.set_current(a).is_err());
+        assert_eq!(s.current(), Some(idle));
+        assert!(s.spawn("", 2).is_err());
     }
 }
