@@ -147,9 +147,9 @@ mod shell_integration;
 mod speedtest;
 mod terminal;
 mod trash_ui;
-mod volumes_ui;
 mod update_ui;
 mod views;
+mod volumes_ui;
 mod watch_ui;
 use a11y::FocusTarget;
 use archive_ui::ArchiveState;
@@ -167,8 +167,8 @@ use settings::{AppSettings, SettingsDlg};
 use speedtest::SpeedDlg;
 use terminal::TerminalPane;
 use trash_ui::TrashDlg;
-use volumes_ui::VolumesDlg;
 use views::Column;
+use volumes_ui::VolumesDlg;
 
 /// Case-insensitive substring match for folder search. `query` is
 /// already lowercased. ASCII names/queries avoid allocation entirely.
@@ -1752,6 +1752,13 @@ impl App {
     pub(crate) fn navigate(&mut self, path: PathBuf) {
         self.remember_current_folder_view();
         self.network.session = None;
+        self.network.confirm_delete = None;
+        if let Some(dlg) = &mut self.network.job {
+            // Navigating away abandons the running job's
+            // session: its outcome disconnects instead of
+            // reappearing over the new folder.
+            dlg.abandoned = true;
+        }
         self.archive.session = None;
         self.tag_filter = None;
         self.drag = None;
@@ -2790,11 +2797,11 @@ impl App {
                 13.0,
                 t.text_muted,
             );
-        } else if let Some(s) = &self.network.session {
+        } else if let Some(s) = self.network_view() {
             let label = i18n::tf(
                 "net.header",
                 &[
-                    ("url", &s.url),
+                    ("url", s.url),
                     (
                         "dir",
                         &if s.dir.is_empty() {
@@ -2905,14 +2912,14 @@ impl App {
         }
         // Hidden-files toggle at header right (view switcher is in the
         // top bar: List / Grid / Columns / Gallery).
-        let hidden_btn = if self.network.session.is_some() || self.archive.session.is_some() {
+        let hidden_btn = if self.network_listing_active() || self.archive.session.is_some() {
             Rect::new(right - 116.0, header_y + 6.0, 104.0, 26.0)
         } else {
             hidden_rect(right, list_x)
         };
         let (hdr_label, hdr_on) = if self.archive.session.is_some() {
             (i18n::t("header.close"), false)
-        } else if self.network.session.is_some() {
+        } else if self.network_listing_active() {
             (i18n::t("header.disconnect"), false)
         } else {
             (i18n::t("header.hidden"), self.show_hidden)
@@ -2928,7 +2935,7 @@ impl App {
                 },
             );
             let tw = text.width(&label, 12.0);
-            if self.archive.session.is_none() && self.network.session.is_none() {
+            if self.archive.session.is_none() && !self.network_listing_active() {
                 icons::glyph(
                     &mut p,
                     Rect::new(r.left() + 7.0, r.center().y - 7.0, 14.0, 14.0),
@@ -2964,7 +2971,7 @@ impl App {
             p.push_clip(Rect::new(list_x, top, list_w, content_h));
             self.draw_archive_listing(&mut p, text, right, top, content_h);
             p.pop_clip();
-        } else if self.network.session.is_some() {
+        } else if self.network_listing_active() {
             p.push_clip(Rect::new(list_x, top, list_w, content_h));
             self.draw_network_listing(&mut p, text, right, top, content_h);
             p.pop_clip();
@@ -3014,7 +3021,7 @@ impl App {
                     s.status
                 )
             }
-        } else if let Some(s) = &self.network.session {
+        } else if let Some(s) = self.network_view() {
             if s.status.is_empty() {
                 shown(s.entries.len())
             } else {
@@ -3107,7 +3114,7 @@ impl App {
         text.draw(p, &left_fit, left_x, sy + 22.0, 12.5, t.text_muted);
         let right = if let Some(s) = &self.archive.session {
             format!("{} ({})", s.display, archive_ui::format_label(s.format))
-        } else if let Some(s) = &self.network.session {
+        } else if let Some(s) = self.network_view() {
             format!("{} ({})", s.name, s.protocol.label())
         } else if self.index_status.is_empty() {
             tab.current.display().to_string()
@@ -5325,6 +5332,7 @@ fn main() {
             app.navigate(parent);
         }
         app.try_open_archive(&path);
+        app.wait_archive_job();
         if let Ok(dir) = std::env::var("CRABBY_ARCHIVE_DIR") {
             if let Some(s) = &mut app.archive.session {
                 s.dir = dir;
@@ -5837,6 +5845,9 @@ fn main() {
             dirty = true;
         }
         if app.poll_archive_job() {
+            dirty = true;
+        }
+        if app.poll_network_job() {
             dirty = true;
         }
         if app.poll_update() {

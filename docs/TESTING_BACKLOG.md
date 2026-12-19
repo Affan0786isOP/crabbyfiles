@@ -2240,3 +2240,23 @@ app, the testing still owed before the app can be called done.
 - [ ] Very-large-archive cancel latency on real hardware
       (single huge entry / solid 7z folder / LZMA finalize
       are entry-boundary cancellable only, by design)
+
+## Explorer network + archive-open workers (2026-12-18, chief lane 1)
+- [x] Offline tests: FTP recursive-walk cancel (core mock),
+      tree-walk cancel between items, connect-error typed
+      classification, unreachable connect job, mock-FTP
+      session browse + delete confirmation flow, archive
+      open/entry worker e2e (nested archive), open-cancel
+      discard; Light/Dark/Glass renders (`network-job`,
+      `network-delete-confirm`, `archive-opening`) visually
+      verified
+- [ ] Real-server proof: SMB/WebDAV/SFTP/FTP connect,
+      browse, recursive transfer/delete cancel latency and
+      host-key prompt against real servers (mock/loopback
+      only so far)
+- [ ] Real-Windows/macOS proof: network/archive progress
+      dialogs and delete confirmation under real pointer
+      input, high-DPI geometry
+- [ ] Slow-server cancel latency: single transfer/listing/
+      connect cancel lands only when the server answers or
+      the core timeout fires, by design

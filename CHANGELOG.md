@@ -7,6 +7,30 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Explorer network + archive-open worker jobs (2026-12-18)
+- **Network locations no longer block the window**: connect,
+  browse, download (single + recursive), paste-upload, delete,
+  rename, and new-folder run on a worker thread behind a modal
+  progress dialog (shared JobWorker machinery; listing snapshot
+  behind the dialog, Esc/Cancel between items on tree walks,
+  cancel-before/after with result discard for single
+  transfers/listings/connects). Core FTP recursive walks gained
+  progress variants with typed cancelled reports; the
+  protocol-neutral tree walker matches. Connect failures are
+  typed: unreachable, auth-refused, host-key unknown/changed
+  (prompt stays modal on the UI thread), and plain failures are
+  distinct; session passwords move with the job, are scrubbed
+  on failure/cancel, and never reach logs or disk. Remote
+  delete is now confirmation-gated (permanent, no trash).
+- **Archive open is asynchronous**: opening an archive (read +
+  listing decode, RAR volume-set load, nested archives) and
+  opening one entry run on the archive worker with the same
+  modal progress dialog, password prompt/retry through the
+  worker, and cancel discarding the decoded listing/entry.
+  A cheap magic sniff keeps the synchronous not-an-archive
+  fallback (handler policy) exact. Single-entry / solid-7z
+  decode limits are stated in the dialog.
+
 ### Installer recovery identity re-probe (2026-12-18)
 - **Recovery identity is re-probed, not trusted from the
   journal**: `--recovery-notice PATH` and the installer GUI
