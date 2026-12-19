@@ -1845,17 +1845,43 @@ rm -rf "$UP_TMP"
 echo "update apply: plan/download/apply gated (downgrade/removal/unauthenticated/live/no-snapshot/no-kernel-fallback refused); status/rollback-plan/journal guarded"
 
 # --- snapshot setup staging (crabby-snapshot-setup) ---
-# Fixture-only evidence: a fake prefix, snapper/timeshift
+# Fixture-only evidence: a fake prefix, snapper/timeshift/btrfs
 # binaries and mounts/cmdline files prove the status/plan/apply
-# gates and refusal shapes. Converting /.snapshots to a real
-# btrfs subvolume and a real snapshot/rollback are still owed
+# gates, the /.snapshots subvolume creation/conversion shapes
+# and the refusal shapes. A real btrfs subvolume, a first real
+# snapper run and a real snapshot/rollback are still owed
 # (docs/TESTING_BACKLOG.md), never claimed here.
 SNAP_TOOL="$CFG/includes.chroot/usr/local/bin/crabby-snapshot-setup"
 [ -x "$SNAP_TOOL" ] || err "missing executable crabby-snapshot-setup tool"
 SNAP_TMP=$(mktemp -d)
 printf '#!/bin/sh\necho "snapper fixture"\n' > "$SNAP_TMP/snapper"
 printf '#!/bin/sh\necho "timeshift fixture"\n' > "$SNAP_TMP/timeshift"
-chmod +x "$SNAP_TMP/snapper" "$SNAP_TMP/timeshift"
+# Fake btrfs: `subvolume show PATH` exits 0 iff the marker file
+# "$PATH.crabby-subvolume-marker" exists (a sibling of PATH, so
+# a staged .snapshots dir itself stays empty); `subvolume
+# create PATH` mkdirs PATH and touches the marker. The failing
+# variant shows the same way but its create always exits 1.
+cat > "$SNAP_TMP/btrfs" <<'SNAP_BTRFS_EOF'
+#!/bin/sh
+for arg in "$@"; do path=$arg; done
+case "$1 $2" in
+  "subvolume show") [ -f "$path.crabby-subvolume-marker" ] ;;
+  "subvolume create")
+    mkdir "$path" && : > "$path.crabby-subvolume-marker" ;;
+  *) exit 1 ;;
+esac
+SNAP_BTRFS_EOF
+cat > "$SNAP_TMP/btrfs-failing" <<'SNAP_BTRFS_EOF'
+#!/bin/sh
+for arg in "$@"; do path=$arg; done
+case "$1 $2" in
+  "subvolume show") [ -f "$path.crabby-subvolume-marker" ] ;;
+  "subvolume create") exit 1 ;;
+  *) exit 1 ;;
+esac
+SNAP_BTRFS_EOF
+chmod +x "$SNAP_TMP/snapper" "$SNAP_TMP/timeshift" \
+  "$SNAP_TMP/btrfs" "$SNAP_TMP/btrfs-failing"
 printf 'root=UUID=fixture quiet\n' > "$SNAP_TMP/cmdline-installed"
 printf 'boot=live quiet\n' > "$SNAP_TMP/cmdline-live"
 printf 'proc /proc proc rw 0 0\n/dev/vda2 / ext4 rw,relatime 0 0\n' \
@@ -1867,6 +1893,11 @@ snap_defaults() {
   SNAP_MOUNTS="$SNAP_TMP/mounts-btrfs"
   SNAP_CMDLINE="$SNAP_TMP/cmdline-installed"
   SNAP_SNAPPER="$SNAP_TMP/snapper"; SNAP_TIMESHIFT="$SNAP_TMP/timeshift"
+  # btrfs absent by default: the harness does not isolate PATH,
+  # so an unset seam would PATH-lookup a real btrfs on the test
+  # machine and make the plain-dir fixtures machine-dependent.
+  # Subvolume fixtures opt in with the fake binaries above.
+  SNAP_BTRFS=""
 }
 snap_prefix() {
   SNAP_PREFIX="$SNAP_TMP/$1"; mkdir -p "$SNAP_PREFIX"; snap_defaults
@@ -1875,7 +1906,7 @@ snap_env() {
   env CRABBY_ROOT_PREFIX="$SNAP_PREFIX" CRABBY_ROOT_FSTYPE="$SNAP_FSTYPE" \
     CRABBY_UID="$SNAP_UID" CRABBY_MOUNTS_FILE="$SNAP_MOUNTS" \
     CRABBY_CMDLINE_FILE="$SNAP_CMDLINE" CRABBY_SNAPPER_BIN="$SNAP_SNAPPER" \
-    CRABBY_TIMESHIFT_BIN="$SNAP_TIMESHIFT" "$@"
+    CRABBY_TIMESHIFT_BIN="$SNAP_TIMESHIFT" CRABBY_BTRFS_BIN="$SNAP_BTRFS" "$@"
 }
 snap_run() {
   set +e
@@ -1897,6 +1928,41 @@ snap_unwritten() {
     err "crabby-snapshot-setup $1 wrote config/.snapshots"
   fi
 }
+# Exact-substring variants for the contract output lines, where
+# a regex match would let wording drift pass unnoticed.
+snap_fixed() {
+  printf '%s\n' "$SNAP_OUT" | grep -qF "$1" \
+    || err "crabby-snapshot-setup $2: missing exact: $1"
+}
+snap_no_fixed() {
+  if printf '%s\n' "$SNAP_OUT" | grep -qF "$1"; then
+    err "crabby-snapshot-setup $2: unexpected exact: $1"
+  fi
+}
+snap_mode() {
+  [ "$(stat -c %a "$1" 2>/dev/null)" = "$2" ] \
+    || err "crabby-snapshot-setup $3: $1 mode is not 0$2"
+}
+snap_marker() {
+  [ -f "$SNAP_PREFIX/.snapshots.crabby-subvolume-marker" ] \
+    || err "crabby-snapshot-setup $1 created no subvolume (marker missing)"
+}
+snap_no_marker() {
+  [ ! -e "$SNAP_PREFIX/.snapshots.crabby-subvolume-marker" ] \
+    || err "crabby-snapshot-setup $1 created a subvolume (marker present)"
+}
+# Stage an already-configured snapper root, with or without an
+# empty plain .snapshots dir, for the conversion fixtures.
+snap_stage_config() {
+  mkdir -p "$SNAP_PREFIX/etc/snapper/configs"
+  printf 'SUBVOLUME="/"\nFSTYPE="btrfs"\n' \
+    > "$SNAP_PREFIX/etc/snapper/configs/root"
+}
+snap_stage_empty() {
+  snap_stage_config
+  mkdir -p "$SNAP_PREFIX/.snapshots"
+  chmod 0750 "$SNAP_PREFIX/.snapshots"
+}
 # ext4 root: status (and the no-arg default) not configured,
 # plan would-refuse, apply refused; nothing written by any.
 snap_prefix root-ext4
@@ -1917,9 +1983,11 @@ snap_run --apply
 snap_rc 3 "apply ext4"
 snap_line 'REFUSED' "apply ext4"
 snap_unwritten "apply ext4"
-# btrfs root: plan would-proceed writing nothing; apply stages
-# the snapper root config (0644) and /.snapshots (0750) and
-# states the subvolume conversion still owed.
+# btrfs root, btrfs binary absent (pinned empty above, never a
+# PATH lookup): plan would-proceed writing nothing; apply
+# stages the snapper root config (0644) and a plain
+# /.snapshots dir (0750) and states the subvolume conversion
+# still owed.
 SNAP_FSTYPE=btrfs; SNAP_MOUNTS="$SNAP_TMP/mounts-btrfs"
 snap_run --plan
 snap_rc 0 "plan btrfs"
@@ -1927,6 +1995,8 @@ snap_unwritten "plan btrfs"
 snap_run --apply
 snap_rc 0 "apply btrfs"
 snap_line 'subvolume' "apply btrfs"
+snap_line 'owed' "apply btrfs"
+snap_no_marker "apply btrfs without btrfs binary"
 SNAP_CONFIG="$SNAP_PREFIX/etc/snapper/configs/root"
 [ -f "$SNAP_CONFIG" ] \
   || err "crabby-snapshot-setup apply btrfs wrote no snapper root config"
@@ -1947,6 +2017,8 @@ fi
 snap_run --status
 snap_rc 0 "status after apply"
 snap_line 'snapper: configured (root)' "status after apply"
+snap_fixed 'snapper: .snapshots is a plain directory (subvolume conversion owed)' \
+  "status after apply"
 snap_line 'snapshot setup: ready (snapper)' "status after apply"
 # A second apply refuses on the existing config, bytes unchanged.
 if [ -f "$SNAP_CONFIG" ]; then
@@ -2015,7 +2087,7 @@ SNAP_OUT=$(timeout 10 env CRABBY_ROOT_PREFIX="$SNAP_PREFIX" CRABBY_UID=0 \
   CRABBY_MOUNTS_FILE="$SNAP_TMP/mounts-fifo" \
   CRABBY_CMDLINE_FILE="$SNAP_TMP/cmdline-installed" \
   CRABBY_SNAPPER_BIN="$SNAP_TMP/snapper" \
-  CRABBY_TIMESHIFT_BIN="$SNAP_TMP/timeshift" \
+  CRABBY_TIMESHIFT_BIN="$SNAP_TMP/timeshift" CRABBY_BTRFS_BIN= \
   sh "$SNAP_TOOL" --status 2>&1)
 SNAP_RC=$?
 set -e
@@ -2035,9 +2107,11 @@ done
 # recovery/smoke boots, and runs --boot-apply, which skips
 # (rc0, unwritten) where staging does not apply instead of
 # failing every ext4/live boot, stages once on an installed
-# btrfs root, is idempotent, and repairs an interrupted
-# staging (config present, .snapshots missing) without
-# touching the existing config bytes.
+# btrfs root (creating .snapshots as a subvolume when the
+# btrfs binary is present), is idempotent, and repairs an
+# interrupted staging (config present, .snapshots missing,
+# recreated as a subvolume) without touching the existing
+# config bytes.
 SNAP_UNIT="$CFG/includes.chroot/etc/systemd/system/crabby-snapshot-setup.service"
 grep -qx 'ExecStart=/usr/local/bin/crabby-snapshot-setup --boot-apply' \
   "$SNAP_UNIT" || err "snapshot-setup unit does not run --boot-apply"
@@ -2070,6 +2144,7 @@ snap_rc 0 "boot-apply recovery skip"
 snap_line 'boot: skipped (recovery/smoke boot)' "boot-apply recovery skip"
 snap_unwritten "boot-apply recovery skip"
 snap_prefix root-boot-btrfs
+SNAP_BTRFS="$SNAP_TMP/btrfs"
 snap_run --boot-apply
 snap_rc 0 "boot-apply btrfs stages"
 snap_line 'boot: staging' "boot-apply btrfs stages"
@@ -2077,6 +2152,8 @@ snap_line 'boot: staging' "boot-apply btrfs stages"
   || err "boot-apply btrfs wrote no snapper root config"
 [ -d "$SNAP_PREFIX/.snapshots" ] \
   || err "boot-apply btrfs created no .snapshots dir"
+snap_marker "boot-apply btrfs stages"
+snap_mode "$SNAP_PREFIX/.snapshots" 750 "boot-apply btrfs stages"
 cp "$SNAP_PREFIX/etc/snapper/configs/root" "$SNAP_TMP/boot-config-before"
 snap_run --boot-apply
 snap_rc 0 "boot-apply second boot idempotent"
@@ -2085,11 +2162,14 @@ cmp -s "$SNAP_PREFIX/etc/snapper/configs/root" \
   "$SNAP_TMP/boot-config-before" \
   || err "boot-apply second boot changed the existing config"
 rmdir "$SNAP_PREFIX/.snapshots"
+rm -f "$SNAP_PREFIX/.snapshots.crabby-subvolume-marker"
 snap_run --boot-apply
 snap_rc 0 "boot-apply repairs interrupted staging"
 snap_line 'boot: repaired interrupted staging' "boot-apply repair"
 [ -d "$SNAP_PREFIX/.snapshots" ] \
   || err "boot-apply repair created no .snapshots dir"
+snap_marker "boot-apply repair"
+snap_mode "$SNAP_PREFIX/.snapshots" 750 "boot-apply repair"
 cmp -s "$SNAP_PREFIX/etc/snapper/configs/root" \
   "$SNAP_TMP/boot-config-before" \
   || err "boot-apply repair changed the existing config"
@@ -2106,8 +2186,242 @@ SNAP_UID=1000
 snap_run --boot-apply
 snap_rc 1 "boot-apply non-root fails"
 snap_unwritten "boot-apply non-root"
+# Subvolume creation/conversion (--convert-subvolume, plus the
+# apply/boot-apply/status integration): fake btrfs only, so
+# this proves the call shapes and refusal semantics, never a
+# real subvolume. A non-empty plain .snapshots is never moved
+# or emptied; converting snapshot data stays manual.
+# --apply with btrfs present creates .snapshots as a subvolume
+# directly (plan first: state-aware, writes nothing).
+snap_prefix root-subvol-apply
+SNAP_BTRFS="$SNAP_TMP/btrfs"
+snap_run --plan
+snap_rc 0 "plan subvolume creation"
+snap_line 'subvolume' "plan subvolume creation"
+snap_unwritten "plan subvolume creation"
+snap_no_marker "plan subvolume creation"
+snap_run --apply
+snap_rc 0 "apply creates subvolume"
+snap_fixed "snapshot setup: created .snapshots as a btrfs subvolume: $SNAP_PREFIX/.snapshots (0750)" \
+  "apply creates subvolume"
+snap_marker "apply creates subvolume"
+snap_mode "$SNAP_PREFIX/.snapshots" 750 "apply creates subvolume"
+[ -f "$SNAP_PREFIX/etc/snapper/configs/root" ] \
+  || err "apply creates subvolume wrote no snapper root config"
+snap_run --status
+snap_rc 0 "status subvolume after apply"
+snap_fixed 'snapper: .snapshots is a btrfs subvolume' \
+  "status subvolume after apply"
+# --apply with a failing btrfs create falls back to a plain
+# dir plus the owed note; apply still succeeds.
+snap_prefix root-subvol-apply-failing
+SNAP_BTRFS="$SNAP_TMP/btrfs-failing"
+snap_run --apply
+snap_rc 0 "apply failing btrfs falls back"
+snap_line 'owed' "apply failing btrfs falls back"
+snap_no_fixed 'created .snapshots as a btrfs subvolume' \
+  "apply failing btrfs falls back"
+[ -d "$SNAP_PREFIX/.snapshots" ] \
+  || err "apply failing btrfs created no plain .snapshots dir"
+snap_mode "$SNAP_PREFIX/.snapshots" 750 "apply failing btrfs falls back"
+snap_no_marker "apply failing btrfs falls back"
+[ -f "$SNAP_PREFIX/etc/snapper/configs/root" ] \
+  || err "apply failing btrfs wrote no snapper root config"
+# --convert-subvolume converts a staged empty plain dir
+# (0755 here, so the 0750 chmod is proven, not inherited);
+# converting again reports already-a-subvolume at rc0.
+snap_prefix root-subvol-convert
+SNAP_BTRFS="$SNAP_TMP/btrfs"
+snap_stage_empty
+chmod 0755 "$SNAP_PREFIX/.snapshots"
+snap_run --convert-subvolume
+snap_rc 0 "convert empty plain dir"
+snap_fixed "snapshot setup: converted .snapshots to a btrfs subvolume: $SNAP_PREFIX/.snapshots (0750)" \
+  "convert empty plain dir"
+snap_marker "convert empty plain dir"
+snap_mode "$SNAP_PREFIX/.snapshots" 750 "convert empty plain dir"
+snap_run --convert-subvolume
+snap_rc 0 "convert already subvolume"
+snap_fixed "snapshot setup: .snapshots is already a btrfs subvolume: $SNAP_PREFIX/.snapshots" \
+  "convert already subvolume"
+snap_marker "convert already subvolume"
+snap_mode "$SNAP_PREFIX/.snapshots" 750 "convert already subvolume"
+# Non-empty plain dir: refused rc3, contents intact, snapshot
+# data never moved.
+snap_prefix root-subvol-nonempty
+SNAP_BTRFS="$SNAP_TMP/btrfs"
+snap_stage_empty
+printf 'keep\n' > "$SNAP_PREFIX/.snapshots/keep.txt"
+snap_run --convert-subvolume
+snap_rc 3 "convert non-empty plain dir"
+snap_line 'REFUSED' "convert non-empty plain dir"
+grep -qx 'keep' "$SNAP_PREFIX/.snapshots/keep.txt" \
+  || err "convert non-empty plain dir lost its contents"
+snap_no_marker "convert non-empty plain dir"
+# btrfs absent (pinned empty): refused rc3, dir intact.
+snap_prefix root-subvol-absent
+snap_stage_empty
+snap_run --convert-subvolume
+snap_rc 3 "convert btrfs absent"
+snap_line 'REFUSED' "convert btrfs absent"
+[ -d "$SNAP_PREFIX/.snapshots" ] \
+  && [ -z "$(ls -A "$SNAP_PREFIX/.snapshots")" ] \
+  || err "convert btrfs absent disturbed the plain dir"
+snap_mode "$SNAP_PREFIX/.snapshots" 750 "convert btrfs absent"
+snap_no_marker "convert btrfs absent"
+# No snapper config: refused rc3, nothing written.
+snap_prefix root-subvol-noconfig
+SNAP_BTRFS="$SNAP_TMP/btrfs"
+mkdir -p "$SNAP_PREFIX/.snapshots"
+chmod 0750 "$SNAP_PREFIX/.snapshots"
+snap_run --convert-subvolume
+snap_rc 3 "convert without config"
+snap_line 'REFUSED' "convert without config"
+[ -d "$SNAP_PREFIX/.snapshots" ] \
+  && [ -z "$(ls -A "$SNAP_PREFIX/.snapshots")" ] \
+  || err "convert without config disturbed the plain dir"
+[ ! -e "$SNAP_PREFIX/etc/snapper/configs/root" ] \
+  || err "convert without config wrote a snapper config"
+snap_no_marker "convert without config"
+# Symlinked .snapshots: refused rc3, victim intact.
+snap_prefix root-subvol-symlink
+SNAP_BTRFS="$SNAP_TMP/btrfs"
+snap_stage_config
+mkdir -p "$SNAP_TMP/victim-subvol"
+printf 'keep\n' > "$SNAP_TMP/victim-subvol/keep.txt"
+ln -s "$SNAP_TMP/victim-subvol" "$SNAP_PREFIX/.snapshots"
+snap_run --convert-subvolume
+snap_rc 3 "convert symlinked .snapshots"
+snap_line 'REFUSED' "convert symlinked .snapshots"
+[ -L "$SNAP_PREFIX/.snapshots" ] \
+  || err "convert symlinked .snapshots replaced the symlink"
+grep -qx 'keep' "$SNAP_TMP/victim-subvol/keep.txt" \
+  || err "convert symlinked .snapshots disturbed the victim"
+snap_no_marker "convert symlinked .snapshots"
+# Missing .snapshots and a regular file in its place refuse
+# rc3 unwritten; non-root refuses rc1.
+snap_prefix root-subvol-missing
+SNAP_BTRFS="$SNAP_TMP/btrfs"
+snap_stage_config
+snap_run --convert-subvolume
+snap_rc 3 "convert missing .snapshots"
+snap_line 'REFUSED' "convert missing .snapshots"
+[ ! -e "$SNAP_PREFIX/.snapshots" ] \
+  || err "convert missing .snapshots created it anyway"
+snap_no_marker "convert missing .snapshots"
+snap_prefix root-subvol-file
+SNAP_BTRFS="$SNAP_TMP/btrfs"
+snap_stage_config
+printf 'keep\n' > "$SNAP_PREFIX/.snapshots"
+snap_run --convert-subvolume
+snap_rc 3 "convert .snapshots regular file"
+snap_line 'REFUSED' "convert .snapshots regular file"
+grep -qx 'keep' "$SNAP_PREFIX/.snapshots" \
+  || err "convert .snapshots regular file disturbed the file"
+snap_no_marker "convert .snapshots regular file"
+snap_prefix root-subvol-nonroot
+SNAP_BTRFS="$SNAP_TMP/btrfs"
+snap_stage_empty
+SNAP_UID=1000
+snap_run --convert-subvolume
+snap_rc 1 "convert non-root"
+snap_line 'REFUSED' "convert non-root"
+[ -d "$SNAP_PREFIX/.snapshots" ] \
+  && [ -z "$(ls -A "$SNAP_PREFIX/.snapshots")" ] \
+  || err "convert non-root disturbed the plain dir"
+snap_no_marker "convert non-root"
+# Create failure after the rmdir restores a plain 0750 dir
+# (0755 staged, so the restore mode is proven) and exits 1.
+snap_prefix root-subvol-create-fails
+SNAP_BTRFS="$SNAP_TMP/btrfs-failing"
+snap_stage_empty
+chmod 0755 "$SNAP_PREFIX/.snapshots"
+snap_run --convert-subvolume
+snap_rc 1 "convert create failure restores plain dir"
+[ -d "$SNAP_PREFIX/.snapshots" ] \
+  && [ -z "$(ls -A "$SNAP_PREFIX/.snapshots")" ] \
+  || err "convert create failure did not restore an empty plain dir"
+snap_mode "$SNAP_PREFIX/.snapshots" 750 \
+  "convert create failure restores plain dir"
+snap_no_marker "convert create failure restores plain dir"
+# --boot-apply converts a staged empty plain dir on an
+# already-ready system; the next boot is plain already-ready.
+snap_prefix root-subvol-boot
+SNAP_BTRFS="$SNAP_TMP/btrfs"
+snap_stage_empty
+snap_run --boot-apply
+snap_rc 0 "boot-apply converts empty plain dir"
+snap_fixed 'snapshot setup: boot: converted .snapshots to a btrfs subvolume' \
+  "boot-apply converts empty plain dir"
+snap_marker "boot-apply converts empty plain dir"
+snap_mode "$SNAP_PREFIX/.snapshots" 750 \
+  "boot-apply converts empty plain dir"
+snap_run --boot-apply
+snap_rc 0 "boot-apply after conversion idempotent"
+snap_line 'boot: already ready (snapper)' \
+  "boot-apply after conversion"
+# --boot-apply never fails the boot over conversion: a
+# non-empty plain dir and an absent btrfs binary both log the
+# conversion still owed at rc0, contents/dir intact.
+snap_prefix root-subvol-boot-nonempty
+SNAP_BTRFS="$SNAP_TMP/btrfs"
+snap_stage_empty
+printf 'keep\n' > "$SNAP_PREFIX/.snapshots/keep.txt"
+snap_run --boot-apply
+snap_rc 0 "boot-apply non-empty logs owed"
+snap_line 'owed' "boot-apply non-empty logs owed"
+grep -qx 'keep' "$SNAP_PREFIX/.snapshots/keep.txt" \
+  || err "boot-apply non-empty lost its contents"
+snap_no_marker "boot-apply non-empty logs owed"
+snap_prefix root-subvol-boot-absent
+snap_stage_empty
+snap_run --boot-apply
+snap_rc 0 "boot-apply btrfs absent logs owed"
+snap_line 'owed' "boot-apply btrfs absent logs owed"
+[ -d "$SNAP_PREFIX/.snapshots" ] \
+  && [ -z "$(ls -A "$SNAP_PREFIX/.snapshots")" ] \
+  || err "boot-apply btrfs absent disturbed the plain dir"
+snap_no_marker "boot-apply btrfs absent logs owed"
+# --status names the .snapshots state (subvolume / empty
+# plain / non-empty plain) without changing ready semantics.
+snap_prefix root-subvol-status
+SNAP_BTRFS="$SNAP_TMP/btrfs"
+snap_stage_empty
+: > "$SNAP_PREFIX/.snapshots.crabby-subvolume-marker"
+snap_run --status
+snap_rc 0 "status subvolume"
+snap_fixed 'snapper: .snapshots is a btrfs subvolume' "status subvolume"
+snap_line 'snapshot setup: ready (snapper)' "status subvolume"
+snap_prefix root-plain-status
+SNAP_BTRFS="$SNAP_TMP/btrfs"
+snap_stage_empty
+snap_run --status
+snap_rc 0 "status plain directory"
+snap_fixed 'snapper: .snapshots is a plain directory (subvolume conversion owed)' \
+  "status plain directory"
+snap_line 'snapshot setup: ready (snapper)' "status plain directory"
+snap_prefix root-nonempty-status
+SNAP_BTRFS="$SNAP_TMP/btrfs"
+snap_stage_empty
+printf 'keep\n' > "$SNAP_PREFIX/.snapshots/keep.txt"
+snap_run --status
+snap_rc 0 "status non-empty plain directory"
+snap_fixed 'snapper: .snapshots is a non-empty plain directory (subvolume conversion owed; manual conversion required)' \
+  "status non-empty plain directory"
+snap_line 'snapshot setup: ready (snapper)' \
+  "status non-empty plain directory"
+# Strict args: --convert-subvolume takes no extra argument.
+for bad_args in "--convert-subvolume extra" \
+    "--convert-subvolume --status"; do
+  set +e
+  # shellcheck disable=SC2086
+  snap_env sh "$SNAP_TOOL" $bad_args >/dev/null 2>&1
+  SNAP_RC=$?
+  set -e
+  snap_rc 2 "args [$bad_args]"
+done
 rm -rf "$SNAP_TMP"
-echo "snapshot setup: status/plan/apply staging gated (ext4/live/non-root/absent/existing-config/symlink refused unwritten, btrfs config+.snapshots staged, timeshift ready, fifo/strict-args safe); boot unit wired (--boot-apply skips rc0 ext4/live/recovery, stages once, idempotent, repairs interrupted staging)"
+echo "snapshot setup: status/plan/apply staging gated (ext4/live/non-root/absent/existing-config/symlink refused unwritten, btrfs config+.snapshots staged, timeshift ready, fifo/strict-args safe); boot unit wired (--boot-apply skips rc0 ext4/live/recovery, stages once, idempotent, repairs interrupted staging); subvolume creation/conversion fixture-tested with fake btrfs (apply creates or falls back owed, --convert-subvolume converts/refuses non-empty/absent/no-config/symlink/missing/file/non-root, create failure restores plain 0750, boot-apply converts or logs owed rc0, status names subvolume/plain/non-empty)"
 
 # --- recovery boot status (read-only probe, plan + refusals) ---
 REC_STATUS="$CFG/includes.chroot/usr/local/bin/crabby-recovery-status"

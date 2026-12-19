@@ -1064,7 +1064,24 @@ app, the testing still owed before the app can be called done.
       log a skip at rc0, idempotent already-ready, interrupted
       staging repaired config-untouched; fixture-tested in
       validate-distro.sh. Timeshift still needs the user's
-      backup-device choice; subvolume conversion + real
+      backup-device choice; subvolume conversion landed
+      below, real snapshot/rollback proof stays owed below
+- [x] `/.snapshots` btrfs subvolume creation/conversion
+      (2026-12-18, glint): --apply creates .snapshots as a
+      subvolume (0750) when the btrfs binary is present and
+      falls back to a plain dir + owed note (still rc0) on
+      create failure or absent btrfs; --convert-subvolume
+      converts an empty plain dir, reports an existing
+      subvolume at rc0, and refuses non-empty (snapshot data
+      never moved; manual conversion), absent btrfs, no
+      snapper config, symlink, missing/non-directory and
+      non-root, with create failure restoring a plain 0750
+      dir; --boot-apply converts a staged empty plain dir,
+      logs conversion still owed at rc0 for non-empty/absent
+      btrfs, and its repair path creates a subvolume;
+      --status names subvolume/plain/non-empty-plain.
+      Fixture evidence only (fake btrfs in
+      validate-distro.sh); first real snapper run + real
       snapshot/rollback proof stay owed below
 - [x] Helper security review (2026-12-18, glint): validation
       core, sandbox executor, GUI client and wizard bridge
@@ -1170,14 +1187,18 @@ app, the testing still owed before the app can be called done.
 - [ ] Update channel design + proof (gate 6): Debian +
       Crabby repo; signing/spending need Roshan
 - [ ] Real snapper snapshot + rollback proof on an installed
-      btrfs root: `crabby-snapshot-setup` staging
-      (status/plan/apply, live/non-btrfs/absent-snapper/
-      existing-config/symlink refusals, config + `/.snapshots`
-      creation) is fixture-tested in `validate-distro.sh`
-      only; convert `/.snapshots` to a real btrfs subvolume,
-      take a snapshot, roll back, and boot the rolled-back
-      system before claiming update rollback works
-      (timeshift backup-device-choice flow likewise unproven)
+      btrfs root: `crabby-snapshot-setup` staging and
+      `/.snapshots` subvolume creation/conversion
+      (status/plan/apply/boot-apply/convert-subvolume,
+      live/non-btrfs/absent-snapper/existing-config/symlink
+      refusals, non-empty plain dir left to manual
+      conversion) are fixture-tested with a fake `btrfs` in
+      `validate-distro.sh` only; on a real installed system,
+      run snapper for the first time against the converted
+      subvolume, take a snapshot, roll back, and boot the
+      rolled-back system before claiming update rollback
+      works (timeshift backup-device-choice flow likewise
+      unproven)
 - [x] Screen-reader/keyboard model over installer wizard
       steps with probed (non-demo) data states (2026-12-18,
       glint): `a11y.rs` per-step roles/labels/focus order/

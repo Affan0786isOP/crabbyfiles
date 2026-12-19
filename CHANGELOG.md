@@ -24,6 +24,34 @@ version (currently 0.2.0, pre-release; packaging prep on
   input dir is a drop-in opt-in). Fixture evidence only;
   live-session proof against real `/dev/input` activity
   still owed.
+### Snapshot subvolume conversion (2026-12-18)
+- **`/.snapshots` is created/converted as a btrfs
+  subvolume**: `crabby-snapshot-setup --apply` now creates
+  `/.snapshots` directly as a btrfs subvolume (0750) when the
+  `btrfs` binary is present, falling back to a plain
+  directory plus a conversion-owed note (apply still
+  succeeds) when creation fails or `btrfs` is absent. New
+  `--convert-subvolume` mode converts an empty plain
+  `/.snapshots` directory (an existing subvolume is reported
+  as such, exit 0) and refuses, writing nothing, a non-empty
+  plain directory (snapshot data is never moved; that
+  conversion stays manual), a symlink, a missing or
+  non-directory `/.snapshots`, no snapper config, absent
+  `btrfs`, a live/non-btrfs root, or a non-root caller; a
+  create failure after removing the empty directory restores
+  a plain 0750 directory. `--boot-apply` converts a staged
+  empty plain directory on an already-ready system and logs
+  the conversion still owed at exit 0 for a non-empty
+  directory or absent `btrfs`, never failing the boot; its
+  repair path creates a subvolume when `btrfs` is present.
+  `--status` names the state (subvolume, plain directory
+  with conversion owed, or non-empty plain directory needing
+  manual conversion) with ready/exit semantics unchanged,
+  and `--plan` is state-aware about subvolume
+  creation/conversion owed. Fixture evidence only (fake
+  `btrfs` in `validate-distro.sh`); a first real snapper run
+  and real snapshot/rollback proof on an installed system
+  remain owed.
 ### Installer recovery surface (2026-12-18)
 - **Interrupted installs are surfaced in the wizard**: new
   `recovery_surface` module probes an install journal

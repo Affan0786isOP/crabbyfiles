@@ -5,10 +5,13 @@
 # /etc/timeshift/timeshift.json, but nothing ever wrote either.
 # This tool closes that gap for snapper: on an installed system
 # whose root filesystem is btrfs it stages the standard snapper
-# "root" config and the /.snapshots directory, guarded so it
-# never overwrites an existing config and never follows a
-# symlinked path component. Timeshift is reported, never
-# auto-configured: it needs a backup-device choice only the
+# "root" config and /.snapshots (as a btrfs subvolume when the
+# btrfs binary is present, else a plain directory that
+# --convert-subvolume can convert later while it is still
+# empty), guarded so it never overwrites an existing config
+# and never follows a symlinked path component. Timeshift is
+# reported, never auto-configured: it needs a backup-device
+# choice only the
 # user can make, so no timeshift.json is ever written here.
 #
 #   crabby-snapshot-setup [--status]  read-only probe (default)
@@ -23,33 +26,51 @@
 #                                     installed btrfs system, skip
 #                                     (exit 0, reason logged) when
 #                                     not applicable, so the unit
-#                                     never fails a normal boot
+#                                     never fails a normal boot;
+#                                     also converts an empty plain
+#                                     /.snapshots left by earlier
+#                                     staging, never failing the
+#                                     boot for that conversion
+#   crabby-snapshot-setup --convert-subvolume
+#                                     convert an existing empty
+#                                     plain /.snapshots directory
+#                                     to a btrfs subvolume (root,
+#                                     installed system, snapper
+#                                     config already staged); a
+#                                     non-empty plain directory is
+#                                     refused, never moved
 #
 # Exit codes: 0 ready / plan would proceed / applied /
 # boot-apply staged, repaired, already ready, or skipped as
-# not applicable; 1 must run as root (--apply/--boot-apply)
-# or a write failed; 2 usage; 3 not
+# not applicable / converted or already a subvolume; 1 must
+# run as root (--apply/--boot-apply/--convert-subvolume) or a
+# write failed; 2 usage; 3 not
 # configured (--status is a probe: 0 only when a snapshot tool
-# is ready, 3 when none is), plan would refuse, or --apply
-# refused (live session, non-btrfs root, snapper missing,
-# existing config, symlinked/non-directory path component).
-# A refusal writes nothing.
+# is ready, 3 when none is), plan would refuse, or --apply /
+# --convert-subvolume refused (live session, non-btrfs root,
+# snapper or btrfs binary missing, no staged config, existing
+# config, symlinked/non-directory path component, non-empty
+# plain /.snapshots). A refusal writes nothing.
 #
-# Honest limits: this is config staging only. No snapshot is
-# taken, snapper itself is never run, and /.snapshots is
-# created as a plain directory; converting it to a btrfs
-# subvolume (the `snapper create-config` equivalent) and a
-# first real snapper run are still owed before any snapshot
-# or rollback can be claimed. Timeshift stays unconfigured
-# until the user picks a backup device.
+# Honest limits: this is config staging plus /.snapshots
+# subvolume creation/conversion only. No snapshot is taken
+# and snapper itself is never run; a first real snapper run
+# and snapshot/rollback proof are still owed before any
+# snapshot or rollback can be claimed. When the btrfs binary
+# is absent /.snapshots stays a plain directory and conversion
+# is still owed, and a non-empty plain /.snapshots is never
+# auto-converted (its data is never moved; convert manually).
+# Timeshift stays unconfigured until the user picks a backup
+# device.
 #
 # Fixture seams (validator only): CRABBY_ROOT_PREFIX roots
 # every target path under a fixture tree; CRABBY_ROOT_FSTYPE
 # overrides root-fstype detection; CRABBY_UID overrides id -u;
 # CRABBY_MOUNTS_FILE / CRABBY_CMDLINE_FILE override
 # /proc/mounts and /proc/cmdline; CRABBY_SNAPPER_BIN /
-# CRABBY_TIMESHIFT_BIN, when set, make presence mean an
-# executable file at that path instead of a PATH lookup.
+# CRABBY_TIMESHIFT_BIN / CRABBY_BTRFS_BIN, when set, make
+# presence mean an executable file at that path instead of a
+# PATH lookup (and, for btrfs, that path is what gets run).
 set -u
 
 PREFIX="${CRABBY_ROOT_PREFIX:-}"
@@ -73,7 +94,7 @@ SNAPSHOTS_DIR="$PREFIX/.snapshots"
 TIMESHIFT_JSON="$ETC_DIR/timeshift/timeshift.json"
 
 usage() {
-  echo "usage: crabby-snapshot-setup [--status | --plan | --apply | --boot-apply]" >&2
+  echo "usage: crabby-snapshot-setup [--status | --plan | --apply | --boot-apply | --convert-subvolume]" >&2
   exit 2
 }
 
@@ -82,7 +103,7 @@ case "$#" in
   0) ;;
   1)
     case "$1" in
-      --status|--plan|--apply|--boot-apply) MODE="$1" ;;
+      --status|--plan|--apply|--boot-apply|--convert-subvolume) MODE="$1" ;;
       *) usage ;;
     esac
     ;;
@@ -131,6 +152,24 @@ timeshift_present() {
     tool_present "$CRABBY_TIMESHIFT_BIN" timeshift
   else
     tool_present "__unset__" timeshift
+  fi
+}
+btrfs_present() {
+  if [ "${CRABBY_BTRFS_BIN+x}" = "x" ]; then
+    tool_present "$CRABBY_BTRFS_BIN" btrfs
+  else
+    tool_present "__unset__" btrfs
+  fi
+}
+
+# The btrfs binary to run: the seam value when set, else the
+# PATH name. Only called when btrfs_present, so a set-but-empty
+# seam (absent) is never executed.
+btrfs_bin() {
+  if [ "${CRABBY_BTRFS_BIN+x}" = "x" ]; then
+    printf '%s' "$CRABBY_BTRFS_BIN"
+  else
+    printf 'btrfs'
   fi
 }
 
@@ -198,6 +237,41 @@ snapshots_ready() {
   [ -d "$SNAPSHOTS_DIR" ] && [ ! -L "$SNAPSHOTS_DIR" ]
 }
 
+# Classify /.snapshots: exactly one of missing, symlink,
+# not-directory, subvolume, plain (empty directory), or
+# plain-nonempty. A directory counts as a subvolume only when
+# the btrfs binary is present and `btrfs subvolume show`
+# succeeds on it; with btrfs absent a directory is reported
+# plain/plain-nonempty, never guessed to be a subvolume.
+snapshots_state() {
+  if [ -L "$SNAPSHOTS_DIR" ]; then
+    echo "symlink"
+    return
+  fi
+  if [ ! -e "$SNAPSHOTS_DIR" ]; then
+    echo "missing"
+    return
+  fi
+  if [ ! -d "$SNAPSHOTS_DIR" ]; then
+    echo "not-directory"
+    return
+  fi
+  if btrfs_present && \
+     "$(btrfs_bin)" subvolume show "$SNAPSHOTS_DIR" \
+       >/dev/null 2>&1; then
+    echo "subvolume"
+    return
+  fi
+  for entry in "$SNAPSHOTS_DIR"/* "$SNAPSHOTS_DIR"/.[!.]* \
+               "$SNAPSHOTS_DIR"/..?*; do
+    if [ -e "$entry" ] || [ -L "$entry" ]; then
+      echo "plain-nonempty"
+      return
+    fi
+  done
+  echo "plain"
+}
+
 print_status() {
   echo "snapshot setup: root fstype: $(root_fstype)"
   SNAPPER_READY=0
@@ -212,6 +286,17 @@ print_status() {
   else
     echo "snapper: not installed"
   fi
+  case "$(snapshots_state)" in
+    subvolume)
+      echo "snapper: .snapshots is a btrfs subvolume"
+      ;;
+    plain)
+      echo "snapper: .snapshots is a plain directory (subvolume conversion owed)"
+      ;;
+    plain-nonempty)
+      echo "snapper: .snapshots is a non-empty plain directory (subvolume conversion owed; manual conversion required)"
+      ;;
+  esac
   if [ -f "$TIMESHIFT_JSON" ]; then
     echo "timeshift: configured"
     TIMESHIFT_READY=1
@@ -312,6 +397,109 @@ check_apply() {
   return 0
 }
 
+# Evaluate every --convert-subvolume guard that does not
+# depend on the .snapshots state itself, without writing
+# anything. Sets REFUSAL_REASON / REFUSAL_RC (and
+# REFUSAL_SHORT, the short form boot-apply logs) and returns
+# 1 on refusal. Check order: root, live session, fstype,
+# staged snapper config, btrfs binary. Shared by
+# --convert-subvolume and boot-apply's opportunistic
+# conversion of an already-ready install.
+check_convert_guards() {
+  REFUSAL_REASON=""
+  REFUSAL_SHORT=""
+  REFUSAL_RC=3
+  if [ "$(uid_now)" != "0" ]; then
+    REFUSAL_REASON="must run as root"
+    REFUSAL_SHORT="must run as root"
+    REFUSAL_RC=1
+    return 1
+  fi
+  live_state
+  case "$?" in
+    0)
+      REFUSAL_REASON="live session: snapshot setup applies to an installed system, not the live ISO"
+      REFUSAL_SHORT="live session"
+      return 1
+      ;;
+    2)
+      REFUSAL_REASON="cannot read kernel command line ($CMDLINE_FILE); refusing to guess live vs installed"
+      REFUSAL_SHORT="cannot read kernel command line"
+      return 1
+      ;;
+  esac
+  FSTYPE=$(root_fstype)
+  if [ "$FSTYPE" != "btrfs" ]; then
+    REFUSAL_REASON="root fstype is $FSTYPE, not btrfs: snapper needs a btrfs root"
+    REFUSAL_SHORT="root fstype is $FSTYPE, not btrfs"
+    return 1
+  fi
+  if ! snapper_config_present; then
+    REFUSAL_REASON="no snapper config present: run --apply first (conversion needs a staged config)"
+    REFUSAL_SHORT="no snapper config present"
+    return 1
+  fi
+  if ! btrfs_present; then
+    REFUSAL_REASON="btrfs binary not installed: cannot convert .snapshots to a subvolume"
+    REFUSAL_SHORT="btrfs binary not installed"
+    return 1
+  fi
+  return 0
+}
+
+# --convert-subvolume: turn an existing empty plain
+# /.snapshots into a btrfs subvolume. A refusal writes
+# nothing; a non-empty plain directory is never moved.
+convert_subvolume() {
+  if ! check_convert_guards; then
+    echo "snapshot setup: REFUSED ($REFUSAL_REASON)" >&2
+    exit "$REFUSAL_RC"
+  fi
+  case "$(snapshots_state)" in
+    missing)
+      echo "snapshot setup: REFUSED (.snapshots missing: run --apply or --boot-apply to stage it first)" >&2
+      exit 3
+      ;;
+    symlink)
+      echo "snapshot setup: REFUSED (symlinked path component: $SNAPSHOTS_DIR)" >&2
+      exit 3
+      ;;
+    not-directory)
+      echo "snapshot setup: REFUSED (.snapshots exists and is not a directory: $SNAPSHOTS_DIR)" >&2
+      exit 3
+      ;;
+    plain-nonempty)
+      echo "snapshot setup: REFUSED (.snapshots is a non-empty plain directory: refusing to move existing snapshot data; convert manually (snapper create-config equivalent) or empty it first)" >&2
+      exit 3
+      ;;
+    subvolume)
+      echo "snapshot setup: .snapshots is already a btrfs subvolume: $SNAPSHOTS_DIR"
+      exit 0
+      ;;
+  esac
+  # plain (empty): the only convertible state.
+  convert_plain_snapshots
+  case "$?" in
+    0)
+      echo "snapshot setup: converted .snapshots to a btrfs subvolume: $SNAPSHOTS_DIR (0750)"
+      echo "snapshot setup: note: no snapshot was taken; first real snapper run and rollback proof are still owed"
+      exit 0
+      ;;
+    2)
+      echo "snapshot setup: failed to chmod .snapshots subvolume $SNAPSHOTS_DIR (0750)" >&2
+      exit 1
+      ;;
+    3)
+      echo "snapshot setup: failed to remove empty plain directory $SNAPSHOTS_DIR for subvolume conversion" >&2
+      exit 1
+      ;;
+    *)
+      echo "snapshot setup: failed to create btrfs subvolume $SNAPSHOTS_DIR (plain directory restored)" >&2
+      exit 1
+      ;;
+  esac
+}
+
 print_plan() {
   echo "snapshot setup: plan: root fstype is btrfs and snapper is installed"
   for component in "$ETC_DIR" "$SNAPPER_DIR" "$CONFIGS_DIR"; do
@@ -328,7 +516,24 @@ print_plan() {
     echo "snapshot setup: plan: would create directory $SNAPSHOTS_DIR (0750)"
   fi
   echo "snapshot setup: plan: would not configure timeshift (backup device choice required)"
-  echo "snapshot setup: plan: .snapshots would be a plain directory; converting it to a btrfs subvolume (snapper create-config equivalent) is still owed before the first real snapshot"
+  case "$(snapshots_state)" in
+    subvolume)
+      echo "snapshot setup: plan: .snapshots is already a btrfs subvolume"
+      ;;
+    plain)
+      echo "snapshot setup: plan: .snapshots exists as a plain directory; converting it to a btrfs subvolume is still owed (run --convert-subvolume after --apply)"
+      ;;
+    plain-nonempty)
+      echo "snapshot setup: plan: .snapshots exists as a non-empty plain directory; converting it to a btrfs subvolume is still owed and requires manual conversion (--convert-subvolume refuses a non-empty directory)"
+      ;;
+    *)
+      if btrfs_present; then
+        echo "snapshot setup: plan: would create .snapshots as a btrfs subvolume (0750)"
+      else
+        echo "snapshot setup: plan: .snapshots would be a plain directory; converting it to a btrfs subvolume (snapper create-config equivalent) is still owed before the first real snapshot"
+      fi
+      ;;
+  esac
   echo "snapshot setup: plan: nothing written; re-run with --apply to stage this config"
 }
 
@@ -343,6 +548,56 @@ ensure_dir() {
   mkdir "$1" 2>/dev/null || return 1
   chmod "$2" "$1" 2>/dev/null || return 1
   echo "snapshot setup: created directory $1 ($2)"
+  return 0
+}
+
+# Create /.snapshots fresh: as a btrfs subvolume when the
+# btrfs binary is present, else a plain directory (0750
+# either way). A failed subvolume create falls back to the
+# plain directory with a warning: staging must not fail
+# wholesale over the subvolume form, conversion stays owed.
+# An existing directory is left exactly as found. Sets
+# SNAPSHOTS_FORM to subvolume, plain, or existing. Returns
+# 1 when no directory could be created, 2 when a created
+# subvolume could not be chmodded.
+create_snapshots_dir() {
+  SNAPSHOTS_FORM=""
+  if [ -d "$SNAPSHOTS_DIR" ]; then
+    echo "snapshot setup: directory exists: $SNAPSHOTS_DIR"
+    SNAPSHOTS_FORM="existing"
+    return 0
+  fi
+  if btrfs_present; then
+    if "$(btrfs_bin)" subvolume create "$SNAPSHOTS_DIR" \
+         >/dev/null 2>&1; then
+      SNAPSHOTS_FORM="subvolume"
+      chmod 0750 "$SNAPSHOTS_DIR" 2>/dev/null || return 2
+      echo "snapshot setup: created .snapshots as a btrfs subvolume: $SNAPSHOTS_DIR (0750)"
+      return 0
+    fi
+    echo "snapshot setup: warning: btrfs subvolume create failed for $SNAPSHOTS_DIR; falling back to a plain directory (0750)"
+  fi
+  ensure_dir "$SNAPSHOTS_DIR" 0750 || return 1
+  SNAPSHOTS_FORM="plain"
+  return 0
+}
+
+# Convert an empty plain /.snapshots to a subvolume in
+# place: rmdir, then `btrfs subvolume create`, chmod 0750.
+# Callers have already proven the plain-empty state and the
+# btrfs binary's presence. Silent; returns 0 converted, 1
+# create failed (plain directory restored 0750), 2 chmod of
+# the new subvolume failed, 3 the empty plain directory
+# could not be removed (nothing changed).
+convert_plain_snapshots() {
+  rmdir "$SNAPSHOTS_DIR" 2>/dev/null || return 3
+  if ! "$(btrfs_bin)" subvolume create "$SNAPSHOTS_DIR" \
+         >/dev/null 2>&1; then
+    mkdir "$SNAPSHOTS_DIR" 2>/dev/null
+    chmod 0750 "$SNAPSHOTS_DIR" 2>/dev/null
+    return 1
+  fi
+  chmod 0750 "$SNAPSHOTS_DIR" 2>/dev/null || return 2
   return 0
 }
 
@@ -414,12 +669,24 @@ EOF
     exit 1
   }
   echo "snapshot setup: wrote snapper config $CONFIG_FILE (0644)"
-  ensure_dir "$SNAPSHOTS_DIR" 0750 || {
-    echo "snapshot setup: config written, but failed to create directory $SNAPSHOTS_DIR" >&2
-    exit 1
-  }
+  create_snapshots_dir
+  case "$?" in
+    0) ;;
+    2)
+      echo "snapshot setup: config written, but failed to chmod .snapshots subvolume $SNAPSHOTS_DIR (0750)" >&2
+      exit 1
+      ;;
+    *)
+      echo "snapshot setup: config written, but failed to create directory $SNAPSHOTS_DIR" >&2
+      exit 1
+      ;;
+  esac
   echo "snapshot setup: timeshift not configured (backup device choice required; never auto-written)"
-  echo "snapshot setup: note: .snapshots is a plain directory here; converting it to a btrfs subvolume (snapper create-config equivalent) is still owed before the first real snapshot, and no snapshot was taken"
+  if [ "$(snapshots_state)" = "subvolume" ]; then
+    echo "snapshot setup: note: .snapshots is a btrfs subvolume; no snapshot was taken, first real snapper run and rollback proof are still owed"
+  else
+    echo "snapshot setup: note: .snapshots is a plain directory here; converting it to a btrfs subvolume (snapper create-config equivalent) is still owed before the first real snapshot, and no snapshot was taken"
+  fi
   echo "snapshot setup: done (config staged only)"
   exit 0
 }
@@ -430,9 +697,12 @@ EOF
 # configured) is a logged skip at exit 0: the unit runs on every
 # boot of every install and must not mark ext4/live boots
 # failed. Only a real failure (non-root, a write that failed)
-# exits 1. Idempotent: once staged, later boots log already
-# ready and write nothing; an interrupted staging (config
-# written, /.snapshots missing) is completed, config untouched.
+# exits 1. Idempotent: once staged as a subvolume, later
+# boots log already ready and write nothing; an empty plain
+# /.snapshots is converted when the conversion guards pass
+# (never failing the boot), and an interrupted staging
+# (config written, /.snapshots missing) is completed, config
+# untouched.
 boot_apply() {
   BOOT_CMDLINE=$(bounded_read "$CMDLINE_FILE" 16384) || BOOT_CMDLINE=""
   BOOT_CMDLINE=$(printf '%s' "$BOOT_CMDLINE" | tr '\t\r\n' '   ')
@@ -443,7 +713,30 @@ boot_apply() {
       ;;
   esac
   if snapper_config_present && snapshots_ready; then
-    echo "snapshot setup: boot: already ready (snapper); nothing written"
+    # Opportunistically finish the subvolume form earlier
+    # staging may have left owed: convert an empty plain
+    # /.snapshots when every conversion guard passes. Never
+    # fail the boot for conversion; only non-root exits 1,
+    # consistent with the rest of boot-apply.
+    BOOT_STATE=$(snapshots_state)
+    if [ "$BOOT_STATE" = "subvolume" ]; then
+      echo "snapshot setup: boot: already ready (snapper); nothing written"
+      exit 0
+    fi
+    if ! check_convert_guards; then
+      echo "snapshot setup: boot: already ready (snapper); .snapshots subvolume conversion still owed ($REFUSAL_SHORT)"
+      [ "$REFUSAL_RC" = "1" ] && exit 1
+      exit 0
+    fi
+    if [ "$BOOT_STATE" = "plain-nonempty" ]; then
+      echo "snapshot setup: boot: already ready (snapper); .snapshots subvolume conversion still owed (non-empty plain directory; manual conversion required)"
+      exit 0
+    fi
+    if convert_plain_snapshots; then
+      echo "snapshot setup: boot: converted .snapshots to a btrfs subvolume"
+    else
+      echo "snapshot setup: boot: already ready (snapper); .snapshots subvolume conversion still owed (conversion failed)"
+    fi
     exit 0
   fi
   if [ -f "$TIMESHIFT_JSON" ]; then
@@ -453,11 +746,23 @@ boot_apply() {
   if snapper_config_present && ! snapshots_ready; then
     if check_apply repair; then
       umask 022
-      ensure_dir "$SNAPSHOTS_DIR" 0750 || {
-        echo "snapshot setup: boot: failed to create directory $SNAPSHOTS_DIR" >&2
-        exit 1
-      }
-      echo "snapshot setup: boot: repaired interrupted staging (.snapshots created, existing config untouched; subvolume conversion still owed)"
+      create_snapshots_dir
+      case "$?" in
+        0) ;;
+        2)
+          echo "snapshot setup: boot: failed to chmod .snapshots subvolume $SNAPSHOTS_DIR (0750)" >&2
+          exit 1
+          ;;
+        *)
+          echo "snapshot setup: boot: failed to create directory $SNAPSHOTS_DIR" >&2
+          exit 1
+          ;;
+      esac
+      if [ "$SNAPSHOTS_FORM" = "subvolume" ]; then
+        echo "snapshot setup: boot: repaired interrupted staging (.snapshots created as a btrfs subvolume, existing config untouched)"
+      else
+        echo "snapshot setup: boot: repaired interrupted staging (.snapshots created, existing config untouched; subvolume conversion still owed)"
+      fi
       exit 0
     fi
     echo "snapshot setup: boot: skipped ($REFUSAL_REASON)"
@@ -496,5 +801,8 @@ case "$MODE" in
     ;;
   --boot-apply)
     boot_apply
+    ;;
+  --convert-subvolume)
+    convert_subvolume
     ;;
 esac
