@@ -112,6 +112,16 @@ impl Prefs {
 
     fn load_from(path: &std::path::Path) -> Prefs {
         use std::io::Read;
+        // Parity with save: a relative path or a symlinked
+        // parent component is never read through either.
+        if !path.is_absolute() {
+            return Prefs::default();
+        }
+        if let Some(parent) = path.parent() {
+            if check_parent_components(parent).is_err() {
+                return Prefs::default();
+            }
+        }
         // Bounded load: an oversized or non-UTF8 prefs file is
         // ignored (defaults), never read whole into memory. A
         // symlinked prefs file is not read through (save
@@ -194,7 +204,14 @@ impl Prefs {
                 .map_err(|e| e.to_string())?;
             file.sync_all().map_err(|e| e.to_string())?;
             drop(file);
-            std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+            std::fs::rename(&tmp, path).map_err(|e| e.to_string())?;
+            // Fsync the parent so the rename itself is durable.
+            #[cfg(unix)]
+            {
+                let dir = std::fs::File::open(parent).map_err(|e| e.to_string())?;
+                dir.sync_all().map_err(|e| e.to_string())?;
+            }
+            Ok(())
         })();
         if result.is_err() {
             let _ = std::fs::remove_file(&tmp);
@@ -350,6 +367,18 @@ mod tests {
         assert_eq!(Prefs::load_from(&fifo), Prefs::default());
         // A plain prefs file still loads.
         assert_eq!(Prefs::load_from(&target).theme, ThemeChoice::Dark);
+        // Symlinked parent: load parity with save (defaults).
+        let linkdir = base.join("linkdir");
+        std::os::unix::fs::symlink(&base, &linkdir).unwrap();
+        assert_eq!(
+            Prefs::load_from(&linkdir.join("target.txt")),
+            Prefs::default()
+        );
+        // Relative path loads as defaults.
+        assert_eq!(
+            Prefs::load_from(std::path::Path::new("rel/prefs.txt")),
+            Prefs::default()
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -1,7 +1,8 @@
 //! Quick-settings persistence: toggles, sliders, mute and power
-//! profile in a strict line-oriented store with atomic save
-//! (write temp, then rename), following the suite pattern used by
-//! crabby-launcher.
+//! profile in a strict line-oriented store with guarded atomic save
+//! (bounded no-follow load; unpredictable create-new 0600 temp,
+//! fsync, rename, directory fsync; symlinked parents refused),
+//! following the login/lock + notifications/widgets patterns.
 //!
 //! Format (one record per line, `#` comments allowed):
 //! ```text
@@ -13,6 +14,7 @@
 //! saved-radios on off
 //! schedule night-light 19:00 07:00
 //! schedule dnd off
+//! tray-pin <escaped service> <escaped object-path>
 //! ```
 //! Unknown/malformed lines become repair notes on load (forward
 //! compatibility without silent data loss); only a missing or
@@ -24,12 +26,67 @@
 //! airplane invariant (airplane on => radios off) is repaired
 //! rather than trusting a hand-edited or torn file.
 
-use std::path::Path;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 
 use crate::model::{DaySchedule, PowerProfile, QuickState, Slider, Toggle};
 
+/// Cap on persisted tray pins (service + object path pairs).
+pub const MAX_TRAY_PINS: usize = 128;
+const MAX_TRAY_ID_CHARS: usize = 256;
+
+fn esc_tray_id(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        match c {
+            '%' => out.push_str("%25"),
+            ' ' => out.push_str("%20"),
+            '\t' => out.push_str("%09"),
+            '\n' => out.push_str("%0A"),
+            '\r' => out.push_str("%0D"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn unesc_tray_id(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = s.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn clean_tray_pin(service: &str, path: &str) -> Option<(String, String)> {
+    let ok = |v: &str| {
+        !v.is_empty()
+            && v.chars().count() <= MAX_TRAY_ID_CHARS
+            && !v.chars().any(|c| c.is_control())
+    };
+    (ok(service) && ok(path) && path.starts_with('/'))
+        .then(|| (service.to_string(), path.to_string()))
+}
+
 /// Serialize the persistable part of `state`.
 pub fn serialize(state: &QuickState) -> String {
+    serialize_with_tray_pins(state, &[])
+}
+
+/// Serialize state plus tray pins. Invalid/duplicate pins are
+/// dropped and the list is capped, so a hostile in-memory pin
+/// (newline/control in the service) can never inject extra
+/// store records.
+pub fn serialize_with_tray_pins(state: &QuickState, pins: &[(String, String)]) -> String {
     let mut out = String::from("crabby-quicksettings 1\n");
     for t in Toggle::ALL {
         out.push_str(&format!(
@@ -66,6 +123,22 @@ pub fn serialize(state: &QuickState) -> String {
             if bluetooth { "on" } else { "off" }
         ));
     }
+    let mut written: Vec<(String, String)> = Vec::new();
+    for (service, path) in pins {
+        if written.len() >= MAX_TRAY_PINS {
+            break;
+        }
+        if let Some(pin) = clean_tray_pin(service, path) {
+            if !written.contains(&pin) {
+                out.push_str(&format!(
+                    "tray-pin {} {}\n",
+                    esc_tray_id(&pin.0),
+                    esc_tray_id(&pin.1)
+                ));
+                written.push(pin);
+            }
+        }
+    }
     out
 }
 
@@ -95,6 +168,14 @@ pub const MAX_LINE_CHARS: usize = 512;
 /// file is an error. Version 0 (pre-schedule format, same record
 /// shapes) migrates forward with a note; saving always writes v1.
 pub fn deserialize(text: &str) -> Result<(QuickState, Vec<String>), String> {
+    let (state, repairs, _pins) = deserialize_with_tray_pins(text)?;
+    Ok((state, repairs))
+}
+
+/// Like [`deserialize`], also returning persisted tray pins.
+pub fn deserialize_with_tray_pins(
+    text: &str,
+) -> Result<(QuickState, Vec<String>, Vec<(String, String)>), String> {
     if text.len() > MAX_STORE_BYTES {
         return Err(format!(
             "quick-settings store too large ({} bytes, limit {MAX_STORE_BYTES})",
@@ -104,6 +185,7 @@ pub fn deserialize(text: &str) -> Result<(QuickState, Vec<String>), String> {
     // Editors on other platforms may prepend a UTF-8 BOM.
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut state = QuickState::default();
+    let mut tray_pins: Vec<(String, String)> = Vec::new();
     let mut repairs = Vec::new();
     let mut saw_header = false;
     let mut seen: Vec<String> = Vec::new();
@@ -287,6 +369,31 @@ pub fn deserialize(text: &str) -> Result<(QuickState, Vec<String>), String> {
                     )),
                 }
             }
+            "tray-pin" => {
+                trailing_note(3, &mut repairs);
+                let pin = match (parts.get(1), parts.get(2)) {
+                    (Some(svc), Some(path)) => match (unesc_tray_id(svc), unesc_tray_id(path)) {
+                        (Some(svc), Some(path)) => clean_tray_pin(&svc, &path),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                match pin {
+                    Some(pin) if tray_pins.contains(&pin) => {
+                        repairs.push("duplicate tray-pin record ignored".into());
+                    }
+                    Some(_pin) if tray_pins.len() >= MAX_TRAY_PINS => {
+                        repairs.push(format!(
+                            "tray pins capped at {MAX_TRAY_PINS}; extra ignored"
+                        ));
+                    }
+                    Some(pin) => tray_pins.push(pin),
+                    None => repairs.push(format!(
+                        "line {}: malformed tray-pin record ignored",
+                        lineno + 1
+                    )),
+                }
+            }
             // Unknown record: ignore for forward compatibility,
             // but say so instead of dropping it silently.
             other => {
@@ -301,13 +408,20 @@ pub fn deserialize(text: &str) -> Result<(QuickState, Vec<String>), String> {
         return Err("not a crabby-quicksettings store (missing header)".into());
     }
     repairs.extend(state.repair_invariants());
-    Ok((state, repairs))
+    Ok((state, repairs, tray_pins))
 }
 
 /// Parse raw store bytes, recovering from non-UTF-8 corruption
 /// (torn writes, disk errors) by lossy decoding: intact ASCII
 /// records survive, damaged lines become repair notes.
 pub fn deserialize_bytes(bytes: &[u8]) -> Result<(QuickState, Vec<String>), String> {
+    let (state, repairs, _pins) = deserialize_bytes_with_tray_pins(bytes)?;
+    Ok((state, repairs))
+}
+
+pub fn deserialize_bytes_with_tray_pins(
+    bytes: &[u8],
+) -> Result<(QuickState, Vec<String>, Vec<(String, String)>), String> {
     if bytes.len() > MAX_STORE_BYTES {
         return Err(format!(
             "quick-settings store too large ({} bytes, limit {MAX_STORE_BYTES})",
@@ -315,61 +429,252 @@ pub fn deserialize_bytes(bytes: &[u8]) -> Result<(QuickState, Vec<String>), Stri
         ));
     }
     match std::str::from_utf8(bytes) {
-        Ok(text) => deserialize(text),
+        Ok(text) => deserialize_with_tray_pins(text),
         Err(_) => {
             let text = String::from_utf8_lossy(bytes);
-            let (state, mut repairs) = deserialize(&text)?;
+            let (state, mut repairs, pins) = deserialize_with_tray_pins(&text)?;
             repairs.insert(
                 0,
                 "store contained invalid UTF-8; damaged bytes were replaced".into(),
             );
-            Ok((state, repairs))
+            Ok((state, repairs, pins))
         }
     }
+}
+
+/// Where the store lives when no `--store`/env is given:
+/// `$XDG_CONFIG_HOME/crabby/quicksettings.txt` or
+/// `~/.config/crabby/quicksettings.txt` on Linux,
+/// `~/Library/Application Support/Crabby/` on macOS,
+/// `%APPDATA%\Crabby\` on Windows. Absolute bases only (a
+/// relative XDG base is invalid per freedesktop and ignored);
+/// `None` when no usable base is known.
+pub fn default_store_path() -> Option<PathBuf> {
+    default_store_path_from(
+        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
+        std::env::var_os("HOME").map(PathBuf::from),
+        std::env::var_os("APPDATA").map(PathBuf::from),
+        std::env::consts::OS,
+    )
+}
+
+/// Pure core of [`default_store_path`] (widgets pattern).
+pub fn default_store_path_from(
+    xdg_config_home: Option<PathBuf>,
+    home: Option<PathBuf>,
+    appdata: Option<PathBuf>,
+    os: &str,
+) -> Option<PathBuf> {
+    let usable = |p: &PathBuf| {
+        let text = p.to_string_lossy();
+        if text.is_empty() {
+            return false;
+        }
+        if os == "windows" {
+            let b = text.as_bytes();
+            (b.len() >= 3
+                && b[0].is_ascii_alphabetic()
+                && b[1] == b':'
+                && (b[2] == b'\\' || b[2] == b'/'))
+                || text.starts_with("\\\\")
+        } else {
+            text.starts_with('/')
+        }
+    };
+    let dir = match os {
+        "windows" => appdata.filter(|p| usable(p))?.join("Crabby"),
+        "macos" => home
+            .filter(|p| usable(p))?
+            .join("Library/Application Support/Crabby"),
+        _ => match xdg_config_home.filter(|p| usable(p)) {
+            Some(x) => x.join("crabby"),
+            None => home.filter(|p| usable(p))?.join(".config/crabby"),
+        },
+    };
+    Some(dir.join("quicksettings.txt"))
+}
+
+/// Bounded, guarded read: no-follow/non-blocking open (a
+/// symlinked store is not read through and a fifo refuses
+/// instead of blocking), regular files only, and the size cap
+/// is checked from metadata before allocating, then enforced
+/// again with `take(cap + 1)` so a file growing under us is
+/// proven oversized rather than truncated into a prefix.
+fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let flags = 0o400000 | 0o4000; // O_NOFOLLOW | O_NONBLOCK
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let flags = 0x0100 | 0x0004;
+        options.custom_flags(flags);
+    }
+    let file = options
+        .open(path)
+        .map_err(|e| format!("could not read {}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("could not read {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    if meta.len() > MAX_STORE_BYTES as u64 {
+        return Err(format!(
+            "quick-settings store too large ({} bytes, limit {MAX_STORE_BYTES})",
+            meta.len()
+        ));
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_STORE_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("could not read {}: {e}", path.display()))?;
+    if buf.len() > MAX_STORE_BYTES {
+        return Err(format!(
+            "quick-settings store too large (over {MAX_STORE_BYTES} bytes)"
+        ));
+    }
+    Ok(buf)
+}
+
+/// Every existing component of `parent` must be a plain
+/// directory (macOS canonical /tmp, /var, /etc links exempt),
+/// so temp+rename cannot be redirected through a symlink.
+fn check_parent_components(parent: &Path) -> Result<(), String> {
+    let mut cur = PathBuf::new();
+    for comp in parent.components() {
+        cur.push(comp.as_os_str());
+        let Ok(md) = std::fs::symlink_metadata(&cur) else {
+            continue;
+        };
+        if md.file_type().is_symlink() {
+            let exempt = matches!(cur.to_str(), Some("/tmp" | "/var" | "/etc"))
+                && std::fs::read_link(&cur)
+                    .map(|t| {
+                        matches!(
+                            t.to_str(),
+                            Some("private/tmp" | "private/var" | "private/etc")
+                        )
+                    })
+                    .unwrap_or(false);
+            if exempt {
+                continue;
+            }
+            return Err(format!(
+                "store directory component is a symlink: {}",
+                cur.display()
+            ));
+        }
+        if !md.is_dir() {
+            return Err(format!(
+                "store directory component is not a directory: {}",
+                cur.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Atomic save: unpredictable create-new temp (0600 on Unix)
+/// in the same directory, fsync, rename, directory fsync. A
+/// pre-planted symlink at any predictable temp name is never
+/// followed, truncated, or removed.
+fn save_atomic_text(path: &Path, text: &str) -> Result<(), String> {
+    if text.len() > MAX_STORE_BYTES {
+        return Err(format!(
+            "serialized store exceeds {MAX_STORE_BYTES} byte cap; not writing {}",
+            path.display()
+        ));
+    }
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        check_parent_components(parent)?;
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+        check_parent_components(parent)?;
+    }
+    let stem = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "quicksettings".into());
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut last_err = String::new();
+    for attempt in 0..16u32 {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(".{stem}.tmp-{}-{nonce}-{seq}-{attempt}", std::process::id());
+        let tmp = parent
+            .map(|p| p.join(&tmp_name))
+            .unwrap_or_else(|| PathBuf::from(&tmp_name));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&tmp) {
+            Ok(mut file) => {
+                let write = file
+                    .write_all(text.as_bytes())
+                    .and_then(|()| file.sync_all());
+                drop(file);
+                if let Err(e) = write {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(format!("could not write {}: {e}", tmp.display()));
+                }
+                std::fs::rename(&tmp, path).map_err(|e| {
+                    let _ = std::fs::remove_file(&tmp);
+                    format!("could not save {}: {e}", path.display())
+                })?;
+                #[cfg(unix)]
+                if let Some(dir) = parent {
+                    if let Ok(d) = std::fs::File::open(dir) {
+                        let _ = d.sync_all();
+                    }
+                }
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = e.to_string();
+                continue;
+            }
+            Err(e) => return Err(format!("could not write {}: {e}", tmp.display())),
+        }
+    }
+    Err(format!("could not create temp store file: {last_err}"))
 }
 
 /// Load state from `path`. A missing file is an error the caller
 /// treats as "fresh profile".
 pub fn load_state(path: &Path) -> Result<(QuickState, Vec<String>), String> {
-    let bytes =
-        std::fs::read(path).map_err(|e| format!("could not read {}: {e}", path.display()))?;
-    deserialize_bytes(&bytes)
+    let (state, repairs, _pins) = load_state_with_tray_pins(path)?;
+    Ok((state, repairs))
 }
 
-/// Save state atomically: write a unique sibling temp file,
-/// fsync it, then rename over the target. The temp name carries
-/// the pid and a counter so concurrent savers (GUI + agent) do
-/// not clobber each other's temp file, and a failed save cleans
-/// its temp up instead of littering the config directory.
+pub fn load_state_with_tray_pins(
+    path: &Path,
+) -> Result<(QuickState, Vec<String>, Vec<(String, String)>), String> {
+    deserialize_bytes_with_tray_pins(&read_bounded(path)?)
+}
+
+/// Save state atomically (see `save_atomic_text`).
 pub fn save_state(state: &QuickState, path: &Path) -> Result<(), String> {
-    use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
-        }
-    }
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
-    let write_tmp = || -> Result<(), String> {
-        let mut file = std::fs::File::create(&tmp)
-            .map_err(|e| format!("could not write {}: {e}", tmp.display()))?;
-        file.write_all(serialize(state).as_bytes())
-            .map_err(|e| format!("could not write {}: {e}", tmp.display()))?;
-        file.sync_all()
-            .map_err(|e| format!("could not sync {}: {e}", tmp.display()))?;
-        Ok(())
-    };
-    if let Err(e) = write_tmp() {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("could not save {}: {e}", path.display())
-    })
+    save_atomic_text(path, &serialize(state))
+}
+
+pub fn save_state_with_tray_pins(
+    state: &QuickState,
+    pins: &[(String, String)],
+    path: &Path,
+) -> Result<(), String> {
+    save_atomic_text(path, &serialize_with_tray_pins(state, pins))
 }
 
 #[cfg(test)]
@@ -536,5 +841,128 @@ future-thing xyz
             "temp files left behind: {leftovers:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tray_pins_roundtrip_and_cannot_inject_records() {
+        let state = QuickState::default();
+        let pins = vec![
+            (
+                "org.example.App".to_string(),
+                "/StatusNotifierItem".to_string(),
+            ),
+            // Spaces are escaped; a newline/control service is
+            // refused outright, never an extra record.
+            ("evil app".to_string(), "/x".to_string()),
+            ("evil\ntoggle wifi on".to_string(), "/y".to_string()),
+            ("bad".to_string(), "not-a-path".to_string()),
+            (
+                "org.example.App".to_string(),
+                "/StatusNotifierItem".to_string(),
+            ),
+        ];
+        let text = serialize_with_tray_pins(&state, &pins);
+        assert_eq!(text.matches("tray-pin ").count(), 2, "{text}");
+        assert!(!text.contains("\ntoggle wifi on\ntray"), "{text}");
+        let (_back, repairs, back_pins) = deserialize_with_tray_pins(&text).unwrap();
+        assert!(repairs.is_empty(), "{repairs:?}");
+        assert_eq!(back_pins.len(), 2);
+        assert_eq!(back_pins[1].0, "evil app");
+        // Malformed / duplicate / over-cap pins become notes.
+        let mut hostile = String::from(
+            "crabby-quicksettings 1\ntray-pin %zz /x\ntray-pin a relative\ntray-pin a /x\ntray-pin a /x\n",
+        );
+        for i in 0..MAX_TRAY_PINS + 5 {
+            hostile.push_str(&format!("tray-pin svc{i} /p{i}\n"));
+        }
+        let (_s, repairs, pins) = deserialize_with_tray_pins(&hostile).unwrap();
+        assert_eq!(pins.len(), MAX_TRAY_PINS);
+        assert!(repairs.len() >= 4, "{repairs:?}");
+    }
+
+    #[test]
+    fn default_store_path_absolute_bases_only() {
+        assert_eq!(
+            default_store_path_from(
+                Some(PathBuf::from("/xdg")),
+                Some(PathBuf::from("/home/u")),
+                None,
+                "linux"
+            ),
+            Some(PathBuf::from("/xdg/crabby/quicksettings.txt"))
+        );
+        // Relative XDG ignored, falls back to absolute HOME.
+        assert_eq!(
+            default_store_path_from(
+                Some(PathBuf::from("relative")),
+                Some(PathBuf::from("/home/u")),
+                None,
+                "linux"
+            ),
+            Some(PathBuf::from("/home/u/.config/crabby/quicksettings.txt"))
+        );
+        assert_eq!(
+            default_store_path_from(
+                Some(PathBuf::from("relative")),
+                Some(PathBuf::from("also-relative")),
+                None,
+                "linux"
+            ),
+            None
+        );
+        assert_eq!(default_store_path_from(None, None, None, "linux"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guarded_load_and_save_symlink_fifo_oversize_and_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("crabby-qs-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("real")).unwrap();
+        let victim = base.join("real/victim.txt");
+        std::fs::write(&victim, "untouched").unwrap();
+        let state = QuickState::default();
+        // Planted symlinks at every predictable temp name: save
+        // still succeeds via an unpredictable temp, victim intact.
+        let path = base.join("real/quicksettings.txt");
+        for planted in [
+            format!("quicksettings.tmp-{}-0", std::process::id()),
+            format!(".quicksettings.txt.tmp{}", std::process::id()),
+            "quicksettings.tmp".to_string(),
+        ] {
+            let _ = std::os::unix::fs::symlink(&victim, base.join("real").join(planted));
+        }
+        save_state(&state, &path).unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // Symlinked store file is not read through.
+        let link = base.join("link.txt");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(load_state(&link).is_err());
+        // Symlinked parent: save refuses, creates nothing there.
+        std::os::unix::fs::symlink(base.join("real"), base.join("linkdir")).unwrap();
+        assert!(save_state(&state, &base.join("linkdir/new.txt")).is_err());
+        assert!(!base.join("real/new.txt").exists());
+        // Fifo refuses instead of blocking.
+        let fifo = base.join("fifo.txt");
+        if std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            assert!(load_state(&fifo).is_err());
+        }
+        // Oversized file refused from metadata (sparse).
+        let big = base.join("big.txt");
+        let f = std::fs::File::create(&big).unwrap();
+        f.set_len(MAX_STORE_BYTES as u64 + 1).unwrap();
+        drop(f);
+        assert!(load_state(&big).is_err());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

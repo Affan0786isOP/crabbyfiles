@@ -11,8 +11,13 @@
 //! `execute_real` in `model` still always refuses. Generated
 //! files carry clearly-marked placeholder UUIDs that a real
 //! helper must replace with the UUIDs read back after format,
-//! and the user password never appears in any generated text
-//! (the shadow entry is locked until the helper sets it).
+//! and the user password never appears in any generated text:
+//! the shadow entry carries an explicit password-pending
+//! marker (account locked, password NOT set) until the
+//! execution backend hashes the password transported on the
+//! user-password fd — see `helper::InstallSecrets` and
+//! docs/DISTRO_HELPER.md for the two-secret protocol and the
+//! crypt decision still owed.
 
 use crate::model::{
     InstallerState, PartitionMode, RootFs, KEYBOARDS, LANGUAGES, MIN_INSTALL_GIB, TIMEZONES,
@@ -102,7 +107,24 @@ pub struct DetailedPartition {
     pub role: &'static str,
     /// Placeholder until the helper reads the real UUID back
     /// after formatting. Never a fabricated "real" UUID.
+    /// For a LUKS root this is the LUKS *container* UUID
+    /// (crypttab/cryptopts/cryptomount); the filesystem inside
+    /// has its own distinct placeholder below. Conflating the
+    /// two layers is the classic unbootable-LUKS bug.
     pub uuid_placeholder: String,
+    /// Inner filesystem UUID placeholder, only for a LUKS
+    /// root (fstab `UUID=`, kernel `root=UUID=`, GRUB search).
+    /// Distinct from the container and from the ESP.
+    pub inner_uuid_placeholder: Option<String>,
+}
+
+impl DetailedPartition {
+    /// Filesystem UUID placeholder (inner layer for LUKS).
+    pub fn fs_uuid_placeholder(&self) -> &str {
+        self.inner_uuid_placeholder
+            .as_deref()
+            .unwrap_or(&self.uuid_placeholder)
+    }
 }
 
 impl DetailedPartition {
@@ -111,17 +133,37 @@ impl DetailedPartition {
     }
 }
 
-/// Linux partition-node naming: nvme0n1 -> nvme0n1p2,
-/// mmcblk0 -> mmcblk0p2, sda -> sda2, vda -> vda2.
+/// Linux partition-node naming: a disk name ending in a
+/// digit takes a `p` separator (nvme0n1 -> nvme0n1p2,
+/// mmcblk0 -> mmcblk0p2, nbd0 -> nbd0p1, loop0 -> loop0p1);
+/// otherwise the number appends directly (sda -> sda2,
+/// vda -> vda2). This is the kernel's rule, not a prefix list.
 pub fn partition_node(disk_device: &str, number: u32) -> String {
     let base = disk_device.rsplit('/').next().unwrap_or(disk_device);
-    let needs_p =
-        base.starts_with("nvme") || base.starts_with("mmcblk") || base.starts_with("loop");
-    if needs_p {
+    if base.bytes().last().is_some_and(|b| b.is_ascii_digit()) {
         format!("{disk_device}p{number}")
     } else {
         format!("{disk_device}{number}")
     }
+}
+
+/// Partition number from an existing node name (`/dev/sda3`
+/// -> 3, `/dev/nvme0n1p2` -> 2), for manual selections whose
+/// number is whatever the existing table says.
+pub fn existing_partition_number(device_node: &str) -> Option<u32> {
+    let base = device_node.rsplit('/').next().unwrap_or(device_node);
+    let digits: String = base
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    if digits.is_empty() || digits.len() == base.len() {
+        return None;
+    }
+    digits.parse().ok().filter(|n| *n >= 1)
 }
 
 fn placeholder_uuid(n: u32) -> String {
@@ -129,8 +171,10 @@ fn placeholder_uuid(n: u32) -> String {
 }
 
 /// Expand the coarse layout into numbered partitions with
-/// 1 MiB-aligned offsets (erase mode), or reused-partition
-/// entries with unknown offsets (alongside/manual).
+/// 1 MiB-aligned offsets (erase mode), new partitions in the
+/// freed tail (alongside), or reused-partition entries with
+/// unknown offsets (manual / alongside ESP). Sizes are
+/// MiB-precision throughout.
 pub fn detailed_partitions(state: &InstallerState) -> Vec<DetailedPartition> {
     let Some(disk) = state.selected_disk() else {
         return Vec::new();
@@ -138,10 +182,33 @@ pub fn detailed_partitions(state: &InstallerState) -> Vec<DetailedPartition> {
     let layout = state.layout();
     let mut out = Vec::new();
     let mut cursor = GPT_HEAD_RESERVE_MIB;
+    // Alongside new partitions live in the freed tail, in
+    // layout order (bios_grub, root, swap on BIOS; root, swap
+    // on UEFI where the ESP is the reused existing one).
+    let disk_mib = u64::from(disk.size_gib) * MIB_PER_GIB;
+    // Freed tail ends one MiB before the disk end: the
+    // backup GPT lives in the final MiB.
+    let mut alongside_cursor = disk_mib
+        .saturating_sub(GPT_TAIL_RESERVE_MIB)
+        .saturating_sub(u64::from(state.alongside_gib) * MIB_PER_GIB);
+    // Created partitions in alongside mode are numbered after
+    // the existing table, so their nodes never collide with
+    // an existing partition (e.g. the Windows partition being
+    // shrunk). Erase mode numbers from 1 on a fresh table.
+    let mut next_created_number = if state.mode == PartitionMode::Alongside {
+        disk.partitions
+            .iter()
+            .filter_map(|part| existing_partition_number(&part.name))
+            .max()
+            .unwrap_or(0)
+            + 1
+    } else {
+        1
+    };
     for (i, p) in layout.iter().enumerate() {
-        let number = (i + 1) as u32;
         let role = match p.mount.as_str() {
             "/boot/efi" => "esp",
+            "bios_grub" => "bios_grub",
             "/" => {
                 if state.encrypt_root {
                     "luks"
@@ -153,31 +220,45 @@ pub fn detailed_partitions(state: &InstallerState) -> Vec<DetailedPartition> {
             "swap" => "swap",
             _ => "root",
         };
-        let mut size_mib = p.size_gib as u64 * MIB_PER_GIB;
-        // Erase layout sums to the whole disk in GiB; the last
+        let mut size_mib = p.effective_size_mib();
+        // Erase layout sums to the whole disk; the last
         // partition absorbs the GPT head+tail reserves so the
         // detailed geometry fits inside the disk exactly.
         if state.mode == PartitionMode::EraseDisk && i + 1 == layout.len() {
             size_mib = size_mib.saturating_sub(GPT_HEAD_RESERVE_MIB + GPT_TAIL_RESERVE_MIB);
         }
-        // Alongside root starts where the shrink frees space:
-        // the tail of the disk. Reused ESP / manual partitions
-        // keep unknown offsets rather than invented ones.
+        let existing_device = p.device.clone();
         let start_mib = match state.mode {
             PartitionMode::EraseDisk => {
-                let s = cursor;
+                let start = cursor;
                 cursor += size_mib;
-                Some(s)
+                Some(start)
             }
-            PartitionMode::Alongside if p.mount == "/" => Some(
-                (disk.size_gib as u64 * MIB_PER_GIB)
-                    .saturating_sub(state.alongside_gib as u64 * MIB_PER_GIB),
-            ),
+            PartitionMode::Alongside if existing_device.is_none() => {
+                let start = alongside_cursor;
+                alongside_cursor += size_mib;
+                Some(start)
+            }
             _ => None,
+        };
+        // Manual/alongside-ESP partitions keep their real
+        // node and number; created partitions take the next
+        // free number (erase: layout order from 1; alongside:
+        // after the existing table).
+        let (number, device_node) = match &existing_device {
+            Some(device) => (
+                existing_partition_number(device).unwrap_or((i + 1) as u32),
+                device.clone(),
+            ),
+            None => {
+                let number = next_created_number;
+                next_created_number += 1;
+                (number, partition_node(&disk.device, number))
+            }
         };
         out.push(DetailedPartition {
             number,
-            device_node: partition_node(&disk.device, number),
+            device_node,
             mount: p.mount.clone(),
             start_mib,
             size_mib,
@@ -185,6 +266,12 @@ pub fn detailed_partitions(state: &InstallerState) -> Vec<DetailedPartition> {
             format: p.format,
             role,
             uuid_placeholder: placeholder_uuid(number),
+            inner_uuid_placeholder: if role == "luks" {
+                // Distinct layer, distinct placeholder space.
+                Some(placeholder_uuid(1000 + number))
+            } else {
+                None
+            },
         });
     }
     out
@@ -228,6 +315,15 @@ pub fn validate_partition_plan(
                 r.issues.push(Issue::err(
                     "duplicate-number",
                     format!("partition number {} appears twice", a.number),
+                ));
+            }
+            if a.device_node == b.device_node {
+                r.issues.push(Issue::err(
+                    "duplicate-device",
+                    format!(
+                        "partition {} is selected for both {} and {}; selections must be distinct",
+                        a.device_node, a.mount, b.mount
+                    ),
                 ));
             }
         }
@@ -304,6 +400,83 @@ pub fn validate_partition_plan(
             }
         }
     }
+    if state.requirements.uefi {
+        if parts.iter().any(|p| p.mount == "bios_grub") {
+            r.issues.push(Issue::err(
+                "bios-grub-on-uefi",
+                "UEFI plan contains a bios_grub partition; the ESP is the boot partition".into(),
+            ));
+        }
+    } else {
+        // BIOS+GPT: GRUB core.img needs a bios_grub (EF02)
+        // partition; an ESP alone is unbootable here.
+        match parts.iter().find(|p| p.mount == "bios_grub") {
+            None => r.issues.push(Issue::err(
+                "no-bios-grub",
+                "BIOS install has no bios_grub (EF02) partition for GRUB core.img".into(),
+            )),
+            Some(bg) => {
+                if bg.size_mib < 1 {
+                    r.issues.push(Issue::err(
+                        "bios-grub-too-small",
+                        format!(
+                            "bios_grub partition is {} MiB; minimum is 1 MiB",
+                            bg.size_mib
+                        ),
+                    ));
+                }
+                if bg.fs != "none" {
+                    r.issues.push(Issue::err(
+                        "bios-grub-fs",
+                        format!(
+                            "bios_grub filesystem {:?} is not none; EF02 carries no filesystem",
+                            bg.fs
+                        ),
+                    ));
+                }
+                if bg.format {
+                    r.issues.push(Issue::err(
+                        "bios-grub-format",
+                        "bios_grub partition must never be formatted".into(),
+                    ));
+                }
+            }
+        }
+        if parts.iter().any(|p| p.mount == "/boot/efi") {
+            r.issues.push(Issue::err(
+                "esp-on-bios",
+                "BIOS plan contains an EFI system partition; firmware and layout disagree".into(),
+            ));
+        }
+    }
+    if let Some(home) = parts.iter().find(|p| p.mount == "/home") {
+        if home.size_mib < MIB_PER_GIB {
+            r.issues.push(Issue::err(
+                "home-too-small",
+                format!("home is {} MiB; minimum is 1024 MiB", home.size_mib),
+            ));
+        }
+        if !matches!(home.fs.as_str(), "ext4" | "btrfs" | "xfs") {
+            r.issues.push(Issue::err(
+                "home-fs",
+                format!("home filesystem {:?} is not ext4/btrfs/xfs", home.fs),
+            ));
+        }
+    }
+    if let Some(swap) = parts.iter().find(|p| p.mount == "swap") {
+        if swap.fs != "swap" {
+            r.issues.push(Issue::err(
+                "swap-fs",
+                format!("swap filesystem {:?} is not swap", swap.fs),
+            ));
+        }
+        if swap.size_mib < 256 {
+            r.issues.push(Issue::err(
+                "swap-too-small",
+                format!("swap is {} MiB; minimum is 256 MiB", swap.size_mib),
+            ));
+        }
+    }
     // Geometry: alignment, overlap, disk bounds.
     let disk_mib = disk.size_gib as u64 * MIB_PER_GIB;
     let mut known: Vec<&DetailedPartition> =
@@ -370,11 +543,11 @@ pub fn validate_partition_plan(
     if state.encrypt_root {
         r.issues.push(Issue::warn(
             "luks-boot",
-            "LUKS root: GRUB needs cryptodisk or an unencrypted /boot; passphrase is asked at boot and never stored in the plan"
+            "LUKS root: GRUB cryptomount (luks2) unlocks /boot, initramfs cryptsetup unlocks via crypttab/cryptopts; passphrase is asked at boot and never stored in the plan"
                 .into(),
         ));
     }
-    if !state.swap {
+    if !parts.iter().any(|p| p.mount == "swap") {
         r.issues.push(Issue::warn(
             "no-swap",
             "no swap partition: hibernation will be unavailable".into(),
@@ -513,7 +686,7 @@ impl BootloaderKind {
     pub fn label(self) -> &'static str {
         match self {
             BootloaderKind::GrubUefi => "GRUB (UEFI)",
-            BootloaderKind::GrubBios => "GRUB (BIOS/MBR)",
+            BootloaderKind::GrubBios => "GRUB (BIOS/GPT)",
             BootloaderKind::SystemdBoot => "systemd-boot (UEFI)",
         }
     }
@@ -538,10 +711,39 @@ pub fn valid_uuid(u: &str) -> bool {
             .all(|(len, g)| g.len() == *len && g.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
+/// Debian kernel paths are versioned (`/boot/vmlinuz-<ver>`,
+/// `/boot/initrd.img-<ver>`); there is no guaranteed
+/// `/vmlinuz` symlink on the target. The placeholder must be
+/// replaced by the helper with the installed kernel version
+/// read back from the target, never guessed.
+pub const KERNEL_VERSION_PLACEHOLDER: &str = "CRABBY-KERNEL-VERSION";
+pub const KERNEL_PATH_PLACEHOLDER: &str = "/boot/vmlinuz-CRABBY-KERNEL-VERSION";
+pub const INITRD_PATH_PLACEHOLDER: &str = "/boot/initrd.img-CRABBY-KERNEL-VERSION";
+/// Mapper name for the unlocked LUKS root (crypttab target).
+pub const LUKS_MAPPER_NAME: &str = "crabby-root";
+
+/// GRUB module that reads a root filesystem. ext4 is read by
+/// GRUB's ext2 driver; btrfs/xfs have their own.
+pub fn grub_fs_module(fs: &str) -> Option<&'static str> {
+    match fs {
+        "ext4" | "ext3" | "ext2" => Some("ext2"),
+        "btrfs" => Some("btrfs"),
+        "xfs" => Some("xfs"),
+        "fat32" | "vfat" => Some("fat"),
+        _ => None,
+    }
+}
+
 /// Kernel command line built from validated tokens only. Any
 /// value containing whitespace/control/quote/semicolon is
 /// refused, so a hostile hostname/locale can never smuggle
 /// extra kernel parameters into the generated config.
+///
+/// Exactly one `root=` token: the *inner* filesystem UUID.
+/// LUKS unlock is Debian initramfs-tools form —
+/// `cryptopts=target=...,source=UUID=<container>,luks` plus
+/// `/etc/crypttab` — never Arch `cryptdevice=`, and never a
+/// second `root=/dev/mapper/...` fighting the first.
 pub fn kernel_cmdline(
     state: &InstallerState,
     parts: &[DetailedPartition],
@@ -550,24 +752,26 @@ pub fn kernel_cmdline(
         .iter()
         .find(|p| p.mount == "/")
         .ok_or("no root partition for kernel command line")?;
-    if !valid_uuid(&root.uuid_placeholder) {
-        return Err(format!(
-            "root UUID {:?} is malformed",
-            root.uuid_placeholder
-        ));
+    if !valid_uuid(root.fs_uuid_placeholder()) || !valid_uuid(&root.uuid_placeholder) {
+        return Err("root UUID placeholder is malformed".into());
+    }
+    if state.encrypt_root && root.inner_uuid_placeholder.is_none() {
+        return Err(
+            "encrypted root has no inner-filesystem UUID placeholder distinct from the LUKS container"
+                .into(),
+        );
     }
     let mut tokens = vec![
-        format!("root=UUID={}", root.uuid_placeholder),
+        format!("root=UUID={}", root.fs_uuid_placeholder()),
         "ro".to_string(),
         "quiet".to_string(),
         "splash".to_string(),
     ];
     if state.encrypt_root {
         tokens.push(format!(
-            "cryptdevice=UUID={}:crabby-root",
+            "cryptopts=target={LUKS_MAPPER_NAME},source=UUID={},luks",
             root.uuid_placeholder
         ));
-        tokens.push("root=/dev/mapper/crabby-root".to_string());
     }
     if let Some(swap) = parts.iter().find(|p| p.mount == "swap") {
         if valid_uuid(&swap.uuid_placeholder) {
@@ -592,38 +796,108 @@ pub fn kernel_cmdline(
     Ok(tokens.join(" "))
 }
 
+/// `/etc/crypttab` for the LUKS root (Debian form). The
+/// container UUID is the placeholder the helper replaces
+/// after `cryptsetup luksFormat`; no key file, passphrase at
+/// boot. `None` for an unencrypted plan.
+pub fn crypttab(state: &InstallerState, parts: &[DetailedPartition]) -> Option<String> {
+    if !state.encrypt_root {
+        return None;
+    }
+    let root = parts.iter().find(|p| p.mount == "/")?;
+    Some(format!(
+        "# /etc/crypttab - generated plan text (dry run); placeholder container UUID\n\
+         {LUKS_MAPPER_NAME} UUID={} none luks\n",
+        root.uuid_placeholder
+    ))
+}
+
+/// cryptsetup-initramfs conf-hook forcing cryptsetup into
+/// the initramfs, without which the LUKS root cannot unlock
+/// before switch-root. `None` for an unencrypted plan.
+pub fn cryptsetup_initramfs_conf_hook(state: &InstallerState) -> Option<String> {
+    if !state.encrypt_root {
+        return None;
+    }
+    Some(
+        "# /etc/cryptsetup-initramfs/conf-hook - generated plan text (dry run)\n\
+         # Force cryptsetup + the crypttab entry into the initramfs.\n\
+         CRYPTSETUP=y\n"
+            .into(),
+    )
+}
+
 pub fn grub_cfg(state: &InstallerState, parts: &[DetailedPartition]) -> Result<String, String> {
     let cmdline = kernel_cmdline(state, parts)?;
-    let root = parts.iter().find(|p| p.mount == "/").unwrap();
-    Ok(format!(
+    let root = parts
+        .iter()
+        .find(|p| p.mount == "/")
+        .ok_or("no root partition for GRUB config")?;
+    let fs_module = grub_fs_module(&root.fs)
+        .ok_or_else(|| format!("no GRUB module known for root filesystem {:?}", root.fs))?;
+    let mut out = String::from(
         "# Generated by Crabby Installer (dry-run plan text; not written to disk)\n\
-         # Placeholder UUIDs must be replaced after formatting.\n\
+         # Placeholder UUIDs and kernel version must be replaced after formatting\n\
+         # with the values read back from the target (container vs inner fs vs ESP\n\
+         # UUIDs are distinct layers and must stay distinct).\n\
          set default=0\n\
          set timeout=5\n\
-         insmod part_gpt\n\
-         insmod ext2\n\
-         search --no-floppy --fs-uuid --set=root {}\n\
-         menuentry \"Crabby Linux\" {{\n\
-         \x20   linux /vmlinuz {cmdline}\n\
-         \x20   initrd /initrd.img\n\
+         insmod part_gpt\n",
+    );
+    if state.encrypt_root {
+        // /boot lives on the encrypted root: GRUB itself must
+        // unlock LUKS2 before it can read kernel/initrd.
+        out.push_str(
+            "insmod cryptodisk\n\
+             insmod luks2\n\
+             insmod gcry_rijndael\n\
+             insmod gcry_sha256\n",
+        );
+        out.push_str(&format!(
+            "cryptomount -u {}\n",
+            root.uuid_placeholder.replace('-', "")
+        ));
+    }
+    out.push_str(&format!("insmod {fs_module}\n"));
+    // Search by inner filesystem UUID (post-unlock on LUKS).
+    out.push_str(&format!(
+        "search --no-floppy --fs-uuid --set=root {}\n",
+        root.fs_uuid_placeholder()
+    ));
+    // Recovery entry carries the identical unlock/root tokens
+    // (parity): a recovery boot that cannot unlock LUKS is
+    // not a recovery path.
+    out.push_str(&format!(
+        "menuentry \"Crabby Linux\" {{\n\
+         \x20   linux {KERNEL_PATH_PLACEHOLDER} {cmdline}\n\
+         \x20   initrd {INITRD_PATH_PLACEHOLDER}\n\
          }}\n\
          menuentry \"Crabby Linux (recovery)\" {{\n\
-         \x20   linux /vmlinuz root=UUID={} ro single\n\
-         \x20   initrd /initrd.img\n\
-         }}\n",
-        root.uuid_placeholder, root.uuid_placeholder
-    ))
+         \x20   linux {KERNEL_PATH_PLACEHOLDER} {cmdline} single\n\
+         \x20   initrd {INITRD_PATH_PLACEHOLDER}\n\
+         }}\n"
+    ));
+    Ok(out)
 }
 
 pub fn grub_default(state: &InstallerState, parts: &[DetailedPartition]) -> Result<String, String> {
     let cmdline = kernel_cmdline(state, parts)?;
+    let cryptodisk = if state.encrypt_root {
+        "# /boot is on the LUKS root: GRUB must unlock it (cryptomount).\n\
+         GRUB_ENABLE_CRYPTODISK=y\n"
+    } else {
+        ""
+    };
     Ok(format!(
         "# /etc/default/grub - generated plan text (dry run)\n\
+         # Placeholder UUIDs/kernel version are substituted by the helper;\n\
+         # grub-mkconfig must not add a second root= token.\n\
          GRUB_DEFAULT=0\n\
          GRUB_TIMEOUT=5\n\
          GRUB_DISTRIBUTOR=\"Crabby\"\n\
          GRUB_CMDLINE_LINUX_DEFAULT=\"{cmdline}\"\n\
          GRUB_CMDLINE_LINUX=\"\"\n\
+         {cryptodisk}\
          # Dual-boot probing stays off until the user opts in:\n\
          GRUB_DISABLE_OS_PROBER=true\n"
     ))
@@ -643,8 +917,14 @@ pub fn systemd_boot_files(
         ConfigFile {
             path: "EFI/loader/entries/crabby.conf".into(),
             mode: "0644",
+            // systemd-boot reads the kernel from the ESP: the
+            // helper copies the versioned Debian kernel/initrd
+            // there; the placeholder version is substituted
+            // then. LUKS unlock still happens in the initramfs
+            // via cryptopts/crypttab.
             content: format!(
-                "title Crabby Linux\nlinux /vmlinuz\ninitrd /initrd.img\noptions {cmdline}\n"
+                "# Kernel/initrd copies on the ESP; version placeholder substituted by helper\n\
+                 title Crabby Linux\nlinux /vmlinuz-{KERNEL_VERSION_PLACEHOLDER}\ninitrd /initrd.img-{KERNEL_VERSION_PLACEHOLDER}\noptions {cmdline}\n"
             ),
         },
     ])
@@ -674,7 +954,8 @@ pub fn efibootmgr_argv(state: &InstallerState, parts: &[DetailedPartition]) -> O
 
 /// Re-validate generated bootloader text before it could ever
 /// be handed to a helper: balanced braces, a boot entry, a
-/// kernel + initrd line, and a root=UUID= token.
+/// versioned kernel + initrd line, exactly one `root=` per
+/// kernel line, Debian cryptopts (never Arch cryptdevice).
 pub fn validate_bootloader_text(kind: BootloaderKind, text: &str) -> ValidationReport {
     let mut r = ValidationReport::default();
     let opens = text.matches('{').count();
@@ -684,6 +965,24 @@ pub fn validate_bootloader_text(kind: BootloaderKind, text: &str) -> ValidationR
             "boot-braces",
             format!("unbalanced braces in bootloader config ({opens} open, {closes} close)"),
         ));
+    }
+    if text.contains("cryptdevice=") {
+        r.issues.push(Issue::err(
+            "boot-cryptdevice",
+            "cryptdevice= is Arch initramfs syntax; Debian uses cryptopts= + /etc/crypttab".into(),
+        ));
+    }
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("linux ") || trimmed.starts_with("options ") {
+            let roots = trimmed.matches("root=").count();
+            if roots != 1 {
+                r.issues.push(Issue::err(
+                    "boot-root-count",
+                    format!("kernel line has {roots} root= tokens; exactly one is required"),
+                ));
+            }
+        }
     }
     match kind {
         BootloaderKind::GrubUefi | BootloaderKind::GrubBios => {
@@ -695,17 +994,27 @@ pub fn validate_bootloader_text(kind: BootloaderKind, text: &str) -> ValidationR
             }
             if !text
                 .lines()
-                .any(|l| l.trim_start().starts_with("linux /vmlinuz"))
+                .any(|l| l.trim_start().starts_with("linux /boot/vmlinuz-"))
             {
                 r.issues.push(Issue::err(
                     "boot-kernel",
-                    "GRUB config has no linux /vmlinuz line".into(),
+                    "GRUB config has no linux /boot/vmlinuz-<version> line (Debian versioned path)"
+                        .into(),
                 ));
             }
-            if !text.lines().any(|l| l.trim_start().starts_with("initrd ")) {
+            if !text
+                .lines()
+                .any(|l| l.trim_start().starts_with("initrd /boot/initrd.img-"))
+            {
                 r.issues.push(Issue::err(
                     "boot-initrd",
-                    "GRUB config has no initrd line".into(),
+                    "GRUB config has no initrd /boot/initrd.img-<version> line".into(),
+                ));
+            }
+            if !text.contains("insmod part_gpt") {
+                r.issues.push(Issue::err(
+                    "boot-part-gpt",
+                    "GRUB config does not insmod part_gpt for a GPT disk".into(),
                 ));
             }
         }
@@ -716,6 +1025,12 @@ pub fn validate_bootloader_text(kind: BootloaderKind, text: &str) -> ValidationR
                     "systemd-boot entry lacks title/options".into(),
                 ));
             }
+            if !text.contains("linux /vmlinuz-") {
+                r.issues.push(Issue::err(
+                    "boot-kernel",
+                    "systemd-boot entry has no versioned linux /vmlinuz-<version> line".into(),
+                ));
+            }
         }
     }
     if !text.contains("root=UUID=") {
@@ -724,10 +1039,123 @@ pub fn validate_bootloader_text(kind: BootloaderKind, text: &str) -> ValidationR
             "bootloader config has no root=UUID= kernel parameter".into(),
         ));
     }
-    if text.contains("root=/dev/sd") || text.contains("root=/dev/nvme") {
+    if text.contains("root=/dev/sd")
+        || text.contains("root=/dev/nvme")
+        || text.contains("root=/dev/mapper/")
+    {
         r.issues.push(Issue::err(
             "boot-root-device",
-            "root must be by UUID, never a device node that can rename".into(),
+            "root must be the inner filesystem UUID, never a device/mapper node".into(),
+        ));
+    }
+    r
+}
+
+/// Plan-aware bootloader validation: module/filesystem match,
+/// firmware match, and LUKS unlock parity between the main
+/// and recovery entries.
+pub fn validate_bootloader_text_for(
+    state: &InstallerState,
+    parts: &[DetailedPartition],
+    text: &str,
+) -> ValidationReport {
+    let kind = BootloaderKind::for_state(state);
+    let mut r = validate_bootloader_text(kind, text);
+    let Some(root) = parts.iter().find(|p| p.mount == "/") else {
+        r.issues
+            .push(Issue::err("no-root", "no root partition".into()));
+        return r;
+    };
+    if let Some(module) = grub_fs_module(&root.fs) {
+        if !text.contains(&format!("insmod {module}")) {
+            r.issues.push(Issue::err(
+                "boot-fs-module",
+                format!(
+                    "GRUB config does not insmod {module}, needed to read the {} root",
+                    root.fs
+                ),
+            ));
+        }
+        // A wrong-fs module alongside is how a btrfs root ends
+        // up with only the ext2 driver loaded.
+        for other in ["ext2", "btrfs", "xfs"] {
+            if other != module && text.contains(&format!("insmod {other}")) {
+                r.issues.push(Issue::err(
+                    "boot-fs-module",
+                    format!(
+                        "GRUB config insmods {other} but the root filesystem is {} ({module})",
+                        root.fs
+                    ),
+                ));
+            }
+        }
+    }
+    if state.requirements.uefi && !parts.iter().any(|p| p.mount == "/boot/efi") {
+        r.issues.push(Issue::err(
+            "boot-firmware-mismatch",
+            "UEFI bootloader but the plan has no ESP".into(),
+        ));
+    }
+    if !state.requirements.uefi && !parts.iter().any(|p| p.mount == "bios_grub") {
+        r.issues.push(Issue::err(
+            "boot-firmware-mismatch",
+            "BIOS bootloader but the plan has no bios_grub (EF02) partition".into(),
+        ));
+    }
+    if state.encrypt_root {
+        for (needle, code, message) in [
+            (
+                "insmod luks2",
+                "boot-luks-module",
+                "encrypted root: GRUB config does not insmod luks2",
+            ),
+            (
+                "insmod cryptodisk",
+                "boot-luks-module",
+                "encrypted root: GRUB config does not insmod cryptodisk",
+            ),
+            (
+                "cryptomount -u ",
+                "boot-cryptomount",
+                "encrypted root: GRUB config never cryptomounts the LUKS container",
+            ),
+            (
+                "cryptopts=target=",
+                "boot-cryptopts",
+                "encrypted root: kernel line has no Debian cryptopts= unlock token",
+            ),
+        ] {
+            if !text.contains(needle) {
+                r.issues.push(Issue::err(code, message.into()));
+            }
+        }
+        if root.inner_uuid_placeholder.as_deref() == Some(root.uuid_placeholder.as_str()) {
+            r.issues.push(Issue::err(
+                "boot-uuid-layers",
+                "LUKS container and inner filesystem UUID placeholders are identical".into(),
+            ));
+        }
+        // Recovery parity: every linux line must carry the
+        // same cryptopts unlock token as the main entry.
+        let cryptopts: Vec<&str> = text
+            .lines()
+            .filter(|l| l.trim_start().starts_with("linux "))
+            .filter_map(|l| l.split_whitespace().find(|t| t.starts_with("cryptopts=")))
+            .collect();
+        let linux_lines = text
+            .lines()
+            .filter(|l| l.trim_start().starts_with("linux "))
+            .count();
+        if cryptopts.len() != linux_lines || cryptopts.windows(2).any(|w| w[0] != w[1]) {
+            r.issues.push(Issue::err(
+                "boot-recovery-parity",
+                "recovery entry does not carry the same LUKS unlock token as the main entry".into(),
+            ));
+        }
+    } else if text.contains("cryptomount") || text.contains("cryptopts=") {
+        r.issues.push(Issue::err(
+            "boot-luks-unexpected",
+            "unencrypted plan carries LUKS unlock configuration".into(),
         ));
     }
     r
@@ -757,16 +1185,26 @@ fn fstab(parts: &[DetailedPartition], root_fs: RootFs) -> String {
          # <file system> <mount point> <type> <options> <dump> <pass>\n",
     );
     for p in parts {
-        let (fs, options, pass) = match p.mount.as_str() {
-            "/" => (root_fs.label(), "defaults,noatime", 1),
-            "/boot/efi" => ("vfat", "umask=0077,shortname=winnt", 2),
-            "/home" => (root_fs.label(), "defaults,noatime,nodev", 2),
-            "swap" => ("swap", "sw", 0),
-            _ => (p.fs.as_str(), "defaults", 2),
+        if p.mount == "bios_grub" {
+            continue; // EF02: no filesystem, never mounted
+        }
+        let (mount, fs, options, pass) = match p.mount.as_str() {
+            "/" => ("/", root_fs.label(), "defaults,noatime", 1),
+            "/boot/efi" => ("/boot/efi", "vfat", "umask=0077,shortname=winnt", 2),
+            // Kept manual home keeps its own fs type.
+            "/home" => ("/home", p.fs.as_str(), "defaults,noatime,nodev", 2),
+            "swap" => ("none", "swap", "sw", 0),
+            other => (other, p.fs.as_str(), "defaults", 2),
         };
+        // Filesystem UUID: for a LUKS root the inner fs, not
+        // the container (that one belongs in crypttab).
         out.push_str(&format!(
             "UUID={} {} {} {} 0 {}\n",
-            p.uuid_placeholder, p.mount, fs, options, pass
+            p.fs_uuid_placeholder(),
+            mount,
+            fs,
+            options,
+            pass
         ));
     }
     out
@@ -783,6 +1221,16 @@ fn sanitize_gecos(name: &str) -> String {
 }
 
 pub const FIRST_UID: u32 = 1000;
+
+/// Shadow password-field marker written until the execution
+/// backend hashes the transported user password. The leading
+/// `!` keeps the account locked; the marker text makes the
+/// pending state explicit and greppable instead of dressing
+/// a locked account up as a set password. The backend must
+/// replace the whole field with a crypt hash (decision owed:
+/// yescrypt via libxcrypt vs argon2id — docs/DISTRO_HELPER.md)
+/// before first boot, or leave the account locked and say so.
+pub const PASSWORD_PENDING_MARKER: &str = "!CRABBY-PASSWORD-PENDING";
 
 fn user_files(state: &InstallerState) -> Vec<ConfigFile> {
     let u = &state.user;
@@ -815,11 +1263,17 @@ fn user_files(state: &InstallerState) -> Vec<ConfigFile> {
         ConfigFile {
             path: "etc/shadow (append)".into(),
             mode: "0640",
-            // Locked placeholder: the helper sets the password
-            // via stdin at install time; it is never in a plan.
+            // Explicit password-pending marker: the account
+            // is locked and the password is NOT set by this
+            // plan text. At execute dispatch the password
+            // travels on the user-password fd (never argv,
+            // plan, log); the execution backend must hash it
+            // and replace this marker, or the account stays
+            // locked. No backend hashes yet — see
+            // docs/DISTRO_HELPER.md (crypt decision owed).
             content: format!(
-                "{}:!:20000:0:99999:7:::\n# password set by helper from stdin, never stored in plan text\n",
-                u.username
+                "{}:{}:20000:0:99999:7:::\n# password pending: transported on the user-password fd at execute, hashed by the execution backend; not set by this plan\n",
+                u.username, PASSWORD_PENDING_MARKER
             ),
         },
         ConfigFile {
@@ -833,6 +1287,25 @@ fn user_files(state: &InstallerState) -> Vec<ConfigFile> {
             content: format!(
                 "127.0.0.1 localhost\n127.0.1.1 {}\n::1 localhost ip6-localhost ip6-loopback\n",
                 u.hostname
+            ),
+        },
+        ConfigFile {
+            path: "etc/crabby/install-secrets.conf".into(),
+            mode: "0644",
+            // Seals the two-secret protocol into the manifest
+            // (presence rules only, never values): the helper
+            // refuses a plan/execution that disagrees.
+            content: format!(
+                "# Generated plan text (dry run); presence rules only, never secret values\n\
+                 user_password=required-at-execute-fd\n\
+                 luks_passphrase={}\n\
+                 password_hashing=pending-backend-crypt-decision\n\
+                 shadow_marker={PASSWORD_PENDING_MARKER}\n",
+                if state.encrypt_root {
+                    "required-at-execute-fd"
+                } else {
+                    "forbidden-unencrypted-plan"
+                }
             ),
         },
     ];
@@ -875,7 +1348,7 @@ pub fn build_config_bundle(state: &InstallerState) -> Result<ConfigBundle, Valid
     let grub = grub_cfg(state, &parts);
     let grub_def = grub_default(state, &parts);
     match (&grub, &grub_def) {
-        (Ok(text), Ok(_)) => report.extend(validate_bootloader_text(bootloader, text)),
+        (Ok(text), Ok(_)) => report.extend(validate_bootloader_text_for(state, &parts, text)),
         (Err(e), _) | (_, Err(e)) => report.issues.push(Issue::err("boot-cmdline", e.clone())),
     }
     if !report.is_ok() {
@@ -917,6 +1390,20 @@ pub fn build_config_bundle(state: &InstallerState) -> Result<ConfigBundle, Valid
         },
     ];
     files.extend(user_files(state));
+    if let Some(content) = crypttab(state, &parts) {
+        files.push(ConfigFile {
+            path: "etc/crypttab".into(),
+            mode: "0644",
+            content,
+        });
+    }
+    if let Some(content) = cryptsetup_initramfs_conf_hook(state) {
+        files.push(ConfigFile {
+            path: "etc/cryptsetup-initramfs/conf-hook".into(),
+            mode: "0644",
+            content,
+        });
+    }
     files.push(ConfigFile {
         path: "etc/default/grub".into(),
         mode: "0644",
@@ -1012,6 +1499,13 @@ mod tests {
         assert_eq!(partition_node("/dev/mmcblk0", 1), "/dev/mmcblk0p1");
         assert_eq!(partition_node("/dev/sda", 3), "/dev/sda3");
         assert_eq!(partition_node("/dev/vda", 1), "/dev/vda1");
+        // Digit-ending disks take the p separator (kernel rule).
+        assert_eq!(partition_node("/dev/nbd0", 1), "/dev/nbd0p1");
+        assert_eq!(partition_node("/dev/loop0", 2), "/dev/loop0p2");
+        assert_eq!(partition_node("/dev/xvda", 1), "/dev/xvda1");
+        assert_eq!(existing_partition_number("/dev/nvme0n1p2"), Some(2));
+        assert_eq!(existing_partition_number("/dev/sda3"), Some(3));
+        assert_eq!(existing_partition_number("/dev/sda"), None);
     }
 
     #[test]
@@ -1100,22 +1594,44 @@ mod tests {
         assert!(cfg.contains("menuentry \"Crabby Linux\""));
         assert!(cfg.contains("root=UUID="));
         assert!(validate_bootloader_text(BootloaderKind::GrubUefi, &cfg).is_ok());
-        let broken = cfg.replace("initrd /initrd.img", "");
+        let broken = cfg.replace("initrd /boot/initrd.img-", "initrd /initrd.img-");
         assert!(!validate_bootloader_text(BootloaderKind::GrubUefi, &broken).is_ok());
         let argv = efibootmgr_argv(&s, &parts).unwrap();
         assert_eq!(argv[0], "efibootmgr");
         assert!(argv.iter().any(|a| a == "Crabby Linux"));
-        // BIOS: no EFI entry, GRUB to MBR.
+        // BIOS: no EFI entry; bios_grub layout instead of ESP.
         let mut bios = ready();
         bios.requirements.uefi = false;
         assert_eq!(BootloaderKind::for_state(&bios), BootloaderKind::GrubBios);
         assert!(efibootmgr_argv(&bios, &parts).is_none());
-        // LUKS adds cryptdevice, never a passphrase.
+        let bios_parts = detailed_partitions(&bios);
+        assert_eq!(bios_parts[0].mount, "bios_grub");
+        assert_eq!(bios_parts[0].role, "bios_grub");
+        assert_eq!(bios_parts[0].fs, "none");
+        assert!(!bios_parts.iter().any(|p| p.mount == "/boot/efi"));
+        assert!(validate_partition_plan(&bios, &bios_parts).is_ok());
+        let bios_cfg = grub_cfg(&bios, &bios_parts).unwrap();
+        assert!(validate_bootloader_text_for(&bios, &bios_parts, &bios_cfg).is_ok());
+        // LUKS: Debian cryptopts, one root=, distinct UUID layers.
         let mut luks = ready();
         luks.encrypt_root = true;
-        let cmdline = kernel_cmdline(&luks, &detailed_partitions(&luks)).unwrap();
-        assert!(cmdline.contains("cryptdevice=UUID="));
+        let luks_parts = detailed_partitions(&luks);
+        let cmdline = kernel_cmdline(&luks, &luks_parts).unwrap();
+        assert!(
+            cmdline.contains("cryptopts=target=crabby-root,source=UUID="),
+            "{cmdline}"
+        );
+        assert!(!cmdline.contains("cryptdevice="));
+        assert_eq!(cmdline.matches("root=").count(), 1, "{cmdline}");
         assert!(!cmdline.contains("correct-horse"));
+        let root = luks_parts.iter().find(|p| p.mount == "/").unwrap();
+        let esp = luks_parts.iter().find(|p| p.mount == "/boot/efi").unwrap();
+        let inner = root.inner_uuid_placeholder.as_deref().unwrap();
+        assert_ne!(inner, root.uuid_placeholder);
+        assert_ne!(inner, esp.uuid_placeholder);
+        assert_ne!(root.uuid_placeholder, esp.uuid_placeholder);
+        assert!(cmdline.contains(&format!("root=UUID={inner}")));
+        assert!(cmdline.contains(&format!("source=UUID={}", root.uuid_placeholder)));
     }
 
     #[test]
@@ -1139,8 +1655,15 @@ mod tests {
         assert!(!manifest.contains("correct-horse"), "password leaked");
         assert!(manifest.contains("LANG=en_US.UTF-8"));
         assert!(manifest.contains("America/New_York"));
-        // Shadow is locked placeholder, sudoers present for admin.
-        assert!(manifest.contains(":!:"));
+        // Shadow is the explicit password-pending marker
+        // (locked, password NOT set), sudoers present for admin.
+        assert!(manifest.contains(PASSWORD_PENDING_MARKER));
+        assert!(!manifest.contains("password set by helper"));
+        assert!(paths.contains(&"etc/crabby/install-secrets.conf"));
+        assert!(
+            !paths.contains(&"etc/crypttab"),
+            "plain plan has no crypttab"
+        );
         assert!(paths.iter().any(|p| p.starts_with("etc/sudoers.d/")));
         // Non-admin + autologin variants.
         let mut s2 = ready();
@@ -1171,5 +1694,93 @@ mod tests {
         assert!(!valid_uuid("not-a-uuid"));
         assert!(!valid_uuid("00000000-0000-4000-8000-00000000001g"));
         assert_eq!(sanitize_gecos("Doe, Jane: x\nroot"), "Doe Jane xroot");
+    }
+    #[test]
+    fn luks_bundle_has_crypttab_conf_hook_and_unlock_parity() {
+        let mut s = ready();
+        s.encrypt_root = true;
+        let bundle = build_config_bundle(&s).unwrap();
+        let get = |path: &str| {
+            bundle
+                .files
+                .iter()
+                .find(|f| f.path == path)
+                .map(|f| f.content.as_str())
+        };
+        let root = bundle.partitions.iter().find(|p| p.mount == "/").unwrap();
+        let inner = root.inner_uuid_placeholder.as_deref().unwrap();
+        let crypttab = get("etc/crypttab").expect("crypttab in LUKS bundle");
+        assert!(crypttab.contains(&format!(
+            "crabby-root UUID={} none luks",
+            root.uuid_placeholder
+        )));
+        let hook = get("etc/cryptsetup-initramfs/conf-hook").expect("conf-hook in LUKS bundle");
+        assert!(hook.contains("CRYPTSETUP=y"));
+        let fstab = get("etc/fstab").unwrap();
+        assert!(fstab.contains(&format!("UUID={inner} / ")), "{fstab}");
+        assert!(!fstab.contains(&format!("UUID={} / ", root.uuid_placeholder)));
+        assert!(fstab.contains(" none swap sw 0 0"), "{fstab}");
+        let grub = get("boot/grub/grub.cfg").unwrap();
+        assert!(grub.contains("insmod luks2"));
+        assert!(grub.contains("insmod cryptodisk"));
+        assert!(grub.contains(&format!(
+            "cryptomount -u {}",
+            root.uuid_placeholder.replace('-', "")
+        )));
+        assert!(grub.contains(&format!("search --no-floppy --fs-uuid --set=root {inner}")));
+        // Recovery parity: both linux lines unlock identically.
+        let linux: Vec<&str> = grub
+            .lines()
+            .filter(|l| l.trim_start().starts_with("linux "))
+            .collect();
+        assert_eq!(linux.len(), 2);
+        for line in &linux {
+            assert!(line.contains("cryptopts=target=crabby-root"), "{line}");
+            assert_eq!(line.matches("root=").count(), 1, "{line}");
+            assert!(line.contains(KERNEL_PATH_PLACEHOLDER), "{line}");
+        }
+        assert!(linux[1].contains(" single"));
+        assert!(get("etc/default/grub")
+            .unwrap()
+            .contains("GRUB_ENABLE_CRYPTODISK=y"));
+        assert!(validate_bootloader_text_for(&s, &bundle.partitions, grub).is_ok());
+        // Removing cryptomount breaks validation.
+        let broken = grub.replace("cryptomount", "echo");
+        assert!(!validate_bootloader_text_for(&s, &bundle.partitions, &broken).is_ok());
+    }
+
+    #[test]
+    fn btrfs_root_gets_btrfs_module_not_ext2() {
+        let mut s = ready();
+        s.root_fs = crate::model::RootFs::Btrfs;
+        let parts = detailed_partitions(&s);
+        let cfg = grub_cfg(&s, &parts).unwrap();
+        assert!(cfg.contains("insmod btrfs"));
+        assert!(!cfg.contains("insmod ext2"));
+        assert!(validate_bootloader_text_for(&s, &parts, &cfg).is_ok());
+        let wrong = cfg.replace("insmod btrfs", "insmod ext2");
+        let report = validate_bootloader_text_for(&s, &parts, &wrong);
+        assert!(report.errors().iter().any(|i| i.code == "boot-fs-module"));
+    }
+
+    #[test]
+    fn bios_bundle_is_bootable_shape_and_uefi_mismatch_refuses() {
+        let mut s = ready();
+        s.requirements.uefi = false;
+        let bundle = build_config_bundle(&s).unwrap();
+        assert_eq!(bundle.bootloader, BootloaderKind::GrubBios);
+        assert!(bundle.partitions.iter().any(|p| p.role == "bios_grub"));
+        let fstab = bundle.files.iter().find(|f| f.path == "etc/fstab").unwrap();
+        assert!(!fstab.content.contains("bios_grub"));
+        assert!(!fstab.content.contains("/boot/efi"));
+        // Same parts judged as UEFI: firmware mismatch.
+        let mut uefi = ready();
+        uefi.requirements.uefi = true;
+        let report = validate_partition_plan(&uefi, &bundle.partitions);
+        assert!(report.errors().iter().any(|i| i.code == "no-esp"));
+        assert!(report
+            .errors()
+            .iter()
+            .any(|i| i.code == "bios-grub-on-uefi"));
     }
 }

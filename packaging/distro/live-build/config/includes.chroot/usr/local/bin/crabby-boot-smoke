@@ -19,16 +19,39 @@
 # not), and absent requires that it is NOT present, so a labelled
 # partition sitting next to a plain boot must stay unmounted.
 #
-# Install probe (QEMU install harness guest half): when the
-# command line carries crabby.installprobe=verify and
-# crabby.installtoken=<token>, this verifies the guest booted
-# the INSTALLED system, not the live ISO, and emits
-# CRABBY_INSTALL_OK or CRABBY_INSTALL_FAIL + reasons. Fail
-# closed: a live/persistence boot, an overlay/tmpfs/squashfs or
-# loop root, a root=UUID that does not match fstab, a missing
-# install token marker, or missing suite binaries all fail.
-# The token marker is /var/lib/crabby/install-probe-token,
-# written by the installer/harness with the harness token.
+# Install probe (QEMU install/power-loss harness guest half).
+# ONE marker contract, shared with qemu-install-test.sh and
+# qemu-powerloss-test.sh (validator-pinned both sides):
+#   crabby.installprobe=install (live boot): checks the
+#     preconditions for installer execute_real -- live boot, no
+#     persistence params, valid token, staged suite payload
+#     (suite-manifest), installer + helper + polkit policy
+#     present -- and emits CRABBY_INSTALL_STARTED, or
+#     CRABBY_INSTALL_FAIL + reasons. STARTED means preconditions
+#     only: execute_real is still owed, nothing is installed by
+#     this probe, and no CRABBY_INSTALL_OK is emitted by anyone
+#     until execute_real itself completes an install.
+#   crabby.installprobe=verify (installed-disk boot): verifies
+#     the guest booted the INSTALLED system, not the live ISO,
+#     and emits CRABBY_INSTALLED_BOOT_OK or CRABBY_INSTALL_FAIL
+#     + reasons. Fail closed: a live/persistence boot, an
+#     overlay/tmpfs/squashfs or loop root, a root=UUID that does
+#     not match fstab, a missing install token marker
+#     (/var/lib/crabby/install-probe-token), or a suite payload
+#     that does not match the suite-manifest all fail.
+#   crabby.installprobe=recovery (live boot, plus
+#     crabby.powerlossscenario=<scenario>): journal/classifier
+#     surface check -- runs the real installer's
+#     --journal-status over the canonical journal
+#     (/var/lib/crabby-installer/install-journal.txt) and emits
+#     CRABBY_RECOVERY_<SCENARIO> only when the classifier verdict
+#     matches the scenario, else CRABBY_RECOVERY_FAIL + reasons.
+#     A missing journal fails closed: guest journal writing
+#     during a real install is still owed, so a green recovery
+#     marker here proves the surface, not a power-loss run.
+# All modes also require crabby.installtoken=<token>.
+# Plain boot smoke additionally verifies every suite-manifest
+# entry (stage-suite.sh writes /usr/share/crabby/suite-manifest).
 #
 # Test seams (validator fixtures only; the systemd unit sets
 # none of them): CRABBY_SMOKE_CMDLINE_FILE overrides
@@ -55,7 +78,7 @@ SERIAL="${CRABBY_SMOKE_SERIAL:-/dev/ttyS0}"
 # Conflicting duplicate probe keys fail closed via sentinels the
 # mode/token checks below reject.
 SMOKE_ON=0; SMOKE_OFF=0; BOOT_LIVE=0; PERSIST=0; NOPERSIST=0
-INSTALL_MODE=""; INSTALL_TOKEN=""; ROOT_UUID=""
+INSTALL_MODE=""; INSTALL_TOKEN=""; ROOT_UUID=""; SCENARIO=""
 PROBE_MODE=""; PROBE_TOKEN=""
 set -f
 # Bounded read: the parser caps at 16384 chars, so never load
@@ -104,6 +127,11 @@ for _word in "$@" ""; do
       if [ -n "$ROOT_UUID" ] && [ "$ROOT_UUID" != "$_v" ]; then
         ROOT_UUID="!"
       else ROOT_UUID=$_v; fi ;;
+    crabby.powerlossscenario=*)
+      _v=${_tok#crabby.powerlossscenario=}
+      if [ -n "$SCENARIO" ] && [ "$SCENARIO" != "$_v" ]; then
+        SCENARIO="conflict"
+      else SCENARIO=$_v; fi ;;
     crabby.persistprobe=*)
       _v=${_tok#crabby.persistprobe=}
       if [ -n "$PROBE_MODE" ] && [ "$PROBE_MODE" != "$_v" ]; then
@@ -135,36 +163,166 @@ if [ "$SMOKE_ON" != 1 ] || [ "$SMOKE_OFF" = 1 ]; then
   exit 0
 fi
 
-# --- install probe mode ---
+# Bounded, regular-file-only read shared by the probe modes: a
+# fifo input would hang this root service forever (never powering
+# off) and a huge file would load whole. Oversize refuses
+# outright instead of parsing a truncated prefix that could hide
+# the row the probe exists to verify. /proc/mounts stats regular.
+bounded_probe_read() { # path cap -> stdout; rc1 unusable/oversize
+  # -f follows links (/proc/mounts, /etc/os-release are legit
+  # symlinks) but is false for a fifo/device, which is the hang
+  # being refused. Callers that must not follow links (manifest,
+  # journal, token) check -L themselves first.
+  [ -f "$1" ] || return 1
+  _sz=$(wc -c < "$1" 2>/dev/null | tr -d ' \t')
+  case "$_sz" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$_sz" -gt "$2" ] && return 1
+  head -c "$2" "$1" 2>/dev/null
+}
+
+# Suite payload verification against the manifest stage-suite.sh
+# writes into the image (/usr/share/crabby/suite-manifest, one
+# "exec|file <relative-path>" line per catalog binary, desktop
+# entry, helper, policy and wrapper). Every entry must exist as
+# a regular non-symlink file (executable for exec). Echoes a
+# failure-reason string (empty when the payload is whole); the
+# manifest itself is a bounded regular non-symlink read, paths
+# are charset-checked with no .. or leading /, entries capped.
+manifest_failures() { # root-prefix
+  _root="$1"
+  _manifest="$_root/usr/share/crabby/suite-manifest"
+  if [ -L "$_manifest" ]; then
+    printf '%s' " suite-manifest-symlinked;"; return
+  fi
+  _text=$(bounded_probe_read "$_manifest" 262144) \
+    || { printf '%s' " suite-manifest-unreadable;"; return; }
+  _fails=""; _entries=0
+  _oldifs=$IFS
+  while IFS=' ' read -r _kind _path _extra; do
+    case "$_kind" in ''|'#'*) continue ;; esac
+    _entries=$((_entries + 1))
+    if [ "$_entries" -gt 512 ]; then
+      _fails="$_fails suite-manifest-oversize;"; break
+    fi
+    case "$_kind" in exec|file) ;; *)
+      _fails="$_fails suite-manifest-bad-kind:$_kind;"; continue ;;
+    esac
+    case "$_path" in
+      ''|/*|*[!A-Za-z0-9._/-]*|*//*|..|../*|*/..|*/../*|.|./*|*/.|*/./*)
+        _fails="$_fails suite-manifest-bad-path:$_path;"; continue ;;
+    esac
+    [ -n "${_extra:-}" ] \
+      && _fails="$_fails suite-manifest-bad-line:$_path;"
+    if [ -L "$_root/$_path" ] || [ ! -f "$_root/$_path" ]; then
+      _fails="$_fails suite-manifest-missing:$_path;"
+    elif [ "$_kind" = exec ] && [ ! -x "$_root/$_path" ]; then
+      _fails="$_fails suite-manifest-not-executable:$_path;"
+    fi
+  done <<EOF
+$_text
+EOF
+  IFS=$_oldifs
+  [ "$_entries" -eq 0 ] && _fails="$_fails suite-manifest-empty;"
+  printf '%s' "$_fails"
+}
+
+# --- install probe mode (install / verify / recovery) ---
 
 if [ -n "$INSTALL_MODE" ]; then
   IROOT="${CRABBY_INSTALL_ROOT:-}"
   MOUNTS_FILE="${CRABBY_SMOKE_MOUNTS_FILE:-/proc/mounts}"
   IFAIL=""
-  [ "$INSTALL_MODE" = "verify" ] || IFAIL="$IFAIL bad-mode:$INSTALL_MODE;"
+  case "$INSTALL_MODE" in
+    install|verify|recovery) ;;
+    *) IFAIL="$IFAIL bad-mode:$INSTALL_MODE;" ;;
+  esac
   case "$INSTALL_TOKEN" in
     ''|*[!A-Za-z0-9-]*) IFAIL="$IFAIL bad-token;" ;;
   esac
+  # Suite payload must be whole in every mode (manifest check).
+  IFAIL="$IFAIL$(manifest_failures "$IROOT")"
+
+  if [ "$INSTALL_MODE" = "install" ]; then
+    # Preconditions for execute_real on the live boot. This
+    # probe installs nothing: STARTED is the honest marker.
+    [ "$BOOT_LIVE" = 1 ] || IFAIL="$IFAIL not-live-boot;"
+    [ "$PERSIST" = 1 ] && IFAIL="$IFAIL persistence-param;"
+    for bin in crabby-installer crabby-installer-helper; do
+      if [ -L "$IROOT/usr/local/bin/$bin" ] \
+         || [ ! -x "$IROOT/usr/local/bin/$bin" ]; then
+        IFAIL="$IFAIL missing-binary:$bin;"
+      fi
+    done
+    [ -f "$IROOT/usr/share/polkit-1/actions/org.crabbyfiles.installer.policy" ] \
+      || IFAIL="$IFAIL missing-polkit-policy;"
+    if [ -z "$IFAIL" ]; then
+      emit_and_poweroff "CRABBY_INSTALL_STARTED"
+    fi
+    emit_and_poweroff "CRABBY_INSTALL_FAIL:$IFAIL"
+  fi
+
+  if [ "$INSTALL_MODE" = "recovery" ]; then
+    # Journal/classifier surface: the real installer binary
+    # classifies the canonical journal; the marker is emitted
+    # only when its verdict matches the harness scenario.
+    [ "$BOOT_LIVE" = 1 ] || IFAIL="$IFAIL not-live-boot;"
+    [ "$PERSIST" = 1 ] && IFAIL="$IFAIL persistence-param;"
+    case "$SCENARIO" in
+      resume) MARKER="CRABBY_RECOVERY_RESUME"
+              WANT='verdict: resume: continue the install from job' ;;
+      manual-destructive) MARKER="CRABBY_RECOVERY_MANUAL_DESTRUCTIVE"
+              WANT='verdict: manual intervention required:' ;;
+      not-started) MARKER="CRABBY_RECOVERY_NOT_STARTED"
+              WANT='verdict: not started:' ;;
+      completed) MARKER="CRABBY_RECOVERY_COMPLETED"
+              WANT='verdict: completed:' ;;
+      corrupt) MARKER="CRABBY_RECOVERY_CORRUPT"; WANT="" ;;
+      *) MARKER=""; WANT=""; IFAIL="$IFAIL bad-scenario:$SCENARIO;" ;;
+    esac
+    INSTALLER="$IROOT/usr/local/bin/crabby-installer"
+    JOURNAL="$IROOT/var/lib/crabby-installer/install-journal.txt"
+    if [ -L "$INSTALLER" ] || [ ! -x "$INSTALLER" ]; then
+      IFAIL="$IFAIL missing-binary:crabby-installer;"
+    fi
+    if [ -L "$IROOT/usr/local/bin/crabby-recovery-status" ] \
+       || [ ! -x "$IROOT/usr/local/bin/crabby-recovery-status" ]; then
+      IFAIL="$IFAIL missing-binary:crabby-recovery-status;"
+    fi
+    # Journal must be a bounded regular non-symlink file; a
+    # missing journal fails closed (guest journal writing owed).
+    if [ -L "$JOURNAL" ] \
+       || ! bounded_probe_read "$JOURNAL" 1048576 >/dev/null; then
+      IFAIL="$IFAIL journal-missing-or-unreadable;"
+    fi
+    if [ -z "$IFAIL" ]; then
+      # Bounded capture; the verdict line decides (corrupt
+      # needs the load-refusal shape: no verdict line at all).
+      OUT=$(timeout 30 "$INSTALLER" --journal-status "$JOURNAL" 2>&1 \
+            | head -c 65536)
+      if [ "$SCENARIO" = "corrupt" ]; then
+        case "$OUT" in
+          *'verdict:'*) IFAIL="$IFAIL corrupt-journal-classified;" ;;
+          *) : ;; # load refusal: no verdict line, as required
+        esac
+      else
+        case "$OUT" in
+          *"$WANT"*) : ;;
+          *) IFAIL="$IFAIL verdict-mismatch:$SCENARIO;" ;;
+        esac
+      fi
+    fi
+    if [ -z "$IFAIL" ]; then
+      emit_and_poweroff "$MARKER"
+    fi
+    emit_and_poweroff "CRABBY_RECOVERY_FAIL:$IFAIL"
+  fi
+
+  # verify: an installed boot is never a live boot.
   case "$ROOT_UUID" in
     ''|*[!A-Za-z0-9-]*) IFAIL="$IFAIL bad-or-missing-root-uuid;" ;;
   esac
-  # An installed boot is never a live boot.
   [ "$BOOT_LIVE" = 1 ] && IFAIL="$IFAIL live-boot-param;"
   [ "$PERSIST" = 1 ] && IFAIL="$IFAIL persistence-param;"
-  # Bounded, regular-file-only reads for every probe input: a
-  # fifo mounts/os-release/fstab would hang this root service
-  # forever (never powering off) and a huge file would load
-  # whole. Oversize refuses outright instead of parsing a
-  # truncated prefix that could hide the root mount or fstab
-  # row the probe exists to verify. /proc/mounts stats regular.
-  bounded_probe_read() { # path cap -> stdout; rc1 unusable/oversize
-    [ -f "$1" ] || return 1
-    _sz=$(wc -c < "$1" 2>/dev/null | tr -d ' \t')
-    case "$_sz" in ''|*[!0-9]*) return 1 ;; esac
-    [ "$_sz" -gt "$2" ] && return 1
-    head -c "$2" "$1" 2>/dev/null
-  }
-  # Root mount must be a real installed filesystem.
   MOUNTS_TEXT=$(bounded_probe_read "$MOUNTS_FILE" 1048576) \
     || IFAIL="$IFAIL mounts-unreadable;"
   ROOT_SRC=$(printf '%s\n' "$MOUNTS_TEXT" \
@@ -191,7 +349,8 @@ if [ -n "$INSTALL_MODE" ]; then
   GOT_TOKEN=""
   if [ -f "$IROOT/var/lib/crabby/install-probe-token" ] \
      && [ ! -L "$IROOT/var/lib/crabby/install-probe-token" ]; then
-    GOT_TOKEN=$(head -c 4096 "$IROOT/var/lib/crabby/install-probe-token" 2>/dev/null)
+    GOT_TOKEN=$(head -c 4096 \
+      "$IROOT/var/lib/crabby/install-probe-token" 2>/dev/null)
   fi
   [ "$GOT_TOKEN" = "$INSTALL_TOKEN" ] \
     || IFAIL="$IFAIL install-token-marker-mismatch;"
@@ -200,7 +359,7 @@ if [ -n "$INSTALL_MODE" ]; then
       || IFAIL="$IFAIL missing-binary:$bin;"
   done
   if [ -z "$IFAIL" ]; then
-    emit_and_poweroff "CRABBY_INSTALL_OK"
+    emit_and_poweroff "CRABBY_INSTALLED_BOOT_OK"
   fi
   emit_and_poweroff "CRABBY_INSTALL_FAIL:$IFAIL"
 fi
@@ -312,6 +471,9 @@ if [ -n "$PROBE_MODE" ]; then
 fi
 
 # --- plain boot smoke mode ---
+# CRABBY_INSTALL_ROOT prefixes every path (validator fixture
+# roots); on a real boot it is unset and paths are absolute.
+IROOT="${CRABBY_INSTALL_ROOT:-}"
 FAIL=""
 check() { # description command...
   desc="$1"; shift
@@ -323,23 +485,32 @@ check() { # description command...
   fi
 }
 
-check "os-release ID=crabby" grep -qx "ID=crabby" /etc/os-release
+check "os-release ID=crabby" grep -qx "ID=crabby" "$IROOT/etc/os-release"
 for bin in crabbyfiles crabby-shell crabby-terminal crabby-browser \
            crabby-text-editor crabby-agent crabby-agent-mcp; do
-  check "binary $bin" test -x "/usr/local/bin/$bin"
+  check "binary $bin" test -x "$IROOT/usr/local/bin/$bin"
 done
-check "xsessions entry" test -f /usr/share/xsessions/crabby.desktop
-check "system mimeapps" test -f /usr/share/applications/mimeapps.list
+check "xsessions entry" test -f "$IROOT/usr/share/xsessions/crabby.desktop"
+check "system mimeapps" test -f "$IROOT/usr/share/applications/mimeapps.list"
 check "files default is crabbyfiles" \
   grep -q "^inode/directory=crabbyfiles.desktop" \
-  /usr/share/applications/mimeapps.list
+  "$IROOT/usr/share/applications/mimeapps.list"
 check "desktop entry crabbyfiles" \
-  test -f /usr/share/applications/crabbyfiles.desktop
-check "first-boot hook" test -x /usr/local/bin/crabby-first-boot
-check "persistence setup wrapper" test -x /usr/local/bin/crabby-persistence-setup
+  test -f "$IROOT/usr/share/applications/crabbyfiles.desktop"
+check "first-boot hook" test -x "$IROOT/usr/local/bin/crabby-first-boot"
+check "persistence setup wrapper" test -x "$IROOT/usr/local/bin/crabby-persistence-setup"
+# Whole staged payload, not just the spot checks above: every
+# suite-manifest entry must exist (exec entries executable).
+MANIFEST_FAILS=$(manifest_failures "$IROOT")
+if [ -n "$MANIFEST_FAILS" ]; then
+  echo "smoke FAIL: suite-manifest:$MANIFEST_FAILS"
+  FAIL="$FAIL suite-manifest:$MANIFEST_FAILS;"
+else
+  echo "smoke ok: suite-manifest payload whole"
+fi
 # Preview login/lock must not be the session (honest-stub rule).
 if grep -RqsE 'Exec=(crabby-login|crabby-lock|crabby-wm)( |$)' \
-    /usr/share/xsessions /etc/xdg/autostart 2>/dev/null; then
+    "$IROOT/usr/share/xsessions" "$IROOT/etc/xdg/autostart" 2>/dev/null; then
   echo "smoke FAIL: preview login/lock/wm wired as session"
   FAIL="$FAIL preview-wired-as-session;"
 fi

@@ -19,7 +19,13 @@
 //! - [`PlaybackPlan::seek`] returns what to replay to reach a
 //!   target time: start from the nearest keyframe at or before
 //!   it, then apply events up to it — as event index ranges, so
-//!   the player owns the actual terminal.
+//!   the player owns the actual terminal. Keyframes here are
+//!   *event indices*, not terminal-state snapshots: a seek
+//!   starting at one is only a clean start if the player
+//!   snapshots terminal state at keyframes itself, or replays
+//!   from event 0. `from_keyframe: true` alone does not mean
+//!   the screen state at `from_event` is reconstructible from
+//!   the range that follows it.
 //! - [`PlaybackPlan::frames`] coalesces output into frames at a
 //!   target fps under speed + idle-cap policy.
 //! - Safety audit counts input events, OSC 52 payloads, and
@@ -51,7 +57,9 @@ pub struct PlaybackPolicy {
     pub idle_cap_ms: u64,
     /// Target frame rate for coalescing. Clamped 1..=240.
     pub fps: u32,
-    /// Keyframe at least every this many ms of recording time.
+    /// Keyframe (event index, not a state snapshot — see
+    /// [`SeekPlan::from_keyframe`]) at least every this many
+    /// ms of recording time.
     pub keyframe_interval_ms: u64,
     /// Input events are never replayed unless the host opts in
     /// (they may contain passwords).
@@ -124,7 +132,11 @@ pub struct SeekPlan {
     pub rows: Option<u32>,
     /// Playback-time position of the target.
     pub playback_ms: u64,
-    /// True when from_event is a keyframe (clean start) vs 0.
+    /// True when `from_event` is a keyframe index vs 0.
+    /// Keyframes are event indices, not state snapshots:
+    /// this is a clean start only if the player snapshotted
+    /// terminal state at that index (or replays from 0);
+    /// otherwise earlier output is missing from the range.
     pub from_keyframe: bool,
 }
 
@@ -304,7 +316,10 @@ impl PlaybackPlan {
         self.events[idx - 1].time_ms
     }
 
-    /// Plan a seek to recording time `target_ms`.
+    /// Plan a seek to recording time `target_ms`. The returned
+    /// range starts at the nearest keyframe index; see
+    /// [`SeekPlan::from_keyframe`] for why that is not by
+    /// itself a clean-state start.
     pub fn seek(&self, target_ms: u64) -> SeekPlan {
         let to_event = self.events.partition_point(|e| e.time_ms <= target_ms);
         let from_event = self

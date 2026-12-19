@@ -299,6 +299,26 @@ impl AgentApi {
         Ok(text)
     }
 
+    /// Validate a split range spec (`"1-3, 5"`) against this
+    /// document and return the page groups (zero-based) a
+    /// split would produce. Plan only; writing split files
+    /// stays with the host/CLI, like organize output paths.
+    pub fn split_plan(&mut self, ranges: &str, now: i64) -> Result<Vec<Vec<usize>>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read".into());
+        }
+        let groups = crate::merge::parse_page_groups(ranges, self.document.page_count())
+            .map_err(|e| e.to_string())?;
+        self.log(
+            now,
+            "split_plan",
+            format!("{} output group(s)", groups.len()),
+            true,
+            "read-only plan; nothing written",
+        );
+        Ok(groups)
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read_reason = if self.permissions.can_read {
             "allowed".to_string()
@@ -433,6 +453,13 @@ impl AgentApi {
             mk(
                 "list_pages",
                 "Page labels and sizes (metadata)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "split_plan",
+                "Validate split ranges, return page groups (plan only)",
                 self.permissions.can_read,
                 false,
                 read_reason.clone(),

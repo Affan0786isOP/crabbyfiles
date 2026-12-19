@@ -29,6 +29,18 @@
 //!    ([`execute_batch`]).
 //! 4. The family watcher, when a child and roots are
 //!    configured, ticks and its decision/events are surfaced.
+//!    Before it ticks, the foreground-app identity is
+//!    refreshed from the configured feed
+//!    ([`crate::foreground_app`]): by default the
+//!    `applets/foreground-app.txt` producer seam under the
+//!    roots, so a launcher/compositor (or operator) publishing
+//!    that file drives the allowed-apps check with no
+//!    operator flag on this loop; a fixed `FamilyConfig::app`
+//!    or an explicitly configured feed overrides the default.
+//!    A missing seam is an unknown identity (no check
+//!    claimed, gate records `app none`, launch readers fail
+//!    closed); a present-but-unusable seam is unknown too and
+//!    its reason is surfaced in the report.
 //!    A recording error is reported, not fatal: idle handling
 //!    in the same tick still stands, and the watcher's queued
 //!    events arrive with its next successful tick. The tick's
@@ -92,35 +104,61 @@
 //! not a gate.
 
 use crate::family_session::{FamilySessionWatcher, SessionEvent};
+use crate::foreground_app::{FileForegroundAppSource, ForegroundAppFeed, ForegroundAppSource};
 use crate::idle_actuators::{
     execute_batch, plan_batch, ActuatorExecutor, ActuatorOptions, ActuatorPlan, SessionKind,
 };
 use crate::idle_watcher::{IdleAction, IdleWatcher};
 use crate::policy_audit::record_decision;
 use crate::settings_applet_backends::BackendRoots;
-use crate::settings_applet_consumers::{effective_timeouts_now, FamilyDecision, PolicyGate};
+use crate::settings_applet_consumers::{
+    effective_timeouts_now, FamilyDecision, FamilyLaunchDecision, PolicyGate,
+};
 use crate::settings_power_plans::EffectiveTimeouts;
 
 /// Actor name written to the policy audit log for every entry
 /// this orchestrator records.
 pub const AUDIT_ACTOR: &str = "session-services";
 
-/// Which child the family watcher follows, and the app
-/// category being launched, if any (checked against the
-/// profile's blocked categories, as in
-/// [`FamilySessionWatcher::new`]).
+/// Which child the family watcher follows, the app category
+/// being launched, if any (checked against the profile's
+/// blocked categories, as in [`FamilySessionWatcher::new`]),
+/// and optionally a fixed exact app identity being
+/// launched/foregrounded (checked against the profile's
+/// allowed-apps list). `app: None` no longer means identity
+/// permanently unknown: unless the config's foreground feed
+/// says otherwise, each tick then reads the
+/// `applets/foreground-app.txt` producer seam
+/// ([`crate::foreground_app`]) and checks whatever identity
+/// it freshly names; a missing/stale/unusable seam is
+/// unknown for that tick, so no allowed-apps check is
+/// claimed and the published gate records `app none`. A
+/// fixed `app` is an explicit override and the seam is not
+/// consulted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FamilyConfig {
     pub child: String,
     pub category: Option<String>,
+    pub app: Option<String>,
 }
 
 impl FamilyConfig {
     pub fn new(child: &str, category: Option<&str>) -> FamilyConfig {
+        FamilyConfig::new_with_app(child, category, None)
+    }
+
+    pub fn new_with_app(child: &str, category: Option<&str>, app: Option<&str>) -> FamilyConfig {
         FamilyConfig {
             child: child.to_string(),
             category: category.map(str::to_string),
+            app: app.map(str::to_string),
         }
+    }
+
+    /// Set/clear the app identity (builder form).
+    pub fn with_app(mut self, app: Option<&str>) -> FamilyConfig {
+        self.app = app.map(str::to_string);
+        self
     }
 }
 
@@ -151,6 +189,16 @@ pub struct SessionServicesConfig {
     pub family: Option<FamilyConfig>,
     pub roots: Option<BackendRoots>,
     pub publish_family_gate: bool,
+    /// Foreground-app identity feed. `None` (the default)
+    /// resolves at construction: a fixed `FamilyConfig::app`
+    /// wins, otherwise the `applets/foreground-app.txt`
+    /// producer seam under `roots` is read every tick
+    /// (disabled when there are no roots to locate it under).
+    /// `Some(ForegroundAppFeed::Disabled)` opts out of
+    /// identity entirely; `Some(File(..))` points the feed
+    /// at an explicit path. Only consulted when a family
+    /// child is configured.
+    pub foreground_app_feed: Option<ForegroundAppFeed>,
 }
 
 impl SessionServicesConfig {
@@ -176,6 +224,7 @@ impl SessionServicesConfig {
             family: None,
             roots: None,
             publish_family_gate: true,
+            foreground_app_feed: None,
         }
     }
 }
@@ -249,6 +298,26 @@ pub struct SessionTickReport {
     /// failed). `None` when no family child is configured, or
     /// one is configured without roots to tick against.
     pub family_decision: Option<FamilyDecision>,
+    /// Full launch decision for the configured app identity
+    /// after this tick, or `None` when no app identity is
+    /// configured (allowed-apps list not consulted) or no
+    /// family child ticked. When present, `family_decision`
+    /// is its lossy legacy mapping and this field is
+    /// authoritative (it distinguishes an app refusal and
+    /// corrupt state from category/bedtime blocks).
+    pub family_launch_decision: Option<FamilyLaunchDecision>,
+    /// The app identity checked this tick, from the
+    /// foreground feed (`None` = unknown identity: no
+    /// producer, explicit none, stale/unusable seam, or feed
+    /// disabled).
+    pub family_app: Option<String>,
+    /// Why the foreground-app seam was present but unusable
+    /// this tick (malformed, stale, clock-skewed, symlinked,
+    /// oversize), in which case the identity read as unknown.
+    /// `None` when the identity was known, explicitly none,
+    /// merely absent, fixed, or the feed is disabled. Never
+    /// fatal to the tick.
+    pub family_foreground_error: Option<String>,
     /// Whole usage minutes the family watcher recorded this
     /// tick (0 when unconfigured or recording failed).
     pub family_recorded_mins: u32,
@@ -293,12 +362,41 @@ pub struct SessionServices {
     actuator_options: ActuatorOptions,
     roots: Option<BackendRoots>,
     publish_family_gate: bool,
-    /// Rendered text of the last successful family-gate
-    /// publish, for change dedup. Only updated on success,
-    /// so a failed publish retries next tick.
+    /// Dedup key (unstamped body) of the last successful
+    /// family-gate publish. Only updated on success, so a
+    /// failed publish retries next tick.
     last_family_gate_text: Option<String>,
+    /// Tick epoch of the last successful publish; an
+    /// unchanged verdict is republished once the stamp is
+    /// [`crate::family_gate::GATE_REFRESH_SECS`] old
+    /// so readers never see it age out under a live loop.
+    last_family_gate_publish_secs: Option<i64>,
     idle: IdleWatcher,
     family: Option<FamilySessionWatcher>,
+    /// Resolved foreground-app feed (see
+    /// [`SessionServicesConfig::foreground_app_feed`]).
+    foreground_app_feed: ForegroundAppFeed,
+}
+
+/// Resolve the config's foreground feed: an explicitly
+/// configured feed wins; else a fixed `FamilyConfig::app`
+/// is the identity; else the default producer seam under
+/// the roots; else disabled (nowhere to read identity from).
+fn resolve_foreground_feed(
+    configured: Option<ForegroundAppFeed>,
+    family: Option<&FamilyConfig>,
+    roots: Option<&BackendRoots>,
+) -> ForegroundAppFeed {
+    if let Some(feed) = configured {
+        return feed;
+    }
+    if let Some(app) = family.and_then(|family| family.app.as_ref()) {
+        return ForegroundAppFeed::Fixed(Some(app.clone()));
+    }
+    match roots {
+        Some(roots) => ForegroundAppFeed::File(FileForegroundAppSource::for_roots(roots)),
+        None => ForegroundAppFeed::Disabled,
+    }
 }
 
 impl SessionServices {
@@ -313,13 +411,23 @@ impl SessionServices {
             timeouts_dc: config.timeouts_dc,
             session_kind: config.session_kind,
             actuator_options: config.actuator_options,
-            roots: config.roots,
             publish_family_gate: config.publish_family_gate,
             last_family_gate_text: None,
+            last_family_gate_publish_secs: None,
             idle: IdleWatcher::new(timeouts, config.lock_idle_timeout_secs, config.on_ac),
-            family: config
-                .family
-                .map(|family| FamilySessionWatcher::new(&family.child, family.category.as_deref())),
+            foreground_app_feed: resolve_foreground_feed(
+                config.foreground_app_feed,
+                config.family.as_ref(),
+                config.roots.as_ref(),
+            ),
+            roots: config.roots,
+            family: config.family.map(|family| {
+                FamilySessionWatcher::new_with_app(
+                    &family.child,
+                    family.category.as_deref(),
+                    family.app.as_deref(),
+                )
+            }),
         }
     }
 
@@ -359,6 +467,12 @@ impl SessionServices {
 
     pub fn family_watcher(&self) -> Option<&FamilySessionWatcher> {
         self.family.as_ref()
+    }
+
+    /// The resolved foreground-app feed each tick consults
+    /// (when a family child is configured).
+    pub fn foreground_app_feed(&self) -> &ForegroundAppFeed {
+        &self.foreground_app_feed
     }
 
     pub fn on_ac(&self) -> bool {
@@ -450,8 +564,24 @@ impl SessionServices {
             }
         }
 
+        // 4-pre. Refresh the foreground-app identity from
+        // the feed, so a foreground change (or a seam going
+        // stale/absent) takes effect on this tick's decision
+        // and gate publish, not the next. Unknown clears any
+        // previous identity: a stale known app must not keep
+        // being checked after its producer stops refreshing.
+        let mut family_foreground_error = None;
+        if let Some(family) = &mut self.family {
+            let reading = self
+                .foreground_app_feed
+                .current_foreground_app(input.now_secs);
+            family.set_app(reading.app.as_deref());
+            family_foreground_error = reading.error;
+        }
+
         // 4. Family watcher.
         let mut family_decision = None;
+        let mut family_launch_decision = None;
         let mut family_recorded_mins = 0;
         let mut family_events = Vec::new();
         let mut family_error = None;
@@ -460,6 +590,7 @@ impl SessionServices {
                 match family.tick(roots, input.now_secs, input.date, input.hour) {
                     Ok(tick) => {
                         family_decision = Some(tick.decision);
+                        family_launch_decision = tick.launch_decision;
                         family_recorded_mins = tick.recorded_mins;
                         family_events = tick.events;
                     }
@@ -469,6 +600,7 @@ impl SessionServices {
                         // next successful tick; surface the
                         // last known decision and the error.
                         family_decision = family.last_decision().cloned();
+                        family_launch_decision = family.last_launch_decision().cloned();
                         family_error = Some(error.to_string());
                     }
                 }
@@ -498,28 +630,68 @@ impl SessionServices {
             {
                 let child = family.child().to_string();
                 let category = family.category().map(str::to_string);
+                let app = family.app().map(str::to_string);
                 let decision = decision.clone();
+                let launch_decision = family_launch_decision.clone();
                 let roots = roots.clone();
-                match crate::family_gate::render_family_gate(
-                    &child,
-                    input.date,
-                    input.hour,
-                    &decision,
-                    category.as_deref(),
-                ) {
-                    Ok(text) if self.last_family_gate_text.as_deref() == Some(text.as_str()) => {
-                        // Unchanged snapshot: dedup, no rewrite.
-                    }
-                    Ok(_) => match crate::family_gate::publish_family_gate_decision(
-                        &roots,
+                // With an app identity, publish the launch
+                // decision (app refusal / corrupt state keep
+                // their own tokens and the checked identity);
+                // without one, the legacy session verdict with
+                // `app none`.
+                let dedup = match &launch_decision {
+                    Some(launch) => crate::family_gate::family_gate_launch_dedup_key(
+                        &child,
+                        input.date,
+                        input.hour,
+                        launch,
+                        category.as_deref(),
+                        app.as_deref(),
+                    ),
+                    None => crate::family_gate::family_gate_dedup_key(
                         &child,
                         input.date,
                         input.hour,
                         &decision,
                         category.as_deref(),
-                    ) {
-                        Ok(published_text) => {
-                            self.last_family_gate_text = Some(published_text);
+                    ),
+                };
+                match dedup {
+                    Ok(key)
+                        if self.last_family_gate_text.as_deref() == Some(key.as_str())
+                            && self.last_family_gate_publish_secs.is_some_and(|last| {
+                                input.now_secs.saturating_sub(last)
+                                    < crate::family_gate::GATE_REFRESH_SECS as i64
+                            }) =>
+                    {
+                        // Unchanged and stamp still young: dedup.
+                    }
+                    Ok(key) => match match &launch_decision {
+                        Some(launch) => crate::family_gate::publish_family_gate_launch_decision_at(
+                            &roots,
+                            &child,
+                            input.date,
+                            input.hour,
+                            launch,
+                            category.as_deref(),
+                            app.as_deref(),
+                            std::process::id(),
+                            input.now_secs.max(0) as u64,
+                        ),
+                        None => crate::family_gate::publish_family_gate_decision_at(
+                            &roots,
+                            &child,
+                            input.date,
+                            input.hour,
+                            &decision,
+                            category.as_deref(),
+                            std::process::id(),
+                            input.now_secs.max(0) as u64,
+                        ),
+                    } {
+                        Ok(_) => {
+                            self.last_family_gate_text = Some(key);
+                            self.last_family_gate_publish_secs = Some(input.now_secs);
                             family_gate_published = true;
                         }
                         Err(error) => family_gate_error = Some(error.to_string()),
@@ -593,6 +765,12 @@ impl SessionServices {
             refusals: batch.refusals,
             coalesced: batch.coalesced,
             family_decision,
+            family_launch_decision,
+            family_app: self
+                .family
+                .as_ref()
+                .and_then(|f| f.app().map(str::to_string)),
+            family_foreground_error,
             family_recorded_mins,
             family_events,
             family_error,
@@ -712,6 +890,25 @@ mod tests {
         )
         .unwrap();
         jo.screen_time_daily_limit_mins = Some(15);
+        settings.add_child(jo).unwrap();
+        std::fs::create_dir_all(&roots.state_dir).unwrap();
+        std::fs::write(
+            crate::settings_applet_backends::state_file(roots, "family"),
+            settings.to_text(),
+        )
+        .unwrap();
+    }
+
+    /// Jo with a Paint-only allowed-apps list.
+    fn seed_family_allowlist(roots: &BackendRoots) {
+        let mut settings = crate::settings_family::FamilySettings::default();
+        let mut jo = crate::settings_family::ChildProfile::new(
+            "Jo",
+            crate::settings_family::AgeBand::Under13,
+        )
+        .unwrap();
+        jo.screen_time_daily_limit_mins = Some(15);
+        jo.allowed_apps = vec!["Paint".into()];
         settings.add_child(jo).unwrap();
         std::fs::create_dir_all(&roots.state_dir).unwrap();
         std::fs::write(
@@ -1235,13 +1432,19 @@ mod tests {
         assert_eq!(report.family_gate_error, None);
         assert_eq!(
             std::fs::read_to_string(&gate).unwrap(),
-            "crabby-family-gate 1\n\
-             child\tJo\n\
-             date\t2026-12-18\n\
-             hour\t12\n\
-             decision\tallowed\n\
-             remaining-mins\t15\n\
-             category\tnone\n"
+            format!(
+                "crabby-family-gate 3\n\
+                 child\tJo\n\
+                 date\t2026-12-18\n\
+                 hour\t12\n\
+                 decision\tallowed\n\
+                 remaining-mins\t15\n\
+                 category\tnone\n\
+                 app\tnone\n\
+                 writer-pid\t{}\n\
+                 updated-epoch-secs\t1000000\n",
+                std::process::id()
+            )
         );
         #[cfg(unix)]
         {
@@ -1257,6 +1460,17 @@ mod tests {
         assert!(!report.family_gate_published);
         assert_eq!(report.family_gate_error, None);
         assert!(!gate.exists(), "unchanged snapshot is not rewritten");
+
+        // Stamp refresh: by GATE_REFRESH_SECS the seam is
+        // republished with a fresh stamp (here usage accrual
+        // also moves remaining-mins; the isolated refresh
+        // cadence is pinned in the loop dedup test).
+        let mut input = family_input(1_000_120);
+        input.hour = 12;
+        let report = svc.tick(&input, &mut exec);
+        assert!(report.family_gate_published);
+        let text = std::fs::read_to_string(&gate).unwrap();
+        assert!(text.contains("updated-epoch-secs\t1000120\n"), "{text:?}");
 
         // Hour change republishes even at the same instant.
         let mut input = family_input(1_000_000);
@@ -1404,5 +1618,234 @@ mod tests {
             .unwrap()
             .contains("decision\tallowed\n"));
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "victim\n");
+    }
+    #[test]
+    fn family_app_identity_threads_to_report_and_gate_seam() {
+        // Jo with a Paint-only allowlist (seed_family's cap
+        // profile plus allowed_apps), app identity configured.
+        for (app, expected_launch, gate_needle) in [
+            (
+                "Paint",
+                FamilyLaunchDecision::Allowed {
+                    remaining_mins: Some(15),
+                },
+                "decision\tallowed\nremaining-mins\t15\ncategory\tnone\napp\tPaint\n",
+            ),
+            (
+                "Browser",
+                FamilyLaunchDecision::AppNotAllowed("Browser".into()),
+                "decision\tapp-not-allowed\nremaining-mins\tnone\ncategory\tnone\napp\tBrowser\n",
+            ),
+        ] {
+            let temp = TempRoots::new("gate-app");
+            let mut settings = crate::settings_family::FamilySettings::default();
+            let mut jo = crate::settings_family::ChildProfile::new(
+                "Jo",
+                crate::settings_family::AgeBand::Under13,
+            )
+            .unwrap();
+            jo.screen_time_daily_limit_mins = Some(15);
+            jo.allowed_apps = vec!["Paint".into()];
+            settings.add_child(jo).unwrap();
+            std::fs::create_dir_all(&temp.roots.state_dir).unwrap();
+            std::fs::write(
+                crate::settings_applet_backends::state_file(&temp.roots, "family"),
+                settings.to_text(),
+            )
+            .unwrap();
+            let mut config = SessionServicesConfig::new(
+                timeouts(0, 0, 0),
+                timeouts(0, 0, 0),
+                0,
+                true,
+                SessionKind::X11,
+            );
+            config.family = Some(FamilyConfig::new_with_app("Jo", None, Some(app)));
+            config.roots = Some(temp.roots.clone());
+            let mut svc = SessionServices::new(config);
+            let mut exec = FakeExecutor::default();
+            let report = svc.tick(&family_input(1_000_000), &mut exec);
+            assert_eq!(report.family_app.as_deref(), Some(app));
+            assert_eq!(report.family_launch_decision, Some(expected_launch));
+            assert!(report.family_gate_published, "{app}");
+            assert_eq!(report.family_gate_error, None);
+            let text =
+                std::fs::read_to_string(crate::family_gate::family_gate_file(&temp.roots)).unwrap();
+            assert!(text.contains(gate_needle), "{app}: {text:?}");
+        }
+        // Corrupt family state: launch decision and seam both
+        // say corrupt-state (fail closed), not bedtime.
+        let temp = TempRoots::new("gate-corrupt");
+        std::fs::create_dir_all(&temp.roots.state_dir).unwrap();
+        std::fs::write(
+            crate::settings_applet_backends::state_file(&temp.roots, "family"),
+            "family.child=garbage\n",
+        )
+        .unwrap();
+        let mut config = SessionServicesConfig::new(
+            timeouts(0, 0, 0),
+            timeouts(0, 0, 0),
+            0,
+            true,
+            SessionKind::X11,
+        );
+        config.family = Some(FamilyConfig::new("Jo", None).with_app(Some("Paint")));
+        config.roots = Some(temp.roots.clone());
+        let mut svc = SessionServices::new(config);
+        let mut exec = FakeExecutor::default();
+        let report = svc.tick(&family_input(1_000_000), &mut exec);
+        assert!(matches!(
+            report.family_launch_decision,
+            Some(FamilyLaunchDecision::CorruptState(_))
+        ));
+        assert_eq!(report.family_decision, Some(FamilyDecision::Bedtime));
+        let text =
+            std::fs::read_to_string(crate::family_gate::family_gate_file(&temp.roots)).unwrap();
+        assert!(text.contains("decision\tcorrupt-state\n"), "{text:?}");
+        assert!(text.contains("app\tPaint\n"), "{text:?}");
+    }
+
+    #[test]
+    fn foreground_feed_file_drives_identity_without_fixed_app() {
+        // No FamilyConfig app, no explicit feed: the default
+        // applets/foreground-app.txt seam under the roots is
+        // the producer, re-read every tick.
+        let temp = TempRoots::new("fg-feed");
+        seed_family_allowlist(&temp.roots);
+        let mut svc = family_services(temp.roots.clone());
+        assert!(matches!(
+            svc.foreground_app_feed(),
+            ForegroundAppFeed::File(_)
+        ));
+        let mut exec = FakeExecutor::default();
+        let gate = crate::family_gate::family_gate_file(&temp.roots);
+        let seam = crate::foreground_app::foreground_app_file(&temp.roots);
+
+        // No producer yet: unknown identity, no error, gate
+        // records app none and no launch check is claimed.
+        let report = svc.tick(&family_input(1_000_000), &mut exec);
+        assert_eq!(report.family_app, None);
+        assert_eq!(report.family_foreground_error, None);
+        assert_eq!(report.family_launch_decision, None);
+        assert!(std::fs::read_to_string(&gate)
+            .unwrap()
+            .contains("app\tnone\n"));
+
+        // Producer publishes Paint: allowed, named in gate.
+        crate::foreground_app::publish_foreground_app(&seam, Some("Paint"), 4242, 1_000_030)
+            .unwrap();
+        let report = svc.tick(&family_input(1_000_030), &mut exec);
+        assert_eq!(report.family_app.as_deref(), Some("Paint"));
+        assert_eq!(
+            report.family_launch_decision,
+            Some(FamilyLaunchDecision::Allowed {
+                remaining_mins: Some(15)
+            })
+        );
+        assert!(std::fs::read_to_string(&gate)
+            .unwrap()
+            .contains("decision\tallowed\nremaining-mins\t15\ncategory\tnone\napp\tPaint\n"));
+
+        // Foreground switches to Browser: refused by name.
+        crate::foreground_app::publish_foreground_app(&seam, Some("Browser"), 4242, 1_000_050)
+            .unwrap();
+        let report = svc.tick(&family_input(1_000_050), &mut exec);
+        assert_eq!(report.family_app.as_deref(), Some("Browser"));
+        assert_eq!(
+            report.family_launch_decision,
+            Some(FamilyLaunchDecision::AppNotAllowed("Browser".into()))
+        );
+        assert!(std::fs::read_to_string(&gate).unwrap().contains(
+            "decision\tapp-not-allowed\nremaining-mins\tnone\ncategory\tnone\napp\tBrowser\n"
+        ));
+
+        // Producer stops refreshing: past the freshness bound
+        // the identity clears to unknown (never pinned), the
+        // error is surfaced, and the gate returns to app none.
+        let report = svc.tick(&family_input(1_000_050 + 601), &mut exec);
+        assert_eq!(report.family_app, None);
+        assert!(report
+            .family_foreground_error
+            .as_deref()
+            .is_some_and(|e| e.contains("stale")));
+        assert_eq!(report.family_launch_decision, None);
+        assert!(std::fs::read_to_string(&gate)
+            .unwrap()
+            .contains("app\tnone\n"));
+
+        // Explicit none from the producer: unknown, no error.
+        crate::foreground_app::publish_foreground_app(&seam, None, 4242, 1_000_800).unwrap();
+        let report = svc.tick(&family_input(1_000_800), &mut exec);
+        assert_eq!(report.family_app, None);
+        assert_eq!(report.family_foreground_error, None);
+    }
+
+    #[test]
+    fn foreground_feed_disabled_explicit_path_and_fixed_precedence() {
+        // Disabled: a published seam is not consulted.
+        let temp = TempRoots::new("fg-disabled");
+        seed_family_allowlist(&temp.roots);
+        crate::foreground_app::publish_foreground_app(
+            &crate::foreground_app::foreground_app_file(&temp.roots),
+            Some("Browser"),
+            7,
+            1_000_000,
+        )
+        .unwrap();
+        let mut config = SessionServicesConfig::new(
+            timeouts(0, 0, 0),
+            timeouts(0, 0, 0),
+            0,
+            true,
+            SessionKind::X11,
+        );
+        config.family = Some(FamilyConfig::new("Jo", None));
+        config.roots = Some(temp.roots.clone());
+        config.foreground_app_feed = Some(ForegroundAppFeed::Disabled);
+        let mut svc = SessionServices::new(config);
+        let mut exec = FakeExecutor::default();
+        let report = svc.tick(&family_input(1_000_000), &mut exec);
+        assert_eq!(report.family_app, None);
+        assert_eq!(report.family_launch_decision, None);
+
+        // Explicit file path outside the roots is honoured.
+        let explicit = temp.base.join("elsewhere-foreground.txt");
+        crate::foreground_app::publish_foreground_app(&explicit, Some("Browser"), 7, 1_000_000)
+            .unwrap();
+        let mut config = SessionServicesConfig::new(
+            timeouts(0, 0, 0),
+            timeouts(0, 0, 0),
+            0,
+            true,
+            SessionKind::X11,
+        );
+        config.family = Some(FamilyConfig::new("Jo", None));
+        config.roots = Some(temp.roots.clone());
+        config.foreground_app_feed = Some(ForegroundAppFeed::File(FileForegroundAppSource::new(
+            explicit,
+        )));
+        let mut svc = SessionServices::new(config);
+        let report = svc.tick(&family_input(1_000_000), &mut exec);
+        assert_eq!(report.family_app.as_deref(), Some("Browser"));
+
+        // A fixed FamilyConfig app overrides the default seam
+        // (the seam says Browser, the fixed identity Paint
+        // is what gets checked).
+        let mut config = SessionServicesConfig::new(
+            timeouts(0, 0, 0),
+            timeouts(0, 0, 0),
+            0,
+            true,
+            SessionKind::X11,
+        );
+        config.family = Some(FamilyConfig::new_with_app("Jo", None, Some("Paint")));
+        config.roots = Some(temp.roots.clone());
+        let mut svc = SessionServices::new(config);
+        assert!(matches!(
+            svc.foreground_app_feed(),
+            ForegroundAppFeed::Fixed(_)
+        ));
+        let report = svc.tick(&family_input(1_000_000), &mut exec);
+        assert_eq!(report.family_app.as_deref(), Some("Paint"));
     }
 }
