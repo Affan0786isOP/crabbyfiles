@@ -8706,14 +8706,14 @@ impl SemanticApp for NotesApp {
                                     .payload
                                     .get("interval")
                                     .and_then(Json::as_u64)
-                                    .unwrap_or(1) as u16;
+                                    .unwrap_or(1)
+                                    as u16;
                                 let remaining = token
                                     .payload
                                     .get("remaining")
                                     .and_then(Json::as_u64)
                                     .map(|n| n as u32);
-                                let until =
-                                    token.payload.get("until").and_then(Json::as_i64);
+                                let until = token.payload.get("until").and_then(Json::as_i64);
                                 self.api
                                     .set_recurring_reminder(
                                         id, at, freq, interval, remaining, until, true, now,
@@ -8724,10 +8724,8 @@ impl SemanticApp for NotesApp {
                                 // anchor (e.g. the 31st across a
                                 // short month) so the undo is
                                 // exact, not a re-anchored rule.
-                                if let Some(anchor) = token
-                                    .payload
-                                    .get("anchor_day")
-                                    .and_then(Json::as_u64)
+                                if let Some(anchor) =
+                                    token.payload.get("anchor_day").and_then(Json::as_u64)
                                 {
                                     if let Some(reminder) = self
                                         .api
@@ -10406,9 +10404,9 @@ impl SemanticApp for ArchiveApp {
                             index: index(row)?,
                             new_name: text(row, "new_name")?,
                         },
-                        Some("delete") => crabby_archive::agent::AgentEditOp::Delete {
-                            index: index(row)?,
-                        },
+                        Some("delete") => {
+                            crabby_archive::agent::AgentEditOp::Delete { index: index(row)? }
+                        }
                         Some("add") => crabby_archive::agent::AgentEditOp::Add {
                             path: PathBuf::from(text(row, "path")?),
                         },

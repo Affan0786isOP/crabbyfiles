@@ -2073,10 +2073,8 @@ fn leap9_site_permissions_scheduling_and_backup_dispatch() {
 #[test]
 fn swoop_fold_in_verbs_dispatch() {
     let mut opts = P1Options::new();
-    let archive_root = std::env::temp_dir().join(format!(
-        "crabby-swoop-archive-{}",
-        std::process::id()
-    ));
+    let archive_root =
+        std::env::temp_dir().join(format!("crabby-swoop-archive-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&archive_root);
     std::fs::create_dir_all(&archive_root).unwrap();
     opts.archive_root = Some(archive_root.clone());
@@ -2141,9 +2139,7 @@ fn swoop_fold_in_verbs_dispatch() {
             ("local_vcards", Json::s("")),
             (
                 "listing_xml",
-                Json::s(
-                    "<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\"></d:multistatus>",
-                ),
+                Json::s("<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\"></d:multistatus>"),
             ),
         ]),
     )

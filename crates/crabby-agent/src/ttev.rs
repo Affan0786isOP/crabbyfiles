@@ -716,9 +716,7 @@ impl SemanticApp for TaskManagerApp {
             // Swoop inspector: path-bearing fields stay behind
             // the facade cmdline grant; the rest is process
             // metadata, sensitive like read_cmdline.
-            "process_inspector" => {
-                Some(sensitive_read(schema(&[("pid", "integer", true)])))
-            }
+            "process_inspector" => Some(sensitive_read(schema(&[("pid", "integer", true)]))),
             "set_efficiency_mode" => Some(destructive(schema(&[
                 ("pid", "integer", true),
                 ("expected_name", "string", true),
@@ -1281,23 +1279,16 @@ impl SemanticApp for TaskManagerApp {
                     .api
                     .process_inspector(arg_u64(args, "pid")? as u32, now)
                     .map_err(classify)?;
-                let opt_str_json = |v: &Option<String>| {
-                    v.as_ref().map(Json::s).unwrap_or(Json::Null)
-                };
-                let opt_num_json = |v: &Option<u64>| {
-                    v.map(|n| Json::Num(n as f64)).unwrap_or(Json::Null)
-                };
-                let strs = |v: &[&'static str]| {
-                    Json::Arr(v.iter().map(|x| Json::s(*x)).collect())
-                };
+                let opt_str_json =
+                    |v: &Option<String>| v.as_ref().map(Json::s).unwrap_or(Json::Null);
+                let opt_num_json =
+                    |v: &Option<u64>| v.map(|n| Json::Num(n as f64)).unwrap_or(Json::Null);
+                let strs = |v: &[&'static str]| Json::Arr(v.iter().map(|x| Json::s(*x)).collect());
                 Ok(CallOutcome::read(Json::obj(vec![
                     ("pid", Json::Num(s.pid as f64)),
                     ("available", Json::Bool(s.available)),
                     ("summary", Json::s(&s.summary)),
-                    (
-                        "notes",
-                        Json::Arr(s.notes.iter().map(Json::s).collect()),
-                    ),
+                    ("notes", Json::Arr(s.notes.iter().map(Json::s).collect())),
                     // Path-bearing fields are empty unless the
                     // host enabled cmdline reads (facade-enforced).
                     ("exe", opt_str_json(&s.exe)),
@@ -1309,9 +1300,7 @@ impl SemanticApp for TaskManagerApp {
                         s.affinity
                             .as_ref()
                             .map(|cpus| {
-                                Json::Arr(
-                                    cpus.iter().map(|c| Json::Num(*c as f64)).collect(),
-                                )
+                                Json::Arr(cpus.iter().map(|c| Json::Num(*c as f64)).collect())
                             })
                             .unwrap_or(Json::Null),
                     ),
@@ -1452,11 +1441,11 @@ impl SemanticApp for TaskManagerApp {
                     Some(Json::Arr(items)) => items
                         .iter()
                         .map(|i| {
-                            i.as_u64().map(|n| n as u32).ok_or_else(|| {
-                                BusError::InvalidInput {
+                            i.as_u64()
+                                .map(|n| n as u32)
+                                .ok_or_else(|| BusError::InvalidInput {
                                     reason: "cpus must be an array of integers".into(),
-                                }
-                            })
+                                })
                         })
                         .collect::<Result<Vec<_>, BusError>>()?,
                     _ => {
@@ -1481,9 +1470,7 @@ impl SemanticApp for TaskManagerApp {
                             .previous_cpus
                             .as_ref()
                             .map(|cpus| {
-                                Json::Arr(
-                                    cpus.iter().map(|c| Json::Num(*c as f64)).collect(),
-                                )
+                                Json::Arr(cpus.iter().map(|c| Json::Num(*c as f64)).collect())
                             })
                             .unwrap_or(Json::Null),
                     ),
@@ -1499,9 +1486,7 @@ impl SemanticApp for TaskManagerApp {
                             ("expected_name", Json::s(name)),
                             (
                                 "cpus",
-                                Json::Arr(
-                                    previous.iter().map(|c| Json::Num(*c as f64)).collect(),
-                                ),
+                                Json::Arr(previous.iter().map(|c| Json::Num(*c as f64)).collect()),
                             ),
                         ]),
                     ),
@@ -1567,9 +1552,11 @@ impl SemanticApp for TaskManagerApp {
                 let pid = arg_u64(&token.payload, "pid")? as u32;
                 let name = arg_str(&token.payload, "expected_name")?;
                 let cpus: Vec<u32> = match token.payload.get("cpus") {
-                    Some(Json::Arr(items)) => {
-                        items.iter().filter_map(|i| i.as_u64()).map(|n| n as u32).collect()
-                    }
+                    Some(Json::Arr(items)) => items
+                        .iter()
+                        .filter_map(|i| i.as_u64())
+                        .map(|n| n as u32)
+                        .collect(),
                     _ => Vec::new(),
                 };
                 let change = self
@@ -3708,7 +3695,10 @@ impl SemanticApp for ImageViewerApp {
                         ),
                         ("bytes_after", Json::Num(outcome.report.bytes_after as f64)),
                     ]),
-                    format!("Delete stripped copy {}", basename(&outcome.path.to_string_lossy())),
+                    format!(
+                        "Delete stripped copy {}",
+                        basename(&outcome.path.to_string_lossy())
+                    ),
                     Json::obj(vec![
                         ("op", Json::s("delete_stripped_copy")),
                         ("path", Json::s(outcome.path.to_string_lossy())),
@@ -3854,7 +3844,8 @@ impl SemanticApp for ImageViewerApp {
             }
             Some("delete_stripped_copy") => {
                 let raw = arg_str(&token.payload, "path")?;
-                let path = confine_existing(Path::new(raw), &self.write_roots, "viewer strip undo")?;
+                let path =
+                    confine_existing(Path::new(raw), &self.write_roots, "viewer strip undo")?;
                 // Only the facade's own export shape is
                 // deletable: crabby-export/<stem>-clean.<ext>.
                 // A tampered token must not become a delete verb.
@@ -3877,7 +3868,10 @@ impl SemanticApp for ImageViewerApp {
                 std::fs::remove_file(&path).map_err(|e| BusError::Failed {
                     reason: format!("delete {}: {e}", path.display()),
                 })?;
-                Ok(Json::obj(vec![("deleted", Json::s(path.to_string_lossy()))]))
+                Ok(Json::obj(vec![(
+                    "deleted",
+                    Json::s(path.to_string_lossy()),
+                )]))
             }
             _ => Err(no_undo("image_viewer")),
         }

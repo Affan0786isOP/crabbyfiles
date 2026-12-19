@@ -1420,7 +1420,9 @@ fn swoop_ttev_verbs_available_and_gated() {
         ),
         ("image_viewer.strip_metadata_copy", args(vec![])),
     ] {
-        let err = reg.call("test", id, &call_args, confirmed(), 100).unwrap_err();
+        let err = reg
+            .call("test", id, &call_args, confirmed(), 100)
+            .unwrap_err();
         assert_ne!(err.code(), "unknown_action", "{id}: {err}");
         assert_ne!(err.code(), "not_available", "{id}: {err}");
     }

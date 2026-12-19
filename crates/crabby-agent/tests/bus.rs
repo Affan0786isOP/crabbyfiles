@@ -953,7 +953,10 @@ fn files_cleanup_plan_dispatch_excludes_sensitive_and_trashes_nothing() {
             100,
         )
         .unwrap();
-    assert_eq!(plan.get("reclaimable_bytes").and_then(Json::as_u64), Some(10));
+    assert_eq!(
+        plan.get("reclaimable_bytes").and_then(Json::as_u64),
+        Some(10)
+    );
     assert_eq!(plan.get("excluded_entries").and_then(Json::as_u64), Some(1));
     let candidates = plan.get("candidates").and_then(Json::as_arr).unwrap();
     assert!(candidates.iter().all(|c| !c
@@ -961,10 +964,9 @@ fn files_cleanup_plan_dispatch_excludes_sensitive_and_trashes_nothing() {
         .and_then(Json::as_str)
         .unwrap_or("")
         .contains(".env")));
-    assert!(candidates.iter().any(|c| c
-        .get("category")
-        .and_then(Json::as_str)
-        == Some("temporary")));
+    assert!(candidates
+        .iter()
+        .any(|c| c.get("category").and_then(Json::as_str) == Some("temporary")));
     // Nothing was trashed or removed by planning.
     assert!(root.join("keep.tmp").exists());
     assert!(root.join(".env").exists());

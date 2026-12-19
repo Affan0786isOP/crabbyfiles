@@ -3539,12 +3539,7 @@ impl Agent {
         }
     }
 
-fn run_cleanup_plan(
-        &self,
-        root: PathBuf,
-        include_hidden: bool,
-        limit: usize,
-    ) -> AgentResponse {
+    fn run_cleanup_plan(&self, root: PathBuf, include_hidden: bool, limit: usize) -> AgentResponse {
         let options = crate::cleanup::CleanupOptions {
             max_entries: self.policy.max_search_visited,
             max_per_category: limit,
@@ -3666,13 +3661,13 @@ fn run_cleanup_plan(
                 other => normalized.push(other.as_os_str()),
             }
         }
-        let Some(name) = normalized.file_name().map(|n| n.to_string_lossy().into_owned())
+        let Some(name) = normalized
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
         else {
             return false;
         };
-        if !self.policy.allow_sensitive_read
-            && crabby_agent_types::is_sensitive_file_name(&name)
-        {
+        if !self.policy.allow_sensitive_read && crabby_agent_types::is_sensitive_file_name(&name) {
             return false;
         }
         if crabby_agent_types::windows_unsafe_name_reason(&name).is_some() {
