@@ -1562,7 +1562,14 @@ pub fn resample_linear(x: &[f64], from_rate: f64, to_rate: f64) -> Option<Vec<f6
         return Some(x.to_vec());
     }
     let duration = (x.len() - 1) as f64 / from_rate;
-    let out_len = (duration * to_rate).floor() as usize + 1;
+    // Bound in f64 before casting: hostile finite rates can
+    // overflow duration * to_rate to inf, whose saturating
+    // cast + 1 would overflow-panic before the cap check.
+    let samples = duration * to_rate;
+    if !finite(samples) || samples < 0.0 || samples > MAX_SIGNAL_LEN as f64 {
+        return None;
+    }
+    let out_len = samples.floor() as usize + 1;
     if out_len == 0 || out_len > MAX_SIGNAL_LEN {
         return None;
     }
@@ -3295,5 +3302,9 @@ mod tests {
         assert!(Quantity::new(f64::NAN, SiDimension::LENGTH).is_none());
         assert!(window_coefficients(Window::Hann, 0).is_none());
         assert!(resample_linear(&[1.0, 2.0], 1.0, 1e9).is_none());
+        // Hostile finite rates: duration * to_rate overflows
+        // to inf; must refuse, not overflow-panic on cast + 1.
+        assert!(resample_linear(&[1.0, 2.0], 1e-300, 1e300).is_none());
+        assert!(resample_linear(&[1.0, 2.0], 5e-324, 1e308).is_none());
     }
 }
