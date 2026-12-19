@@ -56,6 +56,9 @@ use crabby_compat::profile::{
     apply_store, load_profile_store_file, profile_templates, save_profile_store_file,
     CompatSettings, ProfileMatch, ProfileStore,
 };
+use crabby_compat::profile_status::{
+    assess_profile, render_profile_status, DetectedRuntimeSummary, PrefixCheck,
+};
 use crabby_compat::qmp::{
     parse_message, parse_outbound, Json, PasswordProtocol, QmpCommand, QmpMessage, QmpSession,
 };
@@ -1790,16 +1793,139 @@ fn describe_settings(s: &CompatSettings) -> String {
     }
 }
 
-/// `profile templates|list|resolve|add-template|remove ...`:
-/// per-app profile store (profile.rs). list/resolve are
+/// `profile show <store.txt> <id> [--prefix-registry FILE]`:
+/// read-only readiness for one stored profile (profile_status).
+/// Arguments are validated strictly before either file is read,
+/// so a malformed invocation never opens the store or registry.
+/// A missing store/registry exits 1 and is never created;
+/// corrupt lines are warned and skipped, mirroring the other
+/// profile/registry commands. Detection is presence-only, so a
+/// ready verdict is not proof the program launches. Exit 0 only
+/// when the profile is ready.
+fn profile_show_cli(args: &[String], roots: &ProbeRoots) -> ExitCode {
+    let mut positional: Vec<&str> = Vec::new();
+    let mut prefix_registry: Option<PathBuf> = None;
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--prefix-registry" => {
+                if prefix_registry.is_some() {
+                    eprintln!("--prefix-registry given twice");
+                    return usage();
+                }
+                // A flag-like value is refused, never swallowed:
+                // `--prefix-registry --bogus` is a usage error,
+                // not a registry file named `--bogus`.
+                let Some(value) = args.get(i + 1).filter(|v| !v.starts_with("--")) else {
+                    eprintln!("--prefix-registry needs a value");
+                    return usage();
+                };
+                prefix_registry = Some(PathBuf::from(value));
+                i += 1;
+            }
+            flag if flag.starts_with("--") => {
+                eprintln!("unknown flag {flag}");
+                return usage();
+            }
+            other => positional.push(other),
+        }
+        i += 1;
+    }
+    let [store_arg, id] = positional.as_slice() else {
+        return usage();
+    };
+    let file = PathBuf::from(store_arg);
+    let (store, skipped, existed) = match load_profile_store_file(&file) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("refused: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    if skipped > 0 {
+        eprintln!("warning: {skipped} corrupt profile line(s) skipped");
+    }
+    if !existed {
+        eprintln!(
+            "refused: no profile store at {} (profile show never creates it)",
+            file.display()
+        );
+        return ExitCode::from(1);
+    }
+    let Some(profile) = store.profiles().iter().find(|p| p.id == *id) else {
+        eprintln!(
+            "refused: no profile {id:?} in the store (see `profile list {}`)",
+            file.display()
+        );
+        return ExitCode::from(1);
+    };
+    // The registry, when named, is loaded even if the profile
+    // pins no prefix: a missing/corrupt registry the caller
+    // explicitly pointed at must not pass silently.
+    let registry = match &prefix_registry {
+        Some(registry_file) => {
+            let (registry, skipped, existed) = match load_registry_file(registry_file) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("refused: {e}");
+                    return ExitCode::from(1);
+                }
+            };
+            if skipped > 0 {
+                eprintln!("warning: {skipped} corrupt registry line(s) skipped");
+            }
+            if !existed {
+                eprintln!(
+                    "refused: no prefix registry at {} (profile show never creates it)",
+                    registry_file.display()
+                );
+                return ExitCode::from(1);
+            }
+            Some(registry)
+        }
+        None => None,
+    };
+    let prefix_check = match (&profile.settings.prefix_id, &registry) {
+        (Some(prefix_id), Some(registry)) => Some(match registry.get(prefix_id) {
+            Some(entry) => PrefixCheck::Found {
+                path: entry.path.display().to_string(),
+                health: inspect_prefix(&entry.path).health.label(),
+            },
+            None => PrefixCheck::MissingFromRegistry,
+        }),
+        (Some(_), None) => Some(PrefixCheck::NotChecked),
+        (None, _) => None,
+    };
+    let detected: Vec<DetectedRuntimeSummary> = detect_runtimes(roots)
+        .iter()
+        .map(DetectedRuntimeSummary::from_install)
+        .collect();
+    let status = assess_profile(profile, &detected, prefix_check.as_ref());
+    let rendered = render_profile_status(profile, &status, &detected, prefix_check.as_ref());
+    print!("{rendered}");
+    if !rendered.ends_with('\n') {
+        println!();
+    }
+    if status.is_ready() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+/// `profile templates|list|show|resolve|add-template|remove ...`:
+/// per-app profile store (profile.rs). list/show/resolve are
 /// read-only and never create the file; add-template copies a
 /// built-in template into the store (templates are unverified
 /// starting points, not per-title claims); remove edits the
 /// store only. Nothing here launches anything.
-fn profile_cli(args: &[String]) -> ExitCode {
+fn profile_cli(args: &[String], roots: &ProbeRoots) -> ExitCode {
     let Some(sub) = args.get(1).map(String::as_str) else {
         return usage();
     };
+    if sub == "show" {
+        return profile_show_cli(args, roots);
+    }
     if sub == "templates" {
         if args.len() != 2 {
             return usage();
@@ -8146,7 +8272,7 @@ fn main() -> ExitCode {
             }
             _ => usage(),
         },
-        Some("profile") => profile_cli(&args),
+        Some("profile") => profile_cli(&args, &roots),
         Some("spice") => {
             if args.get(1).map(String::as_str) == Some("client") {
                 return spice_client_cli(&args);

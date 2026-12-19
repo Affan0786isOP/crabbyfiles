@@ -50,6 +50,7 @@ pub mod prefix;
 pub mod prefix_status;
 pub mod probe;
 pub mod profile;
+pub mod profile_status;
 pub mod qmp;
 pub mod qmp_transport;
 pub mod spice;
