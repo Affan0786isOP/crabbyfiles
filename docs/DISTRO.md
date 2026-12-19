@@ -46,9 +46,11 @@ markers, workflow, package list).
   icon fallback), GRUB theme rendering on
   real UEFI firmware unverified, snapshot rollback only staged
   (`crabby-snapshot-setup` writes the snapper root config on an
-  installed btrfs root, staged automatically at boot by
-  `crabby-snapshot-setup.service`; `/.snapshots` subvolume
-  conversion and real snapshot/rollback proof still owed).
+  installed btrfs root and creates/converts `/.snapshots` as a
+  btrfs subvolume when the `btrfs` binary is present, staged
+  automatically at boot by `crabby-snapshot-setup.service`;
+  first real snapper run and real snapshot/rollback proof
+  still owed).
 <!-- current-state:end -->
 
 ## Why a spin
@@ -95,7 +97,7 @@ session desktop; Openbox remains only the WM.)
   tools, `snapper`/`timeshift` for the update snapshot gate,
   `pactl`/`udisksctl`/`upower`/`rfkill`/`brightnessctl`
   userspace, locale/keyboard/tzdata). Validator-pinned for
-  presence only; snapshot configuration, a real polkit run
+  presence only; a first real snapper run, a real polkit run
   and hardware function remain owed. No xterm and no Firefox:
   Crabby Terminal/Browser are the defaults.
 - `includes.chroot/` — suite binaries + generated `.desktop`
@@ -105,20 +107,42 @@ session desktop; Openbox remains only the WM.)
   update wrappers, the snapshot-setup systemd oneshot, branding
   (hostname `crabby`, os-release
   overlay hook). `crabby-snapshot-setup` (`--status`/`--plan`/
-  `--apply`/`--boot-apply`) stages the snapper `root` config and
-  `/.snapshots` on an installed btrfs root with snapper present,
-  refusing (writing nothing) a live session, a non-btrfs root,
-  absent snapper, an existing config, or symlinked paths;
-  timeshift is reported only, since configuring it needs a
-  backup-device choice. `crabby-snapshot-setup.service` runs
-  `--boot-apply` every boot (gated off recovery/smoke boots):
-  not-applicable systems log a skip and exit 0, an installed
-  btrfs root is staged once, later boots are idempotent, and an
-  interrupted staging (config present, `/.snapshots` missing) is
-  completed without touching the config. Staging and boot
-  wiring are fixture-tested; converting `/.snapshots` to a real
-  btrfs subvolume and proving snapshot/rollback on a real
-  installed system are still owed.
+  `--apply`/`--boot-apply`/`--convert-subvolume`) stages the
+  snapper `root` config and `/.snapshots` on an installed btrfs
+  root with snapper present, refusing (writing nothing) a live
+  session, a non-btrfs root, absent snapper, an existing
+  config, or symlinked paths; timeshift is reported only,
+  since configuring it needs a backup-device choice. When the
+  `btrfs` binary is present, `--apply` creates `/.snapshots`
+  directly as a btrfs subvolume (0750); if creation fails or
+  `btrfs` is absent it falls back to a plain directory, notes
+  the conversion still owed, and still succeeds.
+  `--convert-subvolume` converts an empty plain `/.snapshots`
+  directory to a subvolume (an existing subvolume is reported
+  as such, exit 0) and refuses a non-empty plain directory —
+  snapshot data is never moved, so that conversion stays
+  manual — as well as a symlink, a missing or non-directory
+  `/.snapshots`, no snapper config, or absent `btrfs`; a
+  create failure after removing the empty directory restores
+  a plain 0750 directory. `--status` names the state
+  (subvolume, plain directory with conversion owed, or
+  non-empty plain directory needing manual conversion)
+  without changing its ready/exit semantics, and `--plan` is
+  state-aware about subvolume creation/conversion owed.
+  `crabby-snapshot-setup.service` runs `--boot-apply` every
+  boot (gated off recovery/smoke boots): not-applicable
+  systems log a skip and exit 0, an installed btrfs root is
+  staged once, later boots are idempotent, an interrupted
+  staging (config present, `/.snapshots` missing) is completed
+  without touching the config (as a subvolume when `btrfs` is
+  present), and an already-ready system with an empty plain
+  `/.snapshots` has it converted; a non-empty directory or
+  absent `btrfs` logs the conversion still owed and exits 0,
+  never failing the boot. Staging, boot wiring and subvolume
+  creation/conversion are fixture-tested with a fake `btrfs`
+  binary; a first real snapper run and proving
+  snapshot/rollback on a real installed system are still
+  owed, and no real-hardware result is claimed.
 - Boot: BIOS + UEFI (live-build default), live user `crabby`
   autologin; isolinux splash + GRUB theme wired by the guarded
   0910 hook, which also derives the opt-in persistent entry
@@ -172,9 +196,11 @@ of this exact profile has not been observed yet.
   and a guarded apply journal (`crabby-update`), but there is
   no Crabby suite update channel inside the image yet, and
   update rollback is staged only (`crabby-snapshot-setup`
-  snapper config on btrfs; subvolume conversion and real
-  snapshot/rollback proof owed, timeshift device choice not
-  automated).
+  snapper config plus `/.snapshots` subvolume
+  creation/conversion on btrfs when the `btrfs` binary is
+  present, with non-empty plain-directory conversion left
+  manual; first real snapper run and real snapshot/rollback
+  proof owed, timeshift device choice not automated).
 - X11 session only; Wayland session waits on real-compositor proof.
 - Signing: ISO checksums published; Secure Boot shim signing is Debian's
   (inherited), our binary inside is unsigned like other downloads.
