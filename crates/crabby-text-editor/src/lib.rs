@@ -53,6 +53,7 @@ pub mod leap17;
 pub mod leap18;
 pub mod leap19;
 pub mod leap20;
+pub mod leap21;
 pub mod links;
 pub mod lsp;
 pub mod macros;
