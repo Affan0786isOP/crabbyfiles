@@ -1482,6 +1482,13 @@ pub const CHROME_KEYS: &[&str] = &[
     "deep_compositor",
     "deep_session",
     "deep_a11y",
+    "watch_index",
+    "props_dbus",
+    "proto_wayland",
+    "wasm_deep",
+    "hardened_ipp",
+    "inhibit_session",
+    "tree_a11y",
     "add_tile",
     "remove_tile",
     "reset",
@@ -1629,6 +1636,13 @@ const EN: &[(&str, &str)] = &[
     ("deep_compositor", "Deep compositor"),
     ("deep_session", "Deep session"),
     ("deep_a11y", "Deep access"),
+    ("watch_index", "Watch index"),
+    ("props_dbus", "D-Bus props"),
+    ("proto_wayland", "Wayland proto"),
+    ("wasm_deep", "WASM deep"),
+    ("hardened_ipp", "IPP hardened"),
+    ("inhibit_session", "Inhibitors"),
+    ("tree_a11y", "A11y tree"),
 ];
 
 const FR: &[(&str, &str)] = &[
@@ -1790,6 +1804,13 @@ const FR: &[(&str, &str)] = &[
     ("deep_compositor", "Compositeur profond"),
     ("deep_session", "Session profonde"),
     ("deep_a11y", "Accès profond"),
+    ("watch_index", "Index surveillé"),
+    ("props_dbus", "Props D-Bus"),
+    ("proto_wayland", "Proto Wayland"),
+    ("wasm_deep", "WASM profond"),
+    ("hardened_ipp", "IPP durci"),
+    ("inhibit_session", "Inhibiteurs"),
+    ("tree_a11y", "Arbre accès"),
 ];
 
 const ES: &[(&str, &str)] = &[
@@ -1948,6 +1969,13 @@ const ES: &[(&str, &str)] = &[
     ("deep_compositor", "Compositor profundo"),
     ("deep_session", "Sesión profunda"),
     ("deep_a11y", "Acceso profundo"),
+    ("watch_index", "Índice vigilado"),
+    ("props_dbus", "Props D-Bus"),
+    ("proto_wayland", "Proto Wayland"),
+    ("wasm_deep", "WASM profundo"),
+    ("hardened_ipp", "IPP reforzado"),
+    ("inhibit_session", "Inhibidores"),
+    ("tree_a11y", "Árbol acceso"),
 ];
 
 const DE: &[(&str, &str)] = &[
@@ -2107,6 +2135,13 @@ const DE: &[(&str, &str)] = &[
     ("deep_compositor", "Tiefer Compositor"),
     ("deep_session", "Tiefe Sitzung"),
     ("deep_a11y", "Tiefer Zugang"),
+    ("watch_index", "Index-Wache"),
+    ("props_dbus", "D-Bus-Props"),
+    ("proto_wayland", "Wayland-Protokoll"),
+    ("wasm_deep", "WASM tief"),
+    ("hardened_ipp", "IPP gehärtet"),
+    ("inhibit_session", "Inhibitoren"),
+    ("tree_a11y", "A11y-Baum"),
 ];
 
 const AR: &[(&str, &str)] = &[
@@ -2240,6 +2275,13 @@ const AR: &[(&str, &str)] = &[
     ("deep_compositor", "مؤلف عميق"),
     ("deep_session", "جلسة عميقة"),
     ("deep_a11y", "وصول عميق"),
+    ("watch_index", "مراقبة الفهرس"),
+    ("props_dbus", "خصائص D-Bus"),
+    ("proto_wayland", "بروتوكول Wayland"),
+    ("wasm_deep", "WASM عميق"),
+    ("hardened_ipp", "IPP محصّن"),
+    ("inhibit_session", "المثبطات"),
+    ("tree_a11y", "شجرة الوصول"),
 ];
 
 // ---------- shell accessibility tree ----------

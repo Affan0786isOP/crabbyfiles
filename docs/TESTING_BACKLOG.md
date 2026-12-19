@@ -2522,6 +2522,97 @@ app, the testing still owed before the app can be called done.
       i18n, high-DPI; Windows/macOS/Linux real-host
       equivalents for every leg above. Previews and stored
       prefs here claim none of it.
+## Shell host next-depth legs watch/D-Bus-props/Wayland/WASM/IPP-hardening/inhibitors/a11y-tree (2026-12-19, chief/shell-next31)
+- [x] Offline scoped tests + CLI smoke + screenshots
+      (2026-12-19): shell lib filtered (shell_panels 35,
+      agent:: 16, core:: 36, settings_applet_backends 9,
+      host_exec 12, host_deep 6, host_next 8) 122 passed
+      (114 base + 8 new shell_next31 tests: indexer watch
+      diff 1/1/1/1/2 + debounce + cache invalidation +
+      600-file scale + corruption recovery with
+      rename-aside and snapshot 0600; D-Bus Properties
+      Get ss encode + allowlist refusals, a{sv} fixture
+      parse, signal-rule allowlist, honest unavailable;
+      Wayland global round-trip, output model + refusals,
+      seat caps, handshake machine, X11 setup fixture;
+      WASM deep validation + 4 hostile-variant refusals,
+      audit log 0600, update/rollback + tamper refusal;
+      IPP deep parse states/reasons, every truncation
+      prefix refused, mutation sweep, HTTP framing;
+      inhibitor model decisions/release/refusals, idle
+      hint, property diff; AT-SPI tree walk caps,
+      announcement queue order/expiry/coalescing,
+      magnification clamp; agent assess4 plan-only with
+      every execute-shaped op refused); shell bin 36
+      passed; crabby-agent shell_apps 11 + catalog_pin 1
+      passed (catalog pin measured 853 = 851 + 2 from the
+      pin test failure output, then updated and re-run
+      green). CLI smoke in an isolated HOME/scoped state
+      dir only: indexer watch (1 added, 1 changed, 1
+      removed, 1 renamed, 2 same; 600-file scale measured
+      8 ms; corruption detected and rebuilt) +
+      watch-counts, dbus props (5 Get encoded, a{sv}
+      parsed, 200 prefixes/67 mutations, live
+      unavailable: no session bus on this VM), wayland
+      proto (6 globals, output/seat/handshake models,
+      X11 fixture, live unavailable), wasm deep (accepted
+      + 4/4 refusals, audit log, rollback restored
+      1.0.0), ipp hardened (states/reasons parsed, 318
+      prefixes/318 mutations, HTTP framing, live
+      unavailable on 127.0.0.1:631), session inhibit
+      (3 locks, idle hint, 3-key diff), a11y tree (13
+      nodes, queue order, viewport clamp), assess
+      wasm-deep-plan ok, assess ipp-print/power-off/
+      unlock exit 1, wasm run/session switch exit 2
+      usage; snapshot/audit/journal/locks files 0600.
+      What was really executed: everything above inside
+      isolated test HOME / explicitly scoped state dirs,
+      read-only socket stat and the localhost-only
+      connect probe; what is modelled/fixture: see
+      CORE_SUITE_GAPS shell-next31 table (no session
+      bus/CUPS/compositor/AT-SPI service on this VM, no
+      IPP sent live, no third-party code, no
+      power/print/compositor/session execution). 21
+      screenshots (hostnext watch/dbus-props/wayland/
+      wasm/ipp/session/a11y x Light/Dark/Glass, real
+      executor results incl. honest unavailable from
+      isolated HOMEs via CRABBY_HOSTEXEC_CARD) read
+      visually (8 full-size + all 21 on a contact sheet;
+      opaque Glass, no overlap/tofu; rows shortened and
+      re-rendered in three rounds after first reads
+      showed ellipsis truncation); gallery header ==
+      refs == disk == 2460 (2445 ### headings, 15
+      pre-existing grouped entries untouched, refs/disk
+      sets identical, no duplicate refs). Pre-existing
+      warnings/failures documented, not chased: dead-code
+      warnings in settings.rs/settings_control_applets.rs/
+      shell_surfaces.rs/host_exec.rs, one unreachable-
+      pattern warning in main.rs, and the pre-existing
+      crabby-agent calculator expected-value typo failure
+      (not in the scoped filter). Re-runs disclosed:
+      host_next lib tests after first compile, filtered
+      lib suite, bin suite, catalog pin measured then
+      re-run, CLI smoke once, renders three rounds as
+      above, final filtered lib/bin/agent re-runs after
+      row shortening.
+- [ ] Real-host proof: D-Bus Properties Get/GetAll and
+      PropertiesChanged subscription against a live
+      session bus/login1/a11y bus; Wayland handshake/
+      registry/output/seat events against a live
+      compositor and X11 setup against a real X server;
+      IPP deep states/reasons against a real CUPS with
+      printers/jobs; inotify/fanotify indexer watch over
+      a real home directory at scale; extension runtime
+      executing third-party code under sandbox enforcement
+      with cryptographic signature verification; real
+      logind inhibitor locks, seat/session properties and
+      display-manager guest switching; AT-SPI tree/
+      announcements/magnification with a real screen
+      reader; GUI pointer/keyboard interaction with the
+      new card buttons; native-speaker i18n review;
+      high-DPI; Windows/macOS/Linux real-host runs. No
+      live enforcement beyond the scoped/fixture
+      execution is claimed until then.
 ## Shell host-depth legs indexer/D-Bus/IPP/runtime/compositor/session/a11y (2026-12-19, chief/shell-next30)
 - [x] Offline scoped tests + CLI smoke + screenshots
       (2026-12-19): shell lib filtered (shell_panels 35,

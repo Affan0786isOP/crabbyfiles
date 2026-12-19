@@ -7,6 +7,72 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Shell host next-depth legs: watch/D-Bus props/Wayland/WASM/IPP hardening/inhibitors/a11y tree (2026-12-19)
+- **Third depth layer** over the shell-next28/29/30 host
+  legs (new `host_next` module, all seven next-depth
+  candidates built, no substitution, no new dependency):
+  indexer watch (scoped polling watcher with bounded
+  snapshot diff incl. rename detection, debounce
+  coalescing model, query-cache invalidation execution,
+  generated 600-file corpus scale run with measured
+  timing labelled, index corruption detection by checksum
+  and rebuild recovery with the corrupt copy renamed
+  aside, never deleted; queries never logged, agent
+  counts only); D-Bus properties depth (own-code wire
+  subset extended to org.freedesktop.DBus.Properties
+  Get/GetAll for a fixed read-only allowlist covering
+  org.freedesktop.DBus, login1 Manager read properties
+  and a11y Status, a{sv} variant parser with string
+  values length-only, AddMatch signal-subscription model
+  for allowlisted signals, truncation/mutation no-panic
+  hardening; fixture-executed, a live bus socket is
+  stat-only in this leg and absent on this VM); Wayland/
+  X11 protocol depth (wl_registry globals encode/parse,
+  wl_output geometry/mode/scale/done model with refused
+  out-of-range scale, wl_seat capability decode, xdg
+  ping/pong serial model, handshake state machine with
+  refused illegal transitions, X11 setup-reply fixture
+  parse counts-only; live sockets stat-only, no
+  compositor control); extension WASM depth (section
+  order, import/export tables, start-function refusal,
+  memory-limit refusal over a 64-page cap,
+  non-allowlisted import refusal, function/code count
+  match; capability-gate audit-log execution in scoped
+  state; update/rollback execution over scoped version
+  slots with hash verification and tamper refusal;
+  third-party code never executes, first-party test
+  modules only, no cryptographic signature claim); IPP
+  hardening (deep response parser with printer/job state
+  enums and state-reasons models incl. additional-value
+  reasons, every truncation prefix refused, single-byte
+  mutation sweep no-panic, localhost HTTP framing fixture
+  with content-length verification and chunked refusal,
+  127.0.0.1:631 connect probe; no IPP sent live, nothing
+  prints/cancels, names counted never shown); session
+  inhibitor depth (inhibitor lock model execution in
+  scoped state with allowlisted what/mode and
+  block/delay/allowed decisions, idle-hint model,
+  seat/session property diff execution from fixtures,
+  guest-switching plan depth; no real lock, switch or
+  power action); accessibility tree depth (AT-SPI
+  tree-walk model from a fixture with node/depth caps and
+  labelled truncation, announcement priority queue with
+  assertive preemption/expiry/coalescing, magnification
+  viewport model with scale and screen clamping; no typed
+  content stored). Card buttons run the legs (Watch index
+  / D-Bus props / Wayland proto / WASM deep / IPP hardened
+  / Inhibitors / A11y tree, chrome i18n en/es/fr/de/ar);
+  CLI `surfaces hostexec indexer watch|watch-counts`,
+  `dbus props`, `wayland proto`, `wasm deep`, `ipp
+  hardened`, `session inhibit`, `a11y tree`, `assess
+  <next-plan>`. Two agent verbs `hostlegs4_state`
+  (sensitive, counts/journal tails only) and
+  `hostlegs4_assess` (host-confirmation-only, plan/assess
+  only; catalog 851 to 853, measured from the pin test).
+  On this VM the D-Bus/Wayland/IPP legs report honest
+  unavailable; no live enforcement beyond the
+  scoped/fixture execution above is claimed.
+
 ### Shell host-depth legs: indexer/D-Bus/IPP/runtime/compositor/session/a11y (2026-12-19)
 - **Second depth layer** over the shell-next28/29 host legs
   (new `host_deep` module, all seven depth candidates

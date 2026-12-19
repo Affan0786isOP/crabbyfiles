@@ -2093,6 +2093,50 @@ default-apps registry/xdg-mime, compositor display apply,
 accountsservice/logind), live enforcement and real-host
 proof in TESTING_BACKLOG.
 
+## Closed 2026-12-19 (Shell host next-depth legs, chief/shell-next31)
+
+Audit of base 603b09fb (shell-next30 depth legs landed;
+remaining depth was indexer watch execution, D-Bus
+property reads, Wayland protocol depth, WASM validation
+depth, IPP parser hardening, session inhibitor/idle
+depth and AT-SPI tree depth): all seven next-depth
+candidates built in the new `host_next` module, no
+substitution, no new dependency, existing panels not
+rebuilt. Executed vs modelled/fixture per leg:
+
+| Leg | Executed for real | Modelled / fixture / owed |
+|---|---|---|
+| Indexer watch | scoped polling watcher over the scoped demo corpus: bounded snapshot (5000-file cap, symlinks skipped) diff with added/changed/removed/renamed/same counts, debounce coalescing model, query-cache invalidation execution, generated 600-file corpus scale run (snapshot+diff timing measured and labelled), snapshot checksum corruption detection + rebuild recovery with the corrupt copy renamed aside (never deleted); snapshot/cache 0600, queries never journalled, agent counts only | inotify/fanotify watch on a real home directory at scale, background watcher daemon, multi-root corpora |
+| D-Bus properties | own-code wire subset extended to Properties.Get (ss body) and GetAll for a fixed read-only allowlist (org.freedesktop.DBus Features, login1 Manager IdleHint/InhibitorsMax, a11y Status IsEnabled/ScreenReaderEnabled; non-allowlisted reads refused in tests), a{sv} variant parser (string values length-only), AddMatch signal-rule model for allowlisted signals, truncation-prefix + mutation no-panic hardening runs; fixture-executed always, live socket stat-only (this VM: unavailable, honestly) | live property reads against a real session bus/login1/a11y bus, live signal subscription, any mutating call (no encoder exists) |
+| Wayland/X11 protocol | wl_registry.global encode/parse for 6 globals with version verification, wl_output geometry/mode/scale/done model (out-of-range scale and unknown opcode refused), wl_seat capability decode, xdg ping/pong serial model, handshake state machine (legal path to Ready, illegal jump refused), X11 setup-reply fixture parse (protocol/screens/formats counts only); live Wayland/X11 sockets stat-only (this VM: unavailable) | live handshake/registry/output/seat events against a real compositor, binding globals, moving/focusing/launching windows |
+| Extension WASM depth | deep validation: canonical section order, import/export tables, start-function refusal, memory initial/max refusal over the 64-page cap, non-allowlisted import refusal, function/code count match (4 hostile variants refused in tests); capability-gate audit-log execution in scoped state (bounded, 0600); update/rollback execution over scoped version slots with hash verification and tampered-staged refusal | executing third-party code under a real WASM runtime with cryptographic signature verification (nothing executes; FNV slot hashes are structure evidence only) |
+| CUPS IPP hardening | deep response parser (printer/job state enums, printer-state-reasons incl. additional-value keywords, job-state-reasons, queued count; names counted never shown), printer-reason severity and job-state label models, every truncation prefix refused, full single-byte mutation sweep no-panic, localhost HTTP framing fixture parse (status/content-type/content-length verified, chunked refused labelled); 127.0.0.1:631 connect probe (this VM: unavailable) | live IPP against a real CUPS (no IPP is sent live by design), supplies levels, print/cancel execution (does not exist) |
+| Session inhibitor/idle | inhibitor lock model execution persisted in scoped state (allowlisted what/mode, block/delay/allowed decisions, release re-allows, non-allowlisted refused; holder names length-only), idle-hint model (threshold + inhibitor interaction), seat/session property diff execution from fixtures (changed keys only), guest-switching plan depth | real logind inhibitor locks, live seat/session properties, display-manager guest switching, any power/session action execution (does not exist) |
+| Accessibility tree | AT-SPI tree-walk model from a fixture (13 nodes, focusable/role/depth counts, node+depth caps with labelled truncation), announcement priority-queue execution (assertive preempts polite, expiry dropped, duplicates coalesced; text length-only), magnification viewport model (scale clamped 1..=4, viewport clamped inside the screen following focus) | live AT-SPI tree reads with a screen reader, live announcements, changing magnifier/contrast live, input injection (does not exist) |
+
+Safety: scoped dirs only (absolute, no parent components,
+symlinks refused), fixed allowlists, caps/timeouts,
+network limited to a 127.0.0.1 connect probe, counts-only
+journal/agent forms, destructive recovery is
+rename-aside with backup, no
+credential/unlock/power/print/extension-execute verb or
+CLI op exists (asserted in tests). Card buttons run the
+legs (Watch index / D-Bus props / Wayland proto / WASM
+deep / IPP hardened / Inhibitors / A11y tree; chrome
+i18n en/es/fr/de/ar). Agent verbs `hostlegs4_state`
+(sensitive, counts/journal tails) and `hostlegs4_assess`
+(host-confirmation-only, plan/assess only). Catalog 851
+to 853 measured from the pin test. Remaining shell
+backlog: real-host proof of every leg in TESTING_BACKLOG
+(live session bus property reads and signal subscription,
+CUPS/IPP, compositor handshake/registry/output/seat,
+logind inhibitors/properties and display-manager
+switching, AT-SPI tree/announcements with a screen
+reader, IME, kiosk enforcement, extension runtime with
+cryptographic verification, inotify indexer watch at
+real-home scale). No live enforcement beyond the
+scoped/fixture execution above is claimed.
+
 ## Closed 2026-12-19 (Shell host-depth legs, chief/shell-next30)
 
 Audit of base 28e5d5c3 (shell-next29 executors landed;
