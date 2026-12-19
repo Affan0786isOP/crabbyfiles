@@ -1476,6 +1476,128 @@ impl AgentApi {
         result
     }
 
+    /// Kaplan–Meier median survival (Leap-11): comma-separated
+    /// times, a trailing `+` marks right-censoring, e.g.
+    /// `1,2,2.5+,3,4+`. Audit records length only.
+    pub fn kaplan_meier_median(&mut self, data: &str, now: i64) -> Result<f64, String> {
+        self.read_gate("kaplan_meier_median", now)?;
+        let result =
+            (|| {
+                if data.len() > 64 * 1024 {
+                    return Err("input too long".to_string());
+                }
+                let mut times = Vec::new();
+                let mut events = Vec::new();
+                for part in data.split(',').filter(|p| !p.trim().is_empty()) {
+                    let part = part.trim();
+                    let (num, censored) = match part.strip_suffix('+') {
+                        Some(stripped) => (stripped, true),
+                        None => (part, false),
+                    };
+                    times.push(num.trim().parse::<f64>().map_err(|_| {
+                        "times must be comma-separated, + for censored".to_string()
+                    })?);
+                    events.push(!censored);
+                }
+                let curve = crate::leap11::kaplan_meier(&times, &events)
+                    .ok_or_else(|| "times must be non-negative and finite".to_string())?;
+                crate::leap11::median_survival(&curve).ok_or_else(|| {
+                    "median survival is not identified (curve stays above 0.5)".to_string()
+                })
+            })();
+        self.log(
+            now,
+            "kaplan_meier_median",
+            format!("data text len {}", data.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Routh–Hurwitz stability (Leap-11) of a characteristic
+    /// polynomial given as comma-separated coefficients,
+    /// highest degree first. Returns `(stable, rhp_poles)`.
+    pub fn routh_stable(&mut self, coeffs: &str, now: i64) -> Result<(bool, usize), String> {
+        self.read_gate("routh_stable", now)?;
+        let result = (|| {
+            if coeffs.len() > 64 * 1024 {
+                return Err("input too long".to_string());
+            }
+            let mut values = Vec::new();
+            for part in coeffs.split(',') {
+                values.push(
+                    part.trim()
+                        .parse::<f64>()
+                        .map_err(|_| "coefficients must be comma-separated".to_string())?,
+                );
+            }
+            let stable = crate::leap11::routh_hurwitz_stable(&values)
+                .ok_or_else(|| "invalid characteristic polynomial".to_string())?;
+            let rhp = crate::leap11::routh_rhp_poles(&values)
+                .ok_or_else(|| "invalid characteristic polynomial".to_string())?;
+            Ok((stable, rhp))
+        })();
+        self.log(
+            now,
+            "routh_stable",
+            format!("coeffs text len {}", coeffs.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Zero-sum 2x2 game value (Leap-11): payoffs as
+    /// `a,b;c,d`. Returns `(value, row_mix, col_mix)` where
+    /// the mixes are P(first strategy).
+    pub fn zero_sum_value(&mut self, payoffs: &str, now: i64) -> Result<(f64, f64, f64), String> {
+        self.read_gate("zero_sum_value", now)?;
+        let result = (|| {
+            if payoffs.len() > 4096 {
+                return Err("input too long".to_string());
+            }
+            let mut rows = Vec::new();
+            for row in payoffs.split(';') {
+                let mut values = Vec::new();
+                for part in row.split(',') {
+                    values.push(
+                        part.trim()
+                            .parse::<f64>()
+                            .map_err(|_| "payoffs must be a,b;c,d".to_string())?,
+                    );
+                }
+                rows.push(values);
+            }
+            let sol = crate::leap11::zero_sum_2x2(&rows)
+                .ok_or_else(|| "payoffs must be a finite 2x2 matrix a,b;c,d".to_string())?;
+            Ok((sol.value, sol.row_mix, sol.col_mix))
+        })();
+        self.log(
+            now,
+            "zero_sum_value",
+            format!("payoffs text len {}", payoffs.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// SECDED(8,4) encode (Leap-11) of a data nibble 0..=15.
+    pub fn secded_encode(&mut self, nibble: u8, now: i64) -> Result<u8, String> {
+        self.read_gate("secded_encode", now)?;
+        let result = crate::leap11::secded84_encode(nibble)
+            .ok_or_else(|| "nibble must be in 0..=15".to_string());
+        self.log(
+            now,
+            "secded_encode",
+            format!("nibble {nibble}"),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
     /// Read-only health summary: counts, caps and policy flags
     /// only — never expression/history content — so a readonly
     /// caller can tell the facade is alive and bounded without
@@ -1952,6 +2074,50 @@ impl AgentApi {
             ActionInfo::new(
                 "markov_hitting_times",
                 "Mean hitting times for a row-stochastic matrix",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "kaplan_meier_median",
+                "Kaplan-Meier median survival of times (+ = censored)",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "routh_stable",
+                "Routh-Hurwitz stability and RHP pole count",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "zero_sum_value",
+                "Value and optimal mixes of a 2x2 zero-sum game",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "secded_encode",
+                "SECDED(8,4) encoding of a data nibble",
                 self.permissions.can_read,
                 false,
                 if self.permissions.can_read {
@@ -2691,5 +2857,43 @@ mod tests {
         assert!(denied.mmc_queue(1.0, 1.0, 2, 2).is_err());
         assert!(denied.max_flow("0>1:1", 0, 1, 3).is_err());
         assert!(denied.markov_hitting_times("1,0;0,1", 0, 4).is_err());
+    }
+
+    #[test]
+    fn leap11_agent_verbs_read_gated_and_audited() {
+        let mut api = AgentApi::new(Calculator::new(), AgentPermissions::read_only());
+        assert_eq!(api.kaplan_meier_median("1,2,2.5+,3,4+", 1).unwrap(), 3.0);
+        assert!(api.kaplan_meier_median("1+,2+", 2).is_err());
+        assert_eq!(api.routh_stable("1,6,11,6", 3).unwrap(), (true, 0));
+        assert_eq!(api.routh_stable("1,2,3,10", 4).unwrap(), (false, 2));
+        assert!(api.routh_stable("x,y", 5).is_err());
+        let (value, row_mix, col_mix) = api.zero_sum_value("1,-1;-1,1", 6).unwrap();
+        assert!(
+            value.abs() < 1e-12 && (row_mix - 0.5).abs() < 1e-12 && (col_mix - 0.5).abs() < 1e-12
+        );
+        assert!(api.zero_sum_value("1,2", 7).is_err());
+        assert_eq!(
+            api.secded_encode(0b1011, 8).unwrap(),
+            crate::leap11::secded84_encode(0b1011).unwrap()
+        );
+        assert!(api.secded_encode(16, 9).is_err());
+        assert_eq!(api.audit().len(), 9);
+        let actions = api.actions();
+        for name in [
+            "kaplan_meier_median",
+            "routh_stable",
+            "zero_sum_value",
+            "secded_encode",
+        ] {
+            assert!(
+                actions.iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        let mut denied = AgentApi::new(Calculator::new(), AgentPermissions::denied());
+        assert!(denied.kaplan_meier_median("1,2", 1).is_err());
+        assert!(denied.routh_stable("1,1", 2).is_err());
+        assert!(denied.zero_sum_value("1,0;0,1", 3).is_err());
+        assert!(denied.secded_encode(1, 4).is_err());
     }
 }
