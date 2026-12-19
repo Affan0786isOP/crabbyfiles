@@ -1131,6 +1131,19 @@ app, the testing still owed before the app can be called done.
       running and saves per job start/done/failure to
       `Completed`. Fixture evidence only, offline; the
       real-execution item below stays owed
+- [x] Installer recovery surface (2026-12-18, glint):
+      `recovery_surface` probes a journal path seam
+      (`--recovery-journal` / `CRABBY_INSTALL_JOURNAL`, no
+      guessed default) and surfaces the classifier verdict
+      as a Welcome-step banner + read-only
+      `--recovery-notice PATH` (strict rc2 args, exit 1
+      only for corrupt); corrupt journals reported never
+      ignored, missing shows nothing, resume disabled
+      until identity re-probed verified, execution stays
+      gate-refused; Light/Dark/Glass renders (gallery
+      2139); installer 235 lib + 17 bin tests, offline.
+      Fixture evidence only; identity re-probe wiring and
+      real-execution item below stay owed
 - [ ] Helper writes the recovery journal during real
       execution + real recovery resume proof: journal
       placement (target vs live medium) settled, resume

@@ -7,6 +7,22 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Installer recovery surface (2026-12-18)
+- **Interrupted installs are surfaced in the wizard**: new
+  `recovery_surface` module probes an install journal
+  (`--recovery-journal PATH` or `CRABBY_INSTALL_JOURNAL`;
+  no default path is guessed) and shows a Welcome-step
+  banner with the classifier verdict (resume-available /
+  manual-intervention / identity-mismatch / not-started /
+  completed / corrupt-refused), jobs recorded done, target
+  and mode. A present-but-corrupt journal is reported,
+  never silently ignored; a missing one shows nothing.
+  Resume stays disabled until disk/manifest identity is
+  re-probed to a verified match, and execution remains
+  gate-refused. Read-only `--recovery-notice PATH` prints
+  the same notice (exit 1 only for a corrupt journal).
+  Light/Dark/Glass Welcome renders added (gallery 2139).
+
 ### Sandbox resume execution (2026-12-18)
 - **Interrupted journaled sandbox runs can resume**: new
   `execute_sandbox_resume` and helper

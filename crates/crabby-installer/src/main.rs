@@ -43,6 +43,9 @@ use crabby_installer::model::{
 use crabby_installer::persistence::{
     check_conf, read_conf_file, status_from_facts, Encryption, PersistencePlan, TEMPLATE_CONF,
 };
+use crabby_installer::recovery_surface::{
+    notice_lines, probe_recovery_path, recovery_journal_path, RecoveryKind, RecoveryNotice,
+};
 use crabby_installer::wizard_run::{
     JobRowState, PassphraseEntry, PassphraseField, PkexecTransport, RunPhase, WizardRun,
 };
@@ -109,6 +112,13 @@ struct App {
     /// has rendered a sealable plan (and for the demo run,
     /// which therefore cannot dispatch).
     summary_digest: Option<String>,
+    /// Interrupted-install recovery notice probed at launch
+    /// from the configured install journal
+    /// (`recovery_surface`); `None` when no journal was
+    /// configured or none exists there. Informational only
+    /// on the Welcome step: resume execution stays
+    /// gate-refused, so the banner registers no hit regions.
+    recovery: Option<RecoveryNotice>,
 }
 
 impl App {
@@ -132,6 +142,7 @@ impl App {
             typed_device: String::new(),
             passphrase: PassphraseEntry::new(),
             summary_digest: None,
+            recovery: None,
         }
     }
 
@@ -1346,8 +1357,79 @@ fn draw_installer(
             );
             y += 26.0;
             let col_w = (cw - 24.0) * 0.52;
+            // Recovery banner above the language list when a
+            // journal was probed at launch. Informational
+            // only (no hit regions): resume execution stays
+            // gate-refused. Language rows shift down by the
+            // banner height; the requirements column keeps
+            // its place beside it.
+            let mut rows_y = y;
+            if let Some(notice) = &app.recovery {
+                let tone = match notice.kind {
+                    RecoveryKind::ManualIntervention
+                    | RecoveryKind::IdentityMismatch
+                    | RecoveryKind::CorruptRefused => pal.warn,
+                    RecoveryKind::Completed => pal.good,
+                    RecoveryKind::ResumeAvailable | RecoveryKind::NotStarted => pal.accent,
+                };
+                let inner_w = col_w - 32.0;
+                let mut lines: Vec<String> = notice
+                    .lines
+                    .iter()
+                    .flat_map(|line| text.wrap(line, 12.0, inner_w, 4))
+                    .collect();
+                if lines.len() > 3 {
+                    // Mark the cut instead of ending mid-thought.
+                    lines.truncate(3);
+                    lines[2] = text.fit(&format!("{} …", lines[2]), 12.0, inner_w);
+                }
+                let banner_h = 58.0 + lines.len() as f32 * 15.0;
+                let banner = Rect::new(x, y, col_w, banner_h);
+                p.rounded_rect(banner, 12.0, pal.surface1);
+                p.border(banner, 12.0, 1.5, tone);
+                text.draw_bold(
+                    p,
+                    &text.fit(&notice.headline, 14.0, inner_w),
+                    x + 16.0,
+                    y + 22.0,
+                    14.0,
+                    tone,
+                );
+                for (i, line) in lines.iter().enumerate() {
+                    text.draw(
+                        p,
+                        line,
+                        x + 16.0,
+                        y + 40.0 + i as f32 * 15.0,
+                        12.0,
+                        pal.muted,
+                    );
+                }
+                let actions = format!(
+                    "Resume: {} · Start over: {} · execution gate-refused",
+                    if notice.resume_enabled {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    },
+                    if notice.start_over_enabled {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    },
+                );
+                text.draw(
+                    p,
+                    &text.fit(&actions, 12.0, inner_w),
+                    x + 16.0,
+                    y + 46.0 + lines.len() as f32 * 15.0,
+                    12.0,
+                    pal.ink,
+                );
+                rows_y = y + banner_h + 12.0;
+            }
             for (i, (label, code)) in LANGUAGES.iter().enumerate() {
-                let r = Rect::new(x, y + i as f32 * 46.0, col_w, 40.0);
+                let r = Rect::new(x, rows_y + i as f32 * 46.0, col_w, 40.0);
                 row(
                     text,
                     p,
@@ -2953,6 +3035,8 @@ struct Args {
     install_probe_token: Option<String>,
     sandbox_digest: Option<String>,
     journal_status: Option<String>,
+    recovery_journal: Option<String>,
+    recovery_notice: Option<String>,
     demo: bool,
     probed: bool,
     help: bool,
@@ -2992,6 +3076,8 @@ fn parse_args_from<I: Iterator<Item = String>>(args: I) -> Result<Args, String> 
         install_probe_token: None,
         sandbox_digest: None,
         journal_status: None,
+        recovery_journal: None,
+        recovery_notice: None,
         demo: false,
         probed: false,
         help: false,
@@ -3017,6 +3103,8 @@ fn parse_args_from<I: Iterator<Item = String>>(args: I) -> Result<Args, String> 
             "--sandbox-image" => Some("--sandbox-image"),
             "--sandbox-digest" => Some("--sandbox-digest"),
             "--journal-status" => Some("--journal-status"),
+            "--recovery-journal" => Some("--recovery-journal"),
+            "--recovery-notice" => Some("--recovery-notice"),
             "--write-install-probe-token" => Some("--write-install-probe-token"),
             "--demo" => Some("--demo"),
             "--probed" => Some("--probed"),
@@ -3057,6 +3145,10 @@ fn parse_args_from<I: Iterator<Item = String>>(args: I) -> Result<Args, String> 
             "--sandbox-image" => a.sandbox_image = Some(value(&mut it, "--sandbox-image")?),
             "--sandbox-digest" => a.sandbox_digest = Some(value(&mut it, "--sandbox-digest")?),
             "--journal-status" => a.journal_status = Some(value(&mut it, "--journal-status")?),
+            "--recovery-journal" => {
+                a.recovery_journal = Some(value(&mut it, "--recovery-journal")?)
+            }
+            "--recovery-notice" => a.recovery_notice = Some(value(&mut it, "--recovery-notice")?),
             "--write-install-probe-token" => {
                 a.install_probe_root = Some(value(&mut it, "--write-install-probe-token")?);
                 a.install_probe_token = Some(value(&mut it, "--write-install-probe-token")?);
@@ -3106,6 +3198,7 @@ fn parse_args_from<I: Iterator<Item = String>>(args: I) -> Result<Args, String> 
         ("--probe-hardware", a.probe_hardware),
         ("--sandbox-image", a.sandbox_image.is_some()),
         ("--journal-status", a.journal_status.is_some()),
+        ("--recovery-notice", a.recovery_notice.is_some()),
         (
             "--write-install-probe-token",
             a.install_probe_root.is_some(),
@@ -3139,6 +3232,7 @@ fn parse_args_from<I: Iterator<Item = String>>(args: I) -> Result<Args, String> 
     if !modes.is_empty() {
         let gui: Vec<&str> = [
             ("--theme", a.theme.is_some()),
+            ("--recovery-journal", a.recovery_journal.is_some()),
             ("--render", a.render.is_some()),
             ("--step", a.step.is_some()),
             ("--fb-step", a.fb_step.is_some()),
@@ -3192,6 +3286,26 @@ mod cli_tests {
         assert!(parse(&["--first-boot", "--fb-step", "appearance"]).is_ok());
         assert!(parse(&["--demo"]).is_ok());
         assert!(parse(&["--journal-status", "journal.txt"]).is_ok());
+        assert!(parse(&["--recovery-notice", "journal.txt"]).is_ok());
+        assert!(parse(&["--recovery-journal", "journal.txt"]).is_ok());
+        // --recovery-journal is a GUI modifier like --theme:
+        // it combines with the other GUI flags.
+        let a = parse(&[
+            "--recovery-journal",
+            "journal.txt",
+            "--render",
+            "o.png",
+            "--step",
+            "welcome",
+            "--theme",
+            "dark",
+            "--demo",
+        ])
+        .unwrap();
+        assert_eq!(a.recovery_journal.as_deref(), Some("journal.txt"));
+        assert!(parse(&["--recovery-journal", "journal.txt", "--probed"]).is_ok());
+        let a = parse(&["--recovery-notice", "journal.txt"]).unwrap();
+        assert_eq!(a.recovery_notice.as_deref(), Some("journal.txt"));
     }
 
     #[test]
@@ -3223,6 +3337,14 @@ mod cli_tests {
             vec!["--journal-status"],
             vec!["--journal-status", "--probe-disks"],
             vec!["--journal-status", ""],
+            vec!["--recovery-journal", "a", "--recovery-journal", "b"],
+            vec!["--recovery-journal"],
+            vec!["--recovery-journal", "--render", "o.png"],
+            vec!["--recovery-journal", ""],
+            vec!["--recovery-notice", "a", "--recovery-notice", "b"],
+            vec!["--recovery-notice"],
+            vec!["--recovery-notice", "--probe-disks"],
+            vec!["--recovery-notice", ""],
         ] {
             assert!(parse(&v).is_err(), "{v:?}");
         }
@@ -3280,6 +3402,18 @@ mod cli_tests {
             vec!["--journal-status", "j", "--probe-disks"],
             vec!["--journal-status", "j", "--theme", "dark"],
             vec!["--journal-status", "j", "--json"],
+            // --recovery-notice is a standalone print-only
+            // mode, conflicting like --journal-status.
+            vec!["--recovery-notice", "j", "--journal-status", "k"],
+            vec!["--recovery-notice", "j", "--probe-disks"],
+            vec!["--recovery-notice", "j", "--theme", "dark"],
+            vec!["--recovery-notice", "j", "--render", "o.png"],
+            vec!["--recovery-notice", "j", "--recovery-journal", "k"],
+            vec!["--recovery-notice", "j", "--json"],
+            // --recovery-journal is GUI-only, so print-only
+            // modes refuse it like --theme.
+            vec!["--journal-status", "j", "--recovery-journal", "k"],
+            vec!["--probe-disks", "--recovery-journal", "k"],
         ] {
             assert!(parse(&v).is_err(), "{v:?}");
         }
@@ -3290,7 +3424,7 @@ const HELP: &str = "\
 Crabby Installer — Calamares-style installer prototype + first-boot wizard
 
 Usage: crabby-installer [--theme light|dark|glass] [--step <step>]
-                        [--render out.png]
+                        [--render out.png] [--recovery-journal PATH]
        crabby-installer --first-boot [--fb-step <step>] [--render out.png]
        crabby-installer --dry-run-plan [--json]
        crabby-installer --persistence-plan
@@ -3311,6 +3445,16 @@ Usage: crabby-installer [--theme light|dark|glass] [--step <step>]
                         (read-only interrupted-install recovery
                         journal: recorded plan/target/job phases
                         plus recovery verdict; writes nothing)
+       crabby-installer --recovery-notice PATH
+                        (read-only recovery notice for an
+                        interrupted-install journal: headline,
+                        progress and Resume/Start-over verdict;
+                        writes nothing; exit 1 if the journal
+                        is corrupt and recovery is refused)
+       --recovery-journal PATH (GUI modifier: probe that install
+                        journal at launch and show its recovery
+                        notice on the Welcome step; notice only,
+                        resume execution stays gate-refused)
        crabby-installer --sandbox-image IMG --sandbox-digest HEX
                         (apply sealed demo plan layout to a pre-sized regular
                         file only; inert metadata, devices/symlinks refused)
@@ -3340,6 +3484,8 @@ Usage: crabby-installer [--theme light|dark|glass] [--step <step>]
 Steps: welcome location keyboard partitions users summary install finished
 First-boot steps: welcome appearance defaults privacy updates done
 Env: CRABBY_INSTALLER_THEME / _RENDER / _STEP
+     CRABBY_INSTALL_JOURNAL (recovery journal path for the GUI
+     notice, when --recovery-journal is not given)
 
 Distro installer: dry-run only, never opens/partitions/formats
 or writes a disk. --app-install really installs the suite into
@@ -4016,6 +4162,34 @@ fn run_journal_status_cli(path: &str) -> i32 {
     0
 }
 
+/// Read-only recovery notice for the install journal at
+/// `path` (`recovery_surface` module): print the same
+/// notice the Welcome banner shows, one line per line.
+/// Nothing is written, probed beyond the journal file, or
+/// resumed. Exit codes: 0 no journal there (nothing to
+/// recover) or a notice was printed, 1 the journal is
+/// corrupt and recovery is refused. Usage errors never
+/// reach here — the strict parser refuses them with rc2
+/// in `main`.
+fn run_recovery_notice_cli(path: &str) -> i32 {
+    match probe_recovery_path(std::path::Path::new(path)) {
+        None => {
+            println!("no install journal at {path}; nothing to recover");
+            0
+        }
+        Some(notice) => {
+            for line in notice_lines(&notice) {
+                println!("{line}");
+            }
+            if notice.kind == RecoveryKind::CorruptRefused {
+                1
+            } else {
+                0
+            }
+        }
+    }
+}
+
 fn main() {
     let raw = match utf8_args(std::env::args_os().skip(1)) {
         Ok(a) => a,
@@ -4053,6 +4227,9 @@ fn main() {
     }
     if let Some(path) = &args.journal_status {
         std::process::exit(run_journal_status_cli(path));
+    }
+    if let Some(path) = &args.recovery_notice {
+        std::process::exit(run_recovery_notice_cli(path));
     }
     if args.dry_run_plan {
         let mut state = InstallerState::demo();
@@ -4287,6 +4464,23 @@ fn main() {
         crabby_installer::probe::probed_state()
     };
     let mut app = App::new(kind, mode, state);
+    // Recovery notice: probe the configured install journal
+    // (flag beats CRABBY_INSTALL_JOURNAL) once at launch so
+    // the Welcome step can banner an interrupted install.
+    // Installer mode only; first-boot never shows it. A
+    // misconfigured path is a usage error (rc2), a missing
+    // journal simply means nothing to recover.
+    if mode == GuiMode::Installer {
+        let env_journal = std::env::var("CRABBY_INSTALL_JOURNAL").ok();
+        match recovery_journal_path(args.recovery_journal.as_deref(), env_journal.as_deref()) {
+            Ok(Some(path)) => app.recovery = probe_recovery_path(&path),
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("crabby-installer: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
     if let Some(step) = args.step.or_else(|| {
         std::env::var("CRABBY_INSTALLER_STEP")
             .ok()

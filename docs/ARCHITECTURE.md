@@ -147,7 +147,7 @@ binary on the shared engine). Details: `docs/PERFORMANCE.md`.
 ## Current status (honest)
 
 Workspace: **51 crates** (50 workspace + quarantined tls-rustls),
-**2,133 screenshots** in `screenshots/`, agent registry at
+**2,139 screenshots** in `screenshots/`, agent registry at
 **691 typed actions** (674 Leap-14/Paint/Text Editor
 bundle + `notifications.list_redacted` + 16 verbs landed
 on `main` since the bundle base, re-measured 2026-12-18,
