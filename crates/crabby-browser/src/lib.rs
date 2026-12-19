@@ -55,7 +55,10 @@
 //! MessageChannel ports and `statechange`/`updatefound`
 //! firing, Leap-19), background sync and navigation preload
 //! (`service_worker`, SERVICE_WORKER.md); no
-//! push/periodic-sync (absent APIs). Message payloads travel
+//! push/periodic-sync (absent APIs). Cookies use a curated
+//! Public Suffix List subset (`public_suffix`) for same-site /
+//! `Domain=` decisions and support CHIPS partitioned cookies
+//! (`Partitioned; Secure`, keyed by top-level site). Message payloads travel
 //! as the owned `Send` clone graph in [`message_clone`]
 //! (structuredClone/BroadcastChannel share it); dispatch
 //! itself stays synchronous until the interpreter value
@@ -118,6 +121,7 @@ pub mod permissions;
 pub mod pickers;
 pub mod print;
 pub mod profile;
+pub mod public_suffix;
 pub mod reading_list;
 pub mod regex;
 pub mod restore;
@@ -211,7 +215,7 @@ pub use import_export::{
 pub use js::{
     dispatch_page_event, dispatch_page_event_detailed, drain_page_animations, run_document_scripts,
     run_document_scripts_with_runtime, sw_drop_all_worker_realms, DispatchOutcome,
-    EventDetailValue, PageRuntime, ScriptReport,
+    EventDetailValue, PageRuntime, ScriptReport, ScrollRequest,
 };
 pub use library::{
     clean_display_text, clean_sha256, clean_validator, filename_from_url, history_day_label,
