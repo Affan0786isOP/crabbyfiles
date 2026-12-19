@@ -1719,7 +1719,7 @@ app, the testing still owed before the app can be called done.
       `RuntimeDirectory` (still `--dry-run` by default) with
       test-packaging pins + mutation fixtures (dropping
       `--status-file`/`RuntimeDirectory` or desyncing the
-      seam path caught). crabby-shell tests pass offline.
+      seam path caught). crabby-shell 1010 lib + 35 bin tests pass offline.
       Fixture/model evidence only — a live UI consumer and
       live-session proof (real systemd user session
       publishing and being read back) stay owed in the
