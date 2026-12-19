@@ -3372,7 +3372,7 @@ impl Agent {
         let mut visited = 0usize;
         let mut excluded_entries = 0usize;
         let mut truncated = false;
-        let mut walk = |base: &PathBuf,
+        let walk = |base: &PathBuf,
                         visited: &mut usize,
                         excluded: &mut usize,
                         truncated: &mut bool|

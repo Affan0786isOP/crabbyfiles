@@ -2299,7 +2299,7 @@ app, the testing still owed before the app can be called done.
       connect cancel lands only when the server answers or
       the core timeout fires, by design
 
-## Swoop agent fold-in (2026-12-18, chief chunk 5, catalog 691 -> 700)
+## Swoop agent fold-in (2026-12-18, chief chunk 5, catalog 691 -> 739)
 - [ ] GUI/gallery proof for the wired verbs' surfaces in
       Light/Dark/Glass where a GUI surface exists (Notes
       recurring reminder, Archive edit dialog, Media playlist

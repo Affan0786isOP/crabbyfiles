@@ -17,8 +17,8 @@ version (currently 0.2.0, pre-release; packaging prep on
   this monitor") instead of a doomed/unsafe xrandr call; no
   monitor detected is named too. An empty mode list (probe
   learned nothing) keeps the previous validated-attempt
-  behavior. No new agent verbs; catalog stays 700.
-### Swoop agent fold-in: catalog 691 -> 700 (2026-12-18)
+  behavior. No new agent verbs; catalog stays 739.
+### Swoop agent fold-in: catalog recount 739 (2026-12-18)
 - **Thirteen swoop verbs wired into the agent bus**, none
   faked: `notes.set_recurring_reminder` (exact undo incl.
   recurrence anchor), `mail.carddav_sync_preview` (sensitive,
@@ -39,7 +39,9 @@ version (currently 0.2.0, pre-release; packaging prep on
   `image_viewer.strip_metadata_copy` were already counted
   unavailable and are now wired available (host-confirmation
   for the writers; undo restores previous nice/mask or
-  deletes the stripped copy). Catalog pin 700 everywhere
+  deletes the stripped copy). Measured catalog 739 (the old 691 pin was stale by 39:
+  730 descriptors were actually registered at fold-in base,
+  +9 newly advertised here). Catalog pin 739 everywhere
   (README, architecture, checklist, draft notes);
   `packaging/check-release-facts.py` green. Gallery
   recounted exact: header == refs == disk == 2,163; stale

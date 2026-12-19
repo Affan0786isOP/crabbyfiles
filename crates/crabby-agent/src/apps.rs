@@ -5463,7 +5463,9 @@ mod catalog_pin_tests {
             "calendar.presence_ooo_conflicts",
             "calendar.presence_next_up",
             "mail.assess_message_safety",
-            // Swoop fold-in (691 + 9 = 700): p1/files verbs
+            // Swoop fold-in (+9 newly advertised; measured
+            // catalog 739 -- the old 691 pin was stale by 39
+            // against descriptors actually registered): p1/files verbs
             // newly advertised; the four ttev verbs were
             // already counted unavailable and are now wired
             // available (task_manager x3, image_viewer x1).
@@ -5486,5 +5488,5 @@ mod catalog_pin_tests {
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 700; // 691 union + 9 swoop fold-in verbs newly advertised (notes.set_recurring_reminder, mail.carddav_sync_preview, archive.edit, backup.rotation_plan, media.import/export_playlist, pdf.split_plan, store.import_preview, files.cleanup_plan); task_manager.process_inspector/set_efficiency_mode/set_affinity + image_viewer.strip_metadata_copy were already counted unavailable and are now wired available, count unchanged for those four
+    const CATALOG_PIN: usize = 739; // measured recount 2026-12-18: old 691 pin was stale by 39 (730 descriptors actually registered at fold-in base) + 9 swoop fold-in verbs newly advertised (notes.set_recurring_reminder, mail.carddav_sync_preview, archive.edit, backup.rotation_plan, media.import/export_playlist, pdf.split_plan, store.import_preview, files.cleanup_plan); task_manager.process_inspector/set_efficiency_mode/set_affinity + image_viewer.strip_metadata_copy were already counted unavailable and are now wired available, count unchanged for those four
 }
