@@ -21,7 +21,7 @@
 //! entry text. Caps throughout; no panics.
 
 use crate::fuzzy::{damerau_levenshtein, edit_budget};
-use crate::model::History;
+use crate::model::{looks_sensitive, History};
 use std::collections::HashMap;
 
 /// Query byte cap.
@@ -38,6 +38,16 @@ pub const MAX_VOCAB: usize = 50_000;
 pub const MAX_EXPANSIONS: usize = 8;
 /// Hits returned.
 pub const MAX_BM25_HITS: usize = 256;
+/// Combined materialisation budget: total tokens indexed
+/// across all docs. Per-doc and per-search caps alone
+/// multiply (5,000 docs x 2,048 tokens); this bounds the
+/// product. Docs past the budget are not indexed (and
+/// `docs_indexed` says so).
+pub const MAX_BM25_TOTAL_TOKENS: usize = 262_144;
+/// Quoted phrases honoured per query.
+pub const MAX_BM25_PHRASES: usize = 4;
+/// Terms honoured per quoted phrase.
+pub const MAX_BM25_PHRASE_TERMS: usize = 16;
 
 /// BM25 term-frequency saturation.
 pub const BM25_K1: f64 = 1.2;
@@ -50,12 +60,17 @@ pub const BM25_B: f64 = 0.75;
 pub fn tokenize(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
+    let mut cur_chars = 0usize; // incremental: recounting is quadratic
     for c in text.chars() {
         if c.is_alphanumeric() {
-            if cur.chars().count() < 48 {
-                cur.extend(c.to_lowercase());
+            if cur_chars < 48 {
+                for lower in c.to_lowercase() {
+                    cur.push(lower);
+                    cur_chars += 1;
+                }
             }
         } else if !cur.is_empty() {
+            cur_chars = 0;
             tokens.push(std::mem::take(&mut cur));
             if tokens.len() >= MAX_BM25_TOKENS {
                 return tokens;
@@ -94,7 +109,11 @@ impl Bm25Index {
             if entry.is_sensitive() {
                 continue; // excluded and uncounted
             }
-            let tokens = tokenize(&entry.text);
+            if total_len >= MAX_BM25_TOTAL_TOKENS {
+                break; // combined materialisation budget spent
+            }
+            let mut tokens = tokenize(&entry.text);
+            tokens.truncate(MAX_BM25_TOTAL_TOKENS - total_len);
             let mut tf: HashMap<String, u32> = HashMap::new();
             for t in &tokens {
                 *tf.entry(t.clone()).or_insert(0) += 1;
@@ -243,8 +262,9 @@ fn parse_query(query: &str) -> (Vec<String>, Vec<Vec<String>>) {
                 let after = &rest[open + 1..];
                 match after.find('"') {
                     Some(close) => {
-                        let phrase = tokenize(&after[..close]);
-                        if phrase.len() > 1 {
+                        let mut phrase = tokenize(&after[..close]);
+                        phrase.truncate(MAX_BM25_PHRASE_TERMS);
+                        if phrase.len() > 1 && phrases.len() < MAX_BM25_PHRASES {
                             phrases.push(phrase.clone());
                         }
                         terms.extend(phrase);
@@ -281,6 +301,11 @@ fn phrase_present(stream: &[String], phrase: &[String]) -> bool {
 pub fn bm25_search(history: &History, query: &str, limit: usize) -> Result<Bm25Report, String> {
     if query.len() > MAX_BM25_QUERY_BYTES {
         return Err("query exceeds byte cap".into());
+    }
+    if looks_sensitive(query) {
+        // Contributions echo query terms; a sensitive
+        // query must never be reflected in a report.
+        return Err("sensitive query is refused".into());
     }
     let (terms, phrases) = parse_query(query);
     if terms.is_empty() {
@@ -354,7 +379,10 @@ fn search_index(
         }
         let mut phrase_bonus = 0.0;
         for phrase in phrases {
-            if phrase_present(&doc.stream, phrase) {
+            // Cheap pre-filter: every phrase term must be
+            // in the doc before scanning its token stream.
+            if phrase.iter().all(|t| doc.tf.contains_key(t)) && phrase_present(&doc.stream, phrase)
+            {
                 phrase_bonus += phrase.iter().map(|t| index.idf(t)).sum::<f64>() * 0.5;
             }
         }
@@ -391,6 +419,9 @@ fn search_index(
 pub fn suggest_terms(history: &History, query: &str) -> Result<Vec<(String, String)>, String> {
     if query.len() > MAX_BM25_QUERY_BYTES {
         return Err("query exceeds byte cap".into());
+    }
+    if looks_sensitive(query) {
+        return Err("sensitive query is refused".into());
     }
     let (terms, _) = parse_query(query);
     let index = Bm25Index::build(history);
@@ -505,5 +536,40 @@ mod tests {
         let r2 = bm25_search(&h, "hello hello hello", 10).unwrap();
         assert_eq!(r2.hits[0].contributions.len(), 1);
         assert_eq!(tokenize("Héllo, WÖRLD! a1"), vec!["héllo", "wörld", "a1"]);
+    }
+
+    #[test]
+    fn total_token_budget_bounds_materialisation() {
+        // 300 docs x ~2,000 tokens would materialise
+        // ~600k token strings under per-doc caps alone.
+        let big = "word ".repeat(2_000);
+        let texts: Vec<&str> = vec![big.as_str(); 300];
+        let h = history(&texts);
+        let r = bm25_search(&h, "word", 10).unwrap();
+        assert!(r.docs_indexed < 300);
+        assert!(r.docs_indexed * 2_000 <= MAX_BM25_TOTAL_TOKENS + 2_000);
+        assert!(!r.hits.is_empty());
+    }
+
+    #[test]
+    fn phrase_caps_enforced() {
+        let query = (0..50)
+            .map(|i| format!("\"alpha{i} beta{i}\""))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let (_, phrases) = parse_query(&query);
+        assert_eq!(phrases.len(), MAX_BM25_PHRASES);
+        let long_phrase = format!("\"{}\"", "word ".repeat(100));
+        let (_, phrases2) = parse_query(&long_phrase);
+        assert_eq!(phrases2.len(), 1);
+        assert!(phrases2[0].len() <= MAX_BM25_PHRASE_TERMS);
+    }
+
+    #[test]
+    fn sensitive_query_refused_not_echoed() {
+        let h = history(&["ordinary entry"]);
+        let secret_query = "ghp_1234567890abcdefghij";
+        assert!(bm25_search(&h, secret_query, 10).is_err());
+        assert!(suggest_terms(&h, secret_query).is_err());
     }
 }
