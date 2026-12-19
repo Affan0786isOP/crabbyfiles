@@ -2237,3 +2237,480 @@ mod tests {
         assert!(fixed.keyboard.shortcuts.iter().all(|sc| sc.id != "bad"));
     }
 }
+
+// ---------------------------------------------------------------------
+// Backend executor: apply input settings to the host (real argv)
+// ---------------------------------------------------------------------
+//
+// Linux legs go through GNOME `gsettings` (peripherals schemas,
+// read back) plus `setxkbmap` for the XKB layout; Windows through
+// the HKCU Mouse/Keyboard registry values Explorer actually reads;
+// macOS through `defaults`. Pen/touch and driver-specific touchpad
+// tuning have no stock unprivileged host command, so those legs are
+// refused with the reason (the Crabby compositor applies them
+// itself) instead of being faked.
+
+use crate::settings_backends::{valid_host_token, CommandRunner, HostApply, HostOutcome};
+use crate::settings_personalization::OsKind;
+
+/// Pointer speed percent (100 = default) as a GNOME `-1.0..=1.0`
+/// speed / macOS scaling factor base.
+pub fn gnome_pointer_speed(speed_pct: u16) -> f64 {
+    ((f64::from(speed_pct) - 100.0) / 100.0).clamp(-1.0, 1.0)
+}
+
+pub fn apply_input_with(runner: &dyn CommandRunner, os: OsKind, s: &InputSettings) -> HostOutcome {
+    let mut a = HostApply::new();
+    let p = &s.pointer;
+    let t = &s.touchpad;
+    let k = &s.keyboard;
+    match os {
+        OsKind::Linux => {
+            let mouse = "org.gnome.desktop.peripherals.mouse";
+            a.gsettings(
+                runner,
+                "pointer speed",
+                mouse,
+                "speed",
+                &format!("{:.2}", gnome_pointer_speed(p.speed_pct)),
+            );
+            a.gsettings(
+                runner,
+                "pointer accel profile",
+                mouse,
+                "accel-profile",
+                match p.accel_profile {
+                    AccelProfile::Flat => "flat",
+                    AccelProfile::Adaptive | AccelProfile::Custom => "adaptive",
+                },
+            );
+            if p.accel_profile == AccelProfile::Custom {
+                a.leg_refused("custom accel ceiling",
+                    "GNOME has no custom ceiling; adaptive profile applied, ceiling stays Crabby-only");
+            }
+            a.gsettings_bool(
+                runner,
+                "natural scroll",
+                mouse,
+                "natural-scroll",
+                p.natural_scroll,
+            );
+            a.gsettings_bool(
+                runner,
+                "left-handed",
+                mouse,
+                "left-handed",
+                p.primary_button == PrimaryButton::Right,
+            );
+            a.gsettings(
+                runner,
+                "double-click time",
+                mouse,
+                "double-click",
+                &p.double_click_ms.to_string(),
+            );
+            a.gsettings_bool(
+                runner,
+                "middle-click emulation",
+                mouse,
+                "middle-click-emulation",
+                p.middle_click_emulation,
+            );
+            let pad = "org.gnome.desktop.peripherals.touchpad";
+            a.gsettings(
+                runner,
+                "touchpad enabled",
+                pad,
+                "send-events",
+                if t.enabled { "enabled" } else { "disabled" },
+            );
+            a.gsettings_bool(runner, "tap to click", pad, "tap-to-click", t.tap_to_click);
+            a.gsettings_bool(runner, "tap and drag", pad, "tap-and-drag", t.tap_and_drag);
+            a.gsettings_bool(runner, "drag lock", pad, "tap-and-drag-lock", t.drag_lock);
+            a.gsettings_bool(
+                runner,
+                "two-finger scroll",
+                pad,
+                "two-finger-scrolling-enabled",
+                t.two_finger_scroll,
+            );
+            a.gsettings_bool(
+                runner,
+                "edge scroll",
+                pad,
+                "edge-scrolling-enabled",
+                t.edge_scroll,
+            );
+            a.gsettings_bool(
+                runner,
+                "touchpad natural scroll",
+                pad,
+                "natural-scroll",
+                t.natural_scroll,
+            );
+            a.gsettings_bool(
+                runner,
+                "disable while typing",
+                pad,
+                "disable-while-typing",
+                t.disable_while_typing,
+            );
+            a.gsettings(
+                runner,
+                "touchpad speed",
+                pad,
+                "speed",
+                &format!("{:.2}", gnome_pointer_speed(t.sensitivity_pct)),
+            );
+            a.gsettings(
+                runner,
+                "touchpad click method",
+                pad,
+                "click-method",
+                match t.click_method {
+                    ClickMethod::ButtonAreas => "areas",
+                    ClickMethod::ClickFinger => "fingers",
+                },
+            );
+            a.leg_refused(
+                "touchpad gestures",
+                "GNOME exposes no stock gesture-action setting; Crabby compositor applies them",
+            );
+            let kb = "org.gnome.desktop.peripherals.keyboard";
+            a.gsettings_bool(runner, "key repeat", kb, "repeat", k.repeat_enabled);
+            a.gsettings(
+                runner,
+                "repeat delay",
+                kb,
+                "delay",
+                &k.repeat_delay_ms.to_string(),
+            );
+            a.gsettings(
+                runner,
+                "repeat interval",
+                kb,
+                "repeat-interval",
+                &k.repeat_interval_ms.to_string(),
+            );
+            a.gsettings_bool(
+                runner,
+                "num lock state",
+                kb,
+                "numlock-state",
+                k.num_lock_on_start,
+            );
+            // Layout via setxkbmap (X11/XWayland) + caps remap via
+            // GNOME xkb-options (Wayland session).
+            if valid_host_token(&k.layout) && (k.variant.is_empty() || valid_host_token(&k.variant))
+            {
+                if k.variant.is_empty() {
+                    a.command(runner, "keyboard layout", &["setxkbmap", &k.layout]);
+                } else {
+                    a.command(
+                        runner,
+                        "keyboard layout",
+                        &["setxkbmap", &k.layout, "-variant", &k.variant],
+                    );
+                }
+            } else {
+                a.leg_refused("keyboard layout", "layout/variant is not a safe XKB token");
+            }
+            a.gsettings(
+                runner,
+                "caps lock behavior",
+                "org.gnome.desktop.input-sources",
+                "xkb-options",
+                match k.caps_lock {
+                    CapsLockBehavior::Caps => "[]",
+                    CapsLockBehavior::Ctrl => "['caps:ctrl_modifier']",
+                    CapsLockBehavior::Escape => "['caps:escape']",
+                    CapsLockBehavior::Disabled => "['caps:none']",
+                },
+            );
+        }
+        OsKind::Windows => {
+            let mouse = r"HKCU\Control Panel\Mouse";
+            a.reg_string(
+                runner,
+                "swap mouse buttons",
+                mouse,
+                "SwapMouseButtons",
+                if p.primary_button == PrimaryButton::Right {
+                    "1"
+                } else {
+                    "0"
+                },
+            );
+            a.reg_string(
+                runner,
+                "double-click speed",
+                mouse,
+                "DoubleClickSpeed",
+                &p.double_click_ms.to_string(),
+            );
+            a.reg_string(
+                runner,
+                "wheel scroll lines",
+                mouse,
+                "WheelScrollLines",
+                &p.scroll_lines.to_string(),
+            );
+            // Enhance pointer precision: MouseSpeed 0 = flat, 1 =
+            // adaptive with the classic thresholds.
+            let (speed, t1, t2) = match p.accel_profile {
+                AccelProfile::Flat => ("0", "0", "0"),
+                AccelProfile::Adaptive | AccelProfile::Custom => ("1", "6", "10"),
+            };
+            a.reg_string(runner, "pointer accel", mouse, "MouseSpeed", speed);
+            a.reg_string(
+                runner,
+                "pointer accel threshold 1",
+                mouse,
+                "MouseThreshold1",
+                t1,
+            );
+            a.reg_string(
+                runner,
+                "pointer accel threshold 2",
+                mouse,
+                "MouseThreshold2",
+                t2,
+            );
+            if p.accel_profile == AccelProfile::Custom {
+                a.leg_refused(
+                    "custom accel ceiling",
+                    "Windows has no custom ceiling value; adaptive thresholds applied",
+                );
+            }
+            a.leg_refused(
+                "pointer speed percent",
+                "Windows pointer speed is a binary MouseSensitivity curve Crabby does not rewrite",
+            );
+            a.leg_refused("natural scroll",
+                "Windows scroll direction is per-device (FlipFlopWheel, admin/driver); not rewritten");
+            let kb = r"HKCU\Control Panel\Keyboard";
+            // KeyboardDelay 0..=3 (~250ms steps), KeyboardSpeed 0..=31.
+            let delay = ((u32::from(k.repeat_delay_ms).saturating_sub(250)) / 250).min(3);
+            let speed = (31u32)
+                .saturating_sub(u32::from(k.repeat_interval_ms) / 16)
+                .min(31);
+            a.reg_string(
+                runner,
+                "keyboard delay",
+                kb,
+                "KeyboardDelay",
+                &delay.to_string(),
+            );
+            a.reg_string(
+                runner,
+                "keyboard speed",
+                kb,
+                "KeyboardSpeed",
+                &speed.to_string(),
+            );
+            a.leg_refused(
+                "touchpad settings",
+                "Windows precision-touchpad values are driver/OEM specific; not rewritten",
+            );
+            a.leg_refused(
+                "keyboard layout",
+                "Windows layout switching needs the language profile APIs, no stock command",
+            );
+        }
+        OsKind::MacOs => {
+            let g = "NSGlobalDomain";
+            a.defaults(
+                runner,
+                "mouse scaling",
+                g,
+                "com.apple.mouse.scaling",
+                "-float",
+                &format!("{:.2}", (f64::from(p.speed_pct) / 100.0).clamp(0.0, 3.0)),
+            );
+            a.defaults_bool(
+                runner,
+                "natural scroll",
+                g,
+                "com.apple.swipescrolldirection",
+                p.natural_scroll,
+            );
+            a.defaults(
+                runner,
+                "double-click threshold",
+                g,
+                "com.apple.mouse.doubleClickThreshold",
+                "-float",
+                &format!("{:.2}", f64::from(p.double_click_ms) / 1000.0),
+            );
+            a.defaults(
+                runner,
+                "trackpad scaling",
+                g,
+                "com.apple.trackpad.scaling",
+                "-float",
+                &format!(
+                    "{:.2}",
+                    (f64::from(t.sensitivity_pct) / 100.0).clamp(0.0, 3.0)
+                ),
+            );
+            a.defaults_bool(
+                runner,
+                "tap to click",
+                "com.apple.AppleMultitouchTrackpad",
+                "Clicking",
+                t.tap_to_click,
+            );
+            a.defaults_bool(
+                runner,
+                "two-finger scroll",
+                "com.apple.AppleMultitouchTrackpad",
+                "TrackpadScroll",
+                t.two_finger_scroll,
+            );
+            // InitialKeyRepeat/KeyRepeat are in 15ms units.
+            a.defaults(
+                runner,
+                "initial key repeat",
+                g,
+                "InitialKeyRepeat",
+                "-int",
+                &(u32::from(k.repeat_delay_ms) / 15).max(1).to_string(),
+            );
+            a.defaults(
+                runner,
+                "key repeat",
+                g,
+                "KeyRepeat",
+                "-int",
+                &(u32::from(k.repeat_interval_ms) / 15).max(1).to_string(),
+            );
+            a.leg_refused(
+                "primary button",
+                "macOS primary-button swap has no defaults key Crabby can verify",
+            );
+            a.leg_refused(
+                "keyboard layout",
+                "macOS input-source selection is a plist of source dicts; not rewritten",
+            );
+            a.leg_refused(
+                "touchpad gestures",
+                "macOS gesture actions live in protected trackpad plists; not rewritten",
+            );
+        }
+        OsKind::Other => {
+            a.leg_refused("input settings", "no host input backend known for this OS");
+        }
+    }
+    if os != OsKind::Other {
+        a.leg_refused(
+            "pen settings",
+            "no stock unprivileged host pen setting; Crabby compositor applies them",
+        );
+        a.leg_refused(
+            "touch settings",
+            "no stock unprivileged host touch setting; Crabby compositor applies them",
+        );
+    }
+    a.finish("Input")
+}
+
+#[cfg(test)]
+mod executor_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, HostStatus, MockRunner};
+
+    fn gsettings_mock(pairs: &[(&str, &str, &str)]) -> MockRunner {
+        // (schema, key, value) -> set ok + get returns value
+        let mut m = MockRunner::new();
+        for (schema, key, value) in pairs {
+            m = m
+                .on(
+                    &["gsettings", "set", schema, key, value],
+                    CommandOutput::ok(""),
+                )
+                .on(
+                    &["gsettings", "get", schema, key],
+                    CommandOutput::ok(format!("{value}\n")),
+                );
+        }
+        m
+    }
+
+    #[test]
+    fn linux_input_applies_gsettings_legs_with_read_back() {
+        let s = InputSettings::default();
+        // Build the mock from the argv the executor actually tries:
+        // first pass with an empty mock records every set attempt.
+        let probe = apply_input_with(&MockRunner::new(), OsKind::Linux, &s);
+        let mut pairs: Vec<(String, String, String)> = Vec::new();
+        for argv in &probe.attempted {
+            if argv.len() == 5 && argv[0] == "gsettings" && argv[1] == "set" {
+                pairs.push((argv[2].clone(), argv[3].clone(), argv[4].clone()));
+            }
+        }
+        assert!(pairs.len() >= 15, "expected many gsettings legs: {pairs:?}");
+        let refs: Vec<(&str, &str, &str)> = pairs
+            .iter()
+            .map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str()))
+            .collect();
+        let mock = gsettings_mock(&refs).on(
+            &["setxkbmap", s.keyboard.layout.as_str()],
+            CommandOutput::ok(""),
+        );
+        let out = apply_input_with(&mock, OsKind::Linux, &s);
+        // Everything except the honestly-refused gesture/pen/touch
+        // legs applied.
+        assert_eq!(out.status, HostStatus::Partial, "{}", out.message);
+        assert!(out.applied_legs >= 16, "{}", out.message);
+        assert!(out.message.contains("pen settings"), "{}", out.message);
+    }
+
+    #[test]
+    fn windows_and_mac_input_legs_and_refusals() {
+        let s = InputSettings::default();
+        let out = apply_input_with(&MockRunner::new(), OsKind::Windows, &s);
+        assert_eq!(out.status, HostStatus::Unavailable, "{}", out.message);
+        assert!(out.attempted.iter().all(|a| a[0] == "reg"));
+        assert!(out.message.contains("touchpad settings"), "{}", out.message);
+
+        let mock = MockRunner::new().on(
+            &[
+                "reg",
+                "add",
+                r"HKCU\Control Panel\Mouse",
+                "/v",
+                "SwapMouseButtons",
+                "/t",
+                "REG_SZ",
+                "/d",
+                "0",
+                "/f",
+            ],
+            CommandOutput::ok(""),
+        );
+        let out = apply_input_with(&mock, OsKind::Windows, &s);
+        assert_eq!(out.status, HostStatus::Partial, "{}", out.message);
+        assert_eq!(out.applied_legs, 1);
+
+        let out = apply_input_with(&MockRunner::new(), OsKind::MacOs, &s);
+        assert!(out.attempted.iter().all(|a| a[0] == "defaults"));
+        assert!(out.message.contains("keyboard layout"), "{}", out.message);
+
+        let out = apply_input_with(&MockRunner::new(), OsKind::Other, &s);
+        assert_eq!(out.status, HostStatus::Refused);
+        assert!(out.attempted.is_empty());
+    }
+
+    #[test]
+    fn unsafe_layout_token_is_refused_not_spawned() {
+        let mut s = InputSettings::default();
+        s.keyboard.layout = "us; rm -rf".into();
+        let out = apply_input_with(&MockRunner::new(), OsKind::Linux, &s);
+        assert!(
+            out.message.contains("not a safe XKB token"),
+            "{}",
+            out.message
+        );
+        assert!(out.attempted.iter().all(|a| a[0] != "setxkbmap"));
+    }
+}

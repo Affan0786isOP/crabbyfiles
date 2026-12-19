@@ -2872,3 +2872,319 @@ mod tests {
         assert!(bad.is_valid(), "issues: {:?}", bad.validate());
     }
 }
+
+// ---------------------------------------------------------------------
+// Backend executor: apply search/index settings to the host indexer
+// ---------------------------------------------------------------------
+//
+// Linux: GNOME Tracker (tracker-miner-fs user service via
+// `systemctl --user`, org.freedesktop.Tracker3.Miner.Files
+// gsettings with read-back). Windows: the HKCU Search web-results
+// switch; the Windows Search service itself is admin and refused.
+// macOS: Spotlight indexing is admin (`mdutil`) and refused, with
+// a real status read (`mdutil -s /`) available separately.
+// Crabby's own index/semantic/history settings are applied by
+// Crabby Search itself; those legs say so instead of pretending
+// the host indexer honours them.
+
+use crate::settings_backends::{valid_host_path, CommandRunner, HostApply, HostOutcome};
+use crate::settings_personalization::OsKind;
+
+/// GVariant string-array text for Tracker directory keys, or `None`
+/// if any entry is unsafe (quote/control) or not absolute. `~/...`
+/// roots are expanded against `home` first.
+pub fn tracker_dirs_value(paths: &[String], home: &str) -> Option<String> {
+    let mut out = Vec::new();
+    for p in paths {
+        let expanded = if let Some(rest) = p.strip_prefix("~/") {
+            format!("{home}/{rest}")
+        } else if p == "~" {
+            home.to_string()
+        } else {
+            p.clone()
+        };
+        if !valid_host_path(&expanded) {
+            return None;
+        }
+        out.push(format!("'{expanded}'"));
+    }
+    Some(format!("[{}]", out.join(", ")))
+}
+
+pub fn apply_search_with(
+    runner: &dyn CommandRunner,
+    os: OsKind,
+    s: &SearchSettings,
+    home: &str,
+) -> HostOutcome {
+    let mut a = HostApply::new();
+    match os {
+        OsKind::Linux => {
+            let verb = if s.index.enabled { "enable" } else { "disable" };
+            a.command_any(
+                runner,
+                "host indexer service",
+                &[
+                    &[
+                        "systemctl",
+                        "--user",
+                        verb,
+                        "--now",
+                        "tracker-miner-fs-3.service",
+                    ],
+                    &[
+                        "systemctl",
+                        "--user",
+                        verb,
+                        "--now",
+                        "tracker-miner-fs.service",
+                    ],
+                ],
+            );
+            let schema = "org.freedesktop.Tracker3.Miner.Files";
+            let recursive: Vec<String> = s
+                .index
+                .roots
+                .iter()
+                .filter(|r| r.enabled && r.recursive)
+                .map(|r| r.path.clone())
+                .collect();
+            match tracker_dirs_value(&recursive, home) {
+                Some(v) => a.gsettings(
+                    runner,
+                    "indexed directories",
+                    schema,
+                    "index-recursive-directories",
+                    &v,
+                ),
+                None => a.leg_refused(
+                    "indexed directories",
+                    "a root path is not absolute/safe for Tracker",
+                ),
+            }
+            let single: Vec<String> = s
+                .index
+                .roots
+                .iter()
+                .filter(|r| r.enabled && !r.recursive)
+                .map(|r| r.path.clone())
+                .collect();
+            if !single.is_empty() {
+                match tracker_dirs_value(&single, home) {
+                    Some(v) => a.gsettings(
+                        runner,
+                        "single indexed directories",
+                        schema,
+                        "index-single-directories",
+                        &v,
+                    ),
+                    None => a.leg_refused(
+                        "single indexed directories",
+                        "a root path is not absolute/safe for Tracker",
+                    ),
+                }
+            }
+            let ignored_dirs: Vec<String> = s
+                .index
+                .exclusions
+                .iter()
+                .filter(|e| e.kind == ExclusionKind::Path)
+                .map(|e| e.pattern.clone())
+                .collect();
+            if !ignored_dirs.is_empty() {
+                match tracker_dirs_value(&ignored_dirs, home) {
+                    Some(v) => a.gsettings(
+                        runner,
+                        "ignored directories",
+                        schema,
+                        "ignored-directories",
+                        &v,
+                    ),
+                    None => a.leg_refused(
+                        "ignored directories",
+                        "an exclusion path is not absolute/safe for Tracker",
+                    ),
+                }
+            }
+            let ignored_names: Vec<String> = s
+                .index
+                .exclusions
+                .iter()
+                .filter(|e| matches!(e.kind, ExclusionKind::Name | ExclusionKind::Glob))
+                .map(|e| e.pattern.clone())
+                .filter(|p| {
+                    !p.is_empty()
+                        && p.len() <= 128
+                        && !p.chars().any(|c| c.is_control() || c == '\'')
+                })
+                .collect();
+            if !ignored_names.is_empty() {
+                let v = format!(
+                    "[{}]",
+                    ignored_names
+                        .iter()
+                        .map(|p| format!("'{p}'"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+                a.gsettings(runner, "ignored file patterns", schema, "ignored-files", &v);
+            }
+            a.gsettings_bool(
+                runner,
+                "index hidden files",
+                schema,
+                "index-hidden-files",
+                s.index.include_hidden,
+            );
+            a.leg_refused(
+                "indexer CPU/idle/AC limits",
+                "Tracker has no stock CPU-budget setting; Crabby indexer honours them",
+            );
+            a.leg_refused(
+                "semantic / web / history search",
+                "applied by Crabby Search itself; no host indexer equivalent",
+            );
+        }
+        OsKind::Windows => {
+            a.reg_dword(
+                runner,
+                "web results in Windows Search",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Search",
+                "BingSearchEnabled",
+                u32::from(s.web.enabled),
+            );
+            a.reg_dword(
+                runner,
+                "search highlights",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\SearchSettings",
+                "IsDynamicSearchBoxEnabled",
+                u32::from(s.web.search_suggestions),
+            );
+            a.leg_refused(
+                "index enabled / roots / exclusions",
+                "Windows Search service + crawl scope are administrator settings",
+            );
+            a.leg_refused(
+                "semantic / history search",
+                "applied by Crabby Search itself; no host equivalent",
+            );
+        }
+        OsKind::MacOs => {
+            a.leg_refused(
+                "Spotlight indexing",
+                "mdutil indexing changes need administrator",
+            );
+            a.leg_refused(
+                "semantic / web / history search",
+                "applied by Crabby Search itself; no host equivalent",
+            );
+        }
+        OsKind::Other => {
+            a.leg_refused(
+                "search settings",
+                "no host indexer backend known for this OS",
+            );
+        }
+    }
+    a.finish("Search")
+}
+
+/// Real host-indexer status read. `None` = the tool did not answer;
+/// never a fabricated state.
+pub fn read_host_indexer_status(runner: &dyn CommandRunner, os: OsKind) -> Option<String> {
+    let argv: &[&str] = match os {
+        OsKind::Linux => &["tracker3", "status"],
+        OsKind::MacOs => &["mdutil", "-s", "/"],
+        OsKind::Windows | OsKind::Other => return None,
+    };
+    let owned: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+    match runner.run(&owned) {
+        Ok(out) if out.success && !out.stdout.trim().is_empty() => Some(
+            out.stdout
+                .trim()
+                .lines()
+                .take(4)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod executor_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, HostStatus, MockRunner};
+
+    #[test]
+    fn tracker_dirs_expand_and_validate() {
+        assert_eq!(
+            tracker_dirs_value(&["~/Documents".into(), "/srv/media".into()], "/home/ros")
+                .as_deref(),
+            Some("['/home/ros/Documents', '/srv/media']")
+        );
+        assert_eq!(tracker_dirs_value(&["relative".into()], "/home/ros"), None);
+        assert_eq!(tracker_dirs_value(&["/tmp/it's".into()], "/home/ros"), None);
+        assert_eq!(tracker_dirs_value(&[], "/home/ros").as_deref(), Some("[]"));
+    }
+
+    #[test]
+    fn linux_search_legs() {
+        let s = SearchSettings::default();
+        let probe = apply_search_with(&MockRunner::new(), OsKind::Linux, &s, "/home/ros");
+        assert!(probe
+            .attempted
+            .iter()
+            .any(|a| a[0] == "systemctl" && a.contains(&"--user".to_string())));
+        let mut mock = MockRunner::new().on(
+            &[
+                "systemctl",
+                "--user",
+                "enable",
+                "--now",
+                "tracker-miner-fs-3.service",
+            ],
+            CommandOutput::ok(""),
+        );
+        for argv in &probe.attempted {
+            if argv.len() == 5 && argv[0] == "gsettings" && argv[1] == "set" {
+                mock = mock
+                    .on(
+                        &[&argv[0], &argv[1], &argv[2], &argv[3], &argv[4]],
+                        CommandOutput::ok(""),
+                    )
+                    .on(
+                        &["gsettings", "get", &argv[2], &argv[3]],
+                        CommandOutput::ok(format!("{}\n", argv[4])),
+                    );
+            }
+        }
+        let out = apply_search_with(&mock, OsKind::Linux, &s, "/home/ros");
+        assert_eq!(out.status, HostStatus::Partial, "{}", out.message);
+        assert!(out.applied_legs >= 4, "{}", out.message);
+    }
+
+    #[test]
+    fn windows_mac_search_and_status_read() {
+        let s = SearchSettings::default();
+        let out = apply_search_with(&MockRunner::new(), OsKind::Windows, &s, "C:\\Users\\ros");
+        assert!(out.attempted.iter().all(|a| a[0] == "reg"));
+        assert!(out.message.contains("administrator"), "{}", out.message);
+        let out = apply_search_with(&MockRunner::new(), OsKind::MacOs, &s, "/Users/ros");
+        assert_eq!(out.status, HostStatus::Refused);
+        assert!(out.attempted.is_empty());
+
+        let mock = MockRunner::new().on(
+            &["mdutil", "-s", "/"],
+            CommandOutput::ok("/:\n\tIndexing enabled.\n"),
+        );
+        assert!(read_host_indexer_status(&mock, OsKind::MacOs)
+            .unwrap()
+            .contains("Indexing enabled"));
+        assert_eq!(
+            read_host_indexer_status(&MockRunner::new(), OsKind::Linux),
+            None
+        );
+        assert_eq!(read_host_indexer_status(&mock, OsKind::Windows), None);
+    }
+}

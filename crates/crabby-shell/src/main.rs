@@ -101,6 +101,12 @@
 //!     [--activity-file PATH] [--activity-input-dir PATH]
 //!     [--power-root PATH]
 //!     [--session-kind x11|wayland|unknown]
+//!     [--status-file PATH]
+//!   crabby-shell session-services --status
+//!     --status-file PATH
+//!     (reader mode: print the counts-only status seam the
+//!     loop publishes on start/each tick/finish and exit;
+//!     conflicts with every loop flag except --status-file)
 //!   crabby-shell session-services --touch-activity
 //!     --activity-file PATH
 //!     (producer mode: advance the seam file's mtime and exit;
@@ -130,6 +136,13 @@
 //! run real systemctl/loginctl/xset commands. Backend roots
 //! follow the Settings applets, so CRABBY_SETTINGS_FILE
 //! isolates preferences, family usage, and the audit log.
+//! With --status-file the loop also publishes a counts-only
+//! status seam (state, tick/action/family/audit/status error
+//! counts, next wake, dry-run and family-child flags, epoch
+//! stamps; no names, paths, or command text) on start, each
+//! tick, and finish; publishing errors are counted, never
+//! fatal. The --status reader loads that seam and prints one
+//! summary line (load/parse failure exits 1).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -10437,6 +10450,9 @@ usage: crabby-shell session-services [--once | --max-ticks N]
          [--activity-file PATH] [--activity-input-dir PATH]
          [--power-root PATH]
          [--session-kind x11|wayland|unknown]
+         [--status-file PATH]
+       crabby-shell session-services --status
+         --status-file PATH
        crabby-shell session-services --touch-activity
          --activity-file PATH
   --once               run exactly one tick (conflicts with --max-ticks)
@@ -10487,11 +10503,25 @@ usage: crabby-shell session-services [--once | --max-ticks N]
                        --dry-run/--family-child/
                        --no-family-gate-publish/
                        --activity-input-dir/--power-root/
-                       --session-kind)
+                       --session-kind/--status-file/--status)
   --power-root PATH    power-supply sysfs root
                        (default /sys/class/power_supply)
   --session-kind KIND  x11|wayland|unknown (default: detect from
                        XDG_SESSION_TYPE, then WAYLAND_DISPLAY, then DISPLAY)
+  --status-file PATH   counts-only status seam: the loop publishes
+                       its state and tick/action/family/audit/
+                       status-error counts, next wake, dry-run and
+                       family-child flags, and epoch stamps (no
+                       names, paths, or command text) to PATH on
+                       start, each tick, and finish; publishing
+                       errors are counted, never fatal. Conflicts
+                       with --touch-activity
+  --status             reader mode: load the --status-file seam,
+                       print one summary line, and exit; requires
+                       --status-file and conflicts with every loop
+                       flag except --status-file (including
+                       --touch-activity and --activity-file).
+                       A load/parse failure exits 1
 WARNING: --dry-run is OFF by default. Without it, idle deadlines
 run real commands (systemctl suspend/hibernate, loginctl
 lock-session, xset dpms) through the command executor.";
@@ -10524,6 +10554,13 @@ struct SessionServicesArgs {
     /// of running the loop (parse guarantees the file is set
     /// and no loop flag is present).
     touch_activity: bool,
+    /// Counts-only status seam path (loop mode: publish on
+    /// start/each tick/finish; reader mode: load and print).
+    status_file: Option<std::path::PathBuf>,
+    /// Reader mode: print the `status_file` seam and exit
+    /// instead of running the loop (parse guarantees the
+    /// file is set and no loop flag is present).
+    status: bool,
     power_root: std::path::PathBuf,
     session_kind: Option<crabby_shell::idle_actuators::SessionKind>,
 }
@@ -10565,6 +10602,8 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
     let mut activity_file: Option<std::path::PathBuf> = None;
     let mut activity_input_dir: Option<std::path::PathBuf> = None;
     let mut touch_activity = false;
+    let mut status_file: Option<std::path::PathBuf> = None;
+    let mut status = false;
     let mut power_root: Option<std::path::PathBuf> = None;
     let mut session_kind: Option<SessionKind> = None;
     let mut i = 0;
@@ -10593,6 +10632,12 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
                     return Err("--touch-activity given more than once".into());
                 }
                 touch_activity = true;
+            }
+            "--status" => {
+                if status {
+                    return Err("--status given more than once".into());
+                }
+                status = true;
             }
             "--max-ticks" => {
                 if max_ticks.is_some() {
@@ -10680,6 +10725,16 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
                 }
                 activity_input_dir = Some(std::path::PathBuf::from(value));
             }
+            "--status-file" => {
+                if status_file.is_some() {
+                    return Err("--status-file given more than once".into());
+                }
+                let value = session_services_value(args, &mut i, "--status-file")?;
+                if value.is_empty() {
+                    return Err("--status-file must be non-empty".into());
+                }
+                status_file = Some(std::path::PathBuf::from(value));
+            }
             "--power-root" => {
                 if power_root.is_some() {
                     return Err("--power-root given more than once".into());
@@ -10719,6 +10774,48 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
     if tz_file.is_some() && tz_offset_secs.is_some() {
         return Err("--tz-file conflicts with --tz-offset-secs".into());
     }
+    if status {
+        // Reader mode loads the status seam and exits; every
+        // loop-shaping flag (and the producer mode) is
+        // meaningless there, so each is a conflict rather
+        // than silently ignored. Only --status-file, which
+        // names the seam to read, may accompany --status.
+        let conflict = if once {
+            Some("--once")
+        } else if max_ticks.is_some() {
+            Some("--max-ticks")
+        } else if wake_cap_secs.is_some() {
+            Some("--wake-cap-secs")
+        } else if tz_offset_secs.is_some() {
+            Some("--tz-offset-secs")
+        } else if tz_file.is_some() {
+            Some("--tz-file")
+        } else if lock_idle_secs.is_some() {
+            Some("--lock-idle-secs")
+        } else if dry_run {
+            Some("--dry-run")
+        } else if family_child.is_some() {
+            Some("--family-child")
+        } else if no_family_gate_publish {
+            Some("--no-family-gate-publish")
+        } else if activity_file.is_some() {
+            Some("--activity-file")
+        } else if touch_activity {
+            Some("--touch-activity")
+        } else if power_root.is_some() {
+            Some("--power-root")
+        } else if session_kind.is_some() {
+            Some("--session-kind")
+        } else {
+            None
+        };
+        if let Some(flag) = conflict {
+            return Err(format!("--status conflicts with {flag}"));
+        }
+        if status_file.is_none() {
+            return Err("--status requires --status-file".into());
+        }
+    }
     if touch_activity {
         // Producer mode touches the seam and exits; every
         // loop-shaping flag is meaningless there, so each is
@@ -10747,6 +10844,10 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
             Some("--power-root")
         } else if session_kind.is_some() {
             Some("--session-kind")
+        } else if status_file.is_some() {
+            Some("--status-file")
+        } else if status {
+            Some("--status")
         } else {
             None
         };
@@ -10769,6 +10870,8 @@ fn parse_session_services_args(args: &[String]) -> Result<SessionServicesArgs, S
         activity_file,
         activity_input_dir,
         touch_activity,
+        status_file,
+        status,
         power_root: power_root
             .unwrap_or_else(|| std::path::PathBuf::from("/sys/class/power_supply")),
         session_kind,
@@ -10924,6 +11027,40 @@ fn session_services_one_line(text: &str) -> String {
         .collect()
 }
 
+/// One-line summary of the counts-only status seam, printed
+/// by the `--status` reader. Counts and flags only, mirroring
+/// what the seam itself carries (no names, paths, or command
+/// text); `next-wake=none` when the loop has no scheduled
+/// wake (e.g. finished), booleans as `0`/`1`.
+fn format_session_services_status(
+    status: &crabby_shell::session_services_status::SessionServicesStatus,
+) -> String {
+    let next_wake = status
+        .next_wake_delay_secs
+        .map(|secs| secs.to_string())
+        .unwrap_or_else(|| "none".into());
+    format!(
+        "session-services status state={} ticks={} executed={} \
+         refusals={} failures={} family-blocks={} \
+         family-gate-publishes={} family-gate-errors={} \
+         audit-errors={} status-errors={} next-wake={next_wake} \
+         dry-run={} family-child={} updated={}",
+        status.state.as_str(),
+        status.ticks,
+        status.executed,
+        status.refusals,
+        status.failures,
+        status.family_blocks,
+        status.family_gate_publishes,
+        status.family_gate_errors,
+        status.audit_errors,
+        status.status_errors,
+        u8::from(status.dry_run),
+        u8::from(status.family_child_configured),
+        status.updated_epoch_secs,
+    )
+}
+
 /// Per-tick report: one summary line, plus a line per family
 /// event, family error, and audit error when present.
 fn print_session_services_tick(report: &crabby_shell::session_services::SessionTickReport) {
@@ -10992,6 +11129,12 @@ fn print_session_services_tick(report: &crabby_shell::session_services::SessionT
 /// instead: touch `--activity-file` (see
 /// `touch_activity_seam`), print one confirmation line, and
 /// exit without loading services or running any command.
+/// With `--status` this is the status seam's reader instead:
+/// load `--status-file`, print one counts-only summary line,
+/// and exit (load/parse failure exits 1) without loading
+/// services or running any command; in loop mode
+/// `--status-file` publishes that seam on start, each tick,
+/// and finish, with publishing errors counted, never fatal.
 /// Honest limits: user activity is the `--activity-file`
 /// mtime seam and/or, only when explicitly opted in with
 /// `--activity-input-dir PATH` (e.g. `/dev/input`), the
@@ -11026,6 +11169,30 @@ fn session_services_cli(args: &[String]) -> i32 {
             return 2;
         }
     };
+    if parsed.status {
+        // Parse guarantees --status-file is set; the fallback
+        // keeps the usage-error shape (exit 2) instead of
+        // panicking if that ever changes.
+        let Some(path) = parsed.status_file.as_deref() else {
+            eprintln!("crabby-shell session-services: --status requires --status-file");
+            eprintln!("{SESSION_SERVICES_USAGE}");
+            return 2;
+        };
+        return match crabby_shell::session_services_status::load_status(path) {
+            Ok(status) => {
+                println!("{}", format_session_services_status(&status));
+                0
+            }
+            Err(error) => {
+                eprintln!(
+                    "crabby-shell session-services: --status {}: {}",
+                    path.display(),
+                    session_services_one_line(&error)
+                );
+                1
+            }
+        };
+    }
     if parsed.touch_activity {
         // Parse guarantees --activity-file is set; the
         // fallback keeps the usage-error shape (exit 2)
@@ -11093,6 +11260,9 @@ fn session_services_cli(args: &[String]) -> i32 {
         wake_cap_secs: parsed.wake_cap_secs,
         tz_offset_secs: parsed.tz_offset_secs,
         tz_database,
+        status_file: parsed.status_file.clone(),
+        status_dry_run: parsed.dry_run,
+        status_family_child_configured: parsed.family_child.is_some(),
     };
     let clock = SystemClock;
     let mut probe = SysfsProbe::new(parsed.power_root, parsed.activity_file)
@@ -11126,7 +11296,8 @@ fn session_services_cli(args: &[String]) -> i32 {
     println!(
         "session-services done ticks={} executed={} refusals={} \
          failures={} family_blocks={} audit_errors={} dry_run={} \
-         family_gate_publishes={} family_gate_errors={}",
+         family_gate_publishes={} family_gate_errors={} \
+         status-errors={}",
         summary.ticks,
         summary.executed,
         summary.refusals,
@@ -11136,6 +11307,7 @@ fn session_services_cli(args: &[String]) -> i32 {
         parsed.dry_run,
         summary.family_gate_publishes,
         summary.family_gate_errors,
+        summary.status_errors,
     );
     0
 }
@@ -11370,6 +11542,7 @@ fn print_help() {
          \x20 crabby-shell --screenshot [full|window]\n\
          \x20 crabby-shell --serve-notifications   headless notification server\n\
          \x20 crabby-shell session-services [--once] [--dry-run] ...\n\
+         \x20 crabby-shell session-services --status --status-file PATH\n\
          \x20 crabby-shell family-gate --child NAME [--publish] ...\n\
          \x20    session-services loop; WARNING: without --dry-run, idle\n\
          \x20    deadlines run real systemctl/loginctl/xset commands\n\
@@ -13332,6 +13505,7 @@ mod session_services_cli_tests {
             &["--activity-input-dir", "/dev/input"],
             &["--power-root", "/tmp"],
             &["--session-kind", "x11"],
+            &["--status-file", "/tmp/status"],
         ];
         for conflict in conflicts {
             let mut args = ss_args(&["--touch-activity", "--activity-file", "/tmp/seam"]);
@@ -13707,5 +13881,198 @@ mod session_services_cli_tests {
             "invalid --tz-file exits 2 before any tick"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_services_status_file_parse_ok_and_strict() {
+        // Loop mode: the seam path rides alongside loop flags.
+        let parsed = parse_session_services_args(&ss_args(&[
+            "--once",
+            "--dry-run",
+            "--status-file",
+            "/tmp/status",
+        ]))
+        .expect("loop --status-file parses");
+        assert_eq!(
+            parsed.status_file.as_deref(),
+            Some(std::path::Path::new("/tmp/status"))
+        );
+        assert!(!parsed.status);
+        // No --status-file: no seam published, reader off.
+        let parsed = parse_session_services_args(&ss_args(&["--once"])).expect("loop args parse");
+        assert!(parsed.status_file.is_none());
+        assert!(!parsed.status);
+        // Repeated, empty, and value-less --status-file are
+        // usage errors, mirroring --activity-file/--tz-file.
+        let err = parse_session_services_args(&ss_args(&[
+            "--status-file",
+            "/tmp/a",
+            "--status-file",
+            "/tmp/b",
+        ]))
+        .err()
+        .expect("repeated --status-file is an error");
+        assert_eq!(err, "--status-file given more than once");
+        let err = parse_session_services_args(&ss_args(&["--status-file", ""]))
+            .err()
+            .expect("empty --status-file is an error");
+        assert_eq!(err, "--status-file must be non-empty");
+        for args in [
+            ss_args(&["--status-file"]),
+            ss_args(&["--status-file", "--once"]),
+        ] {
+            let err = parse_session_services_args(&args)
+                .err()
+                .expect("value-less --status-file is an error");
+            assert!(err.contains("--status-file needs a value"), "{err}");
+            assert_eq!(session_services_cli(&args), 2, "usage error exits 2");
+        }
+    }
+
+    #[test]
+    fn session_services_status_reader_parse_and_conflicts() {
+        // Reader mode parses in either order, with only the
+        // seam path beside --status.
+        for args in [
+            ss_args(&["--status", "--status-file", "/tmp/status"]),
+            ss_args(&["--status-file", "/tmp/status", "--status"]),
+        ] {
+            let parsed = parse_session_services_args(&args).expect("reader args parse");
+            assert!(parsed.status);
+            assert_eq!(
+                parsed.status_file.as_deref(),
+                Some(std::path::Path::new("/tmp/status"))
+            );
+        }
+        // --status without --status-file is a usage error.
+        let err = parse_session_services_args(&ss_args(&["--status"]))
+            .err()
+            .expect("--status alone is an error");
+        assert_eq!(err, "--status requires --status-file");
+        assert_eq!(
+            session_services_cli(&ss_args(&["--status"])),
+            2,
+            "missing --status-file exits 2"
+        );
+        // Repeated --status is a usage error.
+        let err = parse_session_services_args(&ss_args(&[
+            "--status",
+            "--status",
+            "--status-file",
+            "/tmp/status",
+        ]))
+        .err()
+        .expect("repeated --status is an error");
+        assert_eq!(err, "--status given more than once");
+        // Every loop flag (and the producer mode) conflicts
+        // with the reader; only --status-file may accompany it.
+        let conflicts: &[&[&str]] = &[
+            &["--once"],
+            &["--max-ticks", "2"],
+            &["--wake-cap-secs", "5"],
+            &["--tz-offset-secs", "0"],
+            &["--tz-file", "/tmp/zone"],
+            &["--lock-idle-secs", "0"],
+            &["--dry-run"],
+            &["--family-child", "kid"],
+            &["--no-family-gate-publish"],
+            &["--activity-file", "/tmp/seam"],
+            &["--touch-activity"],
+            &["--power-root", "/tmp"],
+            &["--session-kind", "x11"],
+        ];
+        for conflict in conflicts {
+            let mut args = ss_args(&["--status", "--status-file", "/tmp/status"]);
+            args.extend(ss_args(conflict));
+            let err = parse_session_services_args(&args)
+                .err()
+                .unwrap_or_else(|| panic!("{conflict:?} must conflict with --status"));
+            assert!(
+                err.contains("--status conflicts with"),
+                "{conflict:?}: {err}"
+            );
+            assert!(err.contains(conflict[0]), "{conflict:?}: {err}");
+            assert_eq!(session_services_cli(&args), 2, "conflict exits 2");
+        }
+    }
+
+    #[test]
+    fn session_services_status_reader_missing_file_exits_1() {
+        let dir = seam_dir("status-reader");
+        let missing = dir.join("no-such-status");
+        assert_eq!(
+            session_services_cli(&ss_args(&[
+                "--status",
+                "--status-file",
+                &missing.to_string_lossy(),
+            ])),
+            1,
+            "unreadable status seam exits 1, not a usage error"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_services_status_line_format() {
+        use crabby_shell::session_services_status::{
+            SessionServicesState, SessionServicesStatus,
+        };
+        let status = SessionServicesStatus {
+            state: SessionServicesState::Running,
+            started_epoch_secs: 1_700_000_000,
+            updated_epoch_secs: 1_700_000_060,
+            ticks: 3,
+            executed: 2,
+            refusals: 1,
+            failures: 0,
+            family_blocks: 4,
+            family_gate_publishes: 5,
+            family_gate_errors: 6,
+            audit_errors: 7,
+            status_errors: 8,
+            next_wake_delay_secs: Some(42),
+            dry_run: true,
+            family_child_configured: false,
+        };
+        assert_eq!(
+            format_session_services_status(&status),
+            format!(
+                "session-services status state={} ticks=3 executed=2 \
+                 refusals=1 failures=0 family-blocks=4 \
+                 family-gate-publishes=5 family-gate-errors=6 \
+                 audit-errors=7 status-errors=8 next-wake=42 \
+                 dry-run=1 family-child=0 updated=1700000060",
+                SessionServicesState::Running.as_str()
+            )
+        );
+        // Finished/no wake and both booleans flipped render
+        // as next-wake=none, dry-run=0, family-child=1.
+        let status = SessionServicesStatus {
+            state: SessionServicesState::Finished,
+            started_epoch_secs: 1_700_000_000,
+            updated_epoch_secs: 1_700_000_060,
+            ticks: 3,
+            executed: 2,
+            refusals: 1,
+            failures: 0,
+            family_blocks: 4,
+            family_gate_publishes: 5,
+            family_gate_errors: 6,
+            audit_errors: 7,
+            status_errors: 8,
+            next_wake_delay_secs: None,
+            dry_run: false,
+            family_child_configured: true,
+        };
+        let line = format_session_services_status(&status);
+        assert!(line.contains("next-wake=none"), "{line}");
+        assert!(line.contains("dry-run=0 family-child=1"), "{line}");
+        assert!(
+            line.starts_with(&format!(
+                "session-services status state={} ",
+                SessionServicesState::Finished.as_str()
+            )),
+            "{line}"
+        );
     }
 }

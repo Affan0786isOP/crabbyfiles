@@ -1716,6 +1716,27 @@ app, the testing still owed before the app can be called done.
       documented in unit comments). Fixture-only evidence;
       live-session proof (real `/dev/input` mtimes advancing
       on actual keyboard/mouse use) stays owed in the
+- [x] Session-services status seam round 11 (2026-12-18,
+      glint): counts-only `session_services_status` seam
+      published by the loop on start/each tick/finish when
+      `--status-file PATH` is given (state, tick/action/
+      family/audit/status-error counts, next wake, dry-run
+      and family-child flags, epoch stamps; no names, paths,
+      or command text), publishing errors counted in
+      `status_errors` (loop summary + done line) and never
+      fatal; CLI reader `--status --status-file PATH` prints
+      one summary line (conflicts with every loop flag except
+      `--status-file`, `--status-file` conflicts with
+      `--touch-activity`, repeated/empty/value-less rc2,
+      load/parse failure exit 1); packaged unit publishes
+      `%t/crabby-session/status.txt` under its
+      `RuntimeDirectory` (still `--dry-run` by default) with
+      test-packaging pins + mutation fixtures (dropping
+      `--status-file`/`RuntimeDirectory` or desyncing the
+      seam path caught). crabby-shell 1010 lib + 35 bin tests pass offline.
+      Fixture/model evidence only — a live UI consumer and
+      live-session proof (real systemd user session
+      publishing and being read back) stay owed in the
       live-session item below
 - [ ] Applet backends live-session proof: environment.d at
       login, fontconfig rejection in a real app, systemd
@@ -1757,6 +1778,15 @@ app, the testing still owed before the app can be called done.
       clipboard both ways with echo suppression, feed diff,
       host shutdown) + end-to-end against host-side
       `guest-agent serve`; compat 198 lib tests
+- [x] Host serve status seam (`guest-agent serve
+      --status-file PATH`, also via `vm guest serve`;
+      2026-12-18, glint): counts-only strict snapshot
+      (atomic 0600, symlink refusal) tracking
+      listening/serving/ended/failed + cumulative counts
+      across sessions, `guest-agent status` strict reader,
+      unwritable-seam/bind-failure/corrupt refusals;
+      fixture/socket CLI evidence. Shell/UI consumer and
+      live guest item below still owed
 - [ ] Live guest verification: agent inside a real QEMU guest
       over the virtio-serial chardev (windows/clipboard seams
       fed by a real enumerator/bridge), reconnect across VM

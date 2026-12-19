@@ -25,6 +25,42 @@ version (currently 0.2.0, pre-release; packaging prep on
   live-session proof against real `/dev/input` activity
   still owed.
 
+### Session-services status seam (2026-12-18)
+- **Counts-only loop status, publishable and readable**:
+  `crabby-shell session-services --status-file PATH` now
+  publishes a counts-only status seam (state
+  starting/running/finished, tick/executed/refusal/failure/
+  family-block/family-gate/audit/status-error counts, next
+  wake, dry-run and family-child flags, epoch stamps; no
+  names, paths, or command text) on start, each tick, and
+  finish. Publishing errors are counted (`status-errors=` on
+  the done line) and never fatal. New reader mode
+  `session-services --status --status-file PATH` prints one
+  summary line (strict rc2 args: conflicts with every loop
+  flag except `--status-file`; load/parse failure exits 1).
+  The packaged systemd user unit publishes to
+  `%t/crabby-session/status.txt` under its runtime directory,
+  still defaulting to `--dry-run`. Fixture/model evidence
+  only; a live UI consumer and live-session proof are owed.
+
+### Guest-agent serve status seam (2026-12-18)
+- **Host serve publishes a counts-only status snapshot**:
+  `guest-agent serve --status-file PATH` (and the managed
+  `vm guest serve` bridge, same strict flag parser) rewrites
+  a strict fixed-key snapshot atomically at 0600 on listen,
+  each session start/end, and at the end —
+  listening/serving/ended/failed plus cumulative
+  session/message/file/window-control counts, never titles,
+  file names, clipboard, or error strings — so a shell/UI
+  consumer no longer has to wait for the final stdout
+  report. An unwritable seam refuses the serve up front
+  (bind failures still publish `failed`/`bind-error`);
+  later publish failures warn and fail the exit code
+  without killing a live session. New
+  `guest-agent status <status-file>` strictly parses and
+  prints the snapshot (last-reported state, not proof of
+  life). Fixture/socket evidence only; no live QEMU guest
+  or shell consumer verified.
 ### Sandbox resume execution (2026-12-18)
 - **Interrupted journaled sandbox runs can resume**: new
   `execute_sandbox_resume` and helper
