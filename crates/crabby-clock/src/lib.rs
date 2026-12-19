@@ -108,6 +108,21 @@
 //! holiday rule engine (observed shifts, US-federal and
 //! England sample sets, bridge days, long weekends).
 //!
+//! Leap-14 adds `leap14`: TZif writing (v2/3/4) with
+//! validation, POSIX TZ formatting and evaluator depth
+//! (next transition, offset segments, gap/fold local
+//! resolution), the leap-second table as data (NTP
+//! leap-seconds file parse/write, linear smear, 23:59:60
+//! labelling), ISO week dates, Julian/Gregorian cutover
+//! presets, proleptic Julian and Revised Julian
+//! conversion, Hebrew molad/Rosh Hashanah arithmetic,
+//! tabular Islamic variants, truncated-series Moon state
+//! with quarter refinement, Saros/inex/tritos projection,
+//! planetary synodic/retrograde/conjunction search,
+//! cron-under-DST policies, business-calendar models with
+//! date-adjustment and day-count conventions, and
+//! time-series resampling/gap-filling/LTTB/as-of alignment.
+//!
 //! Honest limits: DST is a current-rules engine, not a full
 //! timezone database (see `dst`), alarms ring only while the
 //! app runs, a focus phase that ends while the app is closed
@@ -121,6 +136,7 @@ pub mod leap10;
 pub mod leap11;
 pub mod leap12;
 pub mod leap13;
+pub mod leap14;
 pub mod leap6;
 pub mod leap7;
 pub mod leap8;
@@ -353,4 +369,34 @@ pub use leap13::{
     FRENCH_REPUBLICAN_MONTHS, MAX_ALLAN_SAMPLES, MAX_DOZE_WINDOWS, MAX_HOLIDAY_RULES,
     MAX_HOLIDAY_YEARS, MAX_KALMAN_UPDATES, MAX_MONTE_CARLO_DAYS, MAX_PERIODIC_TASKS,
     MAX_SIM_ALARMS, MAX_SIM_EVENTS, MAX_SYNC_PEERS, SAKA_MONTHS, SOL_SECS, US_FEDERAL_HOLIDAYS,
+};
+
+pub use leap14::{
+    accrued_interest, add_iso_weeks, adjust_date, asof_align, cron_fires_in_zone,
+    cron_next_in_zone, cutover_classify, cutover_preset, cutover_skipped_days,
+    date_from_iso_week_date, day_count_fraction, eclipse_season_centres, eclipse_series_members,
+    ewma, fill_gaps, format_iso_week_date, format_leap_seconds_file, format_posix_tz,
+    gregorian_from_islamic14, gregorian_from_julian14, gregorian_from_revised_julian,
+    hebrew_leap_year, hebrew_month_lengths, hebrew_new_year, hebrew_year_kind,
+    historical_to_gregorian14, islamic_from_gregorian14, islamic_year_length, iso_week_date,
+    iso_week_span, iso_weeks_in_year, julian_from_gregorian14, leap_days_between,
+    leap_file_expired, leap_second_info, leap_smear_offset_secs, leap_smear_ppm, lttb_downsample,
+    moon_quarters_between, moon_state14, next_conjunction, next_moon_quarter, parse_iso_week_date,
+    parse_leap_seconds_file, posix_next_transition, posix_offset_segments, posix_resolve_local,
+    resample_series, retrograde_intervals, revised_julian_from_gregorian, revised_julian_leap,
+    rolling_stat, series_diff, series_summary14, settlement_date, sidereal_period_days,
+    swedish_1712_feb30_gregorian, synodic_period_days, tai_minus_utc_from, tai_to_unix14,
+    tz_write_zone_from_parsed, unix_to_tai14, utc_day_length_secs, utc_label_with_leap,
+    validate_tz_write_zone, write_tzif, BucketAgg, BusinessCalendar14, CronDstPolicy,
+    CutoverPreset, CutoverSide14, DateAdjustment, DayCount, GapFoldPolicy, HebrewNewYear,
+    HebrewYearKind, IslamicVariant, IsoWeekDate, LeapSecondEntry, LeapSecondInfo, LeapSecondsFile,
+    LocalResolution14, MoonQuarter14, MoonState14, OffsetSegment14, RetrogradeInterval,
+    RollingStat, SeriesMember, SeriesSummary14, TsBucket, TsPoint, TzWriteType, TzWriteZone,
+    CUTOVER_PRESETS, INEX_DAYS, LEAP_SECOND_TABLE, MAX_BUSINESS_HOLIDAYS,
+    MAX_CONJUNCTION_SCAN_DAYS, MAX_CRON_DST_FIRES, MAX_CRON_DST_SEARCH_MINUTES,
+    MAX_CRON_DST_TOTAL_SEARCH_MINUTES, MAX_LEAP_FILE_CHARS, MAX_LEAP_FILE_ENTRIES,
+    MAX_OFFSET_SEGMENTS, MAX_RESAMPLE_BUCKETS, MAX_RETROGRADE_SCAN_DAYS, MAX_SERIES_MEMBERS,
+    MAX_SETTLE_DAYS, MAX_TS_POINTS, MAX_TZIF_ABBREV_CHARS, MAX_TZIF_WRITE_LEAPS,
+    MAX_TZIF_WRITE_TRANSITIONS, MAX_TZIF_WRITE_TYPES, MAX_UNIX_MAGNITUDE, SAROS_DAYS14,
+    TRITOS_DAYS,
 };
