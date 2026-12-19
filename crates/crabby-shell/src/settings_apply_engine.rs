@@ -133,6 +133,11 @@ pub enum StepOutcome {
     StoredOnly {
         reason: String,
     },
+    /// A multi-leg host surface applied some legs and refused
+    /// or failed others; detail lists both, by name.
+    Partial {
+        detail: String,
+    },
     NeedsConfirmation,
     /// Dependency did not apply; step never ran.
     SkippedDependency {
@@ -180,6 +185,7 @@ impl StepOutcome {
                 }
             }
             StepOutcome::StoredOnly { reason } => format!("stored only ({reason})"),
+            StepOutcome::Partial { detail } => format!("partially applied ({detail})"),
             StepOutcome::NeedsConfirmation => "needs confirmation".into(),
             StepOutcome::SkippedDependency { dependency } => {
                 format!("skipped (dependency {dependency} did not apply)")
@@ -201,6 +207,7 @@ impl StepOutcome {
         match self {
             StepOutcome::Applied { .. } => "applied",
             StepOutcome::StoredOnly { .. } => "stored",
+            StepOutcome::Partial { .. } => "partial",
             StepOutcome::NeedsConfirmation => "needs-confirmation",
             StepOutcome::SkippedDependency { .. } => "skipped-dependency",
             StepOutcome::VerifyFailed { .. } => "verify-failed",
@@ -284,6 +291,14 @@ impl BatchReport {
         }];
         if stored > 0 {
             parts.push(format!("{stored} stored only"));
+        }
+        let partial = self
+            .steps
+            .iter()
+            .filter(|s| matches!(s.outcome, StepOutcome::Partial { .. }))
+            .count();
+        if partial > 0 {
+            parts.push(format!("{partial} partially applied"));
         }
         if gated > 0 {
             parts.push(format!("{gated} need confirmation"));
@@ -1545,6 +1560,46 @@ pub fn steps_for_config_change(
 /// already committed the config document use BestEffort (a
 /// rollback would desync system from stored config); the
 /// dry-run preview uses the same steps with `dry_run`.
+/// Host-executor surface a changed config key belongs to, if
+/// any: extension overrides (`ext.<module>.*`) and the core
+/// host-surface keys. One batch step per surface, however many
+/// of its keys changed.
+pub fn host_module_for_config_key(key: &str) -> Option<&'static str> {
+    if let Some(rest) = key.strip_prefix("ext.") {
+        let module = rest.split('.').next()?;
+        // Apps extension keys (uninstall picker, agent toggle)
+        // do not change host defaults/startup by themselves.
+        if module == "apps" {
+            return None;
+        }
+        return crate::settings_registry::HOST_MODULES
+            .iter()
+            .copied()
+            .find(|m| *m == module);
+    }
+    Some(match key {
+        "privacy.microphone" | "privacy.camera" | "privacy.activity_history" => "privacy_security",
+        "storage.sense" | "storage.cleanup_schedule" => "storage",
+        "accessibility.high_contrast" | "accessibility.text_scale_pct" => "accessibility",
+        "time.time_format" | "time.date_format" | "time.first_day" => "time_language",
+        _ => return None,
+    })
+}
+
+fn host_step_id(module: &str) -> &'static str {
+    match module {
+        "input" => "host.input",
+        "accessibility" => "host.accessibility",
+        "time_language" => "host.time_language",
+        "multitasking" => "host.multitasking",
+        "privacy_security" => "host.privacy_security",
+        "search" => "host.search",
+        "storage" => "host.storage",
+        "apps" => "host.apps",
+        _ => "host.unknown",
+    }
+}
+
 pub fn run_config_change_batch(
     runner: &dyn CommandRunner,
     snap: &Snapshot,
@@ -1552,6 +1607,29 @@ pub fn run_config_change_batch(
     new: &Settings,
     changed_keys: &[String],
     options: BatchOptions,
+) -> Result<BatchReport, BatchError> {
+    run_config_change_batch_with_cfg(
+        runner,
+        snap,
+        old,
+        new,
+        changed_keys,
+        options,
+        &crate::settings::load_config_file(),
+    )
+}
+
+/// `run_config_change_batch` with the persisted config injected
+/// (host-surface reconstruction reads extension overrides from
+/// it; callers write the document before running the batch).
+pub fn run_config_change_batch_with_cfg(
+    runner: &dyn CommandRunner,
+    snap: &Snapshot,
+    old: &Settings,
+    new: &Settings,
+    changed_keys: &[String],
+    options: BatchOptions,
+    cfg: &foundation::Config,
 ) -> Result<BatchReport, BatchError> {
     let (steps, unplannable) = steps_for_config_change(snap, old, new, changed_keys);
     // Steps carry no explicit verify_key: the engine derives
@@ -1569,6 +1647,56 @@ pub fn run_config_change_batch(
             } else {
                 StepOutcome::StoredOnly { reason }
             },
+        });
+    }
+    // Host-executor surfaces: one step per surface whose keys
+    // changed. Confirmation-gated like every host write; a
+    // partial outcome is reported as partial, never upgraded.
+    let mut host_modules: Vec<&'static str> = Vec::new();
+    for key in changed_keys {
+        if let Some(module) = host_module_for_config_key(key) {
+            if !host_modules.contains(&module) {
+                host_modules.push(module);
+            }
+        }
+    }
+    for module in host_modules {
+        let id = host_step_id(module);
+        let outcome = if options.dry_run {
+            StepOutcome::DryRun { gated: true }
+        } else if !options.confirmed {
+            StepOutcome::NeedsConfirmation
+        } else {
+            match crate::settings_registry::host_apply_outcome(
+                module,
+                cfg,
+                runner,
+                crate::settings_personalization::OsKind::current(),
+            ) {
+                Some(out) => match out.status {
+                    crate::settings_backends::HostStatus::Applied => StepOutcome::Applied {
+                        via: "host executor",
+                        verified: false,
+                    },
+                    crate::settings_backends::HostStatus::Partial => StepOutcome::Partial {
+                        detail: out.message,
+                    },
+                    crate::settings_backends::HostStatus::Refused
+                    | crate::settings_backends::HostStatus::Unavailable => {
+                        StepOutcome::StoredOnly {
+                            reason: out.message,
+                        }
+                    }
+                },
+                None => StepOutcome::StoredOnly {
+                    reason: format!("no host executor for {module}"),
+                },
+            }
+        };
+        report.steps.push(StepReport {
+            id,
+            label: format!("{module} host surface"),
+            outcome,
         });
     }
     Ok(report)
@@ -2520,5 +2648,104 @@ mod tests {
             verify_plan(&r, &vol, "powershell"),
             VerifyOutcome::Mismatch { .. }
         ));
+    }
+
+    #[test]
+    fn host_surface_batch_steps_gate_and_report() {
+        let snap = Snapshot::default();
+        let old = Settings::default();
+        let mut new = Settings::default();
+        new.camera = true;
+        let changed = vec![
+            "privacy.camera".to_string(),
+            "ext.input.pointer.speed_pct".to_string(),
+            "ext.input.keyboard.repeat_delay_ms".to_string(),
+            "personalization.theme".to_string(),
+        ];
+        assert_eq!(
+            host_module_for_config_key("ext.privacy_security.privacy.camera"),
+            Some("privacy_security")
+        );
+        assert_eq!(host_module_for_config_key("personalization.theme"), None);
+        let cfg = foundation::Config::new();
+        // Dry run: host steps planned + gated, nothing executes.
+        let runner = MockRunner::new();
+        let report = run_config_change_batch_with_cfg(
+            &runner,
+            &snap,
+            &old,
+            &new,
+            &changed,
+            BatchOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+            &cfg,
+        )
+        .unwrap();
+        let host: Vec<_> = report
+            .steps
+            .iter()
+            .filter(|s| s.id.starts_with("host."))
+            .collect();
+        assert_eq!(host.len(), 2, "one step per surface: {:?}", report.steps);
+        assert!(host
+            .iter()
+            .all(|s| s.outcome == StepOutcome::DryRun { gated: true }));
+        assert!(runner.calls().is_empty());
+        // Unconfirmed: needs confirmation, never runs.
+        let runner = MockRunner::new();
+        let report = run_config_change_batch_with_cfg(
+            &runner,
+            &snap,
+            &old,
+            &new,
+            &changed,
+            BatchOptions {
+                confirmed: false,
+                policy: FailurePolicy::BestEffort,
+                ..Default::default()
+            },
+            &cfg,
+        )
+        .unwrap();
+        assert!(report
+            .steps
+            .iter()
+            .filter(|s| s.id.starts_with("host."))
+            .all(|s| s.outcome == StepOutcome::NeedsConfirmation));
+        assert!(
+            runner.calls().is_empty(),
+            "unconfirmed host steps must not run"
+        );
+        // Confirmed with no tools answering: stored-only with the
+        // executor's reasons, never a fake applied.
+        let runner = MockRunner::new();
+        let report = run_config_change_batch_with_cfg(
+            &runner,
+            &snap,
+            &old,
+            &new,
+            &changed,
+            BatchOptions {
+                confirmed: true,
+                policy: FailurePolicy::BestEffort,
+                ..Default::default()
+            },
+            &cfg,
+        )
+        .unwrap();
+        for step in report.steps.iter().filter(|s| s.id.starts_with("host.")) {
+            assert!(
+                matches!(
+                    step.outcome,
+                    StepOutcome::StoredOnly { .. } | StepOutcome::Partial { .. }
+                ),
+                "{}: {:?}",
+                step.id,
+                step.outcome
+            );
+        }
+        assert!(report.summary().contains("stored only") || report.summary().contains("partially"));
     }
 }

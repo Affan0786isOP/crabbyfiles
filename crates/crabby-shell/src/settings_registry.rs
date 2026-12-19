@@ -9,7 +9,12 @@
 //!
 //! Honesty: extension rows are stored preferences until a backend
 //! applies them — their descriptions say so, every write is
-//! confirmation-gated; backend button/write rows are the
+//! confirmation-gated. The eight host-executor surfaces (input,
+//! accessibility, time & language, multitasking, privacy, search,
+//! storage, apps) apply to the host on every confirmed write and
+//! via their "Apply to host now" button, reporting the executor's
+//! Applied/Partial/Refused outcome per leg. Backend button/write
+//! rows are the
 //! exception: confirming runs the allowlisted backend executor
 //! (devices, power session/profile, network radios/proxy/DNS,
 //! update check/reset, sound test/reset/mono/spatial/EQ/mic,
@@ -325,8 +330,12 @@ fn header(page: &Page) -> Row {
     Row {
         id: format!("ext.{}.__header", page.module),
         label: page.title.to_string(),
-        desc: "Advanced rows: shared core settings apply live; the rest are stored preferences"
-            .into(),
+        desc: if is_host_module(page.module) {
+            "Advanced rows: confirmed changes apply to the host; partial/refused legs are reported by name"
+                .into()
+        } else {
+            "Advanced rows: shared core settings apply live; the rest are stored preferences".into()
+        },
         kind: RowKind::Info("More".into()),
     }
 }
@@ -408,6 +417,27 @@ pub fn module_rows_with(page: &Page, cfg: &Config) -> Vec<Row> {
 /// keeping the extension model default.
 pub fn module_rows_with_snapshot(page: &Page, cfg: &Config, snap: &settings::Snapshot) -> Vec<Row> {
     let mut rows = native_rows(page.module);
+    if is_host_module(page.module) {
+        rows.insert(0, host_apply_row(page.module, cfg));
+        if page.module == "storage" {
+            use crate::settings_bundle::{chrome, Chrome, Lang};
+            let lang = Lang::from_id(cfg.get_string("time.language").unwrap_or("en-us"));
+            rows.insert(
+                1,
+                row(
+                    page.module,
+                    "host.cleanup_now",
+                    chrome(Chrome::CleanupNow, lang).to_string(),
+                    "Permanently deletes trash contents and the thumbnail cache now. Asks first; counts are measured after deletion."
+                        .into(),
+                    RowKind::Button {
+                        label: "Clean up".into(),
+                        danger: true,
+                    },
+                ),
+            );
+        }
+    }
     // Dedupe by id (some modules repeat ids across sections).
     let mut seen = std::collections::BTreeSet::new();
     rows.retain(|r| seen.insert(r.id.clone()));
@@ -919,7 +949,11 @@ fn text_rows(module: &str, text: &str) -> Vec<Row> {
                 module,
                 key,
                 humanize(key),
-                "Stored preference (model default); asks first".into(),
+                if is_host_module(module) {
+                    "Applies to the host on confirm; partial/refused legs reported".into()
+                } else {
+                    "Stored preference (model default); asks first".into()
+                },
                 kind,
             ))
         })
@@ -933,7 +967,7 @@ fn accessibility_rows(module: &str) -> Vec<Row> {
             module,
             id,
             label.into(),
-            "Stored preference; backend applies it where available".into(),
+            "Applies to the host on confirm; partial/refused legs reported".into(),
             RowKind::Toggle { on, locked: false },
         )
     };
@@ -960,14 +994,14 @@ fn accessibility_rows(module: &str) -> Vec<Row> {
             module,
             "vision.text_scale_pct",
             "Text scale".into(),
-            "Stored preference".into(),
+            "Core text size; applied to the host by Apply to host now".into(),
             RowKind::Info(format!("{}%", s.vision.text_scale_pct)),
         ),
         row(
             module,
             "vision.cursor_size_px",
             "Cursor size".into(),
-            "Stored preference".into(),
+            "Applied to the host by Apply to host now".into(),
             RowKind::Info(format!("{} px", s.vision.cursor_size_px)),
         ),
         t("hearing.captions", "Captions", s.hearing.captions.enabled),
@@ -996,7 +1030,38 @@ fn accessibility_rows(module: &str) -> Vec<Row> {
 }
 
 fn apps_rows(module: &str) -> Vec<Row> {
+    use crate::settings_bundle::{chrome, Chrome, Lang};
     let s = settings_apps::AppsSettings::default();
+    let cfg = settings::load_config_file();
+    let lang = Lang::from_id(cfg.get_string("time.language").unwrap_or("en-us"));
+    // Uninstall picker: installed Flatpak apps discovered from
+    // the filesystem (no spawn while rendering). The choice is
+    // stored as an override; the danger button below is the
+    // confirmation gate and the executor re-checks protection.
+    let flatpaks = settings_apps::discover_flatpak_apps(&settings_apps::flatpak_app_roots(
+        &settings::home_dir(),
+    ));
+    let uninstall_choice = if flatpaks.is_empty() {
+        row(
+            module,
+            "uninstall.target",
+            "Uninstall an app".into(),
+            "No Flatpak apps found on this host; system packages are never uninstalled by Crabby"
+                .into(),
+            RowKind::Info("None found".into()),
+        )
+    } else {
+        row(
+            module,
+            "uninstall.target",
+            "Uninstall an app".into(),
+            "Pick an installed Flatpak app, then confirm below. User data is kept.".into(),
+            RowKind::Choice {
+                options: flatpaks.iter().map(|a| a.id.clone()).collect(),
+                selected: 0,
+            },
+        )
+    };
     vec![
         row(
             module,
@@ -1012,15 +1077,36 @@ fn apps_rows(module: &str) -> Vec<Row> {
             module,
             "defaults",
             "Default apps by type".into(),
-            "Per-extension, protocol and MIME defaults (model)".into(),
-            RowKind::Info("Model".into()),
+            "Core Default Apps choices; applied to the host by the button above".into(),
+            RowKind::Info("Core page".into()),
+        ),
+        row(
+            module,
+            "host.apply_startup",
+            chrome(Chrome::ApplyStartupToHost, lang).to_string(),
+            "Writes login startup entries to the host (Windows Run key; Linux autostart files and macOS Login Items refuse by name)".into(),
+            RowKind::Button {
+                label: "Apply".into(),
+                danger: false,
+            },
         ),
         row(
             module,
             "startup",
             "Startup apps".into(),
-            "Login startup entries (model)".into(),
-            RowKind::Info("Model".into()),
+            "Login startup entries from the autostart snapshot".into(),
+            RowKind::Info("Snapshot".into()),
+        ),
+        uninstall_choice,
+        row(
+            module,
+            "uninstall.run",
+            chrome(Chrome::UninstallSelectedApp, lang).to_string(),
+            "Runs the package manager uninstall for the picked app (flatpak --user / winget). System apps are protected; app data is kept.".into(),
+            RowKind::Button {
+                label: "Uninstall".into(),
+                danger: true,
+            },
         ),
         row(
             module,
@@ -1485,6 +1571,7 @@ fn dispatch_effect_suffix(
             let snap = settings::snapshot();
             settings::system_plan_suffix(&snap, s, core_id, true)
         }
+        settings::Effect::HostSurface => settings::core_host_suffix(s, core_id),
     }
 }
 
@@ -1586,6 +1673,672 @@ fn apply_dispatched_write(
     s.save().map_err(|e| e.to_string())?;
     let _ = crate::settings_bundle::record_history(&row.id, &status);
     Ok(format!("{status} (via {core_id})"))
+}
+
+// ---------- host-executor wiring (shell-next9) ----------
+//
+// The eight surfaces that gained host executors in shell-next8
+// (input, accessibility, time & language, multitasking, privacy,
+// search, storage, apps) are wired into this registry so every
+// confirmed GUI write — and the explicit "Apply to host now"
+// button at the top of each page — reconstructs the surface model
+// from the persisted overrides (plus core Settings values where
+// the core page owns the same preference) and runs the executor.
+// The status line carries the executor's own Applied / Partial /
+// Refused / Unavailable outcome with per-leg reasons; a stored
+// override is never reported as applied when the host leg failed.
+
+/// Modules whose confirmed writes apply to the host.
+pub const HOST_MODULES: &[&str] = &[
+    "input",
+    "accessibility",
+    "time_language",
+    "multitasking",
+    "privacy_security",
+    "search",
+    "storage",
+    "apps",
+];
+
+pub fn is_host_module(module: &str) -> bool {
+    HOST_MODULES.contains(&module)
+}
+
+/// Row id of the explicit apply button on a host page.
+pub fn host_apply_row_id(module: &str) -> String {
+    format!("ext.{module}.host.apply")
+}
+
+fn is_host_button_id(id: &str) -> bool {
+    matches!(
+        id,
+        "ext.input.host.apply"
+            | "ext.accessibility.host.apply"
+            | "ext.time_language.host.apply"
+            | "ext.multitasking.host.apply"
+            | "ext.privacy_security.host.apply"
+            | "ext.search.host.apply"
+            | "ext.storage.host.apply"
+            | "ext.storage.host.cleanup_now"
+            | "ext.apps.host.apply_defaults"
+            | "ext.apps.host.apply_startup"
+            | "ext.apps.uninstall.run"
+    )
+}
+
+/// Flatten string leaves under a dotted prefix. `Config::keys`
+/// is top-level only and dotted writes nest, so override
+/// collection must walk the table tree.
+pub fn flatten_config_strings(cfg: &Config, prefix: &str) -> Vec<(String, String)> {
+    fn walk(
+        table: &std::collections::BTreeMap<String, ConfigValue>,
+        path: &str,
+        out: &mut Vec<(String, String)>,
+    ) {
+        for (k, v) in table {
+            let child = if path.is_empty() {
+                k.clone()
+            } else {
+                format!("{path}.{k}")
+            };
+            match v {
+                ConfigValue::String(s) => out.push((child, s.clone())),
+                ConfigValue::Table(t) => walk(t, &child, out),
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(table) = cfg.get(prefix).and_then(ConfigValue::as_table) {
+        walk(table, prefix, &mut out);
+    }
+    out
+}
+
+/// Persisted overrides for one module as (native id, value).
+fn module_overrides(cfg: &Config, module: &str) -> Vec<(String, String)> {
+    let prefix = format!("ext.{module}.");
+    flatten_config_strings(cfg, &format!("ext.{module}"))
+        .into_iter()
+        .filter_map(|(k, v)| {
+            let native = k.strip_prefix(&prefix)?;
+            // The apply buttons / uninstall picker are actions,
+            // not model preferences.
+            if native.starts_with("host.") || native == "uninstall.target" {
+                return None;
+            }
+            Some((native.to_string(), v))
+        })
+        .collect()
+}
+
+/// Overlay `key=value` overrides onto a model's serialized
+/// defaults (text-form modules: row ids are config keys).
+fn text_overlay(default_text: &str, overrides: &[(String, String)]) -> String {
+    let mut lines: Vec<String> = default_text.lines().map(|l| l.to_string()).collect();
+    for (key, value) in overrides {
+        let new_line = format!("{key}={value}");
+        match lines
+            .iter_mut()
+            .find(|l| l.split_once('=').map(|(k, _)| k.trim()) == Some(key.as_str()))
+        {
+            Some(slot) => *slot = new_line,
+            None => lines.push(new_line),
+        }
+    }
+    lines.join("\n")
+}
+
+fn override_bool(overrides: &[(String, String)], native: &str) -> Option<bool> {
+    overrides
+        .iter()
+        .find(|(k, _)| k == native)
+        .and_then(|(_, v)| match v.as_str() {
+            "on" | "true" => Some(true),
+            "off" | "false" => Some(false),
+            _ => None,
+        })
+}
+
+/// Replay stored overrides through a module's native `apply`
+/// (toggle flips only when the stored value differs from the
+/// model default; choices replay by option index; percent
+/// steppers replay in 5% steps, matching the registry stepper).
+fn replay_overrides<F>(rows: &[Row], overrides: &[(String, String)], mut apply: F)
+where
+    F: FnMut(&str, Action),
+{
+    for (native, value) in overrides {
+        let Some(row) = rows.iter().find(|r| &r.id == native) else {
+            continue;
+        };
+        match &row.kind {
+            RowKind::Toggle { on, locked } => {
+                if *locked {
+                    continue;
+                }
+                let want = match value.as_str() {
+                    "on" | "true" => Some(true),
+                    "off" | "false" => Some(false),
+                    _ => None,
+                };
+                if want == Some(!on) {
+                    apply(native, Action::Toggle);
+                }
+            }
+            RowKind::Choice { options, .. } => {
+                if let Some(i) = options.iter().position(|o| o == value) {
+                    apply(native, Action::Choice(i));
+                }
+            }
+            RowKind::Stepper { label, .. } => {
+                let cur = label
+                    .strip_suffix('%')
+                    .and_then(|n| n.trim().parse::<i64>().ok());
+                let want = value
+                    .strip_suffix('%')
+                    .and_then(|n| n.trim().parse::<i64>().ok());
+                if let (Some(cur), Some(want)) = (cur, want) {
+                    let steps = ((want - cur) as f64 / 5.0).round() as i32;
+                    if steps != 0 {
+                        apply(native, Action::Step(steps));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn build_input(cfg: &Config) -> settings_input::InputSettings {
+    let text = text_overlay(
+        &settings_input::InputSettings::default().to_config_text(),
+        &module_overrides(cfg, "input"),
+    );
+    settings_input::InputSettings::from_config_text(&text).0
+}
+
+fn build_accessibility(cfg: &Config) -> settings_accessibility::AccessibilitySettings {
+    let overrides = module_overrides(cfg, "accessibility");
+    let mut s = settings_accessibility::AccessibilitySettings::default();
+    let set = |native: &str, slot: &mut bool| {
+        if let Some(v) = override_bool(&overrides, native) {
+            *slot = v;
+        }
+    };
+    set("vision.bold_text", &mut s.vision.bold_text);
+    set("vision.reduce_motion", &mut s.vision.reduce_motion);
+    set(
+        "vision.reduce_transparency",
+        &mut s.vision.reduce_transparency,
+    );
+    set("vision.magnifier", &mut s.vision.magnifier.enabled);
+    set("vision.narrator", &mut s.vision.narrator.enabled);
+    set("vision.color_filter", &mut s.vision.color_filter.enabled);
+    set("hearing.captions", &mut s.hearing.captions.enabled);
+    set(
+        "hearing.live_captions",
+        &mut s.hearing.captions.live_captions,
+    );
+    set("hearing.mono_audio", &mut s.hearing.mono_audio);
+    set("hearing.visual_alerts", &mut s.hearing.visual_alerts);
+    set("mobility.sticky_keys", &mut s.mobility.sticky_keys.enabled);
+    set(
+        "mobility.on_screen_keyboard",
+        &mut s.mobility.on_screen_keyboard,
+    );
+    // Core Accessibility page owns these preferences; when the
+    // core keys exist they win over the advanced-page defaults.
+    let core = settings::Settings::from_config(cfg);
+    if cfg.get_int("accessibility.text_scale_pct").is_some()
+        || cfg.get_int("appearance.text_scale_pct").is_some()
+    {
+        s.vision.text_scale_pct = core.text_scale_pct;
+    }
+    if cfg.get_bool("accessibility.high_contrast").is_some() {
+        s.vision.contrast_mode = if core.high_contrast {
+            settings_accessibility::ContrastMode::High
+        } else {
+            settings_accessibility::ContrastMode::Off
+        };
+    }
+    if cfg.get_bool("accessibility.reduce_motion").is_some() {
+        s.vision.reduce_motion = core.reduce_motion;
+    }
+    if cfg.get_bool("accessibility.large_cursor").is_some() && core.large_cursor {
+        s.vision.cursor_size_px = s.vision.cursor_size_px.max(48);
+    }
+    if cfg.get_bool("accessibility.sticky_keys").is_some() {
+        s.mobility.sticky_keys.enabled = core.sticky_keys;
+    }
+    if cfg.get_bool("accessibility.screen_reader").is_some() {
+        s.vision.narrator.enabled = core.screen_reader;
+    }
+    s
+}
+
+fn build_time_language(cfg: &Config) -> settings_time_language::TimeLanguageSettings {
+    let mut s = settings_time_language::TimeLanguageSettings::default();
+    let rows: Vec<Row> = settings_time_language::Section::ALL
+        .iter()
+        .flat_map(|sec| settings_time_language::rows(*sec, &s))
+        .map(|r| Row {
+            id: r.id.to_string(),
+            label: r.label,
+            desc: r.desc,
+            kind: match r.kind {
+                settings_time_language::RowKind::Info(v) => RowKind::Info(v),
+                settings_time_language::RowKind::Toggle { on, locked } => {
+                    RowKind::Toggle { on, locked }
+                }
+                settings_time_language::RowKind::Choice { options, selected } => {
+                    RowKind::Choice { options, selected }
+                }
+                settings_time_language::RowKind::Stepper { label, frac } => {
+                    RowKind::Stepper { label, frac }
+                }
+            },
+        })
+        .collect();
+    let mut audit = settings_time_language::AuditLog::new();
+    replay_overrides(
+        &rows,
+        &module_overrides(cfg, "time_language"),
+        |id, action| {
+            let native = match action {
+                Action::Toggle => settings_time_language::Action::Toggle,
+                Action::Choice(i) => settings_time_language::Action::Choice(i),
+                Action::Step(d) => settings_time_language::Action::Step(d),
+                Action::Press => return,
+            };
+            settings_time_language::apply(
+                &mut s,
+                id,
+                native,
+                settings_time_language::Actor::User,
+                true,
+                0,
+                &mut audit,
+            );
+        },
+    );
+    // Core Time & Language page owns zone/language/layout/format.
+    let core = settings::Settings::from_config(cfg);
+    if cfg
+        .get_string("time.timezone")
+        .is_some_and(|z| !z.is_empty())
+    {
+        s.time.timezone = core.timezone.clone();
+    }
+    if cfg.get_string("time.keyboard_layout").is_some() {
+        s.keyboard.layouts = vec![core.keyboard_layout.clone()];
+        s.keyboard.active_layout = 0;
+    }
+    if cfg.get_string("time.time_format").is_some() {
+        s.time.hour_cycle = if core.time_format == "12h" {
+            settings_time_language::HourCycle::H12
+        } else {
+            settings_time_language::HourCycle::H24
+        };
+    }
+    if cfg.get_string("time.first_day").is_some() {
+        s.time.first_weekday = if core.first_day == "sunday" {
+            settings_time_language::Weekday::Sunday
+        } else {
+            settings_time_language::Weekday::Monday
+        };
+    }
+    s
+}
+
+fn build_multitasking(cfg: &Config) -> settings_multitasking::MultitaskingSettings {
+    let mut s = settings_multitasking::MultitaskingSettings::default();
+    let rows: Vec<Row> = settings_multitasking::Section::ALL
+        .iter()
+        .flat_map(|sec| settings_multitasking::rows(*sec, &s))
+        .map(|r| Row {
+            id: r.id,
+            label: r.label,
+            desc: r.desc,
+            kind: match r.kind {
+                settings_multitasking::RowKind::Info(v) => RowKind::Info(v),
+                settings_multitasking::RowKind::Toggle { on, locked } => {
+                    RowKind::Toggle { on, locked }
+                }
+                settings_multitasking::RowKind::Choice { options, selected } => {
+                    RowKind::Choice { options, selected }
+                }
+                settings_multitasking::RowKind::Stepper { label, frac } => {
+                    RowKind::Stepper { label, frac }
+                }
+            },
+        })
+        .collect();
+    replay_overrides(
+        &rows,
+        &module_overrides(cfg, "multitasking"),
+        |id, action| {
+            let native = match action {
+                Action::Toggle => settings_multitasking::Action::Toggle,
+                Action::Choice(i) => settings_multitasking::Action::Choice(i),
+                Action::Step(d) => settings_multitasking::Action::Step(d),
+                Action::Press => return,
+            };
+            settings_multitasking::apply(&mut s, id, native);
+        },
+    );
+    s
+}
+
+fn build_privacy(cfg: &Config) -> settings_privacy_security::PrivacySecuritySettings {
+    let mut s = settings_privacy_security::PrivacySecuritySettings::default();
+    let rows: Vec<Row> = s
+        .rows(0)
+        .into_iter()
+        .map(|r| Row {
+            id: r.id.to_string(),
+            label: r.label,
+            desc: r.desc,
+            kind: match r.kind {
+                settings_privacy_security::RowKind::Info(v) => RowKind::Info(v),
+                settings_privacy_security::RowKind::Toggle { on, locked } => {
+                    RowKind::Toggle { on, locked }
+                }
+                settings_privacy_security::RowKind::Link { status, .. } => RowKind::Info(status),
+            },
+        })
+        .collect();
+    replay_overrides(
+        &rows,
+        &module_overrides(cfg, "privacy_security"),
+        |id, action| {
+            if action == Action::Toggle {
+                s.apply_toggle(id);
+            }
+        },
+    );
+    // Core Privacy / Users pages own these preferences.
+    let core = settings::Settings::from_config(cfg);
+    if cfg.get_bool("privacy.camera").is_some() {
+        s.camera = core.camera;
+    }
+    if cfg.get_bool("privacy.microphone").is_some() {
+        s.microphone = core.microphone;
+    }
+    if cfg.get_bool("privacy.location").is_some() {
+        s.location = core.location;
+    }
+    if cfg.get_bool("privacy.activity_history").is_some() {
+        s.activity.enabled = core.activity_history;
+    }
+    if cfg.get_int("accounts.lock_after_min").is_some() {
+        s.auto_lock_minutes = core.lock_after_min;
+    }
+    if cfg.get_bool("accounts.require_password_on_wake").is_some() {
+        s.require_password_on_wake = core.require_password_on_wake;
+    }
+    s
+}
+
+fn build_search(cfg: &Config) -> settings_search::SearchSettings {
+    let text = text_overlay(
+        &settings_search::SearchSettings::default().to_text(),
+        &module_overrides(cfg, "search"),
+    );
+    settings_search::SearchSettings::parse(&text)
+}
+
+fn build_storage(cfg: &Config) -> settings_storage::StorageSettings {
+    let home = settings::home_dir();
+    let text = text_overlay(
+        &settings_storage::StorageSettings::defaults_for_home(&home).to_text(),
+        &module_overrides(cfg, "storage"),
+    );
+    let mut s = settings_storage::StorageSettings::parse(&text, &home);
+    // Core Storage page owns the sense toggle + cleanup cadence.
+    let core = settings::Settings::from_config(cfg);
+    if cfg.get_bool("storage.sense").is_some() {
+        s.sense.enabled = core.storage_sense;
+    }
+    if cfg.get_string("storage.cleanup_schedule").is_some() {
+        s.sense.empty_trash_after_days = match core.cleanup_schedule.as_str() {
+            "weekly" => Some(7),
+            "monthly" => Some(30),
+            _ => None,
+        };
+        s.sense.delete_temp_after_days = s.sense.empty_trash_after_days;
+    }
+    s
+}
+
+/// Default-app assignments from the core Default Apps page
+/// (browser/mail/files desktop ids + the MIME keys each role
+/// owns). Terminal has no freedesktop default key and is not
+/// claimed here.
+fn build_default_apps(cfg: &Config) -> settings_apps::DefaultApps {
+    let core = settings::Settings::from_config(cfg);
+    let mut installed = settings_apps::InstalledApps::new();
+    let mut defaults = settings_apps::DefaultApps::new();
+    for (role, app_id) in [
+        ("browser", &core.default_browser),
+        ("mail", &core.default_mail),
+        ("files", &core.default_files),
+    ] {
+        if app_id.is_empty() {
+            continue;
+        }
+        let mimes = settings::default_app_mimes(role);
+        if installed.get(app_id).is_none() {
+            let mut app = settings_apps::InstalledApp::new(app_id, app_id, app_id);
+            app.mime_types = mimes.iter().map(|m| m.to_string()).collect();
+            if installed.add(app).is_err() {
+                continue;
+            }
+        }
+        for mime in mimes {
+            let _ = defaults.set_for_mime(&installed, mime, app_id);
+        }
+    }
+    defaults
+}
+
+/// Startup entries from the live autostart snapshot.
+fn build_startup_apps() -> settings_apps::StartupApps {
+    let snap = settings::snapshot();
+    let mut startup = settings_apps::StartupApps::new();
+    for entry in &snap.autostart {
+        let id = entry.file.trim_end_matches(".desktop").to_string();
+        let _ = startup.add(settings_apps::StartupEntry {
+            id,
+            name: entry.name.clone(),
+            command: if entry.exec.is_empty() {
+                entry.file.clone()
+            } else {
+                entry.exec.clone()
+            },
+            enabled: entry.enabled,
+            delay_secs: 0,
+            impact: settings_apps::StartupImpact::Low,
+            source: settings_apps::StartupSource::XdgAutostart,
+        });
+    }
+    startup
+}
+
+/// Run one host surface's executor against the persisted state.
+/// `None` for non-host modules. This is the single entry point
+/// the GUI write path, the apply buttons, and the batch engine
+/// share, so the three can never drift.
+pub fn host_apply_outcome(
+    module: &str,
+    cfg: &Config,
+    runner: &dyn crate::settings_backends::CommandRunner,
+    os: crate::settings_personalization::OsKind,
+) -> Option<crate::settings_backends::HostOutcome> {
+    Some(match module {
+        "input" => settings_input::apply_input_with(runner, os, &build_input(cfg)),
+        "accessibility" => {
+            settings_accessibility::apply_accessibility_with(runner, os, &build_accessibility(cfg))
+        }
+        "time_language" => {
+            settings_time_language::apply_time_language_with(runner, os, &build_time_language(cfg))
+        }
+        "multitasking" => {
+            settings_multitasking::apply_multitasking_with(runner, os, &build_multitasking(cfg))
+        }
+        "privacy_security" => {
+            settings_privacy_security::apply_privacy_with(runner, os, &build_privacy(cfg))
+        }
+        "search" => settings_search::apply_search_with(
+            runner,
+            os,
+            &build_search(cfg),
+            &settings::home_dir().to_string_lossy(),
+        ),
+        "storage" => settings_storage::apply_storage_with(runner, os, &build_storage(cfg)),
+        "apps" => settings_apps::apply_default_apps_with(runner, os, &build_default_apps(cfg)),
+        _ => return None,
+    })
+}
+
+/// Status suffix for a confirmed host-module write: the
+/// executor's honest outcome, never a bare "stored".
+fn host_write_suffix(module: &str) -> Option<String> {
+    let cfg = settings::load_config_file();
+    let runner = crate::settings_backends::SystemRunner {
+        timeout: std::time::Duration::from_secs(20),
+    };
+    let outcome = host_apply_outcome(
+        module,
+        &cfg,
+        &runner,
+        crate::settings_personalization::OsKind::current(),
+    )?;
+    Some(format!(" (host: {})", outcome.message))
+}
+
+/// Execute a confirmed host button (apply / cleanup / uninstall).
+fn apply_host_button(row: &Row) -> Option<Result<String, String>> {
+    if !is_host_button_id(&row.id) {
+        return None;
+    }
+    let cfg = settings::load_config_file();
+    let runner = crate::settings_backends::SystemRunner {
+        timeout: std::time::Duration::from_secs(60),
+    };
+    let os = crate::settings_personalization::OsKind::current();
+    let message = match row.id.as_str() {
+        "ext.storage.host.cleanup_now" => {
+            // Destructive and confirmation-gated by the caller;
+            // counts are measured, never estimated.
+            let trash = settings::empty_trash();
+            let thumbs = settings::clear_thumbnail_cache();
+            match (trash, thumbs) {
+                (Ok((t_items, t_bytes)), Ok((c_items, c_bytes))) => format!(
+                    "Cleanup done: {} trash item(s) ({}) and {} thumbnail(s) ({}) deleted",
+                    t_items,
+                    settings::human_bytes(t_bytes),
+                    c_items,
+                    settings::human_bytes(c_bytes)
+                ),
+                (Err(e), _) => format!("Cleanup failed emptying trash: {e}"),
+                (_, Err(e)) => format!("Cleanup failed clearing thumbnail cache: {e}"),
+            }
+        }
+        "ext.apps.host.apply_defaults" => {
+            settings_apps::apply_default_apps_with(&runner, os, &build_default_apps(&cfg)).message
+        }
+        "ext.apps.host.apply_startup" => {
+            settings_apps::apply_startup_with(&runner, os, &build_startup_apps()).message
+        }
+        "ext.apps.uninstall.run" => {
+            // The picker override names the target; the plan is
+            // confirmed by the caller's confirmation dialog, and
+            // the executor re-checks system-app protection.
+            let target = cfg
+                .get_string("ext.apps.uninstall.target")
+                .unwrap_or_default()
+                .to_string();
+            if target.is_empty() {
+                "Uninstall not run: pick an app in the uninstall list first".into()
+            } else {
+                let roots = settings_apps::flatpak_app_roots(&settings::home_dir());
+                match settings_apps::discover_flatpak_apps(&roots)
+                    .into_iter()
+                    .find(|a| a.id == target)
+                {
+                    Some(app) => {
+                        let plan = settings_apps::UninstallPlan {
+                            app_id: app.id.clone(),
+                            app_name: app.name.clone(),
+                            remove_data: false,
+                            reclaim_bytes: 0,
+                            kept_data_bytes: 0,
+                            affected_defaults: Vec::new(),
+                            startup_entry_ids: Vec::new(),
+                            explicit_permissions: 0,
+                            requires_admin: false,
+                            warnings: Vec::new(),
+                            state: settings_apps::PlanState::Confirmed,
+                        };
+                        settings_apps::execute_uninstall_with(&runner, os, &plan, &app).message
+                    }
+                    None => format!(
+                        "Uninstall not run: {target} is not an installed Flatpak app on this host"
+                    ),
+                }
+            }
+        }
+        _ => {
+            let module = applet_module_of(&row.id)?;
+            host_apply_outcome(module, &cfg, &runner, os)?.message
+        }
+    };
+    let _ = crate::settings_bundle::record_history(&row.id, &message);
+    Some(Ok(format!("{}: {}", row.label, message)))
+}
+
+/// The explicit apply button prepended to every host page, so a
+/// surface is operable even where its rows are read-only info.
+fn host_apply_row(module: &str, cfg: &Config) -> Row {
+    use crate::settings_bundle::{chrome, Chrome, Lang};
+    let lang = Lang::from_id(cfg.get_string("time.language").unwrap_or("en-us"));
+    let (native, label, desc) = match module {
+        "apps" => (
+            "host.apply_defaults",
+            chrome(Chrome::ApplyDefaultsToHost, lang).to_string(),
+            "Writes the core Default Apps choices to the host (xdg-mime / duti; Windows UserChoice is hash-protected and refuses by name). Partial and refused legs are reported, never faked."
+                .to_string(),
+        ),
+        "storage" => (
+            "host.apply",
+            chrome(Chrome::ApplyToHost, lang).to_string(),
+            "Applies cleanup policy and save locations to the host now. Legs with no honest stock command refuse by name; nothing is deleted by this button."
+                .to_string(),
+        ),
+        "privacy_security" => (
+            "host.apply",
+            chrome(Chrome::ApplyToHost, lang).to_string(),
+            "Applies camera, microphone, location, activity and lock policy to the host now. Every leg is reported; refused legs stay stored only."
+                .to_string(),
+        ),
+        _ => (
+            "host.apply",
+            chrome(Chrome::ApplyToHost, lang).to_string(),
+            "Applies this page's stored preferences to the host now (allowlisted unprivileged tools, GNOME read-back verified). Partial and refused legs are reported by name."
+                .to_string(),
+        ),
+    };
+    row(
+        module,
+        native,
+        label,
+        desc,
+        RowKind::Button {
+            label: "Apply".into(),
+            danger: false,
+        },
+    )
 }
 
 // ---------- confirmation-gated writes ----------
@@ -2153,6 +2906,27 @@ pub fn confirmation_for(row: &Row, action: Action) -> Confirmation {
             ),
             "Apply",
         ),
+        None if is_host_button_id(&row.id) => (
+            if row.id == "ext.storage.host.cleanup_now" {
+                "This permanently deletes the trash contents and thumbnail cache now. This cannot be undone.".to_string()
+            } else if row.id == "ext.apps.uninstall.run" {
+                "This uninstalls the picked app through its package manager (flatpak --user / winget). System apps are protected and app data is kept. If no app is picked, nothing runs.".to_string()
+            } else {
+"This applies this page to the host now (allowlisted unprivileged tools, GNOME read-back verified). Legs with no honest stock command refuse by name in the result; nothing is reported applied unless it ran.".to_string()
+            },
+            if matches!(&row.kind, RowKind::Button { danger: true, .. }) {
+                "Confirm"
+            } else {
+                "Apply"
+            },
+        ),
+        None if applet_module_of(&row.id).map(is_host_module).unwrap_or(false) => (
+            format!(
+                "This stores the preference locally ({}) and applies the whole page to the host now (allowlisted unprivileged tools, GNOME read-back verified). Partial and refused legs are reported by name; a backend failure does not undo the stored preference.",
+                row.id
+            ),
+            "Apply",
+        ),
         None if is_backend_button(&row.id) => (
             format!(
                 "This runs the real backend for {} now (allowlisted unprivileged tools with read-back where the tool reports state; restart/shutdown still need their typed phrase, privileged actions refuse). Nothing is stored as a preference.",
@@ -2235,6 +3009,9 @@ pub fn apply_write(
         return apply_dispatched_write(row, core_id, action, choice_value);
     }
     if action == Action::Press {
+        if let Some(result) = apply_host_button(row) {
+            return result;
+        }
         if let Some(result) = apply_device_button(row) {
             return result;
         }
@@ -2292,15 +3069,14 @@ pub fn apply_write(
         if settings_applet_backends::has_backend(module) {
             let cfg = settings::load_config_file();
             let prefix = format!("ext.{module}.");
-            let overrides: Vec<(String, String)> = cfg
-                .keys()
-                .into_iter()
-                .filter_map(|k| {
-                    let native = k.strip_prefix(&prefix)?;
-                    cfg.get_string(k)
-                        .map(|v| (native.to_string(), v.to_string()))
-                })
-                .collect();
+            let overrides: Vec<(String, String)> =
+                flatten_config_strings(&cfg, &format!("ext.{module}"))
+                    .into_iter()
+                    .filter_map(|(k, v)| {
+                        k.strip_prefix(&prefix)
+                            .map(|native| (native.to_string(), v))
+                    })
+                    .collect();
             return Ok(
                 match settings_applet_backends::sync_module(
                     &settings_applet_backends::default_roots(),
@@ -2339,6 +3115,21 @@ pub fn apply_write(
     }
     if let Some(suffix) = backend_write_suffix(row, &value) {
         return Ok(format!("{} stored as {value}{suffix}", row.label));
+    }
+    if let Some(module) = applet_module_of(&row.id) {
+        if is_host_module(module) {
+            // Apps writes (picker, agent toggle) do not themselves
+            // change host defaults/startup; the Apply buttons do.
+            if module == "apps" {
+                return Ok(format!(
+                    "{} stored as {value} (host defaults/startup change via the Apply buttons above)",
+                    row.label
+                ));
+            }
+            if let Some(suffix) = host_write_suffix(module) {
+                return Ok(format!("{} stored as {value}{suffix}", row.label));
+            }
+        }
     }
     Ok(format!(
         "{} stored as {value} (no backend applies it yet)",
@@ -2805,5 +3596,157 @@ mod tests {
             row.kind
         );
         assert!(row.desc.contains("core backend"), "{}", row.desc);
+    }
+
+    #[test]
+    fn host_pages_have_apply_button_and_confirmation() {
+        for module in HOST_MODULES {
+            let page = page_for_module(module).unwrap();
+            let rows = module_rows_with(page, &Config::new());
+            let apply = rows
+                .iter()
+                .find(|r| is_host_button_id(&r.id))
+                .unwrap_or_else(|| panic!("{module} page has no host apply button"));
+            assert!(
+                matches!(apply.kind, RowKind::Button { .. }),
+                "{module}: {:?}",
+                apply.kind
+            );
+            let conf = confirmation_for(apply, Action::Press);
+            assert!(
+                conf.body.contains("host") || conf.body.contains("package manager"),
+                "{module} confirmation: {}",
+                conf.body
+            );
+        }
+        // Destructive buttons are danger-gated.
+        let storage = module_rows_with(page_for_module("storage").unwrap(), &Config::new());
+        let cleanup = storage
+            .iter()
+            .find(|r| r.id == "ext.storage.host.cleanup_now")
+            .expect("storage cleanup button");
+        assert!(matches!(cleanup.kind, RowKind::Button { danger: true, .. }));
+        assert!(confirmation_for(cleanup, Action::Press).danger);
+        let apps = module_rows_with(page_for_module("apps").unwrap(), &Config::new());
+        for id in [
+            "ext.apps.host.apply_defaults",
+            "ext.apps.host.apply_startup",
+            "ext.apps.uninstall.target",
+            "ext.apps.uninstall.run",
+        ] {
+            assert!(apps.iter().any(|r| r.id == id), "apps page missing {id}");
+        }
+        let uninstall = apps
+            .iter()
+            .find(|r| r.id == "ext.apps.uninstall.run")
+            .unwrap();
+        assert!(matches!(
+            uninstall.kind,
+            RowKind::Button { danger: true, .. }
+        ));
+    }
+
+    #[test]
+    fn host_write_confirmation_says_applies_to_host() {
+        let page = page_for_module("privacy_security").unwrap();
+        let rows = module_rows_with(page, &Config::new());
+        // privacy.camera itself is core-dispatched; use a
+        // non-dispatched host row for the host-write wording.
+        let camera = rows
+            .iter()
+            .find(|r| r.id == "ext.privacy_security.diagnostics.local_reports")
+            .expect("privacy diagnostics row");
+        let conf = confirmation_for(camera, Action::Toggle);
+        assert!(
+            conf.body.contains("applies the whole page to the host"),
+            "{}",
+            conf.body
+        );
+        assert_eq!(conf.confirm_label, "Apply");
+    }
+
+    #[test]
+    fn flatten_config_strings_walks_nested_overrides() {
+        let mut cfg = Config::new();
+        cfg.set("ext.input.pointer.accel", ConfigValue::String("off".into()));
+        cfg.set(
+            "ext.input.keyboard.repeat",
+            ConfigValue::String("on".into()),
+        );
+        cfg.set("privacy.camera", ConfigValue::Bool(true));
+        let flat = flatten_config_strings(&cfg, "ext.input");
+        assert_eq!(flat.len(), 2, "{flat:?}");
+        assert!(flat.contains(&("ext.input.pointer.accel".into(), "off".into())));
+        let overrides = module_overrides(&cfg, "input");
+        assert_eq!(overrides.len(), 2, "{overrides:?}");
+    }
+
+    #[test]
+    fn host_apply_outcome_reconstructs_from_overrides() {
+        use crate::settings_backends::{HostStatus, MockRunner};
+        use crate::settings_personalization::OsKind;
+        // Privacy: core camera on + ext activity on must reach
+        // the executor (GNOME disable-camera=false read back).
+        let mut cfg = Config::new();
+        cfg.set("privacy.camera", ConfigValue::Bool(true));
+        cfg.set(
+            "ext.privacy_security.activity.enabled",
+            ConfigValue::String("on".into()),
+        );
+        let mock = MockRunner::new()
+            .on(
+                &[
+                    "gsettings",
+                    "set",
+                    "org.gnome.desktop.privacy",
+                    "disable-camera",
+                    "false",
+                ],
+                crate::settings_backends::CommandOutput::ok(""),
+            )
+            .on(
+                &[
+                    "gsettings",
+                    "get",
+                    "org.gnome.desktop.privacy",
+                    "disable-camera",
+                ],
+                crate::settings_backends::CommandOutput::ok("false\n"),
+            );
+        let out = host_apply_outcome("privacy_security", &cfg, &mock, OsKind::Linux).unwrap();
+        assert!(
+            out.message.contains("camera"),
+            "camera leg named: {}",
+            out.message
+        );
+        assert_ne!(out.status, HostStatus::Refused);
+        // Unknown module: no executor, honestly None.
+        assert!(host_apply_outcome("nope", &cfg, &mock, OsKind::Linux).is_none());
+        // Every host module produces an outcome on an unknown OS
+        // (refused by name, never a fake success).
+        for module in HOST_MODULES {
+            let out = host_apply_outcome(module, &Config::new(), &MockRunner::new(), OsKind::Other)
+                .unwrap_or_else(|| panic!("{module} outcome"));
+            assert!(
+                matches!(out.status, HostStatus::Refused | HostStatus::Partial),
+                "{module} on Other OS: {:?} {}",
+                out.status,
+                out.message
+            );
+            assert!(!out.applied(), "{module} must not claim applied");
+        }
+    }
+
+    #[test]
+    fn host_apply_button_labels_localize() {
+        let mut cfg = Config::new();
+        cfg.set("time.language", ConfigValue::String("es".into()));
+        let page = page_for_module("input").unwrap();
+        let rows = module_rows_with(page, &cfg);
+        let apply = rows
+            .iter()
+            .find(|r| r.id == "ext.input.host.apply")
+            .expect("input apply button");
+        assert_eq!(apply.label, "Aplicar al sistema ahora");
     }
 }

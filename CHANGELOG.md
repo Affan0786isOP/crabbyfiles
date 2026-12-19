@@ -7,6 +7,22 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Settings host-executor GUI wiring (2026-12-18)
+- The eight shell-next8 host-executor surfaces (Input,
+  Accessibility, Time & Language, Multitasking, Privacy,
+  Search, Storage, Apps) are now operable end to end in
+  Settings: every confirmed write reconstructs the surface
+  model from persisted overrides plus core values and runs
+  the executor, reporting Applied/Partial/Refused per leg;
+  each page gains a localized "Apply to host now" button,
+  Storage a danger-gated cleanup, Apps default/startup apply
+  buttons and a Flatpak uninstall picker. Core Privacy/
+  Storage/Accessibility/Time rows apply their surface on
+  confirm, and profile/bundle batch apply gains one
+  confirmation-gated host step per changed surface. Host
+  legs remain mock-verified; real GNOME/Windows/macOS proof
+  is owed (docs/TESTING_BACKLOG.md).
+
 ### Session-services status seam (2026-12-18)
 - **Counts-only loop status, publishable and readable**:
   `crabby-shell session-services --status-file PATH` now
