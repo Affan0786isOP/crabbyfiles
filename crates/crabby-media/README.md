@@ -154,7 +154,18 @@ missing synthesis stage.
   capped + sanitized, validation failures audited,
   `search_page`/`queue_page` report total counts so page
   truncation is never silent, queue/enqueue/play-window
-  capped. Not done: coverage-guided corpus fuzzing (the
+  capped. Chunk-6 depth round 2 adds a seeded
+  generated/mutated/truncated corpus over WAV/AIFF/Ogg/
+  MP3/FLAC/playlist/subtitle/lyrics/metadata
+  (`src/corpus_tests.rs`) asserting finite PCM, bounded
+  reads/positions, and model caps; it found and fixed
+  float-WAV/AIFF NaN PCM, forged WAV data/ADPCM totals,
+  FLAC order/residual overflow and seektable forgery,
+  MP3 truncated/mixed-format false-ready frames, Ogg
+  packet/bad-page floods and forged granules, Vorbis
+  codebook amplification, quadratic embedded-subtitle
+  end-bound scans, and uncapped tag/duration metadata.
+  Not done: coverage-guided corpus fuzzing (the
   sweep is deterministic regression, not a fuzzer),
   streaming decode for over-cap media, WASAPI/CoreAudio,
   screen-reader proof, native-speaker i18n review. No UI
