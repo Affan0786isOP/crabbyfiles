@@ -95,13 +95,12 @@ impl App {
             out.push(FocusTarget::Place(i));
         }
         if self.view == ViewMode::List && !self.dual {
-            for key in [
-                SortKey::Name,
-                SortKey::Type,
-                SortKey::Size,
-                SortKey::Modified,
-            ] {
-                out.push(FocusTarget::Sort(key));
+            // One Tab stop per visible sortable details column,
+            // in display order (rating/tags are display-only).
+            for (column, _) in self.detail_columns.columns() {
+                if let Some(key) = column.sort_key() {
+                    out.push(FocusTarget::Sort(key));
+                }
             }
         }
         out.push(FocusTarget::ToggleHidden);
@@ -166,6 +165,7 @@ impl App {
                     SortKey::Type => "type",
                     SortKey::Size => "size",
                     SortKey::Modified => "modified",
+                    SortKey::Extension => "extension",
                 }
             ),
             FocusTarget::ToggleHidden => "toggle.hidden".to_string(),
@@ -717,18 +717,17 @@ impl App {
             FocusTarget::Sort(key) => {
                 let right = self.content_right(w);
                 let list_x = self.content_left(w);
-                let list_w = right - list_x;
                 let header_y = toolbar_y() + TOOLBAR_H;
-                let (x, width) = match key {
-                    SortKey::Name => (list_x + 50.0, list_w * 0.44 - 50.0),
-                    SortKey::Type => (
-                        list_x + list_w * 0.44,
-                        right - 390.0 - (list_x + list_w * 0.44),
-                    ),
-                    SortKey::Size => (right - 380.0, 84.0),
-                    SortKey::Modified => (right - 280.0, 160.0),
-                };
-                Rect::new(x, header_y + 4.0, width.max(40.0), HEADER_H - 8.0)
+                let span = self
+                    .column_spans(list_x, right, i18n::is_rtl())
+                    .into_iter()
+                    .find(|s| s.column.sort_key() == Some(key))?;
+                Rect::new(
+                    span.x + 4.0,
+                    header_y + 4.0,
+                    (span.width - 8.0).max(40.0),
+                    HEADER_H - 8.0,
+                )
             }
             FocusTarget::ToggleHidden => hidden_rect(self.content_right(w), self.content_left(w)),
             FocusTarget::Row(vi) => return self.row_rect(vi, w, h),
@@ -1369,13 +1368,11 @@ impl App {
         // Column header + view toggles
         let mut header_children: Vec<A11yNode> = Vec::new();
         if self.view == ViewMode::List && !self.dual {
-            for (label, key) in [
-                ("col.name", SortKey::Name),
-                ("col.type", SortKey::Type),
-                ("col.size", SortKey::Size),
-                ("col.modified", SortKey::Modified),
-            ] {
-                let label = i18n::t(label);
+            for (column, _) in self.detail_columns.columns().to_vec() {
+                let Some(key) = column.sort_key() else {
+                    continue;
+                };
+                let label = Self::column_label(column);
                 let name = if self.primary_sort().0 == key {
                     i18n::tf(
                         "a11y.sort_by_dir",
@@ -1406,6 +1403,7 @@ impl App {
                                 SortKey::Type => "type",
                                 SortKey::Size => "size",
                                 SortKey::Modified => "modified",
+                                SortKey::Extension => "extension",
                             }
                         ))
                         .state(A11yState {

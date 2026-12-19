@@ -3044,6 +3044,159 @@ pub fn reboot_to_firmware_with(typed: Option<&str>, runner: Runner<'_>) -> Resul
     }
 }
 
+// ---------------------------------------------------------------------
+// Host executor round 2: System & Update settings -> host
+// ---------------------------------------------------------------------
+// Update checking/downloading, restore points and firmware reboot
+// already have executors. This applies the stored preferences:
+// GNOME Software update behaviour and Windows clipboard-history /
+// update active-hours-adjacent user values where a documented
+// unprivileged writer exists, and refuses the rest by name
+// (channel switching, restart scheduling, remote desktop server,
+// clipboard sync: admin/policy or no service behind them).
+
+use crate::settings_backends::{CommandRunner, HostApply, HostOutcome};
+use crate::settings_personalization::OsKind;
+
+pub fn apply_system_update_host_with(
+    runner: &dyn CommandRunner,
+    os: OsKind,
+    s: &SystemUpdateSettings,
+) -> HostOutcome {
+    let mut a = HostApply::new();
+    match os {
+        OsKind::Linux => {
+            let software = "org.gnome.software";
+            a.gsettings_bool(
+                runner,
+                "automatic update downloads",
+                software,
+                "download-updates",
+                s.update.auto_download,
+            );
+            a.gsettings_bool(
+                runner,
+                "update notifications",
+                software,
+                "allow-updates",
+                s.update.auto_check,
+            );
+            a.gsettings_bool(
+                runner,
+                "updates on metered connections",
+                software,
+                "download-updates-notify",
+                s.update.allow_on_metered,
+            );
+            a.leg_refused("update channel and check interval",
+                "channel/interval belong to the distro package manager, not a GNOME Software setting");
+            a.leg_refused(
+                "clipboard history",
+                "GNOME has no stock clipboard-history setting; Crabby Clipboard owns its store",
+            );
+        }
+        OsKind::Windows => {
+            a.reg_dword(
+                runner,
+                "clipboard history",
+                r"HKCU\Software\Microsoft\Clipboard",
+                "EnableClipboardHistory",
+                u32::from(s.clipboard.history_enabled),
+            );
+            a.reg_dword(
+                runner,
+                "clipboard sync across devices",
+                r"HKCU\Software\Microsoft\Clipboard",
+                "CloudClipboardAutomaticUpload",
+                u32::from(s.clipboard.sync != ClipboardSync::Off),
+            );
+            a.leg_refused(
+                "automatic updates, active hours and restart policy",
+                "Windows Update policy values are HKLM/admin; refused, not elevated",
+            );
+            a.leg_refused(
+                "update channel",
+                "channel switching is an admin/Insider enrolment change; refused",
+            );
+        }
+        OsKind::MacOs => {
+            a.leg_refused("automatic updates",
+                "softwareupdate --schedule writes system prefs and needs administrator; refused, not sudo'd");
+            a.leg_refused("clipboard history and sync",
+                "macOS has no stock clipboard-history setting; Crabby Clipboard owns its store, Universal Clipboard is an iCloud account setting");
+        }
+        OsKind::Other => {
+            a.leg_refused(
+                "system/update settings",
+                "no host update backend known for this OS",
+            );
+        }
+    }
+    if os != OsKind::Other {
+        if s.remote.enabled {
+            a.leg_refused("remote desktop server",
+                "no Crabby remote-desktop server exists and host RDP/VNC enablement is admin; preference stays stored");
+        }
+        if s.update.restart_policy == RestartPolicy::Schedule {
+            a.leg_refused("scheduled update restart",
+                "restart scheduling belongs to the update backend that owns the pending update; not armed from Settings alone");
+        }
+        if s.update.channel != UpdateChannel::Stable {
+            a.leg_refused("non-stable update channel",
+                "beta/dev channel enrolment is a distro/vendor admin change; stored preference only");
+        }
+        a.leg_refused(
+            "clipboard retention/caps/clear-on-lock",
+            "Crabby Clipboard store policy with no host equivalent",
+        );
+    }
+    a.finish("System & Update")
+}
+
+#[cfg(test)]
+mod host_round2_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, HostStatus, MockRunner};
+
+    #[test]
+    fn linux_gnome_software_and_windows_clipboard() {
+        let s = SystemUpdateSettings::default();
+        let probe = apply_system_update_host_with(&MockRunner::new(), OsKind::Linux, &s);
+        let mut mock = MockRunner::new();
+        for argv in &probe.attempted {
+            if argv.len() == 5 && argv[1] == "set" {
+                mock = mock
+                    .on(
+                        &[&argv[0], &argv[1], &argv[2], &argv[3], &argv[4]],
+                        CommandOutput::ok(""),
+                    )
+                    .on(
+                        &["gsettings", "get", &argv[2], &argv[3]],
+                        CommandOutput::ok(format!("{}\n", argv[4])),
+                    );
+            }
+        }
+        let out = apply_system_update_host_with(&mock, OsKind::Linux, &s);
+        assert_eq!(out.applied_legs, 3, "{}", out.message);
+        let out = apply_system_update_host_with(&MockRunner::new(), OsKind::Windows, &s);
+        assert!(out.attempted.iter().all(|a| a[0] == "reg"));
+        assert!(out.message.contains("HKLM"), "{}", out.message);
+    }
+
+    #[test]
+    fn mac_other_and_remote_refusals() {
+        let mut s = SystemUpdateSettings::default();
+        s.remote.enabled = true;
+        s.remote.allowed_users = vec!["roshan".into()];
+        let out = apply_system_update_host_with(&MockRunner::new(), OsKind::MacOs, &s);
+        assert_eq!(out.status, HostStatus::Refused);
+        assert!(out.message.contains("remote desktop"), "{}", out.message);
+        let out = apply_system_update_host_with(&MockRunner::new(), OsKind::Other, &s);
+        assert_eq!(out.status, HostStatus::Refused);
+        assert!(out.attempted.is_empty());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

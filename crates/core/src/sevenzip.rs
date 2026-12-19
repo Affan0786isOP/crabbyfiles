@@ -1333,6 +1333,22 @@ pub fn extract_7z_with_password_with_report(
     dest: &Path,
     password: Option<&[u8]>,
 ) -> Result<ExtractionReport> {
+    extract_7z_with_password_progress_with_report(data, dest, password, &mut |_, _| true)
+}
+
+/// [`extract_7z_with_password_with_report`] with progress and
+/// cooperative cancellation between entries (see
+/// [`crate::archive::ExtractProgress`]). A solid folder is
+/// decoded on first use, so cancelling cannot interrupt that
+/// one decode; it stops before the next entry and files
+/// already written remain, counted in
+/// [`ArchiveError::Cancelled`].
+pub fn extract_7z_with_password_progress_with_report(
+    data: &[u8],
+    dest: &Path,
+    password: Option<&[u8]>,
+    progress: crate::archive::ExtractProgress<'_>,
+) -> Result<ExtractionReport> {
     let parsed = parse_archive(data, password)?;
     if password.is_none()
         && parsed
@@ -1356,9 +1372,16 @@ pub fn extract_7z_with_password_with_report(
         budget.check_entry(if entry.is_dir { 0 } else { entry.size }, None)?;
     }
     budget.check_archive_ratio(budget.total_bytes(), data.len() as u64)?;
+    let total: u64 = parsed
+        .entries
+        .iter()
+        .filter(|e| !e.is_dir && !e.is_anti)
+        .map(|e| e.size)
+        .sum();
     let dest = prepare_dest(dest)?;
     let mut written = Vec::new();
     let mut mtimes = MtimeRestorer::new();
+    let mut done: u64 = 0;
     // Decode each folder once, on first use.
     let mut folder_cache: Vec<Option<Vec<u8>>> = match &parsed.streams {
         Some(info) => vec![None; info.folders.len()],
@@ -1372,6 +1395,11 @@ pub fn extract_7z_with_password_with_report(
             let path = create_contained_dir(&dest, &entry.name)?;
             mtimes.dir(&path, entry.mtime_unix);
             continue;
+        }
+        if !progress(done, total) {
+            return Err(ArchiveError::Cancelled {
+                written: written.len(),
+            });
         }
         let bytes = if entry.has_stream {
             let info = parsed.streams.as_ref().unwrap();
@@ -1419,7 +1447,9 @@ pub fn extract_7z_with_password_with_report(
             }
         }
         written.push(path);
+        done += entry.size;
     }
+    let _ = progress(total, total);
     let (mtimes_restored, mtime_warnings) = mtimes.finish();
     Ok(ExtractionReport {
         written,

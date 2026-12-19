@@ -27,6 +27,68 @@ version (currently 0.2.0, pre-release; packaging prep on
   fixture evidence only, real-hardware/QEMU recovery proof
   still owed.
 
+### Managed guest status seam consumer (2026-12-18)
+- **`vm guest status` can read the serve status seam**:
+  `crabby-compat vm guest <registry> <name> status
+  --status-file PATH` composes the existing no-connect
+  socket probe with strict parsing of the guest-agent
+  serve counts-only status snapshot (`read_serve_status`;
+  strict rc2 args validated before the registry is read —
+  `--status-file PATH` at most once, unknown/repeated/
+  value-less flags refused; without the flag the status
+  report is unchanged, and `plan` advertises the flag).
+  The socket verdict prints first, then the state/stopped
+  tokens and session/message/window-control counts with
+  the last-reported, not-proof-of-life note; a corrupt or
+  missing seam is refused (exit 1) with the socket verdict
+  still printed. Disagreeing pairs are flagged, not
+  reconciled (`listening`/`serving` with an absent socket
+  is inconsistent/stale; `ended`/`failed` with a present
+  socket may be a stale socket), and exit 0 requires the
+  socket present, the seam parsing, and a
+  `listening`/`serving` state — anything else exits 1.
+  Fixture/socket evidence only; a live QEMU guest and a
+  shell/UI consumer are still owed.
+### Canonical install-journal placement (2026-12-18)
+- **The recovery journal has a canonical home**:
+  `journal_placement` discovery is explicit flag, then
+  `CRABBY_INSTALL_JOURNAL`, then
+  `/var/lib/crabby-installer/install-journal.txt`
+  (relocatable via `CRABBY_INSTALL_STATE_DIR`, absolute
+  only; empty selected values refuse rather than fall
+  back and hide a recorded install). The wizard probes
+  the canonical journal by default on GUI launch
+  (missing shows no notice; screenshot renders never
+  probe it), and the helper journals there in sandbox
+  form via `--journal-state-dir PATH` (conflicts with
+  `--journal`, `--resume` allowed, strict rc2),
+  preparing the parent directory guarded (0700
+  creation, symlinked components refused). Honest
+  limit: on a live session the state directory may be
+  tmpfs, so the journal may not survive reboot/power
+  loss without live persistence — reported, not
+  claimed; real-execution journaling and QEMU/hardware
+  recovery proof stay owed.
+### Installer recovery identity re-probe (2026-12-18)
+- **Recovery identity is re-probed, not trusted from the
+  journal**: `--recovery-notice PATH` and the installer GUI
+  launch now probe live disks read-only and classify the
+  journal against that re-probed identity, so the Welcome
+  banner / CLI notice can show a verified match or a
+  swapped-disk identity mismatch instead of always
+  reporting identity as not re-probed. New
+  `--recovery-manifest PATH` modifier (installer GUI and
+  `--recovery-notice` only; strict rc2 argument conflicts
+  mirroring `--recovery-journal`) presents the sealed
+  install manifest so its digest is checked against the
+  journal: the read is bounded (1 MiB, regular file only,
+  symlink/fifo refused) and an unreadable or unverifiable
+  manifest is refused — exit 1 with no notice on the CLI,
+  a corrupt-style refusal banner in the GUI — never
+  silently ignored. Resume execution remains gate-refused;
+  fixture evidence only, real-hardware/QEMU recovery proof
+  still owed.
+
 ### Session input-device activity (2026-12-18)
 - **Opt-in, metadata-only input activity for
   `crabby-shell session-services`**: new
@@ -87,6 +149,21 @@ version (currently 0.2.0, pre-release; packaging prep on
   gate-refused. Read-only `--recovery-notice PATH` prints
   the same notice (exit 1 only for a corrupt journal).
   Light/Dark/Glass Welcome renders added (gallery 2139).
+### Settings host-executor GUI wiring (2026-12-18)
+- The eight shell-next8 host-executor surfaces (Input,
+  Accessibility, Time & Language, Multitasking, Privacy,
+  Search, Storage, Apps) are now operable end to end in
+  Settings: every confirmed write reconstructs the surface
+  model from persisted overrides plus core values and runs
+  the executor, reporting Applied/Partial/Refused per leg;
+  each page gains a localized "Apply to host now" button,
+  Storage a danger-gated cleanup, Apps default/startup apply
+  buttons and a Flatpak uninstall picker. Core Privacy/
+  Storage/Accessibility/Time rows apply their surface on
+  confirm, and profile/bundle batch apply gains one
+  confirmation-gated host step per changed surface. Host
+  legs remain mock-verified; real GNOME/Windows/macOS proof
+  is owed (docs/TESTING_BACKLOG.md).
 
 ### Session-services status seam (2026-12-18)
 - **Counts-only loop status, publishable and readable**:
@@ -156,6 +233,19 @@ version (currently 0.2.0, pre-release; packaging prep on
   Mock/scripted-transport proof only; live Microsoft
   account and real-desktop proof owed in
   `docs/TESTING_BACKLOG.md`.
+### Explorer archive worker + details columns (2026-12-18)
+- **Archive compress/extract run on a worker thread** behind a
+  modal progress dialog (bytes/percent/elapsed/ETA, Esc/Cancel
+  between entries, input gating, typed worker failure, listing
+  reload): cancelled compress writes no archive, cancelled
+  extract leaves written files in place and reports the count,
+  and the encrypted-archive password prompt retries through
+  the worker with its attempt count intact. Core extractors
+  gained progress/cancellation variants for every format.
+- **Details columns**: choose visible columns (Name/Type/Size/
+  Modified/Extension/Rating/Tags) from the header menu, drag
+  separators to resize, size-to-fit, reset — remembered per
+  folder. Extension sorts; Rating/Tags are display-only.
 
 ### Sandbox resume execution (2026-12-18)
 - **Interrupted journaled sandbox runs can resume**: new

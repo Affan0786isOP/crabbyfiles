@@ -37,6 +37,9 @@ use crabby_installer::firstboot::{FirstBootState, FirstBootStep, ThemeChoice, AC
 use crabby_installer::focus::{FocusControl, FocusKey, FocusKind, FocusModel, FocusOutcome};
 use crabby_installer::helper_client::default_helper_path;
 use crabby_installer::manifest::rendered_digest;
+use crabby_installer::journal_placement::{
+    canonical_journal_path, discover_journal_path, JournalPlacement, JOURNAL_ENV, STATE_DIR_ENV,
+};
 use crabby_installer::model::{
     derive_username, password_strength, InstallerState, PartitionMode, RootFs, Step, KEYBOARDS,
     LANGUAGES, TIMEZONES,
@@ -115,9 +118,10 @@ struct App {
     /// which therefore cannot dispatch).
     summary_digest: Option<String>,
     /// Interrupted-install recovery notice probed at launch
-    /// from the configured install journal
-    /// (`recovery_surface`); `None` when no journal was
-    /// configured or none exists there. Informational only
+    /// from the discovered install journal
+    /// (`journal_placement`: explicit flag, then environment,
+    /// then the canonical state-dir journal on GUI launch);
+    /// `None` when none exists there. Informational only
     /// on the Welcome step: resume execution stays
     /// gate-refused, so the banner registers no hit regions.
     recovery: Option<RecoveryNotice>,
@@ -3577,6 +3581,73 @@ mod cli_tests {
         assert!(!notice.identity_verified);
         assert!(notice.lines.join("\n").contains("boom"));
     }
+
+    #[test]
+    fn launch_recovery_discovery_canonical_by_default() {
+        use crabby_installer::journal_placement::JournalSource;
+        use std::path::Path;
+        let place = super::launch_recovery_placement;
+        // GUI launch with nothing configured probes the
+        // canonical journal (missing there = no notice, via
+        // probe_recovery_path's missing semantics).
+        let p = place(None, None, None, false).unwrap().unwrap();
+        assert_eq!(p.source, JournalSource::Canonical);
+        assert_eq!(
+            p.path,
+            Path::new("/var/lib/crabby-installer/install-journal.txt")
+        );
+        // CRABBY_INSTALL_STATE_DIR relocates the canonical
+        // journal; explicit flag and CRABBY_INSTALL_JOURNAL
+        // still win over it, in that order.
+        let p = place(None, None, Some("/state"), false).unwrap().unwrap();
+        assert_eq!(p.source, JournalSource::Canonical);
+        assert_eq!(p.path, Path::new("/state/install-journal.txt"));
+        let p = place(None, Some("/env.journal"), Some("/state"), false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.source, JournalSource::Environment);
+        assert_eq!(p.path, Path::new("/env.journal"));
+        let p = place(
+            Some("/explicit.journal"),
+            Some("/env.journal"),
+            Some("/state"),
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(p.source, JournalSource::Explicit);
+        assert_eq!(p.path, Path::new("/explicit.journal"));
+        // Selected-but-empty values and a relative/empty
+        // state dir are errors, never silent fallbacks.
+        assert!(place(Some(""), None, None, false).is_err());
+        assert!(place(None, Some(""), None, false).is_err());
+        assert!(place(None, None, Some(""), false).is_err());
+        assert!(place(None, None, Some("relative/state"), false).is_err());
+        // Renders never probe the canonical journal, so
+        // screenshots stay deterministic; a named journal is
+        // still probed, and a bad state dir is still refused
+        // when it would have been selected.
+        assert!(place(None, None, None, true).unwrap().is_none());
+        assert!(place(None, None, Some("/state"), true).unwrap().is_none());
+        let p = place(Some("/explicit.journal"), None, None, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.source, JournalSource::Explicit);
+        let p = place(None, Some("/env.journal"), None, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(p.source, JournalSource::Environment);
+        assert!(place(None, None, Some("relative/state"), true).is_err());
+        assert!(place(None, Some(""), None, true).is_err());
+    }
+
+    #[test]
+    fn help_documents_canonical_journal_env() {
+        assert!(super::HELP.contains("CRABBY_INSTALL_JOURNAL"));
+        assert!(super::HELP.contains("CRABBY_INSTALL_STATE_DIR"));
+        assert!(super::HELP.contains("/var/lib/crabby-installer/install-journal.txt"));
+        assert!(super::HELP.contains("tmpfs"));
+    }
 }
 
 const HELP: &str = "\
@@ -3619,7 +3690,12 @@ Usage: crabby-installer [--theme light|dark|glass] [--step <step>]
        --recovery-journal PATH (GUI modifier: probe that install
                         journal at launch and show its recovery
                         notice on the Welcome step; notice only,
-                        resume execution stays gate-refused)
+                        resume execution stays gate-refused.
+                        Without it the GUI probes
+                        CRABBY_INSTALL_JOURNAL, else the canonical
+                        journal below; a missing journal shows
+                        no notice, and renders never probe the
+                        canonical journal)
        --recovery-manifest PATH (modifier for --recovery-notice
                         and the installer GUI: present the sealed
                         install manifest so its digest can verify
@@ -3657,6 +3733,13 @@ First-boot steps: welcome appearance defaults privacy updates done
 Env: CRABBY_INSTALLER_THEME / _RENDER / _STEP
      CRABBY_INSTALL_JOURNAL (recovery journal path for the GUI
      notice, when --recovery-journal is not given)
+     CRABBY_INSTALL_STATE_DIR (canonical journal state dir when
+     neither --recovery-journal nor CRABBY_INSTALL_JOURNAL is
+     given; default /var/lib/crabby-installer, so the GUI probes
+     /var/lib/crabby-installer/install-journal.txt at launch.
+     On a live system that state dir is tmpfs-backed and does
+     not survive reboot, so a canonical journal there only
+     covers interruptions within the live session)
 
 Distro installer: dry-run only, never opens/partitions/formats
 or writes a disk. --app-install really installs the suite into
@@ -4518,6 +4601,34 @@ fn run_recovery_notice_cli(path: &str, manifest: Option<&str>) -> i32 {
     }
 }
 
+/// Which install journal the GUI probes at launch
+/// (`journal_placement` discovery): an explicit
+/// `--recovery-journal` wins, then `CRABBY_INSTALL_JOURNAL`,
+/// then the canonical journal under `CRABBY_INSTALL_STATE_DIR`
+/// (default `/var/lib/crabby-installer/install-journal.txt`).
+/// A selected-but-empty value, or a relative/empty state dir,
+/// is an error rather than a silent fallback, exactly as the
+/// old explicit/environment resolution behaved.
+///
+/// Renders stay deterministic: when rendering and no journal
+/// was named explicitly or by environment, the canonical
+/// journal is not probed at all (`Ok(None)`), so a screenshot
+/// never depends on whatever `/var/lib` happens to hold. The
+/// state-dir value is still validated in that case, so a
+/// misconfiguration is not silently hidden by a render.
+fn launch_recovery_placement(
+    explicit: Option<&str>,
+    env_journal: Option<&str>,
+    env_state_dir: Option<&str>,
+    rendering: bool,
+) -> Result<Option<JournalPlacement>, String> {
+    if rendering && explicit.is_none() && env_journal.is_none() {
+        canonical_journal_path(env_state_dir)?;
+        return Ok(None);
+    }
+    discover_journal_path(explicit, env_journal, env_state_dir).map(Some)
+}
+
 fn main() {
     let raw = match utf8_args(std::env::args_os().skip(1)) {
         Ok(a) => a,
@@ -4795,31 +4906,41 @@ fn main() {
         crabby_installer::probe::probed_state()
     };
     let mut app = App::new(kind, mode, state);
-    // Recovery notice: probe the configured install journal
-    // (flag beats CRABBY_INSTALL_JOURNAL) once at launch so
-    // the Welcome step can banner an interrupted install,
-    // with disk identity re-probed live and the digest of a
-    // presented --recovery-manifest checked against the
-    // journal, so the banner can show verified identity or
-    // a swapped-disk mismatch. Installer mode only;
-    // first-boot never shows it. A misconfigured journal
-    // path is a usage error (rc2), a missing journal simply
-    // means nothing to recover, and a presented manifest
-    // that cannot be read or verified surfaces as a
-    // corrupt-style refusal notice (never a silent fallback
-    // to the unverified probe).
+    // Recovery notice: probe the discovered install journal
+    // (flag beats CRABBY_INSTALL_JOURNAL beats the canonical
+    // state-dir journal) once at launch so the Welcome step
+    // can banner an interrupted install, with disk identity
+    // re-probed live and the digest of a presented
+    // --recovery-manifest checked against the journal, so
+    // the banner can show verified identity or a swapped-disk
+    // mismatch. Installer mode only; first-boot never shows
+    // it, and renders never probe the canonical journal
+    // (deterministic screenshots). A misconfigured path is a
+    // usage error (rc2), a missing journal simply means
+    // nothing to recover, and a presented manifest that
+    // cannot be read or verified surfaces as a corrupt-style
+    // refusal notice (never a silent fallback).
     if mode == GuiMode::Installer {
-        let env_journal = std::env::var("CRABBY_INSTALL_JOURNAL").ok();
-        match recovery_journal_path(args.recovery_journal.as_deref(), env_journal.as_deref()) {
-            Ok(journal_path) => match recovery_manifest_digest(args.recovery_manifest.as_deref()) {
+        let env_journal = std::env::var(JOURNAL_ENV).ok();
+        let env_state_dir = std::env::var(STATE_DIR_ENV).ok();
+        match launch_recovery_placement(
+            args.recovery_journal.as_deref(),
+            env_journal.as_deref(),
+            env_state_dir.as_deref(),
+            rendering,
+        ) {
+            Ok(placement) => match recovery_manifest_digest(args.recovery_manifest.as_deref()) {
                 Ok(digest) => {
-                    if let Some(path) = &journal_path {
-                        app.recovery = probe_recovery_path_reprobed(path, &live_disks(), digest);
+                    if let Some(placement) = &placement {
+                        app.recovery =
+                            probe_recovery_path_reprobed(&placement.path, &live_disks(), digest);
                     }
                 }
                 Err(e) => {
                     eprintln!("crabby-installer: recovery-manifest: {e}");
-                    let journal_notice = journal_path.as_deref().and_then(probe_recovery_path);
+                    let journal_notice = placement
+                        .as_ref()
+                        .and_then(|placement| probe_recovery_path(&placement.path));
                     app.recovery = Some(recovery_manifest_refused_notice(&e, journal_notice));
                 }
             },

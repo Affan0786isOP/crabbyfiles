@@ -55,16 +55,22 @@
 //! only same-unit pairs (no reference box at sample time).
 //! `::before`/`::after` animations are not clocked yet.
 //! Iteration events coalesce to at most one per animation
-//! per tick. There is no Web Animations API
-//! (`element.animate`, `getAnimations`) yet; that is the
-//! next surface above this clock.
+//! per tick. Script animations (Leap-22, `crate::web_anim`)
+//! join this clock: the shell adopts the page realm's
+//! `element.animate()` animations into the runtime, tick
+//! advances their finish bookkeeping (events queue back into
+//! the realm), and overrides composite them between CSS
+//! animations and CSS transitions, the cascade order.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use crate::css_anim::{
     find_keyframes, sample_animation, transition_for, AnimValue, AnimationSpec, RunningTransition,
 };
 use crate::engine::{animatable_values, walk_computed_styles, ComputedStyle, Document};
+use crate::web_anim::{PlayState, WebAnimation};
 
 /// Bounds for hostile pages: past these, extra animations /
 /// transitions / snapshots are dropped (counted in
@@ -162,6 +168,10 @@ struct ActiveTransition {
 pub struct AnimationRuntime {
     animations: Vec<ActiveAnimation>,
     transitions: Vec<ActiveTransition>,
+    /// Script animations adopted from the page realm
+    /// (Leap-22), shared state: JS methods mutate the same
+    /// objects this clock ticks and samples.
+    web: Vec<Rc<RefCell<WebAnimation>>>,
     /// Previous tick's base animatable values per element
     /// path: the before-change style transitions diff
     /// against.
@@ -248,7 +258,12 @@ impl AnimationRuntime {
             .animations
             .iter()
             .filter(|a| !a.ended && a.paused_since.is_none())
-            .count();
+            .count()
+            + self
+                .web
+                .iter()
+                .filter(|a| a.borrow().play_state(now_ms) == PlayState::Running)
+                .count();
         let transitions = self
             .transitions
             .iter()
@@ -297,7 +312,37 @@ impl AnimationRuntime {
                 consider(now_ms + FRAME_MS);
             }
         }
+        for anim in &self.web {
+            if let Some(wake_at) = anim.borrow().next_wakeup_ms(now_ms) {
+                consider(wake_at);
+            }
+        }
         wake
+    }
+
+    /// Adopt the page realm's script animations (Leap-22).
+    /// Idempotent by identity: the shell calls this before
+    /// every tick with the realm's full list, and only new
+    /// animations join. Returns how many were adopted.
+    pub fn adopt_web_animations(&mut self, animations: &[Rc<RefCell<WebAnimation>>]) -> usize {
+        let mut adopted = 0;
+        for anim in animations {
+            if self.web.iter().any(|held| Rc::ptr_eq(held, anim)) {
+                continue;
+            }
+            if self.web.len() >= MAX_ACTIVE_ANIMATIONS {
+                self.dropped += 1;
+                continue;
+            }
+            self.web.push(anim.clone());
+            adopted += 1;
+        }
+        adopted
+    }
+
+    /// Script animations currently adopted (status counts).
+    pub fn web_animation_count(&self) -> usize {
+        self.web.len()
     }
 
     /// Reconcile retained state against the document's
@@ -307,6 +352,13 @@ impl AnimationRuntime {
     /// and transition runs from the style diff first, then
     /// time-based start/iteration/end events.
     pub fn tick(&mut self, doc: &Document, now_ms: f64) -> Vec<AnimEvent> {
+        // Script animations: finish transitions queue their
+        // events into the shared state for the JS realm to
+        // dispatch at its checkpoint (finish/cancel are
+        // Animation-object events, not element events).
+        for anim in &self.web {
+            anim.borrow_mut().tick(now_ms);
+        }
         let mut events: Vec<AnimEvent> = Vec::new();
         let mut seen_paths: HashSet<Vec<usize>> = HashSet::new();
         let mut seen_anims: HashSet<(Vec<usize>, usize)> = HashSet::new();
@@ -633,16 +685,32 @@ impl AnimationRuntime {
         now_ms: f64,
     ) -> Vec<(String, AnimValue)> {
         let mut out: Vec<(String, AnimValue)> = Vec::new();
-        let mut merge = |property: String, value: AnimValue| {
+        fn merge_into(
+            out: &mut Vec<(String, AnimValue)>,
+            property: String,
+            value: AnimValue,
+        ) {
             if let Some(slot) = out.iter_mut().find(|(n, _)| *n == property) {
                 slot.1 = value;
             } else {
                 out.push((property, value));
             }
-        };
+        }
         let mut mine: Vec<&ActiveAnimation> =
             self.animations.iter().filter(|a| a.path == path).collect();
-        if !mine.is_empty() {
+        let web_mine: Vec<&Rc<RefCell<WebAnimation>>> = self
+            .web
+            .iter()
+            .filter(|a| {
+                a.borrow()
+                    .effect
+                    .as_ref()
+                    .and_then(|e| e.borrow().target.clone())
+                    .as_deref()
+                    == Some(path)
+            })
+            .collect();
+        if !mine.is_empty() || !web_mine.is_empty() {
             mine.sort_by_key(|a| a.index);
             let base_strings: Vec<(String, String)> = animatable_values(base, parent)
                 .into_iter()
@@ -670,12 +738,34 @@ impl AnimationRuntime {
                 let (_phase, sampled) =
                     sample_animation(&spec, rule, anim.elapsed_at(now_ms), &base_strings, None);
                 for (property, value) in sampled {
-                    merge(property, value);
+                    merge_into(&mut out, property, value);
+                }
+            }
+            // Script animations composite above CSS
+            // animations and below CSS transitions (cascade
+            // order); later-created wins per property. Their
+            // underlying value (missing-endpoint synthesis,
+            // composite add) is the base with CSS animations
+            // already applied.
+            if !web_mine.is_empty() {
+                let mut web_base = base_strings.clone();
+                for (property, value) in out.clone() {
+                    if let Some(slot) = web_base.iter_mut().find(|(n, _)| *n == property) {
+                        slot.1 = value.to_css();
+                    } else {
+                        web_base.push((property, value.to_css()));
+                    }
+                }
+                for anim in web_mine {
+                    for (property, value) in anim.borrow().sample(now_ms, &web_base) {
+                        merge_into(&mut out, property, value);
+                    }
                 }
             }
         }
         for trans in self.transitions.iter().filter(|t| t.path == path) {
-            merge(
+            merge_into(
+                &mut out,
                 trans.running.property.clone(),
                 trans.running.value_at(now_ms, None),
             );
@@ -1109,6 +1199,96 @@ mod tests {
         assert!(
             (color.a as i32 - 191).abs() <= 3,
             "transition-over-animation alpha: {color:?}"
+        );
+    }
+
+    #[test]
+    fn web_animations_adopt_sample_and_finish() {
+        use crate::web_anim::{
+            Composite, EffectTiming, IterationComposite, KeyframeEffectModel, RawKeyframe,
+            ReplaceState, WebAnimEvent,
+        };
+        // CSS animation holds width 40px; the script animation
+        // grows 40 -> 240 and must composite above it.
+        let d = doc(
+            "<style>@keyframes hold { from { width: 40px } to { width: 40px } } \
+             div { height: 12px; background: rgb(255,0,0); \
+                   animation: hold 10s linear infinite; }</style><div id=\"x\"></div>",
+        );
+        // Find the div path the way layout sees it.
+        let mut div_path = None;
+        walk_computed_styles(&d, &mut |path, el, _style, _parent| {
+            if el.attr("id") == Some("x") {
+                div_path = Some(path.to_vec());
+            }
+        });
+        let div_path = div_path.expect("div path");
+        let effect = KeyframeEffectModel::new(
+            Some(div_path),
+            vec![RawKeyframe {
+                offset: None,
+                easing: None,
+                composite: None,
+                declarations: vec![("width".into(), "240px".into())],
+            }],
+            EffectTiming {
+                duration_ms: Some(1000.0),
+                fill: crate::css_anim::FillMode::Forwards,
+                ..EffectTiming::default()
+            },
+            Composite::Replace,
+            IterationComposite::Replace,
+        )
+        .unwrap();
+        let anim = Rc::new(RefCell::new(WebAnimation::new(1, effect, 0.0)));
+        let mut rt = AnimationRuntime::new();
+        assert_eq!(rt.adopt_web_animations(&[anim.clone()]), 1);
+        assert_eq!(rt.adopt_web_animations(&[anim.clone()]), 0); // idempotent
+        rt.tick(&d, 0.0);
+        assert!(rt.has_active(0.0));
+        assert_eq!(rt.active_counts(0.0).0, 2); // CSS + script
+        let layout = layout_document_animated(
+            &d,
+            800.0,
+            600.0,
+            1.0,
+            &approx_measure,
+            &FormState::default(),
+            &ScrollState::default(),
+            &rt,
+            500.0,
+        );
+        // Midpoint: base 40 (CSS hold) -> 240 script target.
+        assert!(
+            fill_widths(&layout)
+                .iter()
+                .any(|(w, _)| (*w - 140.0).abs() < 0.5),
+            "web animation midpoint width: {:?}",
+            fill_widths(&layout)
+        );
+        // Finish: event queues into the shared state and the
+        // replaceable animation auto-removes, so the CSS hold
+        // value paints again.
+        rt.tick(&d, 1000.0);
+        assert_eq!(anim.borrow().events, vec![WebAnimEvent::Finish]);
+        assert_eq!(anim.borrow().replace_state, ReplaceState::Removed);
+        let layout = layout_document_animated(
+            &d,
+            800.0,
+            600.0,
+            1.0,
+            &approx_measure,
+            &FormState::default(),
+            &ScrollState::default(),
+            &rt,
+            1000.0,
+        );
+        assert!(
+            fill_widths(&layout)
+                .iter()
+                .any(|(w, _)| (*w - 40.0).abs() < 0.5),
+            "auto-removed width: {:?}",
+            fill_widths(&layout)
         );
     }
 }

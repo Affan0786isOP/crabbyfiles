@@ -3467,6 +3467,175 @@ pub fn execute_launch_plan_with(
     }
 }
 
+// ---------------------------------------------------------------------
+// Host executor round 2: Gaming settings remainder -> host
+// ---------------------------------------------------------------------
+// Game-mode power profile, FPS cap, capture and launch already
+// have executors and are not double-applied. This covers the
+// stored page remainder: Windows Game Mode/Game DVR registry,
+// Linux notification suspension while game mode is on (only as an
+// explicit apply, never silently), and names controller/GPU/
+// overlay/compat legs with no stock writer. macOS Game Mode is
+// automatic per fullscreen app with no settings writer.
+
+use crate::settings_backends::{CommandRunner, HostApply, HostOutcome};
+use crate::settings_personalization::OsKind;
+
+pub fn apply_gaming_host_with(
+    runner: &dyn CommandRunner,
+    os: OsKind,
+    s: &GamingSettings,
+) -> HostOutcome {
+    let mut a = HostApply::new();
+    match os {
+        OsKind::Linux => {
+            if s.game_mode.enabled && s.game_mode.suspend_notifications {
+                a.gsettings_bool(
+                    runner,
+                    "suspend banners while game mode is on",
+                    "org.gnome.desktop.notifications",
+                    "show-banners",
+                    false,
+                );
+            }
+            if s.game_mode.enabled && s.game_mode.inhibit_screen_blank {
+                a.gsettings(
+                    runner,
+                    "inhibit screen blank while game mode is on",
+                    "org.gnome.desktop.session",
+                    "idle-delay",
+                    "uint32 0",
+                );
+            }
+            if !s.game_mode.enabled {
+                a.leg_refused("game-mode side effects",
+                    "game mode is off; notification/blanking suspension not applied (and not silently reverted here)");
+            }
+            a.leg_refused("gpu preference",
+                "GPU selection is per-launch environment (PRIME/offload), not a stored host setting; launch plans carry it");
+            a.leg_refused("controller layout/deadzone/vibration/gyro",
+                "controller tuning is an input-backend setting with no stock writer; Crabby input applies it");
+        }
+        OsKind::Windows => {
+            let gamebar = r"HKCU\Software\Microsoft\GameBar";
+            a.reg_dword(
+                runner,
+                "game mode auto-enable",
+                gamebar,
+                "AllowAutoGameMode",
+                u32::from(s.game_mode.enabled),
+            );
+            a.reg_dword(
+                runner,
+                "game mode enabled",
+                gamebar,
+                "AutoGameModeEnabled",
+                u32::from(s.game_mode.enabled),
+            );
+            a.reg_dword(
+                runner,
+                "game DVR capture",
+                r"HKCU\System\GameConfigStore",
+                "GameDVR_Enabled",
+                u32::from(s.captures.enabled),
+            );
+            a.reg_dword(
+                runner,
+                "background recording",
+                gamebar,
+                "UseNexusForGameBarEnabled",
+                u32::from(s.captures.enabled),
+            );
+            a.leg_refused("gpu preference",
+                "per-app GPU preference is keyed by executable path in DirectX UserGpuPreferences; not writing paths from Settings");
+            a.leg_refused(
+                "controller layout/deadzone/vibration/gyro",
+                "controller tuning has no stock Windows settings writer; Crabby input applies it",
+            );
+        }
+        OsKind::MacOs => {
+            a.leg_refused("game mode",
+                "macOS Game Mode activates automatically for fullscreen games; no settings writer exists");
+            a.leg_refused(
+                "gpu/controller settings",
+                "no stock macOS writer for GPU preference or controller tuning",
+            );
+        }
+        OsKind::Other => {
+            a.leg_refused(
+                "gaming settings",
+                "no host gaming backend known for this OS",
+            );
+        }
+    }
+    if os != OsKind::Other {
+        a.leg_refused("overlay, capture format/hotkeys and replay buffer",
+            "Crabby capture/overlay surfaces; host capture executors already cover starting a capture");
+        a.leg_refused(
+            "fps limiter and vsync",
+            "already covered by enforce_fps_limit_with (MangoHud config); not double-applied",
+        );
+        if !s.compat_profiles.is_empty() || !s.games.is_empty() {
+            a.leg_refused(
+                "compat profiles and per-game settings",
+                "per-game launch environment is applied by launch plans, not a stored host setting",
+            );
+        }
+        if s.game_mode.prefer_game_priority {
+            a.leg_refused("game scheduling priority",
+                "raising priority needs a privileged helper or suitable limits; never done from Settings");
+        }
+    }
+    a.finish("Gaming")
+}
+
+#[cfg(test)]
+mod host_round2_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, HostStatus, MockRunner};
+
+    #[test]
+    fn windows_gaming_registry_and_linux_suspension() {
+        let mut s = GamingSettings::default();
+        s.game_mode.enabled = true;
+        s.game_mode.suspend_notifications = true;
+        let out = apply_gaming_host_with(&MockRunner::new(), OsKind::Windows, &s);
+        assert!(out.attempted.iter().all(|a| a[0] == "reg"));
+        assert!(out
+            .attempted
+            .iter()
+            .any(|a| a.contains(&"AllowAutoGameMode".to_string())));
+        let probe = apply_gaming_host_with(&MockRunner::new(), OsKind::Linux, &s);
+        let mut mock = MockRunner::new();
+        for argv in &probe.attempted {
+            if argv.len() == 5 && argv[1] == "set" {
+                mock = mock
+                    .on(
+                        &[&argv[0], &argv[1], &argv[2], &argv[3], &argv[4]],
+                        CommandOutput::ok(""),
+                    )
+                    .on(
+                        &["gsettings", "get", &argv[2], &argv[3]],
+                        CommandOutput::ok(format!("{}\n", argv[4])),
+                    );
+            }
+        }
+        let out = apply_gaming_host_with(&mock, OsKind::Linux, &s);
+        assert!(out.applied_legs >= 1, "{}", out.message);
+        assert!(out.message.contains("controller"), "{}", out.message);
+    }
+
+    #[test]
+    fn mac_other_gaming_honesty() {
+        let s = GamingSettings::default();
+        let out = apply_gaming_host_with(&MockRunner::new(), OsKind::MacOs, &s);
+        assert_eq!(out.status, HostStatus::Refused);
+        let out = apply_gaming_host_with(&MockRunner::new(), OsKind::Other, &s);
+        assert_eq!(out.status, HostStatus::Refused);
+        assert!(out.attempted.is_empty());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

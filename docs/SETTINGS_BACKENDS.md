@@ -316,3 +316,84 @@ now runs the real scan (explicit error, never a fake empty list,
 when no tool answers) and nmcli SIGNAL percent is carried
 natively on `WifiNetwork`. Fixture/MockRunner evidence only;
 live NetworkManager proof stays owed (no nmcli/iw on this VM).
+
+## Host-executor GUI wiring (shell-next9, 2026-12-18)
+
+The shell-next8 executors are wired into the Settings GUI
+through `settings_registry::host_apply_outcome`, the single
+entry point shared by three callers so they cannot drift:
+
+- **Extension writes**: every confirmed write on the Input,
+  Accessibility, Time & Language, Multitasking, Privacy,
+  Search, Storage, and Apps pages stores its override, then
+  reconstructs the surface model from all persisted overrides
+  (text-form modules by config-key overlay; native-row modules
+  by replaying toggles/choices/steppers through the module's
+  own `apply`; accessibility/apps by field mapping) with core
+  Settings values overlaid where the core page owns the same
+  preference, and runs the executor. The status line carries
+  the executor's Applied/Partial/Refused/Unavailable message
+  with per-leg reasons.
+- **Apply buttons**: each host page prepends a localized
+  (en/es/fr/de/pt) "Apply to host now" button so surfaces with
+  read-only rows are still operable. Storage adds a
+  danger-gated "Clean up now" (measured trash/thumbnail
+  counts). Apps adds apply-defaults / apply-startup buttons
+  and a Flatpak uninstall picker (filesystem discovery, no
+  spawn while rendering; danger confirmation; system apps
+  protected; data kept). Apps picker/agent writes alone do
+  not touch the host.
+- **Core rows**: Privacy microphone/camera/activity, Storage
+  sense/cleanup schedule, Accessibility high contrast, and
+  Time format/date/first-day return `Effect::HostSurface`;
+  GUI and AgentApi append `core_host_suffix`. All are
+  confirmation-gated. Text scale stays Crabby-live per step;
+  host text scale applies via the Accessibility apply button.
+- **Batch apply**: profile/bundle config changes gain one
+  confirmation-gated step per changed host surface
+  (`host.<module>`), with a new `StepOutcome::Partial` so a
+  half-applied surface is never upgraded to applied.
+- **Agent gate**: with system writes disabled, agent writes
+  to host-surface extension rows refuse before storing.
+
+Also fixed: override collection walked `Config::keys()`
+(top-level only) and silently found nothing for nested
+`ext.*` overrides; `flatten_config_strings` walks the table
+tree (applet backend sync had the same bug).
+
+Evidence is MockRunner/fixture only. Real GNOME read-back,
+Windows HKCU/ConsentStore, macOS defaults, flatpak uninstall,
+and winget proof on real hosts stay owed.
+## Host executors round 2 (remaining Settings surfaces)
+
+Round 1 gave input/accessibility/time/multitasking/privacy/search/
+storage/apps a shared `HostApply` executor. Round 2 does the same
+for the remaining surfaces, each as `apply_*_host_with` in its own
+module, insertions only, no double-applying legs that already had
+executors (theme/wallpaper, volume/enhancements, display mode/
+scale/brightness/night-light, game-mode profile/FPS/capture,
+per-device effects, sign-in probe/profile picture, update check/
+restore point): Notifications (GNOME banners/lock/sound + relocatable
+per-app schema, Windows PushNotifications/per-app values, macOS
+refused - binary prefs plist), Power (GNOME power/session/screensaver,
+Windows `powercfg /change`, macOS screensaver defaults; charge limit/
+wake timers/app policy refused), Personalization extras (effects/
+Start/taskbar/lock/color-filter), Sound remainder (system sounds/
+visual bell/mic consent), Display extras (xrandr orientation/
+arrangement, mutter fractional scaling, sleep/lock; HDR/VRR/ICC
+refused), Devices (bluetoothctl/rfkill, GNOME media-handling, CUPS
+default printer), Gaming remainder (Windows Game Mode/DVR registry),
+Accounts (wake sign-in only; auto-login/sync/PIN refused), System &
+Update (GNOME Software, Windows clipboard history; channel/restart/
+remote refused), Explorer Options (Explorer Advanced / Nautilus+GTK /
+Finder defaults), Environment (user scope only: systemctl --user
+set-environment / HKCU Environment / launchctl setenv; system scope
+refused), Speech (GNOME screen reader / macOS VoiceOver; dictation/
+profiles refused). The `HostApply` allowlist gained powercfg, wpctl,
+pactl, powerprofilesctl, bluetoothctl, rfkill, xrandr, lpoptions and
+launchctl, each runtime-restricted to its unprivileged settings verbs
+before spawn. GNOME legs read back and verify; Windows/macOS legs
+trust tool exit code per precedent; legs with no honest stock command
+are refused by name in a Partial/Refused outcome. MockRunner/fixture
+evidence only; no real Windows/Mac/GNOME run yet, and registry wiring
+of the new entry points is integrator work.

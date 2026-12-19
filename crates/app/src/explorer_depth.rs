@@ -1019,6 +1019,249 @@ impl FileToolsDlg {
     }
 }
 
+// ---- shared worker-job machinery ---------------------------------
+//
+// One owned-job pattern for every long Explorer operation that
+// used to run on the UI thread (File Tools split/join/erase/
+// stamp/tags, archive compress/extract): a named worker thread,
+// throttled progress over a channel, cooperative cancellation
+// through the job's progress callback, a typed outcome, and a
+// panic/dead-worker failure instead of a dialog spinning
+// forever. Dialogs own a `JobWorker`, gate their input while it
+// runs (Esc / Cancel only), and apply the outcome on the UI
+// thread from their `poll_*` tick.
+
+/// Worker -> UI messages for a [`JobWorker`].
+pub(crate) enum JobMsg<O> {
+    Progress(u64, u64),
+    Done(O),
+}
+
+/// A job executing on its worker thread, polled by the UI.
+pub(crate) struct JobWorker<O> {
+    rx: std::sync::mpsc::Receiver<JobMsg<O>>,
+    cancel: std::sync::Arc<AtomicBool>,
+    /// Cancel requested; waiting for the job callback to stop.
+    pub cancelling: bool,
+    pub done: u64,
+    pub total: u64,
+    pub started: Instant,
+    last_redraw: Instant,
+}
+
+/// Result of one [`JobWorker::poll`] tick.
+pub(crate) enum JobPoll<O> {
+    /// Still running; `redraw` is due (progress moved or the
+    /// elapsed clock ticked).
+    Running { redraw: bool },
+    /// The job finished with its typed outcome.
+    Done(O),
+    /// The worker died without reporting (panic caught in
+    /// `spawn_job` normally prevents this; a hard abort does
+    /// not). The caller reports a typed failure.
+    Disconnected,
+}
+
+impl<O> JobWorker<O> {
+    /// A worker seeded directly with fixed progress and no
+    /// thread (deterministic render scenes).
+    pub(crate) fn seeded(done: u64, total: u64, started: Instant) -> JobWorker<O> {
+        let (_tx, rx) = std::sync::mpsc::channel::<JobMsg<O>>();
+        JobWorker {
+            rx,
+            cancel: std::sync::Arc::new(AtomicBool::new(false)),
+            cancelling: false,
+            done,
+            total,
+            started,
+            last_redraw: Instant::now(),
+        }
+    }
+
+    /// Request cooperative cancellation (Esc / Cancel button).
+    pub(crate) fn request_cancel(&mut self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.cancelling = true;
+    }
+
+    /// Drain progress messages; report completion exactly once.
+    pub(crate) fn poll(&mut self) -> JobPoll<O> {
+        let mut progressed = false;
+        loop {
+            match self.rx.try_recv() {
+                Ok(JobMsg::Progress(done, total)) => {
+                    self.done = done;
+                    self.total = total;
+                    progressed = true;
+                }
+                Ok(JobMsg::Done(outcome)) => return JobPoll::Done(outcome),
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    return JobPoll::Disconnected;
+                }
+            }
+        }
+        // Still running: redraw when progress moved, and at
+        // 4 Hz for the elapsed clock / indeterminate bar.
+        if progressed || self.last_redraw.elapsed() >= Duration::from_millis(250) {
+            self.last_redraw = Instant::now();
+            JobPoll::Running { redraw: true }
+        } else {
+            JobPoll::Running { redraw: false }
+        }
+    }
+}
+
+/// Spawn `run` on a named worker thread. `run` receives the
+/// progress callback: `progress(done, total)` returns `false`
+/// once cancellation is requested, and the job must then stop
+/// and report its cancelled outcome (partial work described,
+/// never success). Progress sends are throttled (1% steps or
+/// 100 ms) so a fast job cannot flood the UI channel; the
+/// cancel flag is checked on every callback regardless. A
+/// panicking job still reports via `panic_outcome`.
+pub(crate) fn spawn_job<O, F, P>(
+    name: &str,
+    run: F,
+    panic_outcome: P,
+) -> std::io::Result<JobWorker<O>>
+where
+    O: Send + 'static,
+    F: FnOnce(&mut dyn FnMut(u64, u64) -> bool) -> O + Send + 'static,
+    P: FnOnce() -> O + Send + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::channel::<JobMsg<O>>();
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let worker_cancel = cancel.clone();
+    std::thread::Builder::new()
+        .name(name.to_string())
+        .spawn(move || {
+            let mut last_sent = Instant::now() - Duration::from_millis(200);
+            let mut last_pct: i64 = -1;
+            let mut progress = |done: u64, total: u64| -> bool {
+                if worker_cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    return false;
+                }
+                let pct = progress_fraction(done, total)
+                    .map(|f| (f * 100.0) as i64)
+                    .unwrap_or(-1);
+                if pct != last_pct || last_sent.elapsed() >= Duration::from_millis(100) {
+                    last_pct = pct;
+                    last_sent = Instant::now();
+                    let _ = tx.send(JobMsg::Progress(done, total));
+                }
+                true
+            };
+            let outcome =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut progress)))
+                    .unwrap_or_else(|_| panic_outcome());
+            let _ = tx.send(JobMsg::Done(outcome));
+        })?;
+    Ok(JobWorker {
+        rx,
+        cancel,
+        cancelling: false,
+        done: 0,
+        total: 0,
+        started: Instant::now(),
+        last_redraw: Instant::now(),
+    })
+}
+
+/// Draw a job progress bar plus its label line (bytes/files,
+/// percent, elapsed and ETA, cancelling note) — the shared
+/// rendering for File Tools and archive jobs. `bar` is the
+/// track; the label sits 12px above it, left-aligned to the
+/// track. An unknown total (0) draws an indeterminate
+/// sweeping segment driven by elapsed time.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_job_progress(
+    p: &mut Painter,
+    text: &TextRenderer,
+    theme: &Theme,
+    bar: Rect,
+    done: u64,
+    total: u64,
+    unit: ProgressUnit,
+    started: Instant,
+    cancelling: bool,
+    fill_color: Color,
+) {
+    let t = theme;
+    p.rounded_rect(bar, 5.0, t.control);
+    p.border(bar, 5.0, 1.0, t.border);
+    match progress_fraction(done, total) {
+        Some(frac) => {
+            let fw = (bar.width() - 2.0) * frac;
+            if fw > 4.0 {
+                p.rounded_rect(
+                    Rect::new(bar.left() + 1.0, bar.top() + 1.0, fw, bar.height() - 2.0),
+                    4.0,
+                    fill_color,
+                );
+            }
+        }
+        None => {
+            let seg = bar.width() * 0.28;
+            let span = (bar.width() - seg).max(1.0);
+            let phase = (started.elapsed().as_secs_f32() * 0.45) % 2.0;
+            let offset = if phase < 1.0 {
+                phase * span
+            } else {
+                (2.0 - phase) * span
+            };
+            p.rounded_rect(
+                Rect::new(
+                    bar.left() + offset,
+                    bar.top() + 1.0,
+                    seg,
+                    bar.height() - 2.0,
+                ),
+                4.0,
+                fill_color,
+            );
+        }
+    }
+    let elapsed = started.elapsed();
+    let mut label = match (unit, progress_fraction(done, total)) {
+        (ProgressUnit::Bytes, Some(frac)) => format!(
+            "{} / {} · {}%",
+            i18n::fmt_size(done),
+            i18n::fmt_size(total),
+            (frac * 100.0).round() as u32
+        ),
+        (ProgressUnit::Files, Some(frac)) => {
+            format!("{} / {} · {}%", done, total, (frac * 100.0).round() as u32)
+        }
+        (ProgressUnit::Bytes, None) => i18n::fmt_size(done),
+        (ProgressUnit::Files, None) => format!("{done}"),
+    };
+    let eta = progress_eta_secs(done, total, elapsed.as_secs_f64());
+    label.push_str(" · ");
+    label.push_str(&i18n::tf(
+        "tools.progress_time",
+        &[
+            ("elapsed", &fmt_clock(elapsed.as_secs())),
+            (
+                "eta",
+                &eta.map(fmt_clock).unwrap_or_else(|| "—".to_string()),
+            ),
+        ],
+    ));
+    if cancelling {
+        label.push_str(&i18n::t("tools.cancelling"));
+    }
+    text.draw(
+        p,
+        &text.fit(&label, 12.5, bar.width()),
+        bar.left(),
+        bar.top() - 12.0,
+        12.5,
+        t.text_muted,
+    );
+}
+
 /// What a worker's progress numbers count, for the progress label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProgressUnit {
@@ -1028,25 +1271,13 @@ pub(crate) enum ProgressUnit {
 
 /// A File Tools job executing on its worker thread.
 pub(crate) struct FileToolsWorker {
-    rx: std::sync::mpsc::Receiver<FileToolsMsg>,
-    cancel: std::sync::Arc<AtomicBool>,
-    /// Cancel requested; waiting for the core callback to stop.
-    pub cancelling: bool,
-    pub done: u64,
-    pub total: u64,
+    pub job: JobWorker<FileToolsOutcome>,
     pub unit: ProgressUnit,
     pub tab: FileToolsTab,
-    pub started: Instant,
-    last_redraw: Instant,
-}
-
-enum FileToolsMsg {
-    Progress(u64, u64),
-    Done(FileToolsOutcome),
 }
 
 /// Worker result, applied on the UI thread by `poll_file_tools`.
-struct FileToolsOutcome {
+pub(crate) struct FileToolsOutcome {
     result: Result<String, String>,
     /// The job stopped because the user cancelled (partial work
     /// is described in the summary; never reported as success).
@@ -1533,54 +1764,23 @@ impl App {
         if dlg.running() {
             return;
         }
-        let (tx, rx) = std::sync::mpsc::channel::<FileToolsMsg>();
-        let cancel = std::sync::Arc::new(AtomicBool::new(false));
-        let worker_cancel = cancel.clone();
         let tab = job.tab();
         let unit = job.unit();
-        let spawned = std::thread::Builder::new()
-            .name("crabby-file-tools".to_string())
-            .spawn(move || {
-                let mut last_sent = Instant::now() - Duration::from_millis(200);
-                let mut last_pct: i64 = -1;
-                let mut progress = |done: u64, total: u64| -> bool {
-                    if worker_cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                        return false;
-                    }
-                    let pct = progress_fraction(done, total)
-                        .map(|f| (f * 100.0) as i64)
-                        .unwrap_or(-1);
-                    if pct != last_pct || last_sent.elapsed() >= Duration::from_millis(100) {
-                        last_pct = pct;
-                        last_sent = Instant::now();
-                        let _ = tx.send(FileToolsMsg::Progress(done, total));
-                    }
-                    true
-                };
-                // A panicking job must still report: a dead worker
-                // with no Done would leave the dialog spinning.
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    job.run(&mut progress)
-                }))
-                .unwrap_or_else(|_| FileToolsOutcome {
-                    result: Err(i18n::t("tools.worker_failed")),
-                    cancelled: false,
-                    close_dialog: false,
-                });
-                let _ = tx.send(FileToolsMsg::Done(outcome));
-            });
+        let spawned = spawn_job(
+            "crabby-file-tools",
+            move |progress| job.run(progress),
+            || FileToolsOutcome {
+                result: Err(i18n::t("tools.worker_failed")),
+                cancelled: false,
+                close_dialog: false,
+            },
+        );
         match spawned {
-            Ok(_) => {
+            Ok(worker) => {
                 dlg.worker = Some(FileToolsWorker {
-                    rx,
-                    cancel,
-                    cancelling: false,
-                    done: 0,
-                    total: 0,
+                    job: worker,
                     unit,
                     tab,
-                    started: Instant::now(),
-                    last_redraw: Instant::now(),
                 });
                 dlg.erase_armed = false;
             }
@@ -1593,10 +1793,7 @@ impl App {
     /// Request cancellation of the running job (Esc / Cancel).
     fn cancel_file_tools(&mut self) {
         if let Some(worker) = self.file_tools.as_mut().and_then(|d| d.worker.as_mut()) {
-            worker
-                .cancel
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-            worker.cancelling = true;
+            worker.job.request_cancel();
         }
     }
 
@@ -1611,39 +1808,15 @@ impl App {
         let Some(worker) = &mut dlg.worker else {
             return false;
         };
-        let mut outcome: Option<FileToolsOutcome> = None;
-        let mut disconnected = false;
-        loop {
-            match worker.rx.try_recv() {
-                Ok(FileToolsMsg::Progress(done, total)) => {
-                    worker.done = done;
-                    worker.total = total;
-                }
-                Ok(FileToolsMsg::Done(o)) => {
-                    outcome = Some(o);
-                    break;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    disconnected = true;
-                    break;
-                }
-            }
-        }
-        if outcome.is_none() && !disconnected {
-            // Still running: redraw at 4 Hz for the elapsed clock
-            // and the indeterminate bar, not every frame.
-            if worker.last_redraw.elapsed() >= Duration::from_millis(250) {
-                worker.last_redraw = Instant::now();
-                return true;
-            }
-            return false;
-        }
-        let outcome = outcome.unwrap_or_else(|| FileToolsOutcome {
-            result: Err(i18n::t("tools.worker_failed")),
-            cancelled: false,
-            close_dialog: false,
-        });
+        let outcome = match worker.job.poll() {
+            JobPoll::Running { redraw } => return redraw,
+            JobPoll::Done(outcome) => outcome,
+            JobPoll::Disconnected => FileToolsOutcome {
+                result: Err(i18n::t("tools.worker_failed")),
+                cancelled: false,
+                close_dialog: false,
+            },
+        };
         if let Some(dlg) = &mut self.file_tools {
             dlg.worker = None;
             dlg.erase_armed = false;
@@ -1914,94 +2087,30 @@ impl App {
         // Progress bar + label while a worker job runs.
         if let Some(worker) = &dlg.worker {
             let bar = Rect::new(r.left() + 24.0, r.bottom() - 104.0, r.width() - 48.0, 10.0);
-            p.rounded_rect(bar, 5.0, t.control);
-            p.border(bar, 5.0, 1.0, t.border);
             let fill_color = if worker.tab == FileToolsTab::Erase {
                 Color::rgb(220, 38, 38)
             } else {
                 t.accent
             };
-            match progress_fraction(worker.done, worker.total) {
-                Some(frac) => {
-                    let fw = (bar.width() - 2.0) * frac;
-                    if fw > 4.0 {
-                        p.rounded_rect(
-                            Rect::new(bar.left() + 1.0, bar.top() + 1.0, fw, bar.height() - 2.0),
-                            4.0,
-                            fill_color,
-                        );
-                    }
-                }
-                None => {
-                    // Indeterminate: a segment sweeping the track,
-                    // driven by elapsed time (poll redraws at 4 Hz).
-                    let seg = bar.width() * 0.28;
-                    let span = (bar.width() - seg).max(1.0);
-                    let phase = (worker.started.elapsed().as_secs_f32() * 0.45) % 2.0;
-                    let offset = if phase < 1.0 {
-                        phase * span
-                    } else {
-                        (2.0 - phase) * span
-                    };
-                    p.rounded_rect(
-                        Rect::new(
-                            bar.left() + offset,
-                            bar.top() + 1.0,
-                            seg,
-                            bar.height() - 2.0,
-                        ),
-                        4.0,
-                        fill_color,
-                    );
-                }
-            }
-            let elapsed = worker.started.elapsed();
-            let mut label = match (worker.unit, progress_fraction(worker.done, worker.total)) {
-                (ProgressUnit::Bytes, Some(frac)) => format!(
-                    "{} / {} · {}%",
-                    i18n::fmt_size(worker.done),
-                    i18n::fmt_size(worker.total),
-                    (frac * 100.0).round() as u32
-                ),
-                (ProgressUnit::Files, Some(frac)) => format!(
-                    "{} / {} · {}%",
-                    worker.done,
-                    worker.total,
-                    (frac * 100.0).round() as u32
-                ),
-                (ProgressUnit::Bytes, None) => i18n::fmt_size(worker.done),
-                (ProgressUnit::Files, None) => format!("{}", worker.done),
-            };
-            let eta = progress_eta_secs(worker.done, worker.total, elapsed.as_secs_f64());
-            label.push_str(" · ");
-            label.push_str(&i18n::tf(
-                "tools.progress_time",
-                &[
-                    ("elapsed", &fmt_clock(elapsed.as_secs())),
-                    (
-                        "eta",
-                        &eta.map(|e| fmt_clock(e)).unwrap_or_else(|| "—".to_string()),
-                    ),
-                ],
-            ));
-            if worker.cancelling {
-                label.push_str(&i18n::t("tools.cancelling"));
-            }
-            text.draw(
+            draw_job_progress(
                 p,
-                &text.fit(&label, 12.5, r.width() - 48.0),
-                r.left() + 24.0,
-                r.bottom() - 116.0,
-                12.5,
-                t.text_muted,
+                text,
+                t,
+                bar,
+                worker.job.done,
+                worker.job.total,
+                worker.unit,
+                worker.job.started,
+                worker.job.cancelling,
+                fill_color,
             );
         }
         // Buttons.
         let action_label = if let Some(worker) = &dlg.worker {
-            if worker.cancelling {
+            if worker.job.cancelling {
                 i18n::t("tools.cancelling_plain")
             } else {
-                match progress_fraction(worker.done, worker.total) {
+                match progress_fraction(worker.job.done, worker.job.total) {
                     Some(frac) => format!("{}%", (frac * 100.0).round() as u32),
                     None => "…".to_string(),
                 }
@@ -2251,6 +2360,203 @@ impl App {
     }
 }
 
+// ---- details columns (choose / resize / fit / reset) ----------
+//
+// Chrome over core `detail_columns`: right-clicking the list
+// header opens the choose-columns menu (checked items, Name
+// locked on), dragging a header separator resizes that column,
+// and every change is remembered per folder through the same
+// folder-view sidecar as sort/group. Header labels, row cells,
+// sort zones, separators, and a11y focus rects all read the
+// one `ColumnLayout::spans` geometry.
+
+/// Space kept clear at the header's trailing edge for the
+/// Hidden pill (84px pill + gaps), mirrored in RTL.
+pub(crate) const COLUMN_PILL_RESERVE: f32 = 108.0;
+
+impl App {
+    /// Pixel spans for the visible details columns.
+    pub(crate) fn column_spans(
+        &self,
+        list_x: f32,
+        right: f32,
+        rtl: bool,
+    ) -> Vec<crabby_core::detail_columns::ColumnSpan> {
+        self.detail_columns
+            .spans(list_x, right, COLUMN_PILL_RESERVE, rtl)
+    }
+
+    /// Localized header label for a details column.
+    pub(crate) fn column_label(column: crabby_core::detail_columns::DetailColumn) -> String {
+        use crabby_core::detail_columns::DetailColumn as C;
+        i18n::t(match column {
+            C::Name => "col.name",
+            C::Type => "col.type",
+            C::Size => "col.size",
+            C::Modified => "col.modified",
+            C::Extension => "col.extension",
+            C::Rating => "col.rating",
+            C::Tags => "col.tags",
+        })
+    }
+
+    /// Right-click on the list header: choose-columns menu.
+    pub(crate) fn open_columns_menu(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        text: &TextRenderer,
+    ) {
+        use crabby_core::detail_columns::DetailColumn;
+        let mut entries = vec![MenuEntry::header(i18n::t("col.menu_title"))];
+        for column in DetailColumn::ALL {
+            let mut item = MenuItem::new(
+                match column {
+                    DetailColumn::Name => "col-toggle-name",
+                    DetailColumn::Type => "col-toggle-type",
+                    DetailColumn::Size => "col-toggle-size",
+                    DetailColumn::Modified => "col-toggle-modified",
+                    DetailColumn::Extension => "col-toggle-extension",
+                    DetailColumn::Rating => "col-toggle-rating",
+                    DetailColumn::Tags => "col-toggle-tags",
+                },
+                Self::column_label(column),
+            )
+            .checked(self.detail_columns.is_visible(column));
+            if column == DetailColumn::Name {
+                item.enabled = false;
+            }
+            entries.push(MenuEntry::Item(item));
+        }
+        entries.push(MenuEntry::Separator);
+        entries.push(MenuEntry::Item(MenuItem::new(
+            "col-fit",
+            i18n::t("col.fit"),
+        )));
+        entries.push(MenuEntry::Item(MenuItem::new(
+            "col-reset",
+            i18n::t("col.reset"),
+        )));
+        let mut menu = ContextMenu::new(entries);
+        menu.set_reduced_motion(self.settings.reduce_motion);
+        menu.open_at(
+            Point::new(x, y),
+            Rect::new(0.0, 0.0, w, h),
+            text,
+            self.theme.font_size,
+        );
+        self.menu = Some(menu);
+    }
+
+    /// Menu action for the choose-columns menu. Returns true
+    /// when `id` was a column action.
+    pub(crate) fn columns_menu_action(&mut self, id: &str) -> bool {
+        use crabby_core::detail_columns::DetailColumn;
+        let column = match id {
+            "col-toggle-type" => Some(DetailColumn::Type),
+            "col-toggle-size" => Some(DetailColumn::Size),
+            "col-toggle-modified" => Some(DetailColumn::Modified),
+            "col-toggle-extension" => Some(DetailColumn::Extension),
+            "col-toggle-rating" => Some(DetailColumn::Rating),
+            "col-toggle-tags" => Some(DetailColumn::Tags),
+            _ => None,
+        };
+        if let Some(column) = column {
+            if self.detail_columns.toggle(column) {
+                self.note_folder_view_changed();
+                let shown = self.detail_columns.is_visible(column);
+                self.tab().status = i18n::tf(
+                    if shown { "col.shown" } else { "col.hidden" },
+                    &[("name", &Self::column_label(column))],
+                );
+            }
+            return true;
+        }
+        match id {
+            "col-reset" => {
+                self.detail_columns.reset();
+                self.note_folder_view_changed();
+                self.tab().status = i18n::t("col.reset_done");
+                true
+            }
+            "col-fit" => {
+                self.fit_detail_columns();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Size each visible column to its widest sampled content
+    /// (header label included), clamped to the column range.
+    /// Character-count estimate at the list font size; sampled
+    /// over at most 1000 visible entries so huge folders stay
+    /// instant.
+    fn fit_detail_columns(&mut self) {
+        use crabby_core::detail_columns::DetailColumn as C;
+        let mut widest: Vec<(C, usize)> = self
+            .detail_columns
+            .columns()
+            .iter()
+            .map(|(c, _)| (*c, Self::column_label(*c).chars().count() + 2))
+            .collect();
+        let entries: Vec<Entry> = self
+            .tab_ref()
+            .visible
+            .iter()
+            .take(1000)
+            .filter_map(|&i| self.tab_ref().entries.get(i).cloned())
+            .collect();
+        for entry in &entries {
+            for (column, chars) in &mut widest {
+                let len = match column {
+                    C::Name => entry.name.chars().count() + 8,
+                    C::Type => i18n::kind_label(entry.kind).chars().count(),
+                    C::Size => i18n::fmt_size(entry.size).chars().count(),
+                    C::Modified => i18n::fmt_date(entry.modified_unix).chars().count(),
+                    C::Extension => entry.extension.chars().count() + 1,
+                    C::Rating => 5,
+                    C::Tags => self
+                        .library
+                        .meta(&entry.path)
+                        .map(|m| m.tags.join(", ").chars().count())
+                        .unwrap_or(0),
+                };
+                *chars = (*chars).max(len);
+            }
+        }
+        for (column, chars) in widest {
+            let width = (chars as f32 * 7.2 + 20.0).round() as u16;
+            self.detail_columns.set_width(column, width);
+        }
+        self.note_folder_view_changed();
+        self.tab().status = i18n::t("col.fit_done");
+    }
+
+    /// Header separator drag: live width update; persisted on
+    /// release by `column_drag_up`.
+    pub(crate) fn column_drag_move(&mut self, x: f32) {
+        let Some((column, start_x, start_width)) = self.column_drag else {
+            return;
+        };
+        let delta = if i18n::is_rtl() {
+            start_x - x
+        } else {
+            x - start_x
+        };
+        let width = (start_width as f32 + delta).round().clamp(0.0, 2000.0) as u16;
+        self.detail_columns.set_width(column, width);
+    }
+
+    pub(crate) fn column_drag_up(&mut self) {
+        if self.column_drag.take().is_some() {
+            self.note_folder_view_changed();
+        }
+    }
+}
+
 /// Greedy word wrap by character budget (dialog body text).
 fn wrap_line(line: &str, budget: usize) -> Vec<String> {
     if line.chars().count() <= budget {
@@ -2461,6 +2767,37 @@ mod tests {
             })
             .count();
         assert_eq!(parts, 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detail_columns_menu_drag_and_persist() {
+        use crabby_core::detail_columns::DetailColumn;
+        let dir = std::env::temp_dir().join(format!("crabby-columns-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new();
+        app.folder_views_path = dir.join("folder-views.toml");
+        app.navigate(dir.clone());
+        app.wait_for_load(Duration::from_secs(5));
+        // Toggle Tags on, Type off; Name refuses.
+        assert!(app.columns_menu_action("col-toggle-tags"));
+        assert!(app.detail_columns.is_visible(DetailColumn::Tags));
+        assert!(app.columns_menu_action("col-toggle-type"));
+        assert!(!app.detail_columns.is_visible(DetailColumn::Type));
+        assert!(!app.columns_menu_action("col-toggle-name"));
+        assert!(app.detail_columns.is_visible(DetailColumn::Name));
+        // Separator drag resizes and persists per folder.
+        app.column_drag = Some((DetailColumn::Size, 500.0, 96));
+        app.column_drag_move(560.0);
+        assert_eq!(app.detail_columns.width(DetailColumn::Size), Some(156));
+        app.column_drag_up();
+        let saved = crabby_core::FolderViewStore::load(&app.folder_views_path).unwrap();
+        let state = saved.get(&dir).expect("folder view recorded");
+        assert_eq!(state.columns, app.detail_columns);
+        // Reset returns to the classic four.
+        assert!(app.columns_menu_action("col-reset"));
+        assert!(app.detail_columns.is_default());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2749,24 +3086,21 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
                     // percent action, Cancel instead of Close.
                     // Seeded directly (no thread) so the shot is
                     // deterministic in every theme.
-                    let (_tx, rx) = std::sync::mpsc::channel::<FileToolsMsg>();
                     if let Some(dlg) = &mut app.file_tools {
                         dlg.lines = vec![
-                            "Splitting the selected file into numbered parts                              with a hash manifest."
+                            "Splitting the selected file into numbered parts with a hash manifest."
                                 .to_string(),
                         ];
                         dlg.worker = Some(FileToolsWorker {
-                            rx,
-                            cancel: std::sync::Arc::new(AtomicBool::new(false)),
-                            cancelling: false,
-                            done: 62 * 1024 * 1024,
-                            total: 100 * 1024 * 1024,
+                            job: JobWorker::seeded(
+                                62 * 1024 * 1024,
+                                100 * 1024 * 1024,
+                                Instant::now()
+                                    .checked_sub(Duration::from_secs(12))
+                                    .unwrap_or_else(Instant::now),
+                            ),
                             unit: ProgressUnit::Bytes,
                             tab: FileToolsTab::Split,
-                            started: Instant::now()
-                                .checked_sub(Duration::from_secs(12))
-                                .unwrap_or_else(Instant::now),
-                            last_redraw: Instant::now(),
                         });
                     }
                 }
@@ -2890,6 +3224,57 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
             }
             app.handle_access_key('e', w, h);
             app.tab().status = "Keyboard focus: Search (Alt+E)".to_string();
+        }
+        "archive-job" => {
+            // Compress progress dialog mid-job: seeded worker
+            // state (no thread) so the shot is deterministic in
+            // every theme, like file-tools-running.
+            app.archive.job = Some(crate::archive_ui::ArchiveJobDlg {
+                title: i18n::t("archive.compressing_title"),
+                detail: i18n::tf(
+                    "archive.compress_detail",
+                    &[("count", "128"), ("name", "Projects.zip")],
+                ),
+                worker: JobWorker::seeded(
+                    62 * 1024 * 1024,
+                    100 * 1024 * 1024,
+                    Instant::now()
+                        .checked_sub(Duration::from_secs(12))
+                        .unwrap_or_else(Instant::now),
+                ),
+                compress: true,
+                pending: None,
+                prompt: None,
+            });
+        }
+        "details-columns" => {
+            // Details columns beyond the classic four, with the
+            // choose-columns menu open over the header: Extension,
+            // Rating, and Tags visible, real sidecar metadata on
+            // the first rows.
+            use crabby_core::detail_columns::DetailColumn;
+            for column in [
+                DetailColumn::Extension,
+                DetailColumn::Rating,
+                DetailColumn::Tags,
+            ] {
+                app.detail_columns.set_visible(column, true);
+            }
+            let paths: Vec<PathBuf> = (0..app.tab_ref().visible.len())
+                .filter_map(|vi| app.visible_entry(vi).cloned())
+                .filter(|e| !e.is_dir)
+                .take(4)
+                .map(|e| e.path)
+                .collect();
+            for (i, path) in paths.iter().enumerate() {
+                app.library.set_rating(path, [5, 4, 3, 5][i]);
+                app.library
+                    .set_tags(path, &[["Work", "Urgent", "Draft", "Work"][i]]);
+            }
+            if let Some(first) = paths.first() {
+                app.tab().selected = HashSet::from([first.clone()]);
+            }
+            app.open_columns_menu(560.0, content_top() - 6.0, w, h, &text);
         }
         "archive-password" | "archive-password-error" => {
             // Encrypted ZIP browsing: opening secret.txt raises

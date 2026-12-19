@@ -172,6 +172,11 @@ pub enum Chrome {
     ControlPanel,
     ExportDone,
     HistoryTitle,
+    ApplyToHost,
+    ApplyDefaultsToHost,
+    ApplyStartupToHost,
+    UninstallSelectedApp,
+    CleanupNow,
 }
 
 pub fn chrome(key: Chrome, lang: Lang) -> &'static str {
@@ -232,6 +237,41 @@ pub fn chrome(key: Chrome, lang: Lang) -> &'static str {
             "Modifications récentes",
             "Letzte Änderungen",
             "Alterações recentes",
+        ],
+        ApplyToHost => [
+            "Apply to host now",
+            "Aplicar al sistema ahora",
+            "Appliquer au système maintenant",
+            "Jetzt auf dem System anwenden",
+            "Aplicar ao sistema agora",
+        ],
+        ApplyDefaultsToHost => [
+            "Apply default apps to host",
+            "Aplicar aplicaciones predeterminadas al sistema",
+            "Appliquer les applications par défaut au système",
+            "Standard-Apps auf dem System anwenden",
+            "Aplicar aplicativos padrão ao sistema",
+        ],
+        ApplyStartupToHost => [
+            "Apply startup apps to host",
+            "Aplicar aplicaciones de inicio al sistema",
+            "Appliquer les applications de démarrage au système",
+            "Autostart-Apps auf dem System anwenden",
+            "Aplicar aplicativos de inicialização ao sistema",
+        ],
+        UninstallSelectedApp => [
+            "Uninstall selected app",
+            "Desinstalar la aplicación seleccionada",
+            "Désinstaller l'application sélectionnée",
+            "Ausgewählte App deinstallieren",
+            "Desinstalar o aplicativo selecionado",
+        ],
+        CleanupNow => [
+            "Clean up now",
+            "Limpiar ahora",
+            "Nettoyer maintenant",
+            "Jetzt bereinigen",
+            "Limpar agora",
         ],
     };
     row[match lang {
@@ -889,6 +929,11 @@ mod tests {
                 Chrome::ControlPanel,
                 Chrome::ExportDone,
                 Chrome::HistoryTitle,
+                Chrome::ApplyToHost,
+                Chrome::ApplyDefaultsToHost,
+                Chrome::ApplyStartupToHost,
+                Chrome::UninstallSelectedApp,
+                Chrome::CleanupNow,
             ] {
                 assert!(!chrome(key, lang).is_empty());
             }

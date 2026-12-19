@@ -147,6 +147,7 @@ mod shell_integration;
 mod speedtest;
 mod terminal;
 mod trash_ui;
+mod volumes_ui;
 mod update_ui;
 mod views;
 mod watch_ui;
@@ -166,6 +167,7 @@ use settings::{AppSettings, SettingsDlg};
 use speedtest::SpeedDlg;
 use terminal::TerminalPane;
 use trash_ui::TrashDlg;
+use volumes_ui::VolumesDlg;
 use views::Column;
 
 /// Case-insensitive substring match for folder search. `query` is
@@ -766,6 +768,12 @@ struct App {
     /// Multi-key sort (core SortSpec): header clicks promote a key
     /// and demote the old primary to tie-breaker, up to 3 levels.
     sort_spec: SortSpec,
+    /// Details columns for list view (core detail_columns):
+    /// visibility + widths, remembered per folder with the
+    /// sort/group arrangement. `column_drag` is an in-flight
+    /// header-separator resize (column, start x, start width).
+    detail_columns: crabby_core::detail_columns::ColumnLayout,
+    column_drag: Option<(crabby_core::detail_columns::DetailColumn, f32, u16)>,
     /// Group-by key for the listing (None = ungrouped) plus the
     /// collapsed-group set, toggled from header bands / menu.
     group_key: GroupKey,
@@ -865,6 +873,7 @@ struct App {
     /// user's association store sidecar.
     open_with_dlg: Option<OpenWithDlg>,
     trash_dlg: Option<TrashDlg>,
+    volumes_dlg: Option<VolumesDlg>,
     associations: crabby_core::AssociationStore,
     associations_path: PathBuf,
     file_tools: Option<explorer_depth::FileToolsDlg>,
@@ -974,6 +983,8 @@ impl App {
             preview_pending: RefCell::new(None),
             terminal: TerminalPane::new(),
             sort_spec: SortSpec::default(),
+            detail_columns: crabby_core::detail_columns::ColumnLayout::default(),
+            column_drag: None,
             group_key: GroupKey::None,
             collapsed_groups: CollapsedGroups::new(),
             folder_views: {
@@ -1071,6 +1082,7 @@ impl App {
             tag_dlg: None,
             open_with_dlg: None,
             trash_dlg: None,
+            volumes_dlg: None,
             associations: crabby_core::AssociationStore::load_from(&settings::associations_path()),
             associations_path: settings::associations_path(),
             file_tools: None,
@@ -1599,6 +1611,7 @@ impl App {
             sort_spec: self.sort_spec.clone(),
             group_key: self.group_key,
             collapsed_groups: self.collapsed_groups.clone(),
+            columns: self.detail_columns.clone(),
         }
     }
 
@@ -1631,6 +1644,7 @@ impl App {
                 self.sort_spec = state.sort_spec;
                 self.group_key = state.group_key;
                 self.collapsed_groups = state.collapsed_groups;
+                self.detail_columns = state.columns;
                 self.folder_view_customized = true;
             }
             None => self.folder_view_customized = false,
@@ -1921,6 +1935,9 @@ impl App {
     fn paste_text(&mut self, text: &str) {
         // A pasted password goes into the masked prompt buffer,
         // never into a file-copy operation under the modal.
+        if self.archive_job_text() {
+            return;
+        }
         if self.archive_prompt_text(text) {
             return;
         }
@@ -2272,79 +2289,6 @@ fn window_title_for(path: &Path) -> String {
         "CrabbyFiles".to_string()
     } else {
         format!("{folder} — CrabbyFiles")
-    }
-}
-
-/// List-view column geometry shared by the header labels, the
-/// row cells, and the sort click zones, so they cannot drift
-/// apart. `size_end_x` is where right-aligned size values end;
-/// the other fields are label/value left edges.
-struct ListColumns {
-    type_x: f32,
-    size_x: f32,
-    mod_x: f32,
-    size_end_x: f32,
-}
-
-fn list_columns(list_x: f32, right: f32, rtl: bool) -> ListColumns {
-    let list_w = right - list_x;
-    if rtl {
-        // Pill sits at list_x+12..+96 (see hidden_rect); Modified
-        // starts clear of it, then Size, then Type, Name at right.
-        // Columns are compressed so Name keeps the leftover width.
-        let mod_x = list_x + 104.0;
-        let size_x = list_x + 196.0;
-        let type_x = (list_x + list_w * 0.32).max(size_x + 96.0);
-        ListColumns {
-            type_x,
-            size_x,
-            mod_x,
-            size_end_x: type_x - 16.0,
-        }
-    } else {
-        // Pill sits at right-96..right-12; Modified/Size end well
-        // before it instead of running underneath. Type/Size/
-        // Modified are compressed (dates ~85px, sizes right-aligned)
-        // so Name — the column people scan — gets the leftover
-        // width instead of truncating around 22 characters when
-        // the preview pane is open.
-        let mod_x = right - 176.0;
-        let size_x = right - 264.0;
-        let type_x = (list_x + list_w * 0.62)
-            .min(size_x - 104.0)
-            .max(list_x + 220.0);
-        ListColumns {
-            type_x,
-            size_x,
-            mod_x,
-            size_end_x: mod_x - 16.0,
-        }
-    }
-}
-
-/// Which column a header click at `x` sorts by; zones are the
-/// column spans from `list_columns` (the pill is hit-tested
-/// before this, so its span never sorts).
-fn sort_key_at(x: f32, list_x: f32, right: f32, rtl: bool) -> SortKey {
-    let cols = list_columns(list_x, right, rtl);
-    if rtl {
-        if x < cols.size_x {
-            SortKey::Modified
-        } else if x < cols.type_x {
-            SortKey::Size
-        } else if x < (list_x + (right - list_x) * 0.56).max(cols.type_x + 140.0) {
-            SortKey::Type
-        } else {
-            SortKey::Name
-        }
-    } else if x < cols.type_x {
-        SortKey::Name
-    } else if x < cols.size_x {
-        SortKey::Type
-    } else if x < cols.mod_x {
-        SortKey::Size
-    } else {
-        SortKey::Modified
     }
 }
 
@@ -2870,27 +2814,20 @@ impl App {
                 t.text_muted,
             );
         } else if self.view == ViewMode::List {
-            let cols = list_columns(list_x, right, rtl);
-            let (name_x, type_x, size_x, mod_x) = if rtl {
-                (
-                    right - 58.0 - text.width(&i18n::t("col.name"), 13.0),
-                    cols.type_x,
-                    cols.size_x,
-                    cols.mod_x,
-                )
-            } else {
-                (list_x + 58.0, cols.type_x, cols.size_x, cols.mod_x)
-            };
-            for (label, key, x) in [
-                (i18n::t("col.name"), SortKey::Name, name_x),
-                (i18n::t("col.type"), SortKey::Type, type_x),
-                (i18n::t("col.size"), SortKey::Size, size_x),
-                (i18n::t("col.modified"), SortKey::Modified, mod_x),
-            ] {
+            // Details columns from the shared core geometry:
+            // labels, separators, sort zones, and row cells all
+            // read the same spans. Right-click chooses columns;
+            // dragging a separator resizes.
+            let spans = self.column_spans(list_x, right, rtl);
+            for (i, span) in spans.iter().enumerate() {
+                let label = Self::column_label(span.column);
                 // Multi-key sort: every level shows its direction;
                 // secondary levels carry their level number so the
                 // tie-break order is visible, not hidden state.
-                let level = self.sort_spec.levels.iter().position(|l| l.key == key);
+                let level = span
+                    .column
+                    .sort_key()
+                    .and_then(|key| self.sort_spec.levels.iter().position(|l| l.key == key));
                 let s = match level {
                     Some(0) => format!(
                         "{label} {}",
@@ -2909,14 +2846,26 @@ impl App {
                         },
                         n + 1
                     ),
-                    None => label.to_string(),
+                    None => label,
+                };
+                let fitted = text.fit(&s, 13.0, (span.width - 16.0).max(8.0));
+                let x = if span.column == crabby_core::detail_columns::DetailColumn::Name {
+                    if rtl {
+                        span.right() - 58.0 - text.width(&fitted, 13.0)
+                    } else {
+                        span.x + 58.0
+                    }
+                } else if rtl || span.column.right_aligned() {
+                    span.right() - 12.0 - text.width(&fitted, 13.0)
+                } else {
+                    span.x + 8.0
                 };
                 // The primary sorted column reads in the accent,
                 // like the active tab/sidebar row; secondary levels
                 // read in plain text, unsorted columns muted.
                 text.draw(
                     p,
-                    &s,
+                    &fitted,
                     x,
                     header_y + 25.0,
                     13.0,
@@ -2926,6 +2875,19 @@ impl App {
                         None => t.text_muted,
                     },
                 );
+                // Separator at the trailing edge (leading in
+                // RTL); the last column's edge is the pill reserve.
+                if i + 1 < spans.len() {
+                    let edge = if rtl { span.x } else { span.right() };
+                    let active = self
+                        .column_drag
+                        .map(|(c, _, _)| c == span.column)
+                        .unwrap_or(false);
+                    p.fill_rect(
+                        Rect::new(edge - 0.5, header_y + 8.0, 1.0, HEADER_H - 16.0),
+                        if active { t.accent } else { t.border },
+                    );
+                }
             }
         } else {
             let label = match self.view {
@@ -3296,14 +3258,10 @@ impl App {
                 entry.is_dir,
                 t,
             );
-            let cols = list_columns(list_x, w, rtl);
-            // Keep the name clear of the Type column (which moved
-            // left with Size/Modified to clear the Hidden pill).
-            let name_avail = if rtl {
-                (w - 52.0 - (cols.type_x + 100.0)).max(40.0)
-            } else {
-                (cols.type_x - (list_x + 52.0) - 12.0).max(40.0)
-            };
+            let spans = self.column_spans(list_x, w, rtl);
+            let name_span = spans[0];
+            // Keep the name clear of the next column.
+            let name_avail = (name_span.width - 64.0).max(40.0);
             let fitted_name = text.fit(&entry.name, t.font_size, name_avail);
             if self.rename.as_ref().map(|(p, _)| p) == Some(&entry.path) {
                 let field = &self.rename.as_ref().unwrap().1;
@@ -3334,29 +3292,56 @@ impl App {
                 let used = self.draw_entry_marks(p, text, entry, marks_x, y + self.row_h() / 2.0);
                 self.draw_git_badge(p, text, entry, marks_x + used + 4.0, y + self.row_h() / 2.0);
             }
-            text.draw(
-                p,
-                &i18n::kind_label(entry.kind),
-                cols.type_x,
-                y + 24.0,
-                13.0,
-                t.text_muted,
-            );
-            let size = if entry.is_dir {
-                "—".into()
-            } else {
-                i18n::fmt_size(entry.size)
-            };
-            let sw = text.width(&size, 13.0);
-            text.draw(p, &size, cols.size_end_x - sw, y + 24.0, 13.0, t.text_muted);
-            text.draw(
-                p,
-                &i18n::fmt_date(entry.modified_unix),
-                cols.mod_x,
-                y + 24.0,
-                13.0,
-                t.text_muted,
-            );
+            // Remaining details columns, each fitted to its span.
+            for span in spans.iter().skip(1) {
+                use crabby_core::detail_columns::DetailColumn as C;
+                let value = match span.column {
+                    C::Name => String::new(),
+                    C::Type => i18n::kind_label(entry.kind),
+                    C::Size => {
+                        if entry.is_dir {
+                            "—".into()
+                        } else {
+                            i18n::fmt_size(entry.size)
+                        }
+                    }
+                    C::Modified => i18n::fmt_date(entry.modified_unix),
+                    C::Extension => {
+                        if entry.extension.is_empty() {
+                            "—".into()
+                        } else {
+                            entry.extension.clone()
+                        }
+                    }
+                    C::Rating => {
+                        let rating = self
+                            .library
+                            .meta(&entry.path)
+                            .map(|m| m.rating)
+                            .unwrap_or(0);
+                        if rating == 0 {
+                            "—".into()
+                        } else {
+                            "★".repeat(rating as usize)
+                        }
+                    }
+                    C::Tags => self
+                        .library
+                        .meta(&entry.path)
+                        .map(|m| m.tags.join(", "))
+                        .unwrap_or_default(),
+                };
+                if value.is_empty() {
+                    continue;
+                }
+                let fitted = text.fit(&value, 13.0, (span.width - 16.0).max(8.0));
+                let x = if rtl || span.column.right_aligned() {
+                    span.right() - 12.0 - text.width(&fitted, 13.0)
+                } else {
+                    span.x + 8.0
+                };
+                text.draw(p, &fitted, x, y + 24.0, 13.0, t.text_muted);
+            }
             p.fill_rect(
                 Rect::new(list_x, y + self.row_h() - 1.0, list_w, 1.0),
                 t.border.with_alpha(90),
@@ -4022,6 +4007,9 @@ impl App {
             "toggle-hidden" => {
                 self.toggle_show_hidden();
             }
+            id if id.starts_with("col-") => {
+                self.columns_menu_action(id);
+            }
             "view-list" => self.set_view(ViewMode::List),
             "view-grid" => self.set_view(ViewMode::Grid),
             "view-columns" => self.set_view(ViewMode::Columns),
@@ -4127,7 +4115,9 @@ impl App {
         // The archive password prompt is modal for every
         // button: right/middle clicks must not open menus or
         // paste under it (left clicks route via overlay_click).
-        if self.archive.prompt.is_some() && button != MouseButton::Left {
+        if (self.archive.prompt.is_some() || self.archive.job.is_some())
+            && button != MouseButton::Left
+        {
             return;
         }
         if button == MouseButton::Middle {
@@ -4154,6 +4144,9 @@ impl App {
                     return;
                 }
             }
+        }
+        if button == MouseButton::Left && self.archive_job_click(x, y, w, h) {
+            return;
         }
         if button == MouseButton::Left && self.file_tools_click(x, y, w, h) {
             return;
@@ -4299,19 +4292,23 @@ impl App {
             }
             return;
         }
-        // Header: sort + toggles
+        // Header: sort + toggles + choose/resize columns
         if y < content_top() {
+            let right = self.content_right(w);
+            let list_x = self.content_left(w);
+            let local_list = self.view == ViewMode::List
+                && self.archive.session.is_none()
+                && self.network.session.is_none();
+            if button == MouseButton::Right && local_list && x >= list_x && x < right {
+                self.open_columns_menu(x, y, w, h, text);
+                return;
+            }
             if button == MouseButton::Left {
                 let hidden_btn = if self.network.session.is_some() || self.archive.session.is_some()
                 {
-                    Rect::new(
-                        self.content_right(w) - 116.0,
-                        TABS_H + TOOLBAR_H + 6.0,
-                        104.0,
-                        26.0,
-                    )
+                    Rect::new(right - 116.0, TABS_H + TOOLBAR_H + 6.0, 104.0, 26.0)
                 } else {
-                    hidden_rect(self.content_right(w), self.content_left(w))
+                    hidden_rect(right, list_x)
                 };
                 if hidden_btn.contains(p) && self.archive.session.is_some() {
                     self.archive_close();
@@ -4326,12 +4323,41 @@ impl App {
                     self.toggle_show_hidden();
                     return;
                 }
-                if self.view == ViewMode::List {
-                    let right = self.content_right(w);
-                    let list_x = self.content_left(w);
-                    let key = sort_key_at(x, list_x, right, i18n::is_rtl());
-                    self.kb_focus = Some(FocusTarget::Sort(key));
-                    self.click_sort_column(key);
+                if local_list {
+                    let rtl = i18n::is_rtl();
+                    // Separator drag wins over sort.
+                    if let Some(column) = self.detail_columns.separator_at(
+                        x,
+                        list_x,
+                        right,
+                        explorer_depth::COLUMN_PILL_RESERVE,
+                        rtl,
+                        4.0,
+                    ) {
+                        let width = self.detail_columns.width(column).unwrap_or(100);
+                        // Name flexes, so its stored width is only a
+                        // minimum: seed the drag from the live span
+                        // so the separator tracks the pointer.
+                        let width = if column == crabby_core::detail_columns::DetailColumn::Name {
+                            self.column_spans(list_x, right, rtl)[0].width.round() as u16
+                        } else {
+                            width
+                        };
+                        self.column_drag = Some((column, x, width));
+                        return;
+                    }
+                    if let Some(column) = self.detail_columns.column_at(
+                        x,
+                        list_x,
+                        right,
+                        explorer_depth::COLUMN_PILL_RESERVE,
+                        rtl,
+                    ) {
+                        if let Some(key) = column.sort_key() {
+                            self.kb_focus = Some(FocusTarget::Sort(key));
+                            self.click_sort_column(key);
+                        }
+                    }
                 }
             }
             return;
@@ -5612,6 +5638,7 @@ fn main() {
                         let right = app.content_right(width as f32);
                         app.dual_split = explorer_depth::dual_split_from_x(x as f32, left, right);
                     }
+                    app.column_drag_move(x as f32);
                     dirty = true; // hover states repaint (damage-present keeps it cheap)
                     app.drag_move(x as f32, y as f32, width as f32, height as f32, modifiers);
                     if app.drag.as_ref().map(|d| d.active).unwrap_or(false) {
@@ -5627,6 +5654,7 @@ fn main() {
                     x, y, modifiers, ..
                 }) => {
                     app.dual_dragging = false;
+                    app.column_drag_up();
                     app.drag_up(x as f32, y as f32, width as f32, height as f32, modifiers);
                     dirty = true;
                 }
@@ -5806,6 +5834,9 @@ fn main() {
             dirty = true;
         }
         if app.poll_file_tools() {
+            dirty = true;
+        }
+        if app.poll_archive_job() {
             dirty = true;
         }
         if app.poll_update() {
@@ -6069,66 +6100,56 @@ mod perf_tests {
     }
 
     #[test]
-    fn list_columns_clear_hidden_pill() {
+    fn detail_columns_clear_hidden_pill() {
+        use crabby_core::detail_columns::{ColumnLayout, DetailColumn};
         // Default window: sidebar 232, content right edge 1180.
+        let layout = ColumnLayout::default();
         let (list_x, right) = (SIDEBAR_W, 1180.0);
-        let cols = list_columns(list_x, right, false);
+        let spans = layout.spans(list_x, right, explorer_depth::COLUMN_PILL_RESERVE, false);
         let pill = Rect::new(right - 96.0, 0.0, 84.0, 26.0); // hidden_rect LTR
-        assert_eq!((cols.size_x, cols.mod_x), (right - 264.0, right - 176.0));
-        // Modified header label (~60px) and row dates (~70px) end
-        // before the pill; size values end before Modified.
-        assert!(cols.mod_x + 72.0 < pill.left(), "modified under pill");
-        assert!(cols.size_end_x < cols.mod_x);
-        assert!(cols.type_x + 100.0 <= cols.size_x, "type/size overlap");
+        assert!(
+            spans.last().unwrap().right() < pill.left(),
+            "last column under pill"
+        );
         // Name keeps a usable width even with the preview pane open
         // (content right edge 876 at the default 1180 window).
-        let narrow = list_columns(SIDEBAR_W, 876.0, false);
+        let narrow = layout.spans(SIDEBAR_W, 876.0, explorer_depth::COLUMN_PILL_RESERVE, false);
         assert!(
-            narrow.type_x - (SIDEBAR_W + 52.0) > 210.0,
+            narrow[0].width - 52.0 > 210.0,
             "name column too narrow with preview open: {}",
-            narrow.type_x - (SIDEBAR_W + 52.0)
+            narrow[0].width
         );
-        // Sort zones follow the columns, pill span excluded by
-        // hit-test order in on_mouse_down.
-        assert_eq!(
-            sort_key_at(list_x + 60.0, list_x, right, false),
-            SortKey::Name
-        );
-        assert_eq!(
-            sort_key_at(cols.type_x + 4.0, list_x, right, false),
-            SortKey::Type
-        );
-        assert_eq!(
-            sort_key_at(cols.size_x + 4.0, list_x, right, false),
-            SortKey::Size
-        );
-        assert_eq!(
-            sort_key_at(cols.mod_x + 4.0, list_x, right, false),
-            SortKey::Modified
-        );
-
-        // RTL mirror: pill at the left, Modified starts after it.
+        // Sort zones follow the columns.
+        for span in &spans {
+            assert_eq!(
+                layout.column_at(
+                    span.x + 4.0,
+                    list_x,
+                    right,
+                    explorer_depth::COLUMN_PILL_RESERVE,
+                    false
+                ),
+                Some(span.column)
+            );
+        }
+        assert_eq!(spans[0].column, DetailColumn::Name);
+        // RTL mirror: pill at the left, spans clear of it, Name right.
         let (list_x, right) = (0.0, 1180.0 - SIDEBAR_W);
-        let cols = list_columns(list_x, right, true);
+        let spans = layout.spans(list_x, right, explorer_depth::COLUMN_PILL_RESERVE, true);
         let pill = Rect::new(list_x + 12.0, 0.0, 84.0, 26.0); // hidden_rect RTL
-        assert!(cols.mod_x > pill.right(), "rtl modified under pill");
-        assert!(cols.mod_x < cols.size_x && cols.size_x < cols.type_x);
-        assert!(cols.size_end_x > cols.size_x);
-        assert_eq!(
-            sort_key_at(cols.mod_x + 4.0, list_x, right, true),
-            SortKey::Modified
+        assert!(
+            spans.iter().all(|s| s.x >= pill.right()),
+            "rtl column under pill"
         );
         assert_eq!(
-            sort_key_at(cols.size_x + 4.0, list_x, right, true),
-            SortKey::Size
-        );
-        assert_eq!(
-            sort_key_at(cols.type_x + 4.0, list_x, right, true),
-            SortKey::Type
-        );
-        assert_eq!(
-            sort_key_at(right - 60.0, list_x, right, true),
-            SortKey::Name
+            layout.column_at(
+                right - 60.0,
+                list_x,
+                right,
+                explorer_depth::COLUMN_PILL_RESERVE,
+                true
+            ),
+            Some(DetailColumn::Name)
         );
     }
 

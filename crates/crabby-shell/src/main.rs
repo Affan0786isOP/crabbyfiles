@@ -2112,6 +2112,13 @@ impl Shell {
                         ));
                         self.snapshot = settings::snapshot();
                     }
+                    Effect::HostSurface => {
+                        // Confirmation dialog already gated this
+                        // write; apply the whole host surface and
+                        // report Applied/Partial/Refused per leg.
+                        status.push_str(&settings::core_host_suffix(&self.settings, id));
+                        self.snapshot = settings::snapshot();
+                    }
                     Effect::None => {}
                 }
             }

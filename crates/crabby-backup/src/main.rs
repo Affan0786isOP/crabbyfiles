@@ -4346,6 +4346,22 @@ fn main() {
         }
         return;
     }
+    if let Some(path) = &args.signing_public_key {
+        // Leap-26: derive what --trusted-key consumers need
+        // from an existing seed; the seed never prints.
+        match load_signing_seed(std::path::Path::new(path)) {
+            Ok(seed) => {
+                let public_key = public_key_for_seed(&seed);
+                println!("public key: {}", hex(&public_key));
+                println!("key id: {}", signing_key_id(&public_key));
+            }
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if let Some(name) = &args.add_job {
         let Some(path) = &jobs_path else {
             eprintln!("crabby-backup: no jobs file location known; pass --jobs <path>");

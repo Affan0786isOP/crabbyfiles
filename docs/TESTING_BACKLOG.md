@@ -1185,9 +1185,29 @@ app, the testing still owed before the app can be called done.
       Fixture evidence only; real-execution item below
       (QEMU gate 3 / real-hardware gate 5, incl. swapped-
       disk identity refusal) stays owed
+      2139); installer 235 lib + 17 bin tests, offline.
+      Fixture evidence only; identity re-probe wiring and
+      real-execution item below stay owed
+- [x] Canonical install-journal placement (2026-12-18,
+      glint): `journal_placement` discovery explicit >
+      `CRABBY_INSTALL_JOURNAL` > canonical
+      `/var/lib/crabby-installer/install-journal.txt`
+      (`CRABBY_INSTALL_STATE_DIR` relocation, absolute
+      only, empty selected values refuse with no fallback),
+      guarded 0700 parent preparation (symlinked
+      components refused, victim intact), live-tmpfs
+      persistence warning; helper `--journal-state-dir`
+      sandbox journaling/resume (conflicts `--journal`,
+      strict rc2) and wizard canonical probing by default
+      on GUI launch (missing = no notice, renders never
+      probe); installer 245 lib + 19 bin tests, offline.
+      Fixture evidence only; real-execution item below
+      stays owed
 - [ ] Helper writes the recovery journal during real
-      execution + real recovery resume proof: journal
-      placement (target vs live medium) settled, resume
+      execution + real recovery resume proof: canonical
+      placement above proven to persist across reboot/
+      power loss on real live media (tmpfs state dir
+      without persistence does not), resume
       after interruption proven on QEMU (gate 3) and real
       hardware (gate 5), incl. power loss mid-destructive-
       job classifying as manual intervention and a swapped
@@ -1845,6 +1865,27 @@ app, the testing still owed before the app can be called done.
       unwritable-seam/bind-failure/corrupt refusals;
       fixture/socket CLI evidence. Shell/UI consumer and
       live guest item below still owed
+- [x] Managed `vm guest status` seam consumer
+      (`vm guest <registry> <name> status
+      --status-file PATH`, 2026-12-18, glint): composes
+      the no-connect socket probe with strict
+      `read_serve_status` parsing of the counts-only
+      snapshot (strict rc2 args before the registry read:
+      `--status-file PATH` once only, unknown/repeat/
+      missing value refused; no flag = unchanged report;
+      `plan` advertises the flag); socket verdict first,
+      then state/stopped + session/message/window-control
+      counts with the last-reported-not-proof-of-life
+      note, corrupt/missing seam refused rc1 with the
+      socket verdict still printed, inconsistent pairs
+      flagged (`listening`/`serving` + absent socket =
+      inconsistent/stale; `ended`/`failed` + present
+      socket = possibly stale socket), exit 0 only for
+      socket present + seam parses + `listening`/`serving`
+      (else 1); fixture/socket CLI evidence. Shell/UI
+      consumer and the live guest item below still owed —
+      the snapshot stays last-reported state, not proof
+      of life
 - [ ] Live guest verification: agent inside a real QEMU guest
       over the virtio-serial chardev (windows/clipboard seams
       fed by a real enumerator/bridge), reconnect across VM
@@ -2185,3 +2226,35 @@ app, the testing still owed before the app can be called done.
       appearing in the other), per-volume .Trash-<uid> on a
       real removable mount, Windows/macOS bin listing proof
       on real hardware (parsers are fixture-proven only)
+
+## Explorer archive worker + details columns (2026-12-18, chief lane 1)
+- [x] Offline unit/e2e tests: core extract-progress cancel
+      (ZIP/TAR/7z/single-file), detail-columns model, app
+      worker compress/extract + password retry + columns
+      menu/drag/persist; Light/Dark/Glass renders
+      (`archive-job`, `details-columns`) visually verified
+- [ ] Real-Windows/macOS proof: archive progress dialog and
+      column drag-resize under real pointer input, high-DPI
+      header geometry, RTL column mirroring on a real RTL
+      locale session
+- [ ] Very-large-archive cancel latency on real hardware
+      (single huge entry / solid 7z folder / LZMA finalize
+      are entry-boundary cancellable only, by design)
+## Settings host-executor GUI wiring (2026-12-18, chief/shell-next9)
+- [x] Registry host wiring unit tests (offline): apply button
+      + confirmation on all 8 host pages, danger gates for
+      cleanup/uninstall, nested-override flattening, model
+      reconstruction from overrides + core values reaching the
+      executor, unknown-OS refusal (never fake applied),
+      localized apply label; core host-surface rows
+      apply/confirm; batch host steps dry-run/unconfirmed/
+      confirmed-stored-only; Flatpak discovery safe-id filter
+- [ ] Real-host proof: GNOME gsettings write + read-back from
+      the Settings GUI for each surface, Windows
+      HKCU/ConsentStore/Run-key legs, macOS defaults/duti
+      legs, flatpak --user uninstall of a real app, winget
+      uninstall on Windows
+- [ ] Visual pass on a real display: apply-button rows,
+      confirmation dialogs, and Partial/Refused status lines
+      in Light/Dark/Glass (headless gallery captures seeded
+      from the registry pages)

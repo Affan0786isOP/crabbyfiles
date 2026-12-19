@@ -439,6 +439,8 @@ under the usual gate/confirmation/audit:
 `install_batch_on_disk` (host-supplied artifact *files*,
 re-hashed against the verified manifest; refuses without a
 home, a verified manifest, or on an expired manifest;
+Leap-26 also refuses a partial staged-rollout wave (wave
+bucketing stays with the host GUI path);
 signed relations always apply, caller relations may only
 add/tighten), `uninstall_batch_on_disk` (no signing key
 needed — it removes, never trusts new bytes), and

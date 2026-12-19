@@ -239,6 +239,7 @@ pub enum SortKey {
     Type,
     Size,
     Modified,
+    Extension,
 }
 
 impl SortKey {
@@ -248,6 +249,7 @@ impl SortKey {
             "type" | "kind" => Some(SortKey::Type),
             "size" => Some(SortKey::Size),
             "modified" | "date" => Some(SortKey::Modified),
+            "extension" | "ext" => Some(SortKey::Extension),
             _ => None,
         }
     }
@@ -321,6 +323,9 @@ pub fn sort_entries(entries: &mut [Entry], key: SortKey, ascending: bool) {
                 .modified_unix
                 .cmp(&b.modified_unix)
                 .then_with(|| natural_cmp(&a.name, &b.name)),
+            SortKey::Extension => {
+                natural_cmp(&a.extension, &b.extension).then_with(|| natural_cmp(&a.name, &b.name))
+            }
         };
         if ascending {
             ord

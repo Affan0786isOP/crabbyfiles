@@ -274,3 +274,250 @@ fn refusals_and_strict_args() {
     }
     let _ = std::fs::remove_dir_all(&fx.dir);
 }
+
+#[test]
+fn status_status_file_strict_args_before_registry() {
+    // A nonexistent registry proves validation happens
+    // first: reading it would be rc1, never rc2.
+    let missing_registry = "/nonexistent-crabby-vm-guest-registry/vms.txt";
+    for args in [
+        vec!["vm", "guest", missing_registry, "win", "status", "--bogus"],
+        vec!["vm", "guest", missing_registry, "win", "status", "extra"],
+        vec![
+            "vm",
+            "guest",
+            missing_registry,
+            "win",
+            "status",
+            "--status-file",
+            "a.txt",
+            "--status-file",
+            "b.txt",
+        ],
+        vec![
+            "vm",
+            "guest",
+            missing_registry,
+            "win",
+            "status",
+            "--status-file",
+        ],
+        vec![
+            "vm",
+            "guest",
+            missing_registry,
+            "win",
+            "status",
+            "--status-file",
+            "--bogus",
+        ],
+        vec![
+            "vm",
+            "guest",
+            missing_registry,
+            "win",
+            "status",
+            "--status-file",
+            "",
+        ],
+        vec![
+            "vm",
+            "guest",
+            missing_registry,
+            "win",
+            "status",
+            "--status-file",
+            "a.txt",
+            "extra",
+        ],
+        // plan still rejects every rest arg.
+        vec![
+            "vm",
+            "guest",
+            missing_registry,
+            "win",
+            "plan",
+            "--status-file",
+            "a.txt",
+        ],
+    ] {
+        let out = run(&args);
+        assert_eq!(code(&out), 2, "{args:?}: {}", stderr(&out));
+        assert!(stderr(&out).contains("usage:"), "{args:?}");
+        assert!(
+            stderr(&out).contains("status [--status-file PATH]"),
+            "{args:?}: {}",
+            stderr(&out)
+        );
+    }
+    // The one accepted form passes validation and only then
+    // reads the registry (rc1, not usage).
+    let out = run(&[
+        "vm",
+        "guest",
+        missing_registry,
+        "win",
+        "status",
+        "--status-file",
+        "a.txt",
+    ]);
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+}
+
+#[cfg(unix)]
+#[test]
+fn status_with_status_file_combines_socket_and_seam() {
+    use crabby_compat::guest_serve_status::{GuestServeStatus, ServeState, ServeStopped};
+
+    let fx = fixture(true, &[]);
+    let status_path = fx.dir.join("status.txt");
+    let status_arg = status_path.to_str().unwrap().to_string();
+    let write_seam = |status: GuestServeStatus| {
+        std::fs::write(&status_path, status.render()).unwrap();
+    };
+    let ended = GuestServeStatus {
+        state: ServeState::Ended,
+        stopped: ServeStopped::MaxSessions,
+        sessions_started: 1,
+        sessions_clean: 1,
+        messages: 3,
+        ..GuestServeStatus::default()
+    };
+
+    // Plan advertises the managed status form.
+    let out = run(&["vm", "guest", &fx.registry, "win", "plan"]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("status [--status-file PATH]"), "{text}");
+    assert!(text.contains("last-reported"), "{text}");
+
+    // Without the flag, status is unchanged: absent, rc1.
+    let out = run(&["vm", "guest", &fx.registry, "win", "status"]);
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    assert!(stdout(&out).contains("absent:"), "{}", stdout(&out));
+    assert!(!stdout(&out).contains("state:"), "{}", stdout(&out));
+
+    // Absent socket + ended seam: both verdicts, rc1, and
+    // the two agree so no inconsistency note.
+    write_seam(ended);
+    let out = run(&[
+        "vm",
+        "guest",
+        &fx.registry,
+        "win",
+        "status",
+        "--status-file",
+        &status_arg,
+    ]);
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("absent:"), "{text}");
+    assert!(text.contains("state: ended"), "{text}");
+    assert!(text.contains("stopped: max-sessions"), "{text}");
+    assert!(
+        text.contains("sessions: 1 started, 1 clean, 0 failed"),
+        "{text}"
+    );
+    assert!(text.contains("messages 3, peak 0 window(s)"), "{text}");
+    assert!(text.contains("window control sent 0, unsent 0"), "{text}");
+    assert!(text.contains("note: last-reported snapshot"), "{text}");
+    assert!(!text.contains("inconsistent"), "{text}");
+    assert!(!text.contains("socket may be stale"), "{text}");
+
+    // Absent socket + listening seam: inconsistent, rc1.
+    write_seam(GuestServeStatus::default());
+    let out = run(&[
+        "vm",
+        "guest",
+        &fx.registry,
+        "win",
+        "status",
+        "--status-file",
+        &status_arg,
+    ]);
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("absent:"), "{text}");
+    assert!(text.contains("state: listening"), "{text}");
+    assert!(text.contains("inconsistent"), "{text}");
+
+    // Absent socket + corrupt seam: socket verdict still
+    // printed, seam refused on stderr, rc1.
+    std::fs::write(&status_path, "state=ended\n").unwrap();
+    let out = run(&[
+        "vm",
+        "guest",
+        &fx.registry,
+        "win",
+        "status",
+        "--status-file",
+        &status_arg,
+    ]);
+    assert_eq!(code(&out), 1);
+    assert!(stdout(&out).contains("absent:"), "{}", stdout(&out));
+    assert!(stderr(&out).contains("refused:"), "{}", stderr(&out));
+
+    // Present socket + serving seam: the only rc0.
+    let listener = std::os::unix::net::UnixListener::bind(&fx.socket).unwrap();
+    write_seam(GuestServeStatus {
+        state: ServeState::Serving,
+        sessions_started: 1,
+        messages: 3,
+        ..GuestServeStatus::default()
+    });
+    let out = run(&[
+        "vm",
+        "guest",
+        &fx.registry,
+        "win",
+        "status",
+        "--status-file",
+        &status_arg,
+    ]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("present:"), "{text}");
+    assert!(text.contains("state: serving"), "{text}");
+    assert!(
+        text.contains("sessions: 1 started, 0 clean, 0 failed"),
+        "{text}"
+    );
+    assert!(!text.contains("inconsistent"), "{text}");
+    assert!(!text.contains("socket may be stale"), "{text}");
+
+    // Present socket + ended seam: socket may be stale, rc1.
+    write_seam(ended);
+    let out = run(&[
+        "vm",
+        "guest",
+        &fx.registry,
+        "win",
+        "status",
+        "--status-file",
+        &status_arg,
+    ]);
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("present:"), "{text}");
+    assert!(text.contains("state: ended"), "{text}");
+    assert!(text.contains("socket may be stale"), "{text}");
+
+    // Present socket + missing seam: verdict printed, seam
+    // refused, rc1 (not the socket-only rc0).
+    let missing_arg = fx.dir.join("missing-status.txt");
+    let out = run(&[
+        "vm",
+        "guest",
+        &fx.registry,
+        "win",
+        "status",
+        "--status-file",
+        missing_arg.to_str().unwrap(),
+    ]);
+    assert_eq!(code(&out), 1);
+    assert!(stdout(&out).contains("present:"), "{}", stdout(&out));
+    assert!(stderr(&out).contains("refused:"), "{}", stderr(&out));
+
+    drop(listener);
+    let _ = std::fs::remove_dir_all(&fx.dir);
+}

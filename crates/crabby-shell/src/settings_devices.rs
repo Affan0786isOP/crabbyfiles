@@ -3197,6 +3197,259 @@ fn dev_is_paired(state: PairingState) -> bool {
 // Tests
 // ------------------------------------------------------------------
 
+// ---------------------------------------------------------------------
+// Host executor round 2: Devices settings -> host
+// ---------------------------------------------------------------------
+// Per-device actions already have `execute_effect`; this applies
+// the stored Devices page preferences. Linux: bluetoothctl power/
+// discoverable (rfkill fallback for power), GNOME media-handling
+// automount/autorun, CUPS default printer via lpoptions. Windows:
+// Explorer AutoplayHandlers values, camera/microphone consent,
+// Bluetooth radio is a device-class toggle with no stock command
+// and is refused. macOS: Bluetooth/default-printer have no stock
+// unprivileged writer (blueutil/lpoptions are not stock for the
+// radio; CUPS lpoptions is, and is used). Pen pressure/left-handed,
+// default scanner/camera/pen/Bluetooth-audio pins and USB
+// notification policy are Crabby/compositor behaviour, refused.
+
+use crate::settings_backends::{valid_host_token, CommandRunner, HostApply, HostOutcome};
+use crate::settings_personalization::OsKind;
+
+fn autoplay_gnome(action: AutoplayAction) -> bool {
+    // GNOME media-handling only distinguishes open vs never.
+    matches!(
+        action,
+        AutoplayAction::OpenFolder | AutoplayAction::PlayMedia | AutoplayAction::ImportPhotos
+    )
+}
+
+pub fn apply_devices_host_with(
+    runner: &dyn CommandRunner,
+    os: OsKind,
+    s: &DevicesConfig,
+) -> HostOutcome {
+    let mut a = HostApply::new();
+    match os {
+        OsKind::Linux => {
+            a.command_any(
+                runner,
+                "bluetooth power",
+                &[
+                    &[
+                        "bluetoothctl",
+                        "power",
+                        if s.bluetooth_enabled { "on" } else { "off" },
+                    ],
+                    &[
+                        "rfkill",
+                        if s.bluetooth_enabled {
+                            "unblock"
+                        } else {
+                            "block"
+                        },
+                        "bluetooth",
+                    ],
+                ],
+            );
+            if s.bluetooth_enabled {
+                a.command(
+                    runner,
+                    "bluetooth discoverable",
+                    &[
+                        "bluetoothctl",
+                        "discoverable",
+                        if s.bluetooth_discoverable {
+                            "on"
+                        } else {
+                            "off"
+                        },
+                    ],
+                );
+            } else if s.bluetooth_discoverable {
+                a.leg_refused(
+                    "bluetooth discoverable",
+                    "Bluetooth is off; discoverable cannot be applied until the radio is on",
+                );
+            }
+            let media = "org.gnome.desktop.media-handling";
+            a.gsettings_bool(
+                runner,
+                "automount removable media",
+                media,
+                "automount",
+                s.autoplay_enabled,
+            );
+            a.gsettings_bool(
+                runner,
+                "open removable media on insert",
+                media,
+                "automount-open",
+                s.autoplay_enabled && autoplay_gnome(s.autoplay_removable_drive),
+            );
+            a.gsettings_bool(
+                runner,
+                "never autorun programs from media",
+                media,
+                "autorun-never",
+                !s.autoplay_enabled || s.autoplay_removable_drive == AutoplayAction::DoNothing,
+            );
+            a.gsettings_bool(
+                runner,
+                "camera privacy indicator",
+                "org.gnome.desktop.privacy",
+                "disable-camera",
+                !s.camera_privacy_indicator,
+            );
+            match &s.default_printer_id {
+                Some(id) if !s.let_system_manage_printer && valid_host_token(id) => {
+                    let dest = format!("-d{id}");
+                    a.command(runner, "default printer", &["lpoptions", &dest]);
+                }
+                Some(_) if s.let_system_manage_printer => a.leg_refused(
+                    "default printer",
+                    "system-managed printer selected; CUPS default left alone",
+                ),
+                Some(_) => a.leg_refused(
+                    "default printer",
+                    "printer id is not a safe CUPS destination token",
+                ),
+                None => {}
+            }
+            a.leg_refused("per-media autoplay actions",
+                "GNOME media-handling has one automount policy, not per-media-type actions; Crabby shell keeps the detail");
+        }
+        OsKind::Windows => {
+            let autoplay =
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\AutoplayHandlers";
+            a.reg_dword(
+                runner,
+                "autoplay master switch",
+                autoplay,
+                "DisableAutoplay",
+                u32::from(!s.autoplay_enabled),
+            );
+            let consent = r"HKCU\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore";
+            a.reg_string(
+                runner,
+                "camera consent",
+                &format!(r"{consent}\webcam"),
+                "Value",
+                if s.camera_privacy_indicator {
+                    "Allow"
+                } else {
+                    "Deny"
+                },
+            );
+            a.leg_refused(
+                "bluetooth power/discoverable",
+                "Windows Bluetooth radio toggling needs the device-class API; no stock command",
+            );
+            a.leg_refused(
+                "per-media autoplay actions",
+                "per-media handlers are registered handler GUIDs; not guessing GUIDs",
+            );
+            a.leg_refused(
+                "default printer",
+                "Windows default printer is a per-user device GUID value; not guessing GUIDs",
+            );
+        }
+        OsKind::MacOs => {
+            match &s.default_printer_id {
+                Some(id) if !s.let_system_manage_printer && valid_host_token(id) => {
+                    let dest = format!("-d{id}");
+                    a.command(runner, "default printer", &["lpoptions", &dest]);
+                }
+                Some(_) if s.let_system_manage_printer => a.leg_refused(
+                    "default printer",
+                    "system-managed printer selected; CUPS default left alone",
+                ),
+                Some(_) => a.leg_refused(
+                    "default printer",
+                    "printer id is not a safe CUPS destination token",
+                ),
+                None => a.leg_refused(
+                    "devices settings",
+                    "macOS Bluetooth/autoplay/camera settings have no stock unprivileged writer",
+                ),
+            }
+            if s.default_printer_id.is_some() {
+                a.leg_refused(
+                    "bluetooth/autoplay/camera settings",
+                    "macOS Bluetooth/autoplay/camera settings have no stock unprivileged writer",
+                );
+            }
+        }
+        OsKind::Other => {
+            a.leg_refused(
+                "devices settings",
+                "no host devices backend known for this OS",
+            );
+        }
+    }
+    if os != OsKind::Other {
+        a.leg_refused("pen pressure and left-handed pen",
+            "pen tuning is a compositor/driver setting with no stock writer; Crabby compositor applies it");
+        a.leg_refused("default scanner/camera/pen/bluetooth-audio pins",
+            "no stock host default-device setting for these classes; Crabby shell resolves defaults");
+        a.leg_refused(
+            "USB connection notifications",
+            "Crabby-shell notification policy with no host setting",
+        );
+        if s.bluetooth_scan_timeout_secs != 0 && os == OsKind::Linux {
+            a.leg_refused(
+                "bluetooth scan timeout",
+                "BlueZ scan timeout is a daemon config value, not a bluetoothctl setting",
+            );
+        }
+    }
+    a.finish("Devices")
+}
+
+#[cfg(test)]
+mod host_round2_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, HostStatus, MockRunner};
+
+    #[test]
+    fn linux_devices_bluetooth_media_and_printer() {
+        let mut s = DevicesConfig::default();
+        s.default_printer_id = Some("OfficeJet".into());
+        s.let_system_manage_printer = false;
+        let probe = apply_devices_host_with(&MockRunner::new(), OsKind::Linux, &s);
+        let mut mock = MockRunner::new();
+        for argv in &probe.attempted {
+            let refs: Vec<&str> = argv.iter().map(|x| x.as_str()).collect();
+            mock = mock.on(&refs, CommandOutput::ok(""));
+            if argv.len() == 5 && argv[1] == "set" {
+                mock = mock.on(
+                    &["gsettings", "get", &argv[2], &argv[3]],
+                    CommandOutput::ok(format!("{}\n", argv[4])),
+                );
+            }
+        }
+        let out = apply_devices_host_with(&mock, OsKind::Linux, &s);
+        assert!(out.applied_legs >= 6, "{}", out.message);
+        assert!(out
+            .attempted
+            .iter()
+            .any(|a| a == &vec!["lpoptions".to_string(), "-dOfficeJet".to_string()]));
+        assert!(out.message.contains("pen pressure"), "{}", out.message);
+    }
+
+    #[test]
+    fn windows_mac_other_devices_honesty() {
+        let s = DevicesConfig::default();
+        let out = apply_devices_host_with(&MockRunner::new(), OsKind::Windows, &s);
+        assert!(out.attempted.iter().all(|a| a[0] == "reg"));
+        assert!(out.message.contains("bluetooth power"), "{}", out.message);
+        let out = apply_devices_host_with(&MockRunner::new(), OsKind::MacOs, &s);
+        assert_eq!(out.status, HostStatus::Refused);
+        let out = apply_devices_host_with(&MockRunner::new(), OsKind::Other, &s);
+        assert_eq!(out.status, HostStatus::Refused);
+        assert!(out.attempted.is_empty());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -485,9 +485,13 @@ external dependencies, no telemetry):
   ISO date operands written as Excel serials; cross-sheet
   list sources reported, not approximated), and lint
   findings for invalid cells and blank list sources.
-  ODS data validation landed in Leap-24 (below); there is
-  no in-cell dropdown picker yet (list rules validate typed
-  values), and agent/bus verbs are still owed.
+  ODS data validation landed in Leap-24 (below). Leap-26 adds the
+  dropdown picker model backend (`dv_dropdown_choices` —
+  fixed order / live range values, blanks skipped,
+  case-insensitive dedup, bounded — and `dv_apply_choice`,
+  exact listed spelling only, Stop rules honoured, one undo
+  step); the in-window picker rendering is still owed, as
+  are agent/bus verbs.
 
 - **Leap-24 ODS conditional formatting + data validation**:
   `.ods` export writes standard `style:map` conditions

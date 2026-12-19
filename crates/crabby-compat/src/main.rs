@@ -386,7 +386,7 @@ fn apply_profile_store_flag(
 
 fn usage() -> ExitCode {
     eprintln!(
-        "usage:\n  crabby-compat detect\n  crabby-compat plan <program.exe> [--wine|--proton] [--prefix DIR]\n  crabby-compat open <program.exe> [--execute] [--prefix DIR] [--timeout-secs N]  [--profile-store FILE]  (association target; dry run unless --execute, Launch decision only)\n  crabby-compat prefix inspect <dir>\n  crabby-compat prefix plan-create <base> <name> [--proton] [--win32]  (dry-run plan only)\n  crabby-compat prefix plan-delete <dir>  (dry-run plan only; nothing is deleted)\n  crabby-compat prefix delete <dir> [--confirm NAME] [--registry FILE]  (plan only without --confirm NAME, where NAME is the directory's own name; --registry removes the matching entry after deletion)\n  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image create <path> <size e.g. 20G> [--format qcow2|raw] [--execute]  (dry run unless --execute; never overwrites)\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat vm-plan [name] [--guest windows|linux] [--share-virtiofs tag=/abs/path[:ro]] [--firmware-code FILE --firmware-vars FILE [--secure-boot]] [--tpm-socket PATH] [--qmp-socket /abs/path.sock] [--guest-agent-socket PATH] [--spice-socket /abs/path.sock] [--looking-glass WxH:/abs/shm-path] [--vfio-device ADDR] [--vfio-primary ADDR]  (dry-run plan)\n  crabby-compat vfio groups [--sysfs-root DIR]\n  crabby-compat vfio plan <pci-addr>... [--primary ADDR] [--romfile ADDR=FILE] [--sysfs-root DIR]  (dry-run plan only; nothing is unbound)\n  crabby-compat vfio prepare <pci-addr>... --state FILE [--primary ADDR] [--sysfs-root DIR] [--execute]  (record original drivers, then bind to vfio-pci; dry run unless --execute)\n  crabby-compat vfio restore --state FILE [--sysfs-root DIR] [--execute]  (rebind recorded original drivers; dry run unless --execute)\n  crabby-compat spice plan [--guest windows|linux] [--port N|--socket PATH] [--display qxl|virtio-gpu] [--ticket PW] [--no-vdagent] [--no-clipboard] [--compression MODE] [--ticket PW|--ticket-file FILE]  (dry-run plan only; nothing is spawned)\n  crabby-compat looking-glass plan [--width N] [--height N] [--refresh N] [--shm PATH] [--spice-port N|--no-spice] [--guest windows|linux]  (dry-run plan only; nothing is created or spawned)\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...] [--profile-store FILE]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--guest windows|linux] [--share-virtiofs tag=/abs/path[:ro]] [--firmware-code FILE --firmware-vars FILE [--secure-boot]] [--tpm-socket PATH --tpm-state-dir DIR [--swtpm PATH]] [--timeout-secs N] [--tpm-socket PATH] [--qmp-socket /abs/path.sock] [--guest-agent-socket PATH] [--spice-socket /abs/path.sock] [--looking-glass WxH:/abs/shm-path] [--vfio-device ADDR] [--vfio-primary ADDR]  (dry run unless --execute; TPM execute spawns guarded swtpm first)\n  crabby-compat guest-agent check <capture.bin>  (decode + session-validate a captured frame stream; no socket, nothing spawned)\n  crabby-compat gaming import <settings.txt> [--program <exe>] [--store FILE] [--execute]  (dry-run print; nothing written)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat qmp plan <capabilities|query-status|stop|cont|powerdown|quit|snapshot-save|snapshot-load|snapshot-delete> [tag] [vmstate]  (dry-run encode; no socket)\n  crabby-compat qmp plan set-password spice|vnc --password-file FILE [--keep-connected]  (ticket read from file, printed redacted; dry run)\n  crabby-compat qmp check <transcript.txt>  (validate > sent / < received QMP lines; nothing sent)\n  crabby-compat guest-agent serve <socket-path> [--timeout-secs N] [--max-messages N] [--max-sessions N] [--accept-timeout-secs N] [--file-inbox DIR] [--send-file PATH]... [--file-max-mib N] [--focus-window ID]... [--close-window ID]... [--status-file PATH]  (bind a 0600 Unix socket, serve up to --max-sessions guest-agent sessions, default 1, waiting up to --accept-timeout-secs, default --timeout-secs, for each connection; guest end is the crabby-guest-agent binary; --file-inbox receives guest files, each --send-file is offered to the guest until stored; each --focus-window/--close-window queues one window-control request, decimal non-zero ID, same action+ID twice refused, 64 total, sent once only when window control was negotiated and the window is known open)\n  crabby-compat guest-agent status <status-file>  (strictly parse a serve --status-file snapshot; counts/state only, last-reported not proof of life)\n  crabby-compat guest-agent channel-plan [--guest windows|linux] [--socket PATH]  (virtio-serial QEMU fragments; dry-run plan only)\n  crabby-compat qmp exec <socket> <command> [tag] [vmstate] [--execute] [--timeout-secs N]  (set-password spice|vnc needs --password-file FILE [--keep-connected]; ticket never in argv or printed)  (dry run unless --execute; connects to a QMP Unix socket)\n  crabby-compat guest-agent client <socket> [--execute] [--agent NAME] [--caps windows,clipboard,drag,heartbeat,file,window-control] [--window ID:TITLE] [--focus ID] [--focus-clear] [--close ID] [--heartbeat SEQ] [--clipboard-text TEXT] [--drag name,...] [--send-file PATH] [--file-inbox DIR] [--file-max-mib N] [--shutdown REASON] [--wait-secs N] [--timeout-secs N]  (dry run unless --execute; socket must already exist; --send-file offers one file to the host, --file-inbox receives host files)\n  crabby-compat learn show <store.txt>  (consent, counts, exclusions; read-only)\n  crabby-compat learn consent <store.txt> on|off  (explicit opt-in/out; creates the store)\n  crabby-compat learn record-failure <store.txt> <program> <runtime-id> <exit-code|none> [--stderr-file FILE]  (writes only when consent allows)\n  crabby-compat learn record-success <store.txt> <program> <runtime-id>  (writes only when consent allows)\n  crabby-compat learn recommend <store.txt> <program>  (rank detected runtimes from recorded history; read-only)\n  crabby-compat learn forget <store.txt> <program>|--all\n  crabby-compat learn exclude|include <store.txt> <program>\n  crabby-compat learn prune <store.txt> --older-than-days N\n  crabby-compat looking-glass prepare [--width N] [--height N] [--shm PATH] [--execute]  (create the exact-size 0660 shm file; dry run unless --execute, existing path refused)\n  crabby-compat prefix create <base> <name> [--proton] [--win32] [--execute] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat prefix registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat prefix registry add <registry.txt> <dir> [--name NAME] [--runtime ID]  (inspect + register; creates nothing)\n  crabby-compat prefix registry remove <registry.txt> <id>  (unregister only; directory untouched)\n  crabby-compat prefix registry orphans <registry.txt>  (registered prefixes gone or no longer prefixes)\n  crabby-compat prefix lifecycle list <ledger.txt>  (read-only; never creates the file)\n  crabby-compat prefix lifecycle register <ledger.txt> <id>  (record a planned prefix; creates nothing)\n  crabby-compat prefix lifecycle remove <ledger.txt> <id>  (forget the record only; directory untouched)\n  crabby-compat prefix lifecycle reconcile <ledger.txt> <registry.txt>  (read-only drift report vs disk)\n  crabby-compat prefix lifecycle adopt <ledger.txt> <registry.txt> [id]  (explicitly record observed state after drift)\n  crabby-compat prefix drive list <prefix-dir>  (read-only dosdevices mappings)\n  crabby-compat prefix drive add <prefix-dir> <letter> <abs-target-dir> [--execute]  (dry run unless --execute; existing entry never replaced)\n  crabby-compat prefix drive remove <prefix-dir> <letter> [--execute]  (dry run unless --execute; unlinks only the symlink, target untouched)\n  crabby-compat image registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat image registry add <registry.txt> <disk> [--name NAME] [--guest windows|linux]  (inspect + register; creates nothing)\n  crabby-compat image registry remove <registry.txt> <id>  (unregister only; file untouched, refused while snapshots registered)\n  crabby-compat image registry orphans <registry.txt>  (registered images/overlays whose files are gone)\n  crabby-compat vm registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat vm registry add <registry.txt> <name> --disk FILE [--guest windows|linux] [--vcpus N] [--ram-mib N] [--disk-gib N] [--network nat|host-only|off] [--share tag=/abs/path[:ro]] [--share-virtiofs tag=/abs/path[:ro]] [--no-seamless] [--no-clipboard] [--no-drag] [--no-kvm] [--firmware-code FILE --firmware-vars FILE [--secure-boot]] [--tpm-socket PATH] [--qmp-socket /abs/path.sock] [--guest-agent-socket PATH] [--spice-socket /abs/path.sock] [--looking-glass WxH:/abs/shm-path] [--vfio-device ADDR] [--vfio-primary ADDR]  (validates + registers; creates nothing)\n  crabby-compat vm registry remove <registry.txt> <name>  (unregister only; disk untouched)\n  crabby-compat vm registry show <registry.txt> <name>  (read-only spec + validation)\n  crabby-compat vm control <registry.txt> <name> status|pause|resume|powerdown|quit|snapshot-save|snapshot-load|snapshot-delete [tag] [--execute] [--timeout-secs N]  (managed QMP lifecycle via the saved spec socket; dry run unless --execute)\n  crabby-compat vm guest <registry.txt> <name> plan|status|serve [--execute] [guest-agent serve flags...]  (managed guest-agent channel via the saved spec socket + clipboard policy; plan/status read-only, serve dry run unless --execute)\n  crabby-compat vm-plan --registry <registry.txt> <name>  (plan a saved spec; dry run)\n  crabby-compat vm-run --registry <registry.txt> <name> [--execute] [--tpm-state-dir DIR [--swtpm PATH]] [--timeout-secs N]  (run a saved spec as-is; dry run unless --execute)\n  crabby-compat assoc status --config-dir DIR  (read-only; creates nothing)\n  crabby-compat assoc install --config-dir DIR [--exec PATH] [--execute]  (dry run unless --execute; exec defaults to this binary)\n  crabby-compat assoc uninstall --config-dir DIR [--execute]  (dry run unless --execute; removes only Crabby's entry/defaults)\n  crabby-compat looking-glass write-config --client-dir DIR --tmpfiles-dir DIR --user NAME [--shm PATH] [--spice-port N|--no-spice] [--execute]  (write client.ini + tmpfiles conf into explicit dirs; dry run unless --execute, differing files refused)\n  crabby-compat profile list <store.txt>  (read-only; never creates the file)\n  crabby-compat profile resolve <store.txt> <program>  (effective settings + provenance; read-only)\n  crabby-compat profile add-template <store.txt> <template-id> [--id ID] [--name NAME]  (copy a template into the store)\n  crabby-compat profile remove <store.txt> <id>  (remove from store only)\n  crabby-compat looking-glass client --client-dir DIR [--client PATH] [--width N] [--height N] [--shm PATH] [--spice-port N|--no-spice] [--timeout-secs N] [--execute]  (spawn the host client; dry run unless --execute, shm/config/binary preflighted)\n  crabby-compat tpm plan|serve --socket PATH --state-dir DIR [--swtpm PATH] [--timeout-secs N] [--execute]  (guarded swtpm supervisor; serve holds the TPM socket for --timeout-secs, dry run unless --execute, state dir kept)\n  crabby-compat classify <exit-code|none> <stderr text...>"    );
+        "usage:\n  crabby-compat detect\n  crabby-compat plan <program.exe> [--wine|--proton] [--prefix DIR]\n  crabby-compat open <program.exe> [--execute] [--prefix DIR] [--timeout-secs N]  [--profile-store FILE]  (association target; dry run unless --execute, Launch decision only)\n  crabby-compat prefix inspect <dir>\n  crabby-compat prefix plan-create <base> <name> [--proton] [--win32]  (dry-run plan only)\n  crabby-compat prefix plan-delete <dir>  (dry-run plan only; nothing is deleted)\n  crabby-compat prefix delete <dir> [--confirm NAME] [--registry FILE]  (plan only without --confirm NAME, where NAME is the directory's own name; --registry removes the matching entry after deletion)\n  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image create <path> <size e.g. 20G> [--format qcow2|raw] [--execute]  (dry run unless --execute; never overwrites)\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat vm-plan [name] [--guest windows|linux] [--share-virtiofs tag=/abs/path[:ro]] [--firmware-code FILE --firmware-vars FILE [--secure-boot]] [--tpm-socket PATH] [--qmp-socket /abs/path.sock] [--guest-agent-socket PATH] [--spice-socket /abs/path.sock] [--looking-glass WxH:/abs/shm-path] [--vfio-device ADDR] [--vfio-primary ADDR]  (dry-run plan)\n  crabby-compat vfio groups [--sysfs-root DIR]\n  crabby-compat vfio plan <pci-addr>... [--primary ADDR] [--romfile ADDR=FILE] [--sysfs-root DIR]  (dry-run plan only; nothing is unbound)\n  crabby-compat vfio prepare <pci-addr>... --state FILE [--primary ADDR] [--sysfs-root DIR] [--execute]  (record original drivers, then bind to vfio-pci; dry run unless --execute)\n  crabby-compat vfio restore --state FILE [--sysfs-root DIR] [--execute]  (rebind recorded original drivers; dry run unless --execute)\n  crabby-compat spice plan [--guest windows|linux] [--port N|--socket PATH] [--display qxl|virtio-gpu] [--ticket PW] [--no-vdagent] [--no-clipboard] [--compression MODE] [--ticket PW|--ticket-file FILE]  (dry-run plan only; nothing is spawned)\n  crabby-compat looking-glass plan [--width N] [--height N] [--refresh N] [--shm PATH] [--spice-port N|--no-spice] [--guest windows|linux]  (dry-run plan only; nothing is created or spawned)\n  crabby-compat tools  (probe wine/qemu binaries; absent = unavailable)\n  crabby-compat run <program> [--execute] [--prefix DIR] [--timeout-secs N] [-- args...] [--profile-store FILE]  (dry run unless --execute)\n  crabby-compat vm-run [name] [--execute] [--disk FILE] [--guest windows|linux] [--share-virtiofs tag=/abs/path[:ro]] [--firmware-code FILE --firmware-vars FILE [--secure-boot]] [--tpm-socket PATH --tpm-state-dir DIR [--swtpm PATH]] [--timeout-secs N] [--tpm-socket PATH] [--qmp-socket /abs/path.sock] [--guest-agent-socket PATH] [--spice-socket /abs/path.sock] [--looking-glass WxH:/abs/shm-path] [--vfio-device ADDR] [--vfio-primary ADDR]  (dry run unless --execute; TPM execute spawns guarded swtpm first)\n  crabby-compat guest-agent check <capture.bin>  (decode + session-validate a captured frame stream; no socket, nothing spawned)\n  crabby-compat gaming import <settings.txt> [--program <exe>] [--store FILE] [--execute]  (dry-run print; nothing written)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat qmp plan <capabilities|query-status|stop|cont|powerdown|quit|snapshot-save|snapshot-load|snapshot-delete> [tag] [vmstate]  (dry-run encode; no socket)\n  crabby-compat qmp plan set-password spice|vnc --password-file FILE [--keep-connected]  (ticket read from file, printed redacted; dry run)\n  crabby-compat qmp check <transcript.txt>  (validate > sent / < received QMP lines; nothing sent)\n  crabby-compat guest-agent serve <socket-path> [--timeout-secs N] [--max-messages N] [--max-sessions N] [--accept-timeout-secs N] [--file-inbox DIR] [--send-file PATH]... [--file-max-mib N] [--focus-window ID]... [--close-window ID]... [--status-file PATH]  (bind a 0600 Unix socket, serve up to --max-sessions guest-agent sessions, default 1, waiting up to --accept-timeout-secs, default --timeout-secs, for each connection; guest end is the crabby-guest-agent binary; --file-inbox receives guest files, each --send-file is offered to the guest until stored; each --focus-window/--close-window queues one window-control request, decimal non-zero ID, same action+ID twice refused, 64 total, sent once only when window control was negotiated and the window is known open)\n  crabby-compat guest-agent status <status-file>  (strictly parse a serve --status-file snapshot; counts/state only, last-reported not proof of life)\n  crabby-compat guest-agent channel-plan [--guest windows|linux] [--socket PATH]  (virtio-serial QEMU fragments; dry-run plan only)\n  crabby-compat qmp exec <socket> <command> [tag] [vmstate] [--execute] [--timeout-secs N]  (set-password spice|vnc needs --password-file FILE [--keep-connected]; ticket never in argv or printed)  (dry run unless --execute; connects to a QMP Unix socket)\n  crabby-compat guest-agent client <socket> [--execute] [--agent NAME] [--caps windows,clipboard,drag,heartbeat,file,window-control] [--window ID:TITLE] [--focus ID] [--focus-clear] [--close ID] [--heartbeat SEQ] [--clipboard-text TEXT] [--drag name,...] [--send-file PATH] [--file-inbox DIR] [--file-max-mib N] [--shutdown REASON] [--wait-secs N] [--timeout-secs N]  (dry run unless --execute; socket must already exist; --send-file offers one file to the host, --file-inbox receives host files)\n  crabby-compat learn show <store.txt>  (consent, counts, exclusions; read-only)\n  crabby-compat learn consent <store.txt> on|off  (explicit opt-in/out; creates the store)\n  crabby-compat learn record-failure <store.txt> <program> <runtime-id> <exit-code|none> [--stderr-file FILE]  (writes only when consent allows)\n  crabby-compat learn record-success <store.txt> <program> <runtime-id>  (writes only when consent allows)\n  crabby-compat learn recommend <store.txt> <program>  (rank detected runtimes from recorded history; read-only)\n  crabby-compat learn forget <store.txt> <program>|--all\n  crabby-compat learn exclude|include <store.txt> <program>\n  crabby-compat learn prune <store.txt> --older-than-days N\n  crabby-compat looking-glass prepare [--width N] [--height N] [--shm PATH] [--execute]  (create the exact-size 0660 shm file; dry run unless --execute, existing path refused)\n  crabby-compat prefix create <base> <name> [--proton] [--win32] [--execute] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat prefix registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat prefix registry add <registry.txt> <dir> [--name NAME] [--runtime ID]  (inspect + register; creates nothing)\n  crabby-compat prefix registry remove <registry.txt> <id>  (unregister only; directory untouched)\n  crabby-compat prefix registry orphans <registry.txt>  (registered prefixes gone or no longer prefixes)\n  crabby-compat prefix lifecycle list <ledger.txt>  (read-only; never creates the file)\n  crabby-compat prefix lifecycle register <ledger.txt> <id>  (record a planned prefix; creates nothing)\n  crabby-compat prefix lifecycle remove <ledger.txt> <id>  (forget the record only; directory untouched)\n  crabby-compat prefix lifecycle reconcile <ledger.txt> <registry.txt>  (read-only drift report vs disk)\n  crabby-compat prefix lifecycle adopt <ledger.txt> <registry.txt> [id]  (explicitly record observed state after drift)\n  crabby-compat prefix drive list <prefix-dir>  (read-only dosdevices mappings)\n  crabby-compat prefix drive add <prefix-dir> <letter> <abs-target-dir> [--execute]  (dry run unless --execute; existing entry never replaced)\n  crabby-compat prefix drive remove <prefix-dir> <letter> [--execute]  (dry run unless --execute; unlinks only the symlink, target untouched)\n  crabby-compat image registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat image registry add <registry.txt> <disk> [--name NAME] [--guest windows|linux]  (inspect + register; creates nothing)\n  crabby-compat image registry remove <registry.txt> <id>  (unregister only; file untouched, refused while snapshots registered)\n  crabby-compat image registry orphans <registry.txt>  (registered images/overlays whose files are gone)\n  crabby-compat vm registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat vm registry add <registry.txt> <name> --disk FILE [--guest windows|linux] [--vcpus N] [--ram-mib N] [--disk-gib N] [--network nat|host-only|off] [--share tag=/abs/path[:ro]] [--share-virtiofs tag=/abs/path[:ro]] [--no-seamless] [--no-clipboard] [--no-drag] [--no-kvm] [--firmware-code FILE --firmware-vars FILE [--secure-boot]] [--tpm-socket PATH] [--qmp-socket /abs/path.sock] [--guest-agent-socket PATH] [--spice-socket /abs/path.sock] [--looking-glass WxH:/abs/shm-path] [--vfio-device ADDR] [--vfio-primary ADDR]  (validates + registers; creates nothing)\n  crabby-compat vm registry remove <registry.txt> <name>  (unregister only; disk untouched)\n  crabby-compat vm registry show <registry.txt> <name>  (read-only spec + validation)\n  crabby-compat vm control <registry.txt> <name> status|pause|resume|powerdown|quit|snapshot-save|snapshot-load|snapshot-delete [tag] [--execute] [--timeout-secs N]  (managed QMP lifecycle via the saved spec socket; dry run unless --execute)\n  crabby-compat vm guest <registry.txt> <name> plan|status [--status-file PATH]|serve [--execute] [guest-agent serve flags...]  (managed guest-agent channel via the saved spec socket + clipboard policy; plan/status read-only, status --status-file adds last-reported serve counts, serve dry run unless --execute)\n  crabby-compat vm-plan --registry <registry.txt> <name>  (plan a saved spec; dry run)\n  crabby-compat vm-run --registry <registry.txt> <name> [--execute] [--tpm-state-dir DIR [--swtpm PATH]] [--timeout-secs N]  (run a saved spec as-is; dry run unless --execute)\n  crabby-compat assoc status --config-dir DIR  (read-only; creates nothing)\n  crabby-compat assoc install --config-dir DIR [--exec PATH] [--execute]  (dry run unless --execute; exec defaults to this binary)\n  crabby-compat assoc uninstall --config-dir DIR [--execute]  (dry run unless --execute; removes only Crabby's entry/defaults)\n  crabby-compat looking-glass write-config --client-dir DIR --tmpfiles-dir DIR --user NAME [--shm PATH] [--spice-port N|--no-spice] [--execute]  (write client.ini + tmpfiles conf into explicit dirs; dry run unless --execute, differing files refused)\n  crabby-compat profile list <store.txt>  (read-only; never creates the file)\n  crabby-compat profile resolve <store.txt> <program>  (effective settings + provenance; read-only)\n  crabby-compat profile add-template <store.txt> <template-id> [--id ID] [--name NAME]  (copy a template into the store)\n  crabby-compat profile remove <store.txt> <id>  (remove from store only)\n  crabby-compat looking-glass client --client-dir DIR [--client PATH] [--width N] [--height N] [--shm PATH] [--spice-port N|--no-spice] [--timeout-secs N] [--execute]  (spawn the host client; dry run unless --execute, shm/config/binary preflighted)\n  crabby-compat tpm plan|serve --socket PATH --state-dir DIR [--swtpm PATH] [--timeout-secs N] [--execute]  (guarded swtpm supervisor; serve holds the TPM socket for --timeout-secs, dry run unless --execute, state dir kept)\n  crabby-compat classify <exit-code|none> <stderr text...>"    );
     ExitCode::from(2)
 }
 fn print_outcome(outcome: &crabby_compat::exec::ExecOutcome) {
@@ -945,10 +945,36 @@ fn guest_agent_serve(args: &[String]) -> ExitCode {
     run_guest_serve(std::path::Path::new(path), &options, &policy)
 }
 
+/// Print one parsed serve `--status-file` snapshot. Counts
+/// and state only; the snapshot is last-reported state, not
+/// proof the serve process is still alive. Shared by
+/// `guest-agent status` and `vm guest ... status
+/// --status-file PATH`.
+fn print_serve_status(status: &GuestServeStatus) {
+    println!("state: {}", status.state.token());
+    println!("stopped: {}", status.stopped.token());
+    println!(
+        "sessions: {} started, {} clean, {} failed",
+        status.sessions_started, status.sessions_clean, status.sessions_failed
+    );
+    println!(
+        "messages {}, peak {} window(s), files received {}, sent {}, aborted {}, retained for resume {}",
+        status.messages,
+        status.peak_windows,
+        status.files_received,
+        status.files_sent,
+        status.files_aborted,
+        status.files_retained_for_resume
+    );
+    println!(
+        "window control sent {}, unsent {}",
+        status.window_control_sent, status.window_control_unsent
+    );
+    println!("note: last-reported snapshot; not proof the serve process is alive");
+}
+
 /// `guest-agent status <status-file>`: strictly parse a
-/// serve `--status-file` snapshot and print it. Counts and
-/// state only; the snapshot is last-reported state, not
-/// proof the serve process is still alive.
+/// serve `--status-file` snapshot and print it.
 fn guest_agent_status(args: &[String]) -> ExitCode {
     let [path] = args else {
         return usage();
@@ -958,26 +984,7 @@ fn guest_agent_status(args: &[String]) -> ExitCode {
     }
     match read_serve_status(std::path::Path::new(path)) {
         Ok(status) => {
-            println!("state: {}", status.state.token());
-            println!("stopped: {}", status.stopped.token());
-            println!(
-                "sessions: {} started, {} clean, {} failed",
-                status.sessions_started, status.sessions_clean, status.sessions_failed
-            );
-            println!(
-                "messages {}, peak {} window(s), files received {}, sent {}, aborted {}, retained for resume {}",
-                status.messages,
-                status.peak_windows,
-                status.files_received,
-                status.files_sent,
-                status.files_aborted,
-                status.files_retained_for_resume
-            );
-            println!(
-                "window control sent {}, unsent {}",
-                status.window_control_sent, status.window_control_unsent
-            );
-            println!("note: last-reported snapshot; not proof the serve process is alive");
+            print_serve_status(&status);
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -1867,18 +1874,106 @@ fn vm_control_cli(args: &[String]) -> ExitCode {
     }
 }
 
-/// `vm guest <registry.txt> <name> plan|status|serve
-/// [--execute] [guest-agent serve flags...]` — managed
-/// guest-agent channel for a registered VM, the counterpart
-/// of `vm control` for the QMP socket: resolve the saved
-/// spec's guest-agent socket instead of making the operator
-/// retype it for raw `guest-agent serve`, and derive the
-/// clipboard policy from the spec (raw serve has no spec and
-/// always allows shared clipboard; a spec registered with
+/// Verdict of the no-connect guest-agent socket probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GuestSocketProbe {
+    /// Nothing at the socket path.
+    Absent,
+    /// A real socket is at the path (bound serve or stale
+    /// leftover; the probe does not connect, so it cannot
+    /// tell which).
+    Present,
+    /// Something else is at the path, or it cannot be
+    /// stat'ed; the refusal was already printed to stderr.
+    Refused,
+}
+
+/// Probe `socket` without connecting (a connect would be
+/// accepted as a guest session by a running serve), print
+/// the verdict, and return it. `registry_file`/`name` are
+/// only for the absent remedy line.
+fn probe_guest_socket(
+    socket: &std::path::Path,
+    registry_file: &std::path::Path,
+    name: &str,
+) -> GuestSocketProbe {
+    match std::fs::symlink_metadata(socket) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            println!(
+                "absent: {} (no host serve bound; start `vm guest {} {} \
+                 serve --execute` before or while the VM runs)",
+                socket.display(),
+                registry_file.display(),
+                name
+            );
+            if let Some(parent) = socket.parent() {
+                if !parent.as_os_str().is_empty() && !parent.is_dir() {
+                    println!(
+                        "note: parent directory {} does not exist; binding \
+                         would fail until it is created",
+                        parent.display()
+                    );
+                }
+            }
+            GuestSocketProbe::Absent
+        }
+        Err(e) => {
+            eprintln!("refused: cannot stat {}: {e}", socket.display());
+            GuestSocketProbe::Refused
+        }
+        Ok(md) if md.file_type().is_symlink() => {
+            eprintln!(
+                "refused: {} is a symlink; serve refuses symlinked socket \
+                 paths, remove it or re-register with a real path",
+                socket.display()
+            );
+            GuestSocketProbe::Refused
+        }
+        Ok(md) => {
+            #[cfg(unix)]
+            let is_socket = {
+                use std::os::unix::fs::FileTypeExt;
+                md.file_type().is_socket()
+            };
+            #[cfg(not(unix))]
+            let is_socket = false;
+            if is_socket {
+                println!(
+                    "present: {} is a socket (a host serve is bound, or a \
+                     stale socket was left behind; status does not connect, \
+                     so it cannot tell which)",
+                    socket.display()
+                );
+                GuestSocketProbe::Present
+            } else {
+                eprintln!(
+                    "refused: {} exists but is not a socket; serve would \
+                     refuse to bind over it",
+                    socket.display()
+                );
+                GuestSocketProbe::Refused
+            }
+        }
+    }
+}
+
+/// `vm guest <registry.txt> <name> plan|status
+/// [--status-file PATH]|serve [--execute] [guest-agent
+/// serve flags...]` — managed guest-agent channel for a
+/// registered VM, the counterpart of `vm control` for the
+/// QMP socket: resolve the saved spec's guest-agent socket
+/// instead of making the operator retype it for raw
+/// `guest-agent serve`, and derive the clipboard policy
+/// from the spec (raw serve has no spec and always allows
+/// shared clipboard; a spec registered with
 /// `--no-clipboard` is honoured here). `plan` prints the
 /// resolved channel and start-order notes, `status` probes
 /// the socket path without connecting (connecting would
-/// consume a guest session), `serve` is dry-run unless
+/// consume a guest session) and, with `--status-file PATH`,
+/// also strictly reads that serve snapshot and prints its
+/// last-reported counts/state alongside the socket verdict
+/// (exit 0 only when the socket is present and the snapshot
+/// parses as listening/serving), `serve` is dry-run unless
 /// `--execute`. A spec without `--guest-agent-socket` is
 /// refused: the channel is opt-in surface and planning a
 /// spec without it creates no virtio-serial port for QEMU
@@ -1892,18 +1987,27 @@ fn vm_guest_cli(args: &[String]) -> ExitCode {
         return usage();
     }
     let rest = &args[5..];
-    // Validate the action and serve flags before reading the
-    // registry, so a malformed invocation never opens it
-    // (same rule as vm control).
-    let serve = match action.as_str() {
-        "plan" | "status" => {
+    // Validate the action and serve/status flags before
+    // reading the registry, so a malformed invocation never
+    // opens it (same rule as vm control).
+    let (serve, status_file) = match action.as_str() {
+        "plan" => {
             if !rest.is_empty() {
                 return usage();
             }
-            None
+            (None, None)
         }
+        "status" => match rest {
+            [] => (None, None),
+            [flag, path]
+                if flag == "--status-file" && !path.is_empty() && !path.starts_with("--") =>
+            {
+                (None, Some(path.as_str()))
+            }
+            _ => return usage(),
+        },
         "serve" => match parse_guest_serve_flags(rest, true) {
-            Some(parsed) => Some(parsed),
+            Some(parsed) => (Some(parsed), None),
             None => return usage(),
         },
         _ => return usage(),
@@ -1962,6 +2066,13 @@ fn vm_guest_cli(args: &[String]) -> ExitCode {
                 socket.display()
             );
             println!(
+                "managed status: crabby-compat vm guest {} {} status [--status-file PATH] \
+                 (socket probe, plus last-reported serve counts/state from the status \
+                 file when given)",
+                file.display(),
+                name
+            );
+            println!(
                 "note: QEMU dials this socket as client (chardev server=off), so the \
                  host serve must bind before or while the VM runs; the guest agent \
                  reconnects across reboots, so serve with --max-sessions N to \
@@ -1972,62 +2083,46 @@ fn vm_guest_cli(args: &[String]) -> ExitCode {
         "status" => {
             // Probe without connecting: a connect would be
             // accepted as a guest session by a running serve.
-            match std::fs::symlink_metadata(socket) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    println!(
-                        "absent: {} (no host serve bound; start `vm guest {} {} \
-                         serve --execute` before or while the VM runs)",
-                        socket.display(),
-                        file.display(),
-                        name
-                    );
-                    if let Some(parent) = socket.parent() {
-                        if !parent.as_os_str().is_empty() && !parent.is_dir() {
-                            println!(
-                                "note: parent directory {} does not exist; binding \
-                                 would fail until it is created",
-                                parent.display()
-                            );
-                        }
-                    }
+            let probe = probe_guest_socket(socket, &file, name);
+            let Some(status_path) = status_file else {
+                return if probe == GuestSocketProbe::Present {
+                    ExitCode::SUCCESS
+                } else {
                     ExitCode::from(1)
-                }
-                Err(e) => {
-                    eprintln!("refused: cannot stat {}: {e}", socket.display());
-                    ExitCode::from(1)
-                }
-                Ok(md) if md.file_type().is_symlink() => {
-                    eprintln!(
-                        "refused: {} is a symlink; serve refuses symlinked socket \
-                         paths, remove it or re-register with a real path",
-                        socket.display()
-                    );
-                    ExitCode::from(1)
-                }
-                Ok(md) => {
-                    #[cfg(unix)]
-                    let is_socket = {
-                        use std::os::unix::fs::FileTypeExt;
-                        md.file_type().is_socket()
-                    };
-                    #[cfg(not(unix))]
-                    let is_socket = false;
-                    if is_socket {
+                };
+            };
+            // With a status file the socket verdict above is
+            // not the whole answer: also strictly read the
+            // last-reported serve snapshot, and only call the
+            // channel up when both agree it is live.
+            match read_serve_status(std::path::Path::new(status_path)) {
+                Ok(status) => {
+                    print_serve_status(&status);
+                    let live = matches!(status.state, ServeState::Listening | ServeState::Serving);
+                    if live && probe == GuestSocketProbe::Absent {
                         println!(
-                            "present: {} is a socket (a host serve is bound, or a \
-                             stale socket was left behind; status does not connect, \
-                             so it cannot tell which)",
-                            socket.display()
+                            "note: inconsistent: status file reports {} but the \
+                             guest-agent socket is absent; the serve may have died \
+                             without publishing its end, or the snapshot is stale",
+                            status.state.token()
                         );
+                    } else if !live && probe == GuestSocketProbe::Present {
+                        println!(
+                            "note: status file reports {} but the guest-agent \
+                             socket is present; the socket may be stale left \
+                             behind by a finished serve",
+                            status.state.token()
+                        );
+                    }
+                    if live && probe == GuestSocketProbe::Present {
                         ExitCode::SUCCESS
                     } else {
-                        eprintln!(
-                            "refused: {} exists but is not a socket; serve would \
-                             refuse to bind over it",
-                            socket.display()
-                        );
                         ExitCode::from(1)
                     }
+                }
+                Err(e) => {
+                    eprintln!("refused: {e}");
+                    ExitCode::from(1)
                 }
             }
         }

@@ -60,6 +60,10 @@
 //! (structuredClone/BroadcastChannel share it); dispatch
 //! itself stays synchronous until the interpreter value
 //! model is `Send`.
+//! [`web_anim`] adds the Leap-22 Web Animations API model
+//! (effect timing, keyframe normalization, composite
+//! sampling, the Animation state machine) that the JS
+//! `element.animate` facades and the Leap-21 clock share.
 //! [`restore`] adds multi-window session snapshots, crash
 //! detection and selective restore planning above the
 //! single-window session model. [`memory_saver`] adds the
@@ -125,6 +129,7 @@ pub mod storage;
 pub mod strip;
 pub mod tools;
 pub mod url;
+pub mod web_anim;
 pub mod webapi;
 pub mod webfonts;
 
@@ -201,7 +206,7 @@ pub use import_export::{
     MAX_JSON_DEPTH, MAX_JSON_NODES,
 };
 pub use js::{
-    dispatch_page_event, dispatch_page_event_detailed, run_document_scripts,
+    dispatch_page_event, dispatch_page_event_detailed, drain_page_animations, run_document_scripts,
     run_document_scripts_with_runtime, sw_drop_all_worker_realms, DispatchOutcome,
     EventDetailValue, PageRuntime, ScriptReport,
 };
@@ -296,6 +301,11 @@ pub use tools::{
 pub use url::{
     is_local_host, parse_absolute, parse_address, preprocess_url_input, Address, InternalPage,
     ParsedUrl, SearchEngine,
+};
+pub use web_anim::{
+    add_values, computed_timing, normalize_keyframes, Composite, ComputedTiming, EffectTiming,
+    IterationComposite, KeyframeEffectModel, PlayState, RawKeyframe, ReplaceState, SharedEffect,
+    WebAnimEvent, WebAnimation, MAX_ANIM_ID_CHARS, MAX_WEB_ANIMATIONS,
 };
 pub use webapi::{
     atob, base64_decode_forgiving, base64_encode, btoa, clamp_u8, complete_prefix_len,

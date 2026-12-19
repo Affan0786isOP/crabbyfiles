@@ -482,6 +482,146 @@ impl EnvSettings {
     }
 }
 
+// ---------------------------------------------------------------------
+// Host executor round 2: Environment variables -> host
+// ---------------------------------------------------------------------
+// User scope only. Linux: `systemctl --user set-environment`
+// (session manager environment; new user services inherit it).
+// Windows: HKCU\Environment values (new processes inherit them;
+// already-running Explorer needs a settings-change broadcast this
+// layer cannot send, and the outcome says session scope only).
+// macOS: `launchctl setenv` (GUI session only, not persisted).
+// System scope is admin on every OS and is refused. Names/values
+// are validated before entering any argv; a value is data in one
+// argv element, never a shell string.
+
+use crate::settings_backends::{CommandRunner, HostApply, HostOutcome};
+use crate::settings_personalization::OsKind;
+
+pub fn valid_env_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+pub fn apply_env_host_with(runner: &dyn CommandRunner, os: OsKind, s: &EnvSettings) -> HostOutcome {
+    let mut a = HostApply::new();
+    if os == OsKind::Other {
+        a.leg_refused(
+            "environment variables",
+            "no host environment backend known for this OS",
+        );
+        return a.finish("Environment");
+    }
+    for var in &s.set.user {
+        if !valid_env_name(&var.name) {
+            a.leg_refused(
+                &format!("variable {}", var.name),
+                "not a valid environment variable name",
+            );
+            continue;
+        }
+        if var.value.chars().any(|c| c.is_control()) || var.value.len() > 8192 {
+            a.leg_refused(
+                &format!("variable {}", var.name),
+                "value has control characters or is too long",
+            );
+            continue;
+        }
+        match os {
+            OsKind::Linux => {
+                let assignment = format!("{}={}", var.name, var.value);
+                a.command(
+                    runner,
+                    &format!("variable {} (user session)", var.name),
+                    &["systemctl", "--user", "set-environment", &assignment],
+                );
+            }
+            OsKind::Windows => {
+                a.reg_string(
+                    runner,
+                    &format!("variable {} (HKCU Environment)", var.name),
+                    r"HKCU\Environment",
+                    &var.name,
+                    &var.value,
+                );
+            }
+            OsKind::MacOs => {
+                a.command(
+                    runner,
+                    &format!("variable {} (GUI session)", var.name),
+                    &["launchctl", "setenv", &var.name, &var.value],
+                );
+            }
+            OsKind::Other => unreachable!(),
+        }
+    }
+    if s.set.user.is_empty() {
+        a.leg_refused("user variables", "no user variables to apply");
+    }
+    if !s.set.system.is_empty() {
+        a.leg_refused(
+            "system variables",
+            "system-scope environment is administrator-owned on every OS; refused, not elevated",
+        );
+    }
+    a.leg_refused("already-running processes",
+        "host environment writes affect new processes/session services only; running apps keep their environment");
+    a.finish("Environment")
+}
+
+#[cfg(test)]
+mod host_round2_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, HostStatus, MockRunner};
+
+    fn settings() -> EnvSettings {
+        let mut s = EnvSettings::default();
+        s.set.user.push(EnvVar {
+            name: "CRABBY_DEMO".into(),
+            value: "a b;c".into(),
+        });
+        s.set.user.push(EnvVar {
+            name: "BAD-NAME".into(),
+            value: "x".into(),
+        });
+        s.set.system.push(EnvVar {
+            name: "SYSTEM_ONLY".into(),
+            value: "x".into(),
+        });
+        s
+    }
+
+    #[test]
+    fn env_user_scope_all_oses_system_refused() {
+        let s = settings();
+        let mock = MockRunner::new().on(
+            &[
+                "systemctl",
+                "--user",
+                "set-environment",
+                "CRABBY_DEMO=a b;c",
+            ],
+            CommandOutput::ok(""),
+        );
+        let out = apply_env_host_with(&mock, OsKind::Linux, &s);
+        assert_eq!(out.applied_legs, 1, "{}", out.message);
+        assert!(out.message.contains("system variables"), "{}", out.message);
+        assert!(out.message.contains("BAD-NAME"), "{}", out.message);
+        let out = apply_env_host_with(&MockRunner::new(), OsKind::Windows, &s);
+        assert!(out.attempted.iter().all(|a| a[0] == "reg"));
+        let out = apply_env_host_with(&MockRunner::new(), OsKind::MacOs, &s);
+        assert!(out.attempted.iter().all(|a| a[0] == "launchctl"));
+        let out = apply_env_host_with(&MockRunner::new(), OsKind::Other, &s);
+        assert_eq!(out.status, HostStatus::Refused);
+        assert!(valid_env_name("_A1") && !valid_env_name("1A") && !valid_env_name("A-B"));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

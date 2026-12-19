@@ -37,8 +37,8 @@
 //! The paint-loop clock that drives this sampler into
 //! layout/paint per frame (with `animationstart`/
 //! `transitionend` events) landed in Leap-21 as
-//! `crate::anim_clock`. Honest limits: no Web Animations
-//! API yet.
+//! `crate::anim_clock`, and script animations joined it in
+//! Leap-22 (`crate::web_anim`). Honest limits:
 //! `@keyframes` inside conditional group rules (`@media` etc.)
 //! are collected unconditionally (labeled subset), and
 //! keyframe declarations keep raw values -- interpolation
@@ -1157,9 +1157,20 @@ impl AnimValue {
     /// runtime feeds base computed values through this for
     /// keyframe endpoint synthesis).
     pub fn to_css(&self) -> String {
+        fn num(n: f64) -> String {
+            // Stable short form: 60.00064989999999 -> "60",
+            // 0.30000000000000004 -> "0.3".
+            let text = format!("{n:.4}");
+            let text = text.trim_end_matches('0').trim_end_matches('.');
+            if text.is_empty() || text == "-0" {
+                "0".into()
+            } else {
+                text.to_string()
+            }
+        }
         match self {
-            AnimValue::Number(n) => format!("{n}"),
-            AnimValue::Dimension(n, unit) => format!("{n}{unit}"),
+            AnimValue::Number(n) => num(*n),
+            AnimValue::Dimension(n, unit) => format!("{}{unit}", num(*n)),
             AnimValue::Color(c) => {
                 format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, c.a as f64 / 255.0)
             }
