@@ -1468,6 +1468,13 @@ pub const CHROME_KEYS: &[&str] = &[
     "verify_extension",
     "layout_diff",
     "guest_proof",
+    "probe_session",
+    "probe_cups",
+    "build_index",
+    "probe_ime",
+    "probe_compositor",
+    "kiosk_proof",
+    "sandbox_proof",
     "add_tile",
     "remove_tile",
     "reset",
@@ -1601,6 +1608,13 @@ const EN: &[(&str, &str)] = &[
     ("scope", "Scope"),
     ("order", "Order"),
     ("refresh", "Refresh"),
+    ("probe_session", "Probe session"),
+    ("probe_cups", "Probe CUPS"),
+    ("build_index", "Build index"),
+    ("probe_ime", "Probe IME"),
+    ("probe_compositor", "Probe display"),
+    ("kiosk_proof", "Kiosk proof"),
+    ("sandbox_proof", "Sandbox proof"),
 ];
 
 const FR: &[(&str, &str)] = &[
@@ -1748,6 +1762,13 @@ const FR: &[(&str, &str)] = &[
     ("scope", "Portée"),
     ("order", "Ordre"),
     ("refresh", "Actualiser"),
+    ("probe_session", "Sonder session"),
+    ("probe_cups", "Sonder CUPS"),
+    ("build_index", "Indexer"),
+    ("probe_ime", "Sonder IME"),
+    ("probe_compositor", "Sonder écran"),
+    ("kiosk_proof", "Preuve kiosque"),
+    ("sandbox_proof", "Preuve bac à sable"),
 ];
 
 const ES: &[(&str, &str)] = &[
@@ -1892,6 +1913,13 @@ const ES: &[(&str, &str)] = &[
     ("scope", "Alcance"),
     ("order", "Orden"),
     ("refresh", "Actualizar"),
+    ("probe_session", "Sondear sesión"),
+    ("probe_cups", "Sondear CUPS"),
+    ("build_index", "Indexar"),
+    ("probe_ime", "Sondear IME"),
+    ("probe_compositor", "Sondear pantalla"),
+    ("kiosk_proof", "Prueba kiosco"),
+    ("sandbox_proof", "Prueba sandbox"),
 ];
 
 const DE: &[(&str, &str)] = &[
@@ -2037,6 +2065,13 @@ const DE: &[(&str, &str)] = &[
     ("scope", "Bereich"),
     ("order", "Reihenfolge"),
     ("refresh", "Aktualisieren"),
+    ("probe_session", "Sitzung prüfen"),
+    ("probe_cups", "CUPS prüfen"),
+    ("build_index", "Index bauen"),
+    ("probe_ime", "IME prüfen"),
+    ("probe_compositor", "Anzeige prüfen"),
+    ("kiosk_proof", "Kiosk-Nachweis"),
+    ("sandbox_proof", "Sandbox-Nachweis"),
 ];
 
 const AR: &[(&str, &str)] = &[
@@ -2156,6 +2191,13 @@ const AR: &[(&str, &str)] = &[
     ("scope", "النطاق"),
     ("order", "الترتيب"),
     ("refresh", "تحديث"),
+    ("probe_session", "فحص الجلسة"),
+    ("probe_cups", "فحص CUPS"),
+    ("build_index", "بناء الفهرس"),
+    ("probe_ime", "فحص الإدخال"),
+    ("probe_compositor", "فحص الشاشة"),
+    ("kiosk_proof", "إثبات الكشك"),
+    ("sandbox_proof", "إثبات العزل"),
 ];
 
 // ---------- shell accessibility tree ----------

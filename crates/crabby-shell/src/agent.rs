@@ -1256,6 +1256,16 @@ impl AgentApi {
         v.last_mut().unwrap().name = "hostexec_state";
         v.push(control("Assess a host-executor leg plan (repair-plan|probe-plan|layout-plan|perf-plan|extension-plan|guest-plan; confirmation-gated, host-confirmation-only; plan/assess only — cannot execute probes, repairs, resets, layout applies, guest wipes or grant capabilities)"));
         v.last_mut().unwrap().name = "hostexec_assess";
+        // Shell-next29 legs: same assess-only seam. State is
+        // a sensitive counts/journal-tail read; assess returns
+        // plan rows and refuses every execute-shaped op
+        // (session/power, print/cancel, indexer build/query,
+        // IME compose, compositor control, kiosk enable,
+        // sandbox/extension run).
+        v.push(read("Host legs executor state: journal tails for session/CUPS/indexer/IME/compositor/kiosk/sandbox legs (sensitive read; counts and module names only, contents, paths, names and serials never returned)"));
+        v.last_mut().unwrap().name = "hostlegs2_state";
+        v.push(control("Assess a shell-next29 host-leg plan (session-plan|cups-plan|indexer-plan|ime-plan|compositor-plan|kiosk-plan|sandbox-plan; confirmation-gated, host-confirmation-only; plan/assess only — cannot run probes, power actions, printing, indexing, composition, compositor control, kiosk lockdown or third-party code)"));
+        v.last_mut().unwrap().name = "hostlegs2_assess";
         v
     }
 
@@ -4770,6 +4780,46 @@ impl AgentApi {
         Ok(rows)
     }
 
+    pub fn hostlegs2_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("Host legs executor state")?;
+        let dir = crate::settings_applet_backends::default_roots().state_dir;
+        let mut rows = vec![
+            "hostlegs2:7 leg(s) execute host-side (session/power probes, CUPS probes, scoped indexer, IME/accessibility, compositor probes, kiosk model, extension sandbox proof); agent seam is assess-only, counts only".to_string(),
+        ];
+        for leg in [
+            "session",
+            "cups",
+            "indexer",
+            "ime",
+            "compositor",
+            "kiosk",
+            "sandbox",
+        ] {
+            match crate::host_exec::journal_tail(&dir, leg) {
+                Some(entry) => rows.push(format!("executor:{leg}:last run executed: {entry}")),
+                None => rows.push(format!("executor:{leg}:no run recorded yet")),
+            }
+        }
+        rows.extend(crate::host_exec::index_counts(&dir));
+        rows.push("privacy:counts and module names only; contents, paths, printer/session names and serials never cross the agent seam".into());
+        Ok(rows)
+    }
+    pub fn hostlegs2_assess(
+        &mut self,
+        op: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("hostlegs2_assess", confirmed, now)?;
+        let rows = crate::host_exec::agent_assess2(op).ok_or_else(|| {
+            format!(
+                "hostlegs2 assess refused: {op:?} is not an assess op (session-plan|cups-plan|indexer-plan|ime-plan|compositor-plan|kiosk-plan|sandbox-plan); execution verbs do not exist for agents"
+            )
+        })??;
+        self.log(now, "hostlegs2_assess", format!("assessed {op} plan only"), true, "execution is host-confirmed CLI/panel only; no probe, power action, print, index build, composition, compositor control, kiosk lockdown or third-party code ran");
+        Ok(rows)
+    }
+
     /// Shared panel op parsing for GUI/CLI/agent (one
     /// grammar). No capture, paste, insert, share-send,
     /// credential, PIN or unlock op exists.
@@ -7430,6 +7480,8 @@ mod tests {
             "guestsession_apply",
             "hostexec_state",
             "hostexec_assess",
+            "hostlegs2_state",
+            "hostlegs2_assess",
         ] {
             assert!(names.contains(&verb), "missing action {verb}");
         }

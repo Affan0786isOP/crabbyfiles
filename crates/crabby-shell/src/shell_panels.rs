@@ -184,7 +184,7 @@ impl PanelKind {
                 "greeter/session host leg owed (lock prefs stored; nobody was signed in, unlocked or powered off, no credential was handled)"
             }
             PanelKind::PrintQueue => {
-                "CUPS host leg owed (queue model stored; nothing was printed, paused, resumed, cancelled or reordered on a real printer)"
+                "real CUPS proof owed (read-only lpstat/socket/PPD probes execute in host_exec with counts only; nothing was printed, paused, resumed, cancelled or reordered)"
             }
             PanelKind::Flyout => {
                 "compositor flyout host leg owed (flyout model stored; no battery, radio, VPN or audio device changed live)"
@@ -205,34 +205,34 @@ impl PanelKind {
                 "notification daemon host leg owed (grouping model stored; no notification was shown, grouped or acted on live, contents never stored)"
             }
             PanelKind::SearchProviders => {
-                "search/indexer host leg owed (provider model stored; no query was run, logged or sent to a web provider)"
+                "real-host indexer proof owed (scoped indexer build/query executes in host_exec with caps, skip rules and measured timing; queries are never logged or sent to a web provider)"
             }
             PanelKind::SessionPower => {
-                "display-manager/session host leg owed (session and power model stored; nobody was signed out, switched, locked, slept, restarted or shut down, no credential was handled)"
+                "display-manager/session enforcement owed (read-only loginctl/session/power-capability probes execute in host_exec; action plans never execute, nobody was signed out, switched, locked, slept, restarted or shut down)"
             }
             PanelKind::WindowRules => {
-                "compositor window host leg owed (window-rule model stored; no window was moved, restyled, focused or launched live)"
+                "compositor control proof owed (read-only display/DRM probes and the window/desktop sync plan execute in host_exec; no window was moved, restyled, focused or launched live)"
             }
             PanelKind::InputMethod => {
-                "input-method host leg owed (input-method model stored; nothing was typed, composed or logged)"
+                "real IME proof owed (environment/AT-SPI probes and the candidate-window model execute in host_exec; nothing was typed, composed or logged, typed content never stored)"
             }
             PanelKind::LayoutBackup => {
                 "compositor layout proof owed (layout export/diff/apply/rollback execute in host_exec on scoped state files with backup-first and diff-bound confirm tokens; contents counts-only for agents)"
             }
             PanelKind::Kiosk => {
-                "compositor/session kiosk host leg owed (assigned-access model stored; kiosk was not enabled, disabled or enforced live)"
+                "compositor/session kiosk enforcement owed (launch-plan decisions and exit-gesture model execute in scoped state in host_exec; kiosk was not enabled, disabled or enforced live)"
             }
             PanelKind::Diagnostics => {
                 "shell diagnostics host leg owed (health model stored; no live probe, repair, export or telemetry ran, counters are estimates)"
             }
             PanelKind::A11yShortcuts => {
-                "input/accessibility host leg owed (shortcut model stored; no shortcut, contrast, magnifier or narrator changed live)"
+                "input/accessibility host proof owed (AT-SPI socket probe and shortcut conflict re-check execute in host_exec; no shortcut, contrast, magnifier or narrator changed live)"
             }
             PanelKind::Extensions => {
-                "extension runtime/sandbox enforcement owed (offline checksum verification and grant-ledger recording execute in host_exec; no third-party code is installed, enabled or executed, grants are recorded decisions, not enforcement)"
+                "extension runtime enforcement owed (offline checksum verification, grant-ledger recording and the sandbox capability proof harness execute in host_exec; no third-party code is installed, enabled or executed)"
             }
             PanelKind::HostLegs => {
-                "compositor/session/CUPS/indexer/IME/kiosk/accessibility legs owed (allowlisted read-only probes execute in host_exec with fixed argv/timeout/redaction; absent services report unavailable, no D-Bus call is made)"
+                "real-host proof owed for every leg (session/CUPS/indexer/IME/compositor/kiosk/accessibility/sandbox executors run in host_exec: fixed-argv read-only probes, scoped indexer/model execution; absent services report unavailable, no D-Bus call is made)"
             }
             PanelKind::StateRepair => {
                 "real-host repair proof owed (scan/quarantine-rename-aside/migrate/reset execute in host_exec inside a scoped state dir with backup-first and confirm tokens; nothing is ever deleted)"
@@ -4055,6 +4055,14 @@ impl PanelSurface {
             PanelKind::LayoutBackup => Some("layout"),
             PanelKind::PerfBudget => Some("perf"),
             PanelKind::GuestSession => Some("guest"),
+            // Shell-next29 executor legs.
+            PanelKind::SessionPower => Some("session"),
+            PanelKind::PrintQueue => Some("cups"),
+            PanelKind::SearchProviders => Some("indexer"),
+            PanelKind::InputMethod => Some("ime"),
+            PanelKind::A11yShortcuts => Some("ime"),
+            PanelKind::WindowRules => Some("compositor"),
+            PanelKind::Kiosk => Some("kiosk"),
             _ => None,
         };
         if let Some(leg) = exec_leg {

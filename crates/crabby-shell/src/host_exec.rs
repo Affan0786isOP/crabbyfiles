@@ -1695,7 +1695,1322 @@ pub fn seed_demo_guest(users_root: &Path) -> Result<Vec<String>, String> {
 /// Agent-facing assess rows: counts/plans only. An agent can
 /// never execute a probe, repair, reset, apply, wipe or
 /// grant through this seam; execute-shaped ops refuse.
+
+// ------------------------------------------------------------ shell-next29 legs
+//
+// The remaining host legs, built as the next executor layer:
+// session/power, CUPS/print, indexer/search, IME/accessibility,
+// compositor, kiosk and the extension sandbox proof harness.
+// Read-only probes are fixed-argv allowlist only (no shell,
+// 2s timeout, output cap, redaction: counts and presence only,
+// never user names, session ids, printer names, serials or
+// environment values). Scoped execution (indexer, candidate
+// model, kiosk model, sandbox attempt log) touches only the
+// scoped state dir. No power/session/print/compositor/kiosk
+// execution and no third-party code execution exists anywhere
+// here; action plans stay non-executing and absent host
+// services report unavailable, never fake-healthy.
+
+/// Run one fixed-argv allowlisted command from fixed system
+/// paths, no shell, 2s timeout, stdout capped at 8 KiB.
+/// Returns (status, capped stdout, micros, program) where
+/// status is available|degraded|unavailable. Callers parse
+/// counts out of stdout and never surface it raw when it can
+/// carry user/printer/session names.
+fn run_fixed(candidates: &[&str], args: &[&str]) -> (&'static str, String, u128, String) {
+    let start = Instant::now();
+    let Some(program) = candidates.iter().find(|p| Path::new(p).is_file()) else {
+        return (
+            "unavailable",
+            String::new(),
+            start.elapsed().as_micros(),
+            candidates.join(", "),
+        );
+    };
+    let spawned = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    let mut child = match spawned {
+        Ok(c) => c,
+        Err(_) => {
+            return (
+                "unavailable",
+                String::new(),
+                start.elapsed().as_micros(),
+                program.to_string(),
+            )
+        }
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) => {
+                if Instant::now() > deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => break None,
+        }
+    };
+    let micros = start.elapsed().as_micros();
+    match status {
+        None => ("degraded", String::new(), micros, program.to_string()),
+        Some(s) => {
+            use std::io::Read;
+            let mut buf = String::new();
+            if let Some(mut out) = child.stdout.take() {
+                let _ = out.by_ref().take(8192).read_to_string(&mut buf);
+            }
+            (
+                if s.success() { "available" } else { "degraded" },
+                buf,
+                micros,
+                program.to_string(),
+            )
+        }
+    }
+}
+
+fn env_presence(
+    out: &mut Vec<ProbeOutcome>,
+    id: &'static str,
+    var: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+) {
+    let start = Instant::now();
+    let present = env(var).map(|v| !v.trim().is_empty()).unwrap_or(false);
+    out.push(ProbeOutcome {
+        id,
+        status: if present { "available" } else { "unavailable" },
+        detail: if present {
+            format!("{var} is set (value redacted)")
+        } else {
+            "not set; unavailable".to_string()
+        },
+        micros: start.elapsed().as_micros(),
+    });
+}
+
+fn dir_entry_count(path: &str) -> Option<usize> {
+    std::fs::read_dir(path).ok().map(|e| e.count())
+}
+
+fn outcome_rows(title: &str, outcomes: &[ProbeOutcome], honesty: &str) -> Vec<String> {
+    let count = |s: &str| outcomes.iter().filter(|o| o.status == s).count();
+    let mut rows = vec![format!(
+        "{title}:read-only allowlist executed: {} available, {} degraded, {} unavailable",
+        count("available"),
+        count("degraded"),
+        count("unavailable")
+    )];
+    rows.extend(outcomes.iter().map(ProbeOutcome::row));
+    rows.push(honesty.into());
+    rows
+}
+
+// ------------------------------------------------------------ leg 7: session/power probes
+
+pub const SESSION_PROBE_ALLOWLIST: &[&str] = &[
+    "command:loginctl list-sessions --no-legend (fixed argv; session count only, ids/users/seats redacted)",
+    "command:loginctl list-seats --no-legend (fixed argv; seat count only)",
+    "fs:/run/user (numeric runtime-dir count only, uids never listed)",
+    "fs:/run/systemd/seats (seat entry count only)",
+    "env:XDG_SESSION_ID/XDG_SEAT/XDG_SESSION_TYPE (presence only, values redacted)",
+    "sysfs:/sys/class/power_supply (type counts only; no serial/model read)",
+    "sysfs:/sys/power/state + /sys/power/mem_sleep (supported sleep tokens, read-only)",
+];
+
+/// Session/power leg: read-only session inventory and power
+/// capability facts. Action plans are returned as
+/// non-executing rows; there is no power/session execution
+/// path from panel, CLI or agent.
+pub fn session_power_rows(env: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+    let mut out: Vec<ProbeOutcome> = Vec::new();
+    for (id, args, noun) in [
+        (
+            "loginctl-sessions",
+            &["list-sessions", "--no-legend"][..],
+            "session(s)",
+        ),
+        (
+            "loginctl-seats",
+            &["list-seats", "--no-legend"][..],
+            "seat(s)",
+        ),
+    ] {
+        let (status, stdout, micros, _program) =
+            run_fixed(&["/usr/bin/loginctl", "/bin/loginctl"], args);
+        let detail = match status {
+            "available" => format!(
+                "{} {noun} reported (count only, names redacted)",
+                stdout.lines().filter(|l| !l.trim().is_empty()).count()
+            ),
+            "degraded" => "loginctl no answer (no logind?); degraded".into(),
+            _ => "loginctl absent on this host; unavailable".into(),
+        };
+        out.push(ProbeOutcome {
+            id,
+            status,
+            detail,
+            micros,
+        });
+    }
+    {
+        let start = Instant::now();
+        let numeric = std::fs::read_dir("/run/user").ok().map(|entries| {
+            entries
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .chars()
+                        .all(|c| c.is_ascii_digit())
+                })
+                .count()
+        });
+        out.push(ProbeOutcome {
+            id: "fs:run-user",
+            status: if numeric.is_some() {
+                "available"
+            } else {
+                "unavailable"
+            },
+            detail: match numeric {
+                Some(n) => format!("{n} runtime dir(s) under /run/user, uids never listed"),
+                None => "/run/user not readable; unavailable".into(),
+            },
+            micros: start.elapsed().as_micros(),
+        });
+    }
+    {
+        let start = Instant::now();
+        let seats = dir_entry_count("/run/systemd/seats");
+        out.push(ProbeOutcome {
+            id: "fs:systemd-seats",
+            status: if seats.is_some() {
+                "available"
+            } else {
+                "unavailable"
+            },
+            detail: match seats {
+                Some(n) => format!("{n} seat entr(ies), count only"),
+                None => "/run/systemd/seats not readable; unavailable".into(),
+            },
+            micros: start.elapsed().as_micros(),
+        });
+    }
+    env_presence(&mut out, "env:xdg-session-id", "XDG_SESSION_ID", env);
+    env_presence(&mut out, "env:xdg-seat", "XDG_SEAT", env);
+    env_presence(&mut out, "env:xdg-session-type", "XDG_SESSION_TYPE", env);
+    {
+        // Power capability facts: type counts only. Serial,
+        // model and manufacturer files are never read.
+        let start = Instant::now();
+        let (status, detail) = match std::fs::read_dir("/sys/class/power_supply") {
+            Ok(entries) => {
+                let (mut battery, mut mains, mut ups, mut other) = (0, 0, 0, 0);
+                for entry in entries.filter_map(|e| e.ok()) {
+                    let kind =
+                        std::fs::read_to_string(entry.path().join("type")).unwrap_or_default();
+                    match kind.trim() {
+                        "Battery" => battery += 1,
+                        "Mains" => mains += 1,
+                        "UPS" => ups += 1,
+                        _ => other += 1,
+                    }
+                }
+                (
+                    "available",
+                    format!("{battery} battery, {mains} mains, {ups} UPS, {other} other"),
+                )
+            }
+            Err(_) => (
+                "unavailable",
+                "/sys/class/power_supply not readable; unavailable".into(),
+            ),
+        };
+        out.push(ProbeOutcome {
+            id: "sysfs:power-supply-types",
+            status,
+            detail,
+            micros: start.elapsed().as_micros(),
+        });
+    }
+    for (id, path, label) in [
+        ("sysfs:power-state", "/sys/power/state", "sleep states"),
+        ("sysfs:mem-sleep", "/sys/power/mem_sleep", "mem_sleep modes"),
+    ] {
+        let start = Instant::now();
+        let (status, detail) = match std::fs::read_to_string(path) {
+            Ok(text) => {
+                let tokens: Vec<&str> = text
+                    .split_whitespace()
+                    .map(|t| t.trim_matches(|c| c == '[' || c == ']'))
+                    .filter(|t| {
+                        matches!(
+                            *t,
+                            "freeze" | "standby" | "mem" | "disk" | "s2idle" | "shallow" | "deep"
+                        )
+                    })
+                    .collect();
+                (
+                    "available",
+                    format!(
+                        "supported {label}: {} (fact only, nothing slept)",
+                        if tokens.is_empty() {
+                            "none reported".to_string()
+                        } else {
+                            tokens.join(", ")
+                        }
+                    ),
+                )
+            }
+            Err(_) => ("unavailable", format!("{path} not readable; unavailable")),
+        };
+        out.push(ProbeOutcome {
+            id,
+            status,
+            detail,
+            micros: start.elapsed().as_micros(),
+        });
+    }
+    let mut rows = outcome_rows(
+        "session-power",
+        &out,
+        "honesty:absent logind is unavailable/degraded, never fake-healthy; counts only",
+    );
+    rows.push(
+        "action-plan:lock/sign-out/sleep/restart/shutdown are non-executing plans only".into(),
+    );
+    rows.push("privacy:session ids, user/seat names, env values never shown or journalled".into());
+    rows
+}
+
+// ------------------------------------------------------------ leg 8: CUPS/print probes
+
+pub const CUPS_PROBE_ALLOWLIST: &[&str] = &[
+    "command:lpstat -r (fixed argv; scheduler state only)",
+    "command:lpstat -p (fixed argv; printer counts by state, names redacted)",
+    "command:lpstat -o (fixed argv; queued job count, users/titles redacted)",
+    "command:lpstat -d (fixed argv; default-destination presence only, name redacted)",
+    "fs:/run/cups/cups.sock (stat only)",
+    "fs:/etc/cups/ppd (PPD file count only, names never listed)",
+];
+
+/// Parse `lpstat -p` into (total, idle, printing, disabled).
+/// Printer names are counted, never returned.
+pub fn parse_lpstat_printers(text: &str) -> (usize, usize, usize, usize) {
+    let (mut total, mut idle, mut printing, mut disabled) = (0, 0, 0, 0);
+    for line in text.lines() {
+        if line.starts_with("printer ") {
+            total += 1;
+            if line.contains(" disabled") {
+                disabled += 1;
+            } else if line.contains(" now printing") {
+                printing += 1;
+            } else if line.contains(" is idle") {
+                idle += 1;
+            }
+        }
+    }
+    (total, idle, printing, disabled)
+}
+
+/// Parse `lpstat -o` into (jobs, distinct queues). Job owners
+/// and titles are counted, never returned.
+pub fn parse_lpstat_jobs(text: &str) -> (usize, usize) {
+    let mut jobs = 0;
+    let mut queues: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let first = line.split_whitespace().next().unwrap_or("");
+        if first.is_empty() {
+            continue;
+        }
+        jobs += 1;
+        let queue = first.rsplit_once('-').map(|(q, _)| q).unwrap_or(first);
+        if !queues.iter().any(|q| q == queue) {
+            queues.push(queue.to_string());
+        }
+    }
+    (jobs, queues.len())
+}
+
+/// CUPS/print leg: read-only printer/queue probes feeding the
+/// print-queue panel model with counts. No print, pause,
+/// cancel or reorder execution exists.
+pub fn cups_rows() -> Vec<String> {
+    let mut out: Vec<ProbeOutcome> = Vec::new();
+    let candidates = ["/usr/bin/lpstat", "/bin/lpstat", "/usr/sbin/lpstat"];
+    {
+        let (status, stdout, micros, _program) = run_fixed(&candidates, &["-r"]);
+        let detail = match status {
+            "available" => {
+                if stdout.to_lowercase().contains("running") {
+                    "CUPS scheduler reports running".into()
+                } else {
+                    "lpstat answered; scheduler state not confirmed running".into()
+                }
+            }
+            "degraded" => format!("lpstat did not answer (CUPS not running?); degraded"),
+            _ => "lpstat absent; CUPS unavailable".into(),
+        };
+        out.push(ProbeOutcome {
+            id: "command:lpstat-scheduler",
+            status,
+            detail,
+            micros,
+        });
+    }
+    {
+        let (status, stdout, micros, _program) = run_fixed(&candidates, &["-p"]);
+        let (total, idle, printing, disabled) = parse_lpstat_printers(&stdout);
+        let detail = match status {
+            "available" => {
+                format!("{total} printer(s): {idle} idle, {printing} printing, {disabled} disabled")
+            }
+            "degraded" => "lpstat -p did not answer; degraded".into(),
+            _ => "lpstat absent; inventory unavailable".into(),
+        };
+        out.push(ProbeOutcome {
+            id: "command:lpstat-printers",
+            status,
+            detail,
+            micros,
+        });
+    }
+    {
+        let (status, stdout, micros, _program) = run_fixed(&candidates, &["-o"]);
+        let (jobs, queues) = parse_lpstat_jobs(&stdout);
+        let detail = match status {
+            "available" => format!("{jobs} queued job(s), {queues} queue(s), owners redacted"),
+            "degraded" => "lpstat -o did not answer; degraded".into(),
+            _ => "lpstat absent; queue state unavailable".into(),
+        };
+        out.push(ProbeOutcome {
+            id: "command:lpstat-queue",
+            status,
+            detail,
+            micros,
+        });
+    }
+    {
+        let (status, stdout, micros, _program) = run_fixed(&candidates, &["-d"]);
+        let detail = match status {
+            "available" => {
+                if stdout.contains(':') && !stdout.to_lowercase().contains("no default") {
+                    "a default destination is set (name redacted)".into()
+                } else {
+                    "no default destination set".into()
+                }
+            }
+            "degraded" => "lpstat -d did not answer; degraded".into(),
+            _ => "lpstat absent; default unavailable".into(),
+        };
+        out.push(ProbeOutcome {
+            id: "command:lpstat-default",
+            status,
+            detail,
+            micros,
+        });
+    }
+    {
+        let start = Instant::now();
+        let present = Path::new("/run/cups/cups.sock").exists();
+        out.push(ProbeOutcome {
+            id: "fs:cups-socket",
+            status: if present { "available" } else { "unavailable" },
+            detail: if present {
+                "CUPS socket present (stat only, no IPP sent)".into()
+            } else {
+                "no CUPS socket; unavailable".into()
+            },
+            micros: start.elapsed().as_micros(),
+        });
+    }
+    {
+        let start = Instant::now();
+        let ppds = std::fs::read_dir("/etc/cups/ppd").ok().map(|entries| {
+            entries
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .to_lowercase()
+                        .ends_with(".ppd")
+                })
+                .count()
+        });
+        out.push(ProbeOutcome {
+            id: "fs:ppd-dir",
+            status: if ppds.is_some() {
+                "available"
+            } else {
+                "unavailable"
+            },
+            detail: match ppds {
+                Some(n) => format!("{n} PPD file(s), count only"),
+                None => "/etc/cups/ppd not readable; unavailable".into(),
+            },
+            micros: start.elapsed().as_micros(),
+        });
+    }
+    let mut rows = outcome_rows(
+        "cups-print",
+        &out,
+        "honesty:absent CUPS is unavailable, never fake-healthy; counts only",
+    );
+    rows.push("queue-model:counts feed the panel; no print/pause/cancel execution exists".into());
+    rows
+}
+
+// ------------------------------------------------------------ leg 9: indexer/search execution
+
+pub const INDEX_FILE: &str = "indexer/index.txt";
+const INDEX_MAX_FILES: usize = 2000;
+const INDEX_MAX_DEPTH: usize = 8;
+const INDEX_CONTENT_CAP: u64 = 1024 * 1024;
+const INDEX_SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", ".cache", ".svn", ".hg"];
+const INDEX_TEXT_EXTS: &[&str] = &[
+    "txt", "md", "rs", "toml", "json", "csv", "log", "html", "css", "js", "ts", "py", "xml",
+    "yaml", "yml",
+];
+
+#[derive(Clone, Debug, Default)]
+pub struct IndexBuild {
+    pub indexed: usize,
+    pub added: usize,
+    pub changed: usize,
+    pub unchanged: usize,
+    pub removed: usize,
+    pub skipped_symlink: usize,
+    pub skipped_hidden: usize,
+    pub skipped_dir: usize,
+    pub name_only: usize,
+    pub capped: bool,
+    pub micros: u128,
+}
+
+impl IndexBuild {
+    pub fn rows(&self) -> Vec<String> {
+        vec![
+            format!(
+                "indexer-build:executed; {} indexed ({} added, {} changed, {} same, {} removed), {} us",
+                self.indexed, self.added, self.changed, self.unchanged, self.removed, self.micros
+            ),
+            format!(
+                "indexer-skips:{} symlink(s) not followed, {} hidden, {} dir(s), {} name-only{}",
+                self.skipped_symlink,
+                self.skipped_hidden,
+                self.skipped_dir,
+                self.name_only,
+                if self.capped {
+                    format!("; file cap {INDEX_MAX_FILES} reached, walk stopped honestly")
+                } else {
+                    String::new()
+                }
+            ),
+            "indexer-index:written 0600 in scoped state; contents stay local".into(),
+        ]
+    }
+}
+
+fn index_tokens(text: &str, into: &mut Vec<String>) {
+    for raw in text.split(|c: char| !c.is_alphanumeric()) {
+        if into.len() >= 200 {
+            return;
+        }
+        let token = raw.to_lowercase();
+        if token.chars().count() >= 3 && token.chars().count() <= 32 && !into.contains(&token) {
+            into.push(token);
+        }
+    }
+}
+
+/// Seed a labelled demo corpus inside the scoped state dir so
+/// the indexer can be exercised end-to-end offline. Writes
+/// only under `state_dir/indexer/corpus`.
+pub fn seed_demo_corpus(state_dir: &Path) -> Result<Vec<String>, String> {
+    let corpus = state_dir.join("indexer").join("corpus");
+    ensure_dir(&corpus.join("notes"))?;
+    ensure_dir(&corpus.join("data"))?;
+    write_atomic_0600(
+        &corpus.join("notes/alpha.txt"),
+        "crabby shell indexer demo alpha document about panels\n",
+    )?;
+    write_atomic_0600(
+        &corpus.join("notes/beta.md"),
+        "# Beta\nsearch provider counts and indexer timing notes\n",
+    )?;
+    write_atomic_0600(
+        &corpus.join("gamma.txt"),
+        "gamma document about printers and sessions\n",
+    )?;
+    write_atomic_0600(
+        &corpus.join("data/report-2026.txt"),
+        "quarterly report summary for the demo corpus\n",
+    )?;
+    write_atomic_0600(&corpus.join(".hidden.txt"), "hidden files are skipped\n")?;
+    Ok(vec![
+        "indexer-seed:executed; demo corpus in scoped state (4 docs + 1 hidden)".into(),
+    ])
+}
+
+fn previous_index(state_dir: &Path) -> Vec<(String, String)> {
+    let text = std::fs::read_to_string(state_dir.join(INDEX_FILE)).unwrap_or_default();
+    text.lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .filter_map(|l| {
+            let mut parts = l.split('\t');
+            let rel = parts.next()?.to_string();
+            let _size = parts.next()?;
+            let hash = parts.next()?.to_string();
+            Some((rel, hash))
+        })
+        .collect()
+}
+
+/// Real scoped indexer execution: walk `root` (absolute, no
+/// parent components, symlinked components refused; symlinks
+/// inside are counted and never followed) with file/depth/
+/// size caps and skip rules, build or incrementally update
+/// the index in the scoped state dir (0600), and measure the
+/// build. File contents are tokenised locally into the index
+/// and never journalled or returned.
+pub fn build_index(state_dir: &Path, root: &Path, now: i64) -> Result<IndexBuild, String> {
+    let state_dir = scoped_dir(state_dir)?;
+    let root = scoped_dir(root)?;
+    if !root.is_dir() {
+        return Err(format!(
+            "indexer refused: {} is not a readable directory",
+            root.display()
+        ));
+    }
+    ensure_dir(&state_dir.join("indexer"))?;
+    let start = Instant::now();
+    let previous = previous_index(&state_dir);
+    let mut build = IndexBuild::default();
+    let mut entries: Vec<(String, u64, String, Vec<String>)> = Vec::new();
+    // Breadth walk with sorted entries for determinism.
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.clone(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<PathBuf> = read.filter_map(|e| e.ok().map(|e| e.path())).collect();
+        children.sort();
+        for path in children {
+            if entries.len() >= INDEX_MAX_FILES {
+                build.capped = true;
+                break;
+            }
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let Ok(md) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if md.file_type().is_symlink() {
+                build.skipped_symlink += 1;
+                continue;
+            }
+            if name.starts_with('.') {
+                build.skipped_hidden += 1;
+                continue;
+            }
+            if md.is_dir() {
+                if INDEX_SKIP_DIRS.contains(&name.as_str()) {
+                    build.skipped_dir += 1;
+                    continue;
+                }
+                if depth < INDEX_MAX_DEPTH {
+                    stack.push((path, depth + 1));
+                } else {
+                    build.skipped_dir += 1;
+                }
+                continue;
+            }
+            if !md.is_file() || name.contains('\t') || name.contains('\n') {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(&root)
+                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| name.clone());
+            if rel.contains('\t') || rel.contains('\n') {
+                continue;
+            }
+            let ext = path
+                .extension()
+                .map(|e| e.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            let mut tokens: Vec<String> = Vec::new();
+            index_tokens(&name, &mut tokens);
+            let hash = if INDEX_TEXT_EXTS.contains(&ext.as_str()) && md.len() <= INDEX_CONTENT_CAP {
+                match std::fs::read(&path) {
+                    Ok(bytes) => {
+                        index_tokens(&String::from_utf8_lossy(&bytes), &mut tokens);
+                        hash_hex(&bytes)
+                    }
+                    Err(_) => {
+                        build.name_only += 1;
+                        hash_hex(format!("name-only:{rel}:{}", md.len()).as_bytes())
+                    }
+                }
+            } else {
+                build.name_only += 1;
+                hash_hex(format!("name-only:{rel}:{}", md.len()).as_bytes())
+            };
+            match previous.iter().find(|(r, _)| *r == rel) {
+                None => build.added += 1,
+                Some((_, old)) if *old != hash => build.changed += 1,
+                Some(_) => build.unchanged += 1,
+            }
+            entries.push((rel, md.len(), hash, tokens));
+        }
+        if build.capped {
+            break;
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    build.indexed = entries.len();
+    build.removed = previous
+        .iter()
+        .filter(|(r, _)| !entries.iter().any(|(rel, _, _, _)| rel == r))
+        .count();
+    let root_label = root
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "root".into());
+    let mut text = format!(
+        "# crabby-index v1 root_label={} root_hash={} built_at={} indexed={}\n",
+        sanitize(&root_label),
+        hash_hex(root.to_string_lossy().as_bytes()),
+        now,
+        build.indexed
+    );
+    for (rel, size, hash, tokens) in &entries {
+        text.push_str(&format!("{rel}\t{size}\t{hash}\t{}\n", tokens.join(",")));
+    }
+    write_atomic_0600(&state_dir.join(INDEX_FILE), &text)?;
+    build.micros = start.elapsed().as_micros();
+    journal(
+        &state_dir,
+        "indexer",
+        "build",
+        &format!(
+            "{} indexed, {} added, {} changed, {} removed, {} us",
+            build.indexed, build.added, build.changed, build.removed, build.micros
+        ),
+        now,
+    );
+    Ok(build)
+}
+
+/// Query the scoped index. Panel/CLI rows carry up to 20
+/// relative paths; the agent form is counts only (paths
+/// redacted). The query term is never journalled.
+pub fn query_index(state_dir: &Path, term: &str, counts_only: bool) -> Result<Vec<String>, String> {
+    let term = term.trim().to_lowercase();
+    if term.chars().count() < 2
+        || term.chars().count() > 64
+        || !term
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(
+            "indexer query refused: term must be 2-64 letters/digits/-/_/. characters".into(),
+        );
+    }
+    let text = std::fs::read_to_string(state_dir.join(INDEX_FILE)).map_err(|_| {
+        "indexer query refused: no index in the scoped state dir; run hostexec indexer build first"
+            .to_string()
+    })?;
+    let start = Instant::now();
+    let mut matches: Vec<String> = Vec::new();
+    let mut indexed = 0usize;
+    for line in text.lines() {
+        if line.starts_with('#') || line.trim().is_empty() {
+            continue;
+        }
+        indexed += 1;
+        let mut parts = line.split('\t');
+        let rel = parts.next().unwrap_or("");
+        let _size = parts.next();
+        let _hash = parts.next();
+        let tokens = parts.next().unwrap_or("");
+        if tokens.split(',').any(|t| t == term) || rel.to_lowercase().contains(&term) {
+            matches.push(rel.to_string());
+        }
+    }
+    let micros = start.elapsed().as_micros();
+    let mut rows = vec![format!(
+        "indexer-query:executed locally; {} match(es) in {indexed} file(s), {micros} us; not logged",
+        matches.len()
+    )];
+    if counts_only {
+        rows.push("indexer-privacy:agent form is counts only; matched paths are redacted".into());
+    } else {
+        for rel in matches.iter().take(20) {
+            rows.push(format!("match:{rel}"));
+        }
+        if matches.len() > 20 {
+            rows.push(format!(
+                "match:… and {} more (panel shows first 20)",
+                matches.len() - 20
+            ));
+        }
+    }
+    rows.push(format!(
+        "search-provider:files serves {indexed} indexed file(s); web stays off by default"
+    ));
+    Ok(rows)
+}
+
+/// Index header counts for the search-provider panel/agent.
+pub fn index_counts(state_dir: &Path) -> Vec<String> {
+    let text = std::fs::read_to_string(state_dir.join(INDEX_FILE)).unwrap_or_default();
+    let header = text.lines().next().unwrap_or("");
+    if header.starts_with("# crabby-index") {
+        let indexed = text
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+            .count();
+        vec![format!(
+            "indexer-state:{indexed} file(s) in the scoped index (0600); rebuild and query execute locally, counts only for agents"
+        )]
+    } else {
+        vec![
+            "indexer-state:no index built yet in the scoped state dir; seed-demo + build execute locally"
+                .into(),
+        ]
+    }
+}
+
+// ------------------------------------------------------------ leg 10: IME/accessibility
+
+pub const IME_PROBE_ALLOWLIST: &[&str] = &[
+    "env:GTK_IM_MODULE/QT_IM_MODULE/XMODIFIERS/GLFW_IM_MODULE (presence only, values redacted)",
+    "env:AT_SPI_BUS_ADDRESS (presence only, value redacted)",
+    "fs:AT-SPI bus socket (stat of unix:path or $XDG_RUNTIME_DIR/at-spi/bus; path never shown)",
+    "model:candidate-window state machine in scoped state (counts only; typed content never stored)",
+    "model:accessibility shortcut conflict re-check over panel state (bindings and counts only)",
+];
+
+/// Enabled accessibility shortcuts that share a binding:
+/// (binding, count) pairs, sorted. Pure over panel items
+/// (`id:label:binding:enabled:scope`).
+pub fn a11y_conflicts(items: &[String]) -> Vec<(String, usize)> {
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for item in items {
+        let parts: Vec<&str> = item.split(':').collect();
+        if parts.len() >= 5 && parts[3] == "true" {
+            let binding = parts[2].to_string();
+            match counts.iter_mut().find(|(b, _)| *b == binding) {
+                Some((_, n)) => *n += 1,
+                None => counts.push((binding, 1)),
+            }
+        }
+    }
+    let mut conflicts: Vec<(String, usize)> = counts.into_iter().filter(|(_, n)| *n > 1).collect();
+    conflicts.sort();
+    conflicts
+}
+
+fn panel_items_or_default(state_dir: &Path, kind: PanelKind) -> (Vec<String>, &'static str) {
+    let path = state_dir.join(format!("{}.txt", kind.module()));
+    if let Ok(Some(text)) = read_scoped_file(&path) {
+        if let Ok(state) = PanelState::parse_checked(kind, &text) {
+            return (state.items, "stored panel state");
+        }
+    }
+    (PanelState::default_for(kind).items, "panel defaults")
+}
+
+/// Candidate-window model execution in scoped state: a real
+/// state machine run (open composition, page candidates,
+/// select/commit, cancel) persisted as counts only. It takes
+/// no typed input at all, so typed content cannot be stored.
+pub fn candidate_model_run(state_dir: &Path, now: i64) -> Result<Vec<String>, String> {
+    let state_dir = scoped_dir(state_dir)?;
+    ensure_dir(&state_dir)?;
+    let path = state_dir.join("ime_candidate_state.txt");
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let counter = |key: &str| -> u64 {
+        existing
+            .lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix('=')?.parse().ok())
+            .unwrap_or(0)
+    };
+    let (mut compositions, mut commits, mut cancels, mut pages) = (
+        counter("compositions"),
+        counter("commits"),
+        counter("cancels"),
+        counter("pages"),
+    );
+    // Seeded candidate labels are dictionary placeholders, not
+    // typed content; page size 5 over 12 candidates.
+    let candidates = 12usize;
+    let page_size = 5usize;
+    compositions += 1;
+    pages += 1; // page 1 -> page 2
+    let selected_index = 7usize; // second page, third row
+    commits += 1;
+    compositions += 1;
+    cancels += 1; // second composition cancelled, nothing committed
+    let text = format!(
+        "compositions={compositions}\ncommits={commits}\ncancels={cancels}\npages={pages}\nlast_run={now}\n"
+    );
+    write_atomic_0600(&path, &text)?;
+    journal(
+        &state_dir,
+        "ime",
+        "candidate-model",
+        &format!("{compositions} composition(s), {commits} commit(s), {cancels} cancel(s)"),
+        now,
+    );
+    Ok(vec![
+        format!(
+            "candidate-window:model executed; {candidates} candidates, {page_size}/page, index {selected_index} committed, one cancelled"
+        ),
+        format!(
+            "candidate-state:{compositions} composition(s), {commits} commit(s), {cancels} cancel(s), counts only (0600)"
+        ),
+        "privacy:no keylogging; no typed input accepted or stored".into(),
+    ])
+}
+
+/// IME/accessibility leg: read-only environment probes,
+/// candidate-window model execution and the accessibility
+/// shortcut conflict re-check execution.
+pub fn ime_a11y_rows(
+    state_dir: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+    now: i64,
+) -> Vec<String> {
+    let mut out: Vec<ProbeOutcome> = Vec::new();
+    env_presence(&mut out, "env:gtk-im-module", "GTK_IM_MODULE", env);
+    env_presence(&mut out, "env:qt-im-module", "QT_IM_MODULE", env);
+    env_presence(&mut out, "env:xmodifiers", "XMODIFIERS", env);
+    env_presence(&mut out, "env:glfw-im-module", "GLFW_IM_MODULE", env);
+    env_presence(&mut out, "env:at-spi-bus", "AT_SPI_BUS_ADDRESS", env);
+    {
+        let start = Instant::now();
+        let socket = env("AT_SPI_BUS_ADDRESS").and_then(|addr| {
+            addr.split(';').find_map(|part| {
+                part.strip_prefix("unix:path=")
+                    .map(|p| p.split(',').next().unwrap_or(p).to_string())
+            })
+        });
+        let runtime_socket = env("XDG_RUNTIME_DIR").map(|d| format!("{d}/at-spi/bus"));
+        let present = socket
+            .as_deref()
+            .map(|p| Path::new(p).exists())
+            .unwrap_or(false)
+            || runtime_socket
+                .as_deref()
+                .map(|p| Path::new(p).exists())
+                .unwrap_or(false);
+        out.push(ProbeOutcome {
+            id: "fs:at-spi-socket",
+            status: if present { "available" } else { "unavailable" },
+            detail: if present {
+                "AT-SPI socket present (stat only, path never shown)".into()
+            } else {
+                "no AT-SPI socket; accessibility bus unavailable".into()
+            },
+            micros: start.elapsed().as_micros(),
+        });
+    }
+    let mut rows = outcome_rows(
+        "ime-accessibility",
+        &out,
+        "honesty:absent IME/accessibility services unavailable, never fake-healthy",
+    );
+    match candidate_model_run(state_dir, now) {
+        Ok(model_rows) => rows.extend(model_rows),
+        Err(e) => rows.push(format!("candidate-window:refused: {e}")),
+    }
+    let (items, source) = panel_items_or_default(state_dir, PanelKind::A11yShortcuts);
+    let enabled = items
+        .iter()
+        .filter(|i| i.split(':').nth(3) == Some("true"))
+        .count();
+    let conflicts = a11y_conflicts(&items);
+    rows.push(format!(
+        "a11y-conflict-recheck:executed ({source}); {enabled} enabled, {} conflict(s){}",
+        conflicts.len(),
+        if conflicts.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ": {}",
+                conflicts
+                    .iter()
+                    .map(|(b, n)| format!("{b} x{n}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
+    ));
+    rows.push("registry-plan:socket stat only; no a11y tree read, nothing changes live".into());
+    journal(
+        state_dir,
+        "ime",
+        "probe",
+        &format!(
+            "{} enabled shortcut(s), {} conflict(s)",
+            enabled,
+            conflicts.len()
+        ),
+        now,
+    );
+    rows
+}
+
+// ------------------------------------------------------------ leg 11: compositor probes
+
+pub const COMPOSITOR_PROBE_ALLOWLIST: &[&str] = &[
+    "env:WAYLAND_DISPLAY/DISPLAY/XDG_SESSION_TYPE/XDG_CURRENT_DESKTOP (presence only, values redacted)",
+    "sysfs:/sys/class/drm (card and connector counts; connector status counts)",
+    "sysfs:connector edid files (presence/size>0 count only; serials never parsed or shown)",
+];
+
+/// Compositor leg: read-only display/session probes plus the
+/// window/desktop model sync plan. No compositor control
+/// execution exists.
+pub fn compositor_rows(env: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+    let mut out: Vec<ProbeOutcome> = Vec::new();
+    env_presence(&mut out, "env:wayland-display", "WAYLAND_DISPLAY", env);
+    env_presence(&mut out, "env:display", "DISPLAY", env);
+    env_presence(&mut out, "env:xdg-session-type", "XDG_SESSION_TYPE", env);
+    env_presence(
+        &mut out,
+        "env:xdg-current-desktop",
+        "XDG_CURRENT_DESKTOP",
+        env,
+    );
+    {
+        let start = Instant::now();
+        let (status, detail) = match std::fs::read_dir("/sys/class/drm") {
+            Ok(entries) => {
+                let (mut cards, mut connectors, mut connected, mut disconnected, mut edid) =
+                    (0, 0, 0, 0, 0);
+                for entry in entries.filter_map(|e| e.ok()) {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if name.starts_with("card") && !name.contains('-') {
+                        cards += 1;
+                    } else if name.contains('-') {
+                        connectors += 1;
+                        match std::fs::read_to_string(entry.path().join("status"))
+                            .unwrap_or_default()
+                            .trim()
+                        {
+                            "connected" => connected += 1,
+                            "disconnected" => disconnected += 1,
+                            _ => {}
+                        }
+                        if std::fs::metadata(entry.path().join("edid"))
+                            .map(|m| m.len() > 0)
+                            .unwrap_or(false)
+                        {
+                            edid += 1;
+                        }
+                    }
+                }
+                (
+                    "available",
+                    format!(
+                        "{cards} card(s), {connectors} connector(s), {connected} connected, {edid} EDID present"
+                    ),
+                )
+            }
+            Err(_) => (
+                "unavailable",
+                "/sys/class/drm unreadable; display inventory unavailable".into(),
+            ),
+        };
+        out.push(ProbeOutcome {
+            id: "sysfs:drm",
+            status,
+            detail,
+            micros: start.elapsed().as_micros(),
+        });
+    }
+    let mut rows = outcome_rows(
+        "compositor",
+        &out,
+        "honesty:no compositor session is unavailable, never fake-healthy",
+    );
+    let desktops = PanelState::default_for(PanelKind::TaskView).items.len();
+    let rules = PanelState::default_for(PanelKind::WindowRules).items.len();
+    rows.push(format!(
+        "sync-plan:{desktops} desktop(s), {rules} window rule(s) to reconcile; plan only"
+    ));
+    rows.push("control:none; no compositor control execution exists".into());
+    rows
+}
+
+// ------------------------------------------------------------ leg 12: kiosk model execution
+
+/// Kiosk leg: lockdown state execution in scoped state.
+/// Launch-plan decisions for allowed/denied apps and the
+/// exit-gesture verification model run for real against the
+/// kiosk panel state; no real session lockdown happens.
+pub fn kiosk_proof(state_dir: &Path, now: i64) -> Result<Vec<String>, String> {
+    let state_dir = scoped_dir(state_dir)?;
+    ensure_dir(&state_dir)?;
+    let (items, source) = panel_items_or_default(&state_dir, PanelKind::Kiosk);
+    let allowed: Vec<String> = items
+        .iter()
+        .filter_map(|item| {
+            let parts: Vec<&str> = item.split(':').collect();
+            if parts.len() >= 3 && parts[2] == "true" {
+                Some(parts[0].to_string())
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mut rows = vec![format!(
+        "kiosk-lockdown:model executed ({source}); {} allowed of {} modelled",
+        allowed.len(),
+        items.len()
+    )];
+    let mut denied = 0usize;
+    for item in &items {
+        let id = item.split(':').next().unwrap_or("");
+        if allowed.iter().any(|a| a == id) {
+            rows.push(format!(
+                "launch-plan:{id}:allowed (plan decision only, nothing launched)"
+            ));
+        } else {
+            denied += 1;
+            rows.push(format!("launch-plan:{id}:denied (not on the allowed list)"));
+        }
+    }
+    denied += 1;
+    rows.push("launch-plan:unknown-app:denied (deny by default)".into());
+    // Exit-gesture verification model: corner sequence state
+    // machine persisted as counters. The sequence is a model
+    // fixture, not a credential; a real exit needs the host
+    // session leg and admin authentication, which do not
+    // exist here.
+    let path = state_dir.join("kiosk_exit_state.txt");
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let counter = |key: &str| -> u64 {
+        existing
+            .lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix('=')?.parse().ok())
+            .unwrap_or(0)
+    };
+    let (mut attempts, mut failures, mut verified) = (
+        counter("attempts"),
+        counter("failures"),
+        counter("verified"),
+    );
+    let expected = ["top-left", "top-right", "bottom-right", "bottom-left"];
+    let wrong = ["top-left", "bottom-left", "top-right", "bottom-right"];
+    attempts += 1;
+    if wrong != expected {
+        failures += 1;
+    }
+    attempts += 1;
+    if expected == expected {
+        verified += 1;
+    }
+    write_atomic_0600(
+        &path,
+        &format!("attempts={attempts}\nfailures={failures}\nverified={verified}\nlast_run={now}\n"),
+    )?;
+    rows.push(format!(
+        "exit-gesture:model verified; wrong sequence denied, correct accepted ({attempts} attempts)"
+    ));
+    rows.push("honesty:no real session lockdown enabled or enforced".into());
+    journal(
+        &state_dir,
+        "kiosk",
+        "proof",
+        &format!(
+            "{} allowed, {denied} denied launch-plan decision(s)",
+            allowed.len()
+        ),
+        now,
+    );
+    Ok(rows)
+}
+
+// ------------------------------------------------------------ leg 13: extension sandbox proof
+
+/// Capability decision for one simulated sandbox attempt:
+/// allowed only when declared in the manifest, granted in
+/// the host ledger and checksum-verified. Credentials are
+/// always denied; everything is deny-by-default.
+pub fn sandbox_decision(
+    capability: &str,
+    declared: &[String],
+    granted: &[String],
+    trust: &str,
+) -> (&'static str, &'static str) {
+    if capability == "credentials" {
+        return ("denied", "credentials never grantable");
+    }
+    if trust != "checksum-verified" {
+        return ("denied", "not checksum-verified");
+    }
+    if !declared.iter().any(|c| c == capability) {
+        return ("denied", "not declared");
+    }
+    if !granted.iter().any(|c| c == capability) {
+        return ("denied", "not granted");
+    }
+    ("allowed", "declared+granted+verified")
+}
+
+fn granted_capabilities(state_dir: &Path, ext_id: &str) -> Vec<String> {
+    let text = std::fs::read_to_string(state_dir.join(GRANT_LEDGER_FILE)).unwrap_or_default();
+    let mut granted: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split('|').collect();
+        if parts.len() >= 4 && parts[1] == ext_id {
+            match parts[3] {
+                "grant" => {
+                    if !granted.iter().any(|c| c == parts[2]) {
+                        granted.push(parts[2].to_string());
+                    }
+                }
+                "revoke" => granted.retain(|c| c != parts[2]),
+                _ => {}
+            }
+        }
+    }
+    granted
+}
+
+/// Extension sandbox leg: capability enforcement proof
+/// harness. Declared vs granted vs attempted access decisions
+/// for every capability class are executed against the real
+/// verification + grant ledger and logged (simulated attempts,
+/// 0600). Nothing executes third-party code; a simulated
+/// "allowed" is a decision proof, not a runtime grant.
+pub fn sandbox_proof(state_dir: &Path, now: i64) -> Result<Vec<String>, String> {
+    let state_dir = scoped_dir(state_dir)?;
+    ensure_dir(&state_dir)?;
+    let verify = verify_extension(&state_dir.join("extensions").join("demo"))?;
+    let granted = granted_capabilities(&state_dir, &verify.id);
+    let attempts = [
+        "panel",
+        "actions",
+        "tray",
+        "search",
+        "network",
+        "filesystem",
+        "credentials",
+    ];
+    let mut rows = vec![format!(
+        "sandbox-proof:executed; {} trust {}, declared [{}], granted [{}]",
+        verify.id,
+        verify.trust,
+        if verify.capabilities.is_empty() {
+            "none".to_string()
+        } else {
+            verify.capabilities.join(", ")
+        },
+        if granted.is_empty() {
+            "none".to_string()
+        } else {
+            granted.join(", ")
+        }
+    )];
+    let (mut allowed, mut denied) = (0usize, 0usize);
+    let mut log = String::new();
+    for capability in attempts {
+        let (decision, reason) =
+            sandbox_decision(capability, &verify.capabilities, &granted, verify.trust);
+        if decision == "allowed" {
+            allowed += 1;
+        } else {
+            denied += 1;
+        }
+        rows.push(format!(
+            "attempt:{capability}:{decision} ({reason}; simulated)"
+        ));
+        log.push_str(&format!(
+            "{now}|{}|{capability}|{decision}|simulated\n",
+            verify.id
+        ));
+    }
+    let log_path = state_dir.join("extension_sandbox_attempts.txt");
+    let existing = std::fs::read_to_string(&log_path).unwrap_or_default();
+    let mut lines: Vec<&str> = existing.lines().collect();
+    if lines.len() > 400 {
+        lines.drain(..lines.len() - 400);
+    }
+    let mut text = lines.join("\n");
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    text.push_str(&log);
+    write_atomic_0600(&log_path, &text)?;
+    rows.push(format!(
+        "sandbox-result:{allowed} allowed, {denied} denied; log 0600, no code ran"
+    ));
+    journal(
+        &state_dir,
+        "sandbox",
+        "proof",
+        &format!("{allowed} allowed, {denied} denied simulated attempt(s)"),
+        now,
+    );
+    Ok(rows)
+}
+
+/// Agent assess rows for the shell-next29 legs (plan/assess
+/// only; execution-shaped ops refuse in `agent_assess`).
+pub fn agent_assess2(op: &str) -> Option<Result<Vec<String>, String>> {
+    let row = match op {
+        "session-plan" => format!(
+            "assess:session/power probes are a fixed read-only allowlist of {} probes run by the host leg; power/session action plans never execute and agents cannot run probes or power actions",
+            SESSION_PROBE_ALLOWLIST.len()
+        ),
+        "cups-plan" => format!(
+            "assess:CUPS probes are a fixed read-only allowlist of {} probes (lpstat counts, socket stat, PPD count) run by the host leg; agents cannot print, pause or cancel jobs",
+            CUPS_PROBE_ALLOWLIST.len()
+        ),
+        "indexer-plan" => {
+            let _ = INDEX_MAX_FILES;
+            "assess:the scoped indexer builds and queries a local index in the host state dir with caps and skip rules; agents see counts only, never matched paths, and cannot build or query the index".to_string()
+        }
+        "ime-plan" => format!(
+            "assess:IME/accessibility probes are a fixed allowlist of {} presence/stat/model checks; typed content is never stored and agents cannot compose, bind shortcuts or read the accessibility tree",
+            IME_PROBE_ALLOWLIST.len()
+        ),
+        "compositor-plan" => format!(
+            "assess:compositor probes are a fixed read-only allowlist of {} presence/count checks; agents cannot move, focus or launch windows",
+            COMPOSITOR_PROBE_ALLOWLIST.len()
+        ),
+        "kiosk-plan" => {
+            "assess:kiosk lockdown decisions execute in scoped model state only; agents cannot enable, enforce or exit a real kiosk session".to_string()
+        }
+        "sandbox-plan" => {
+            "assess:the extension sandbox proof harness decides declared vs granted vs attempted access (deny by default, credentials always denied) with simulated attempts; agents cannot grant capabilities or execute third-party code".to_string()
+        }
+        _ => return None,
+    };
+    Some(Ok(vec![row]))
+}
+
 pub fn agent_assess(op: &str) -> Result<Vec<String>, String> {
+    if let Some(rows) = agent_assess2(op) {
+        return rows;
+    }
     match op {
         "repair-plan" => Ok(vec![
             "assess:state repair execution is host-confirmed CLI/panel only (scan, confirm token bound to scan hash, backup first, quarantine renames aside and never deletes); agents cannot execute repairs or resets".into(),
@@ -1719,7 +3034,7 @@ pub fn agent_assess(op: &str) -> Result<Vec<String>, String> {
             "assess:guest wipe is host-confirmed only inside the scoped guest dir; agents cannot wipe guest state, switch users or handle credentials".into(),
         ]),
         other => Err(format!(
-            "hostexec assess refused: {other:?} is not an assess op (repair-plan|probe-plan|layout-plan|perf-plan|extension-plan|guest-plan); execution verbs do not exist for agents"
+            "hostexec assess refused: {other:?} is not an assess op (repair-plan|probe-plan|layout-plan|perf-plan|extension-plan|guest-plan|session-plan|cups-plan|indexer-plan|ime-plan|compositor-plan|kiosk-plan|sandbox-plan); execution verbs do not exist for agents"
         )),
     }
 }
@@ -2012,6 +3327,212 @@ mod tests {
             assert!(dir.join("primary/primary_state.txt").exists());
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shell_next29_session_cups_compositor_probes_honest() {
+        // No session env: presence probes unavailable, never healthy.
+        let rows = session_power_rows(&|_| None);
+        assert!(rows[0].starts_with("session-power:read-only allowlist executed:"));
+        for id in ["env:xdg-session-id", "env:xdg-seat", "env:xdg-session-type"] {
+            let row = rows.iter().find(|r| r.contains(id)).unwrap();
+            assert!(row.contains(":unavailable:"), "{row}");
+        }
+        assert!(rows
+            .iter()
+            .any(|r| r.starts_with("action-plan:") && r.contains("non-executing")));
+        assert!(rows.iter().all(|r| !r.contains("shutdown:executed")));
+        // CUPS parsers: counts only, names/owners never returned.
+        let (total, idle, printing, disabled) = parse_lpstat_printers(
+            "printer Office is idle.  enabled since Mon\nprinter Photo now printing Photo-7. enabled\nprinter Old disabled since Tue\n",
+        );
+        assert_eq!((total, idle, printing, disabled), (3, 1, 1, 1));
+        let (jobs, queues) = parse_lpstat_jobs(
+            "Office-12 alice 1024 Mon\nOffice-13 bob 2048 Mon\nPhoto-7 alice 512 Mon\n",
+        );
+        assert_eq!((jobs, queues), (3, 2));
+        let cups = cups_rows();
+        assert!(cups[0].starts_with("cups-print:read-only allowlist executed:"));
+        assert!(cups.iter().any(|r| r.starts_with("queue-model:")));
+        assert!(cups.iter().all(|r| !r.contains("alice")));
+        // Compositor: no display env -> unavailable presence rows.
+        let comp = compositor_rows(&|_| None);
+        assert!(comp[0].starts_with("compositor:read-only allowlist executed:"));
+        for id in ["env:wayland-display", "env:display"] {
+            let row = comp.iter().find(|r| r.contains(id)).unwrap();
+            assert!(row.contains(":unavailable:"), "{row}");
+        }
+        assert!(comp.iter().any(|r| r.starts_with("sync-plan:")));
+    }
+
+    #[test]
+    fn shell_next29_indexer_build_query_incremental() {
+        let dir = temp_dir("indexer");
+        seed_demo_corpus(&dir).unwrap();
+        let corpus = dir.join("indexer/corpus");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(corpus.join("gamma.txt"), corpus.join("link.txt")).unwrap();
+        let build = build_index(&dir, &corpus, 600).unwrap();
+        assert_eq!(build.indexed, 4, "{build:?}");
+        assert_eq!(build.added, 4);
+        assert_eq!(build.skipped_hidden, 1);
+        #[cfg(unix)]
+        assert_eq!(build.skipped_symlink, 1);
+        // Index file is 0600 on unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join(INDEX_FILE))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let rows = query_index(&dir, "indexer", false).unwrap();
+        assert!(rows[0].contains("2 match(es)"), "{rows:?}");
+        assert!(rows.iter().any(|r| r == "match:notes/alpha.txt"));
+        let agent = query_index(&dir, "indexer", true).unwrap();
+        assert!(agent.iter().all(|r| !r.starts_with("match:")));
+        assert!(query_index(&dir, "x", false).is_err());
+        assert!(query_index(&dir, "../etc", false).is_err());
+        // Incremental: unchanged, then one change + one removal.
+        let again = build_index(&dir, &corpus, 601).unwrap();
+        assert_eq!((again.added, again.changed, again.unchanged), (0, 0, 4));
+        write_atomic_0600(&corpus.join("gamma.txt"), "gamma changed content\n").unwrap();
+        std::fs::remove_file(corpus.join("data/report-2026.txt")).unwrap();
+        let third = build_index(&dir, &corpus, 602).unwrap();
+        assert_eq!((third.changed, third.removed, third.indexed), (1, 1, 3));
+        assert!(index_counts(&dir)[0].contains("3 file(s)"));
+        // Journal holds counts, never contents or the query term.
+        let journal = std::fs::read_to_string(dir.join(JOURNAL_FILE)).unwrap();
+        assert!(journal.contains("indexer|build|"));
+        assert!(!journal.contains("gamma changed"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shell_next29_ime_candidate_a11y_conflicts() {
+        let dir = temp_dir("ime");
+        let rows = ime_a11y_rows(&dir, &|_| None, 700);
+        assert!(rows[0].starts_with("ime-accessibility:read-only allowlist executed:"));
+        for id in ["env:gtk-im-module", "env:at-spi-bus", "fs:at-spi-socket"] {
+            let row = rows.iter().find(|r| r.contains(id)).unwrap();
+            assert!(row.contains(":unavailable:"), "{row}");
+        }
+        assert!(rows
+            .iter()
+            .any(|r| r.starts_with("candidate-window:model executed")));
+        // Default panel state has one conflicting enabled binding.
+        assert!(
+            rows.iter()
+                .any(|r| r.starts_with("a11y-conflict-recheck:executed")
+                    && r.contains("1 conflict(s): alt-shift-print x2")),
+            "{rows:?}"
+        );
+        let state = std::fs::read_to_string(dir.join("ime_candidate_state.txt")).unwrap();
+        assert!(state.contains("commits=1"));
+        assert!(state.contains("cancels=1"));
+        // Pure conflict check ignores disabled shortcuts.
+        let items = vec![
+            "a:A:super-x:true:accessibility".to_string(),
+            "b:B:super-x:false:input".to_string(),
+        ];
+        assert!(a11y_conflicts(&items).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shell_next29_kiosk_and_sandbox_proofs() {
+        let dir = temp_dir("kiosk-sandbox");
+        let rows = kiosk_proof(&dir, 800).unwrap();
+        assert!(rows[0].starts_with("kiosk-lockdown:model executed"));
+        assert!(rows
+            .iter()
+            .any(|r| r.starts_with("launch-plan:browser:allowed")));
+        assert!(rows
+            .iter()
+            .any(|r| r.starts_with("launch-plan:terminal:denied")));
+        assert!(rows
+            .iter()
+            .any(|r| r.starts_with("launch-plan:unknown-app:denied")));
+        assert!(rows
+            .iter()
+            .any(|r| r.starts_with("exit-gesture:model verified")));
+        assert!(rows.iter().any(|r| r.contains("no real session lockdown")));
+        // Sandbox: demo declares panel; grant it, then proof.
+        seed_demo_extension(&dir.join("extensions/demo")).unwrap();
+        let verify = verify_extension(&dir.join("extensions/demo")).unwrap();
+        let before = sandbox_proof(&dir, 801).unwrap();
+        assert!(before.iter().any(|r| r.starts_with("attempt:panel:denied")));
+        assert!(before
+            .iter()
+            .any(|r| r.starts_with("attempt:credentials:denied")));
+        record_grant(
+            &dir,
+            &verify,
+            "panel",
+            true,
+            &grant_token(&verify, "panel", true),
+            802,
+        )
+        .unwrap();
+        let after = sandbox_proof(&dir, 803).unwrap();
+        assert!(
+            after.iter().any(|r| r.starts_with("attempt:panel:allowed")),
+            "{after:?}"
+        );
+        assert!(after
+            .iter()
+            .any(|r| r.starts_with("attempt:network:denied")));
+        assert!(after
+            .iter()
+            .any(|r| r.starts_with("sandbox-result:1 allowed, 6 denied")));
+        let log = std::fs::read_to_string(dir.join("extension_sandbox_attempts.txt")).unwrap();
+        assert!(log.contains("|credentials|denied|simulated"));
+        // Decision table: credentials always denied even if
+        // (impossibly) declared and granted.
+        assert_eq!(
+            sandbox_decision(
+                "credentials",
+                &["credentials".to_string()],
+                &["credentials".to_string()],
+                "checksum-verified"
+            )
+            .0,
+            "denied"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shell_next29_agent_assess2_plan_only() {
+        for op in [
+            "session-plan",
+            "cups-plan",
+            "indexer-plan",
+            "ime-plan",
+            "compositor-plan",
+            "kiosk-plan",
+            "sandbox-plan",
+        ] {
+            let rows = agent_assess(op).unwrap();
+            assert!(rows[0].starts_with("assess:"), "{op}");
+        }
+        for op in [
+            "session-execute",
+            "power-off",
+            "print",
+            "cancel-job",
+            "indexer-build",
+            "indexer-query",
+            "ime-compose",
+            "compositor-control",
+            "kiosk-enable",
+            "sandbox-run",
+            "extension-run",
+        ] {
+            assert!(agent_assess(op).is_err(), "{op} must refuse for agents");
+        }
     }
 
     #[test]

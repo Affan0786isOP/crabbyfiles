@@ -2093,6 +2093,48 @@ default-apps registry/xdg-mime, compositor display apply,
 accountsservice/logind), live enforcement and real-host
 proof in TESTING_BACKLOG.
 
+## Closed 2026-12-19 (Shell host legs session/CUPS/indexer/IME/compositor/kiosk/sandbox, chief/shell-next29)
+
+Audit of base 3a83fed4 (shell-next28 executors landed;
+remaining legs were compositor/session/CUPS/indexer/IME/
+kiosk/accessibility, extension runtime/sandbox and
+display-manager guest): all seven executor candidates
+built for real where provable on this VM in `host_exec`,
+no substitution, existing panels not rebuilt. Executed vs
+modelled per leg:
+
+| Leg | Executed for real | Still modelled / owed |
+|---|---|---|
+| Session/power | fixed-argv `loginctl list-sessions/list-seats --no-legend` parsed to counts only (ids/users/seats redacted), `/run/user` numeric-dir count, seat entry count, XDG session env presence redacted, sysfs power-supply type counts, `/sys/power/state` + `mem_sleep` capability tokens; on this VM loginctl degraded (no logind), honestly | logind D-Bus calls, display-manager sign-in/switching, any power/session action execution (plans stay non-executing by design) |
+| CUPS/print | fixed-argv `lpstat -r/-p/-o/-d` parsed to scheduler/printer-by-state/queue/default counts (names, owners, titles redacted), CUPS socket stat, PPD count; on this VM all unavailable (no lpstat/CUPS), honestly | IPP requests, print/pause/cancel/reorder execution, supplies levels from a real printer |
+| Indexer/search | scoped walk with caps (2000 files, depth 8, 1 MiB content) and skip rules (symlinks counted, never followed; hidden/VCS/build dirs skipped), token index 0600 in scoped state, incremental added/changed/unchanged/removed, measured build/query, panel relative-path matches, counts-only agent form | indexing a real home directory at scale, inotify/watch updates, web provider (stays off by default) |
+| IME/accessibility | GTK/QT/XMODIFIERS/GLFW input-method and AT-SPI env presence redacted, AT-SPI bus socket stat (path never shown), candidate-window model execution in scoped state (counts only, no typed input accepted or stored), shortcut conflict re-check execution over panel state (finds the seeded alt-shift-print conflict) | real IME composition, AT-SPI registry/tree reads, binding shortcuts or changing contrast/magnifier/narrator live |
+| Compositor | WAYLAND_DISPLAY/DISPLAY/XDG_SESSION_TYPE/XDG_CURRENT_DESKTOP presence redacted, DRM card/connector/connected/EDID-presence counts (serials never parsed), window/desktop sync plan over modelled desktops/rules | compositor protocol calls, moving/focusing/launching windows, layout apply visible live |
+| Kiosk | launch-plan allowed/denied decisions over kiosk panel state incl. deny-by-default unknown apps, exit-gesture verification model with persisted counters in scoped state | real session lockdown/enforcement, admin-authenticated exit |
+| Extension sandbox | declared vs granted vs simulated attempted access decisions for panel/actions/tray/search/network/filesystem/credentials against real verification + grant ledger, deny by default, credentials always denied, attempt log 0600 | extension runtime executing third-party code under enforcement, cryptographic signature verification |
+
+Safety: probes are a fixed argv allowlist from fixed
+system paths, no shell, 2s timeout, output cap, counts/
+presence only (no user/session/printer names, serials,
+contents or environment values shown or journalled);
+scoped execution touches only the scoped state dir
+(absolute, symlinked components refused; indexer root
+explicit and read-only, index/state files 0600); no
+credential/unlock/power-execute/print-execute/cancel/
+compositor-control/kiosk-enable/extension-execute verb
+or CLI op exists, asserted in tests. Card buttons run the
+legs (Probe session/CUPS/IME/display, Build index, Kiosk
+proof, Sandbox proof; chrome i18n en/es/fr/de/ar). Agent
+verbs `hostlegs2_state` (sensitive, counts/journal tails)
+and `hostlegs2_assess` (host-confirmation-only, plan/
+assess only). Catalog 847 to 849 measured from the pin
+test. Remaining shell backlog: real-host proof of every
+leg in TESTING_BACKLOG (live logind/CUPS/compositor/IME/
+kiosk/accessibility bus, display-manager guest
+enforcement, extension runtime with cryptographic
+verification). No live enforcement beyond the scoped
+execution above is claimed.
+
 ## Closed 2026-12-19 (Shell host-leg executors, chief/shell-next28)
 
 Audit of base 5615ec5a (panel/design backlog empty; the

@@ -7,6 +7,63 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Shell host legs: session/CUPS/indexer/IME/compositor/kiosk/sandbox executors (2026-12-19)
+- **Next executor layer** behind the remaining host legs
+  (`host_exec`, all seven legs built, no substitution):
+  session/power read-only probes (fixed-argv `loginctl
+  list-sessions/list-seats --no-legend` parsed to counts
+  only, `/run/user` and seat entry counts, environment
+  presence redacted, sysfs power-supply type counts and
+  sleep-state capability tokens; action plans stay
+  non-executing, no power/session execution exists);
+  CUPS/print read-only probes (fixed-argv `lpstat
+  -r/-p/-o/-d` parsed to printer/queue counts with names,
+  owners and titles redacted, CUPS socket stat, PPD count;
+  no print/pause/cancel execution); a real scoped indexer
+  (walk with file/depth/size caps and skip rules, symlinks
+  counted and never followed, hidden/VCS/build dirs
+  skipped, token index written 0600 in the scoped state
+  dir, incremental added/changed/unchanged/removed counts,
+  measured build/query timing, panel query rows with
+  relative paths and counts-only agent form, queries never
+  logged or sent to a web provider); IME/accessibility
+  (input-method and AT-SPI environment presence redacted,
+  AT-SPI bus socket stat, candidate-window model execution
+  in scoped state with counts only and no typed input ever
+  accepted or stored, accessibility shortcut conflict
+  re-check execution over panel state); compositor
+  read-only probes (display/session environment presence
+  redacted, DRM card/connector/connected/EDID-presence
+  counts with serials never parsed, window/desktop sync
+  plan; no compositor control execution); kiosk lockdown
+  model execution in scoped state (launch-plan
+  allowed/denied decisions incl. deny-by-default unknown
+  apps, exit-gesture verification model with persisted
+  counters; no real session lockdown); and the extension
+  sandbox capability proof harness (declared vs granted vs
+  simulated attempted access for panel/actions/tray/
+  search/network/filesystem/credentials, deny by default,
+  credentials always denied, attempt log 0600; nothing
+  executes third-party code). Card buttons run the legs
+  (Probe session / Probe CUPS / Build index / Probe IME /
+  Probe display / Kiosk proof / Sandbox proof, chrome i18n
+  en/es/fr/de/ar); CLI `surfaces hostexec session|cups|
+  indexer|ime|compositor|kiosk|sandbox|assess`. Two agent
+  verbs `hostlegs2_state` (sensitive, counts/journal tails
+  only) and `hostlegs2_assess` (host-confirmation-only,
+  plan/assess only; agents cannot run probes, power
+  actions, printing, indexing, composition, compositor
+  control, kiosk lockdown or third-party code; catalog
+  847 to 849, measured from the pin test). Absent host
+  services report unavailable/degraded, never fake-healthy
+  (on this VM: loginctl degraded with no logind, CUPS and
+  IME/AT-SPI unavailable, no compositor session). Remaining
+  shell backlog: real-host proof of every leg (live
+  logind/CUPS/compositor/IME/kiosk/accessibility bus,
+  display-manager guest enforcement, extension runtime
+  with cryptographic verification). No live enforcement
+  beyond the scoped execution above is claimed.
+
 ### Shell host-leg executors: repair/probes/layout/measured-perf/extension-verify/guest-isolation (2026-12-19)
 - **First real host legs** behind the shell-next27 panels
   (`host_exec`, all six candidates built, no substitution):

@@ -52,7 +52,8 @@
 //!                     for screenshot QA, e.g. storage.empty_trash)
 //!   CRABBY_SETTINGS_QUERY=<text>  (seed Settings search)
 //!   CRABBY_HOSTEXEC_CARD=probes|staterepair|perf|extensions|
-//!     layout|guest (render-only: run that non-destructive
+//!     layout|guest|session|cups|indexer|ime|compositor|
+//!     kiosk|sandbox (render-only: run that non-destructive
 //!     host leg in the scoped state dir and show its executed
 //!     rows on the matching card; destructive legs stay
 //!     host-confirmed CLI only)
@@ -12384,6 +12385,68 @@ fn hostexec_card_rows(leg: &str) -> Vec<String> {
             );
             rows
         }),
+        // Shell-next29 legs: read-only probes and scoped
+        // model/index execution; nothing destructive, no
+        // power/print/compositor/kiosk/code execution.
+        "session" => {
+            let rows = host_exec::session_power_rows(&|k| std::env::var(k).ok());
+            host_exec::journal(
+                &dir,
+                "session",
+                "probe",
+                "session/power probes executed read-only",
+                now,
+            );
+            Ok(rows)
+        }
+        "cups" => {
+            let rows = host_exec::cups_rows();
+            host_exec::journal(&dir, "cups", "probe", "CUPS probes executed read-only", now);
+            Ok(rows)
+        }
+        "indexer" => {
+            let corpus = dir.join("indexer").join("corpus");
+            let seeded = if corpus.is_dir() {
+                Ok(Vec::new())
+            } else {
+                host_exec::seed_demo_corpus(&dir)
+            };
+            seeded.and_then(|mut rows| {
+                let build = host_exec::build_index(&dir, &corpus, now)?;
+                rows.extend(build.rows());
+                rows.extend(host_exec::query_index(&dir, "indexer", false)?);
+                Ok(rows)
+            })
+        }
+        "ime" => Ok(host_exec::ime_a11y_rows(
+            &dir,
+            &|k| std::env::var(k).ok(),
+            now,
+        )),
+        "compositor" => {
+            let rows = host_exec::compositor_rows(&|k| std::env::var(k).ok());
+            host_exec::journal(
+                &dir,
+                "compositor",
+                "probe",
+                "compositor probes executed read-only",
+                now,
+            );
+            Ok(rows)
+        }
+        "kiosk" => host_exec::kiosk_proof(&dir, now),
+        "sandbox" => {
+            let ext = dir.join("extensions").join("demo");
+            let seeded = if ext.join("manifest.txt").is_file() {
+                Ok(Vec::new())
+            } else {
+                host_exec::seed_demo_extension(&ext)
+            };
+            seeded.and_then(|mut rows| {
+                rows.extend(host_exec::sandbox_proof(&dir, now)?);
+                Ok(rows)
+            })
+        }
         _ => Err(format!("unknown host leg {leg}")),
     };
     match result {
@@ -12409,6 +12472,13 @@ fn group_card21(
             || r.starts_with("extension-verify:")
             || r.starts_with("layout-diff:")
             || r.starts_with("guest-isolation:")
+            || r.starts_with("session-power:")
+            || r.starts_with("cups-print:")
+            || r.starts_with("indexer-build:")
+            || r.starts_with("ime-accessibility:")
+            || r.starts_with("compositor:")
+            || r.starts_with("kiosk-lockdown:")
+            || r.starts_with("sandbox-proof:")
     }) {
         // Shell-next28 executor result view: real executed
         // rows (scan findings, probe outcomes incl.
@@ -13630,12 +13700,12 @@ fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<
             ],
             shell.locale.t("print_queue_depth").into(),
             vec![
-                "Pause all".into(),
+                shell.locale.t("probe_cups").into(),
                 "Queue plan".into(),
                 "Supplies plan".into(),
                 shell.locale.t("refresh").into(),
             ],
-            "Queue model stored; CUPS leg prints, nothing printed from here.",
+            "Read-only CUPS probes execute (counts only); nothing printed, paused or cancelled from here.",
             "Print queue state loads on the next surface poll.",
         ),
         "flyout-depth" => group_card21(
@@ -13753,12 +13823,12 @@ fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<
             ],
             shell.locale.t("search_provider_depth").into(),
             vec![
-                "Providers plan".into(),
+                shell.locale.t("build_index").into(),
                 "Web plan".into(),
                 "Privacy plan".into(),
                 shell.locale.t("refresh").into(),
             ],
-            "Queries never logged; search/indexer leg runs real searches.",
+            "Scoped indexer build/query executes locally; queries never logged or sent to the web.",
             "Search provider state loads on the next surface poll.",
         ),
         "session-power-depth" => group_card21(
@@ -13766,12 +13836,12 @@ fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<
             &["session:", "entry:", "confirmations:", "privacy:"],
             shell.locale.t("session_power_depth").into(),
             vec![
-                "Power plan".into(),
+                shell.locale.t("probe_session").into(),
                 "Restore plan".into(),
                 "Lock plan".into(),
                 shell.locale.t("refresh").into(),
             ],
-            "Plans only; session leg owns sign-out, switching and power.",
+            "Read-only session/power probes execute; action plans never execute from here.",
             "Session and power state loads on the next surface poll.",
         ),
         "window-rules-depth" => group_card21(
@@ -13779,12 +13849,12 @@ fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<
             &["rules:", "rule:", "memory:", "privacy:"],
             shell.locale.t("window_rules_depth").into(),
             vec![
-                "Rules plan".into(),
+                shell.locale.t("probe_compositor").into(),
                 "Conflicts plan".into(),
                 "Apply plan".into(),
                 shell.locale.t("refresh").into(),
             ],
-            "Rule model stored; compositor leg applies windows live.",
+            "Read-only display probes + sync plan execute; no window moved or launched live.",
             "Window rules state loads on the next surface poll.",
         ),
         "input-method-depth" => group_card21(
@@ -13792,12 +13862,12 @@ fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<
             &["methods:", "method:", "switching:", "privacy:"],
             shell.locale.t("input_method_depth").into(),
             vec![
-                "Methods plan".into(),
+                shell.locale.t("probe_ime").into(),
                 "Candidate plan".into(),
                 "Privacy plan".into(),
                 shell.locale.t("refresh").into(),
             ],
-            "Typed content never stored; input-method leg composes live.",
+            "IME/AT-SPI probes + candidate model execute; typed content never stored.",
             "Input methods state loads on the next surface poll.",
         ),
         "layout-backup-depth" => group_card21(
@@ -13818,12 +13888,12 @@ fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<
             &["kiosk:", "app:", "lockdown:", "enforcement:"],
             shell.locale.t("kiosk_assigned_access").into(),
             vec![
-                "Kiosk plan".into(),
+                shell.locale.t("kiosk_proof").into(),
                 "Lockdown plan".into(),
                 "Exit plan".into(),
                 shell.locale.t("refresh").into(),
             ],
-            "Model only; compositor/session leg enforces assigned access.",
+            "Launch-plan + exit-gesture model executes in scoped state; no real lockdown.",
             "Kiosk and assigned access state loads on the next surface poll.",
         ),
         "shell-diagnostics-depth" => group_card21(
@@ -13849,7 +13919,7 @@ fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<
                 "Contrast plan".into(),
                 shell.locale.t("refresh").into(),
             ],
-            "Bindings checked against Input; input leg binds live.",
+            "Conflict re-check executes over panel state; no shortcut binds live.",
             "Accessibility shortcuts state loads on the next surface poll.",
         ),
         "extension-host-depth" => group_card21(
@@ -13858,11 +13928,11 @@ fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<
             shell.locale.t("shell_extension_host").into(),
             vec![
                 shell.locale.t("verify_extension").into(),
-                "Sandbox plan".into(),
+                shell.locale.t("sandbox_proof").into(),
                 "Trust plan".into(),
                 shell.locale.t("refresh").into(),
             ],
-            "Offline checksum verification executes; no third-party code runs, grants are recorded decisions.",
+            "Checksum verify + sandbox proof execute; no third-party code runs, deny by default.",
             "Extension host state loads on the next surface poll.",
         ),
         "host-leg-executor-depth" => group_card21(
@@ -17133,15 +17203,9 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                 }
 
                                 ("print-queue-depth", 0) => {
-                                    let out = shell.print_queue_depth.apply(
-                                        PanelAction::Set {
-                                            key: "pause_all".into(),
-                                            value: "true".into(),
-                                        },
-                                        true,
-                                    );
-                                    shell.status = out.message;
-                                    shell.refresh_surface_caches();
+                                    shell.printqueue_lines = hostexec_card_rows("cups");
+                                    shell.status =
+                                        "CUPS probes executed read-only; nothing printed".into();
                                 }
                                 ("print-queue-depth", 1) => {
                                     shell.printqueue_lines =
@@ -17267,9 +17331,8 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                     shell.status = "Banner actions: preview only".into();
                                 }
                                 ("search-provider-depth", 0) => {
-                                    shell.searchproviders_lines =
-                                        shell.search_provider_depth.plan_rows("providers-plan", "");
-                                    shell.status = "Search providers: preview only".into();
+                                    shell.searchproviders_lines = hostexec_card_rows("indexer");
+                                    shell.status = "Scoped index built and queried locally".into();
                                 }
                                 ("search-provider-depth", 1) => {
                                     shell.searchproviders_lines =
@@ -17283,9 +17346,9 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                     shell.status = "Search privacy: queries never logged".into();
                                 }
                                 ("session-power-depth", 0) => {
-                                    shell.sessionpower_lines =
-                                        shell.session_power_depth.plan_rows("power-plan", "");
-                                    shell.status = "Session and power: preview only".into();
+                                    shell.sessionpower_lines = hostexec_card_rows("session");
+                                    shell.status =
+                                        "Session/power probes executed; plans never execute".into();
                                 }
                                 ("session-power-depth", 1) => {
                                     shell.sessionpower_lines =
@@ -17298,9 +17361,8 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                     shell.status = "Lock: preview only".into();
                                 }
                                 ("window-rules-depth", 0) => {
-                                    shell.windowrules_lines =
-                                        shell.window_rules_depth.plan_rows("rules-plan", "");
-                                    shell.status = "Window rules: preview only".into();
+                                    shell.windowrules_lines = hostexec_card_rows("compositor");
+                                    shell.status = "Display probes executed read-only".into();
                                 }
                                 ("window-rules-depth", 1) => {
                                     shell.windowrules_lines =
@@ -17313,9 +17375,9 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                     shell.status = "Window rules apply: preview only".into();
                                 }
                                 ("input-method-depth", 0) => {
-                                    shell.inputmethod_lines =
-                                        shell.input_method_depth.plan_rows("methods-plan", "");
-                                    shell.status = "Input methods: preview only".into();
+                                    shell.inputmethod_lines = hostexec_card_rows("ime");
+                                    shell.status =
+                                        "IME/AT-SPI probes + candidate model executed".into();
                                 }
                                 ("input-method-depth", 1) => {
                                     shell.inputmethod_lines =
@@ -17343,9 +17405,9 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                     shell.status = "Layout backup: secrets excluded".into();
                                 }
                                 ("kiosk-depth", 0) => {
-                                    shell.kiosk_lines =
-                                        shell.kiosk_assigned_access.plan_rows("kiosk-plan", "");
-                                    shell.status = "Kiosk: preview only".into();
+                                    shell.kiosk_lines = hostexec_card_rows("kiosk");
+                                    shell.status =
+                                        "Kiosk model proof executed; no real lockdown".into();
                                 }
                                 ("kiosk-depth", 1) => {
                                     shell.kiosk_lines =
@@ -17380,10 +17442,8 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                     shell.status = "Accessibility shortcuts: preview only".into();
                                 }
                                 ("accessibility-shortcuts-depth", 1) => {
-                                    shell.a11yshortcuts_lines = shell
-                                        .accessibility_shortcuts_depth
-                                        .plan_rows("conflicts-plan", "");
-                                    shell.status = "Shortcut conflicts: preview only".into();
+                                    shell.a11yshortcuts_lines = hostexec_card_rows("ime");
+                                    shell.status = "Shortcut conflict re-check executed".into();
                                 }
                                 ("accessibility-shortcuts-depth", 2) => {
                                     shell.a11yshortcuts_lines = shell
@@ -17396,9 +17456,8 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                     shell.status = "Extension verify executed offline".into();
                                 }
                                 ("extension-host-depth", 1) => {
-                                    shell.extensions_lines =
-                                        shell.shell_extension_host.plan_rows("sandbox-plan", "");
-                                    shell.status = "Extension sandbox: deny by default".into();
+                                    shell.extensions_lines = hostexec_card_rows("sandbox");
+                                    shell.status = "Sandbox proof executed; deny by default".into();
                                 }
                                 ("extension-host-depth", 2) => {
                                     shell.extensions_lines =
@@ -20477,7 +20536,10 @@ fn surfaces_cli(args: &[String]) -> i32 {
         hostexec repair scan|execute <confirm-token>|reset-plan <module>|reset <module> <confirm-token> | \
         hostexec probes run | hostexec layout export|diff|apply <confirm-token>|rollback-plan <backup>|rollback <backup> <confirm-token> | \
         hostexec perf measure | hostexec extensions seed-demo|verify|grant <capability> <confirm-token>|revoke-grant <capability> <confirm-token>|ledger | \
-        hostexec guest seed-demo|proof|wipe <confirm-token> | hostexec assess <repair-plan|probe-plan|layout-plan|perf-plan|extension-plan|guest-plan>";
+        hostexec guest seed-demo|proof|wipe <confirm-token> | hostexec session probe | hostexec cups probe | \
+        hostexec indexer seed-demo|build [abs-root]|query <term>|counts | hostexec ime probe | \
+        hostexec compositor probe | hostexec kiosk proof | hostexec sandbox proof | \
+        hostexec assess <repair-plan|probe-plan|layout-plan|perf-plan|extension-plan|guest-plan|session-plan|cups-plan|indexer-plan|ime-plan|compositor-plan|kiosk-plan|sandbox-plan>";
     let confirm = args.iter().any(|a| a == "--confirm");
     let args: Vec<&str> = args
         .iter()
@@ -23003,7 +23065,7 @@ fn hostexec_cli(args: &[&str], now: i64) -> i32 {
         1
     };
     let usage = || -> i32 {
-        eprintln!("surfaces hostexec: usage: hostexec repair scan|execute <token>|reset-plan <module>|reset <module> <token> | probes run | layout export|diff|apply <token>|rollback-plan <backup>|rollback <backup> <token> | perf measure | extensions seed-demo|verify|grant <cap> <token>|revoke-grant <cap> <token>|ledger | guest seed-demo|proof|wipe <token> | assess <plan>");
+        eprintln!("surfaces hostexec: usage: hostexec repair scan|execute <token>|reset-plan <module>|reset <module> <token> | probes run | layout export|diff|apply <token>|rollback-plan <backup>|rollback <backup> <token> | perf measure | extensions seed-demo|verify|grant <cap> <token>|revoke-grant <cap> <token>|ledger | guest seed-demo|proof|wipe <token> | session probe | cups probe | indexer seed-demo|build [abs-root]|query <term>|counts | ime probe | compositor probe | kiosk proof | sandbox proof | assess <plan>");
         2
     };
     match args {
@@ -23142,6 +23204,60 @@ fn hostexec_cli(args: &[&str], now: i64) -> i32 {
             Err(e) => fail(e),
         },
         ["guest", "wipe", token] => match host_exec::guest_wipe(&dir.join("users"), token, now) {
+            Ok(rows) => print(rows),
+            Err(e) => fail(e),
+        },
+        // Shell-next29 legs. Probes are read-only; indexer/
+        // candidate/kiosk/sandbox execution is scoped-state
+        // only. No power/print/compositor/kiosk/code execution
+        // arm exists.
+        ["session", "probe"] => {
+            let rows = host_exec::session_power_rows(&|k| std::env::var(k).ok());
+            host_exec::journal(&dir, "session", "probe", "session/power probes executed read-only", now);
+            print(rows)
+        }
+        ["cups", "probe"] => {
+            let rows = host_exec::cups_rows();
+            host_exec::journal(&dir, "cups", "probe", "CUPS probes executed read-only", now);
+            print(rows)
+        }
+        ["indexer", "seed-demo"] => match host_exec::seed_demo_corpus(&dir) {
+            Ok(rows) => print(rows),
+            Err(e) => fail(e),
+        },
+        ["indexer", "build"] => {
+            let corpus = dir.join("indexer").join("corpus");
+            match host_exec::build_index(&dir, &corpus, now) {
+                Ok(build) => print(build.rows()),
+                Err(e) => fail(e),
+            }
+        }
+        ["indexer", "build", root] => {
+            match host_exec::build_index(&dir, std::path::Path::new(root), now) {
+                Ok(build) => print(build.rows()),
+                Err(e) => fail(e),
+            }
+        }
+        ["indexer", "query", term] => match host_exec::query_index(&dir, term, false) {
+            Ok(rows) => print(rows),
+            Err(e) => fail(e),
+        },
+        ["indexer", "counts"] => print(host_exec::index_counts(&dir)),
+        ["ime", "probe"] => print(host_exec::ime_a11y_rows(
+            &dir,
+            &|k| std::env::var(k).ok(),
+            now,
+        )),
+        ["compositor", "probe"] => {
+            let rows = host_exec::compositor_rows(&|k| std::env::var(k).ok());
+            host_exec::journal(&dir, "compositor", "probe", "compositor probes executed read-only", now);
+            print(rows)
+        }
+        ["kiosk", "proof"] => match host_exec::kiosk_proof(&dir, now) {
+            Ok(rows) => print(rows),
+            Err(e) => fail(e),
+        },
+        ["sandbox", "proof"] => match host_exec::sandbox_proof(&dir, now) {
             Ok(rows) => print(rows),
             Err(e) => fail(e),
         },
@@ -23340,6 +23456,35 @@ fn main() {
                 "guest" => {
                     shell.guestsession_lines = rows;
                     shell.settings_query = "guest-session-depth".into();
+                }
+                // Shell-next29 legs.
+                "session" => {
+                    shell.sessionpower_lines = rows;
+                    shell.settings_query = "session-power-depth".into();
+                }
+                "cups" => {
+                    shell.printqueue_lines = rows;
+                    shell.settings_query = "print-queue-depth".into();
+                }
+                "indexer" => {
+                    shell.searchproviders_lines = rows;
+                    shell.settings_query = "search-provider-depth".into();
+                }
+                "ime" => {
+                    shell.inputmethod_lines = rows;
+                    shell.settings_query = "input-method-depth".into();
+                }
+                "compositor" => {
+                    shell.windowrules_lines = rows;
+                    shell.settings_query = "window-rules-depth".into();
+                }
+                "kiosk" => {
+                    shell.kiosk_lines = rows;
+                    shell.settings_query = "kiosk-depth".into();
+                }
+                "sandbox" => {
+                    shell.extensions_lines = rows;
+                    shell.settings_query = "extension-host-depth".into();
                 }
                 _ => {}
             }

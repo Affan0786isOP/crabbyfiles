@@ -2522,6 +2522,91 @@ app, the testing still owed before the app can be called done.
       i18n, high-DPI; Windows/macOS/Linux real-host
       equivalents for every leg above. Previews and stored
       prefs here claim none of it.
+## Shell host legs session/CUPS/indexer/IME/compositor/kiosk/sandbox (2026-12-19, chief/shell-next29)
+- [x] Offline scoped tests + CLI smoke + screenshots
+      (2026-12-19): shell lib filtered (shell_panels 35,
+      agent:: 16, core:: 36, settings_applet_backends 9,
+      host_exec 12) 108 passed (103 base + 5 new
+      shell_next29 tests: session/CUPS/compositor probes
+      honest-unavailable with empty session env, lpstat
+      printer/queue parsers counts-only, action plans
+      non-executing; indexer seed/build/query/incremental
+      with hidden+symlink skips, index 0600, agent
+      counts-only query, bad-term refusals, journal
+      counts-only; IME env/AT-SPI unavailable, candidate
+      model counts persisted, a11y conflict re-check finds
+      alt-shift-print x2, disabled shortcuts ignored;
+      kiosk launch-plan allowed/denied/unknown-app,
+      exit-gesture model, sandbox denied-before-grant /
+      panel-allowed-after-grant / network+credentials
+      denied, attempt log, credentials decision table;
+      agent assess2 plan-only with every execute-shaped
+      op refused); shell bin 36 passed; crabby-agent
+      shell_apps 11 + catalog_pin 1 passed (catalog pin
+      measured 849 = 847 + 2 from the pin test failure
+      output, then updated and re-run green). CLI smoke in
+      an isolated HOME/scoped state dir only: session
+      probe (3 available / 2 degraded loginctl-no-logind /
+      5 unavailable on this VM), cups probe (0/0/6, no
+      lpstat/CUPS), indexer seed-demo/build/build
+      (incremental unchanged)/query (2 matches)/counts,
+      ime probe (0/0/6 + candidate model + conflict
+      re-check), compositor probe (1/0/4, no session),
+      kiosk proof, extensions seed-demo + sandbox proof
+      (0 allowed / 7 denied), assess session-plan/
+      sandbox-plan ok, assess power-off/print exit 1,
+      unknown op exit 2; index/journal/candidate/kiosk/
+      attempt-log files 0600. What was really executed:
+      everything above inside isolated test HOME /
+      explicitly scoped state dirs and read-only host
+      probes; what is modelled: see CORE_SUITE_GAPS
+      shell-next29 table (no logind/CUPS/IME/compositor/
+      kiosk/accessibility service on this VM, no D-Bus
+      call, no power/print/compositor/kiosk/code
+      execution). 21 screenshots (hostexec session-power/
+      cups-print/indexer-search/ime-a11y/compositor/
+      kiosk/sandbox-proof x Light/Dark/Glass, real
+      executor results incl. honest unavailable/degraded
+      from the isolated HOME via CRABBY_HOSTEXEC_CARD)
+      read visually, all 21 final renders (opaque Glass,
+      no overlap/truncation/tofu; rows shortened and
+      re-rendered twice after first reads, session trio
+      re-rendered a third time for the 5-digit-micros
+      truncation); gallery header == refs == disk == 2418
+      (2403 ### headings, 15 pre-existing grouped entries
+      untouched, refs/disk sets identical, no duplicate
+      refs; settings TOC 357 to 378). Pre-existing
+      warnings/failures documented, not chased: dead-code
+      warnings in settings.rs/settings_control_applets.rs/
+      shell_surfaces.rs, crabby-calendar/mail warnings,
+      the shell-next23 unreachable-pattern warning in
+      main.rs, and the pre-existing crabby-agent
+      calculator expected-value typo failure (not in the
+      scoped filter). Re-runs disclosed: shell_next29 lib
+      tests run after first compile, again after row
+      shortening (one compile-fix round for two unused
+      format args), filtered lib/bin/agent suites, then a
+      final full scoped re-run after docs/gallery
+      (108/36/12 passed, rustfmt check clean; catalog pin
+      re-run after the 849 update); CLI smoke
+      once with full log; renders three rounds as above.
+- [ ] Real-host proof: session/power probes and plans
+      against live logind and a display manager (guest
+      sessions, switching, wipe on sign-out); CUPS probes
+      and queue model against a real CUPS with printers
+      and queued jobs; indexer over a real home directory
+      at scale with watch updates; IME composition with a
+      real input method and AT-SPI registry/tree with a
+      screen reader; compositor probes and sync against a
+      live Wayland/X11 session with real monitors/EDID;
+      kiosk lockdown enforcement and admin exit in a real
+      session; extension runtime executing third-party
+      code under sandbox enforcement with cryptographic
+      signature verification; GUI pointer/keyboard
+      interaction with the new card buttons; native-speaker
+      i18n review; high-DPI; Windows/macOS/Linux real-host
+      runs. No live enforcement beyond the scoped
+      execution is claimed until then.
 ## Shell host-leg executors (2026-12-19, chief/shell-next28)
 - [x] Offline scoped tests + CLI smoke + screenshots
       (2026-12-19): shell lib filtered (shell_panels,
