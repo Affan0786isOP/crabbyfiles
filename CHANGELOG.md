@@ -7,6 +7,45 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Shell journal buttons, taskbar pins, digest, search federation (2026-12-19)
+- **Settings journal GUI closed**: the Settings "history"
+  panel gains real Undo/Redo buttons (plus Ctrl+Z /
+  Ctrl+Shift+Z / Ctrl+Y while the panel is open) sharing one
+  journal step with the agent verbs and new
+  `crabby-shell settings undo|redo --confirm`. Redacted and
+  bulk reset/import/profile entries are skipped and counted,
+  never guessed; a refusal restores the cursor exactly, and
+  bulk markers can no longer block earlier undo entries.
+  GUI, quick-settings sliders and CLI settings writes now
+  journal like agent writes. No credential/unlock verb.
+- **Taskbar pins are a shared surface**: `TaskbarSurface`
+  wraps the pin store + jump lists (atomic 0600, legacy
+  config pins migrated on first load, model cap 64 instead
+  of the GUI's old 10). GUI pin/unpin/move, the pinned-app
+  menu (jump recents/tasks, clear recents, move left/right;
+  close-window omitted, no compositor channel), unread
+  badges derived from the notification center, CLI
+  `surfaces taskbar ...` and agent
+  `shell.taskbar_pins`/`shell.taskbar_pin_apply` all use it.
+  Pinning validates against known apps; nothing launches.
+- **Notification digest is live**: persisted opt-in policy
+  (off by default; schedules, per-app immediate/digest/
+  exclude rules, critical bypass), held state, toast
+  holding, scheduled + manual release with per-app summary,
+  Notifications digest bar (turn on/off, release now), CLI
+  `surfaces notifications digest ...` and agent
+  `shell.digest_state`/`shell.digest_apply`. Disabling
+  releases everything held; invalid policies refuse.
+- **Search federation reaches the overlay**: the federation
+  planner now breaks overlay score ties within groups
+  (tier, pinned boost from Start/taskbar pins, cross-source
+  app/recent dedup) without shrinking recall, and Settings
+  > Search private mode / record-queries off suppresses
+  recents and history display/recording in the GUI. The
+  agent search path still receives no recents or files.
+- Catalog pin 721 to 725 (taskbar pins x2, digest x2;
+  pin reads are sensitive: recent paths and routine).
+
 ### Shell surfaces shared-model: wm/desktop parity, lock enforcement, settings journal (2026-12-19)
 - **One window model, no bypass**: `WindowSurface` loses
   `DerefMut` and its public manager field; launch/seed/

@@ -2329,3 +2329,41 @@ app, the testing still owed before the app can be called done.
       host backends (rfkill/mimeapps/autostart legs);
       screen-reader/native-speaker pass for history Chrome
       strings; high-DPI renders
+
+## Shell journal/taskbar/digest/search (2026-12-19, chief/shell-next13)
+- [x] Offline unit tests (j1, debuginfo=0, incremental=0;
+      disk-quota failures on two attempts were retried, not
+      counted): crabby-shell lib filtered
+      settings_change_history+shell_surfaces+
+      notification_digest+taskbar_pins+search_overlay_model
+      58 passed, 1 failed (federation tier order outranked
+      frecency); after making overlay score primary and
+      federation the score-tiebreak, the 2 affected search
+      tests passed. crabby-agent catalog 2 passed (pin 725
+      measured), shell+settings 11 passed (journal undo/redo
+      through registry, no lock/login verb, sensitive gate)
+- [x] CLI smoke in isolated data/config/settings dirs:
+      settings set unconfirmed refused, confirmed set
+      journaled, history can-undo, undo/redo --confirm
+      round-trip 60%<->55%; surfaces taskbar list/pin/move
+      (unconfirmed refused, legacy pins migrated, badges);
+      surfaces notifications digest state/on/schedule
+      07:30/release/off (unconfirmed refused). Stores 0600
+- [x] Headless Light/Dark/Glass renders visually verified
+      (all 12 read; Glass panels opaque, no overlap):
+      Settings history Undo/Redo buttons (redacted entry
+      hidden), Notifications digest bar (on, 2 held,
+      releases, Turn off/Release now), taskbar jump menu
+      (jump recent, unpin, clear recents, move left/right),
+      search federation overlay (files: Apps+Settings
+      groups). Gallery 2181 to 2193 exact
+      (header == refs == disk == TOC == 2193)
+- [ ] Real-host proof: GUI Undo/Redo buttons + Ctrl+Z/Y
+      pointer/keyboard in a live session and against real
+      host backends; taskbar badges/jump recents/close-window
+      against a real compositor/EWMH; digest holding and
+      scheduled release across real time/DST with the real
+      notification server and DND; search private mode with
+      real recents/history; screen-reader and native-speaker
+      i18n pass for history/digest/taskbar strings;
+      high-DPI renders; Windows/macOS/Linux compositors

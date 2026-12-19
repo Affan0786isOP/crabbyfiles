@@ -41,9 +41,10 @@ use crate::session_restore::{
     SessionRestorePlan, SessionRestorePolicy,
 };
 use crate::shell_surfaces::{
-    DesktopAction, DesktopSurface, LockAction, LockSurface, NotificationAction2,
+    DesktopAction, DesktopSurface, DigestAction, LockAction, LockSurface, NotificationAction2,
     NotificationSurface, ProgressAction, ProgressSurface, StartAction, StartSurface, StatusInputs,
-    SurfaceOutcome, TraySurface, TraySurfaceAction, WindowAction, WindowSurface,
+    SurfaceOutcome, TaskbarPinAction, TaskbarSurface, TraySurface, TraySurfaceAction, WindowAction,
+    WindowSurface,
 };
 use crate::start_menu_model::{GridCell, RecentKind, StartLayout};
 use crate::system_tray_model::AgendaEvent;
@@ -272,6 +273,8 @@ pub struct AgentApi {
     pub desktop: DesktopSurface,
     pub lock: LockSurface,
     pub windows: WindowSurface,
+    /// Taskbar pins/jump lists (shell-next13 shared surface).
+    pub taskbar: TaskbarSurface,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
     audit_dropped: usize,
@@ -301,6 +304,7 @@ impl AgentApi {
             desktop: DesktopSurface::in_memory(),
             lock: LockSurface::in_memory(),
             windows: WindowSurface::in_memory(),
+            taskbar: TaskbarSurface::in_memory(&[]),
             permissions,
             audit: Vec::new(),
             audit_dropped: 0,
@@ -319,6 +323,7 @@ impl AgentApi {
         self.desktop = DesktopSurface::load(data_dir);
         self.lock = LockSurface::load(data_dir);
         self.windows = WindowSurface::load(data_dir);
+        self.taskbar = TaskbarSurface::load(data_dir, &[]);
     }
 
     /// True when surfaces are attached to persisted stores
@@ -610,6 +615,25 @@ impl AgentApi {
             "Tray status cluster summary plus today's calendar agenda and next event",
         ));
         v.last_mut().unwrap().name = "tray_status";
+        // Shell-next13 surfaces: taskbar pins/jump lists and
+        // the notification digest policy (both were model-only
+        // beside ad-hoc GUI state).
+        v.push(read(
+            "Taskbar pins in order with jump-list recents and unread badges (app inventory + recent paths)",
+        ));
+        v.last_mut().unwrap().name = "taskbar_pins";
+        v.push(control(
+            "Apply a taskbar pin action: pin/unpin/move/clear recents for a known app (confirmation-gated; never launches)",
+        ));
+        v.last_mut().unwrap().name = "taskbar_pin_apply";
+        v.push(read(
+            "Notification digest policy state: enabled, schedules, held count, next release (routine class)",
+        ));
+        v.last_mut().unwrap().name = "digest_state";
+        v.push(control(
+            "Apply a digest policy action: enable/disable, schedule, per-app rule, critical bypass, release now (confirmation-gated)",
+        ));
+        v.last_mut().unwrap().name = "digest_apply";
         v
     }
 
@@ -2086,6 +2110,101 @@ impl AgentApi {
             out.message.clone(),
             out.is_applied(),
             "report state none or let it expire to clear",
+        );
+        Ok(out)
+    }
+
+    pub fn taskbar_pins(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("taskbar pins")?;
+        self.taskbar.reload();
+        let badges = self.taskbar.badges(self.notifications.items());
+        let mut out = Vec::new();
+        for (i, pin) in self.taskbar.pins.pins().iter().enumerate() {
+            out.push(format!(
+                "pin:{}:{}:{}:badge={}",
+                i + 1,
+                pin.app_id,
+                pin.label,
+                badges.count(&pin.app_id)
+            ));
+            if let Some(jump) = self.taskbar.jump.get(&pin.app_id) {
+                for recent in &jump.recent {
+                    out.push(format!("recent:{}:{}", pin.app_id, recent));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn taskbar_pin_apply(
+        &mut self,
+        action: TaskbarPinAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("taskbar_pin_apply", confirmed, now)?;
+        self.taskbar.reload();
+        let mut known = self.known_app_ids();
+        for pin in self.taskbar.pins.pins() {
+            known.insert(pin.app_id.clone());
+        }
+        let out = self.taskbar.apply(action, &known);
+        self.log(
+            now,
+            "taskbar_pin_apply",
+            out.message.clone(),
+            out.is_applied(),
+            "taskbar pins can be changed again from the taskbar or this verb",
+        );
+        Ok(out)
+    }
+
+    pub fn digest_state(&mut self, now: i64, tz_offset_secs: i64) -> Result<Vec<String>, String> {
+        self.read_gate("notification digest state")?;
+        self.notif_surface.reload_digest();
+        let plan = self
+            .notif_surface
+            .digest_plan(self.notifications.items(), now, tz_offset_secs);
+        let mut out = vec![
+            format!("enabled:{}", self.notif_surface.digest.enabled),
+            format!(
+                "critical_bypass:{}",
+                self.notif_surface.digest.critical_bypass
+            ),
+            format!("held:{}", self.notif_surface.digest_held.len()),
+            format!("summary:{}", plan.summary()),
+        ];
+        for sc in &self.notif_surface.digest.schedules {
+            out.push(format!(
+                "schedule:{}:{}:mask={}:{}",
+                sc.id,
+                sc.label(),
+                sc.weekday_mask,
+                if sc.enabled { "on" } else { "off" }
+            ));
+        }
+        for rule in &self.notif_surface.digest.app_rules {
+            out.push(format!("rule:{}:{}", rule.app, rule.mode.id()));
+        }
+        Ok(out)
+    }
+
+    pub fn digest_apply(
+        &mut self,
+        action: DigestAction,
+        confirmed: bool,
+        now: i64,
+        tz_offset_secs: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("digest_apply", confirmed, now)?;
+        self.notif_surface.reload_digest();
+        let out = self.notif_surface.apply_digest(action, now, tz_offset_secs);
+        self.log(
+            now,
+            "digest_apply",
+            out.message.clone(),
+            out.is_applied(),
+            "digest policy can be changed again from Notifications or this verb",
         );
         Ok(out)
     }

@@ -133,6 +133,10 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "desktop_state"
                 | "window_state"
                 | "tray_status"
+                // Taskbar pins name apps + jump recents are
+                // recent paths; digest state reveals routine.
+                | "taskbar_pins"
+                | "digest_state"
         ) | (
             "notifications",
             // list/search carry titles/bodies; list_schedules
@@ -1413,6 +1417,29 @@ impl SemanticApp for ShellApp {
                     "desktop_state" | "lock_policy_state" | "window_state" | "tray_status" => {
                         (false, schema(&[]))
                     }
+                    "taskbar_pins" | "digest_state" => (false, schema(&[])),
+                    "taskbar_pin_apply" => (
+                        true,
+                        schema(&[
+                            ("op", "string", true),
+                            ("app_id", "string", false),
+                            ("label", "string", false),
+                            ("delta", "integer", false),
+                        ]),
+                    ),
+                    "digest_apply" => (
+                        true,
+                        schema(&[
+                            ("op", "string", true),
+                            ("on", "boolean", false),
+                            ("id", "string", false),
+                            ("minute_of_day", "integer", false),
+                            ("weekday_mask", "integer", false),
+                            ("enabled", "boolean", false),
+                            ("app", "string", false),
+                            ("mode", "string", false),
+                        ]),
+                    ),
                     "desktop_apply" => (
                         true,
                         schema(&[("op", "string", true), ("value", "string", false)]),
@@ -2884,6 +2911,104 @@ impl SemanticApp for ShellApp {
                     Json::Arr(rows.into_iter().map(Json::s).collect()),
                 )]))
             }
+            "taskbar_pins" => {
+                let rows = self.api.taskbar_pins().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "taskbar_pin_apply" => {
+                use crabby_shell::shell_surfaces::TaskbarPinAction;
+                let app_id = opt_str(args, "app_id").unwrap_or("").to_string();
+                let action = match arg_str(args, "op")? {
+                    "pin" => TaskbarPinAction::Pin {
+                        app_id,
+                        label: opt_str(args, "label").unwrap_or("").into(),
+                    },
+                    "unpin" => TaskbarPinAction::Unpin { app_id },
+                    "move" => TaskbarPinAction::Move {
+                        app_id,
+                        delta: opt_u64(args, "delta").unwrap_or(1) as i32,
+                    },
+                    "move_left" => TaskbarPinAction::Move { app_id, delta: -1 },
+                    "move_right" => TaskbarPinAction::Move { app_id, delta: 1 },
+                    "clear_recent" => TaskbarPinAction::ClearRecent { app_id },
+                    other => {
+                        return Err(BusError::InvalidInput {
+                            reason: format!("unknown taskbar pin action {other:?}"),
+                        })
+                    }
+                };
+                let out = self
+                    .api
+                    .taskbar_pin_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        ("status", Json::s(out.status.as_str())),
+                        ("message", Json::s(out.message)),
+                    ]),
+                    "taskbar pins can be changed again from the taskbar or shell.taskbar_pin_apply",
+                )
+            }
+            "digest_state" => {
+                let tz = crabby_shell::shell_surfaces::local_tz_offset_secs(now);
+                let rows = self.api.digest_state(now, tz).map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "digest_apply" => {
+                use crabby_shell::notification_digest::AppDigestMode;
+                use crabby_shell::shell_surfaces::DigestAction;
+                let action = match arg_str(args, "op")? {
+                    "set_enabled" => DigestAction::SetEnabled {
+                        on: opt_bool(args, "on", false),
+                    },
+                    "set_schedule" => DigestAction::SetSchedule {
+                        id: opt_str(args, "id").unwrap_or("").into(),
+                        minute_of_day: opt_u64(args, "minute_of_day").unwrap_or(0) as u16,
+                        weekday_mask: opt_u64(args, "weekday_mask").unwrap_or(0x7f) as u8,
+                        enabled: opt_bool(args, "enabled", true),
+                    },
+                    "set_app_rule" => DigestAction::SetAppRule {
+                        app: opt_str(args, "app").unwrap_or("").into(),
+                        mode: match opt_str(args, "mode") {
+                            None | Some("clear") => None,
+                            Some(m) => Some(AppDigestMode::from_id(m).ok_or_else(|| {
+                                BusError::InvalidInput {
+                                    reason: format!(
+                                        "mode must be immediate, digest, exclude, or clear, not {m:?}"
+                                    ),
+                                }
+                            })?),
+                        },
+                    },
+                    "set_critical_bypass" => DigestAction::SetCriticalBypass {
+                        on: opt_bool(args, "on", true),
+                    },
+                    "release_now" => DigestAction::ReleaseNow,
+                    other => {
+                        return Err(BusError::InvalidInput {
+                            reason: format!("unknown digest action {other:?}"),
+                        })
+                    }
+                };
+                let tz = crabby_shell::shell_surfaces::local_tz_offset_secs(now);
+                let out = self
+                    .api
+                    .digest_apply(action, confirmed, now, tz)
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        ("status", Json::s(out.status.as_str())),
+                        ("message", Json::s(out.message)),
+                    ]),
+                    "digest policy can be changed again from Notifications or shell.digest_apply",
+                )
+            }
             other => Err(unknown("shell", other)),
         }
     }
@@ -3001,6 +3126,19 @@ impl SettingsApp {
         // a journal failure never undoes the settings write,
         // it is surfaced by history simply not growing.
         if self.journal.record(key, old, new, source, now).is_ok() {
+            if let Some(path) = &self.journal_path {
+                let _ = self.journal.save_to(path);
+            }
+        }
+    }
+
+    fn record_journal_marker(
+        &mut self,
+        key: &str,
+        source: crabby_shell::settings_change_history::ChangeSource,
+        now: i64,
+    ) {
+        if self.journal.record_marker(key, source, now).is_ok() {
             if let Some(path) = &self.journal_path {
                 let _ = self.journal.save_to(path);
             }
@@ -3160,13 +3298,12 @@ impl SemanticApp for SettingsApp {
                     .api
                     .reset(opt_str(args, "target"), confirmed)
                     .map_err(err)?;
-                self.record_journal(
+                self.record_journal_marker(
                     "settings.reset",
-                    None,
-                    Some(&target),
                     crabby_shell::settings_change_history::ChangeSource::Reset,
                     now,
                 );
+                let _ = &target;
                 mutated(
                     Json::obj(vec![("status", Json::s(status))]),
                     "no undo for reset",
@@ -3233,8 +3370,8 @@ impl SemanticApp for SettingsApp {
                     .collect();
                 read(Json::obj(vec![
                     ("journal", Json::Arr(journal)),
-                    ("can_undo", Json::Bool(self.journal.can_undo())),
-                    ("can_redo", Json::Bool(self.journal.can_redo())),
+                    ("can_undo", Json::Bool(self.journal.can_undo_change())),
+                    ("can_redo", Json::Bool(self.journal.can_redo_change())),
                     (
                         "entries",
                         Json::Arr(
@@ -3290,10 +3427,8 @@ impl SemanticApp for SettingsApp {
                     "settings.import",
                     &format!("{} keys (agent)", preview.changed.len()),
                 );
-                self.record_journal(
+                self.record_journal_marker(
                     "settings.import",
-                    None,
-                    Some(&format!("{} keys", preview.changed.len())),
                     crabby_shell::settings_change_history::ChangeSource::Import,
                     now,
                 );
@@ -3309,27 +3444,28 @@ impl SemanticApp for SettingsApp {
                 if !confirmed {
                     return Err(err(format!("settings.{action} requires host confirmation")));
                 }
-                let step = if action == "undo_change" {
-                    self.journal.undo()
-                } else {
-                    self.journal.redo()
-                };
-                let Some((id, value)) = step else {
-                    return Ok(mutated(
-                        Json::obj(vec![
-                            ("status", Json::s("nothing to undo or redo (redacted changes are skipped, never guessed)")),
-                            ("can_undo", Json::Bool(self.journal.can_undo())),
-                            ("can_redo", Json::Bool(self.journal.can_redo())),
-                        ]),
-                        "journal unchanged",
-                    )?);
-                };
-                // Re-validate through the settings set path; a
-                // crafted journal cannot smuggle an invalid or
-                // sensitive value past it. On refusal, restore
-                // the journal cursor so state stays honest.
-                match self.api.set(&id, value.as_deref().unwrap_or(""), true) {
-                    Ok((effect, status)) => {
+                // Shared journal step (GUI buttons + CLI run
+                // the same code): redacted/bulk entries skipped
+                // and counted, re-validated through the set
+                // path, cursor restored exactly on refusal.
+                let mut effect = crabby_shell::settings::Effect::None;
+                let result = crabby_shell::settings_change_history::apply_journal_step(
+                    &mut self.journal,
+                    action == "undo_change",
+                    |id, value| {
+                        self.api.set(id, value, true).map(|(e, status)| {
+                            effect = e;
+                            status
+                        })
+                    },
+                );
+                match result {
+                    Ok(crabby_shell::settings_change_history::JournalStep::Applied {
+                        id,
+                        status,
+                        skipped_redacted,
+                        ..
+                    }) => {
                         if let Some(path) = &self.journal_path {
                             let _ = self.journal.save_to(path);
                         }
@@ -3338,20 +3474,25 @@ impl SemanticApp for SettingsApp {
                                 ("id", Json::s(&id)),
                                 ("status", Json::s(status)),
                                 ("effect", Json::s(format!("{effect:?}"))),
-                                ("can_undo", Json::Bool(self.journal.can_undo())),
-                                ("can_redo", Json::Bool(self.journal.can_redo())),
+                                ("skipped_redacted", Json::Num(skipped_redacted as f64)),
+                                ("can_undo", Json::Bool(self.journal.can_undo_change())),
+                                ("can_redo", Json::Bool(self.journal.can_redo_change())),
                             ]),
                             "redo_change reapplies it",
                         )
                     }
-                    Err(e) => {
-                        if action == "undo_change" {
-                            let _ = self.journal.redo();
-                        } else {
-                            let _ = self.journal.undo();
-                        }
-                        Err(err(e))
-                    }
+                    Ok(crabby_shell::settings_change_history::JournalStep::Nothing {
+                        skipped_redacted,
+                    }) => Ok(mutated(
+                        Json::obj(vec![
+                            ("status", Json::s("nothing to undo or redo (redacted changes are skipped, never guessed)")),
+                            ("skipped_redacted", Json::Num(skipped_redacted as f64)),
+                            ("can_undo", Json::Bool(self.journal.can_undo_change())),
+                            ("can_redo", Json::Bool(self.journal.can_redo_change())),
+                        ]),
+                        "journal unchanged",
+                    )?),
+                    Err(e) => Err(err(e)),
                 }
             }
             "audit" => read(Json::obj(vec![(

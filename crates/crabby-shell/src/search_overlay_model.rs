@@ -226,6 +226,14 @@ pub struct SearchCorpus {
     pub include_suite_apps: bool,
     /// Include shell actions + panel openers.
     pub include_actions: bool,
+    /// Private session (Settings > Search history): recents
+    /// are suppressed, history is neither shown nor recorded,
+    /// and the federation planner gets the private policy.
+    pub private_mode: bool,
+    /// Pinned app ids (Start/taskbar) for the federation
+    /// within-tier boost. Host-supplied, never from a store
+    /// file the search layer trusts blindly.
+    pub pinned_ids: Vec<String>,
 }
 
 impl SearchCorpus {
@@ -239,6 +247,8 @@ impl SearchCorpus {
             recents: Vec::new(),
             include_suite_apps: true,
             include_actions: true,
+            private_mode: false,
+            pinned_ids: Vec::new(),
         }
     }
 }
@@ -489,16 +499,84 @@ pub fn search(
         }
     }
 
+    // Federation layer (shell-next13): the Start/search
+    // federation planner was agent-only while the overlay kept
+    // its own ranking. The plan now orders results within
+    // each group as the score-tiebreak (tier, pinned
+    // within-tier boost, cross-source dedup) and enforces the privacy
+    // policy; overlay-only matches the planner's matcher does
+    // not rank keep their score order after planned rows, so
+    // recall never shrinks. Private mode suppresses recents
+    // entirely (count only, no titles leak into the plan).
+    if corpus.private_mode {
+        for (kind, results) in by_kind.iter_mut() {
+            if *kind == ResultKind::Recent {
+                results.clear();
+            }
+        }
+    }
+    let pinned_refs: Vec<&str> = corpus.pinned_ids.iter().map(String::as_str).collect();
+    let candidates =
+        crate::start_search_federation::candidates_from_corpus(corpus, &[], &pinned_refs);
+    let policy = crate::start_search_federation::PrivacyPolicy {
+        private_mode: corpus.private_mode,
+        ..crate::start_search_federation::PrivacyPolicy::default()
+    };
+    let plan = crate::start_search_federation::plan_federation(
+        query,
+        &candidates,
+        &policy,
+        crate::start_search_federation::Caps {
+            per_source: [50, 50, 50, 50, 50],
+            total: 100,
+        },
+        now_unix,
+    );
+    let plan_rank = |r: &SearchResult| -> usize {
+        let source = match r.kind {
+            ResultKind::App => crate::start_search_federation::Source::Apps,
+            ResultKind::Setting => crate::start_search_federation::Source::Settings,
+            ResultKind::Action => crate::start_search_federation::Source::Commands,
+            ResultKind::Recent => crate::start_search_federation::Source::Recent,
+        };
+        // Overlay action ids are bare; federation prefixes them.
+        let fed_id = if r.kind == ResultKind::Action && !r.id.starts_with("panel:") {
+            format!("action:{}", r.id)
+        } else {
+            r.id.clone()
+        };
+        plan.flat
+            .iter()
+            .position(|p| p.source == source && p.id == fed_id)
+            .unwrap_or(usize::MAX)
+    };
+    // Cross-source dedup: a recent that is the same app as an
+    // app result collapses into the app row (merged source),
+    // instead of showing the same target twice.
+    let app_ids: std::collections::BTreeSet<String> = by_kind
+        .iter()
+        .filter(|(k, _)| *k == ResultKind::App)
+        .flat_map(|(_, rs)| rs.iter().map(|r| r.id.clone()))
+        .collect();
+    for (kind, results) in by_kind.iter_mut() {
+        if *kind == ResultKind::Recent {
+            results.retain(|r| !app_ids.contains(&r.id));
+        }
+    }
     let cap = filter.cap();
     let mut groups = Vec::new();
     for (kind, mut results) in by_kind {
         if results.is_empty() {
             continue;
         }
-        // Deterministic: score desc, then title, then id.
+        // Overlay score (match quality + frecency) stays
+        // primary so a frequent fresh recent still outranks a
+        // stale prefix match; federation tier/pinned order
+        // breaks score ties deterministically.
         results.sort_by(|a, b| {
             b.score
                 .cmp(&a.score)
+                .then_with(|| plan_rank(a).cmp(&plan_rank(b)))
                 .then_with(|| a.title.cmp(&b.title))
                 .then_with(|| a.id.cmp(&b.id))
         });
@@ -808,7 +886,10 @@ impl SearchOverlay {
             return Vec::new();
         }
         let mut groups = Vec::new();
-        if self.filter.accepts(ResultKind::Action) && !self.history.is_empty() {
+        if !corpus.private_mode
+            && self.filter.accepts(ResultKind::Action)
+            && !self.history.is_empty()
+        {
             let results = self
                 .history
                 .entries()
@@ -830,7 +911,10 @@ impl SearchOverlay {
                 results,
             });
         }
-        if self.filter.accepts(ResultKind::Recent) && !corpus.recents.is_empty() {
+        if !corpus.private_mode
+            && self.filter.accepts(ResultKind::Recent)
+            && !corpus.recents.is_empty()
+        {
             let mut items: Vec<&RecentItem> = corpus
                 .recents
                 .iter()
@@ -933,7 +1017,7 @@ impl SearchOverlay {
             return None;
         }
         let result = self.selected_result(corpus, now_unix)?;
-        if !matches!(result.intent, Intent::RunQuery { .. }) {
+        if !corpus.private_mode && !matches!(result.intent, Intent::RunQuery { .. }) {
             self.history.record(&self.query);
         }
         let intent = result.intent;
@@ -1268,5 +1352,50 @@ mod tests {
         overlay.close();
         assert_eq!(overlay.visible_count(&c, 0), 0);
         assert_eq!(overlay.select(&c, 0, 0), None);
+    }
+
+    #[test]
+    fn federation_private_mode_suppresses_recents_and_history() {
+        let mut c = corpus();
+        c.recents.push(RecentItem {
+            id: "path:/tmp/secret-plan.txt".into(),
+            title: "secret-plan".into(),
+            subtitle: "Desktop".into(),
+            opens: 9,
+            last_opened_unix: 1_700_000_000,
+        });
+        let groups = search(&c, "secret", SearchFilter::All, 1_700_000_000);
+        assert!(groups.iter().any(|g| g.kind == ResultKind::Recent));
+        c.private_mode = true;
+        let groups = search(&c, "secret", SearchFilter::All, 1_700_000_000);
+        assert!(
+            !groups.iter().any(|g| g.kind == ResultKind::Recent),
+            "private mode must suppress recents: {groups:?}"
+        );
+        let mut overlay = SearchOverlay::new(SearchHistory::default());
+        overlay.open();
+        overlay.set_query("files");
+        assert!(overlay.activate(&c, 1_700_000_000).is_some());
+        assert!(overlay.history.is_empty(), "private mode records nothing");
+        // Cross-source dedup: recent with same id as an app
+        // result collapses.
+        let mut c2 = corpus();
+        c2.private_mode = false;
+        if let Some(app) = SUITE_APPS.first() {
+            c2.recents.push(RecentItem {
+                id: app.id.to_string(),
+                title: app.name.to_string(),
+                subtitle: "Recently used".into(),
+                opens: 3,
+                last_opened_unix: 1_700_000_000,
+            });
+            let groups = search(&c2, app.name, SearchFilter::All, 1_700_000_000);
+            let recent_dup = groups
+                .iter()
+                .filter(|g| g.kind == ResultKind::Recent)
+                .flat_map(|g| g.results.iter())
+                .any(|r| r.id == app.id);
+            assert!(!recent_dup, "app/recent duplicate must collapse");
+        }
     }
 }

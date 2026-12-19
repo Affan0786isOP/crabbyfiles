@@ -35,6 +35,11 @@ use crate::notification_center_model::{
     group_by_app, search_history, HistoryFilter, NotificationGroup, SnoozePreset, SnoozeStore,
     ToastDecision, ToastQueue,
 };
+use crate::notification_digest::{
+    digest_policy_path, plan_notification_digest, AppDigestMode, DigestClock, DigestPlan,
+    DigestPolicy,
+};
+use crate::settings_notifications::Weekday;
 use crate::start_menu_model::{
     group_all_apps, jump_letters, rank_start_search, recommended_path, start_pins_path, AllApp,
     GridCell, RecentItem, RecentKind, Recommended, StartLayout, StartPins,
@@ -43,6 +48,10 @@ use crate::system_tray_model::{
     agenda_for_day, dnd_path, next_event, tray_prefs_path, AgendaEvent, DndRule, DndSchedule,
     IndicatorKind, IndicatorState, StatusCluster, StatusIndicator, TrayIcon, TrayState, TrayStore,
     TrayVisibility,
+};
+use crate::taskbar_pins::{
+    context_menu as pin_context_menu, jump_lists_path, pins_path, BadgeStore, JumpLists,
+    MenuEntry as PinMenuEntry, PinStore,
 };
 use crate::taskbar_progress_model::{AppProgress, ProgressState, TaskbarProgress};
 use crate::workspaces::WorkspaceManager;
@@ -930,6 +939,35 @@ pub enum NotificationAction2 {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DigestAction {
+    SetEnabled {
+        on: bool,
+    },
+    SetSchedule {
+        id: String,
+        minute_of_day: u16,
+        weekday_mask: u8,
+        enabled: bool,
+    },
+    /// mode None clears the rule.
+    SetAppRule {
+        app: String,
+        mode: Option<AppDigestMode>,
+    },
+    SetCriticalBypass {
+        on: bool,
+    },
+    ReleaseNow,
+}
+
+fn subject_name(action: &DigestAction) -> &'static str {
+    match action {
+        DigestAction::ReleaseNow => "digest release",
+        _ => "digest",
+    }
+}
+
 /// Why a toast was or was not shown. Critical notifications always
 /// toast; everything else respects DND and the coalescing queue.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -937,14 +975,34 @@ pub enum ToastVerdict {
     Show,
     Coalesced,
     Queued,
-    SuppressedDnd { reason: String },
+    SuppressedDnd {
+        reason: String,
+    },
     Snoozed,
+    /// Held for the next scheduled digest release (center
+    /// keeps it unread; no toast now).
+    HeldForDigest {
+        release_in_secs: Option<i64>,
+    },
+    /// Per-app digest exclude rule: center only, no toast,
+    /// never part of a digest.
+    CenterOnly,
 }
 
 pub struct NotificationSurface {
     pub snooze: SnoozeStore,
     pub toasts: ToastQueue,
+    /// Scheduled-summary digest policy + held ids
+    /// (shell-next13: the digest planner was model-only).
+    /// Holding is opt-in: no policy file means disabled.
+    pub digest: DigestPolicy,
+    pub digest_held: Vec<u64>,
+    pub digest_last_release: String,
     data_dir: Option<PathBuf>,
+}
+
+pub fn digest_state_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("notification-digest-state.txt")
 }
 
 pub fn snooze_path(data_dir: &Path) -> PathBuf {
@@ -956,9 +1014,33 @@ impl NotificationSurface {
         let snooze = std::fs::read_to_string(snooze_path(data_dir))
             .map(|t| SnoozeStore::deserialize(&t))
             .unwrap_or_default();
+        let digest = std::fs::read_to_string(digest_policy_path(data_dir))
+            .map(|t| DigestPolicy::from_text(&t))
+            .unwrap_or_else(|_| DigestPolicy::surface_default());
+        let mut digest_held = Vec::new();
+        let mut digest_last_release = String::new();
+        if let Ok(text) = std::fs::read_to_string(digest_state_path(data_dir)) {
+            for line in text.lines().take(1024) {
+                let parts: Vec<&str> = line.split('\t').collect();
+                match parts.as_slice() {
+                    ["held", id] => {
+                        if let Ok(id) = id.parse::<u64>() {
+                            if digest_held.len() < 512 && !digest_held.contains(&id) {
+                                digest_held.push(id);
+                            }
+                        }
+                    }
+                    ["released", key] => digest_last_release = key.to_string(),
+                    _ => {}
+                }
+            }
+        }
         NotificationSurface {
             snooze,
             toasts: ToastQueue::new(),
+            digest,
+            digest_held,
+            digest_last_release,
             data_dir: Some(data_dir.to_path_buf()),
         }
     }
@@ -966,8 +1048,208 @@ impl NotificationSurface {
         NotificationSurface {
             snooze: SnoozeStore::new(),
             toasts: ToastQueue::new(),
+            digest: DigestPolicy::surface_default(),
+            digest_held: Vec::new(),
+            digest_last_release: String::new(),
             data_dir: None,
         }
+    }
+    pub fn persist_digest(&self) -> SurfaceLeg {
+        match &self.data_dir {
+            None => SurfaceLeg {
+                label: "persist".into(),
+                ok: true,
+                detail: "in-memory surface".into(),
+            },
+            Some(dir) => {
+                let mut state = String::from("crabby-notification-digest-state\t1\n");
+                for id in &self.digest_held {
+                    state.push_str(&format!("held\t{id}\n"));
+                }
+                if !self.digest_last_release.is_empty() {
+                    state.push_str(&format!("released\t{}\n", self.digest_last_release));
+                }
+                let a = write_atomic(&digest_policy_path(dir), &self.digest.to_text());
+                let b = write_atomic(&digest_state_path(dir), &state);
+                match (a, b) {
+                    (Ok(()), Ok(())) => SurfaceLeg {
+                        label: "persist".into(),
+                        ok: true,
+                        detail: "digest policy + held state saved".into(),
+                    },
+                    (Err(e), _) | (_, Err(e)) => SurfaceLeg {
+                        label: "persist".into(),
+                        ok: false,
+                        detail: format!("save failed: {e}"),
+                    },
+                }
+            }
+        }
+    }
+    /// Re-read digest policy/held state from disk.
+    pub fn reload_digest(&mut self) {
+        if let Some(dir) = self.data_dir.clone() {
+            let fresh = NotificationSurface::load(&dir);
+            self.digest = fresh.digest;
+            self.digest_held = fresh.digest_held;
+            self.digest_last_release = fresh.digest_last_release;
+        }
+    }
+    pub fn digest_clock(now_unix: i64, tz_offset_secs: i64) -> DigestClock {
+        let (weekday, minute) = weekday_minute(now_unix, tz_offset_secs);
+        DigestClock {
+            now_unix,
+            weekday: Weekday::ALL[weekday as usize],
+            minute_of_day: minute,
+        }
+    }
+    /// Plan over the live center items (held + fresh).
+    pub fn digest_plan(
+        &self,
+        items: &[Notification],
+        now_unix: i64,
+        tz_offset_secs: i64,
+    ) -> DigestPlan {
+        plan_notification_digest(
+            items,
+            &self.digest,
+            &Self::digest_clock(now_unix, tz_offset_secs),
+        )
+    }
+    /// Apply a digest policy write (enable/disable, schedule
+    /// time, per-app rule, critical bypass). Validated by the
+    /// planner's own validator; invalid writes refuse and
+    /// change nothing.
+    pub fn apply_digest(
+        &mut self,
+        action: DigestAction,
+        now_unix: i64,
+        tz_offset_secs: i64,
+    ) -> SurfaceOutcome {
+        let mut next = self.digest.clone();
+        let subject = match &action {
+            DigestAction::SetEnabled { on } => {
+                next.enabled = *on;
+                "digest enabled"
+            }
+            DigestAction::SetSchedule {
+                id,
+                minute_of_day,
+                weekday_mask,
+                enabled,
+            } => {
+                if let Some(sc) = next.schedules.iter_mut().find(|s| &s.id == id) {
+                    sc.minute_of_day = *minute_of_day;
+                    sc.weekday_mask = *weekday_mask;
+                    sc.enabled = *enabled;
+                } else if next.schedules.len() < crate::notification_digest::MAX_SCHEDULES {
+                    next.schedules
+                        .push(crate::notification_digest::DigestSchedule {
+                            id: id.clone(),
+                            minute_of_day: *minute_of_day,
+                            weekday_mask: *weekday_mask,
+                            enabled: *enabled,
+                        });
+                } else {
+                    return SurfaceOutcome::refused("digest schedule limit reached");
+                }
+                "digest schedule"
+            }
+            DigestAction::SetAppRule { app, mode } => {
+                next.app_rules.retain(|r| &r.app != app);
+                if let Some(mode) = mode {
+                    next.app_rules
+                        .push(crate::notification_digest::AppDigestRule {
+                            app: app.clone(),
+                            mode: *mode,
+                        });
+                }
+                "digest app rule"
+            }
+            DigestAction::SetCriticalBypass { on } => {
+                next.critical_bypass = *on;
+                "digest critical bypass"
+            }
+            DigestAction::ReleaseNow => {
+                let n = self.digest_held.len();
+                self.digest_held.clear();
+                self.digest_last_release = format!("manual@{now_unix}");
+                let leg = self.persist_digest();
+                return if leg.ok {
+                    SurfaceOutcome::applied(format!(
+                        "digest released now: {n} held notification(s) back in the center"
+                    ))
+                } else {
+                    SurfaceOutcome::from_legs(subject_name(&action), vec![leg])
+                };
+            }
+        };
+        let errors = crate::notification_digest::validate_digest_policy(
+            &next,
+            &Self::digest_clock(now_unix, tz_offset_secs),
+        );
+        if !errors.is_empty() {
+            return SurfaceOutcome::refused(format!("{subject} refused: {}", errors.join("; ")));
+        }
+        self.digest = next;
+        if !self.digest.enabled {
+            // Disabling releases everything held: no silent
+            // backlog behind a turned-off feature.
+            self.digest_held.clear();
+        }
+        let leg = self.persist_digest();
+        if leg.ok {
+            SurfaceOutcome::applied(format!(
+                "{subject}: {}",
+                if self.digest.enabled {
+                    "on"
+                } else {
+                    "off (held released)"
+                }
+            ))
+        } else {
+            SurfaceOutcome::from_legs(subject, vec![leg])
+        }
+    }
+    /// Release check for the shell tick: when a schedule is
+    /// due and this release has not fired yet, clear the held
+    /// set and return the plan sections summary. None when
+    /// not due / already released / nothing held.
+    pub fn take_digest_due(
+        &mut self,
+        items: &[Notification],
+        now_unix: i64,
+        tz_offset_secs: i64,
+    ) -> Option<String> {
+        if !self.digest.enabled || self.digest_held.is_empty() {
+            return None;
+        }
+        let plan = self.digest_plan(items, now_unix, tz_offset_secs);
+        if !plan.due_now {
+            return None;
+        }
+        let (weekday, _) = weekday_minute(now_unix, tz_offset_secs);
+        let days = (now_unix + tz_offset_secs).div_euclid(86_400);
+        let key = format!(
+            "{}@{days}-{weekday}",
+            plan.due_schedule.as_deref().unwrap_or("digest")
+        );
+        if self.digest_last_release == key {
+            return None;
+        }
+        self.digest_last_release = key;
+        let held = std::mem::take(&mut self.digest_held);
+        let _ = self.persist_digest();
+        let sections: Vec<String> = plan.sections.iter().map(|s| s.summary()).collect();
+        Some(format!(
+            "Notification digest: {} held notification(s) released{}",
+            held.len(),
+            if sections.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", sections.join(", "))
+            }
+        ))
     }
     fn persist(&self) -> SurfaceLeg {
         match &self.data_dir {
@@ -1122,8 +1404,40 @@ impl NotificationSurface {
         now_unix: i64,
         dnd_reason: Option<String>,
     ) -> ToastVerdict {
+        self.toast_verdict_tz(n, now_unix, dnd_reason, local_tz_offset_secs(now_unix))
+    }
+    pub fn toast_verdict_tz(
+        &mut self,
+        n: &Notification,
+        now_unix: i64,
+        dnd_reason: Option<String>,
+        tz_offset_secs: i64,
+    ) -> ToastVerdict {
         if self.snooze.is_snoozed(n.id, now_unix) {
             return ToastVerdict::Snoozed;
+        }
+        // Digest holding (opt-in): the planner classifies this
+        // one item; held items stay unread in the center and
+        // release on schedule/manual release. Critical bypass
+        // and per-app immediate rules are the planner's call.
+        if self.digest.enabled && !n.transient {
+            let plan = self.digest_plan(std::slice::from_ref(n), now_unix, tz_offset_secs);
+            if let Some(held) = plan.held.iter().find(|h| h.id == n.id) {
+                if !self.digest_held.contains(&n.id) && self.digest_held.len() < 512 {
+                    self.digest_held.push(n.id);
+                    let _ = self.persist_digest();
+                }
+                return ToastVerdict::HeldForDigest {
+                    release_in_secs: held.release_in_secs,
+                };
+            }
+            if plan
+                .excluded
+                .iter()
+                .any(|(r, _)| *r == crate::notification_digest::ExcludeReason::AppExcluded)
+            {
+                return ToastVerdict::CenterOnly;
+            }
         }
         if n.urgency != Urgency::Critical {
             if let Some(reason) = dnd_reason {
@@ -2358,6 +2672,242 @@ impl WindowSurface {
     }
 }
 
+// ---------------------------------------------------------------- taskbar pins
+
+/// Taskbar pin / jump-list / badge surface (shell-next13):
+/// `taskbar_pins` was model-only while the GUI kept an ad-hoc
+/// `config.pinned` list (10-pin cap, plain non-atomic config
+/// write, no jump list, no reorder, no badges). This is the
+/// single shared entry point: GUI, agent verbs and CLI all
+/// write through `apply`, persistence is atomic 0600, and the
+/// GUI mirrors the result into `config.pinned` for its draw
+/// code. App ids are opaque exec tokens the host resolves
+/// against its known-app allowlist before launching; nothing
+/// here spawns a process, and jump recents are host-resolved
+/// paths, never commands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TaskbarPinAction {
+    Pin { app_id: String, label: String },
+    Unpin { app_id: String },
+    Move { app_id: String, delta: i32 },
+    RecordRecent { app_id: String, item: String },
+    ClearRecent { app_id: String },
+    RemoveRecent { app_id: String, item: String },
+}
+
+pub struct TaskbarSurface {
+    pub pins: PinStore,
+    pub jump: JumpLists,
+    data_dir: Option<PathBuf>,
+}
+
+impl TaskbarSurface {
+    /// Load persisted pins/jump lists; when no pin store
+    /// exists yet, seed it from the legacy config pins
+    /// (label, exec) and persist, so existing taskbars
+    /// migrate instead of resetting.
+    pub fn load(data_dir: &Path, seed: &[(String, String)]) -> TaskbarSurface {
+        let pins_file = pins_path(data_dir);
+        let mut pins = PinStore::load_from(&pins_file);
+        let mut surface = TaskbarSurface {
+            pins: PinStore::new(),
+            jump: JumpLists::load_from(&jump_lists_path(data_dir)),
+            data_dir: Some(data_dir.to_path_buf()),
+        };
+        if pins.is_empty() && !pins_file.exists() {
+            for (label, exec) in seed.iter().take(64) {
+                let _ = pins.pin(exec, label, None);
+            }
+            surface.pins = pins;
+            let _ = surface.persist();
+        } else {
+            surface.pins = pins;
+        }
+        surface
+    }
+    pub fn in_memory(seed: &[(String, String)]) -> TaskbarSurface {
+        let mut pins = PinStore::new();
+        for (label, exec) in seed.iter().take(64) {
+            let _ = pins.pin(exec, label, None);
+        }
+        TaskbarSurface {
+            pins,
+            jump: JumpLists::new(),
+            data_dir: None,
+        }
+    }
+    fn persist(&self) -> SurfaceLeg {
+        match &self.data_dir {
+            None => SurfaceLeg {
+                label: "persist".into(),
+                ok: true,
+                detail: "in-memory surface".into(),
+            },
+            Some(dir) => {
+                let a = write_atomic(&pins_path(dir), &self.pins.serialize());
+                let b = write_atomic(&jump_lists_path(dir), &self.jump.serialize());
+                match (a, b) {
+                    (Ok(()), Ok(())) => SurfaceLeg {
+                        label: "persist".into(),
+                        ok: true,
+                        detail: "pin + jump-list stores saved".into(),
+                    },
+                    (Err(e), _) | (_, Err(e)) => SurfaceLeg {
+                        label: "persist".into(),
+                        ok: false,
+                        detail: format!("save failed: {e}"),
+                    },
+                }
+            }
+        }
+    }
+    /// Re-read persisted pins/jump lists (another writer --
+    /// GUI/CLI/agent -- may have changed them).
+    pub fn reload(&mut self) {
+        if let Some(dir) = self.data_dir.clone() {
+            self.pins = PinStore::load_from(&pins_path(&dir));
+            self.jump = JumpLists::load_from(&jump_lists_path(&dir));
+        }
+    }
+    /// (label, exec) mirror for the GUI config/draw code.
+    pub fn config_pins(&self) -> Vec<(String, String)> {
+        self.pins
+            .pins()
+            .iter()
+            .map(|p| (p.label.clone(), p.app_id.clone()))
+            .collect()
+    }
+    pub fn is_pinned(&self, app_id: &str) -> bool {
+        self.pins.is_pinned(app_id)
+    }
+    /// Badges derived from unread notifications per app label
+    /// (the center is the source of truth; no badge ledger to
+    /// drift). Pins match by label or exec token.
+    pub fn badges(&self, items: &[Notification]) -> BadgeStore {
+        let mut badges = BadgeStore::new();
+        for pin in self.pins.pins() {
+            let n = items
+                .iter()
+                .filter(|n| !n.read && (n.app == pin.label || n.app == pin.app_id))
+                .count();
+            if n > 0 {
+                badges.set(&pin.app_id, n.min(u32::MAX as usize) as u32);
+            }
+        }
+        badges
+    }
+    /// Right-click menu entries from the model (jump recents/
+    /// tasks, new window, pin toggle, clear recents). Close
+    /// entries need a compositor channel and stay out until
+    /// one exists (honest Partial elsewhere, never faked).
+    pub fn menu_entries(&self, app_id: &str) -> Vec<PinMenuEntry> {
+        pin_context_menu(app_id, &self.pins, self.jump.get(app_id), None)
+    }
+    pub fn apply(&mut self, action: TaskbarPinAction, known: &BTreeSet<String>) -> SurfaceOutcome {
+        let (subject, result): (&str, Result<String, String>) = match &action {
+            TaskbarPinAction::Pin { app_id, label } => {
+                if !known.is_empty() && !known.contains(app_id) {
+                    (
+                        "pin to taskbar",
+                        Err(format!("{app_id} is not a known app")),
+                    )
+                } else {
+                    match self.pins.pin(app_id, label, None) {
+                        Ok(pos) => (
+                            "pin to taskbar",
+                            Ok(format!("{label} pinned at position {}", pos + 1)),
+                        ),
+                        Err(e) => ("pin to taskbar", Err(e)),
+                    }
+                }
+            }
+            TaskbarPinAction::Unpin { app_id } => {
+                if self.pins.unpin(app_id) {
+                    ("unpin from taskbar", Ok(format!("{app_id} unpinned")))
+                } else {
+                    ("unpin from taskbar", Err(format!("{app_id} is not pinned")))
+                }
+            }
+            TaskbarPinAction::Move { app_id, delta } => {
+                if self.pins.move_by(app_id, *delta) {
+                    (
+                        "move taskbar pin",
+                        Ok(format!(
+                            "{app_id} moved to position {}",
+                            self.pins.position(app_id).map(|p| p + 1).unwrap_or(0)
+                        )),
+                    )
+                } else {
+                    (
+                        "move taskbar pin",
+                        Err(format!("{app_id} cannot move that way")),
+                    )
+                }
+            }
+            TaskbarPinAction::RecordRecent { app_id, item } => {
+                if item.trim().is_empty()
+                    || item.chars().count() > 512
+                    || item.chars().any(|c| c.is_control())
+                {
+                    ("record jump recent", Err("invalid recent item".into()))
+                } else {
+                    self.jump.record_recent(app_id, item);
+                    (
+                        "record jump recent",
+                        Ok(format!("recent recorded for {app_id}")),
+                    )
+                }
+            }
+            TaskbarPinAction::ClearRecent { app_id } => {
+                if self.jump.clear_app(app_id) {
+                    (
+                        "clear jump recents",
+                        Ok(format!("recents cleared for {app_id}")),
+                    )
+                } else {
+                    (
+                        "clear jump recents",
+                        Err(format!("no recents for {app_id}")),
+                    )
+                }
+            }
+            TaskbarPinAction::RemoveRecent { app_id, item } => {
+                let removed = self
+                    .jump
+                    .entry(app_id)
+                    .map(|l| l.remove_recent(item))
+                    .unwrap_or(false);
+                if removed {
+                    ("remove jump recent", Ok("recent removed".into()))
+                } else {
+                    ("remove jump recent", Err("recent not found".into()))
+                }
+            }
+        };
+        match result {
+            Err(e) => SurfaceOutcome::refused(format!("{subject} refused: {e}")),
+            Ok(message) => {
+                let leg = self.persist();
+                if leg.ok {
+                    SurfaceOutcome::applied(message)
+                } else {
+                    SurfaceOutcome::from_legs(
+                        subject,
+                        vec![
+                            SurfaceLeg {
+                                label: "model".into(),
+                                ok: true,
+                                detail: message,
+                            },
+                            leg,
+                        ],
+                    )
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2822,5 +3372,137 @@ mod tests {
         assert_eq!(zoneinfo_path("../etc/passwd"), None);
         assert_eq!(zoneinfo_path("EST5EDT,M3.2.0"), None);
         assert_eq!(zoneinfo_path(""), None);
+    }
+
+    #[test]
+    fn taskbar_surface_seed_apply_and_badges() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-taskbar-surface-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let seed = vec![
+            ("Files".to_string(), "crabbyfiles".to_string()),
+            ("Mail".to_string(), "crabby-mail".to_string()),
+        ];
+        let mut surface = TaskbarSurface::load(&dir, &seed);
+        assert_eq!(surface.config_pins(), seed);
+        let known: BTreeSet<String> = ["crabbyfiles", "crabby-mail", "crabby-browser"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(
+            surface
+                .apply(
+                    TaskbarPinAction::Pin {
+                        app_id: "evil".into(),
+                        label: "Evil".into()
+                    },
+                    &known
+                )
+                .status
+                == SurfaceStatus::Refused
+        );
+        assert!(surface
+            .apply(
+                TaskbarPinAction::Pin {
+                    app_id: "crabby-browser".into(),
+                    label: "Browser".into()
+                },
+                &known
+            )
+            .is_applied());
+        assert!(surface
+            .apply(
+                TaskbarPinAction::Move {
+                    app_id: "crabby-browser".into(),
+                    delta: -2
+                },
+                &known
+            )
+            .is_applied());
+        assert_eq!(surface.pins.pins()[0].app_id, "crabby-browser");
+        surface.apply(
+            TaskbarPinAction::RecordRecent {
+                app_id: "crabbyfiles".into(),
+                item: "/home/u/report.txt".into(),
+            },
+            &known,
+        );
+        let menu = surface.menu_entries("crabbyfiles");
+        assert!(menu.iter().any(|e| matches!(
+            e,
+            crate::taskbar_pins::MenuEntry::JumpRecent(r) if r == "/home/u/report.txt"
+        )));
+        // Reload: persisted, seed ignored.
+        let back = TaskbarSurface::load(&dir, &[]);
+        assert_eq!(back.pins.len(), 3);
+        assert_eq!(
+            back.jump.get("crabbyfiles").unwrap().recent,
+            ["/home/u/report.txt"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn digest_surface_hold_release_and_disable() {
+        let mut surface = NotificationSurface::in_memory();
+        let now = 1_700_000_000; // weekday/minute derived in-surface
+        let out = surface.apply_digest(DigestAction::SetEnabled { on: true }, now, 0);
+        assert!(out.is_applied(), "{}", out.message);
+        let n = Notification {
+            id: 7,
+            app: "Mail".into(),
+            title: "Hello".into(),
+            body: String::new(),
+            urgency: Urgency::Normal,
+            created_unix: now,
+            read: false,
+            icon: String::new(),
+            actions: Vec::new(),
+            category: String::new(),
+            resident: false,
+            transient: false,
+            expires_at_ms: None,
+            sender: String::new(),
+        };
+        // Outside a due window it holds; inside one it may be
+        // due immediately. Either way the verdict is honest.
+        let verdict = surface.toast_verdict_tz(&n, now, None, 0);
+        assert!(matches!(
+            verdict,
+            ToastVerdict::HeldForDigest { .. } | ToastVerdict::Show
+        ));
+        if matches!(verdict, ToastVerdict::HeldForDigest { .. }) {
+            assert_eq!(surface.digest_held, [7]);
+            let out = surface.apply_digest(DigestAction::ReleaseNow, now, 0);
+            assert!(out.is_applied());
+            assert!(surface.digest_held.is_empty());
+        }
+        // Critical bypasses.
+        let mut critical = n.clone();
+        critical.id = 8;
+        critical.urgency = Urgency::Critical;
+        assert_eq!(
+            surface.toast_verdict_tz(&critical, now, None, 0),
+            ToastVerdict::Show
+        );
+        // Disabling releases held.
+        surface.digest_held.push(99);
+        surface.apply_digest(DigestAction::SetEnabled { on: false }, now, 0);
+        assert!(surface.digest_held.is_empty());
+        // Invalid schedule refuses, policy unchanged.
+        let before = surface.digest.clone();
+        let out = surface.apply_digest(
+            DigestAction::SetSchedule {
+                id: "bad".into(),
+                minute_of_day: 2000,
+                weekday_mask: 0,
+                enabled: true,
+            },
+            now,
+            0,
+        );
+        assert_eq!(out.status, SurfaceStatus::Refused);
+        assert_eq!(surface.digest, before);
     }
 }

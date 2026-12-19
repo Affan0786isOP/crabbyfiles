@@ -2271,6 +2271,12 @@ fn build_privacy(cfg: &Config) -> settings_privacy_security::PrivacySecuritySett
     s
 }
 
+/// Live Search settings (ext.search overrides over defaults),
+/// for hosts that must honour history/private-mode policy.
+pub fn search_settings(cfg: &Config) -> settings_search::SearchSettings {
+    build_search(cfg)
+}
+
 fn build_search(cfg: &Config) -> settings_search::SearchSettings {
     let text = text_overlay(
         &settings_search::SearchSettings::default().to_text(),

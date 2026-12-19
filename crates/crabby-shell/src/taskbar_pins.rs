@@ -209,10 +209,8 @@ impl PinStore {
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, self.serialize())
+        // Atomic replace, 0600 on Unix (shared surface store).
+        crate::shell_surfaces::write_atomic(path, &self.serialize())
     }
     pub fn load_from(path: &Path) -> PinStore {
         std::fs::read_to_string(path)
@@ -402,10 +400,8 @@ impl JumpLists {
         lists
     }
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, self.serialize())
+        // Atomic replace, 0600 on Unix (shared surface store).
+        crate::shell_surfaces::write_atomic(path, &self.serialize())
     }
     pub fn load_from(path: &Path) -> JumpLists {
         std::fs::read_to_string(path)

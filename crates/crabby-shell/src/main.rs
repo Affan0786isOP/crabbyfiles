@@ -90,7 +90,7 @@
 //!     set <id> <value> [--confirm] |
 //!     reset [id|category:Name] [--confirm] | --json
 //!   crabby-shell settings export [path] | import <path> [--confirm] |
-//!     history [n] | reset-all [--confirm] | applets [query] |
+//!     history [n] | undo|redo [--confirm] | reset-all [--confirm] | applets [query] |
 //!     profile list|capture <name>|apply <name> [--confirm]|
 //!     delete <name> [--confirm]
 //!
@@ -197,9 +197,9 @@ use crabby_shell::settings_profiles::{self, ProfileStore};
 use crabby_shell::settings_registry;
 use crabby_shell::shell_surfaces::{
     desktop_grid, desktop_metas as shared_desktop_metas, DesktopAction, DesktopSurface,
-    LockSurface, NotificationAction2, NotificationSurface, ProgressAction, ProgressSurface,
-    StartAction, StartSurface, StatusInputs, ToastVerdict, TraySurface, TraySurfaceAction,
-    WindowAction, WindowSurface, DESKTOP_SUITE_ICONS,
+    DigestAction, LockSurface, NotificationAction2, NotificationSurface, ProgressAction,
+    ProgressSurface, StartAction, StartSurface, StatusInputs, TaskbarPinAction, TaskbarSurface,
+    ToastVerdict, TraySurface, TraySurfaceAction, WindowAction, WindowSurface, DESKTOP_SUITE_ICONS,
 };
 use crabby_shell::start_menu_model::{GridCell, RecentKind, StartLayout};
 use crabby_shell::switcher::{
@@ -527,6 +527,9 @@ struct Shell {
     notif_surface: NotificationSurface,
     /// Taskbar progress seam (reporters write, shell polls).
     progress: ProgressSurface,
+    /// Taskbar pins/jump lists/badges (shared surface;
+    /// config.pinned is its draw mirror).
+    taskbar: TaskbarSurface,
     last_surface_poll: Instant,
     cal_year: i64,
     cal_month: u32,
@@ -561,7 +564,9 @@ const SHELL_TOOLS: &[(&str, &str)] = &[
 
 impl Shell {
     fn new(view: View) -> Self {
-        let config = load_config();
+        let mut config = load_config();
+        let taskbar = TaskbarSurface::load(&data_dir(), &config.pinned);
+        config.pinned = taskbar.config_pins();
         let clipboard =
             ClipboardHistory::load_from(&clipboard_history_path(), config.clipboard_history_max);
         let mut settings = Settings::load();
@@ -746,6 +751,7 @@ impl Shell {
             tray_overflow_open: std::env::var("CRABBY_SHELL_TRAY_OVERFLOW").as_deref() == Ok("1"),
             notif_surface: NotificationSurface::load(&data_dir()),
             progress: ProgressSurface::load(&data_dir(), unix_now()),
+            taskbar,
             last_surface_poll: Instant::now(),
             cal_year: 2026,
             cal_month: 1,
@@ -774,6 +780,13 @@ impl Shell {
         {
             s.desktop_selected = Some(DesktopSel::File(0));
         }
+        // Screenshot QA: seed Start folder + Recommended + tray
+        // overflow/attention + taskbar progress through the same
+        // surface entry points the GUI/agent use. Isolated data
+        // dirs (CRABBY_SHELL_DATA_DIR) keep this out of real state.
+        if std::env::var("CRABBY_SHELL_SURFACES_DEMO").as_deref() == Ok("1") {
+            s.seed_surfaces_demo();
+        }
         match std::env::var("CRABBY_SHELL_MENU").as_deref() {
             Ok("desktop") => {
                 s.open_context_menu(CtxTarget::EmptyDesktop, 430.0, 300.0, 1280.0, 800.0)
@@ -794,13 +807,6 @@ impl Shell {
         if s.view == View::Search {
             let q = std::env::var("CRABBY_SEARCH_QUERY").unwrap_or_default();
             s.open_search(&q);
-        }
-        // Screenshot QA: seed Start folder + Recommended + tray
-        // overflow/attention + taskbar progress through the same
-        // surface entry points the GUI/agent use. Isolated data
-        // dirs (CRABBY_SHELL_DATA_DIR) keep this out of real state.
-        if std::env::var("CRABBY_SHELL_SURFACES_DEMO").as_deref() == Ok("1") {
-            s.seed_surfaces_demo();
         }
         // Screenshot QA: folder rename text entry open.
         if std::env::var("CRABBY_SHELL_START_RENAME").as_deref() == Ok("1") {
@@ -967,14 +973,34 @@ impl Shell {
     /// keyboard, wheel, steppers all land here): model clamp
     /// (brightness floor), real backend suffix, persisted.
     fn apply_quick_slider(&mut self, kind: SliderKind, pct: u8) {
+        let journal_id = match kind {
+            SliderKind::Volume => "sound.volume",
+            SliderKind::Brightness => "display.brightness",
+        };
+        let journal_old = self.setting_value(journal_id);
         let pct = kind.clamp_pct(pct as i32);
         let effect = quick_model::apply_slider(kind, &mut self.settings, pct);
         let mut status = format!("{} {}%", kind.label(), kind.pct(&self.settings));
         if let Some(effect) = effect {
             status.push_str(&self.volume_brightness_suffix(effect));
         }
+        let mut saved = true;
         if let Err(e) = self.settings.save() {
+            saved = false;
             status = format!("Could not save settings: {e}");
+        }
+        if saved {
+            if let Some(old) = &journal_old {
+                let new = self.setting_value(journal_id);
+                if new.as_deref() != Some(old.as_str()) {
+                    self.journal_record(
+                        journal_id,
+                        Some(old),
+                        new.as_deref(),
+                        crabby_shell::settings_change_history::ChangeSource::User,
+                    );
+                }
+            }
         }
         self.status = status;
     }
@@ -1101,12 +1127,29 @@ impl Shell {
                     last_opened_unix: e.modified,
                 }),
         );
+        let search_cfg = settings::load_config_file();
+        let search_settings = settings_registry::search_settings(&search_cfg);
+        let mut pinned_ids: Vec<String> = self
+            .taskbar
+            .pins
+            .pins()
+            .iter()
+            .map(|p| p.app_id.clone())
+            .collect();
+        for pin in self.start.pins.pins() {
+            if !pinned_ids.contains(&pin.app_id) {
+                pinned_ids.push(pin.app_id.clone());
+            }
+        }
         SearchCorpus {
             installed_apps,
             settings_rows,
             recents,
             include_suite_apps: true,
             include_actions: true,
+            private_mode: search_settings.history.private_mode_by_default
+                || !search_settings.history.record_queries,
+            pinned_ids,
         }
     }
     fn open_search(&mut self, query: &str) {
@@ -1626,6 +1669,16 @@ impl Shell {
         }
         // Folders prefer CrabbyFiles; files go to the OS opener so
         // the user's default app wins. Honest status on failure.
+        {
+            let known = self.known_app_ids();
+            let _ = self.taskbar.apply(
+                TaskbarPinAction::RecordRecent {
+                    app_id: "crabbyfiles".into(),
+                    item: entry.path.display().to_string(),
+                },
+                &known,
+            );
+        }
         let spawned = if entry.is_dir() {
             let files = resolve_launch_program("crabbyfiles", exe_dir().as_deref());
             Command::new(&files)
@@ -1655,26 +1708,39 @@ impl Shell {
         }
     }
     fn pin_app(&mut self, name: &str, exec: &str) {
-        if self.config.pinned.iter().any(|(_, e)| e == exec) {
+        if self.taskbar.is_pinned(exec) {
             self.status = format!("{name} is already pinned");
             return;
         }
-        if self.config.pinned.len() >= 10 {
-            self.status = "Taskbar is full (10 pins)".into();
-            return;
-        }
-        self.config
-            .pinned
-            .push((name.to_string(), exec.to_string()));
+        let known = self.known_app_ids();
+        let out = self.taskbar.apply(
+            TaskbarPinAction::Pin {
+                app_id: exec.to_string(),
+                label: name.to_string(),
+            },
+            &known,
+        );
+        self.sync_taskbar_pins();
+        self.status = out.message;
+    }
+    fn unpin_app(&mut self, exec: &str) {
+        let known = self.known_app_ids();
+        let out = self.taskbar.apply(
+            TaskbarPinAction::Unpin {
+                app_id: exec.to_string(),
+            },
+            &known,
+        );
+        self.sync_taskbar_pins();
+        self.status = out.message;
+    }
+    fn sync_taskbar_pins(&mut self) {
+        self.config.pinned = self.taskbar.config_pins();
         self.save_config();
-        self.status = format!("Pinned {name} to taskbar");
     }
     fn save_config(&self) {
-        let path = config_path();
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(&path, self.config.to_text());
+        // Atomic replace, 0600 (was a plain truncating write).
+        let _ = crabby_shell::shell_surfaces::write_atomic(&config_path(), &self.config.to_text());
     }
     fn open_context_menu(&mut self, target: CtxTarget, x: f32, y: f32, w: f32, h: f32) {
         let items = match &target {
@@ -1715,10 +1781,59 @@ impl Shell {
                 Some(entry) => desktop::entry_menu(entry),
                 None => return,
             },
-            CtxTarget::Pinned(i) => match self.config.pinned.get(*i) {
-                Some((name, _)) => {
-                    let running = self.launched.iter().any(|n| n == name);
-                    desktop::pinned_menu(name, running)
+            CtxTarget::Pinned(i) => match self.config.pinned.get(*i).cloned() {
+                Some((name, exec)) => {
+                    let running = self.launched.iter().any(|n| n == &name);
+                    let mut items = vec![MenuItem::new("open", format!("Open {name}"))];
+                    let mut recent_idx = 0usize;
+                    for entry in self.taskbar.menu_entries(&exec) {
+                        use crabby_shell::taskbar_pins::MenuEntry as PinEntry;
+                        match entry {
+                            PinEntry::JumpRecent(item) => {
+                                let label = std::path::Path::new(&item)
+                                    .file_name()
+                                    .map(|f| f.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| item.clone());
+                                // MenuItem ids are &'static str;
+                                // index into a static table
+                                // (dispatch resolves the item
+                                // from the surface by index,
+                                // never trusting an id as a path).
+                                const JUMP_IDS: [&str; 8] = [
+                                    "jump_recent_0",
+                                    "jump_recent_1",
+                                    "jump_recent_2",
+                                    "jump_recent_3",
+                                    "jump_recent_4",
+                                    "jump_recent_5",
+                                    "jump_recent_6",
+                                    "jump_recent_7",
+                                ];
+                                if let Some(id) = JUMP_IDS.get(recent_idx) {
+                                    items.push(MenuItem::new(id, label));
+                                }
+                                recent_idx += 1;
+                            }
+                            PinEntry::JumpTask(task) => {
+                                items.push(MenuItem::new("open", task.label.clone()));
+                            }
+                            PinEntry::Separator => items.push(MenuItem::separator()),
+                            PinEntry::NewWindow => {}
+                            PinEntry::Pin => items.push(MenuItem::new("pin", "Pin to taskbar")),
+                            PinEntry::Unpin => {
+                                items.push(MenuItem::new("unpin", "Unpin from taskbar"))
+                            }
+                            PinEntry::ClearRecent => {
+                                items.push(MenuItem::new("clear_recent", "Clear recent items"))
+                            }
+                            PinEntry::CloseWindow(_) | PinEntry::CloseAllWindows(_) => {}
+                        }
+                    }
+                    items.push(MenuItem::separator());
+                    items.push(MenuItem::new("pin_move_left", "Move left"));
+                    items.push(MenuItem::new("pin_move_right", "Move right"));
+                    items.push(MenuItem::new("tasks", "Task Manager").checked(running));
+                    items
                 }
                 None => return,
             },
@@ -1843,20 +1958,49 @@ impl Shell {
                     self.notif_surface.toast_verdict(&n, now, reason)
                 })
                 .unwrap_or(ToastVerdict::Show);
-            if suppressed || verdict != ToastVerdict::Show {
+            if suppressed
+                || matches!(
+                    verdict,
+                    ToastVerdict::Coalesced
+                        | ToastVerdict::Queued
+                        | ToastVerdict::SuppressedDnd { .. }
+                )
+            {
                 if let Some(n) = self.notifications.items().iter().find(|n| n.id == id) {
                     let mut n = n.clone();
                     n.read = true;
                     self.notifications.upsert(n);
                 }
-            } else {
+            } else if verdict == ToastVerdict::Show {
                 self.toast = Some((id, Instant::now()));
             }
             self.persist_notifications();
         }
     }
     fn known_app_ids(&self) -> std::collections::BTreeSet<String> {
-        self.apps.iter().map(|a| a.exec.clone()).collect()
+        let mut ids: std::collections::BTreeSet<String> =
+            self.apps.iter().map(|a| a.exec.clone()).collect();
+        for a in SUITE_APPS {
+            ids.insert(a.exec.to_string());
+        }
+        for (_, exec) in &self.config.pinned {
+            ids.insert(exec.clone());
+        }
+        for view in [
+            "@tasks",
+            "@control",
+            "@launcher",
+            "@search",
+            "@notifications",
+            "@clipboard",
+            "@calculator",
+            "@quick",
+            "@calendar",
+            "@approvals",
+        ] {
+            ids.insert(view.to_string());
+        }
+        ids
     }
     fn start_apply(&mut self, action: StartAction) {
         let known = self.known_app_ids();
@@ -1933,6 +2077,49 @@ impl Shell {
                 now_unix: unix_now(),
             });
         }
+        // Shell-next13 QA seed: settings journal entries (one
+        // restorable, one redacted), digest on with held items,
+        // and a taskbar jump recent, all through the shared
+        // surface entry points. Isolated data dirs only.
+        if self.settings_journal.is_empty() {
+            self.journal_record(
+                "display.brightness",
+                Some("70"),
+                Some("85"),
+                crabby_shell::settings_change_history::ChangeSource::User,
+            );
+            self.journal_record(
+                "account.password",
+                Some("demo-old"),
+                Some("demo-new"),
+                crabby_shell::settings_change_history::ChangeSource::User,
+            );
+            self.journal_record(
+                "sound.volume",
+                Some("40"),
+                Some("55"),
+                crabby_shell::settings_change_history::ChangeSource::User,
+            );
+        }
+        let _ = self.notif_surface.apply_digest(
+            DigestAction::SetEnabled { on: true },
+            unix_now(),
+            tz_offset(),
+        );
+        if self.notif_surface.digest_held.is_empty() {
+            self.notif_surface.digest_held = vec![1, 2];
+            let _ = self.notif_surface.persist_digest();
+        }
+        if let Some(pin) = self.taskbar.pins.pins().first().cloned() {
+            let known = self.known_app_ids();
+            let _ = self.taskbar.apply(
+                TaskbarPinAction::RecordRecent {
+                    app_id: pin.app_id,
+                    item: "/home/demo/Documents/Release notes.txt".into(),
+                },
+                &known,
+            );
+        }
         self.status = "Shell surfaces demo seeded".into();
     }
     /// Poll the cross-process seams on the existing tick:
@@ -1946,6 +2133,25 @@ impl Shell {
         let before = self.progress.all_apps();
         self.progress.reload(now);
         let mut dirty = before != self.progress.all_apps();
+        // Journal may have been written by agent/CLI.
+        self.settings_journal = crabby_shell::settings_change_history::SettingsJournal::load_from(
+            &crabby_shell::settings_change_history::journal_path(&data_dir()),
+        );
+        if let Some(summary) =
+            self.notif_surface
+                .take_digest_due(self.notifications.items(), now, tz_offset())
+        {
+            self.status = summary.clone();
+            let id = self.notifications.push(
+                "Crabby Shell",
+                "Notification digest",
+                &summary,
+                Urgency::Normal,
+                now,
+            );
+            self.toast = Some((id, Instant::now()));
+            dirty = true;
+        }
         let due = self.notif_surface.take_due(now);
         for id in due {
             if let Some(n) = self.notifications.get(id).cloned() {
@@ -2202,6 +2408,129 @@ impl Shell {
         }
     }
 
+    /// Current descriptor value for journaling (None when the
+    /// id is unknown or not a value row). Read through the same
+    /// facade the agent uses, so old/new strings round-trip
+    /// through the validated set path on undo.
+    fn setting_value(&self, id: &str) -> Option<String> {
+        let api = AgentApi::new(
+            self.settings.clone(),
+            self.snapshot.clone(),
+            AgentPermissions {
+                can_read: true,
+                can_write: true,
+                require_confirmation: true,
+            },
+        );
+        api.get(id).ok().filter(|d| d.writable).map(|d| d.value)
+    }
+    fn journal_record(
+        &mut self,
+        id: &str,
+        old: Option<&str>,
+        new: Option<&str>,
+        source: crabby_shell::settings_change_history::ChangeSource,
+    ) {
+        if self
+            .settings_journal
+            .record(id, old, new, source, unix_now())
+            .is_ok()
+        {
+            let _ = self.settings_journal.save_to(
+                &crabby_shell::settings_change_history::journal_path(&data_dir()),
+            );
+        }
+    }
+    fn journal_marker(
+        &mut self,
+        id: &str,
+        source: crabby_shell::settings_change_history::ChangeSource,
+    ) {
+        if self
+            .settings_journal
+            .record_marker(id, source, unix_now())
+            .is_ok()
+        {
+            let _ = self.settings_journal.save_to(
+                &crabby_shell::settings_change_history::journal_path(&data_dir()),
+            );
+        }
+    }
+    /// GUI Undo/Redo buttons (and Ctrl+Z/Ctrl+Y) for the
+    /// settings journal: the shared journal step re-validates
+    /// through the user's own set path (no agent-access gate),
+    /// redacted/bulk entries are skipped and counted, and a
+    /// refusal restores the cursor exactly.
+    fn journal_step(&mut self, undo: bool) {
+        use crabby_shell::settings_change_history::{apply_journal_step, JournalStep};
+        // Another writer (agent/CLI) may have journaled since
+        // the shell started; never step over a stale cursor.
+        self.settings_journal = crabby_shell::settings_change_history::SettingsJournal::load_from(
+            &crabby_shell::settings_change_history::journal_path(&data_dir()),
+        );
+        let mut api = AgentApi::new(
+            self.settings.clone(),
+            self.snapshot.clone(),
+            AgentPermissions {
+                can_read: true,
+                can_write: true,
+                require_confirmation: true,
+            },
+        );
+        let mut effect = Effect::None;
+        let mut journal = std::mem::take(&mut self.settings_journal);
+        let result = apply_journal_step(&mut journal, undo, |id, value| {
+            api.set_as_user(id, value).map(|(e, status)| {
+                effect = e;
+                status
+            })
+        });
+        self.settings_journal = journal;
+        let verb = if undo { "Undo" } else { "Redo" };
+        match result {
+            Ok(JournalStep::Applied {
+                id,
+                status,
+                skipped_redacted,
+                ..
+            }) => {
+                self.settings = api.settings;
+                self.theme = theme_for(&self.settings.theme);
+                self.settings.publish_density();
+                if effect == Effect::DoNotDisturb {
+                    self.service_send(ServiceCommand::SetDoNotDisturb(
+                        self.settings.do_not_disturb,
+                    ));
+                }
+                self.snapshot = settings::snapshot();
+                let saved = self.settings.save();
+                let _ = self.settings_journal.save_to(
+                    &crabby_shell::settings_change_history::journal_path(&data_dir()),
+                );
+                self.status = match saved {
+                    Ok(()) if skipped_redacted > 0 => format!(
+                        "{verb}: {status} ({id}; {skipped_redacted} hidden change(s) skipped)"
+                    ),
+                    Ok(()) => format!("{verb}: {status} ({id})"),
+                    Err(e) => format!("{verb} applied but could not save settings: {e}"),
+                };
+            }
+            Ok(JournalStep::Nothing { skipped_redacted }) => {
+                self.status = if skipped_redacted > 0 {
+                    format!(
+                        "Nothing to {}: {skipped_redacted} hidden change(s) cannot be restored",
+                        verb.to_ascii_lowercase()
+                    )
+                } else {
+                    format!("Nothing to {}", verb.to_ascii_lowercase())
+                };
+            }
+            Err(e) => {
+                self.status = format!("{verb} refused: {e}");
+            }
+        }
+    }
+
     fn settings_action(&mut self, id: &str, action: Action, choice_value: Option<String>) {
         if let Some(confirmation) =
             settings::confirmation_for(id, action, &self.settings, &self.snapshot)
@@ -2224,14 +2553,30 @@ impl Shell {
             return;
         };
         if let Some(row) = pending.ext_row {
-            self.status = match settings_registry::apply_write(
+            let journal_old = self.setting_value(&row.id);
+            let applied = settings_registry::apply_write(
                 &row,
                 pending.action,
                 pending.choice_value.as_deref(),
-            ) {
+            );
+            let applied_ok = applied.is_ok();
+            self.status = match applied {
                 Ok(s) => s,
                 Err(e) => format!("Could not store setting: {e}"),
             };
+            if applied_ok {
+                if let Some(old) = &journal_old {
+                    let new = self.setting_value(&row.id);
+                    if new.as_deref() != Some(old.as_str()) {
+                        self.journal_record(
+                            &row.id.clone(),
+                            Some(old),
+                            new.as_deref(),
+                            crabby_shell::settings_change_history::ChangeSource::User,
+                        );
+                    }
+                }
+            }
             if settings_registry::core_dispatch_target(&row.id).is_some() {
                 self.settings = Settings::load();
                 self.theme = theme_for(&self.settings.theme);
@@ -2250,6 +2595,11 @@ impl Shell {
             self.status = format!("Reset {n} {} setting(s) to defaults", cat.label());
             if let Err(e) = self.settings.save() {
                 self.status = format!("Could not save settings: {e}");
+            } else {
+                self.journal_marker(
+                    "settings.reset_category",
+                    crabby_shell::settings_change_history::ChangeSource::Reset,
+                );
             }
             return;
         }
@@ -2274,6 +2624,10 @@ impl Shell {
                     .map(|p| p.name.clone())
                     .unwrap_or_else(|| profile_id.to_string());
                 self.status = self.apply_profile(&name);
+                self.journal_marker(
+                    "settings.profile.apply",
+                    crabby_shell::settings_change_history::ChangeSource::ProfileApply,
+                );
                 return;
             }
             "shell.clear_launch_history" => {
@@ -2304,6 +2658,7 @@ impl Shell {
     /// interaction, honestly reporting whether a real backend took
     /// it or it is only stored.
     fn execute_settings_action(&mut self, id: &str, action: Action, choice_value: Option<String>) {
+        let journal_old = self.setting_value(id);
         let mut status: String;
         match (id, action) {
             ("storage.empty_trash", Action::Press) => {
@@ -2504,8 +2859,28 @@ impl Shell {
                 }
             }
         }
+        let mut saved = true;
         if let Err(e) = self.settings.save() {
+            saved = false;
             status = format!("Could not save settings: {e}");
+        }
+        if saved {
+            if id == "privacy.reset_all" {
+                self.journal_marker(
+                    "settings.reset_all",
+                    crabby_shell::settings_change_history::ChangeSource::Reset,
+                );
+            } else if let Some(old) = &journal_old {
+                let new = self.setting_value(id);
+                if new.as_deref() != Some(old.as_str()) {
+                    self.journal_record(
+                        id,
+                        Some(old),
+                        new.as_deref(),
+                        crabby_shell::settings_change_history::ChangeSource::User,
+                    );
+                }
+            }
         }
         self.status = status;
     }
@@ -4503,6 +4878,26 @@ fn draw_taskbar(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32, tok
         if running || focused {
             os::draw_running_indicator(p, r, tok, focused);
         }
+        // Unread badge from the notification center (shared
+        // taskbar surface derivation, no separate ledger).
+        let badge = shell
+            .taskbar
+            .badges(shell.notifications.items())
+            .count(exec);
+        if badge > 0 {
+            let label = crabby_shell::core::badge_label(badge);
+            let bw = (text.width(&label, 10.5) + 10.0).max(18.0);
+            let br = Rect::new(r.right() - bw - 1.0, r.y() + 1.0, bw, 16.0);
+            p.rounded_rect(br, 8.0, Color::rgb(0xd9, 0x2b, 0x2b));
+            text.draw(
+                p,
+                &label,
+                br.center().x - text.width(&label, 10.5) / 2.0,
+                br.center().y + 3.5,
+                10.5,
+                Color::WHITE,
+            );
+        }
         // Taskbar progress bar (shell_surfaces seam): state
         // colour + fraction; indeterminate shows a centred slug.
         if let Some(prog) = shell.progress.app_progress(exec) {
@@ -5795,7 +6190,7 @@ fn notif_panel_layout(
     };
     let mut cards = Vec::new();
     let mut headers = Vec::new();
-    let mut y = body.y() + 96.0;
+    let mut y = body.y() + 148.0;
     for group in shell.notif_surface.groups(&filtered, unix_now()) {
         if y + 30.0 > body.bottom() - 36.0 {
             break;
@@ -5846,6 +6241,16 @@ fn notif_snooze_rect(card: Rect) -> Rect {
 }
 fn notif_search_rect(body: Rect) -> Rect {
     Rect::new(body.x(), body.y() + 40.0, body.width() - 260.0, 38.0)
+}
+fn digest_bar_rect(body: Rect) -> Rect {
+    Rect::new(body.x(), body.y() + 88.0, body.width(), 46.0)
+}
+fn digest_button_rects(body: Rect) -> (Rect, Rect) {
+    let bar = digest_bar_rect(body);
+    (
+        Rect::new(bar.right() - 252.0, bar.y() + 7.0, 118.0, 32.0),
+        Rect::new(bar.right() - 126.0, bar.y() + 7.0, 118.0, 32.0),
+    )
 }
 fn notif_chip_rects(body: Rect) -> [Rect; 3] {
     let x = body.right() - 244.0;
@@ -7859,12 +8264,94 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     );
                 }
             }
+            // Scheduled digest bar (shared surface): opt-in
+            // holding, held count, next release, release now.
+            {
+                let bar = digest_bar_rect(body);
+                p.rounded_rect(bar, 12.0, pal.card);
+                p.border(bar, 12.0, 1.0, pal.border);
+                let plan = shell.notif_surface.digest_plan(
+                    shell.notifications.items(),
+                    unix_now(),
+                    tz_offset(),
+                );
+                let schedules: Vec<String> = shell
+                    .notif_surface
+                    .digest
+                    .schedules
+                    .iter()
+                    .filter(|sc| sc.enabled)
+                    .map(|sc| sc.label())
+                    .collect();
+                let label = if shell.notif_surface.digest.enabled {
+                    format!(
+                        "Digest on \u{b7} {} held \u{b7} releases {}{}",
+                        shell.notif_surface.digest_held.len(),
+                        schedules.join(", "),
+                        match plan.next_release_in_secs {
+                            Some(secs) if !plan.due_now =>
+                                format!(" \u{b7} next in {} min", secs / 60),
+                            _ if plan.due_now => " \u{b7} release due".to_string(),
+                            _ => String::new(),
+                        }
+                    )
+                } else {
+                    format!(
+                        "Digest off \u{b7} releases {} when on \u{b7} critical always shows",
+                        schedules.join(", ")
+                    )
+                };
+                text.draw(
+                    p,
+                    &text.fit(&label, 13.0, bar.width() - 280.0),
+                    bar.x() + 16.0,
+                    bar.center().y + 4.5,
+                    13.0,
+                    pal.text,
+                );
+                let (toggle, release) = digest_button_rects(body);
+                for (btn, text_label, enabled) in [
+                    (
+                        toggle,
+                        if shell.notif_surface.digest.enabled {
+                            "Turn off"
+                        } else {
+                            "Turn on"
+                        },
+                        true,
+                    ),
+                    (
+                        release,
+                        "Release now",
+                        !shell.notif_surface.digest_held.is_empty(),
+                    ),
+                ] {
+                    p.rounded_rect(
+                        btn,
+                        9.0,
+                        if enabled && btn.contains(shell.hover) {
+                            pal.card_hover
+                        } else {
+                            pal.card
+                        },
+                    );
+                    p.border(btn, 9.0, 1.0, pal.border);
+                    text.draw(
+                        p,
+                        text_label,
+                        btn.center().x - text.width(text_label, 12.5) / 2.0,
+                        btn.center().y + 4.5,
+                        12.5,
+                        if enabled { pal.text } else { pal.faint },
+                    );
+                }
+            }
             if shell.notifications.items().is_empty() {
                 text.draw(
                     p,
                     "No notifications. Launches and screenshots will appear here.",
                     body.x(),
-                    body.y() + 128.0,
+                    body.y() + 180.0,
                     15.0,
                     pal.faint,
                 );
@@ -7877,7 +8364,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     p,
                     settings_bundle::chrome(Chrome::NoNotificationsMatch, lang),
                     body.x(),
-                    body.y() + 128.0,
+                    body.y() + 180.0,
                     15.0,
                     pal.faint,
                 );
@@ -9347,6 +9834,27 @@ impl SettingsLayout {
     }
 }
 
+/// Settings change-history card + Undo/Redo button rects,
+/// shared by draw and click so they cannot drift. The card is
+/// opaque in every theme (Glass included).
+fn history_card_rect(lay: &SettingsLayout, panel: Rect, entries: usize) -> Rect {
+    Rect::new(
+        lay.detail_x,
+        lay.search.bottom() + 16.0,
+        (panel.right() - lay.detail_x - 24.0).max(320.0),
+        158.0 + entries.min(7) as f32 * 28.0,
+    )
+}
+fn history_button_rects(card: Rect) -> (Rect, Rect) {
+    (
+        Rect::new(card.x() + 20.0, card.y() + 66.0, 215.0, 38.0),
+        Rect::new(card.x() + 247.0, card.y() + 66.0, 215.0, 38.0),
+    )
+}
+fn history_open(shell: &Shell) -> bool {
+    shell.settings_query.trim().eq_ignore_ascii_case("history")
+}
+
 fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel: Rect) {
     let pal = palette(&shell.theme);
     let s = &shell.settings;
@@ -9778,15 +10286,10 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
     }
     // Settings change history: searching "history" opens the
     // journal panel (opaque card in every theme, sensitive
-    // values were never journaled). Undo/redo run through
-    // settings.undo_change/redo_change on the agent bus.
-    if shell.settings_query.trim().eq_ignore_ascii_case("history") {
-        let card = Rect::new(
-            lay.detail_x,
-            lay.search.bottom() + 16.0,
-            (panel.right() - lay.detail_x - 24.0).max(320.0),
-            118.0 + shell.settings_journal.entries().len().min(7) as f32 * 28.0,
-        );
+    // values were never journaled) with working Undo/Redo
+    // buttons (Ctrl+Z/Ctrl+Y) through the shared journal step.
+    if history_open(shell) {
+        let card = history_card_rect(&lay, panel, shell.settings_journal.entries().len());
         p.shadow(
             card,
             14.0,
@@ -9804,29 +10307,60 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
             17.0,
             pal.text,
         );
-        let state = format!(
-            "{}: {}   {}: {}",
-            shell.locale.t("undo"),
-            if shell.settings_journal.can_undo() {
-                "settings.undo_change"
-            } else {
-                "-"
-            },
-            shell.locale.t("redo"),
-            if shell.settings_journal.can_redo() {
-                "settings.redo_change"
-            } else {
-                "-"
-            },
-        );
-        text.draw(
-            p,
-            &text.fit(&state, 12.5, card.width() - 40.0),
-            card.x() + 20.0,
-            card.y() + 58.0,
-            12.5,
-            pal.muted,
-        );
+        let (undo_btn, redo_btn) = history_button_rects(card);
+        for (btn, label, enabled, next) in [
+            (
+                undo_btn,
+                shell.locale.t("undo"),
+                shell.settings_journal.can_undo_change(),
+                shell.settings_journal.next_undo_entry(),
+            ),
+            (
+                redo_btn,
+                shell.locale.t("redo"),
+                shell.settings_journal.can_redo_change(),
+                shell.settings_journal.next_redo_entry(),
+            ),
+        ] {
+            let hover = enabled && btn.contains(shell.hover);
+            p.rounded_rect(
+                btn,
+                10.0,
+                if enabled {
+                    accent.with_alpha(if hover { 255 } else { 225 })
+                } else {
+                    pal.card_hover
+                },
+            );
+            p.border(btn, 10.0, 1.0, pal.border);
+            let fg_btn = if enabled { Color::WHITE } else { pal.faint };
+            text.draw(p, label, btn.x() + 16.0, btn.y() + 24.0, 14.5, fg_btn);
+            let sub = match next {
+                Some(e) => text.fit(&e.key, 11.0, btn.width() - 78.0),
+                None => "-".to_string(),
+            };
+            text.draw(
+                p,
+                &sub,
+                btn.right() - 12.0 - text.width(&sub, 11.0),
+                btn.y() + 23.0,
+                11.0,
+                fg_btn,
+            );
+        }
+        let hidden = shell.settings_journal.skipped_redacted(true)
+            + shell.settings_journal.skipped_redacted(false);
+        if hidden > 0 {
+            let note = format!("{hidden} hidden change(s) cannot be restored");
+            text.draw(
+                p,
+                &text.fit(&note, 12.0, card.width() - 364.0),
+                card.x() + 348.0,
+                card.y() + 90.0,
+                12.0,
+                pal.muted,
+            );
+        }
         let entries: Vec<_> = shell
             .settings_journal
             .entries()
@@ -9839,13 +10373,13 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
                 p,
                 shell.locale.t("no_changes"),
                 card.x() + 20.0,
-                card.y() + 96.0,
+                card.y() + 136.0,
                 14.0,
                 pal.muted,
             );
         }
         for (i, e) in entries.iter().enumerate() {
-            let y = card.y() + 92.0 + i as f32 * 28.0;
+            let y = card.y() + 132.0 + i as f32 * 28.0;
             let line = format!("#{} [{}] {}", e.seq, e.source.as_str(), e.describe());
             text.draw(
                 p,
@@ -10178,9 +10712,58 @@ fn execute_menu(shell: &mut Shell, id: &str, target: CtxTarget) {
                 _ => None,
             };
             if let Some(exec) = exec {
-                shell.config.pinned.retain(|(_, e)| e != &exec);
-                shell.save_config();
-                shell.status = "Unpinned from taskbar".into();
+                shell.unpin_app(&exec);
+            }
+        }
+        "pin_move_left" | "pin_move_right" => {
+            if let CtxTarget::Pinned(i) = target {
+                if let Some((_, exec)) = shell.config.pinned.get(i).cloned() {
+                    let known = shell.known_app_ids();
+                    let out = shell.taskbar.apply(
+                        TaskbarPinAction::Move {
+                            app_id: exec,
+                            delta: if id == "pin_move_left" { -1 } else { 1 },
+                        },
+                        &known,
+                    );
+                    shell.sync_taskbar_pins();
+                    shell.status = out.message;
+                }
+            }
+        }
+        "clear_recent" => {
+            if let CtxTarget::Pinned(i) = target {
+                if let Some((_, exec)) = shell.config.pinned.get(i).cloned() {
+                    let known = shell.known_app_ids();
+                    let out = shell
+                        .taskbar
+                        .apply(TaskbarPinAction::ClearRecent { app_id: exec }, &known);
+                    shell.status = out.message;
+                }
+            }
+        }
+        id if id.starts_with("jump_recent_") => {
+            if let CtxTarget::Pinned(i) = target {
+                if let Some((name, exec)) = shell.config.pinned.get(i).cloned() {
+                    let idx: usize = id
+                        .trim_start_matches("jump_recent_")
+                        .parse()
+                        .unwrap_or(usize::MAX);
+                    let item = shell
+                        .taskbar
+                        .jump
+                        .get(&exec)
+                        .and_then(|l| l.recent.get(idx))
+                        .cloned();
+                    if let Some(item) = item {
+                        let path = std::path::PathBuf::from(&item);
+                        if path.exists() {
+                            open_path(shell, &path, &item);
+                        } else {
+                            shell.status = format!("{name} recent item no longer exists: {item}");
+                        }
+                    }
+                }
             }
         }
         "open_parent" => {
@@ -11180,6 +11763,29 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                     return;
                 }
             }
+            if history_open(shell) {
+                let card = history_card_rect(&lay, r, shell.settings_journal.entries().len());
+                let (undo_btn, redo_btn) = history_button_rects(card);
+                if undo_btn.contains(pt) {
+                    if shell.settings_journal.can_undo_change() {
+                        shell.journal_step(true);
+                    } else {
+                        shell.status = "Nothing to undo".into();
+                    }
+                    return;
+                }
+                if redo_btn.contains(pt) {
+                    if shell.settings_journal.can_redo_change() {
+                        shell.journal_step(false);
+                    } else {
+                        shell.status = "Nothing to redo".into();
+                    }
+                    return;
+                }
+                if card.contains(pt) {
+                    return;
+                }
+            }
             let searching = !shell.settings_query.trim().is_empty();
             for (i, row) in rows.iter().skip(lay.first).take(lay.visible).enumerate() {
                 let rr = lay.rows[i];
@@ -11398,6 +12004,28 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                 shell.notif_filter.critical_only = !shell.notif_filter.critical_only;
                 shell.notif_filter.unread_only = false;
                 return;
+            }
+            {
+                let (toggle, release) = digest_button_rects(body);
+                if toggle.contains(pt) {
+                    let on = !shell.notif_surface.digest.enabled;
+                    let out = shell.notif_surface.apply_digest(
+                        DigestAction::SetEnabled { on },
+                        unix_now(),
+                        tz_offset(),
+                    );
+                    shell.status = out.message;
+                    return;
+                }
+                if release.contains(pt) {
+                    let out = shell.notif_surface.apply_digest(
+                        DigestAction::ReleaseNow,
+                        unix_now(),
+                        tz_offset(),
+                    );
+                    shell.status = out.message;
+                    return;
+                }
             }
             if clear_btn_rect(body).contains(pt) {
                 for n in shell.notifications.items() {
@@ -11952,6 +12580,25 @@ fn profile_cli(args: &[&str], confirmed: bool) -> i32 {
     }
 }
 
+fn cli_journal_record(
+    id: &str,
+    old: Option<&str>,
+    new: Option<&str>,
+    source: crabby_shell::settings_change_history::ChangeSource,
+    marker: bool,
+) {
+    let path = crabby_shell::settings_change_history::journal_path(&data_dir());
+    let mut journal = crabby_shell::settings_change_history::SettingsJournal::load_from(&path);
+    let ok = if marker {
+        journal.record_marker(id, source, unix_now()).is_ok()
+    } else {
+        journal.record(id, old, new, source, unix_now()).is_ok()
+    };
+    if ok {
+        let _ = journal.save_to(&path);
+    }
+}
+
 fn settings_cli(args: &[String]) -> i32 {
     let confirmed = args.iter().any(|a| a == "--confirm");
     let args: Vec<&str> = args
@@ -12148,22 +12795,40 @@ fn settings_cli(args: &[String]) -> i32 {
             }
         },
         Some("set") => match (args.get(1), args.get(2)) {
-            (Some(id), Some(value)) => match api.set(id, value, confirmed) {
-                Ok((_, status)) => match api.settings.save() {
-                    Ok(()) => {
-                        println!("{status}");
-                        0
-                    }
+            (Some(id), Some(value)) => {
+                // The user's own CLI: --confirm is the
+                // confirmation and the agent-access gate does
+                // not apply (same path as GUI journal undo).
+                if !confirmed {
+                    eprintln!("settings set: refused: re-run with --confirm");
+                    return 1;
+                }
+                let old_value = api.get(id).ok().map(|d| d.value);
+                match api.set_as_user(id, value) {
+                    Ok((_, status)) => match api.settings.save() {
+                        Ok(()) => {
+                            let new_value = api.get(id).ok().map(|d| d.value);
+                            cli_journal_record(
+                                id,
+                                old_value.as_deref(),
+                                new_value.as_deref(),
+                                crabby_shell::settings_change_history::ChangeSource::User,
+                                false,
+                            );
+                            println!("{status}");
+                            0
+                        }
+                        Err(e) => {
+                            eprintln!("could not save settings: {e}");
+                            1
+                        }
+                    },
                     Err(e) => {
-                        eprintln!("could not save settings: {e}");
+                        eprintln!("{e}");
                         1
                     }
-                },
-                Err(e) => {
-                    eprintln!("{e}");
-                    1
                 }
-            },
+            }
             _ => {
                 eprintln!("usage: crabby-shell settings set <id> <value> [--confirm]");
                 2
@@ -12335,6 +13000,13 @@ fn settings_cli(args: &[String]) -> i32 {
                                             "settings.import",
                                             &format!("{} keys", applied.changed.len()),
                                         );
+                                        cli_journal_record(
+                                            "settings.import",
+                                            None,
+                                            None,
+                                            crabby_shell::settings_change_history::ChangeSource::Import,
+                                            true,
+                                        );
                                         println!("imported {} setting(s)", applied.changed.len());
                                         // System-plan steps for the
                                         // imported keys, one batch;
@@ -12412,10 +13084,73 @@ fn settings_cli(args: &[String]) -> i32 {
         },
         Some("history") => {
             let n: usize = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(20);
+            let journal = crabby_shell::settings_change_history::SettingsJournal::load_from(
+                &crabby_shell::settings_change_history::journal_path(&data_dir()),
+            );
+            println!(
+                "journal can-undo={} can-redo={}",
+                journal.can_undo_change(),
+                journal.can_redo_change()
+            );
+            for e in journal.entries().iter().rev().take(n.min(200)) {
+                println!(
+                    "#{}\t{}\t[{}]\t{}",
+                    e.seq,
+                    e.at_unix,
+                    e.source.as_str(),
+                    e.describe()
+                );
+            }
             for e in settings_bundle::recent_history(n.min(200)) {
                 println!("{}\t{}\t{}", e.unix_secs, e.id, e.value);
             }
             0
+        }
+        Some(op @ ("undo" | "redo")) => {
+            if !confirmed {
+                eprintln!("settings {op}: refused: re-run with --confirm");
+                return 1;
+            }
+            let path = crabby_shell::settings_change_history::journal_path(&data_dir());
+            let mut journal =
+                crabby_shell::settings_change_history::SettingsJournal::load_from(&path);
+            let result = crabby_shell::settings_change_history::apply_journal_step(
+                &mut journal,
+                op == "undo",
+                |id, value| api.set_as_user(id, value).map(|(_, status)| status),
+            );
+            match result {
+                Ok(crabby_shell::settings_change_history::JournalStep::Applied {
+                    id,
+                    status,
+                    skipped_redacted,
+                    ..
+                }) => match api.settings.save() {
+                    Ok(()) => {
+                        let _ = journal.save_to(&path);
+                        println!(
+                            "{op}: {status} ({id}; {skipped_redacted} hidden change(s) skipped)"
+                        );
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("could not save settings: {e}");
+                        1
+                    }
+                },
+                Ok(crabby_shell::settings_change_history::JournalStep::Nothing {
+                    skipped_redacted,
+                }) => {
+                    println!(
+                        "nothing to {op} ({skipped_redacted} hidden change(s) cannot be restored)"
+                    );
+                    0
+                }
+                Err(e) => {
+                    eprintln!("{op} refused: {e}");
+                    1
+                }
+            }
         }
         Some("reset-all") => {
             if !confirmed {
@@ -12440,6 +13175,13 @@ fn settings_cli(args: &[String]) -> i32 {
                     let _ = settings_bundle::record_history(
                         "settings.reset_all",
                         &format!("{ext} ext overrides cleared"),
+                    );
+                    cli_journal_record(
+                        "settings.reset_all",
+                        None,
+                        None,
+                        crabby_shell::settings_change_history::ChangeSource::Reset,
+                        true,
                     );
                     println!("all settings reset ({ext} extension override(s) cleared)");
                     0
@@ -12477,6 +13219,13 @@ fn settings_cli(args: &[String]) -> i32 {
         Some("reset") => match api.reset(args.get(1).copied(), confirmed) {
             Ok(status) => match api.settings.save() {
                 Ok(()) => {
+                    cli_journal_record(
+                        "settings.reset",
+                        None,
+                        None,
+                        crabby_shell::settings_change_history::ChangeSource::Reset,
+                        true,
+                    );
                     println!("{status}");
                     0
                 }
@@ -12492,7 +13241,7 @@ fn settings_cli(args: &[String]) -> i32 {
         },
         _ => {
             eprintln!(
-                "usage: crabby-shell settings list [category] | get <id> | set <id> <value> [--confirm] | reset [id|category:Name] [--confirm] | export [path] | import <path> [--confirm] | history [n] | reset-all [--confirm] | applets [query] | pages | search <query> | --json"
+                "usage: crabby-shell settings list [category] | get <id> | set <id> <value> [--confirm] | reset [id|category:Name] [--confirm] | export [path] | import <path> [--confirm] | history [n] | undo|redo [--confirm] | reset-all [--confirm] | applets [query] | pages | search <query> | --json"
             );
             2
         }
@@ -13655,7 +14404,11 @@ fn surfaces_cli(args: &[String]) -> i32 {
         lock require <always|if-away|never> --confirm | lock preview <hide|sender|show> --confirm | \
         lock media|widgets|dynamic <on|off> --confirm | \
         windows state | windows focus|minimize|restore|close|urgent <id> --confirm | \
-        windows switch <n> --confirm | windows move <id> <n|sticky> --confirm";
+        windows switch <n> --confirm | windows move <id> <n|sticky> --confirm | \
+        taskbar list | taskbar pin <exec> <label> --confirm | taskbar unpin <exec> --confirm | \
+        taskbar move-left|move-right <exec> --confirm | taskbar clear-recent <exec> --confirm | \
+        notifications digest | notifications digest on|off|release --confirm | \
+        notifications digest schedule <id> <HH:MM> <days-mask> --confirm";
     let confirm = args.iter().any(|a| a == "--confirm");
     let args: Vec<&str> = args
         .iter()
@@ -14129,6 +14882,120 @@ fn surfaces_cli(args: &[String]) -> i32 {
             let mut windows = WindowSurface::load(&dir);
             // No compositor channel in CLI: close reports Partial.
             outcome_code(&windows.apply(action, false))
+        }
+        ["taskbar", "list"] => {
+            let config = load_config();
+            let surface = TaskbarSurface::load(&dir, &config.pinned);
+            let center = NotificationCenter::load_from(&notifications_path(), 50);
+            let badges = surface.badges(center.items());
+            for (i, pin) in surface.pins.pins().iter().enumerate() {
+                println!(
+                    "pin {} {} {} badge={}",
+                    i + 1,
+                    pin.app_id,
+                    pin.label,
+                    badges.count(&pin.app_id)
+                );
+                if let Some(jump) = surface.jump.get(&pin.app_id) {
+                    for recent in &jump.recent {
+                        println!("recent {} {}", pin.app_id, recent);
+                    }
+                }
+            }
+            0
+        }
+        ["taskbar", op, rest @ ..] => {
+            if let Some(code) = need_confirm("taskbar") {
+                return code;
+            }
+            let action = match (*op, rest) {
+                ("pin", [exec, label]) => TaskbarPinAction::Pin {
+                    app_id: (*exec).into(),
+                    label: (*label).into(),
+                },
+                ("unpin", [exec]) => TaskbarPinAction::Unpin {
+                    app_id: (*exec).into(),
+                },
+                ("move-left", [exec]) => TaskbarPinAction::Move {
+                    app_id: (*exec).into(),
+                    delta: -1,
+                },
+                ("move-right", [exec]) => TaskbarPinAction::Move {
+                    app_id: (*exec).into(),
+                    delta: 1,
+                },
+                ("clear-recent", [exec]) => TaskbarPinAction::ClearRecent {
+                    app_id: (*exec).into(),
+                },
+                _ => {
+                    eprintln!("{USAGE}");
+                    return 2;
+                }
+            };
+            let config = load_config();
+            let mut surface = TaskbarSurface::load(&dir, &config.pinned);
+            let known: std::collections::BTreeSet<String> = merge_launcher_apps(&discover_apps())
+                .iter()
+                .map(|a| a.exec.clone())
+                .chain(surface.pins.pins().iter().map(|p| p.app_id.clone()))
+                .collect();
+            outcome_code(&surface.apply(action, &known))
+        }
+        ["notifications", "digest"] => {
+            let surface = NotificationSurface::load(&dir);
+            let center = NotificationCenter::load_from(&notifications_path(), 50);
+            let plan = surface.digest_plan(center.items(), now, tz_offset());
+            println!(
+                "digest {} held={} {}",
+                if surface.digest.enabled { "on" } else { "off" },
+                surface.digest_held.len(),
+                plan.summary()
+            );
+            for sc in &surface.digest.schedules {
+                println!(
+                    "schedule {} {} mask={} {}",
+                    sc.id,
+                    sc.label(),
+                    sc.weekday_mask,
+                    if sc.enabled { "on" } else { "off" }
+                );
+            }
+            0
+        }
+        ["notifications", "digest", op, rest @ ..] => {
+            if let Some(code) = need_confirm("notifications digest") {
+                return code;
+            }
+            let action = match (*op, rest) {
+                ("on", []) => DigestAction::SetEnabled { on: true },
+                ("off", []) => DigestAction::SetEnabled { on: false },
+                ("release", []) => DigestAction::ReleaseNow,
+                ("schedule", [id, hhmm, mask]) => {
+                    let parsed = hhmm.split_once(':').and_then(|(h, m)| {
+                        Some((
+                            h.parse::<u16>().ok()?,
+                            m.parse::<u16>().ok()?,
+                            mask.parse::<u8>().ok()?,
+                        ))
+                    });
+                    let Some((h, m, mask)) = parsed else {
+                        eprintln!("{USAGE}");
+                        return 2;
+                    };
+                    DigestAction::SetSchedule {
+                        id: (*id).into(),
+                        minute_of_day: h.saturating_mul(60).saturating_add(m),
+                        weekday_mask: mask,
+                        enabled: true,
+                    }
+                }
+                _ => {
+                    eprintln!("{USAGE}");
+                    return 2;
+                }
+            };
+            let mut surface = NotificationSurface::load(&dir);
+            outcome_code(&surface.apply_digest(action, now, tz_offset()))
         }
         _ => {
             eprintln!("{USAGE}");
@@ -15029,6 +15896,24 @@ fn main() {
                     let (y, m) = desktop::shift_month(shell.cal_year, shell.cal_month, -1);
                     shell.cal_year = y;
                     shell.cal_month = m;
+                }
+                Key::Char('z' | 'Z')
+                    if shell.view == View::Control
+                        && history_open(&shell)
+                        && modifiers.ctrl
+                        && !modifiers.alt
+                        && !modifiers.meta =>
+                {
+                    shell.journal_step(!modifiers.shift);
+                }
+                Key::Char('y' | 'Y')
+                    if shell.view == View::Control
+                        && history_open(&shell)
+                        && modifiers.ctrl
+                        && !modifiers.alt
+                        && !modifiers.meta =>
+                {
+                    shell.journal_step(false);
                 }
                 Key::Escape if shell.view == View::Control && !shell.settings_query.is_empty() => {
                     shell.settings_query.clear();

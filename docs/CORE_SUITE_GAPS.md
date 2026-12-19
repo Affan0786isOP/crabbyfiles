@@ -1923,3 +1923,24 @@ undo/redo re-validated, Settings "history" panel, catalog
 window effects, real-session lock enforcement (compositor
 grab/PAM/logind), GUI undo/redo buttons for the journal
 (bus verbs exist), real-host proof in TESTING_BACKLOG.
+
+## Closed 2026-12-19 (Shell journal/taskbar/digest/search, chief lane 5)
+
+Shell-next12's GUI undo/redo debt closed: Settings history
+panel buttons + keyboard, CLI undo/redo, and one shared
+journal step (redacted/bulk skipped and counted, cursor
+restored on refusal) across GUI/CLI/agent; GUI and CLI
+writes journal like agent writes. Model-only audit also
+wired the largest remaining shell/search models:
+taskbar pins/jump lists/badges (`TaskbarSurface`, legacy
+pin migration, menu move/clear/jump recents, CLI + agent
+verbs), notification digest (persisted opt-in policy,
+held toasts, scheduled/manual release, Notifications bar,
+CLI + agent verbs; catalog 721 to 725), and search
+federation score-tiebreak + private-mode suppression in
+the overlay (pinned boost, app/recent dedup, no recall loss;
+agent still gets no recents/files). Remaining shell debt:
+real compositor/EWMH window effects and close-window menu
+entries, real-session lock enforcement (compositor
+grab/PAM/logind), workspace-layout/session-restore GUI
+depth, real-host proof in TESTING_BACKLOG.
