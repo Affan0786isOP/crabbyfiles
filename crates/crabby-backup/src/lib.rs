@@ -209,7 +209,8 @@ pub use drill::{
 };
 pub mod excludes;
 pub use excludes::{
-    ExcludeDiagnostic, ExcludeDiagnosticKind, ExcludePattern, ExcludeSet, MAX_EXCLUDE_PATTERNS,
+    ExcludeCheck, ExcludeCheckReport, ExcludeDiagnostic, ExcludeDiagnosticKind, ExcludePattern,
+    ExcludeSet, ExcludeTraceStep, MAX_EXCLUDE_CHECK_PATHS, MAX_EXCLUDE_PATTERNS,
 };
 pub mod daemon;
 pub mod editor;
@@ -5496,6 +5497,16 @@ pub struct Args {
     /// replaces the default exclude list (`*.tmp`, `.DS_Store`)
     /// when at least one is given. See [`excludes`].
     pub excludes: Vec<String>,
+    /// `--exclude-check`: print pattern diagnostics and, for
+    /// each `--exclude-path`, the verdict with its full match
+    /// trace, then exit (1 when anything is excluded or any
+    /// diagnostic fires). Patterns come from `--exclude`;
+    /// needs no jobs file and touches no disk.
+    pub exclude_check: bool,
+    /// `--exclude-path <rel-path>` (repeatable, with
+    /// `--exclude-check`): a path relative to a source root;
+    /// a trailing `/` marks a directory.
+    pub exclude_paths: Vec<String>,
     /// `--run-job <id>`: back up one job from the jobs file now.
     pub run_job: Option<String>,
     /// `--gc-plan <id>`: print the chunk GC plan for a job
@@ -5997,6 +6008,12 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                         .ok_or_else(|| BackupError::Invalid("--exclude needs a pattern".into()))?,
                 );
             }
+            "--exclude-check" => a.exclude_check = true,
+            "--exclude-path" => {
+                a.exclude_paths.push(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--exclude-path needs a relative path".into())
+                })?);
+            }
             "--daemon-once" => {
                 a.daemon_once = Some(it.next().ok_or_else(|| {
                     BackupError::Invalid("--daemon-once needs a jobs file path".into())
@@ -6342,6 +6359,15 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    /build anchors to the root, build/ matches
                    directories only, ** spans segments, and a
                    later !pattern re-includes (last match wins)
+  --exclude-check --exclude <pattern>...
+                   [--exclude-path <rel-path>...]
+                   Check exclude patterns without a backup:
+                   print pattern warnings (dead/shadowed/
+                   over-broad patterns) and, per path, whether
+                   it is backed up or excluded with every
+                   matching pattern in order (trailing / on a
+                   path means directory). Exit 1 when a path
+                   is excluded or a warning fires
   --run-job <id>   Back up one job from the jobs file now
   --list-jobs      List jobs from the jobs file and exit
   --enable-job <id> / --disable-job <id>
@@ -7931,6 +7957,24 @@ mod tests {
         assert_eq!(a.excludes, vec!["target", "!/build/keep.txt"]);
         assert!(parse_args(["--exclude"].into_iter().map(String::from)).is_err());
         assert!(HELP.contains("--exclude"));
+        let a = parse_args(
+            [
+                "--exclude-check",
+                "--exclude",
+                "build/",
+                "--exclude-path",
+                "build/keep.txt",
+                "--exclude-path",
+                "src/",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert!(a.exclude_check);
+        assert_eq!(a.exclude_paths, vec!["build/keep.txt", "src/"]);
+        assert!(parse_args(["--exclude-path"].into_iter().map(String::from)).is_err());
+        assert!(HELP.contains("--exclude-check"));
         let a = parse_args(
             ["--locale", "fr-FR", "--version"]
                 .into_iter()

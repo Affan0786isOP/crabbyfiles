@@ -4808,6 +4808,32 @@ fn main() {
         }
         return;
     }
+    if args.exclude_check {
+        // Pattern check only: no jobs file, no disk access.
+        // Exit 1 when a checked path is excluded or a pattern
+        // warning fires, so scripts can gate on it.
+        if args.excludes.is_empty() {
+            eprintln!("crabby-backup: --exclude-check needs at least one --exclude <pattern>");
+            std::process::exit(2);
+        }
+        let report = ExcludeSet::parse_all(&args.excludes)
+            .and_then(|set| set.check_paths(&args.exclude_paths));
+        match report {
+            Ok(report) => {
+                for line in report.lines() {
+                    println!("{line}");
+                }
+                if !report.is_clean() {
+                    std::process::exit(1);
+                }
+            }
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
     if let Some(name) = &args.add_job {
         let Some(path) = &jobs_path else {
             eprintln!("crabby-backup: no jobs file location known; pass --jobs <path>");

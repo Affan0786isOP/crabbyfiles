@@ -178,6 +178,65 @@ impl ExcludeSet {
         }
     }
 
+    /// Every pattern that matches this entry, in author order,
+    /// with the last one marked as deciding. `explain` names
+    /// only the winner; the trace is what an author needs when
+    /// the winner is not the pattern they expected — it shows
+    /// each earlier match the winner overrode, and whether a
+    /// match was on the entry itself or on an ancestor
+    /// directory (the usual surprise: `build/` deciding a file
+    /// deep under `build`).
+    pub fn trace(&self, rel: &str, is_dir: bool) -> Vec<ExcludeTraceStep> {
+        let segments: Vec<&str> = rel.split('/').collect();
+        let mut steps: Vec<ExcludeTraceStep> = Vec::new();
+        for (index, pattern) in self.patterns.iter().enumerate() {
+            if let Some(via) = pattern.matches_entry_detail(&segments, is_dir) {
+                steps.push(ExcludeTraceStep {
+                    index,
+                    pattern: pattern.raw.clone(),
+                    excluded: !pattern.negated,
+                    via_ancestor: via.map(|end| segments[..end].join("/")),
+                    deciding: false,
+                });
+            }
+        }
+        if let Some(last) = steps.last_mut() {
+            last.deciding = true;
+        }
+        steps
+    }
+
+    /// Check a batch of `--exclude-path` specs against this
+    /// set and render the report the CLI prints: diagnostics
+    /// first, then one verdict line per path with its full
+    /// trace. Specs are relative POSIX paths; a trailing `/`
+    /// marks a directory. Anything that cannot be a path
+    /// relative to a source root (absolute, `.`/`..` or empty
+    /// segments, backslashes, control characters) is refused
+    /// by name rather than silently matching nothing — the
+    /// same fail-closed rule pattern parsing follows.
+    pub fn check_paths(&self, specs: &[String]) -> Result<ExcludeCheckReport> {
+        if specs.len() > MAX_EXCLUDE_CHECK_PATHS {
+            return Err(crate::BackupError::Invalid(format!(
+                "more than {MAX_EXCLUDE_CHECK_PATHS} --exclude-path values"
+            )));
+        }
+        let mut checks = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let (rel, is_dir) = parse_check_path(spec)?;
+            checks.push(ExcludeCheck {
+                excluded: self.is_excluded(&rel, is_dir),
+                trace: self.trace(&rel, is_dir),
+                path: rel,
+                is_dir,
+            });
+        }
+        Ok(ExcludeCheckReport {
+            diagnostics: self.diagnose(),
+            checks,
+        })
+    }
+
     /// Static lint over the pattern list: findings that are
     /// provably true from the list alone (never guesses about
     /// the source tree). A finding is advice, not an error —
@@ -229,13 +288,23 @@ impl ExcludeSet {
                     ),
                 });
             }
-            // `**` (optionally anchored / dir-only) matches
-            // every entry: only later negations survive it.
+            // `**`, `*` (basename) and `/*` (anchored) match
+            // every entry — directly or via an ancestor — so
+            // only later negations survive them. A dir-only
+            // form (`**/`, `*/`) does not: a top-level file
+            // has no ancestor directory to match and is not
+            // itself a directory, so it is backed up.
+            let star_only = pattern.segments.len() == 1
+                && matches!(&pattern.segments[0], Segment::Glob(tokens)
+                    if !tokens.is_empty()
+                        && tokens.iter().all(|t| matches!(t, Token::Star)));
             if !pattern.negated
-                && pattern
-                    .segments
-                    .iter()
-                    .all(|s| matches!(s, Segment::DoubleStar))
+                && !pattern.dir_only
+                && (star_only
+                    || pattern
+                        .segments
+                        .iter()
+                        .all(|s| matches!(s, Segment::DoubleStar)))
             {
                 out.push(ExcludeDiagnostic {
                     index,
@@ -307,6 +376,154 @@ pub enum ExcludeDiagnosticKind {
     MatchesEverything,
     /// Consecutive `**/**` segments are one `**`.
     RedundantDoubleStar,
+}
+
+/// Most paths one [`ExcludeSet::check_paths`] report covers.
+pub const MAX_EXCLUDE_CHECK_PATHS: usize = 1_024;
+/// Longest `--exclude-path` spec accepted.
+pub const MAX_EXCLUDE_CHECK_PATH_LEN: usize = 4_096;
+
+/// One matching pattern in an [`ExcludeSet::trace`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExcludeTraceStep {
+    /// Zero-based index in author order.
+    pub index: usize,
+    /// Original pattern text.
+    pub pattern: String,
+    /// True when this pattern excludes, false when it
+    /// re-includes (`!pattern`).
+    pub excluded: bool,
+    /// The ancestor directory the pattern matched, when it
+    /// matched an ancestor rather than the entry itself.
+    pub via_ancestor: Option<String>,
+    /// True for the last matching pattern — the one whose
+    /// verdict stands.
+    pub deciding: bool,
+}
+
+impl ExcludeTraceStep {
+    pub fn line(&self) -> String {
+        let verdict = if self.excluded {
+            "excludes"
+        } else {
+            "re-includes"
+        };
+        let via = match &self.via_ancestor {
+            Some(ancestor) => format!(" via ancestor directory {ancestor:?}"),
+            None => String::new(),
+        };
+        let deciding = if self.deciding { " (deciding)" } else { "" };
+        format!(
+            "pattern {} {:?} {verdict}{via}{deciding}",
+            self.index + 1,
+            self.pattern
+        )
+    }
+}
+
+/// One checked path in an [`ExcludeCheckReport`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExcludeCheck {
+    pub path: String,
+    pub is_dir: bool,
+    pub excluded: bool,
+    pub trace: Vec<ExcludeTraceStep>,
+}
+
+/// Result of [`ExcludeSet::check_paths`]: pattern diagnostics
+/// plus a verdict and trace per checked path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExcludeCheckReport {
+    pub diagnostics: Vec<ExcludeDiagnostic>,
+    pub checks: Vec<ExcludeCheck>,
+}
+
+impl ExcludeCheckReport {
+    pub fn excluded_count(&self) -> usize {
+        self.checks.iter().filter(|c| c.excluded).count()
+    }
+
+    /// True when the check found nothing to act on: no
+    /// diagnostics and no excluded path. The CLI exits 1
+    /// otherwise, so a script can gate on a clean pattern
+    /// list that keeps the paths it must keep.
+    pub fn is_clean(&self) -> bool {
+        self.diagnostics.is_empty() && self.excluded_count() == 0
+    }
+
+    pub fn lines(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for diagnostic in &self.diagnostics {
+            out.push(format!("warning: {}", diagnostic.message));
+        }
+        for check in &self.checks {
+            let kind = if check.is_dir { "directory" } else { "file" };
+            out.push(format!(
+                "{:?} ({kind}): {}",
+                check.path,
+                if check.excluded {
+                    "excluded"
+                } else {
+                    "backed up"
+                }
+            ));
+            if check.trace.is_empty() {
+                out.push("  no pattern matches".to_string());
+            }
+            for step in &check.trace {
+                out.push(format!("  {}", step.line()));
+            }
+        }
+        out.push(format!(
+            "{} path(s) checked, {} excluded, {} warning(s)",
+            self.checks.len(),
+            self.excluded_count(),
+            self.diagnostics.len()
+        ));
+        out
+    }
+}
+
+/// Parse one `--exclude-path` spec: a relative POSIX path,
+/// trailing `/` for a directory. Refuses anything that
+/// cannot name an entry under a source root.
+pub fn parse_check_path(spec: &str) -> Result<(String, bool)> {
+    let invalid =
+        |why: &str| crate::BackupError::Invalid(format!("--exclude-path {spec:?}: {why}"));
+    if spec.len() > MAX_EXCLUDE_CHECK_PATH_LEN {
+        return Err(invalid("path is too long"));
+    }
+    if spec.chars().any(|c| c.is_control()) {
+        return Err(invalid("path contains a control character"));
+    }
+    if spec.contains('\\') {
+        return Err(invalid(
+            "use POSIX separators (`/`), as patterns are matched",
+        ));
+    }
+    let (rel, is_dir) = match spec.strip_suffix('/') {
+        Some(rest) => (rest, true),
+        None => (spec, false),
+    };
+    if rel.is_empty() {
+        return Err(invalid("path names nothing"));
+    }
+    if rel.starts_with('/') {
+        return Err(invalid(
+            "path must be relative to the source root, without a leading `/`",
+        ));
+    }
+    for segment in rel.split('/') {
+        if segment.is_empty() {
+            return Err(invalid("path contains an empty segment (`//`)"));
+        }
+        if segment == "." || segment == ".." {
+            return Err(invalid(
+                "`.`/`..` segments are not allowed; paths are relative to the source root",
+            ));
+        }
+    }
+    Ok((rel.to_string(), is_dir))
 }
 
 impl ExcludePattern {
@@ -391,13 +608,26 @@ impl ExcludePattern {
     /// match an ancestor of a file (that is what prunes the
     /// subtree) but not the file itself.
     fn matches_entry(&self, segments: &[&str], is_dir: bool) -> bool {
+        self.matches_entry_detail(segments, is_dir).is_some()
+    }
+
+    /// Like [`Self::matches_entry`], but says how it matched:
+    /// `Some(Some(end))` when the ancestor directory
+    /// `segments[..end]` matched, `Some(None)` when the entry
+    /// itself matched, `None` when neither did. The shallowest
+    /// matching ancestor is named: it is the directory whose
+    /// pruning (or re-inclusion) governs the entry.
+    fn matches_entry_detail(&self, segments: &[&str], is_dir: bool) -> Option<Option<usize>> {
         // Ancestor prefixes first, then the entry itself.
         for end in 1..segments.len() {
             if self.matches_path(&segments[..end]) {
-                return true;
+                return Some(Some(end));
             }
         }
-        (!self.dir_only || is_dir) && self.matches_path(segments)
+        if (!self.dir_only || is_dir) && self.matches_path(segments) {
+            return Some(None);
+        }
+        None
     }
 
     /// Match one concrete relative path (a directory prefix or the
@@ -810,6 +1040,93 @@ mod tests {
         assert_eq!(d[0].kind, ExcludeDiagnosticKind::ShadowedByLater);
         // Negated everything is not MatchesEverything.
         assert!(set(&["*.tmp", "!**"]).diagnose().is_empty());
+    }
+
+    #[test]
+    fn trace_shows_every_match_and_the_deciding_one() {
+        let s = set(&["build/", "!build/keep.txt", "*.txt"]);
+        let trace = s.trace("build/keep.txt", false);
+        assert_eq!(trace.len(), 3, "{trace:?}");
+        // `build/` matched the ancestor directory, not the file.
+        assert_eq!(trace[0].via_ancestor.as_deref(), Some("build"));
+        assert!(trace[0].excluded && !trace[0].deciding);
+        assert_eq!(trace[1].via_ancestor, None);
+        assert!(!trace[1].excluded && !trace[1].deciding);
+        // The later `*.txt` re-excludes: last match decides.
+        assert!(trace[2].excluded && trace[2].deciding);
+        assert!(trace[2].line().contains("(deciding)"));
+        assert!(s.is_excluded("build/keep.txt", false));
+        // No match is an empty trace, and a directory matching
+        // a dir-only pattern matches itself, not an ancestor.
+        assert!(s.trace("notes.md", false).is_empty());
+        let trace = s.trace("build", true);
+        assert_eq!(trace.len(), 1);
+        assert_eq!(trace[0].via_ancestor, None);
+    }
+
+    #[test]
+    fn check_paths_reports_verdicts_and_refuses_bad_specs() {
+        let s = set(&["*.tmp", "build/", "!build/keep.txt"]);
+        let report = s
+            .check_paths(&[
+                "a.tmp".to_string(),
+                "build/keep.txt".to_string(),
+                "build/".to_string(),
+                "notes.md".to_string(),
+            ])
+            .unwrap();
+        assert_eq!(report.excluded_count(), 2);
+        assert!(!report.is_clean());
+        let lines = report.lines().join("\n");
+        assert!(lines.contains("\"a.tmp\" (file): excluded"), "{lines}");
+        assert!(lines.contains("\"build\" (directory): excluded"), "{lines}");
+        assert!(
+            lines.contains("via ancestor directory \"build\""),
+            "{lines}"
+        );
+        assert!(lines.contains("no pattern matches"), "{lines}");
+        assert!(lines.contains("4 path(s) checked, 2 excluded"), "{lines}");
+        // A clean list keeping clean paths is clean.
+        let report = set(&["*.tmp"])
+            .check_paths(&["notes.md".to_string()])
+            .unwrap();
+        assert!(report.is_clean());
+        // Diagnostics alone make it unclean.
+        let report = set(&["*.tmp", "*.tmp"])
+            .check_paths(&["notes.md".to_string()])
+            .unwrap();
+        assert!(!report.is_clean());
+        assert!(report.lines()[0].starts_with("warning:"));
+        for bad in ["", "/", "/abs.txt", "a//b", "./a", "a/../b", "a\\b.txt"] {
+            let err = s.check_paths(&[bad.to_string()]).unwrap_err();
+            assert!(
+                err.to_string().contains("--exclude-path"),
+                "{bad:?} -> {err}"
+            );
+        }
+        let many: Vec<String> = (0..=MAX_EXCLUDE_CHECK_PATHS)
+            .map(|i| format!("f{i}.txt"))
+            .collect();
+        assert!(s.check_paths(&many).is_err());
+    }
+
+    #[test]
+    fn diagnose_matches_everything_forms() {
+        for pattern in ["**", "/**", "*", "/*"] {
+            let d = set(&[pattern]).diagnose();
+            assert_eq!(d.len(), 1, "{pattern}: {d:?}");
+            assert_eq!(d[0].kind, ExcludeDiagnosticKind::MatchesEverything);
+            assert!(set(&[pattern]).is_excluded("top.txt", false));
+        }
+        // Dir-only forms spare top-level files, so the
+        // everything-warning would be a lie for them.
+        for pattern in ["**/", "*/"] {
+            assert!(set(&[pattern]).diagnose().is_empty(), "{pattern}");
+            assert!(!set(&[pattern]).is_excluded("top.txt", false));
+            assert!(set(&[pattern]).is_excluded("dir/top.txt", false));
+        }
+        // `a/*` is not everything either.
+        assert!(set(&["a/*"]).diagnose().is_empty());
     }
 
     #[test]
