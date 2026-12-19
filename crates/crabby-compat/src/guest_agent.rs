@@ -1253,6 +1253,34 @@ fn check_chunk(offset: u64, len: usize) -> Result<(), String> {
 /// (that is `FileAccept`'s job, so a resume frame always
 /// asserts a real retained prefix), and the session validators
 /// additionally require `offset <=` the offered size.
+/// Transfer id 0 is the allocator's skipped sentinel (ids
+/// start at 1 and wrap past 0), so a frame naming it is
+/// malformed, exactly like window id 0.
+fn check_transfer_id(id: u32) -> Result<(), String> {
+    if id == 0 {
+        return Err("file message names transfer id 0".into());
+    }
+    Ok(())
+}
+
+/// Offer digest sanity: an all-zero SHA-256 is no file's
+/// digest, and an empty file's digest is known exactly. Both
+/// are forged offers that can only fail at store time.
+fn check_offer_hash(size: u64, sha256: &[u8; 32]) -> Result<(), String> {
+    const EMPTY_SHA256: [u8; 32] = [
+        0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9,
+        0x24, 0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52,
+        0xb8, 0x55,
+    ];
+    if sha256.iter().all(|&c| c == 0) {
+        return Err("file offer sha256 is all zero".into());
+    }
+    if size == 0 && *sha256 != EMPTY_SHA256 {
+        return Err("empty file offer sha256 is not the empty digest".into());
+    }
+    Ok(())
+}
+
 fn check_resume_offset(offset: u64) -> Result<(), String> {
     if offset == 0 || offset > MAX_FILE_BYTES {
         return Err(format!(
@@ -1363,7 +1391,9 @@ pub fn encode_message(msg: &AgentMessage) -> Result<Vec<u8>, String> {
             size,
             sha256,
         } => {
+            check_transfer_id(*transfer_id)?;
             check_drag_name(name)?;
+            check_offer_hash(*size, sha256)?;
             if *size > MAX_FILE_BYTES {
                 return Err(format!(
                     "file offer size {size} is over the {MAX_FILE_BYTES}-byte protocol cap"
@@ -1378,12 +1408,14 @@ pub fn encode_message(msg: &AgentMessage) -> Result<Vec<u8>, String> {
         AgentMessage::FileAccept { transfer_id }
         | AgentMessage::FileComplete { transfer_id }
         | AgentMessage::FileStored { transfer_id } => {
+            check_transfer_id(*transfer_id)?;
             body.extend_from_slice(&transfer_id.to_le_bytes());
         }
         AgentMessage::FileResume {
             transfer_id,
             offset,
         } => {
+            check_transfer_id(*transfer_id)?;
             check_resume_offset(*offset)?;
             body.extend_from_slice(&transfer_id.to_le_bytes());
             body.extend_from_slice(&offset.to_le_bytes());
@@ -1393,6 +1425,7 @@ pub fn encode_message(msg: &AgentMessage) -> Result<Vec<u8>, String> {
             offset,
             data,
         } => {
+            check_transfer_id(*transfer_id)?;
             check_chunk(*offset, data.len())?;
             body.extend_from_slice(&transfer_id.to_le_bytes());
             body.extend_from_slice(&offset.to_le_bytes());
@@ -1402,6 +1435,7 @@ pub fn encode_message(msg: &AgentMessage) -> Result<Vec<u8>, String> {
             transfer_id,
             reason,
         } => {
+            check_transfer_id(*transfer_id)?;
             check_text("file abort reason", reason, MAX_TITLE_BYTES)?;
             body.extend_from_slice(&transfer_id.to_le_bytes());
             put_str(&mut body, reason);
@@ -1600,6 +1634,8 @@ pub fn decode_frame(buf: &[u8]) -> Result<(AgentMessage, usize), String> {
             }
             let mut sha256 = [0u8; 32];
             sha256.copy_from_slice(r.take(32)?);
+            check_transfer_id(transfer_id)?;
+            check_offer_hash(size, &sha256)?;
             let name = r.text("file name", MAX_NAME_BYTES)?;
             check_drag_name(&name)?;
             AgentMessage::FileOffer {
@@ -1614,11 +1650,14 @@ pub fn decode_frame(buf: &[u8]) -> Result<(AgentMessage, usize), String> {
                 sha256,
             }
         }
-        13 => AgentMessage::FileAccept {
-            transfer_id: r.u32()?,
-        },
+        13 => {
+            let transfer_id = r.u32()?;
+            check_transfer_id(transfer_id)?;
+            AgentMessage::FileAccept { transfer_id }
+        }
         14 => {
             let transfer_id = r.u32()?;
+            check_transfer_id(transfer_id)?;
             let offset = r.u64()?;
             let data = r.take(r.buf.len() - r.pos)?.to_vec();
             check_chunk(offset, data.len())?;
@@ -1628,18 +1667,27 @@ pub fn decode_frame(buf: &[u8]) -> Result<(AgentMessage, usize), String> {
                 data,
             }
         }
-        15 => AgentMessage::FileComplete {
-            transfer_id: r.u32()?,
-        },
-        16 => AgentMessage::FileAbort {
-            transfer_id: r.u32()?,
-            reason: r.text("file abort reason", MAX_TITLE_BYTES)?,
-        },
-        17 => AgentMessage::FileStored {
-            transfer_id: r.u32()?,
-        },
+        15 => {
+            let transfer_id = r.u32()?;
+            check_transfer_id(transfer_id)?;
+            AgentMessage::FileComplete { transfer_id }
+        }
+        16 => {
+            let transfer_id = r.u32()?;
+            check_transfer_id(transfer_id)?;
+            AgentMessage::FileAbort {
+                transfer_id,
+                reason: r.text("file abort reason", MAX_TITLE_BYTES)?,
+            }
+        }
+        17 => {
+            let transfer_id = r.u32()?;
+            check_transfer_id(transfer_id)?;
+            AgentMessage::FileStored { transfer_id }
+        }
         18 => {
             let transfer_id = r.u32()?;
+            check_transfer_id(transfer_id)?;
             let offset = r.u64()?;
             check_resume_offset(offset)?;
             AgentMessage::FileResume {
@@ -1810,6 +1858,7 @@ impl AgentSession {
         size: u64,
         policy: &FileTransferPolicy,
     ) -> Result<(), String> {
+        check_transfer_id(transfer_id)?;
         if self.state != SessionState::Ready {
             return Err("file offer noted outside a ready session".into());
         }
@@ -3683,7 +3732,11 @@ mod tests {
             guest_to_host: true,
             name: "a.bin".into(),
             size,
-            sha256: [1u8; 32],
+            sha256: if size == 0 {
+                crate::file_transfer::sha256(b"")
+            } else {
+                [1u8; 32]
+            },
         }
     }
 
@@ -4363,5 +4416,75 @@ mod proof_kc_tests {
         assert!(session
             .note_file_chunk_sent(7, MAX_CHUNK_BYTES as u64)
             .is_ok());
+    }
+
+    #[test]
+    fn proof7_transfer_id_zero_and_forged_hash_refused() {
+        // Transfer id 0 is the allocator's skipped sentinel
+        // (daemon starts at 1 and wraps past 0); every frame
+        // naming it is malformed, like window id 0.
+        for msg in [
+            AgentMessage::FileOffer {
+                transfer_id: 0,
+                guest_to_host: true,
+                name: "a.bin".into(),
+                size: 5,
+                sha256: [7u8; 32],
+            },
+            AgentMessage::FileAccept { transfer_id: 0 },
+            AgentMessage::FileChunk {
+                transfer_id: 0,
+                offset: 0,
+                data: b"x".to_vec(),
+            },
+            AgentMessage::FileComplete { transfer_id: 0 },
+            AgentMessage::FileResume {
+                transfer_id: 0,
+                offset: 1,
+            },
+        ] {
+            assert!(encode_message(&msg).is_err(), "id 0: {}", msg.describe());
+        }
+        // An all-zero digest is no file's SHA-256, and an empty
+        // file's digest is known exactly: both are forged offers
+        // that can only fail at store time.
+        let offer = |size: u64, sha256: [u8; 32]| AgentMessage::FileOffer {
+            transfer_id: 9,
+            guest_to_host: true,
+            name: "a.bin".into(),
+            size,
+            sha256,
+        };
+        assert!(encode_message(&offer(5, [0u8; 32])).is_err(), "zero hash");
+        assert!(
+            encode_message(&offer(0, [1u8; 32])).is_err(),
+            "empty wrong hash"
+        );
+        assert!(
+            encode_message(&offer(0, crate::file_transfer::sha256(b""))).is_ok(),
+            "empty correct hash"
+        );
+        // The host-side note API holds the same id rule.
+        let mut session = AgentSession::new();
+        let hello = AgentMessage::Hello {
+            version: PROTOCOL_VERSION,
+            agent_name: "agent".into(),
+            caps: caps::KNOWN,
+        };
+        session
+            .accept(
+                &hello,
+                &ClipboardPolicy {
+                    enabled: true,
+                    host_to_guest: true,
+                    guest_to_host: true,
+                    max_bytes: 1024,
+                },
+                &FileTransferPolicy::permissive(),
+            )
+            .unwrap();
+        assert!(session
+            .note_file_offer_sent(0, 5, &FileTransferPolicy::permissive())
+            .is_err());
     }
 }

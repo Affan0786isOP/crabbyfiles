@@ -250,6 +250,9 @@ pub fn parse_qcow2_header(bytes: &[u8]) -> Option<Qcow2Header> {
         (72, 4, false, false)
     };
     let virtual_size_bytes = be_u64(bytes, 24)?;
+    if virtual_size_bytes == 0 {
+        return None; // a zero-byte guest disk is not a disk
+    }
     let l1_size = be_u32(bytes, 36)?;
     let l1_table_offset = be_u64(bytes, 40)?;
     let refcount_table_offset = be_u64(bytes, 48)?;
@@ -384,6 +387,15 @@ pub fn parse_qcow2_header(bytes: &[u8]) -> Option<Qcow2Header> {
         if padded_end > ext_limit {
             return None;
         }
+        // Padding to the 8-byte boundary is written zero; a
+        // non-zero pad is hidden data no reader interprets.
+        if bytes
+            .get(data_end as usize..padded_end as usize)?
+            .iter()
+            .any(|&c| c != 0)
+        {
+            return None;
+        }
         let data = bytes.get(data_start as usize..data_end as usize)?;
         match ext_type {
             // Backing file format name string.
@@ -392,7 +404,15 @@ pub fn parse_qcow2_header(bytes: &[u8]) -> Option<Qcow2Header> {
                     return None;
                 }
                 let name = std::str::from_utf8(data).ok()?;
-                if name.chars().any(|c| c.is_control()) {
+                // A QEMU block-driver token (qcow2, raw, vmdk):
+                // lowercase, no punctuation/space. Anything else
+                // names no driver QEMU can open the backing with.
+                if name.len() > 32
+                    || !name.as_bytes()[0].is_ascii_lowercase()
+                    || !name.bytes().all(|c| {
+                        c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_' || c == b'-'
+                    })
+                {
                     return None;
                 }
                 backing_format = Some(name.to_string());
@@ -404,10 +424,17 @@ pub fn parse_qcow2_header(bytes: &[u8]) -> Option<Qcow2Header> {
                 if data.is_empty() || data.len() % 48 != 0 {
                     return None;
                 }
+                let mut seen_features: Vec<(u8, u8)> = Vec::new();
                 for entry in data.chunks_exact(48) {
                     if entry[0] > 2 || entry[1] > 63 || entry[2] == 0 {
                         return None;
                     }
+                    // One name per (type, bit): a second entry
+                    // for the same feature is ambiguous.
+                    if seen_features.contains(&(entry[0], entry[1])) {
+                        return None;
+                    }
+                    seen_features.push((entry[0], entry[1]));
                     let name = &entry[2..48];
                     let name_len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
                     if name[..name_len]
@@ -415,6 +442,22 @@ pub fn parse_qcow2_header(bytes: &[u8]) -> Option<Qcow2Header> {
                         .any(|&c| !(0x20..=0x7e).contains(&c))
                         || name[name_len..].iter().any(|&c| c != 0)
                     {
+                        return None;
+                    }
+                    // Known features carry their spec names; a
+                    // forged name misdescribes the bit it labels.
+                    let known: Option<&[u8]> = match (entry[0], entry[1]) {
+                        (0, 0) => Some(b"dirty bit"),
+                        (0, 1) => Some(b"corrupt bit"),
+                        (0, 2) => Some(b"external data file"),
+                        (0, 3) => Some(b"compression type"),
+                        (0, 4) => Some(b"extended L2 entries"),
+                        (1, 0) => Some(b"lazy refcounts"),
+                        (2, 0) => Some(b"bitmaps"),
+                        (2, 1) => Some(b"raw external data"),
+                        _ => None,
+                    };
+                    if known.is_some_and(|k| k != &name[..name_len]) {
                         return None;
                     }
                 }
@@ -826,8 +869,19 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
             let mut name = vec![0u8; name_size as usize];
             if !read_at(file, cursor + 32 + extra_size, &mut name)
                 || name.iter().any(|&c| c < 0x20 || c == 0x7f)
+                || std::str::from_utf8(&name).is_err()
             {
                 return false;
+            }
+            // Entry padding to 8 bytes is written zero.
+            let pad_len = (padded - entry_len) as usize;
+            if pad_len > 0 {
+                let mut pad = [0u8; 7];
+                if !read_at(file, cursor + entry_len, &mut pad[..pad_len])
+                    || pad[..pad_len].iter().any(|&c| c != 0)
+                {
+                    return false;
+                }
             }
             names.push(name);
             if table_size == 0 {
@@ -1016,9 +1070,22 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
             let text_start = cursor + 40 + extra_size;
             let text_len = (id_size + name_size) as usize;
             let mut text = vec![0u8; text_len];
-            if !read_at(file, text_start, &mut text) || text.iter().any(|&c| c < 0x20 || c == 0x7f)
+            if !read_at(file, text_start, &mut text)
+                || text.iter().any(|&c| c < 0x20 || c == 0x7f)
+                || std::str::from_utf8(&text[..id_size as usize]).is_err()
+                || std::str::from_utf8(&text[id_size as usize..]).is_err()
             {
                 return false;
+            }
+            // Entry padding to 8 bytes is written zero.
+            let pad_len = (padded - entry_len) as usize;
+            if pad_len > 0 {
+                let mut pad = [0u8; 7];
+                if !read_at(file, cursor + entry_len, &mut pad[..pad_len])
+                    || pad[..pad_len].iter().any(|&c| c != 0)
+                {
+                    return false;
+                }
             }
             snap_ids.push(text[..id_size as usize].to_vec());
             snap_names.push(text[id_size as usize..].to_vec());
@@ -1174,7 +1241,10 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
             || !key_ok
             || h[112..132].iter().all(|&c| c == 0)
             || h[132..164].iter().all(|&c| c == 0)
+            // PBKDF2 counts are benchmarked to ~1-2 s (millions
+            // at most); an unbounded count hangs any opener.
             || be_u32(&h, 164).unwrap() == 0
+            || be_u32(&h, 164).unwrap() > 100_000_000
         {
             return false;
         }
@@ -1184,28 +1254,64 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
         // payload offset, never overlapping another slot's.
         let mut enabled = 0usize;
         let mut material: Vec<(u64, u64)> = Vec::new();
+        let mut salts: Vec<&[u8]> = Vec::new();
         for i in 0..8 {
             let slot = 208 + i * 48;
             match be_u32(&h, slot).unwrap() {
-                0x0000_AC71 => {}
+                // A disabled slot is wiped: any surviving field
+                // is garbage a reader must not half-trust.
+                0x0000_AC71 => {
+                    if h[slot + 4..slot + 48].iter().any(|&c| c != 0) {
+                        return false;
+                    }
+                }
                 0x00AC_71F3 => {
                     enabled += 1;
                     let iterations = be_u32(&h, slot + 4).unwrap();
                     let material_sectors = be_u32(&h, slot + 40).unwrap() as u64;
                     let stripes = be_u32(&h, slot + 44).unwrap() as u64;
+                    // AF stripes are fixed at 4000 in LUKS1, and
+                    // the slot salt is independently random: equal
+                    // to the master-key digest salt (or another
+                    // slot's) means it was copied, not generated.
                     if iterations == 0
-                        || stripes == 0
+                        || iterations > 100_000_000
+                        || stripes != 4000
                         || material_sectors < 2
                         || h[slot + 8..slot + 40].iter().all(|&c| c == 0)
+                        || h[slot + 8..slot + 40] == h[132..164]
+                        || salts.contains(&&h[slot + 8..slot + 40])
                     {
                         return false;
                     }
+                    salts.push(&h[slot + 8..slot + 40]);
                     let start = material_sectors * 512;
                     let len = (key_bytes * stripes).div_ceil(512) * 512;
                     let Some(end) = start.checked_add(len) else {
                         return false;
                     };
                     if end > payload_bytes {
+                        return false;
+                    }
+                    // AF material that is all zero was wiped: the
+                    // slot can never unlock, however sane the
+                    // header struct looks. Budget-charged scan.
+                    if len / 8 + 1 > budget {
+                        return false;
+                    }
+                    budget -= len / 8 + 1;
+                    let mut any_nonzero = false;
+                    let mut off = start;
+                    let mut chunk = [0u8; 4096];
+                    while off < end {
+                        let n = ((end - off) as usize).min(chunk.len());
+                        if !read_at(file, enc.offset + off, &mut chunk[..n]) {
+                            return false;
+                        }
+                        any_nonzero |= chunk[..n].iter().any(|&c| c != 0);
+                        off += n as u64;
+                    }
+                    if !any_nonzero {
                         return false;
                     }
                     material.push((start, end));
@@ -5806,6 +5912,9 @@ mod proof3_qcow2_tests {
         for i in 1..8 {
             put32(&mut b, h + 208 + i * 48, 0x0000_AC71);
         }
+        // AF key material for slot 0 (sector 8, 32*4000 bytes):
+        // real material is never all zero.
+        b[h + 4096..h + 4096 + 128_000].fill(0x6B);
         put32(&mut b, 32, 2); // crypt_method LUKS
         let mut fde = Vec::new();
         fde.extend_from_slice(&lay.data_off.to_be_bytes());
@@ -6128,5 +6237,196 @@ mod proof3_qcow2_tests {
         let mut b = base;
         set_token(&mut b, 72, 32, b"sha512");
         assert!(inspect_bytes(&b).format_verified, "sha512");
+    }
+
+    // ---- proof round 7: padding, feature-table, name encoding,
+    // backing-format token, LUKS stripes/iterations ----
+
+    #[test]
+    fn proof7_padding_feature_names_and_tokens_refused() {
+        let spec = Spec {
+            data_clusters: 2,
+            ..Spec::default()
+        };
+        let (base, _lay) = build(&spec);
+        // Non-zero padding after extension data ("abc" padded to 8).
+        let mut b = base.clone();
+        let next = put_ext(&mut b, 104, 0x1234_5678, b"abc");
+        put_ext(&mut b, next, 0, &[]);
+        b[115] = 1;
+        assert_refused(&b, "extension padding nonzero");
+        // Feature name table: duplicate (type, bit) entry, and a
+        // known bit carrying a forged name.
+        let entry = |name: &[u8]| {
+            let mut e = vec![0u8; 48];
+            e[0] = 1;
+            e[1] = 0;
+            e[2..2 + name.len()].copy_from_slice(name);
+            e
+        };
+        let mut both = entry(b"lazy refcounts");
+        both.extend_from_slice(&entry(b"lazy refcounts"));
+        let mut b = base.clone();
+        let next = put_ext(&mut b, 104, 0x6803_f857, &both);
+        put_ext(&mut b, next, 0, &[]);
+        assert_refused(&b, "feature table duplicate entry");
+        let mut b = base.clone();
+        let next = put_ext(&mut b, 104, 0x6803_f857, &entry(b"evil feature"));
+        put_ext(&mut b, next, 0, &[]);
+        assert_refused(&b, "feature table forged known name");
+        // Backing format is a QEMU driver token: uppercase or
+        // punctuation forms name no driver QEMU can open.
+        let spec = Spec {
+            backing: Some("base.qcow2"),
+            ..Spec::default()
+        };
+        let (base, _) = build(&spec);
+        for fmt in [&b"QCOW2"[..], b"qcow2;evil", b" qcow2"] {
+            let mut b = base.clone();
+            let next = put_ext(&mut b, 104, 0xe279_2aca, fmt);
+            put_ext(&mut b, next, 0, &[]);
+            assert_refused(&b, "backing format not a driver token");
+        }
+        // Bitmap name must be UTF-8, and directory-entry padding
+        // (name ends at 35, entry padded to 40) must be zero.
+        let (base, lay) = bitmap_image();
+        let dir = lay.data_off as usize;
+        let mut b = base.clone();
+        b[dir + 33] = 0xFF;
+        assert_refused(&b, "bitmap name not UTF-8");
+        let mut b = base;
+        b[dir + 36] = 1;
+        assert_refused(&b, "bitmap directory padding nonzero");
+        // Snapshot id/name UTF-8 and entry padding zero.
+        let (base, lay) = snapshot_extra_image(&[], 0);
+        let e = lay.snap_off as usize;
+        let mut b = base.clone();
+        b[e + 44] = 0xFF;
+        assert_refused(&b, "snapshot name not UTF-8");
+        let mut b = base;
+        b[e + 47] = 1;
+        assert_refused(&b, "snapshot entry padding nonzero");
+    }
+
+    #[test]
+    fn proof7_luks_stripes_and_iterations_refused() {
+        let (base, lay) = luks_image();
+        let h = lay.data_off as usize;
+        // AF stripes are fixed at 4000 in LUKS1; anything else is
+        // a header cryptsetup/QEMU refuse, however well it fits.
+        let mut b = base.clone();
+        put32(&mut b, h + 252, 3999);
+        assert_refused(&b, "LUKS stripes not 4000");
+        // PBKDF2 iteration counts near u32::MAX hang any opener
+        // for years: a verified image must not carry them.
+        let mut b = base.clone();
+        put32(&mut b, h + 212, u32::MAX);
+        assert_refused(&b, "LUKS slot iterations absurd");
+        let mut b = base;
+        put32(&mut b, h + 164, u32::MAX);
+        assert_refused(&b, "LUKS mk_digest_iter absurd");
+    }
+
+    // ---- proof round 7 seeded: LUKS material/salts/iterations,
+    // bitmap + header-extension padding, feature-table dupes ----
+    #[test]
+    fn proof7_hostile_luks_material_salts_iterations_refused() {
+        let (base, lay) = luks_image();
+        let h = lay.data_off as usize;
+        let cases: Vec<(&str, Box<dyn Fn(&mut Vec<u8>)>)> = vec![
+            (
+                "AF key material wiped",
+                Box::new(move |b| {
+                    b[h + 4096..h + 4096 + 128_000].fill(0);
+                }),
+            ),
+            (
+                "slot salt duplicates mk_digest_salt",
+                Box::new(move |b| {
+                    b[h + 216..h + 248].fill(0x5A);
+                }),
+            ),
+            (
+                "disabled slot iterations garbage",
+                Box::new(move |b| {
+                    put32(b, h + 208 + 48 + 4, 5);
+                }),
+            ),
+            (
+                "disabled slot salt garbage",
+                Box::new(move |b| {
+                    b[h + 208 + 48 + 8] = 1;
+                }),
+            ),
+            (
+                "disabled slot material offset garbage",
+                Box::new(move |b| {
+                    put32(b, h + 208 + 48 + 40, 8);
+                }),
+            ),
+            (
+                "disabled slot stripes garbage",
+                Box::new(move |b| {
+                    put32(b, h + 208 + 48 + 44, 4000);
+                }),
+            ),
+            (
+                "mk_digest_iter unbounded",
+                Box::new(move |b| {
+                    put32(b, h + 164, u32::MAX);
+                }),
+            ),
+            (
+                "slot iterations unbounded",
+                Box::new(move |b| {
+                    put32(b, h + 212, u32::MAX);
+                }),
+            ),
+        ];
+        for (why, mutate) in cases {
+            let mut b = base.clone();
+            mutate(&mut b);
+            assert_refused(&b, why);
+        }
+    }
+
+    #[test]
+    fn proof7_padding_feature_dupes_and_zero_virtual_refused() {
+        // Bitmap directory entry padding (name "bm0": 35 -> 40).
+        let (mut b, lay) = bitmap_image();
+        let dir = lay.data_off as usize;
+        b[dir + 35..dir + 40].fill(0xFF);
+        assert_refused(&b, "bitmap directory padding nonzero");
+        // Header extension data padding ("abc": 3 -> 8).
+        let spec = Spec {
+            data_clusters: 2,
+            ..Spec::default()
+        };
+        let (base, _) = build(&spec);
+        let mut b = base.clone();
+        let next = put_ext(&mut b, 104, 0x1234_5678, b"abc");
+        b[104 + 8 + 3..104 + 16].fill(0xFF);
+        put_ext(&mut b, next, 0, &[]);
+        assert_refused(&b, "header extension padding nonzero");
+        // Feature name table: same (type, bit) named twice.
+        let mut b = base.clone();
+        let mut entries = vec![0u8; 96];
+        for (i, name) in [&b"lazy refcounts"[..], b"other name"].iter().enumerate() {
+            entries[i * 48] = 1;
+            entries[i * 48 + 1] = 0;
+            entries[i * 48 + 2..i * 48 + 2 + name.len()].copy_from_slice(name);
+        }
+        let next = put_ext(&mut b, 104, 0x6803_f857, &entries);
+        put_ext(&mut b, next, 0, &[]);
+        assert_refused(&b, "feature table duplicate type/bit");
+        // Zero virtual size is not a disk.
+        let mut b = base.clone();
+        put64(&mut b, 24, 0);
+        assert_refused(&b, "zero virtual size");
+        // header_length cutting through compression_type field.
+        let mut b = base;
+        put32(&mut b, 100, 108);
+        b[104] = 1;
+        assert_refused(&b, "partial compression_type header");
     }
 }

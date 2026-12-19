@@ -94,6 +94,10 @@ pub enum PagingError {
     /// Table store handed back a frame already in use as a table:
     /// linking it would alias two levels into one frame.
     DuplicateFrame(u64),
+    /// A present 4 KiB leaf already maps this va to a different
+    /// frame or with different flags: silently retargeting it
+    /// would alias whatever the old frame held. Unmap first.
+    AlreadyMapped(u64),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -274,6 +278,21 @@ pub fn map_page_4k<S: TableStore>(
     {
         return Err(PagingError::InvalidFlags(leaf_flags));
     }
+    // A present PT leaf may only be remapped identically
+    // (the LAPIC page is named by both MADT and the MSR base),
+    // unless it is a split placeholder (available bit 9, set
+    // only by the huge-page split below; explicit leaf flags
+    // cannot carry it): a different frame or wider flags over
+    // an explicit mapping is a silent alias.
+    if is_present(e2) && e2 & flags::HUGE == 0 {
+        let e1 = store.table(entry_addr(e2))[i1];
+        if is_present(e1)
+            && e1 & (1 << 9) == 0
+            && (entry_addr(e1) != pa || e1 & !ADDR_MASK != leaf_flags | flags::PRESENT)
+        {
+            return Err(PagingError::AlreadyMapped(e1));
+        }
+    }
     let needed = if !is_present(e4) {
         3
     } else if !is_present(e3) {
@@ -340,7 +359,9 @@ pub fn map_page_4k<S: TableStore>(
     } else if e2 & flags::HUGE != 0 {
         let pt = take();
         let base = entry_addr(e2) & !(HUGE_PAGE_SIZE - 1);
-        let split_flags = e2 & !ADDR_MASK & !flags::HUGE;
+        // Mark split placeholders with available bit 9 so a
+        // later explicit map may replace them (see above).
+        let split_flags = (e2 & !ADDR_MASK & !flags::HUGE) | (1 << 9);
         {
             let table = store.table_mut(pt);
             for j in 0..512u64 {
@@ -808,6 +829,32 @@ mod tests {
             false
         ));
         assert_eq!(unmap_page_4k(&mut store, stats.root_phys, 0x401000), None);
+    }
+    #[test]
+    fn proof7_remap_present_leaf_must_be_identical() {
+        let mut store = FakeStore::new();
+        let stats = build_identity(&mut store, 4).unwrap();
+        let va = 0x40_0000u64;
+        // Split the huge page for an uncacheable MMIO mapping.
+        map_page_4k(&mut store, stats.root_phys, va, va, flags::MMIO_UC).unwrap();
+        // Identical remap is idempotent (LAPIC address may be
+        // named twice by MADT and the MSR base).
+        map_page_4k(&mut store, stats.root_phys, va, va, flags::MMIO_UC).unwrap();
+        // Retargeting a present leaf, or widening it to user /
+        // executable, silently aliases whatever the old frame
+        // held: refused, mapping unchanged.
+        assert!(map_page_4k(&mut store, stats.root_phys, va, 0x50_0000, flags::MMIO_UC).is_err());
+        assert!(map_page_4k(
+            &mut store,
+            stats.root_phys,
+            va,
+            va,
+            flags::MMIO_UC | flags::USER
+        )
+        .is_err());
+        let t = translate(&store, stats.root_phys, va).unwrap();
+        assert_eq!(t.phys, va);
+        assert_eq!(t.flags & flags::USER, 0);
     }
 }
 

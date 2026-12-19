@@ -195,6 +195,16 @@ pub fn parse(bytes: &[u8], load_bias: u64) -> Result<ElfImage, ElfError> {
     if bytes[6] != 1 {
         return Err(ElfError::BadVersion); // EV_CURRENT
     }
+    // OSABI: SysV (0) or GNU (3) only -- a FreeBSD/standalone
+    // image expects a different syscall/ABI contract than this
+    // loader provides. ABI version and e_ident padding are
+    // zero for both, and e_flags must be 0 on x86-64.
+    if !matches!(bytes[7], 0 | 3) || bytes[8] != 0 || bytes[9..16].iter().any(|&b| b != 0) {
+        return Err(ElfError::BadVersion);
+    }
+    if rd32(bytes, 48) != 0 {
+        return Err(ElfError::BadVersion); // e_flags
+    }
     let e_type = rd16(bytes, 16);
     let is_dyn = match e_type {
         2 => false, // ET_EXEC
@@ -849,6 +859,28 @@ mod tests {
         // argv0 string bytes at the top.
         let s_off = buf.len() - (top - argv0) as usize;
         assert_eq!(&buf[s_off..s_off + 7], b"init-a\0");
+    }
+    #[test]
+    fn proof7_osabi_padding_and_eflags_refused() {
+        // Foreign OSABI (FreeBSD=9), non-zero ABI version, dirty
+        // e_ident padding, and non-zero e_flags (must be 0 on
+        // x86-64) describe an image this loader does not run.
+        for (why, off, val) in [
+            ("osabi", 7usize, 9u8),
+            ("abiversion", 8, 1),
+            ("ident padding", 12, 1),
+        ] {
+            let mut b = make_elf();
+            b[off] = val;
+            assert!(parse(&b, 0).is_err(), "{why}");
+        }
+        let mut b = make_elf();
+        b[48..52].copy_from_slice(&1u32.to_le_bytes());
+        assert!(parse(&b, 0).is_err(), "e_flags");
+        // SysV (0) and GNU (3) remain accepted.
+        let mut b = make_elf();
+        b[7] = 3;
+        assert!(parse(&b, 0).is_ok(), "gnu osabi");
     }
 }
 

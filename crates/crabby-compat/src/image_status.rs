@@ -923,7 +923,8 @@ mod tests {
     #[test]
     fn virtual_size_sanity() {
         let dir = fixture_dir("image-status-virtual");
-        // Zero virtual size blocks readiness.
+        // Zero virtual size blocks readiness: the header no
+        // longer parses as a usable qcow2 at all.
         let path = dir.join("win.qcow2");
         std::fs::write(&path, qcow2_bytes(0, 0, None)).unwrap();
         let image = image_at(path);
@@ -931,10 +932,7 @@ mod tests {
         let status = assess_image(&reg, &image);
         assert!(!status.is_ready());
         assert!(
-            status
-                .problems
-                .iter()
-                .any(|p| p.contains("virtual size of 0")),
+            status.problems.iter().any(|p| p.contains("does not parse")),
             "{:?}",
             status.problems
         );

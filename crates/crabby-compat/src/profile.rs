@@ -302,6 +302,20 @@ pub fn validate_settings(settings: &CompatSettings) -> Vec<String> {
             settings.dll_overrides.len()
         ));
     }
+    // Duplicate DLL/env keys are warning-level (copy/status
+    // layers report them; apply drops later duplicates), but
+    // an empty/control pinned-prefix or runtime id can never
+    // resolve and is a validation error.
+    if let Some(id) = &settings.prefix_id {
+        if id.is_empty() || id.len() > 128 || id.chars().any(char::is_control) {
+            errors.push("pinned prefix id must be 1..=128 bytes without controls".into());
+        }
+    }
+    if let Some(ProfileRuntime::ById(id)) = &settings.runtime {
+        if id.is_empty() || id.len() > 128 || id.chars().any(char::is_control) {
+            errors.push("runtime id must be 1..=128 bytes without controls".into());
+        }
+    }
     for o in &settings.dll_overrides {
         if !dll_name_allowed(&o.dll) {
             errors.push(format!(
@@ -367,6 +381,21 @@ fn profile_header_error(profile: &AppProfile) -> Option<String> {
     let pattern = match &profile.matcher {
         ProfileMatch::ExactPath(s) | ProfileMatch::FileName(s) | ProfileMatch::Extension(s) => s,
     };
+    // Matcher shapes that can never match are dead profiles:
+    // an extension pattern is the bare extension (no dot, no
+    // separator), a file-name pattern is one base name.
+    let matcher_bad = match &profile.matcher {
+        ProfileMatch::Extension(ext) => {
+            ext.is_empty()
+                || !ext
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '+'))
+        }
+        // A separator in a file-name pattern is warning-level
+        // (status layer); "."/".." can never be a program name.
+        ProfileMatch::FileName(name) => name.is_empty() || name == "." || name == "..",
+        ProfileMatch::ExactPath(_) => false,
+    };
     if profile.id.is_empty() || profile.id.len() > 128 {
         Some("profile id must be 1..=128 bytes".into())
     } else if profile.name.len() > 256 {
@@ -378,6 +407,11 @@ fn profile_header_error(profile: &AppProfile) -> Option<String> {
         ))
     } else if profile.notes.len() > 4096 {
         Some(format!("profile {:?} notes exceed 4096 bytes", profile.id))
+    } else if matcher_bad {
+        Some(format!(
+            "profile {:?} match pattern can never match a program",
+            profile.id
+        ))
     } else {
         None
     }
@@ -690,7 +724,14 @@ pub fn apply_to_request(resolved: &ResolvedProfile, req: &mut LaunchRequest) -> 
     let s = &resolved.settings;
     let mut notes = Vec::new();
     if let Some(runtime) = &s.runtime {
-        req.choice = runtime.to_choice();
+        match runtime {
+            ProfileRuntime::ById(id)
+                if id.is_empty() || id.len() > 128 || id.chars().any(char::is_control) =>
+            {
+                notes.push("dropped profile runtime with invalid id".into());
+            }
+            _ => req.choice = runtime.to_choice(),
+        }
     }
     if let Some(v) = s.dxvk {
         req.dxvk = v;
@@ -714,7 +755,15 @@ pub fn apply_to_request(resolved: &ResolvedProfile, req: &mut LaunchRequest) -> 
             ));
             break;
         }
-        if dll_name_allowed(&o.dll) {
+        if dll_name_allowed(&o.dll)
+            && overrides.iter().any(|r: &String| {
+                r.split('=')
+                    .next()
+                    .is_some_and(|d| d.eq_ignore_ascii_case(&o.dll))
+            })
+        {
+            notes.push(format!("dropped duplicate DLL override {:?}", o.dll));
+        } else if dll_name_allowed(&o.dll) {
             overrides.push(format!("{}={}", o.dll, o.mode.token()));
         } else {
             // Counted, not noted per item: a hand-built store
@@ -757,6 +806,8 @@ pub fn apply_to_request(resolved: &ResolvedProfile, req: &mut LaunchRequest) -> 
             if first_dropped_env.is_none() {
                 first_dropped_env = Some(k.chars().take(64).collect());
             }
+        } else if req.extra_env.iter().any(|(ek, _)| ek == k) {
+            notes.push(format!("dropped duplicate profile env key {k:?}"));
         } else {
             req.extra_env.push((k.clone(), v.clone()));
             env_applied += 1;
@@ -819,10 +870,15 @@ pub fn apply_to_request(resolved: &ResolvedProfile, req: &mut LaunchRequest) -> 
         ));
     }
     if let Some(prefix_id) = &s.prefix_id {
-        notes.push(format!(
-            "profile pins managed prefix {prefix_id:?}; caller must \
-             resolve it to a path via the prefix registry"
-        ));
+        if prefix_id.is_empty() || prefix_id.len() > 128 || prefix_id.chars().any(char::is_control)
+        {
+            notes.push("dropped profile pinned prefix with invalid id".into());
+        } else {
+            notes.push(format!(
+                "profile pins managed prefix {prefix_id:?}; caller must \
+                 resolve it to a path via the prefix registry"
+            ));
+        }
     }
     notes
 }
@@ -1375,5 +1431,79 @@ mod tests {
         let errors = validate_settings(&settings);
         assert_eq!(errors.len(), 3, "{errors:?}");
         assert!(errors.iter().all(|e| e.contains("cap")), "{errors:?}");
+    }
+
+    #[test]
+    fn proof7_matcher_shape_and_settings_duplicates() {
+        let profile = |matcher: ProfileMatch| AppProfile {
+            id: "p".into(),
+            name: "P".into(),
+            matcher,
+            settings: CompatSettings::default(),
+            notes: String::new(),
+        };
+        // Matchers that can never match (dotted extension, path
+        // as file name) and control-char labels are dead/forged
+        // profiles, refused at add/parse/save alike.
+        for matcher in [
+            ProfileMatch::Extension(".exe".into()),
+            ProfileMatch::Extension("tar.gz".into()),
+            ProfileMatch::Extension("e xe".into()),
+            ProfileMatch::FileName("..".into()),
+        ] {
+            let mut store = ProfileStore::new();
+            assert!(store.add(profile(matcher)).is_err());
+        }
+        // Duplicate DLL/env keys (case-insensitive for DLLs) and
+        // empty/control prefix or runtime ids fail validation.
+        let settings = CompatSettings {
+            dll_overrides: vec![
+                DllOverride {
+                    dll: "d3d11".into(),
+                    mode: DllMode::Native,
+                },
+                DllOverride {
+                    dll: "D3D11".into(),
+                    mode: DllMode::Builtin,
+                },
+            ],
+            env: vec![
+                ("DXVK_HUD".into(), "fps".into()),
+                ("DXVK_HUD".into(), "full".into()),
+            ],
+            prefix_id: Some(String::new()),
+            runtime: Some(ProfileRuntime::ById("bad\u{7}id".into())),
+            ..Default::default()
+        };
+        let errors = validate_settings(&settings);
+        assert!(errors.len() >= 2, "{errors:?}");
+        // Apply drops the second duplicate instead of rendering
+        // an ambiguous WINEDLLOVERRIDES / duplicate env entry.
+        let resolved = ResolvedProfile {
+            profile_id: None,
+            settings,
+            provenance: Vec::new(),
+        };
+        let mut req = LaunchRequest::new(
+            PathBuf::from("/games/x.exe"),
+            BinaryKind::PeExecutable,
+            PathBuf::from("/home/u/compat/x"),
+        );
+        let notes = apply_to_request(&resolved, &mut req);
+        assert_eq!(
+            req.extra_env
+                .iter()
+                .filter(|(k, _)| k == "WINEDLLOVERRIDES")
+                .count(),
+            1
+        );
+        assert_eq!(
+            req.extra_env
+                .iter()
+                .filter(|(k, _)| k == "DXVK_HUD")
+                .count(),
+            1
+        );
+        assert!(notes.iter().any(|n| n.contains("duplicate")), "{notes:?}");
     }
 }

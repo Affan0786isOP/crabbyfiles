@@ -623,6 +623,17 @@ impl PrefixRegistry {
                 return Err(format!("runtime id {runtime:?} is not a valid identifier"));
             }
         }
+        // Timestamps are Unix seconds a real registry wrote:
+        // negative, last-used before created, or absurd
+        // far-future values are corrupt-store material.
+        const MAX_UNIX: i64 = 253_402_300_799; // 9999-12-31
+        if !(0..=MAX_UNIX).contains(&prefix.created_unix)
+            || prefix
+                .last_used_unix
+                .is_some_and(|t| !(prefix.created_unix..=MAX_UNIX).contains(&t))
+        {
+            return Err("prefix timestamps are not plausible Unix seconds".into());
+        }
         if self.get(&prefix.id).is_some() {
             return Err(format!("prefix id {:?} already exists", prefix.id));
         }
@@ -632,6 +643,19 @@ impl PrefixRegistry {
         {
             return Err(format!(
                 "path {} is already registered to another prefix",
+                prefix.path.display()
+            ));
+        }
+        // Nested ownership is the duplicate-path hazard one
+        // level down: deleting/resetting the outer prefix tree
+        // would delete the inner prefix's saves with it.
+        if self
+            .normalized_paths
+            .iter()
+            .any(|other| normalized.starts_with(other) || other.starts_with(&normalized))
+        {
+            return Err(format!(
+                "path {} overlaps another registered prefix",
                 prefix.path.display()
             ));
         }
@@ -668,11 +692,13 @@ impl PrefixRegistry {
 
     pub fn mark_used(&mut self, id: &str, at_unix: i64) -> bool {
         match self.prefixes.iter_mut().find(|p| p.id == id) {
-            Some(p) => {
+            // Same timestamp rule as add: a mark before the
+            // prefix existed (or absurd) is refused, not stored.
+            Some(p) if (p.created_unix..=253_402_300_799).contains(&at_unix) => {
                 p.last_used_unix = Some(at_unix);
                 true
             }
-            None => false,
+            _ => false,
         }
     }
 
@@ -2603,5 +2629,46 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&tmp).unwrap(), "foreign sentinel");
         assert!(!file.exists());
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn proof7_nested_prefix_and_timestamp_rules() {
+        let entry = |id: &str, path: &str| ManagedPrefix {
+            id: id.into(),
+            name: id.into(),
+            path: PathBuf::from(path),
+            kind: PrefixKind::Wine,
+            arch: PrefixArch::Win64,
+            runtime_id: None,
+            created_unix: 1_700_000_000,
+            last_used_unix: None,
+        };
+        let mut reg = PrefixRegistry::new();
+        reg.add(entry("outer", "/home/u/compat/outer")).unwrap();
+        // A prefix inside another prefix: deleting/resetting the
+        // outer tree deletes the inner app's saves. Both orders.
+        assert!(reg
+            .add(entry("inner", "/home/u/compat/outer/drive_c/inner"))
+            .is_err());
+        let mut reg = PrefixRegistry::new();
+        reg.add(entry("inner", "/home/u/compat/outer/drive_c/inner"))
+            .unwrap();
+        assert!(reg.add(entry("outer", "/home/u/compat/outer")).is_err());
+        // Siblings sharing a name prefix are not nested.
+        let mut reg = PrefixRegistry::new();
+        reg.add(entry("outer", "/home/u/compat/outer")).unwrap();
+        reg.add(entry("outer2", "/home/u/compat/outer-2")).unwrap();
+        // Timestamps: negative, last-used before created, and
+        // absurd far-future values are corrupt-store material.
+        for (created, last) in [(-1, None), (100, Some(99)), (i64::MAX, None)] {
+            let mut reg = PrefixRegistry::new();
+            let mut p = entry("x", "/home/u/compat/x");
+            p.created_unix = created;
+            p.last_used_unix = last;
+            assert!(reg.add(p).is_err(), "created {created} last {last:?}");
+        }
+        assert!(!reg.mark_used("outer", -1));
+        assert!(!reg.mark_used("outer", 1_600_000_000));
+        assert!(reg.mark_used("outer", 1_700_000_100));
     }
 }
