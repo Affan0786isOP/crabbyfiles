@@ -71,15 +71,16 @@ impl<const N: usize> RingLog<N> {
         self.written.saturating_sub(N as u64)
     }
 
-    /// Copy retained bytes, oldest first, into `out`; returns count.
+    /// Copy retained bytes, oldest first, into `out`; returns
+    /// count. A short `out` gets the *newest* bytes (the end of
+    /// the log is what a hang investigation needs), still in
+    /// oldest-first order within that window.
     pub fn read_into(&self, out: &mut [u8]) -> usize {
         let len = self.len().min(out.len());
         if len == 0 {
             return 0;
         }
-        // Oldest retained byte sits at head-len (mod N); when the
-        // buffer never wrapped, that is simply 0.
-        let start = (self.head + N - self.len()) % N;
+        let start = (self.head + N - len) % N;
         for i in 0..len {
             out[i] = self.buf[(start + i) % N];
         }

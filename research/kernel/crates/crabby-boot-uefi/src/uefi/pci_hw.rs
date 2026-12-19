@@ -118,11 +118,14 @@ fn discover_mcfg(rsdp_addr: u64) -> ([Option<McfgEntry>; 4], usize) {
         end_bus: 0,
     }; 4];
     match parse_mcfg(bytes, &mut entries) {
-        Ok((n, _truncated)) => {
+        Ok((n, truncated)) => {
             for (slot, entry) in windows.iter_mut().zip(entries.iter().take(n)) {
                 *slot = Some(*entry);
             }
-            (windows, n)
+            // Truncated windows are reported in the count's
+            // high bits via summary: return n + truncated*1000
+            // is ugly; instead caller treats >4 as truncated.
+            (windows, n + truncated)
         }
         Err(_) => (windows, 0),
     }
@@ -150,6 +153,8 @@ pub struct PciSummary {
     pub nvme_minor: u8,
     pub nvme_mqes: u16,
     pub nvme_ready: bool,
+    pub quiesce_failures: usize,
+    pub mcfg_truncated: usize,
 }
 
 /// Enable memory-space decode (never bus-master) so BAR registers
@@ -275,6 +280,7 @@ fn probe_virtio(cfg: &mut HwConfig, dev: &PciDevice, serial: &mut Serial) -> Opt
     let num_queues = unsafe { core::ptr::read_volatile((base + 0x12) as *const u16) };
     let device_status = unsafe { core::ptr::read_volatile((base + 0x14) as *const u8) };
     let config_generation = unsafe { core::ptr::read_volatile((base + 0x15) as *const u8) };
+    write32(0x00, 0); // restore feature select
     let probe = VirtioProbe {
         kind,
         features_lo,
@@ -283,6 +289,15 @@ fn probe_virtio(cfg: &mut HwConfig, dev: &PciDevice, serial: &mut Serial) -> Opt
         device_status,
         config_generation,
     };
+    // A device with no queues or FAILED status is not probed-ok.
+    if num_queues == 0 || device_status & 0x80 != 0 {
+        let _ = writeln!(
+            serial,
+            "virtio probe: queues={} status={:#x}; not a usable device",
+            num_queues, device_status
+        );
+        return None;
+    }
     let _ = writeln!(
         serial,
         "virtio probe: {} {:04x}:{:02x}:{:02x}.{} caps={:?} common BAR{}+{:#x} features={:#010x}:{:#010x} version1={} queues={} status={:#x} gen={} notify_mult={}{}",
@@ -334,18 +349,24 @@ fn probe_nvme(
         csts.ready, csts.fatal,
         if enabled { " (mem decode enabled by probe)" } else { "" }
     );
-    summary.nvme_major = vs.major;
-    summary.nvme_minor = vs.minor;
-    summary.nvme_mqes = cap.mqes;
-    summary.nvme_ready = csts.ready;
-    // A real controller reports a sane version and queue depth;
-    // all-ones/all-zero reads mean the BAR did not decode.
-    vs.is_present()
+    // Ready and not fatal, sane version/queues: all-ones reads
+    // or a dead controller are not a successful probe, and
+    // summary fields are only written on success.
+    let ok = vs.is_present()
         && vs.major >= 1
         && cap.max_queue_entries() > 1
         && cap.mps_coherent()
         && !csts.shutdown_reserved()
         && cap_raw != u64::MAX
+        && csts.ready
+        && !csts.fatal;
+    if ok {
+        summary.nvme_major = vs.major;
+        summary.nvme_minor = vs.minor;
+        summary.nvme_mqes = cap.mqes;
+        summary.nvme_ready = csts.ready;
+    }
+    ok
 }
 
 /// Enumerate PCI, register devices with the driver registry under
@@ -366,20 +387,52 @@ pub fn enumerate_and_probe(rsdp_addr: u64, serial: &mut Serial) -> PciSummary {
     }
 
     let mut devices = [PciDevice::EMPTY; MAX_PCI_DEVICES];
-    // Start bus from the first ECAM window if present, else 0.
-    let (segment, start_bus) = ecam
-        .iter()
-        .flatten()
-        .next()
-        .map(|e| (e.segment, e.start_bus))
-        .unwrap_or((0, 0));
-    let stats = enumerate(&mut cfg, segment, start_bus, true, &mut devices);
+    // Enumerate every ECAM window's root bus (not just the
+    // first), merging into one device list; no MCFG -> CF8 bus 0.
+    let mcfg_truncated = ecam_windows.saturating_sub(4);
+    let mut stats = crabby_kernel_core::pci::EnumStats::default();
+    let mut roots = [(0u16, 0u8); 4];
+    let mut root_count = 0usize;
+    for e in ecam.iter().flatten() {
+        roots[root_count] = (e.segment, e.start_bus);
+        root_count += 1;
+    }
+    if root_count == 0 {
+        roots[0] = (0, 0);
+        root_count = 1;
+    }
+    for &(segment, start_bus) in &roots[..root_count] {
+        let mut window_devices = [PciDevice::EMPTY; MAX_PCI_DEVICES];
+        let w = enumerate(&mut cfg, segment, start_bus, true, &mut window_devices);
+        stats.buses_scanned += w.buses_scanned;
+        stats.bridges += w.bridges;
+        stats.truncated += w.truncated;
+        stats.buses_dropped += w.buses_dropped;
+        stats.header_anomalies += w.header_anomalies;
+        stats.bar_overlaps += w.bar_overlaps;
+        stats.restore_mismatches += w.restore_mismatches;
+        for dev in &window_devices[..w.devices] {
+            if devices[..stats.devices]
+                .iter()
+                .any(|d| d.address == dev.address)
+            {
+                continue;
+            }
+            if stats.devices < MAX_PCI_DEVICES {
+                devices[stats.devices] = *dev;
+                stats.devices += 1;
+            } else {
+                stats.truncated += 1;
+            }
+        }
+    }
     let mut summary = PciSummary {
         devices: stats.devices,
-        truncated: stats.truncated,
+        truncated: stats.truncated + mcfg_truncated,
         bridges: stats.bridges,
         buses: stats.buses_scanned,
-        ecam_windows,
+        ecam_windows: ecam_windows.min(4),
+        mcfg_truncated,
         ..PciSummary::default()
     };
     let _ = writeln!(
@@ -476,6 +529,37 @@ pub fn enumerate_and_probe(rsdp_addr: u64, serial: &mut Serial) -> PciSummary {
         }
         if dev.id.is_nvme() && probe_nvme(&mut cfg, dev, serial, &mut summary) {
             summary.nvme_probed = true;
+        }
+    }
+    // Quiesce every enumerated function: clear bus-master and
+    // decode, disable MSI/MSI-X firmware may have armed, verify
+    // by readback. Registry says DMA denied; hardware must too.
+    for dev in &devices[..stats.devices] {
+        let mut caps = [Capability { id: 0, offset: 0 }; 24];
+        let (cap_count, _) = walk_capabilities(&mut cfg, dev.address, dev.cap_ptr, &mut caps);
+        for cap in &caps[..cap_count] {
+            if cap.id == cap_id::MSI {
+                let ctrl = cfg.read32(dev.address, cap.offset as u16);
+                cfg.write32(dev.address, cap.offset as u16, ctrl & !(1 << 16));
+            } else if cap.id == cap_id::MSI_X {
+                let ctrl = cfg.read32(dev.address, cap.offset as u16);
+                cfg.write32(dev.address, cap.offset as u16, ctrl & !(1 << 31));
+            }
+        }
+        let cmd_status = cfg.read32(dev.address, 0x04);
+        cfg.write32(dev.address, 0x04, (cmd_status & 0xFFFF & !0x7) | (1 << 10));
+        let after = cfg.read32(dev.address, 0x04) & 0x7;
+        if after != 0 {
+            summary.quiesce_failures += 1;
+            let _ = writeln!(
+                serial,
+                "pci quiesce FAILED {:04x}:{:02x}:{:02x}.{} cmd low bits {:#x}",
+                dev.address.segment,
+                dev.address.bus,
+                dev.address.device,
+                dev.address.function,
+                after
+            );
         }
     }
     let _ = writeln!(

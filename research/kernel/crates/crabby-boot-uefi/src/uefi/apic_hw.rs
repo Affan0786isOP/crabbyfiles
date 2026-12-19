@@ -68,6 +68,26 @@ pub fn eoi() {
     lapic_write(lapic_reg::EOI, 0);
 }
 
+/// Clear the error status register (write-then-read per SDM)
+/// so a stale error does not re-fire forever.
+pub fn clear_esr() {
+    lapic_write(lapic_reg::ESR, 0);
+    let _ = lapic_read(lapic_reg::ESR);
+}
+
+/// Hardware-decoded LAPIC base from IA32_APIC_BASE (0 if none):
+/// stage 1 uses this for UC mapping, not just the MADT claim.
+pub fn lapic_msr_base() -> u64 {
+    cpu::rdmsr(IA32_APIC_BASE_MSR) & crabby_kernel_core::paging::ADDR_MASK
+}
+
+/// IOAPIC that owns the keyboard GSI (the one init_ioapic will
+/// program), for UC mapping in stage 1.
+pub fn keyboard_ioapic_addr(madt: &MadtInfo) -> Option<u64> {
+    let (gsi, _, _) = madt.gsi_for_isa_irq(1)?;
+    madt.ioapic_for_gsi(gsi).map(|i| i.address)
+}
+
 pub struct LapicInfo {
     pub id: u32,
     pub version: u32,
@@ -80,74 +100,77 @@ pub struct LapicInfo {
 /// checksum-verifying core parsers. Lengths are capped before
 /// slicing. Shared by MADT (here) and MCFG (pci_hw).
 pub fn find_table(rsdp_addr: u64, signature: &[u8; 4]) -> Option<(u64, usize)> {
-    if rsdp_addr == 0 {
+    if rsdp_addr == 0 || rsdp_addr % 16 != 0 {
         return None;
     }
     let rsdp_bytes = unsafe { core::slice::from_raw_parts(rsdp_addr as *const u8, 36) };
     let rsdp = parse_rsdp(rsdp_bytes).ok()?;
-
-    // Collect candidate table addresses from XSDT (preferred) or RSDT.
-    let mut tables = [0u64; 64];
-    let mut count = 0usize;
+    // XSDT preferred; a corrupt/empty XSDT falls back to RSDT.
     if let Some(xsdt_addr) = rsdp.xsdt_addr {
-        if xsdt_addr == 0 {
-            return None;
-        }
-        let header = unsafe { core::slice::from_raw_parts(xsdt_addr as *const u8, 36) };
-        if &header[0..4] != b"XSDT" {
-            return None;
-        }
-        let parsed = parse_sdt(unsafe {
-            let len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
-            if !(36..=64 * 1024).contains(&len) {
-                return None;
-            }
-            core::slice::from_raw_parts(xsdt_addr as *const u8, len)
-        })
-        .ok()?;
-        let bytes =
-            unsafe { core::slice::from_raw_parts(xsdt_addr as *const u8, parsed.length as usize) };
-        for i in 0..xsdt_entry_count(&parsed).min(tables.len()) {
-            if let Some(addr) = xsdt_entry(bytes, i) {
-                tables[count] = addr;
-                count += 1;
-            }
-        }
-    } else {
-        let rsdt_addr = rsdp.rsdt_addr as u64;
-        if rsdt_addr == 0 {
-            return None;
-        }
-        let header = unsafe { core::slice::from_raw_parts(rsdt_addr as *const u8, 36) };
-        if &header[0..4] != b"RSDT" {
-            return None;
-        }
-        let len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
-        if !(36..=64 * 1024).contains(&len) {
-            return None;
-        }
-        let bytes = unsafe { core::slice::from_raw_parts(rsdt_addr as *const u8, len) };
-        parse_sdt(bytes).ok()?;
-        for i in 0..((len - 36) / 4).min(tables.len()) {
-            let off = 36 + i * 4;
-            tables[count] = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as u64;
-            count += 1;
+        if let Some(found) = find_in_sdt(xsdt_addr, b"XSDT", true, signature) {
+            return Some(found);
         }
     }
+    if rsdp.rsdt_addr != 0 {
+        return find_in_sdt(rsdp.rsdt_addr as u64, b"RSDT", false, signature);
+    }
+    None
+}
 
-    for &addr in &tables[..count] {
-        if addr == 0 {
+fn table_len_ok(addr: u64) -> Option<usize> {
+    if addr == 0 || addr % 4 != 0 {
+        return None;
+    }
+    let header = unsafe { core::slice::from_raw_parts(addr as *const u8, 36) };
+    let len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
+    if !(36..=1024 * 1024).contains(&len) || addr.checked_add(len as u64).is_none() {
+        return None;
+    }
+    Some(len)
+}
+
+fn find_in_sdt(
+    sdt_addr: u64,
+    expect: &[u8; 4],
+    is_xsdt: bool,
+    signature: &[u8; 4],
+) -> Option<(u64, usize)> {
+    let len = table_len_ok(sdt_addr)?;
+    let bytes = unsafe { core::slice::from_raw_parts(sdt_addr as *const u8, len) };
+    if &bytes[0..4] != expect {
+        return None;
+    }
+    let parsed = parse_sdt(bytes).ok()?;
+    // Stream every entry (no 64 cap): MADT as the 65th table
+    // must still be found.
+    let entry_size = if is_xsdt { 8 } else { 4 };
+    let count = if is_xsdt {
+        xsdt_entry_count(&parsed)
+    } else {
+        (len - 36) / 4
+    };
+    for i in 0..count {
+        let addr = if is_xsdt {
+            match xsdt_entry(bytes, i) {
+                Some(a) => a,
+                None => continue,
+            }
+        } else {
+            let off = 36 + i * entry_size;
+            u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as u64
+        };
+        if addr == 0 || addr % 4 != 0 {
             continue;
         }
         let header = unsafe { core::slice::from_raw_parts(addr as *const u8, 36) };
         if &header[0..4] != signature {
             continue;
         }
-        let len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
-        if !(36..=64 * 1024).contains(&len) {
-            return None;
+        // Bad length on a matching table: keep looking, another
+        // copy may be valid.
+        if let Some(tlen) = table_len_ok(addr) {
+            return Some((addr, tlen));
         }
-        return Some((addr, len));
     }
     None
 }
@@ -221,6 +244,18 @@ pub fn init_lapic(madt: &MadtInfo) -> Option<LapicInfo> {
             LapicMode::Mmio(mmio_base)
         });
     }
+    // Validate before any write: a base pointing at RAM (hostile
+    // MADT + zero MSR fallback) must not be programmed as if it
+    // were an APIC. Version byte 0x10..=0x1F, max LVT sane.
+    let version_reg = lapic_read(lapic_reg::VERSION);
+    let version = version_reg & 0xFF;
+    let max_lvt = (version_reg >> 16) & 0xFF;
+    if !(0x10..=0x1F).contains(&version) || max_lvt > 16 {
+        unsafe {
+            *core::ptr::addr_of_mut!(LAPIC) = None;
+        }
+        return None;
+    }
     lapic_write(lapic_reg::SVR, svr_value(VEC_SPURIOUS));
     lapic_write(lapic_reg::TPR, 0);
     lapic_write(
@@ -230,6 +265,15 @@ pub fn init_lapic(madt: &MadtInfo) -> Option<LapicInfo> {
     lapic_write(lapic_reg::LVT_LINT0, crabby_kernel_core::apic::LVT_MASKED);
     lapic_write(lapic_reg::LVT_LINT1, crabby_kernel_core::apic::LVT_MASKED);
     lapic_write(lapic_reg::LVT_ERROR, VEC_APIC_ERROR as u32);
+    // Mask CMCI/thermal/perfmon LVTs firmware may have armed.
+    if max_lvt >= 1 {
+        lapic_write(lapic_reg::LVT_CMCI, crabby_kernel_core::apic::LVT_MASKED);
+    }
+    if max_lvt >= 5 {
+        lapic_write(lapic_reg::LVT_THERMAL, crabby_kernel_core::apic::LVT_MASKED);
+        lapic_write(lapic_reg::LVT_PERFMON, crabby_kernel_core::apic::LVT_MASKED);
+    }
+    clear_esr();
 
     let id = if x2apic {
         lapic_read(lapic_reg::ID)
@@ -238,7 +282,7 @@ pub fn init_lapic(madt: &MadtInfo) -> Option<LapicInfo> {
     };
     Some(LapicInfo {
         id,
-        version: lapic_read(lapic_reg::VERSION) & 0xFF,
+        version,
         x2apic,
         mmio_base,
     })
@@ -297,6 +341,27 @@ pub fn init_ioapic(madt: &MadtInfo, dest_lapic_id: u32) -> Option<IoApicSetup> {
     for pin in 0..=max_entry {
         ioapic_write(0x10 + pin * 2, crabby_kernel_core::apic::LVT_MASKED);
         ioapic_write(0x11 + pin * 2, 0);
+    }
+    // Mask every other IOAPIC in the MADT too: firmware
+    // redirection entries there must not fire after sti.
+    for other in madt.ioapics.iter().flatten() {
+        if other.address == ioapic.address || other.address == 0 {
+            continue;
+        }
+        unsafe {
+            *core::ptr::addr_of_mut!(IOAPIC_BASE) = other.address;
+        }
+        let v = ioapic_read(0x01);
+        let other_max = (v >> 16) & 0xFF;
+        if v != 0xFFFF_FFFF && other_max <= 63 {
+            for pin in 0..=other_max {
+                ioapic_write(0x10 + pin * 2, crabby_kernel_core::apic::LVT_MASKED);
+                ioapic_write(0x11 + pin * 2, 0);
+            }
+        }
+    }
+    unsafe {
+        *core::ptr::addr_of_mut!(IOAPIC_BASE) = ioapic.address;
     }
     let (low, high) =
         ioapic_redir_entry(VEC_KEYBOARD, dest_lapic_id as u8, polarity, trigger, true);

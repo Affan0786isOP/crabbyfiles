@@ -19,7 +19,11 @@ pub mod lapic_reg {
     pub const TPR: u32 = 0x80;
     pub const EOI: u32 = 0xB0;
     pub const SVR: u32 = 0xF0;
+    pub const ESR: u32 = 0x280;
+    pub const LVT_CMCI: u32 = 0x2F0;
     pub const LVT_TIMER: u32 = 0x320;
+    pub const LVT_THERMAL: u32 = 0x330;
+    pub const LVT_PERFMON: u32 = 0x340;
     pub const LVT_LINT0: u32 = 0x350;
     pub const LVT_LINT1: u32 = 0x360;
     pub const LVT_ERROR: u32 = 0x370;

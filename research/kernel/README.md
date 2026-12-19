@@ -78,7 +78,7 @@ probe decode against a synthetic config space, the boundary-tag
 heap allocator, scheduler policy (RR/priority/aging/sleep/
 preemption contract), ELF64 parsing + load planning, syscall
 dispatch + user-pointer validation, and TSS field offsets.
-**232 unit tests, all passing** (`cargo test` in this directory;
+**246 unit tests, all passing** (`cargo test` in this directory;
 count re-verified 2026-12-19 — it drifts as core models land, so
 trust `cargo test` over this number).
 
