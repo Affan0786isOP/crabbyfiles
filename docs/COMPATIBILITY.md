@@ -16,6 +16,7 @@ vm-plan [name] [--guest windows|linux] | vm-plan --registry <registry.txt> <name
 [--share-virtiofs tag=/abs/path[:ro]]... | classify <code> <stderr...> |
 image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write] |
 image registry list|add|remove|orphans <registry.txt> |
+image status <registry.txt> <id> |
 tools | run <program> [--execute] [--profile-store FILE] |
 vm-run [name] [--execute] [--guest windows|linux]
 [--share-virtiofs tag=/abs/path[:ro]]... |
@@ -297,6 +298,24 @@ refuse to launch, and `assoc decide` stays decision-only.
   list/orphans never create the file, and the
   snapshot/reconcile write-backs go through the same
   loader/saver.
+- **Managed image status** (`image status <registry.txt>
+  <id>`, `image_status.rs`): resolves one registered image
+  from the registry file and reports its readiness from
+  inspection only — the registered file's presence and
+  shape, its parsed header and backing chain, and the
+  registered snapshot records — printing problems and
+  warnings and exiting 0 only when the image is ready
+  (1 when it is not, when the id is unknown, or when the
+  registry is missing/unreadable; the registry is never
+  created, and corrupt registry lines warn exactly as
+  `image registry list` does). It is flagless and strict:
+  any other argument shape is a usage error (rc2) decided
+  before the registry file is read. Honest limits: no
+  `qemu-img` check is run and nothing is booted, so
+  "ready" means the managed records and the file on disk
+  agree as far as inspection can tell — it is not proof
+  the guest boots, that the filesystem inside is intact,
+  or that QEMU would accept the image.
 
 - **Execution harness** (`exec.rs`): PE/ELF/MSI/batch/shebang
   sniffing from file bytes (ELF class/endianness/`e_machine`
