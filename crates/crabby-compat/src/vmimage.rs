@@ -21,7 +21,7 @@
 use crate::exec::{
     execute, CommandPlan, ExecError, ExecMode, ExecOutcome, PlanKind, DEFAULT_CAPTURE_CAP,
 };
-use crate::textfmt::{esc, open_store_file, refuse_symlinked_store_parent, unesc};
+use crate::textfmt::{esc, esc_display, open_store_file, refuse_symlinked_store_parent, unesc};
 use crate::vm::{GuestOs, VmState};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -696,7 +696,7 @@ impl VmImageRegistry {
                 out.push(format!(
                     "image {:?} ({}) is missing",
                     image.id,
-                    image.path.display()
+                    esc_display(&image.path.to_string_lossy())
                 ));
             }
         }
@@ -706,7 +706,7 @@ impl VmImageRegistry {
                     out.push(format!(
                         "snapshot {:?} overlay {} is missing",
                         snap.id,
-                        overlay.display()
+                        esc_display(&overlay.to_string_lossy())
                     ));
                 }
             }

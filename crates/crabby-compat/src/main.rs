@@ -112,8 +112,8 @@ use crabby_compat::vmimage::{
 };
 use crabby_compat::vmstore::{load_vm_registry_file, save_vm_registry_file};
 use crabby_compat::{
-    open_regular_file, open_store_file, plan_profile_copy, read_bounded_text, read_head_bytes,
-    render_profile_copy_plan, MAX_TEXT_INPUT_BYTES,
+    esc_display, open_regular_file, open_store_file, plan_profile_copy, read_bounded_text,
+    read_head_bytes, render_profile_copy_plan, MAX_TEXT_INPUT_BYTES,
 };
 use std::io::Read;
 use std::path::PathBuf;
@@ -1746,7 +1746,12 @@ fn learn_cmd(args: &[String], roots: &ProbeRoots) -> ExitCode {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
-            let removed = store.prune_older_than(now - days * 86_400);
+            // Saturating: a huge --older-than-days must not
+            // overflow (panic in debug, wrap to a future
+            // cutoff that prunes everything in release);
+            // it means a cutoff in the distant past.
+            let cutoff = now.saturating_sub(days.saturating_mul(86_400));
+            let removed = store.prune_older_than(cutoff);
             let code = save(&store);
             if code == ExitCode::SUCCESS {
                 println!("pruned {removed} failure record(s) older than {days} day(s)");
@@ -3711,7 +3716,7 @@ fn vm_status_cli(args: &[String]) -> ExitCode {
         return ExitCode::from(1);
     };
     let report = probe_vm_status(spec);
-    println!("vm: {}", report.name);
+    println!("vm: {}", esc_display(&report.name));
     for seam in &report.seams {
         let state = match seam.state {
             SeamState::NotConfigured => "not-configured",
@@ -3719,7 +3724,7 @@ fn vm_status_cli(args: &[String]) -> ExitCode {
             SeamState::Present => "present",
             SeamState::Refused => "refused",
         };
-        println!("{}: {state} — {}", seam.seam, seam.detail);
+        println!("{}: {state} — {}", seam.seam, esc_display(&seam.detail));
     }
     println!(
         "summary: {} configured, {} present, {} absent, {} refused",
@@ -8981,11 +8986,11 @@ fn main() -> ExitCode {
                     for image in registry.images() {
                         println!(
                             "{}  {}  guest={}  snapshots={}  {}",
-                            image.id,
-                            image.name,
+                            esc_display(&image.id),
+                            esc_display(&image.name),
                             image.guest.label(),
                             registry.snapshots_for(&image.id).len(),
-                            image.path.display()
+                            esc_display(&image.path.to_string_lossy())
                         );
                     }
                     println!(

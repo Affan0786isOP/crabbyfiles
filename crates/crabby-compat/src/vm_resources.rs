@@ -12,6 +12,7 @@
 //! KVM module is loaded and usable; only QEMU opening it would
 //! prove that. Nothing here starts QEMU or reserves anything.
 
+use crate::textfmt::esc_display;
 use crate::vm::{GuestOs, SeamlessVmSpec};
 use std::io::Read;
 use std::path::Path;
@@ -391,7 +392,11 @@ fn mib_or_unknown(value: Option<u64>) -> String {
 fn render_lines(spec: &SeamlessVmSpec, host: &HostResources, title: &str) -> Vec<String> {
     let assessment = assess_resources(spec, host);
     let mut lines = vec![
-        format!("{title}: {} ({} guest)", spec.name, spec.guest.label()),
+        format!(
+            "{title}: {} ({} guest)",
+            esc_display(&spec.name),
+            spec.guest.label()
+        ),
         format!(
             "vcpus: {} (host cpus: {})",
             spec.vcpus,
@@ -423,7 +428,7 @@ fn render_lines(spec: &SeamlessVmSpec, host: &HostResources, title: &str) -> Vec
             lines.push(format!("{heading}: none"));
         } else {
             lines.push(format!("{heading}:"));
-            lines.extend(items.iter().map(|item| format!("- {item}")));
+            lines.extend(items.iter().map(|item| format!("- {}", esc_display(item))));
         }
     }
     lines
@@ -901,6 +906,19 @@ mod tests {
         let status = render_resource_status(&spec(), &host());
         assert_eq!(status.lines().last(), Some("verdict: fit"));
         assert!(!status.ends_with('\n'), "{status:?}");
+    }
+
+    #[test]
+    fn render_escapes_hostile_vm_name() {
+        let mut spec = spec();
+        spec.name = "vm\nverdict: fit\u{1b}[2K".into();
+        let rendered = render_resource_status(&spec, &host());
+        assert!(!rendered.contains('\u{1b}'), "{rendered:?}");
+        assert_eq!(
+            rendered.lines().filter(|l| *l == "verdict: fit").count(),
+            1,
+            "{rendered:?}"
+        );
     }
 
     #[test]

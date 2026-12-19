@@ -23,6 +23,7 @@
 //!   [`MAX_VARS_TEMPLATE_BYTES`]), and creates files `O_EXCL`
 //!   at mode 0600 on Unix. Firmware contents are never logged.
 
+use crate::textfmt::esc_display;
 use crate::vm::{FirmwareSpec, SeamlessVmSpec};
 use std::io::Read;
 use std::io::Write;
@@ -138,6 +139,7 @@ fn secure_boot_line(secure_boot: bool) -> String {
 /// what is missing/refused, and the remedy for missing vars.
 /// Writes nothing.
 pub fn render_firmware_plan(name: &str, fw: &FirmwareSpec, status: &FirmwareStatus) -> String {
+    let name = esc_display(name);
     let mut out = format!(
         "VM '{name}' firmware plan (read-only; nothing written):\n  \
          code pflash (unit 0, read-only, never written): {} — {}\n  \
@@ -145,9 +147,9 @@ pub fn render_firmware_plan(name: &str, fw: &FirmwareSpec, status: &FirmwareStat
          warning: never share one vars file between VMs; each VM needs its \
          own private copy of the vars template, or boot entries and Secure \
          Boot keys corrupt each other",
-        fw.code_path.display(),
+        esc_display(&fw.code_path.to_string_lossy()),
         status.code.label(),
-        fw.vars_path.display(),
+        esc_display(&fw.vars_path.to_string_lossy()),
         status.vars.label(),
         secure_boot_line(status.secure_boot),
     );
@@ -163,7 +165,7 @@ pub fn render_firmware_plan(name: &str, fw: &FirmwareSpec, status: &FirmwareStat
             "\n  remedy: vars image is missing; run init-vars with the OVMF \
              vars template to create {} (a fresh private copy — never copy \
              or share another VM's vars file)",
-            fw.vars_path.display()
+            esc_display(&fw.vars_path.to_string_lossy())
         ));
     }
     out
@@ -171,14 +173,15 @@ pub fn render_firmware_plan(name: &str, fw: &FirmwareSpec, status: &FirmwareStat
 
 /// One-screen firmware status for a VM. Read-only.
 pub fn render_firmware_status(name: &str, fw: &FirmwareSpec, status: &FirmwareStatus) -> String {
+    let name = esc_display(name);
     format!(
         "VM '{name}' firmware status:\n  \
          code (read-only): {} — {}\n  \
          vars (per-VM writable): {} — {}\n  {}\n  \
          firmware: {}",
-        fw.code_path.display(),
+        esc_display(&fw.code_path.to_string_lossy()),
         status.code.label(),
-        fw.vars_path.display(),
+        esc_display(&fw.vars_path.to_string_lossy()),
         status.vars.label(),
         secure_boot_line(status.secure_boot),
         if status.all_ready() {
@@ -208,16 +211,16 @@ impl VarsAction {
             format!(
                 "dry-run: would {verb}: copy template {} ({} bytes) to vars \
                  {}{mode}; nothing written",
-                self.template_path.display(),
+                esc_display(&self.template_path.to_string_lossy()),
                 self.bytes,
-                self.vars_path.display(),
+                esc_display(&self.vars_path.to_string_lossy()),
             )
         } else {
             format!(
                 "{verb}: vars {} now holds a copy of template {} ({} \
                  bytes{mode})",
-                self.vars_path.display(),
-                self.template_path.display(),
+                esc_display(&self.vars_path.to_string_lossy()),
+                esc_display(&self.template_path.to_string_lossy()),
                 self.bytes,
             )
         }
@@ -754,6 +757,24 @@ mod tests {
         assert!(!plan.contains("remedy: vars"));
         let text = render_firmware_status("win11", &fw, &status);
         assert!(text.contains("firmware: ready"));
+    }
+
+    #[test]
+    fn render_escapes_hostile_name_and_paths() {
+        let fx = Fixture::new("render-hostile");
+        let mut fw = fx.fw();
+        fw.vars_path = PathBuf::from("/tmp/vars.fd\nfirmware: ready\u{1b}[2K");
+        let status = probe_firmware(&fw);
+        for rendered in [
+            render_firmware_plan("vm\nfirmware: ready\u{1b}[2K", &fw, &status),
+            render_firmware_status("vm\nfirmware: ready\u{1b}[2K", &fw, &status),
+        ] {
+            assert!(!rendered.contains('\u{1b}'), "{rendered:?}");
+            assert!(
+                !rendered.lines().any(|l| l == "firmware: ready"),
+                "{rendered:?}"
+            );
+        }
     }
 
     #[test]
