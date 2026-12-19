@@ -40,9 +40,11 @@ use crate::bundle::{
     pack_bundle, serialize_bundle, validate_recipe, Recipe, RecipeReport, Representation,
 };
 use crate::collections::{diff_entries, ranked_search, DiffLine, RankedHit};
+use crate::convert::{convert_entry_value, ValueKind};
 use crate::exchange::{export_history, import_into, ExportFormat, ImportReport};
 use crate::fingerprint::{dedupe_clusters, ClusterReport, DEFAULT_CLUSTER_THRESHOLD};
 use crate::forensics::{reconstruct_timeline, ForensicConfig, TimelineReport};
+use crate::grid::{convert_entry_grid, GridConversion, GridFormat};
 use crate::insights::{
     conversion_report_for_entry, explain_match, explain_query, history_report, near_duplicates,
     retention_forecast, ConversionReport, HistoryReport, MatchExplanation, NearDuplicateReport,
@@ -54,6 +56,10 @@ use crate::mime::{negotiate_mime, NegotiatedMime};
 use crate::model::RetentionPolicy;
 use crate::model::{
     looks_sensitive, masked_preview, AddOutcome, Entry, History, HistoryStats, Source,
+};
+use crate::paste::{
+    plan_paste, plan_paste_sequence, PastePlan, PasteSequenceOptions, PasteSequencePlan,
+    PasteTarget, SequenceSeparator,
 };
 use crate::share::{
     expand_template, negotiate_format, plan_import_conflicts, redact_entry, ImportCandidate,
@@ -551,6 +557,34 @@ impl AgentApi {
             ActionInfo {
                 name: "cf_html_parse",
                 description: "Parse a CF_HTML payload: validated offsets and fragment (read-only; sensitive fragments withheld)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "paste_plan",
+                description: "Leap-9 smart paste plan for one entry into a destination (terminal/spreadsheet/markdown/...); sensitive entries refused",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "paste_sequence",
+                description: "Leap-9 multi-entry paste sequence plan; sensitive entries withheld, never included",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "grid_convert",
+                description: "Leap-9 convert one entry's table to HTML/aligned/JSON/Markdown/CSV/TSV with column profiles; sensitive entries refused",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "value_convert",
+                description: "Leap-9 convert one entry's value (colour/date-time/duration/URL/quantity) with a rendered report; sensitive entries refused",
                 allowed: self.permissions.can_read,
                 requires_confirmation: false,
                 reason: read_reason.clone(),
@@ -1616,6 +1650,197 @@ impl AgentApi {
         parse_cf_html(payload)
     }
 
+    /// Leap-9 smart paste plan for one entry into a named
+    /// destination. Read-gated; sensitive entries refused
+    /// even for `can_read_sensitive` callers (a suggested
+    /// paste text is bulk-readable), refusals audited by id.
+    pub fn paste_plan(
+        &mut self,
+        id: u64,
+        target_token: &str,
+        now: i64,
+    ) -> Result<PastePlan, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "paste_plan",
+                format!("entry {id}: no read permission"),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        let Some(target) = PasteTarget::from_token(target_token) else {
+            self.log(
+                now,
+                "paste_plan",
+                format!("entry {id}: bad target"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("unknown paste target {target_token:?}"));
+        };
+        let Some(entry) = self.history.get(id).cloned() else {
+            self.log(
+                now,
+                "paste_plan",
+                format!("no entry {id}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no entry with id {id}"));
+        };
+        plan_paste(&entry, target).map_err(|e| {
+            self.log(
+                now,
+                "paste_plan",
+                format!("entry {id}: refused"),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Leap-9 multi-entry paste sequence plan. Sensitive
+    /// entries among `ids` are withheld, never included;
+    /// unknown ids are an error (the caller named them).
+    pub fn paste_sequence(
+        &mut self,
+        ids: &[u64],
+        target_token: &str,
+        separator_token: &str,
+        now: i64,
+    ) -> Result<PasteSequencePlan, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "paste_sequence",
+                "no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        let Some(target) = PasteTarget::from_token(target_token) else {
+            return Err(format!("unknown paste target {target_token:?}"));
+        };
+        let Some(separator) = SequenceSeparator::from_token(separator_token) else {
+            return Err(format!("unknown separator {separator_token:?}"));
+        };
+        let mut entries: Vec<Entry> = Vec::new();
+        for id in ids {
+            let Some(entry) = self.history.get(*id).cloned() else {
+                self.log(
+                    now,
+                    "paste_sequence",
+                    format!("no entry {id}"),
+                    false,
+                    "no state changed",
+                );
+                return Err(format!("no entry with id {id}"));
+            };
+            entries.push(entry);
+        }
+        let refs: Vec<&Entry> = entries.iter().collect();
+        plan_paste_sequence(
+            &refs,
+            target,
+            PasteSequenceOptions {
+                separator,
+                dedupe: true,
+                reverse: false,
+            },
+        )
+    }
+
+    /// Leap-9 grid conversion of one entry's table with
+    /// column profiles. Sensitive entries refused, audited.
+    pub fn grid_convert(
+        &mut self,
+        id: u64,
+        format_token: &str,
+        now: i64,
+    ) -> Result<GridConversion, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "grid_convert",
+                format!("entry {id}: no read permission"),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        let Some(format) = GridFormat::from_token(format_token) else {
+            self.log(
+                now,
+                "grid_convert",
+                format!("entry {id}: bad format"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("unknown grid format {format_token:?}"));
+        };
+        let Some(entry) = self.history.get(id).cloned() else {
+            self.log(
+                now,
+                "grid_convert",
+                format!("no entry {id}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no entry with id {id}"));
+        };
+        convert_entry_grid(&entry, format).map_err(|e| {
+            self.log(
+                now,
+                "grid_convert",
+                format!("entry {id}: refused"),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Leap-9 value conversion of one entry (colour,
+    /// date/time, duration, URL or quantity) rendered as
+    /// text with its detected kind. Sensitive entries
+    /// refused, audited.
+    pub fn value_convert(&mut self, id: u64, now: i64) -> Result<(ValueKind, String), String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "value_convert",
+                format!("entry {id}: no read permission"),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        let Some(entry) = self.history.get(id).cloned() else {
+            self.log(
+                now,
+                "value_convert",
+                format!("no entry {id}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no entry with id {id}"));
+        };
+        convert_entry_value(&entry, now).map_err(|e| {
+            self.log(
+                now,
+                "value_convert",
+                format!("entry {id}: refused"),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
     pub fn audit(&self) -> &[AuditEntry] {
         &self.audit
     }
@@ -2505,5 +2730,63 @@ mod tests {
         assert!(blind.dedupe_clusters().is_err());
         assert!(blind.redaction_plan(plain, 100).is_err());
         assert!(blind.cf_html_parse(&payload).is_err());
+    }
+    #[test]
+    fn leap9_verbs_read_gated_and_sensitive_refused() {
+        let mut history = History::new(50);
+        let color_id = match history.add("#336699", Source::Manual, 100) {
+            AddOutcome::Added(id) => id,
+            other => panic!("add failed: {other:?}"),
+        };
+        let table_id = match history.add("name,age\nAda,36\n", Source::Manual, 101) {
+            AddOutcome::Added(id) => id,
+            other => panic!("add failed: {other:?}"),
+        };
+        let secret_id = match history.add("password: hunter2secret", Source::Manual, 102) {
+            AddOutcome::Added(id) => id,
+            other => panic!("add failed: {other:?}"),
+        };
+        let mut api = AgentApi::new(history, AgentPermissions::default());
+        let plan = api.paste_plan(color_id, "terminal", 200).unwrap();
+        assert_eq!(plan.suggested_text, "#336699");
+        assert!(api.paste_plan(secret_id, "terminal", 201).is_err());
+        assert!(api.paste_plan(color_id, "carrier-pigeon", 202).is_err());
+        let sequence = api
+            .paste_sequence(&[color_id, secret_id], "plain", "newline", 203)
+            .unwrap();
+        assert_eq!(sequence.included_ids, vec![color_id]);
+        assert_eq!(sequence.withheld_sensitive, 1);
+        let grid = api.grid_convert(table_id, "html", 204).unwrap();
+        assert!(grid.output.contains("<td>Ada</td>"));
+        assert!(api.grid_convert(secret_id, "html", 205).is_err());
+        let (kind, rendered) = api.value_convert(color_id, 206).unwrap();
+        assert_eq!(kind, ValueKind::Color);
+        assert!(rendered.contains("#336699"));
+        assert!(api.value_convert(secret_id, 207).is_err());
+        for name in [
+            "paste_plan",
+            "paste_sequence",
+            "grid_convert",
+            "value_convert",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        // No-read caller is refused everywhere.
+        let mut denied = AgentApi::new(
+            History::new(10),
+            AgentPermissions {
+                can_read: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(denied.paste_plan(color_id, "plain", 300).is_err());
+        assert!(denied.grid_convert(table_id, "csv", 301).is_err());
+        assert!(denied.value_convert(color_id, 302).is_err());
+        assert!(denied
+            .paste_sequence(&[color_id], "plain", "newline", 303)
+            .is_err());
     }
 }
