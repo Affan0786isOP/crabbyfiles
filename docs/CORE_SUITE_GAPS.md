@@ -8,6 +8,27 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Closed 2026-12-18 (Mail/Calendar Leap-23, chief)
+
+- Mail: every facade verb bus-wired (the last four -
+  `pgp_key_summaries`, `pgp_assess_message` body-gated,
+  `pgp_import_key` always-confirms/sensitive with undo,
+  `mailbox_quota` unknown-honest; P1 catalog pin
+  290 -> 294; Calendar stays exactly-once; the registry
+  set-equality test now names only backup x9 + store x8
+  from other lanes). JMAP transport + GUI account type:
+  HTTPS-only discovery, Bearer/Basic auth, requests
+  pinned to session endpoints, Mailbox/Email sync into
+  the local store (initial newest-200-per-mailbox,
+  Email/changes incremental), attachment blob fetch, and
+  EmailSubmission send refused by name when unsupported.
+  Reading-pane message-safety banner and accounts-panel
+  quota strip landed with en/es/fr/de strings and
+  Light/Dark/Glass screenshots. Still open: live JMAP
+  provider proof, JMAP local-edit push/push-notifications/
+  vacation/quota fetch, real-desktop proof
+  (TESTING_BACKLOG Mail section).
+
 ## Closed 2026-12-18 (Mail/Calendar Leap-22, chief)
 
 - Calendar: Microsoft Graph delta sync (persisted

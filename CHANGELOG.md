@@ -7,6 +7,35 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Mail JMAP transport, safety banner, quota strip, agent verbs (2026-12-18)
+- **JMAP is a working account type**: HTTPS-only session
+  discovery (downgrade refused by name), Bearer token or
+  Basic app-password auth with the credential kept out of
+  errors/logs and the mailbox file, requests pinned to the
+  session endpoints, Mailbox/Email sync into the local
+  store (initial newest 200 per mailbox, then
+  Email/changes), attachment blob download on demand, and
+  send via EmailSubmission filed into Sent - or refused by
+  name with mail staying queued when the server does not
+  offer submission. The account dialog gains an
+  IMAP/SMTP | JMAP segmented control. Scripted-transport
+  tests only; live provider proof still owed, and local
+  flag/move/delete edits are not pushed yet.
+- **Message-safety banner + quota strip**: caution/
+  dangerous mail now banners in the reading pane with
+  expandable sender/attachment/link reasons (heuristic
+  triage, not antivirus), and the accounts panel shows
+  server-reported mailbox quota with pressure bar and
+  staleness - unknown stated, never shown as ok. New
+  strings localized en/es/fr/de.
+- **Agent bus**: the last four Mail facade verbs
+  (`pgp_key_summaries`, `pgp_assess_message`,
+  `pgp_import_key`, `mailbox_quota`) are wired with
+  body/control gates, confirmation, sensitive audit
+  redaction and import undo; P1 catalog pin 290 -> 294.
+  Mail and Calendar facades are registered exactly once
+  in full (backup/store verbs remain other lanes').
+
 ### Installer recovery identity re-probe (2026-12-18)
 - **Recovery identity is re-probed, not trusted from the
   journal**: `--recovery-notice PATH` and the installer GUI

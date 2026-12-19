@@ -1286,6 +1286,7 @@ mod tests {
                 kind,
                 parent_id: None,
                 remote_status: None,
+                remote_id: None,
             });
         }
         store.messages = messages;

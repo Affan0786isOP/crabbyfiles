@@ -55,7 +55,8 @@ use crate::protocol::{
     ImapClient, ImapSearch, MailError, QueueState, Secret, SmtpClient, SyncReport, Transport,
 };
 use crate::{
-    is_valid_email, Account, FolderKind, MailStore, PendingAppend, ServerConfig, SyncState, TlsMode,
+    is_valid_email, Account, FolderKind, JmapAccountConfig, JmapAuthMode, MailStore, PendingAppend,
+    ServerConfig, SyncState, TlsMode,
 };
 
 /// Environment variable read once at startup for the account
@@ -617,11 +618,39 @@ impl Drop for SessionVault {
 
 // ---------------------------------------------------------------- account setup
 
+/// Which transport an account uses. Applying one type clears
+/// the other's configuration (see `Account::jmap`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AccountProtocol {
+    #[default]
+    ImapSmtp,
+    Jmap,
+}
+
+impl AccountProtocol {
+    pub fn label(self) -> &'static str {
+        match self {
+            AccountProtocol::ImapSmtp => "IMAP / SMTP",
+            AccountProtocol::Jmap => "JMAP",
+        }
+    }
+}
+
 /// Editable account-setup form. `password` lives only in this
 /// struct until `apply` moves it into a `Secret`; it is masked
-/// in the UI and never serialized.
+/// in the UI and never serialized. For JMAP it holds the
+/// Bearer token or app password, per `jmap_auth`.
 #[derive(Clone)]
 pub struct AccountSetupForm {
+    pub protocol: AccountProtocol,
+    /// JMAP session discovery URL; blank derives
+    /// `https://<email domain>/.well-known/jmap` on apply.
+    pub jmap_session_url: String,
+    pub jmap_username: String,
+    pub jmap_auth: JmapAuthMode,
+    /// API endpoint recorded from the last session object
+    /// (display only in the dialog; re-fetched every sync).
+    pub jmap_api_url: String,
     pub display_name: String,
     pub email: String,
     pub imap_host: String,
@@ -653,6 +682,11 @@ impl fmt::Debug for AccountSetupForm {
 impl Default for AccountSetupForm {
     fn default() -> Self {
         Self {
+            protocol: AccountProtocol::ImapSmtp,
+            jmap_session_url: String::new(),
+            jmap_username: String::new(),
+            jmap_auth: JmapAuthMode::Bearer,
+            jmap_api_url: String::new(),
             display_name: String::new(),
             email: String::new(),
             imap_host: String::new(),
@@ -692,6 +726,13 @@ impl AccountSetupForm {
                 form.smtp_tls = smtp.tls;
                 form.smtp_username = smtp.username.clone();
             }
+            if let Some(jmap) = &acc.jmap {
+                form.protocol = AccountProtocol::Jmap;
+                form.jmap_session_url = jmap.session_url.clone();
+                form.jmap_username = jmap.username.clone();
+                form.jmap_auth = jmap.auth_mode;
+                form.jmap_api_url = jmap.api_url.clone().unwrap_or_default();
+            }
         }
         form
     }
@@ -700,6 +741,11 @@ impl AccountSetupForm {
     /// is an obvious fake and renders masked.
     pub fn demo() -> Self {
         Self {
+            protocol: AccountProtocol::ImapSmtp,
+            jmap_session_url: String::new(),
+            jmap_username: String::new(),
+            jmap_auth: JmapAuthMode::Bearer,
+            jmap_api_url: String::new(),
             display_name: "Demo User".into(),
             email: "demo@example.com".into(),
             imap_host: "imap.example.com".into(),
@@ -713,6 +759,39 @@ impl AccountSetupForm {
             password: "demo-app-password".into(),
             errors: Vec::new(),
             notice: "Screenshot demo values - no real account is contacted.".into(),
+        }
+    }
+
+    /// Deterministic fake JMAP values for screenshot QA. The
+    /// token is an obvious fake and renders masked.
+    pub fn demo_jmap() -> Self {
+        Self {
+            protocol: AccountProtocol::Jmap,
+            jmap_session_url: "https://example.com/.well-known/jmap".into(),
+            jmap_username: "demo@example.com".into(),
+            jmap_auth: JmapAuthMode::Bearer,
+            jmap_api_url: "https://jmap.example.com/api/".into(),
+            display_name: "Demo User".into(),
+            email: "demo@example.com".into(),
+            password: "demo-jmap-token".into(),
+            errors: Vec::new(),
+            notice: "Screenshot demo values - no real account is contacted.".into(),
+            ..Self::default()
+        }
+    }
+
+    /// Session URL that will be used: the typed value, or the
+    /// RFC 8620 well-known derivation from the email domain.
+    pub fn resolved_jmap_session_url(&self) -> String {
+        let typed = self.jmap_session_url.trim();
+        if !typed.is_empty() {
+            return typed.to_string();
+        }
+        match self.email.trim().rsplit_once('@') {
+            Some((_, domain)) if !domain.is_empty() => {
+                format!("https://{domain}/.well-known/jmap")
+            }
+            _ => String::new(),
         }
     }
 
@@ -732,6 +811,38 @@ impl AccountSetupForm {
         let mut errors = Vec::new();
         if !is_valid_email(self.email.trim()) {
             errors.push("Enter a valid email address.".into());
+        }
+        if self.protocol == AccountProtocol::Jmap {
+            let url = self.resolved_jmap_session_url();
+            if let Err(e) = validate_jmap_session_url(&url) {
+                errors.push(e);
+            }
+            if self
+                .jmap_username
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+            {
+                errors.push("JMAP username must not contain spaces.".into());
+            }
+            if self
+                .password
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+            {
+                errors.push("The JMAP token / app password must not contain spaces.".into());
+            }
+            if self.password.is_empty() && !has_credential {
+                errors.push(match self.jmap_auth {
+                    JmapAuthMode::Bearer => {
+                        "Enter the JMAP Bearer token (held for this session only, never saved), or set CRABBY_MAIL_PASSWORD."
+                    }
+                    JmapAuthMode::Basic => {
+                        "Enter the JMAP app password (held for this session only, never saved), or set CRABBY_MAIL_PASSWORD."
+                    }
+                }
+                .into());
+            }
+            return errors;
         }
         for (label, host, port, tls) in [
             ("IMAP", &self.imap_host, &self.imap_port, self.imap_tls),
@@ -810,23 +921,47 @@ impl AccountSetupForm {
             Some(id) => id.to_string(),
             None => store.add_account(&display_name, &email),
         };
-        let imap = ServerConfig {
-            host: self.imap_host.trim().to_string(),
-            port: self.imap_port.trim().parse().unwrap_or(993),
-            tls: self.imap_tls,
-            username: self.username_or_email(&self.imap_username),
-        };
-        let smtp = ServerConfig {
-            host: self.smtp_host.trim().to_string(),
-            port: self.smtp_port.trim().parse().unwrap_or(587),
-            tls: self.smtp_tls,
-            username: self.username_or_email(&self.smtp_username),
-        };
         if let Some(acc) = store.accounts.iter_mut().find(|a| a.id == account_id) {
             acc.display_name = display_name;
             acc.email = email;
-            acc.imap = Some(imap);
-            acc.smtp = Some(smtp);
+            match self.protocol {
+                AccountProtocol::ImapSmtp => {
+                    acc.imap = Some(ServerConfig {
+                        host: self.imap_host.trim().to_string(),
+                        port: self.imap_port.trim().parse().unwrap_or(993),
+                        tls: self.imap_tls,
+                        username: self.username_or_email(&self.imap_username),
+                    });
+                    acc.smtp = Some(ServerConfig {
+                        host: self.smtp_host.trim().to_string(),
+                        port: self.smtp_port.trim().parse().unwrap_or(587),
+                        tls: self.smtp_tls,
+                        username: self.username_or_email(&self.smtp_username),
+                    });
+                    acc.jmap = None;
+                }
+                AccountProtocol::Jmap => {
+                    // Preserve recorded session state when the
+                    // endpoint/username did not change, so an
+                    // edit does not force a full resync; a
+                    // changed endpoint resets it honestly.
+                    let session_url = self.resolved_jmap_session_url();
+                    let username = self.username_or_email(&self.jmap_username);
+                    let previous = acc
+                        .jmap
+                        .take()
+                        .filter(|old| old.session_url == session_url && old.username == username);
+                    acc.jmap = Some(match previous {
+                        Some(mut old) => {
+                            old.auth_mode = self.jmap_auth;
+                            old
+                        }
+                        None => JmapAccountConfig::new(&session_url, &username, self.jmap_auth),
+                    });
+                    acc.imap = None;
+                    acc.smtp = None;
+                }
+            }
             acc.auth_method = crate::AuthMethod::Password;
             // Configured, not connected: only a finished sync
             // cycle may claim Connected.
@@ -863,9 +998,37 @@ pub fn is_valid_host(host: &str) -> bool {
     })
 }
 
-/// True when the account has both servers configured.
+/// True when the account can sync: IMAP+SMTP configured, or
+/// a JMAP session endpoint configured.
 pub fn account_is_configured(account: Option<&Account>) -> bool {
-    account.is_some_and(|a| a.imap.is_some() && a.smtp.is_some())
+    account.is_some_and(|a| a.jmap.is_some() || (a.imap.is_some() && a.smtp.is_some()))
+}
+
+/// JMAP session URL rules (RFC 8620 section 2): HTTPS only,
+/// no userinfo (credentials never ride in a URL that could
+/// be logged), no whitespace/control characters, bounded.
+pub fn validate_jmap_session_url(url: &str) -> Result<(), String> {
+    if url.is_empty() {
+        return Err("Enter the JMAP session URL, or a valid email so it can be derived.".into());
+    }
+    if url.len() > 2048 || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("JMAP session URL is too long or contains spaces.".into());
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return Err("JMAP session URL must start with https:// - plaintext is refused.".into());
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err("JMAP session URL must name a host without embedded credentials.".into());
+    }
+    let host = authority
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(authority);
+    if !is_valid_host(host.trim_matches(['[', ']'])) && host != "localhost" {
+        return Err("JMAP session URL host must be a hostname like example.com.".into());
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- queue status
@@ -977,11 +1140,11 @@ impl SyncPhase {
         match self {
             SyncPhase::NotConfigured => "No account connected",
             SyncPhase::Ready => "Account configured - not synced yet",
-            SyncPhase::Connecting => "Syncing (IMAP + Outbox)...",
+            SyncPhase::Connecting => "Syncing...",
             // The cycle's connections close when it finishes
             // (IDLE is a separate watcher with its own label),
             // so this must not claim a live connection.
-            SyncPhase::Connected => "Last sync succeeded (IMAP/SMTP over TLS)",
+            SyncPhase::Connected => "Last sync succeeded",
             SyncPhase::Offline => "Offline - queued mail will retry",
             SyncPhase::Failed => "Sync failed - mail stays queued",
         }
@@ -1039,7 +1202,7 @@ impl SyncSession {
         if !account_is_configured(store.account(account_id)) {
             self.phase = SyncPhase::NotConfigured;
             self.last_error = Some(
-                "No mail account configured yet. Open Account to add IMAP/SMTP servers.".into(),
+                "No mail account configured yet. Open Account to add IMAP/SMTP servers or a JMAP session.".into(),
             );
             return Err(self.last_error.clone().unwrap());
         }
@@ -1648,6 +1811,71 @@ pub fn perform_live_cycle(
     perform_live_cycle_auth(store, account_id, &auth, now_unix)
 }
 
+/// One JMAP cycle: sync, then drain due outbox entries via
+/// EmailSubmission. A submission refusal (no capability,
+/// read-only, no identity) is a warning with mail left
+/// queued, never a fake send; a sync failure is fatal for
+/// the cycle like the IMAP leg.
+fn perform_jmap_cycle_auth(
+    store: &mut MailStore,
+    account_id: &str,
+    config: &JmapAccountConfig,
+    auth: &AuthCredential,
+    now_unix: i64,
+) -> CycleOutcome {
+    let jmap_auth = crate::jmap_sync::JmapAuth::from_secret(
+        config.auth_mode,
+        &config.username,
+        auth.secret().expose(),
+        auth.is_oauth(),
+    );
+    let transport = crate::jmap_sync::HttpsJmapTransport;
+    let sync = match crate::jmap_sync::sync_jmap_account(
+        store,
+        account_id,
+        &transport,
+        jmap_auth.clone(),
+        now_unix,
+    ) {
+        Ok(report) => report,
+        Err(e) => {
+            return CycleOutcome {
+                error: Some(e),
+                offline: false,
+                ..CycleOutcome::default()
+            }
+        }
+    };
+    let due_before = store
+        .outbox_queue
+        .iter()
+        .any(|q| q.account_id == account_id && q.is_due(now_unix));
+    let mut outcome = CycleOutcome {
+        sync: Some(sync),
+        smtp_skipped_nothing_due: !due_before,
+        ..CycleOutcome::default()
+    };
+    if due_before {
+        match crate::jmap_sync::submit_jmap_queued(
+            store, account_id, &transport, jmap_auth, now_unix,
+        ) {
+            Ok(drain) => {
+                if !drain.failed_ids.is_empty() {
+                    merge_warning(
+                        &mut outcome,
+                        QueueStatus::summarize(store, account_id, now_unix)
+                            .last_error
+                            .map(|e| format!("send failed, will retry: {e}")),
+                    );
+                }
+                outcome.drain = Some(drain);
+            }
+            Err(e) => merge_warning(&mut outcome, Some(e)),
+        }
+    }
+    outcome
+}
+
 /// [`perform_live_cycle`] with an explicit credential (mock /
 /// caller-managed refresh).
 pub fn perform_live_cycle_auth(
@@ -1656,6 +1884,14 @@ pub fn perform_live_cycle_auth(
     auth: &AuthCredential,
     now_unix: i64,
 ) -> CycleOutcome {
+    // JMAP accounts (Leap-23) run the JMAP cycle instead:
+    // session discovery + Mailbox/Email sync, then outbox
+    // submission. The vault secret is the Bearer token or
+    // app password per the account's configured mode; an
+    // OAuth access token is always Bearer.
+    if let Some(config) = store.account(account_id).and_then(|a| a.jmap.clone()) {
+        return perform_jmap_cycle_auth(store, account_id, &config, auth, now_unix);
+    }
     let sync = match sync_account_auth(store, account_id, auth, now_unix) {
         Ok(report) => report,
         Err(e) => return outcome_error(&e),
@@ -1795,6 +2031,38 @@ pub fn perform_live_attachment_refetch(
         .account(account_id)
         .cloned()
         .ok_or_else(|| format!("unknown account {account_id}"))?;
+    // JMAP accounts fetch the recorded blob instead of an
+    // IMAP MIME part (Leap-23).
+    if let Some(jmap_config) = account.jmap.clone() {
+        let keychain = crate::SystemSecretStore::new();
+        vault
+            .ensure_fresh(
+                &crate::oauth::HttpsTokenEndpoint,
+                Some(&keychain),
+                &account.email,
+                now_unix,
+            )
+            .map_err(|e| format!("{e} - attachment not fetched"))?;
+        let auth = vault.auth_credential().ok_or_else(|| {
+            "no credential available for this session - open Account and enter it, \
+             then click the attachment again"
+                .to_string()
+        })?;
+        let jmap_auth = crate::jmap_sync::JmapAuth::from_secret(
+            jmap_config.auth_mode,
+            &jmap_config.username,
+            auth.secret().expose(),
+            auth.is_oauth(),
+        );
+        return crate::jmap_sync::fetch_jmap_attachment(
+            store,
+            account_id,
+            message_id,
+            attachment_index,
+            &crate::jmap_sync::HttpsJmapTransport,
+            jmap_auth,
+        );
+    }
     let config = account.imap.clone().ok_or_else(|| {
         "no IMAP server configured for this account - open Account to set one up".to_string()
     })?;
@@ -2227,6 +2495,7 @@ mod tests {
             password: FAKE_PASSWORD.into(),
             errors: Vec::new(),
             notice: String::new(),
+            ..AccountSetupForm::default()
         }
     }
 

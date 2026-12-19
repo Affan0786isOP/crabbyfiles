@@ -83,9 +83,10 @@ pub use wiring::{
     complete_oauth_sign_in_for_scopes, enqueue_pending_appends, idle_round, is_valid_host,
     message_id_of_raw, perform_cycle_auth_with_clients, perform_cycle_with_clients,
     perform_live_attachment_refetch, perform_live_cycle, perform_live_cycle_auth, run_idle_session,
-    upload_drafts_with_client, AccountSetupForm, CredentialSourceKind, CycleOutcome, IdleAction,
-    IdleSessionOutcome, IdleState, IdleWatch, QueueStatus, SessionVault, SyncPhase, SyncSession,
-    IDLE_WATCH_REISSUE_SECS, PASSWORD_ENV, POLL_FALLBACK_SECS, SYNC_LIMIT_PER_FOLDER,
+    upload_drafts_with_client, validate_jmap_session_url, AccountProtocol, AccountSetupForm,
+    CredentialSourceKind, CycleOutcome, IdleAction, IdleSessionOutcome, IdleState, IdleWatch,
+    QueueStatus, SessionVault, SyncPhase, SyncSession, IDLE_WATCH_REISSUE_SECS, PASSWORD_ENV,
+    POLL_FALLBACK_SECS, SYNC_LIMIT_PER_FOLDER,
 };
 
 pub mod agent;
@@ -131,6 +132,7 @@ pub use trust_reporting::{
 };
 pub mod arc;
 pub mod jmap;
+pub mod jmap_sync;
 pub use arc::{
     arc_summary, parse_arc_header_block, parse_arc_headers, plan_arc_seal, plan_arc_trust,
     validate_arc_chain, ArcAuthResults, ArcChain, ArcError, ArcIssue, ArcMessageSignature,
@@ -149,6 +151,11 @@ pub use jmap::{
     JmapThread, MethodCall, MethodResponse, Negotiation, Response, SearchSnippet, Session,
     SetResult, StateChange, SyncStep, UploadPlan, CAP_CORE, CAP_MAIL, CAP_SUBMISSION, CAP_VACATION,
     MAX_JMAP_BYTES,
+};
+pub use jmap_sync::{
+    fetch_jmap_attachment, parse_https_url, parse_jmap_date, submit_jmap_queued, sync_jmap_account,
+    HttpsJmapTransport, HttpsUrl, JmapAuth, JmapClient, JmapHttpRequest, JmapHttpResponse,
+    JmapTransport, JMAP_SYNC_LIMIT_PER_MAILBOX, MAX_JMAP_RESPONSE_BYTES,
 };
 pub mod dsn;
 pub use dsn::{
@@ -544,6 +551,77 @@ pub struct ServerConfig {
     pub username: String,
 }
 
+/// How a JMAP account authenticates (RFC 8620 section 2):
+/// a Bearer token (provider API token, or an OAuth access
+/// token when the vault holds one) or HTTP Basic with an app
+/// password. Configuration only: the secret itself lives in
+/// the session vault / OS keychain, never in the JSON store.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum JmapAuthMode {
+    #[default]
+    Bearer,
+    Basic,
+}
+
+impl JmapAuthMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JmapAuthMode::Bearer => "bearer",
+            JmapAuthMode::Basic => "basic",
+        }
+    }
+    pub fn from_str(s: &str) -> Option<JmapAuthMode> {
+        match s {
+            "bearer" => Some(JmapAuthMode::Bearer),
+            "basic" => Some(JmapAuthMode::Basic),
+            _ => None,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            JmapAuthMode::Bearer => "Bearer token",
+            JmapAuthMode::Basic => "Basic (app password)",
+        }
+    }
+}
+
+/// JMAP account configuration (Leap-23). `session_url` is the
+/// discovery endpoint the user configured (usually
+/// `https://<domain>/.well-known/jmap`); the API/upload/
+/// download endpoints are taken from the session object at
+/// sync time and requests stay pinned to them. The remote
+/// account id and Email/Mailbox state strings are recorded
+/// after a successful sync so the next round can use
+/// `Email/changes`; they are server state tokens, not
+/// credentials.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JmapAccountConfig {
+    pub session_url: String,
+    pub username: String,
+    pub auth_mode: JmapAuthMode,
+    /// API endpoint from the last fetched session object
+    /// (display/diagnostics; re-fetched every sync).
+    pub api_url: Option<String>,
+    /// Primary mail account id from the session object.
+    pub remote_account_id: Option<String>,
+    pub email_state: Option<String>,
+    pub mailbox_state: Option<String>,
+}
+
+impl JmapAccountConfig {
+    pub fn new(session_url: &str, username: &str, auth_mode: JmapAuthMode) -> Self {
+        JmapAccountConfig {
+            session_url: session_url.to_string(),
+            username: username.to_string(),
+            auth_mode,
+            api_url: None,
+            remote_account_id: None,
+            email_state: None,
+            mailbox_state: None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SyncState {
     /// No server configured at all.
@@ -637,6 +715,12 @@ pub struct Account {
     pub email: String,
     pub imap: Option<ServerConfig>,
     pub smtp: Option<ServerConfig>,
+    /// JMAP configuration when this is a JMAP account
+    /// (Leap-23). Mutually exclusive with IMAP/SMTP in the
+    /// account dialog: applying one account type clears the
+    /// other, so sync never guesses which transport owns
+    /// the account.
+    pub jmap: Option<JmapAccountConfig>,
     pub sync_state: SyncState,
     pub auth_method: AuthMethod,
 }
@@ -766,6 +850,10 @@ pub struct Folder {
     /// number. A sync whose listing carries no counts clears
     /// this rather than leaving a stale badge behind.
     pub remote_status: Option<FolderStatus>,
+    /// Server-side folder identity when the sync transport
+    /// has one (JMAP mailbox id, Leap-23). `None` for
+    /// IMAP/local folders, which are matched by name/kind.
+    pub remote_id: Option<String>,
 }
 
 // ---------- messages ----------
@@ -1594,6 +1682,7 @@ impl MailStore {
             email: email.to_string(),
             imap: None,
             smtp: None,
+            jmap: None,
             sync_state: SyncState::NotConfigured,
             auth_method: AuthMethod::Password,
         });
@@ -1608,6 +1697,7 @@ impl MailStore {
                 kind,
                 parent_id: None,
                 remote_status: None,
+                remote_id: None,
             });
         }
         id
@@ -1685,6 +1775,7 @@ impl MailStore {
             kind: FolderKind::Custom,
             parent_id: parent_id.map(str::to_string),
             remote_status: None,
+            remote_id: None,
         });
         Ok(id)
     }
@@ -4894,6 +4985,69 @@ fn server_from_json(j: Option<&Json>) -> Option<ServerConfig> {
     })
 }
 
+fn jmap_json(j: &Option<JmapAccountConfig>) -> Json {
+    match j {
+        None => Json::Null,
+        Some(j) => Json::Obj(vec![
+            ("session_url".into(), Json::Str(j.session_url.clone())),
+            ("username".into(), Json::Str(j.username.clone())),
+            ("auth_mode".into(), Json::Str(j.auth_mode.as_str().into())),
+            (
+                "api_url".into(),
+                j.api_url.clone().map(Json::Str).unwrap_or(Json::Null),
+            ),
+            (
+                "remote_account_id".into(),
+                j.remote_account_id
+                    .clone()
+                    .map(Json::Str)
+                    .unwrap_or(Json::Null),
+            ),
+            (
+                "email_state".into(),
+                j.email_state.clone().map(Json::Str).unwrap_or(Json::Null),
+            ),
+            (
+                "mailbox_state".into(),
+                j.mailbox_state.clone().map(Json::Str).unwrap_or(Json::Null),
+            ),
+        ]),
+    }
+}
+
+fn jmap_from_json(j: Option<&Json>) -> Option<JmapAccountConfig> {
+    let j = j?;
+    if matches!(j, Json::Null) {
+        return None;
+    }
+    let session_url = j.str_or("session_url", "");
+    if session_url.is_empty() {
+        return None;
+    }
+    Some(JmapAccountConfig {
+        session_url,
+        username: j.str_or("username", ""),
+        auth_mode: j
+            .get("auth_mode")
+            .and_then(Json::as_str)
+            .and_then(JmapAuthMode::from_str)
+            .unwrap_or_default(),
+        api_url: j.get("api_url").and_then(Json::as_str).map(str::to_string),
+        remote_account_id: j
+            .get("remote_account_id")
+            .and_then(Json::as_str)
+            .map(str::to_string),
+        email_state: j
+            .get("email_state")
+            .and_then(Json::as_str)
+            .map(str::to_string),
+        mailbox_state: j
+            .get("mailbox_state")
+            .and_then(Json::as_str)
+            .map(str::to_string),
+    })
+}
+
 fn condition_json(c: &Condition) -> Json {
     let (kind, value) = match c {
         Condition::FromContains(v) => ("from-contains", Some(v.clone())),
@@ -5001,6 +5155,7 @@ impl MailStore {
                                 ("email".into(), Json::Str(a.email.clone())),
                                 ("imap".into(), server_json(&a.imap)),
                                 ("smtp".into(), server_json(&a.smtp)),
+                                ("jmap".into(), jmap_json(&a.jmap)),
                                 ("sync_state".into(), Json::Str(a.sync_state.as_str().into())),
                                 ("auth_method".into(), Json::Str(a.auth_method.as_str())),
                             ])
@@ -5028,6 +5183,10 @@ impl MailStore {
                                     f.remote_status
                                         .map(folder_status_json)
                                         .unwrap_or(Json::Null),
+                                ),
+                                (
+                                    "remote_id".into(),
+                                    f.remote_id.clone().map(Json::Str).unwrap_or(Json::Null),
                                 ),
                             ])
                         })
@@ -5399,6 +5558,8 @@ impl MailStore {
                 email: a.str_or("email", ""),
                 imap: server_from_json(a.get("imap")),
                 smtp: server_from_json(a.get("smtp")),
+                // Absent in older stores: not a JMAP account.
+                jmap: jmap_from_json(a.get("jmap")),
                 sync_state: a
                     .get("sync_state")
                     .and_then(Json::as_str)
@@ -5428,6 +5589,10 @@ impl MailStore {
                     .map(str::to_string),
                 // Absent in older stores: no server counts known.
                 remote_status: f.get("remote_status").and_then(folder_status_from_json),
+                remote_id: f
+                    .get("remote_id")
+                    .and_then(Json::as_str)
+                    .map(str::to_string),
             });
         }
         for m in j.get("messages").and_then(Json::as_arr).unwrap_or(&[]) {
@@ -5971,6 +6136,13 @@ pub enum ViewChoice {
     /// inbox; render/demo seeds pending handoffs in memory,
     /// nothing contacted or queued).
     Handoff,
+    /// Account dialog in JMAP mode (Leap-23; render/demo
+    /// seeds fake JMAP values, nothing contacted).
+    Jmap,
+    /// Reading pane on a message with a safety banner
+    /// (Leap-23; render/demo seeds a risky demo message,
+    /// nothing contacted).
+    Safety,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -6046,9 +6218,11 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     "pgp" => ViewChoice::Pgp,
                     "keys" => ViewChoice::Keys,
                     "handoff" => ViewChoice::Handoff,
+                    "jmap" => ViewChoice::Jmap,
+                    "safety" => ViewChoice::Safety,
                     _ => {
                         return Err(format!(
-                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff)"
+                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety)"
                     ))
                     }
                 };
@@ -6081,9 +6255,11 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     "pgp" => ViewChoice::Pgp,
                     "keys" => ViewChoice::Keys,
                     "handoff" => ViewChoice::Handoff,
+                    "jmap" => ViewChoice::Jmap,
+                    "safety" => ViewChoice::Safety,
                     _ => {
                         return Err(format!(
-                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff)"
+                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety)"
                     ))
                     }
                 };
@@ -6098,7 +6274,7 @@ pub const HELP: &str = "\
 Crabby Mail - local-first mail on the Crabby UI engine (P1)
 
 Usage: crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de]
-                   [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff]
+                   [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety]
                    [--render out.png] [--once] [--version]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;
@@ -6123,9 +6299,12 @@ Usage: crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de]
 
 The mailbox is stored as JSON under the app data dir
 (CRABBY_MAIL_DATA_DIR overrides it). Open Account in the window
-to configure IMAP/SMTP servers (STARTTLS or implicit TLS only)
-or sign in with OAuth. Sync now runs incremental IMAP sync,
-the SMTP Outbox drain, sent-mail APPEND and draft upload.
+to configure IMAP/SMTP servers (STARTTLS or implicit TLS only),
+a JMAP session (HTTPS only, Bearer token or Basic app
+password), or sign in with OAuth. Sync now runs incremental
+IMAP sync + SMTP Outbox drain + sent-mail APPEND + draft
+upload, or the JMAP Mailbox/Email sync + EmailSubmission
+drain for JMAP accounts.
 Credentials live in the session vault, CRABBY_MAIL_PASSWORD,
 or the OS keychain on opt-in; never in the mailbox file.
 Until an account is configured the window shows labeled demo

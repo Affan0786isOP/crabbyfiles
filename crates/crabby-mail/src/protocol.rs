@@ -7419,6 +7419,11 @@ pub fn attachment_refetch_blocker(
             MAX_REFETCH_ATTACHMENT_BYTES / (1024 * 1024)
         ));
     }
+    // JMAP-synced attachments carry their blob id as a label
+    // (Leap-23); the fetch path downloads that blob.
+    if msg.labels.iter().any(|l| l.starts_with("jmap-blob:")) {
+        return None;
+    }
     if remote_attachment_ref(store, msg).is_none() {
         return Some(format!(
             "{} is metadata only ({} not stored locally) and no server copy is \

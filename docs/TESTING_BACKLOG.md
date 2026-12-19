@@ -235,6 +235,21 @@ app, the testing still owed before the app can be called done.
       with real grants (mail_registry pins it in-process);
       manifest long_description/associations confirmed by
       owner before any store submission or OS registration
+- [ ] Mail Leap-23 live proof: real JMAP provider account
+      (session discovery incl. redirect, Bearer and Basic
+      app-password sign-in, Mailbox/Email initial sync past
+      the 200-per-mailbox cap, Email/changes incremental +
+      destroyed handling, EmailSubmission send filed into
+      Sent, attachment blob download, submission-refused
+      provider keeps mail queued); reading-pane safety
+      banner + accounts quota strip on real Windows/macOS;
+      es/fr/de safety/quota/JMAP strings reviewed by a
+      native speaker. VM proof: scripted-transport tests
+      only, Light/Dark/Glass screenshots for the JMAP
+      dialog and safety banner. Also owed by design:
+      JMAP local flag/move/delete push, mailbox-deletion
+      pruning, push/EventSource, vacation GUI, JMAP quota
+      capability fetch
 
 ### Calendar (chief)
 

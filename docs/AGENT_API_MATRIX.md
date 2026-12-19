@@ -235,3 +235,21 @@ warnings, undo deletes imported events, always confirms)
 and `calendar.export_jscalendar` (per-calendar JSCalendar
 Group export, details grant, audited) joined the bus
 (Mail/Calendar Leap-22).
+
+## Update: mail PGP + quota verbs (2026-12-18)
+
+The four remaining Mail facade verbs joined the bus
+(Mail/Calendar Leap-23): `mail.pgp_key_summaries` (read;
+key metadata only, sensitive because summaries name user
+ids), `mail.pgp_assess_message` (body grant + audited;
+recovered text only under the grant, no passphrase
+accepted), `mail.pgp_import_key` (control, always
+confirms, sensitive so key material never reaches the
+audit detail; undo removes exactly the newly added keys,
+merged updates are named un-undoable), and
+`mail.mailbox_quota` (read, audited; empty means unknown,
+never assumed ok). P1 registry catalog pin 290 -> 294.
+Mail and Calendar facades are now registered exactly
+once in full; the registry set-equality test still names
+the backup (9) and store (8) facade verbs owned by other
+lanes.

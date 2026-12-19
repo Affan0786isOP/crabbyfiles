@@ -294,7 +294,13 @@ fn every_facade_action_registered_exactly_once() {
     // Mail/Calendar Leap-22): measured 290. The set-equality
     // check above still fails on other lanes' unwired facade
     // verbs (backup/mail/store) landed without adapter rows.
-    assert_eq!(actual.len(), 290);
+    // +4 mail Leap-15 facade verbs wired Leap-23
+    // (pgp_key_summaries, pgp_assess_message, pgp_import_key,
+    // mailbox_quota; Mail/Calendar chief lane): measured
+    // 294. Set equality still fails only on other lanes'
+    // unwired verbs (backup x9, store x8 at this landing);
+    // mail and calendar catalogs are fully registered.
+    assert_eq!(actual.len(), 294);
 }
 
 #[test]
@@ -2064,4 +2070,202 @@ fn leap9_site_permissions_scheduling_and_backup_dispatch() {
         assert_ne!(err.code(), "unknown_action", "{id}: {err}");
         assert_ne!(err.code(), "invalid_input", "{id}: {err}");
     }
+}
+
+#[test]
+fn mail_pgp_and_quota_verbs_dispatch_with_gates() {
+    // Leap-23 wiring of the Leap-15 mail facade verbs:
+    // deny-by-default, readonly exclusion (all four are
+    // sensitive), body-grant gate on assess, confirmation on
+    // import, undo removing exactly the added key, and quota
+    // honesty (unknown is not ok; seeded snapshot reported).
+    let key = crabby_mail::generate_key("Bus Test", "bus@example.com", NOW as u32, 0).unwrap();
+    let public = crabby_mail::export_public_key(&key);
+    let signed = crabby_mail::clearsign(&key, "hello bus", NOW as u32).unwrap();
+
+    let mut store = crabby_mail::MailStore::new();
+    let acc = store.add_account("Me", "me@example.com");
+    let inbox = store
+        .system_folder(&acc, crabby_mail::FolderKind::Inbox)
+        .unwrap()
+        .id
+        .clone();
+    let raw = "From: alice@example.com\r\nTo: me@example.com\r\nSubject: Hi\r\nMessage-ID: <b1@example.com>\r\n\r\nhello\r\n";
+    let mut msg = crabby_mail::parse_mime_message(raw).into_message(&acc, &inbox, NOW);
+    msg.id = "m1".into();
+    msg.body_text = signed;
+    store.messages.push(msg);
+    store.quota.snapshots.push(crabby_mail::QuotaSnapshot {
+        account_id: acc.clone(),
+        mailbox: "INBOX".into(),
+        quota: crabby_mail::MailboxQuota {
+            root: "INBOX".into(),
+            resources: vec![crabby_mail::QuotaResource {
+                name: "STORAGE".into(),
+                usage: 850,
+                limit: 1000,
+            }],
+        },
+        fetched_at_unix: NOW - 60,
+    });
+
+    // Body grant OFF first: assess must refuse even granted.
+    let mut registry = Registry::new();
+    registry.register(Box::new(MailApp::new(store.clone(), false, false)));
+    for (id, args) in [
+        ("mail.pgp_key_summaries", obj(vec![])),
+        ("mail.pgp_assess_message", obj(vec![("id", Json::s("m1"))])),
+        (
+            "mail.mailbox_quota",
+            obj(vec![("account_id", Json::s(&acc))]),
+        ),
+    ] {
+        let err = call(&mut registry, id, args).unwrap_err();
+        assert_eq!(err.code(), "permission_denied", "{id}");
+    }
+    registry.grant("readonly");
+    for (id, args) in [
+        ("mail.pgp_key_summaries", obj(vec![])),
+        ("mail.pgp_assess_message", obj(vec![("id", Json::s("m1"))])),
+        (
+            "mail.pgp_import_key",
+            obj(vec![("key_block", Json::s(&public))]),
+        ),
+        (
+            "mail.mailbox_quota",
+            obj(vec![("account_id", Json::s(&acc))]),
+        ),
+    ] {
+        let err = call(&mut registry, id, args).unwrap_err();
+        assert_eq!(err.code(), "permission_denied", "readonly {id}: {err}");
+    }
+    registry.grant("*");
+    registry.set_trust_client_confirmation(true);
+    // Descriptors: import destructive+confirmation, all
+    // sensitive, all available.
+    for id in [
+        "mail.pgp_key_summaries",
+        "mail.pgp_assess_message",
+        "mail.pgp_import_key",
+        "mail.mailbox_quota",
+    ] {
+        let (desc, allowed, _) = registry
+            .descriptors()
+            .into_iter()
+            .find(|(d, _, _)| d.id == id)
+            .unwrap_or_else(|| panic!("{id} descriptor"));
+        assert!(desc.available && desc.sensitive && allowed, "{id}");
+        if id == "mail.pgp_import_key" {
+            assert!(desc.mutates && desc.requires_confirmation, "{id}");
+        } else {
+            assert!(!desc.mutates, "{id}");
+        }
+    }
+    // Assess without the body grant refuses (facade gate).
+    let err = call(
+        &mut registry,
+        "mail.pgp_assess_message",
+        obj(vec![("id", Json::s("m1"))]),
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), "permission_denied", "{err}");
+    // Quota: seeded snapshot reported with pressure; unknown
+    // account is known:false, never ok.
+    let quota = call(
+        &mut registry,
+        "mail.mailbox_quota",
+        obj(vec![("account_id", Json::s(&acc))]),
+    )
+    .unwrap();
+    assert_eq!(quota.get("known").and_then(Json::as_bool), Some(true));
+    let snap = &quota.get("snapshots").unwrap().as_arr().unwrap()[0];
+    assert_eq!(snap.get("pressure").and_then(Json::as_str), Some("warning"));
+    assert_eq!(snap.get("stale").and_then(Json::as_bool), Some(false));
+    let unknown = call(
+        &mut registry,
+        "mail.mailbox_quota",
+        obj(vec![("account_id", Json::s("ghost"))]),
+    )
+    .unwrap();
+    assert_eq!(unknown.get("known").and_then(Json::as_bool), Some(false));
+    // Import needs exactly one key argument.
+    assert!(call(&mut registry, "mail.pgp_import_key", obj(vec![])).is_err());
+    assert!(call(
+        &mut registry,
+        "mail.pgp_import_key",
+        obj(vec![
+            ("key_block", Json::s(&public)),
+            ("key_block_hex", Json::s("00")),
+        ]),
+    )
+    .is_err());
+    // Summaries empty before import; import adds; summaries
+    // name the key; re-import updates (no undo token claim).
+    let empty = call(&mut registry, "mail.pgp_key_summaries", obj(vec![])).unwrap();
+    assert_eq!(empty.get("count").and_then(Json::as_u64), Some(0));
+    let imported = call(
+        &mut registry,
+        "mail.pgp_import_key",
+        obj(vec![("key_block", Json::s(&public))]),
+    )
+    .unwrap();
+    assert_eq!(imported.get("added").and_then(Json::as_u64), Some(1));
+    let undo_id = imported
+        .get("undo_id")
+        .and_then(Json::as_str)
+        .expect("import undo id")
+        .to_string();
+    let summaries = call(&mut registry, "mail.pgp_key_summaries", obj(vec![])).unwrap();
+    assert_eq!(summaries.get("count").and_then(Json::as_u64), Some(1));
+    assert!(summaries.get("keys").unwrap().as_arr().unwrap()[0]
+        .as_str()
+        .unwrap()
+        .contains("bus@example.com"));
+    // Audit detail for the sensitive import carries no key
+    // material.
+    assert!(registry
+        .audit_log()
+        .iter()
+        .filter(|e| e.action_id == "mail.pgp_import_key")
+        .all(|e| !e.detail.contains("BEGIN PGP")));
+    // Undo removes exactly the added key.
+    let undone = call(
+        &mut registry,
+        "bus.undo",
+        obj(vec![("undo_id", Json::s(undo_id))]),
+    )
+    .unwrap();
+    assert_eq!(undone.get("removed_keys").and_then(Json::as_u64), Some(1));
+    let empty = call(&mut registry, "mail.pgp_key_summaries", obj(vec![])).unwrap();
+    assert_eq!(empty.get("count").and_then(Json::as_u64), Some(0));
+
+    // Body grant ON: assess verifies the clearsigned message.
+    let mut registry = Registry::new();
+    registry.register(Box::new(MailApp::new(store, true, false)));
+    registry.grant("*");
+    registry.set_trust_client_confirmation(true);
+    call(
+        &mut registry,
+        "mail.pgp_import_key",
+        obj(vec![("key_block", Json::s(&public))]),
+    )
+    .unwrap();
+    let assessed = call(
+        &mut registry,
+        "mail.pgp_assess_message",
+        obj(vec![("id", Json::s("m1"))]),
+    )
+    .unwrap();
+    assert_eq!(
+        assessed.get("kind").and_then(Json::as_str),
+        Some("clearsigned")
+    );
+    let verdicts = assessed.get("verdicts").unwrap().as_arr().unwrap();
+    assert!(verdicts
+        .iter()
+        .any(|v| v.get("valid").and_then(Json::as_bool) == Some(true)));
+    assert!(assessed
+        .get("recovered_text")
+        .and_then(Json::as_str)
+        .is_some_and(|t| t.contains("hello bus")));
 }

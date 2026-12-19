@@ -13,7 +13,7 @@
 //! data, and composed mail is never shown as sent before the
 //! server accepts it. HTML-only mail shows as safe text.
 //!
-//!   crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de] [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff]
+//!   crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de] [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety]
 //!   crabby-mail --render out.png   (headless screenshot, demo data)
 //!   crabby-mail --once             (text summary, then exit)
 
@@ -690,6 +690,11 @@ struct App {
     /// Cached assessment for the selected message (decrypt
     /// once, not per frame): (message id, body hash, result).
     pgp_cache: RefCell<Option<(String, u64, MessageSecurity)>>,
+    /// Cached safety assessment for the selected message
+    /// (Leap-23 banner): (message id, body hash, result).
+    safety_cache: RefCell<Option<(String, u64, MessageSafety)>>,
+    /// Message id whose safety banner details are expanded.
+    safety_expanded: Option<String>,
     /// Leap-16 key-management dialog state.
     keys_open: bool,
     key_manager: KeyManager,
@@ -810,6 +815,8 @@ impl App {
             },
             pgp_revealed: None,
             pgp_cache: RefCell::new(None),
+            safety_cache: RefCell::new(None),
+            safety_expanded: None,
             keys_open: false,
             key_manager: {
                 let mut mgr = KeyManager::new();
@@ -846,6 +853,44 @@ impl App {
     fn refresh_session(&mut self) {
         let account_id = self.account_id.clone();
         self.session.refresh(&self.store, &account_id, now_unix());
+    }
+
+    /// Screenshot-only JMAP account dialog with demo values
+    /// (Leap-23): no server is contacted.
+    fn open_demo_jmap_setup(&mut self) {
+        self.setup = Some(SetupState {
+            form: AccountSetupForm::demo_jmap(),
+            field: 2,
+            remember_keychain: false,
+        });
+        self.vault.set_session("demo-jmap-token".into());
+    }
+
+    /// Screenshot-only safety-banner seed (Leap-23): the
+    /// selected demo message becomes a lookalike-sender
+    /// lure with a mismatched link and a double-extension
+    /// executable attachment, details expanded. Render
+    /// mode only; nothing is opened or fetched.
+    fn seed_demo_safety(&mut self) {
+        if let Some(id) = self.selected.clone() {
+            if let Some(msg) = self.store.message_mut(&id) {
+                msg.from = Address::new(Some("Account Security"), "alerts@paypa1-secure.example");
+                msg.subject = "Urgent: verify your account now".into();
+                msg.body_text = "Dear customer,\n\nYour account will be closed today. Sign in at https://www.paypal.com/signin to verify, then open the attached invoice.\n\nSecurity Team".into();
+                msg.body_html = Some("<p>Sign in at <a href=\"https://paypa1-secure.example/login\">www.paypal.com/signin</a></p>".into());
+                msg.attachments = vec![Attachment {
+                    filename: "invoice.pdf.exe".into(),
+                    content_type: "application/octet-stream".into(),
+                    size_bytes: 184_320,
+                    data: Vec::new(),
+                    mime_section: None,
+                    transfer_encoding: None,
+                }];
+            }
+            self.safety_expanded = Some(id);
+            self.safety_cache.borrow_mut().take();
+            self.status = "Screenshot demo: safety banner, no server contacted".into();
+        }
     }
 
     fn open_setup(&mut self) {
@@ -1010,7 +1055,7 @@ impl App {
             self.open_setup();
             return false;
         }
-        self.status = "Syncing (IMAP + Outbox)...".into();
+        self.status = "Syncing...".into();
         let mut store = self.store.clone();
         // The vault travels to the worker (OAuth refresh happens
         // there, off the UI thread) and comes back with the
@@ -3214,12 +3259,107 @@ fn pgp_banner_rect(app: &App, l: &Layout) -> Option<Rect> {
     let in_thread = threads
         .iter()
         .any(|th| th.message_ids.contains(&msg.id) && th.count() > 1);
+    let mut body_top = if in_thread {
+        reading_body_top(app, l) + 56.0
+    } else {
+        reading_body_top(app, l) + 6.0
+    };
+    if let Some(safety_h) = safety_banner_height(app, &msg) {
+        body_top += safety_h + 14.0;
+    }
+    Some(Rect::new(x, body_top - 4.0, content_w, 54.0))
+}
+
+/// Message-safety assessment (Leap-23 banner), cached per
+/// message id + body hash like the OpenPGP assessment.
+/// Heuristic triage over metadata and visible text only:
+/// not antivirus, links are never fetched.
+fn safety_assessment(app: &App, msg: &Message) -> MessageSafety {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in msg
+        .body_text
+        .bytes()
+        .chain(msg.subject.bytes())
+        .chain(msg.from.email.bytes())
+    {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    for att in &msg.attachments {
+        for byte in att.filename.bytes() {
+            hash ^= byte as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    if let Some((id, cached_hash, result)) = app.safety_cache.borrow().as_ref() {
+        if id == &msg.id && *cached_hash == hash {
+            return result.clone();
+        }
+    }
+    let result = assess_message_safety(msg);
+    *app.safety_cache.borrow_mut() = Some((msg.id.clone(), hash, result.clone()));
+    result
+}
+
+/// Reason lines shown when the safety banner is expanded:
+/// sender, then attachments, then links (worst first within
+/// each group as assessed), capped for the pane.
+fn safety_reason_lines(safety: &MessageSafety) -> Vec<String> {
+    let mut lines = Vec::new();
+    for reason in &safety.sender.reasons {
+        lines.push(format!("Sender: {reason}"));
+    }
+    for item in &safety.attachments.items {
+        if item.risk != RiskLevel::Safe {
+            for reason in &item.reasons {
+                lines.push(format!("Attachment {}: {reason}", item.filename));
+            }
+        }
+    }
+    for link in &safety.links {
+        if link.risk != RiskLevel::Safe {
+            for reason in &link.reasons {
+                lines.push(format!(
+                    "Link {}: {reason}",
+                    link.host.as_deref().unwrap_or(&link.display)
+                ));
+            }
+        }
+    }
+    lines.truncate(6);
+    lines
+}
+
+fn safety_banner_height(app: &App, msg: &Message) -> Option<f32> {
+    let safety = safety_assessment(app, msg);
+    safety.banner_key()?;
+    let expanded = app.safety_expanded.as_deref() == Some(msg.id.as_str());
+    let reasons = if expanded {
+        safety_reason_lines(&safety).len()
+    } else {
+        0
+    };
+    Some(76.0 + reasons as f32 * 16.0)
+}
+
+/// Reading-pane safety banner geometry, shared by draw and
+/// click. Sits directly below the thread strip, above the
+/// OpenPGP/auth banners. `None` for safe mail.
+fn safety_banner_rect(app: &App, l: &Layout) -> Option<Rect> {
+    let msg = app.selected_message()?;
+    let height = safety_banner_height(app, &msg)?;
+    let x = l.reading.x() + 28.0;
+    let content_w = l.reading.width() - 56.0;
+    let threads = app.store.threads_in_folder(&app.folder_id);
+    let in_thread = threads
+        .iter()
+        .any(|th| th.message_ids.contains(&msg.id) && th.count() > 1);
     let body_top = if in_thread {
         reading_body_top(app, l) + 56.0
     } else {
         reading_body_top(app, l) + 6.0
     };
-    Some(Rect::new(x, body_top - 4.0, content_w, 54.0))
+    Some(Rect::new(x, body_top - 4.0, content_w, height))
 }
 
 fn reading_body_top(app: &App, l: &Layout) -> f32 {
@@ -3233,8 +3373,16 @@ fn reading_body_top(app: &App, l: &Layout) -> f32 {
 /// account, then (add, edit, close) buttons.
 fn accounts_card(app: &App, w: f32, h: f32) -> Rect {
     let rows = app.store.accounts.len().max(1) as f32;
-    let ch = (150.0 + rows * 62.0 + 64.0).min(h - 64.0);
+    // Rows + quota strip (Leap-23) + footer.
+    let ch = (150.0 + rows * 62.0 + 44.0 + 64.0).min(h - 64.0);
     Rect::new((w - 560.0) / 2.0, (h - ch) / 2.0, 560.0, ch)
+}
+
+/// Quota strip rect inside the accounts card, below the
+/// account rows and above the footer buttons.
+fn accounts_quota_rect(app: &App, card: Rect) -> Rect {
+    let y = card.y() + 96.0 + app.store.accounts.len().max(1) as f32 * 62.0 + 4.0;
+    Rect::new(card.x() + 28.0, y, card.width() - 56.0, 36.0)
 }
 
 fn account_row_rects(app: &App, card: Rect) -> Vec<(String, Rect)> {
@@ -3257,7 +3405,7 @@ fn account_row_rects(app: &App, card: Rect) -> Vec<(String, Rect)> {
 }
 
 fn accounts_footer_rects(app: &App, card: Rect) -> [Rect; 3] {
-    let y = card.y() + 96.0 + app.store.accounts.len().max(1) as f32 * 62.0 + 8.0;
+    let y = accounts_quota_rect(app, card).bottom() + 8.0;
     let x = card.x() + 28.0;
     [
         Rect::new(x, y, 160.0, 38.0),
@@ -4772,6 +4920,91 @@ fn draw_reading(app: &App, text: &Text, p: &mut Painter, l: &Layout, _now: i64) 
         t.border,
     );
 
+    // Message-safety banner (Leap-23): attachment/link/
+    // sender heuristic triage. Only caution/dangerous mail
+    // banners; safe mail stays quiet. Click expands the
+    // reason lines. Nothing is opened or fetched.
+    let safety = safety_assessment(app, &msg);
+    if let (Some(key), Some(note)) = (safety.banner_key(), safety_banner_rect(app, l)) {
+        p.rounded_rect(note, 8.0, t.control);
+        let edge = if safety.worst == RiskLevel::Dangerous {
+            t.danger
+        } else {
+            BRAND
+        };
+        p.border(note, 8.0, 1.0, edge);
+        // Warning glyph: triangle + stem + dot (drawn, no emoji).
+        let gx = note.x() + 20.0;
+        let gy = note.y() + 24.0;
+        p.line(
+            Point::new(gx, gy - 11.0),
+            Point::new(gx - 10.0, gy + 8.0),
+            2.0,
+            edge,
+        );
+        p.line(
+            Point::new(gx, gy - 11.0),
+            Point::new(gx + 10.0, gy + 8.0),
+            2.0,
+            edge,
+        );
+        p.line(
+            Point::new(gx - 10.0, gy + 8.0),
+            Point::new(gx + 10.0, gy + 8.0),
+            2.0,
+            edge,
+        );
+        p.line(
+            Point::new(gx, gy - 4.0),
+            Point::new(gx, gy + 2.0),
+            2.2,
+            edge,
+        );
+        p.circle(Point::new(gx, gy + 5.5), 1.4, edge);
+        let title = app.t(key);
+        let mut ty = note.y() + 20.0;
+        for line in text.wrap(title, 12.5, content_w - 60.0).iter().take(2) {
+            text.draw_bold(p, line, note.x() + 42.0, ty, 12.5, t.text);
+            ty += 16.0;
+        }
+        text.draw(
+            p,
+            &text.fit(&safety.summary, 11.5, content_w - 60.0),
+            note.x() + 42.0,
+            ty + 2.0,
+            11.5,
+            t.text_muted,
+        );
+        ty += 18.0;
+        let expanded = app.safety_expanded.as_deref() == Some(msg.id.as_str());
+        if expanded {
+            for line in safety_reason_lines(&safety) {
+                text.draw(
+                    p,
+                    &text.fit(&line, 11.5, content_w - 60.0),
+                    note.x() + 42.0,
+                    ty,
+                    11.5,
+                    t.text_muted,
+                );
+                ty += 16.0;
+            }
+        }
+        text.draw(
+            p,
+            if expanded {
+                app.t("safety_details_hide")
+            } else {
+                app.t("safety_details_show")
+            },
+            note.x() + 42.0,
+            note.bottom() - 8.0,
+            11.5,
+            BRAND,
+        );
+        body_top = note.bottom() + 14.0;
+    }
+
     // OpenPGP banner (Leap-15): signature verdict / encrypted
     // state, with click-to-reveal for decrypted text. The
     // recovered text is shown only after the click and is
@@ -5346,28 +5579,50 @@ fn setup_card(w: f32, h: f32) -> Rect {
 }
 
 /// Field rects in SetupState::field order, plus the two TLS
-/// cycle buttons (IMAP, SMTP) and footer buttons
-/// (Cancel, Save, Save + Sync).
-fn setup_rects(card: Rect) -> ([Rect; 9], [Rect; 2], [Rect; 3], [Rect; 3]) {
+/// cycle buttons (IMAP, SMTP), footer buttons (Cancel, Save,
+/// Save + Sync), the OAuth/remember row, the protocol
+/// segmented control (IMAP/SMTP | JMAP, Leap-23) and the
+/// JMAP auth-mode cycle button. Field indices are
+/// mode-specific: IMAP 0..=8 (name, email, IMAP host/port/
+/// user, SMTP host/port/user, password); JMAP 0..=4 (name,
+/// email, session URL, username, token/app password).
+fn setup_rects(
+    card: Rect,
+    protocol: AccountProtocol,
+) -> ([Rect; 9], [Rect; 2], [Rect; 3], [Rect; 3], [Rect; 2], Rect) {
     let x = card.x() + 28.0;
     let w = card.width() - 56.0;
     let half = (w - 16.0) / 2.0;
     let host_w = w - 16.0 - 92.0 - 12.0 - 168.0;
     let row = |y: f32| card.y() + y;
-    let fields = [
-        Rect::new(x, row(92.0), half, 38.0),               // display name
-        Rect::new(x + half + 16.0, row(92.0), half, 38.0), // email
-        Rect::new(x, row(168.0), host_w, 38.0),            // IMAP host
-        Rect::new(x + host_w + 12.0, row(168.0), 92.0, 38.0), // IMAP port
-        Rect::new(x, row(232.0), w, 38.0),                 // IMAP username
-        Rect::new(x, row(308.0), host_w, 38.0),            // SMTP host
-        Rect::new(x + host_w + 12.0, row(308.0), 92.0, 38.0), // SMTP port
-        Rect::new(x, row(372.0), w, 38.0),                 // SMTP username
-        Rect::new(x, row(436.0), w, 38.0),                 // password
-    ];
+    let hidden = Rect::new(card.x(), card.y(), 0.0, 0.0);
+    let fields = match protocol {
+        AccountProtocol::ImapSmtp => [
+            Rect::new(x, row(104.0), half, 38.0), // display name
+            Rect::new(x + half + 16.0, row(104.0), half, 38.0), // email
+            Rect::new(x, row(176.0), host_w, 38.0), // IMAP host
+            Rect::new(x + host_w + 12.0, row(176.0), 92.0, 38.0), // IMAP port
+            Rect::new(x, row(238.0), w, 38.0),    // IMAP username
+            Rect::new(x, row(310.0), host_w, 38.0), // SMTP host
+            Rect::new(x + host_w + 12.0, row(310.0), 92.0, 38.0), // SMTP port
+            Rect::new(x, row(372.0), w, 38.0),    // SMTP username
+            Rect::new(x, row(434.0), w, 38.0),    // password
+        ],
+        AccountProtocol::Jmap => [
+            Rect::new(x, row(104.0), half, 38.0), // display name
+            Rect::new(x + half + 16.0, row(104.0), half, 38.0), // email
+            Rect::new(x, row(176.0), w, 38.0),    // session URL
+            Rect::new(x, row(238.0), w, 38.0),    // username
+            Rect::new(x, row(434.0), w, 38.0),    // token / app password
+            hidden,
+            hidden,
+            hidden,
+            hidden,
+        ],
+    };
     let tls = [
-        Rect::new(x + host_w + 12.0 + 92.0 + 12.0, row(168.0), 168.0, 38.0),
-        Rect::new(x + host_w + 12.0 + 92.0 + 12.0, row(308.0), 168.0, 38.0),
+        Rect::new(x + host_w + 12.0 + 92.0 + 12.0, row(176.0), 168.0, 38.0),
+        Rect::new(x + host_w + 12.0 + 92.0 + 12.0, row(310.0), 168.0, 38.0),
     ];
     let sync = Rect::new(
         card.right() - 28.0 - 150.0,
@@ -5380,7 +5635,9 @@ fn setup_rects(card: Rect) -> ([Rect; 9], [Rect; 2], [Rect; 3], [Rect; 3]) {
     // OAuth sign-in row (Leap-21): mail-only and combined
     // mail + calendar grants side by side, then the
     // remember-in-keychain toggle. Between the password
-    // field and the notes.
+    // field and the notes. In JMAP mode the OAuth buttons
+    // are replaced by an honest note (the OAuth providers
+    // here do not offer JMAP); remember stays.
     let oauth_w = (w - 24.0) * 0.36;
     let oauth_btn = Rect::new(x, row(486.0), oauth_w, 38.0);
     let combined_btn = Rect::new(x + oauth_w + 12.0, row(486.0), oauth_w, 38.0);
@@ -5390,12 +5647,36 @@ fn setup_rects(card: Rect) -> ([Rect; 9], [Rect; 2], [Rect; 3], [Rect; 3]) {
         w - 2.0 * oauth_w - 24.0,
         38.0,
     );
+    // Protocol segmented control, top-right under the vault
+    // label.
+    let proto_w = 118.0;
+    let protocol_btns = [
+        Rect::new(
+            card.right() - 28.0 - 2.0 * proto_w - 8.0,
+            row(52.0),
+            proto_w,
+            30.0,
+        ),
+        Rect::new(card.right() - 28.0 - proto_w, row(52.0), proto_w, 30.0),
+    ];
+    // JMAP auth-mode cycle button (row between username and
+    // the endpoint note).
+    let jmap_auth_btn = Rect::new(x, row(310.0), 280.0, 38.0);
     (
         fields,
         tls,
         [cancel, save, sync],
         [oauth_btn, combined_btn, remember_btn],
+        protocol_btns,
+        jmap_auth_btn,
     )
+}
+
+fn setup_field_count(protocol: AccountProtocol) -> usize {
+    match protocol {
+        AccountProtocol::ImapSmtp => 9,
+        AccountProtocol::Jmap => 5,
+    }
 }
 
 fn tls_label(tls: TlsMode) -> &'static str {
@@ -5415,30 +5696,48 @@ fn cycle_tls(tls: TlsMode) -> TlsMode {
 }
 
 fn setup_field_value<'a>(form: &'a AccountSetupForm, field: usize) -> &'a str {
-    match field {
-        0 => &form.display_name,
-        1 => &form.email,
-        2 => &form.imap_host,
-        3 => &form.imap_port,
-        4 => &form.imap_username,
-        5 => &form.smtp_host,
-        6 => &form.smtp_port,
-        7 => &form.smtp_username,
-        _ => &form.password,
+    match form.protocol {
+        AccountProtocol::Jmap => match field {
+            0 => &form.display_name,
+            1 => &form.email,
+            2 => &form.jmap_session_url,
+            3 => &form.jmap_username,
+            _ => &form.password,
+        },
+        AccountProtocol::ImapSmtp => match field {
+            0 => &form.display_name,
+            1 => &form.email,
+            2 => &form.imap_host,
+            3 => &form.imap_port,
+            4 => &form.imap_username,
+            5 => &form.smtp_host,
+            6 => &form.smtp_port,
+            7 => &form.smtp_username,
+            _ => &form.password,
+        },
     }
 }
 
 fn setup_field_mut<'a>(form: &'a mut AccountSetupForm, field: usize) -> &'a mut String {
-    match field {
-        0 => &mut form.display_name,
-        1 => &mut form.email,
-        2 => &mut form.imap_host,
-        3 => &mut form.imap_port,
-        4 => &mut form.imap_username,
-        5 => &mut form.smtp_host,
-        6 => &mut form.smtp_port,
-        7 => &mut form.smtp_username,
-        _ => &mut form.password,
+    match form.protocol {
+        AccountProtocol::Jmap => match field {
+            0 => &mut form.display_name,
+            1 => &mut form.email,
+            2 => &mut form.jmap_session_url,
+            3 => &mut form.jmap_username,
+            _ => &mut form.password,
+        },
+        AccountProtocol::ImapSmtp => match field {
+            0 => &mut form.display_name,
+            1 => &mut form.email,
+            2 => &mut form.imap_host,
+            3 => &mut form.imap_port,
+            4 => &mut form.imap_username,
+            5 => &mut form.smtp_host,
+            6 => &mut form.smtp_port,
+            7 => &mut form.smtp_username,
+            _ => &mut form.password,
+        },
     }
 }
 
@@ -6642,6 +6941,8 @@ fn draw_accounts_panel(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) 
         );
         let badge = if current {
             app.t("current").to_string()
+        } else if let Some(jmap) = &acc.jmap {
+            format!("JMAP - {}", jmap.auth_mode.label())
         } else if account_is_configured(Some(acc)) {
             acc.auth_method.label()
         } else {
@@ -6655,6 +6956,85 @@ fn draw_accounts_panel(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) 
             12.0,
             t.text_muted,
         );
+    }
+    // Mailbox quota strip (Leap-23): server-reported IMAP
+    // quota for the current account, with pressure bar and
+    // staleness; unknown is stated, never shown as ok. JMAP
+    // quota is not fetched yet and says so.
+    {
+        let strip = accounts_quota_rect(app, card);
+        p.rounded_rect(strip, 10.0, t.dialog_card());
+        p.border(strip, 10.0, 1.0, t.border);
+        let snapshots = app.store.quota.for_account(&app.account_id);
+        let (line, fraction, edge) = if let Some(snap) = snapshots.first() {
+            let stale = if snap.is_stale(now_unix()) {
+                format!(" - {}", app.t("quota_stale"))
+            } else {
+                String::new()
+            };
+            let fraction = snap
+                .quota
+                .resources
+                .iter()
+                .filter_map(|r| r.percent_tenths())
+                .max()
+                .map(|tenths| (tenths as f32 / 1000.0).clamp(0.0, 1.0));
+            let edge = match snap.quota.pressure() {
+                QuotaPressure::Critical | QuotaPressure::Over => t.danger,
+                QuotaPressure::Warning => BRAND,
+                QuotaPressure::Ok => t.border,
+            };
+            (
+                format!(
+                    "{}: {}{}",
+                    app.t("mailbox_quota"),
+                    snap.summary(now_unix()),
+                    stale
+                ),
+                fraction,
+                edge,
+            )
+        } else if app.account().is_some_and(|a| a.jmap.is_some()) {
+            (
+                format!(
+                    "{}: {} (JMAP)",
+                    app.t("mailbox_quota"),
+                    app.t("quota_unknown")
+                ),
+                None,
+                t.border,
+            )
+        } else {
+            (
+                format!("{}: {}", app.t("mailbox_quota"), app.t("quota_unknown")),
+                None,
+                t.border,
+            )
+        };
+        text.draw(
+            p,
+            &text.fit(&line, 12.5, strip.width() - 24.0),
+            strip.x() + 12.0,
+            strip.y() + 16.0,
+            12.5,
+            t.text_muted,
+        );
+        let bar = Rect::new(
+            strip.x() + 12.0,
+            strip.bottom() - 10.0,
+            strip.width() - 24.0,
+            4.0,
+        );
+        p.rounded_rect(bar, 2.0, t.control);
+        if let Some(fraction) = fraction {
+            if fraction > 0.0 {
+                p.rounded_rect(
+                    Rect::new(bar.x(), bar.y(), bar.width() * fraction, bar.height()),
+                    2.0,
+                    edge,
+                );
+            }
+        }
     }
     let [add, edit, close] = accounts_footer_rects(app, card);
     button(
@@ -6690,6 +7070,7 @@ fn draw_setup(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let t = &app.theme;
     let Some(state) = &app.setup else { return };
     let form = &state.form;
+    let jmap = form.protocol == AccountProtocol::Jmap;
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
     let card = setup_card(w, h);
     p.shadow(
@@ -6720,34 +7101,85 @@ fn draw_setup(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         t.text_muted,
     );
 
-    let (fields, tls_btns, buttons, auth_btns) = setup_rects(card);
-    let labels = [
-        "Display name",
-        "Email address",
-        "IMAP server",
-        "Port",
-        "IMAP username (blank = email)",
-        "SMTP server",
-        "Port",
-        "SMTP username (blank = email)",
-        "Password / app password (never written to the mailbox file)",
-    ];
-    let placeholders = [
-        "Your name",
-        "you@example.com",
-        "imap.example.com",
-        "993",
-        "you@example.com",
-        "smtp.example.com",
-        "587",
-        "you@example.com",
-        if app.vault.has_credential() {
-            "Leave blank to keep the current credential"
-        } else {
-            "Held in memory; OS keychain only if remembered below"
-        },
-    ];
-    for i in 0..9 {
+    let (fields, tls_btns, buttons, auth_btns, protocol_btns, jmap_auth_btn) =
+        setup_rects(card, form.protocol);
+    // Protocol segmented control (Leap-23): the active type
+    // is filled; switching clears the other type's config on
+    // save, which the limits note states.
+    for (i, r) in protocol_btns.iter().enumerate() {
+        let active = (i == 1) == jmap;
+        p.rounded_rect(*r, 9.0, if active { BRAND } else { t.control });
+        p.border(*r, 9.0, 1.0, if active { BRAND } else { t.border });
+        text.draw_center(
+            p,
+            if i == 0 { "IMAP / SMTP" } else { "JMAP" },
+            r.center().x,
+            r.center().y + 4.5,
+            12.5,
+            if active { Color::WHITE } else { t.text },
+        );
+    }
+
+    let password_label = if jmap {
+        match form.jmap_auth {
+            JmapAuthMode::Bearer => app.t("jmap_token"),
+            JmapAuthMode::Basic => app.t("jmap_app_password"),
+        }
+    } else {
+        "Password / app password (never written to the mailbox file)"
+    };
+    let labels: Vec<&str> = if jmap {
+        vec![
+            "Display name",
+            "Email address",
+            app.t("jmap_session_url"),
+            app.t("jmap_username"),
+            password_label,
+        ]
+    } else {
+        vec![
+            "Display name",
+            "Email address",
+            "IMAP server",
+            "Port",
+            "IMAP username (blank = email)",
+            "SMTP server",
+            "Port",
+            "SMTP username (blank = email)",
+            password_label,
+        ]
+    };
+    let placeholders: Vec<&str> = if jmap {
+        vec![
+            "Your name",
+            "you@example.com",
+            "https://example.com/.well-known/jmap",
+            "you@example.com",
+            if app.vault.has_credential() {
+                "Leave blank to keep the current credential"
+            } else {
+                "Held in memory; OS keychain only if remembered below"
+            },
+        ]
+    } else {
+        vec![
+            "Your name",
+            "you@example.com",
+            "imap.example.com",
+            "993",
+            "you@example.com",
+            "smtp.example.com",
+            "587",
+            "you@example.com",
+            if app.vault.has_credential() {
+                "Leave blank to keep the current credential"
+            } else {
+                "Held in memory; OS keychain only if remembered below"
+            },
+        ]
+    };
+    let password_field = setup_field_count(form.protocol) - 1;
+    for i in 0..setup_field_count(form.protocol) {
         let r = fields[i];
         text.draw(p, labels[i], r.x() + 2.0, r.y() - 8.0, 12.0, t.text_muted);
         let focused = state.field == i;
@@ -6769,9 +7201,9 @@ fn draw_setup(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 t.text_faint,
             );
         } else {
-            // Password renders masked; the value never reaches
-            // the screen, a log, or the store.
-            let shown = if i == 8 {
+            // Password/token renders masked; the value never
+            // reaches the screen, a log, or the store.
+            let shown = if i == password_field {
                 "*".repeat(value.chars().count().min(32))
             } else {
                 text.fit(value, 14.0, r.width() - 28.0)
@@ -6788,56 +7220,126 @@ fn draw_setup(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             }
         }
     }
-    for (i, r) in tls_btns.iter().enumerate() {
-        let tls = if i == 0 { form.imap_tls } else { form.smtp_tls };
+    if jmap {
+        // Auth-mode cycle + endpoint honesty note.
+        text.draw(
+            p,
+            app.t("jmap_auth"),
+            jmap_auth_btn.x() + 2.0,
+            jmap_auth_btn.y() - 8.0,
+            12.0,
+            t.text_muted,
+        );
         button(
             text,
             p,
-            *r,
-            tls_label(tls),
+            jmap_auth_btn,
+            match form.jmap_auth {
+                JmapAuthMode::Bearer => app.t("jmap_bearer"),
+                JmapAuthMode::Basic => app.t("jmap_basic"),
+            },
+            suite::Btn::Normal,
+            app.hover,
+            app.theme.kind,
+        );
+        let endpoint = if form.jmap_api_url.is_empty() {
+            app.t("jmap_endpoint_note").to_string()
+        } else {
+            format!("API endpoint: {}", form.jmap_api_url)
+        };
+        text.draw(
+            p,
+            &text.fit(&endpoint, 12.5, card.width() - 56.0 - 296.0),
+            jmap_auth_btn.right() + 16.0,
+            jmap_auth_btn.center().y + 4.5,
+            12.5,
+            t.text_muted,
+        );
+        let resolved = form.resolved_jmap_session_url();
+        if !resolved.is_empty() && form.jmap_session_url.trim().is_empty() {
+            text.draw(
+                p,
+                &text.fit(
+                    &format!("Session URL will be {resolved}"),
+                    12.5,
+                    card.width() - 56.0,
+                ),
+                card.x() + 28.0,
+                card.y() + 380.0,
+                12.5,
+                t.text_muted,
+            );
+        }
+    } else {
+        for (i, r) in tls_btns.iter().enumerate() {
+            let tls = if i == 0 { form.imap_tls } else { form.smtp_tls };
+            button(
+                text,
+                p,
+                *r,
+                tls_label(tls),
+                suite::Btn::Normal,
+                app.hover,
+                app.theme.kind,
+            );
+        }
+    }
+
+    if jmap {
+        // No OAuth buttons: the providers wired for OAuth
+        // sign-in do not offer JMAP, and pretending otherwise
+        // would be a fake surface. Remember stays.
+        text.draw(
+            p,
+            &text.fit(
+                "JMAP sign-in is a Bearer token or Basic app password over HTTPS.",
+                12.5,
+                auth_btns[1].right() - auth_btns[0].x(),
+            ),
+            auth_btns[0].x() + 2.0,
+            auth_btns[0].center().y + 4.5,
+            12.5,
+            t.text_muted,
+        );
+    } else {
+        // OAuth sign-in: mail-only and combined mail +
+        // calendar buttons (Leap-21). Only completable with a
+        // configured client id; labels say so when it is not,
+        // and the combined label is honest per provider
+        // (Graph for Microsoft, unsupported for Yahoo).
+        let provider = oauth::provider_for_email(&form.email);
+        let plan_label = |scope_set: oauth::ScopeSet, generic: &str| -> String {
+            if app.oauth_rx.is_some() {
+                return "Waiting for browser sign-in...".to_string();
+            }
+            match provider {
+                Some(p) => match oauth::sign_in_plan(&p, scope_set) {
+                    Ok(plan) if oauth::sign_in_available(&p) => plan.button_label,
+                    Ok(plan) => format!("{} (client id needed)", plan.button_label),
+                    Err(_) => "Calendar grant: unsupported".to_string(),
+                },
+                None => generic.to_string(),
+            }
+        };
+        button(
+            text,
+            p,
+            auth_btns[0],
+            &plan_label(oauth::ScopeSet::Mail, "OAuth sign-in: mail only"),
+            suite::Btn::Normal,
+            app.hover,
+            app.theme.kind,
+        );
+        button(
+            text,
+            p,
+            auth_btns[1],
+            &plan_label(oauth::ScopeSet::MailAndCalendar, "OAuth: mail + calendar"),
             suite::Btn::Normal,
             app.hover,
             app.theme.kind,
         );
     }
-
-    // OAuth sign-in: mail-only and combined mail + calendar
-    // buttons (Leap-21). Only completable with a configured
-    // client id; labels say so when it is not, and the
-    // combined label is honest per provider (Graph for
-    // Microsoft, unsupported for Yahoo).
-    let provider = oauth::provider_for_email(&form.email);
-    let plan_label = |scope_set: oauth::ScopeSet, generic: &str| -> String {
-        if app.oauth_rx.is_some() {
-            return "Waiting for browser sign-in...".to_string();
-        }
-        match provider {
-            Some(p) => match oauth::sign_in_plan(&p, scope_set) {
-                Ok(plan) if oauth::sign_in_available(&p) => plan.button_label,
-                Ok(plan) => format!("{} (client id needed)", plan.button_label),
-                Err(_) => "Calendar grant: unsupported".to_string(),
-            },
-            None => generic.to_string(),
-        }
-    };
-    button(
-        text,
-        p,
-        auth_btns[0],
-        &plan_label(oauth::ScopeSet::Mail, "OAuth sign-in: mail only"),
-        suite::Btn::Normal,
-        app.hover,
-        app.theme.kind,
-    );
-    button(
-        text,
-        p,
-        auth_btns[1],
-        &plan_label(oauth::ScopeSet::MailAndCalendar, "OAuth: mail + calendar"),
-        suite::Btn::Normal,
-        app.hover,
-        app.theme.kind,
-    );
     button(
         text,
         p,
@@ -6877,9 +7379,11 @@ fn draw_setup(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         );
         note_y += 19.0;
     }
-    let limits = "Password or OAuth auth over TLS. Mail + calendar grants one shared sign-in \
-                  Calendar mints from the OS keychain (Google CalDAV, Microsoft Graph; Yahoo unsupported). \
-                  Credentials are never written to the mailbox file.";
+    let limits = if jmap {
+        "Saving as JMAP clears any IMAP/SMTP servers on this account. Sync reads Mailbox/Email and sends via EmailSubmission when the server offers it; otherwise mail stays queued. Credentials are never written to the mailbox file."
+    } else {
+        "Password or OAuth auth over TLS. Mail + calendar grants one shared sign-in; Calendar mints from the OS keychain (Google CalDAV, Microsoft Graph; Yahoo unsupported). Credentials are never written to the mailbox file."
+    };
     for line in text.wrap(limits, 12.0, card.width() - 56.0).iter().take(2) {
         text.draw(p, line, card.x() + 28.0, note_y, 12.0, t.text_faint);
         note_y += 17.0;
@@ -6927,21 +7431,34 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
     let btn = |hits: &mut Hits, r: Rect, id: String, label: String| {
         hits.push_semantic(r, id, HitMeta::button(label));
     };
-    if app.setup.is_some() {
+    if let Some(state) = &app.setup {
         let card = setup_card(w, h);
-        let (fields, tls_btns, buttons, auth_btns) = setup_rects(card);
-        let labels = [
-            "Display name",
-            "Email address",
-            "IMAP server",
-            "IMAP port",
-            "IMAP username",
-            "SMTP server",
-            "SMTP port",
-            "SMTP username",
-            "Password",
-        ];
-        for (i, r) in fields.iter().enumerate() {
+        let protocol = state.form.protocol;
+        let jmap = protocol == AccountProtocol::Jmap;
+        let (fields, tls_btns, buttons, auth_btns, protocol_btns, jmap_auth_btn) =
+            setup_rects(card, protocol);
+        let labels: Vec<&str> = if jmap {
+            vec![
+                "Display name",
+                "Email address",
+                "JMAP session URL",
+                "JMAP username",
+                "JMAP token or app password",
+            ]
+        } else {
+            vec![
+                "Display name",
+                "Email address",
+                "IMAP server",
+                "IMAP port",
+                "IMAP username",
+                "SMTP server",
+                "SMTP port",
+                "SMTP username",
+                "Password",
+            ]
+        };
+        for (i, r) in fields.iter().take(setup_field_count(protocol)).enumerate() {
             hits.push_semantic(
                 *r,
                 format!("setup-field-{i}"),
@@ -6950,28 +7467,49 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
         }
         btn(
             &mut hits,
-            tls_btns[0],
-            "setup-imap-tls".into(),
-            "IMAP TLS mode".into(),
+            protocol_btns[0],
+            "setup-protocol-imap".into(),
+            "Account type IMAP SMTP".into(),
         );
         btn(
             &mut hits,
-            tls_btns[1],
-            "setup-smtp-tls".into(),
-            "SMTP TLS mode".into(),
+            protocol_btns[1],
+            "setup-protocol-jmap".into(),
+            "Account type JMAP".into(),
         );
-        btn(
-            &mut hits,
-            auth_btns[0],
-            "setup-oauth".into(),
-            "Sign in with OAuth, mail only".into(),
-        );
-        btn(
-            &mut hits,
-            auth_btns[1],
-            "setup-oauth-combined".into(),
-            "Sign in with OAuth, mail and calendar".into(),
-        );
+        if jmap {
+            btn(
+                &mut hits,
+                jmap_auth_btn,
+                "setup-jmap-auth".into(),
+                "JMAP authentication mode".into(),
+            );
+        } else {
+            btn(
+                &mut hits,
+                tls_btns[0],
+                "setup-imap-tls".into(),
+                "IMAP TLS mode".into(),
+            );
+            btn(
+                &mut hits,
+                tls_btns[1],
+                "setup-smtp-tls".into(),
+                "SMTP TLS mode".into(),
+            );
+            btn(
+                &mut hits,
+                auth_btns[0],
+                "setup-oauth".into(),
+                "Sign in with OAuth, mail only".into(),
+            );
+            btn(
+                &mut hits,
+                auth_btns[1],
+                "setup-oauth-combined".into(),
+                "Sign in with OAuth, mail and calendar".into(),
+            );
+        }
         btn(
             &mut hits,
             auth_btns[2],
@@ -7483,6 +8021,24 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
             }
         }
     }
+    if let Some(rect) = safety_banner_rect(app, &l) {
+        if let Some(msg) = app.selected_message() {
+            btn(
+                &mut hits,
+                rect,
+                "safety-banner".into(),
+                format!(
+                    "{} {}",
+                    app.t(if app.safety_expanded.as_deref() == Some(msg.id.as_str()) {
+                        "safety_details_hide"
+                    } else {
+                        "safety_details_show"
+                    }),
+                    safety_assessment(app, &msg).summary
+                ),
+            );
+        }
+    }
     if !app.pending_sends.is_empty() && app.compose.is_none() {
         let (_card, undo, send) = undo_banner_rects(w, h);
         btn(&mut hits, undo, "undo-send".into(), app.t("undo").into());
@@ -7525,8 +8081,27 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
 
     if app.setup.is_some() {
         let card = setup_card(w, h);
-        let (fields, tls_btns, buttons, auth_btns) = setup_rects(card);
-        for (i, r) in fields.iter().enumerate() {
+        let protocol = app.setup.as_ref().unwrap().form.protocol;
+        let jmap = protocol == AccountProtocol::Jmap;
+        let (fields, tls_btns, buttons, auth_btns, protocol_btns, jmap_auth_btn) =
+            setup_rects(card, protocol);
+        for (i, r) in protocol_btns.iter().enumerate() {
+            if r.contains(pt) {
+                if let Some(state) = &mut app.setup {
+                    state.form.protocol = if i == 1 {
+                        AccountProtocol::Jmap
+                    } else {
+                        AccountProtocol::ImapSmtp
+                    };
+                    // Keep focus on a field that exists in
+                    // the new mode.
+                    state.field = state.field.min(setup_field_count(state.form.protocol) - 1);
+                    state.form.errors.clear();
+                }
+                return;
+            }
+        }
+        for (i, r) in fields.iter().take(setup_field_count(protocol)).enumerate() {
             if r.contains(pt) {
                 if let Some(state) = &mut app.setup {
                     state.field = i;
@@ -7534,7 +8109,19 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                 return;
             }
         }
+        if jmap && jmap_auth_btn.contains(pt) {
+            if let Some(state) = &mut app.setup {
+                state.form.jmap_auth = match state.form.jmap_auth {
+                    JmapAuthMode::Bearer => JmapAuthMode::Basic,
+                    JmapAuthMode::Basic => JmapAuthMode::Bearer,
+                };
+            }
+            return;
+        }
         for (i, r) in tls_btns.iter().enumerate() {
+            if jmap {
+                break;
+            }
             if r.contains(pt) {
                 if let Some(state) = &mut app.setup {
                     if i == 0 {
@@ -7565,11 +8152,11 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                 return;
             }
         }
-        if auth_btns[0].contains(pt) {
+        if !jmap && auth_btns[0].contains(pt) {
             app.start_oauth_sign_in(oauth::ScopeSet::Mail);
             return;
         }
-        if auth_btns[1].contains(pt) {
+        if !jmap && auth_btns[1].contains(pt) {
             app.start_oauth_sign_in(oauth::ScopeSet::MailAndCalendar);
             return;
         }
@@ -7614,7 +8201,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         app.status = if app.refetch_rx.is_some() {
             "Fetching attachment from the server...".into()
         } else {
-            "Syncing (IMAP + Outbox)...".into()
+            "Syncing...".into()
         };
         return;
     }
@@ -8014,6 +8601,21 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             app.attach_from_path();
         }
         return;
+    }
+
+    // Safety banner click toggles the reason details.
+    if let Some(rect) = safety_banner_rect(app, &l) {
+        if rect.contains(pt) {
+            if let Some(msg) = app.selected_message().cloned() {
+                app.safety_expanded = if app.safety_expanded.as_deref() == Some(msg.id.as_str()) {
+                    None
+                } else {
+                    Some(msg.id.clone())
+                };
+                app.status = safety_assessment(app, &msg).summary.clone();
+            }
+            return;
+        }
     }
 
     // OpenPGP banner click toggles decrypted-text reveal.
@@ -8479,8 +9081,30 @@ fn main() {
             if let Some(acc) = app.store.accounts.iter_mut().find(|a| a.id == second) {
                 acc.sync_state = SyncState::DemoLocal;
             }
+            // Demo quota snapshot so the strip renders
+            // populated in screenshots (render mode only).
+            app.store.quota.upsert(QuotaSnapshot {
+                account_id: app.account_id.clone(),
+                mailbox: "INBOX".into(),
+                quota: MailboxQuota {
+                    root: "INBOX".into(),
+                    resources: vec![QuotaResource {
+                        name: "STORAGE".into(),
+                        usage: 850,
+                        limit: 1000,
+                    }],
+                },
+                fetched_at_unix: now_unix() - 60,
+            });
             app.accounts_open = true;
             app.status = "Account switcher - screenshot demo, nothing is contacted.".into();
+        }
+        if args.view == ViewChoice::Jmap {
+            app.open_demo_jmap_setup();
+            app.status = "Screenshot demo: JMAP account, no server contacted".into();
+        }
+        if args.view == ViewChoice::Safety {
+            app.seed_demo_safety();
         }
         if args.view == ViewChoice::Invite {
             // Select the demo calendar invite so the RSVP card
@@ -8711,6 +9335,15 @@ fn main() {
     if args.view == ViewChoice::Account {
         app.open_setup();
     }
+    if args.view == ViewChoice::Jmap {
+        app.open_setup();
+        if let Some(state) = &mut app.setup {
+            state.form.protocol = AccountProtocol::Jmap;
+            state.field = state
+                .field
+                .min(setup_field_count(AccountProtocol::Jmap) - 1);
+        }
+    }
     if args.view == ViewChoice::Smart {
         app.smart_open = true;
     }
@@ -8825,7 +9458,7 @@ fn main() {
                     if app.keys_open && app.key_manager.form.mode != KeyFormMode::List {
                         app.key_manager.form.next_field();
                     } else if let Some(state) = &mut app.setup {
-                        state.field = (state.field + 1) % 9;
+                        state.field = (state.field + 1) % setup_field_count(state.form.protocol);
                     } else if let Some(state) = &mut app.compose {
                         state.field = (state.field + 1) % 6;
                     } else {

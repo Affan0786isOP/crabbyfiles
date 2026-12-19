@@ -150,8 +150,13 @@ tokens live in the OS keychain; access tokens stay in memory.
   `export_message_eml` / `export_folder_mbox` (body grant,
   audited), `import_mail` (control + confirmation),
   `unsubscribe_actions`, `calendar_invite`,
-  `create_rsvp_draft` (draft only). Still no credentials,
-  transport, permanent delete, or sync verbs in the facade.
+  `create_rsvp_draft` (draft only). All 45 Mail facade
+  verbs are bus-wired as of Leap-23, including
+  `pgp_key_summaries`, `pgp_assess_message` (body grant),
+  `pgp_import_key` (always confirms, sensitive, undo
+  removes newly added keys) and `mailbox_quota`. Still no
+  credentials, transport, permanent delete, or sync verbs
+  in the facade.
 - **Message safety** (`src/safety.rs`): attachment risk
   (executable/script/shortcut, double-extension and RTLO
   disguises, extension vs Content-Type mismatch, macro/archive/
@@ -165,8 +170,12 @@ tokens live in the OS keychain; access tokens stay in memory.
   planner: never/ask/own-domain/always, list and auto-submitted
   mail always refused, draft builder only - nothing is sent.
   Agent facade: `assess_message_safety` (read, audited; body
-  links only with the body grant). GUI banner wiring in the
-  reading pane is owed.
+  links only with the body grant). Reading-pane banner
+  landed Leap-23: caution/dangerous mail banners above the
+  OpenPGP/auth banners with expandable reason lines
+  (sender/attachment/link), click + a11y toggle, localized
+  title/details strings (en/es/fr/de); safe mail stays
+  quiet. Heuristic only - still not antivirus.
 - **IMAP quota** (`src/quota.rs`, Leap-15): RFC 2087 with
   RFC 9208 `QUOTA=RES-*` capabilities. Bounded no-panic
   `QUOTAROOT`/`QUOTA` parsing (unknown resources preserved,
@@ -180,8 +189,11 @@ tokens live in the OS keychain; access tokens stay in memory.
   and persists snapshots (stale after 24h); a quota failure
   is reported and never fails sync. Agent facade:
   `mailbox_quota` (read, audited; empty means unknown, never
-  assumed ok; no live fetch). No real-server proof or GUI
-  quota surface yet.
+  assumed ok; no live fetch). GUI quota surface landed
+  Leap-23: accounts-panel strip with summary, pressure bar
+  and staleness, unknown stated honestly (including JMAP
+  accounts, whose quota is not fetched). No real-server
+  proof yet.
 - **CardDAV sync planning** (`src/carddav.rs`): RFC 6352
   discovery builders + bounded multistatus parser (DOCTYPE
   refused), RFC 6578 sync-collection / multiget / query
@@ -197,4 +209,4 @@ DSN/MDN: `crates/crabby-mail/src/dsn.rs` parses RFC 3464 delivery-status and RFC
 
 ARC: `crates/crabby-mail/src/arc.rs` parses RFC 8617 ARC header sets (AAR/AMS/ARC-Seal) and validates chain structure (instance sequencing, complete sets, cv= progression, From signed); trust and sealing planners are advisory only. No cryptographic signature verification, DNS, GUI banner, or real-server proof yet; a structurally valid chain is never treated as authenticated.
 
-JMAP: `crates/crabby-mail/src/jmap.rs` is a bounded RFC 8620/8621 client planning layer (session/capability negotiation with https-only credential-free endpoints, method-call request/response with result references, /get /changes /query /set planners, Email/Mailbox/Thread/Identity parsing with keyword<->flag mapping preserving unknown keywords, EmailSubmission and VacationResponse plans, blob/event-source URL templates, StateChange + sync-round planning, push-subscription and SearchSnippet plans). Planner/parser only: no transport, credentials, GUI account type, or real JMAP server proof yet.
+JMAP: `crates/crabby-mail/src/jmap.rs` is a bounded RFC 8620/8621 client planning layer (session/capability negotiation with https-only credential-free endpoints, method-call request/response with result references, /get /changes /query /set planners, Email/Mailbox/Thread/Identity parsing with keyword<->flag mapping preserving unknown keywords, EmailSubmission and VacationResponse plans, blob/event-source URL templates, StateChange + sync-round planning, push-subscription and SearchSnippet plans). Transport + GUI account type landed Leap-23 (`src/jmap_sync.rs`): HTTPS-only session discovery (redirects stay HTTPS, downgrade refused by name), Bearer token or Basic app-password auth (OAuth tokens always Bearer; the credential never appears in errors/logs and is never written to the mailbox file), requests pinned to the session's api/upload/download endpoints, Mailbox/get mapping onto local folders (role + custom, remote ids persisted), initial Email/query+get sync (newest 200 per mailbox - older mail is not imported), incremental Email/changes with destroyed-message removal and full resync on cannotCalculateChanges, attachment metadata with on-demand blob download, and send via blob upload + Email/import + EmailSubmission/set filed into Sent when the server offers the submission capability - otherwise refused by name and mail stays queued, never fake-sent. Account dialog has an IMAP/SMTP | JMAP segmented control (session URL derived from the email domain when blank, auth-mode cycle, endpoint note); switching type clears the other config on save. Local flag/move/delete edits are not pushed to the JMAP server yet (sync is server-to-local plus submission), mailbox deletions are not pruned, and there is no push/EventSource, vacation GUI, or JMAP quota fetch. Scripted-transport tests only; real JMAP server proof is owed (TESTING_BACKLOG Mail section).

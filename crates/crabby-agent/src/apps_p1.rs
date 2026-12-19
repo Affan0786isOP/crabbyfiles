@@ -331,6 +331,17 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // Safety report carries link URLs/hosts, sender
                 // signals and attachment names/reasons.
                 | "assess_message_safety"
+                // Leap-15 PGP/quota (wired Leap-23): key
+                // summaries name user ids (names/addresses),
+                // assess is an audited body read returning
+                // recovered text, import's argument may be
+                // secret key material (audit detail must be
+                // redacted), and quota roots can name the
+                // account identity.
+                | "pgp_key_summaries"
+                | "pgp_assess_message"
+                | "pgp_import_key"
+                | "mailbox_quota"
         ) | (
             "calendar",
             "get_event"
@@ -3259,6 +3270,25 @@ impl SemanticApp for MailApp {
                 // (sensitive at the bus: domains/identities).
                 verb("sender_authentication", false, &[("id", "string", true)]),
                 verb("calendar_invite", false, &[("id", "string", true)]),
+                // Leap-15 PGP + quota facade verbs, wired
+                // Leap-23 (they landed without adapter rows).
+                // Summaries/assess/quota are sensitive reads
+                // (see is_sensitive); assess is additionally
+                // facade-gated on the body grant. Import is a
+                // trust decision: destructive-class
+                // (confirmation always, facade enforces it
+                // too) and sensitive so a secret key block
+                // argument never reaches audit detail.
+                verb("pgp_key_summaries", false, &[]),
+                verb("pgp_assess_message", false, &[("id", "string", true)]),
+                destructive(
+                    "pgp_import_key",
+                    &[
+                        ("key_block", "string", false),
+                        ("key_block_hex", "string", false),
+                    ],
+                ),
+                verb("mailbox_quota", false, &[("account_id", "string", true)]),
                 verb(
                     "create_rsvp_draft",
                     true,
@@ -4852,6 +4882,242 @@ impl SemanticApp for MailApp {
                     ),
                 ]))
             }
+            // Leap-15 PGP verbs (wired Leap-23). Summaries are
+            // metadata only; assess is a facade body-gated,
+            // audited read whose recovered text rides only
+            // under that grant; import always confirms in the
+            // facade as well as at the bus, and its undo
+            // removes exactly the keys this import added
+            // (merged updates cannot be unmerged and are
+            // reported as such, never faked).
+            "pgp_key_summaries" => {
+                let summaries = self.api.pgp_key_summaries(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("keys", strs_json(&summaries)),
+                    ("count", Json::Num(summaries.len() as f64)),
+                    (
+                        "note",
+                        Json::s(
+                            "keyring summaries only (key id, user id, trust, status); no secret material",
+                        ),
+                    ),
+                ]))
+            }
+            "pgp_assess_message" => {
+                let result = self
+                    .api
+                    .pgp_assess_message(arg_str(args, "id")?, now)
+                    .map_err(classify)?;
+                let kind = match result.kind {
+                    crabby_mail::MessageSecurityKind::None => "none",
+                    crabby_mail::MessageSecurityKind::InlineSigned => "inline_signed",
+                    crabby_mail::MessageSecurityKind::Clearsigned => "clearsigned",
+                    crabby_mail::MessageSecurityKind::Encrypted => "encrypted",
+                    crabby_mail::MessageSecurityKind::SignedAttachment => "signed_attachment",
+                    crabby_mail::MessageSecurityKind::PublicKeyAttached => "public_key_attached",
+                };
+                ok_read(Json::obj(vec![
+                    ("kind", Json::s(kind)),
+                    (
+                        "verdicts",
+                        Json::Arr(
+                            result
+                                .verdicts
+                                .iter()
+                                .map(|v| {
+                                    Json::obj(vec![
+                                        ("valid", Json::Bool(v.is_valid())),
+                                        (
+                                            "signer_key_id",
+                                            v.signer_key_id
+                                                .as_ref()
+                                                .map(Json::s)
+                                                .unwrap_or(Json::Null),
+                                        ),
+                                        (
+                                            "signer_user_id",
+                                            v.signer_user_id
+                                                .as_ref()
+                                                .map(Json::s)
+                                                .unwrap_or(Json::Null),
+                                        ),
+                                        (
+                                            "signer_fingerprint",
+                                            v.signer_fingerprint
+                                                .as_ref()
+                                                .map(Json::s)
+                                                .unwrap_or(Json::Null),
+                                        ),
+                                        (
+                                            "trust",
+                                            v.trust
+                                                .map(|t| Json::s(t.label()))
+                                                .unwrap_or(Json::Null),
+                                        ),
+                                        (
+                                            "created_unix",
+                                            v.created
+                                                .map(|c| Json::Num(c as f64))
+                                                .unwrap_or(Json::Null),
+                                        ),
+                                        ("detail", Json::s(&v.detail)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "recovered_text",
+                        result
+                            .recovered_text
+                            .as_ref()
+                            .map(Json::s)
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("banner", Json::s(&result.banner)),
+                    ("needs_passphrase", Json::Bool(result.needs_passphrase)),
+                    (
+                        "recipient_key_ids",
+                        strs_json(&result.recipient_key_ids),
+                    ),
+                    (
+                        "note",
+                        Json::s(
+                            "read-only assessment; no passphrase is accepted here, a locked key reports needs_passphrase",
+                        ),
+                    ),
+                ]))
+            }
+            "pgp_import_key" => {
+                let key_block: Vec<u8> = match (
+                    opt_str(args, "key_block"),
+                    opt_str(args, "key_block_hex"),
+                ) {
+                    (Some(text), None) => text.as_bytes().to_vec(),
+                    (None, Some(hex)) => hex_decode(hex)?,
+                    _ => {
+                        return Err(BusError::InvalidInput {
+                            reason:
+                                "exactly one of key_block (armored) or key_block_hex (binary) is required"
+                                    .into(),
+                        })
+                    }
+                };
+                let before: std::collections::BTreeSet<String> = self
+                    .api
+                    .keyring
+                    .keys
+                    .iter()
+                    .map(|k| k.fingerprint_hex())
+                    .collect();
+                let report = self
+                    .api
+                    .pgp_import_key(&key_block, confirmed, now)
+                    .map_err(classify)?;
+                let added: Vec<String> = report
+                    .fingerprints
+                    .iter()
+                    .filter(|f| !before.contains(*f))
+                    .cloned()
+                    .collect();
+                let result = Json::obj(vec![
+                    ("added", Json::Num(report.added as f64)),
+                    ("updated", Json::Num(report.updated as f64)),
+                    ("fingerprints", strs_json(&report.fingerprints)),
+                    ("warnings", strs_json(&report.warnings)),
+                    (
+                        "note",
+                        Json::s(
+                            "imported into the facade keyring; trust of existing keys is never silently changed and persisting the keyring is the host's job",
+                        ),
+                    ),
+                ]);
+                if added.is_empty() {
+                    ok_mutated(
+                        result,
+                        "no new key added; merged updates cannot be unmerged",
+                    )
+                } else {
+                    ok_undoable(
+                        result,
+                        format!("Remove {} imported OpenPGP key(s)", added.len()),
+                        Json::obj(vec![
+                            ("op", Json::s("remove_pgp_keys")),
+                            ("fingerprints", strs_json(&added)),
+                        ]),
+                    )
+                }
+            }
+            // Leap-15 quota (wired Leap-23): snapshots the sync
+            // cycle last fetched; empty means unknown, never
+            // presented as ok. No live fetch in the facade.
+            "mailbox_quota" => {
+                let account_id = arg_str(args, "account_id")?.to_string();
+                let snapshots = self.api.mailbox_quota(&account_id, now).map_err(classify)?;
+                let known = !snapshots.is_empty();
+                ok_read(Json::obj(vec![
+                    ("account_id", Json::s(account_id)),
+                    ("known", Json::Bool(known)),
+                    (
+                        "snapshots",
+                        Json::Arr(
+                            snapshots
+                                .iter()
+                                .map(|snap| {
+                                    Json::obj(vec![
+                                        ("mailbox", Json::s(&snap.mailbox)),
+                                        ("root", Json::s(&snap.quota.root)),
+                                        ("pressure", Json::s(snap.quota.pressure().label())),
+                                        ("fetched_at_unix", Json::Num(snap.fetched_at_unix as f64)),
+                                        ("stale", Json::Bool(snap.is_stale(now))),
+                                        ("summary", Json::s(snap.summary(now))),
+                                        (
+                                            "resources",
+                                            Json::Arr(
+                                                snap.quota
+                                                    .resources
+                                                    .iter()
+                                                    .map(|r| {
+                                                        Json::obj(vec![
+                                                            ("name", Json::s(&r.name)),
+                                                            ("usage", Json::Num(r.usage as f64)),
+                                                            ("limit", Json::Num(r.limit as f64)),
+                                                            (
+                                                                "unit",
+                                                                r.unit()
+                                                                    .map(Json::s)
+                                                                    .unwrap_or(Json::Null),
+                                                            ),
+                                                            (
+                                                                "percent_tenths",
+                                                                r.percent_tenths()
+                                                                    .map(|n| Json::Num(n as f64))
+                                                                    .unwrap_or(Json::Null),
+                                                            ),
+                                                            (
+                                                                "pressure",
+                                                                Json::s(r.pressure().label()),
+                                                            ),
+                                                        ])
+                                                    })
+                                                    .collect(),
+                                            ),
+                                        ),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "note",
+                        Json::s(if known {
+                            "server-reported quota from the last sync; no live fetch in the facade"
+                        } else {
+                            "quota unknown for this account (server does not advertise QUOTA, or never synced); not assumed ok"
+                        }),
+                    ),
+                ]))
+            }
             "schedule_deferral" => {
                 let (kind, preset, clock, policy) = deferral_args(args)?;
                 let target_id = arg_str(args, "target_id")?.to_string();
@@ -5058,6 +5324,21 @@ impl SemanticApp for MailApp {
                     ]));
                 }
                 Ok(Json::obj(vec![("unqueued", Json::Arr(unqueued))]))
+            }
+            Some("remove_pgp_keys") => {
+                let fingerprints = str_arr(&token.payload, "fingerprints").unwrap_or_default();
+                let before = self.api.keyring.keys.len();
+                self.api
+                    .keyring
+                    .keys
+                    .retain(|k| !fingerprints.contains(&k.fingerprint_hex()));
+                let removed = before - self.api.keyring.keys.len();
+                if removed == 0 {
+                    return Err(BusError::Failed {
+                        reason: "imported OpenPGP keys are already gone".into(),
+                    });
+                }
+                Ok(Json::obj(vec![("removed_keys", Json::Num(removed as f64))]))
             }
             Some("cancel_deferral") => {
                 let kind = defer_kind(&token.payload)?;
