@@ -3117,13 +3117,29 @@ pub fn apply_write(
                             .map(|native| (native.to_string(), v))
                     })
                     .collect();
+            let roots = settings_applet_backends::default_roots();
             return Ok(
-                match settings_applet_backends::sync_module(
-                    &settings_applet_backends::default_roots(),
-                    module,
-                    &overrides,
-                ) {
-                    Ok(report) => format!("{} stored as {value}; {}", row.label, report.suffix()),
+                match settings_applet_backends::sync_module(&roots, module, &overrides) {
+                    Ok(report) => {
+                        let mut msg =
+                            format!("{} stored as {value}; {}", row.label, report.suffix());
+                        // Round-2 host executor (env / explorer
+                        // options / speech): the confirmed write
+                        // also applies the synced state to the
+                        // host, outcome reported by name.
+                        let runner = crate::settings_backends::SystemRunner {
+                            timeout: std::time::Duration::from_secs(20),
+                        };
+                        if let Some(out) = settings_applet_backends::applet_host_outcome(
+                            &roots,
+                            module,
+                            &runner,
+                            crate::settings_personalization::OsKind::current(),
+                        ) {
+                            msg.push_str(&format!("; host: {}", out.message));
+                        }
+                        msg
+                    }
                     Err(e) => format!("{} stored as {value} (backend sync failed: {e})", row.label),
                 },
             );
@@ -3179,6 +3195,14 @@ pub fn apply_write(
 
 /// Clear one extension override, returning the row to its model
 /// default. False when no override existed.
+///
+/// For applet-backend modules the backend state is resynced in
+/// the same step (key reverted to its default line, external
+/// consumers re-synced, round-2 host executor re-run where one
+/// exists): without it the backend file and consumer files
+/// keep serving the cleared value and the row overlay shows
+/// it as current. A resync failure is an error naming that
+/// the override itself was cleared, never a silent success.
 pub fn clear_override(row_id: &str) -> Result<bool, String> {
     if !is_ext_id(row_id) {
         return Err(format!("{row_id} is not an extension row"));
@@ -3189,7 +3213,77 @@ pub fn clear_override(row_id: &str) -> Result<bool, String> {
     }
     settings::write_config_document(&cfg).map_err(|e| e.to_string())?;
     let _ = crate::settings_bundle::record_history(row_id, "<reset to default>");
+    if let Some(module) = applet_module_of(row_id) {
+        if settings_applet_backends::has_backend(module) {
+            let native = row_id
+                .strip_prefix(&format!("ext.{module}."))
+                .unwrap_or(row_id)
+                .to_string();
+            let roots = settings_applet_backends::default_roots();
+            settings_applet_backends::clear_module_keys(&roots, module, &[native]).map_err(
+                |e| format!("{row_id} override cleared, but applet backend resync failed: {e}"),
+            )?;
+            let runner = crate::settings_backends::SystemRunner {
+                timeout: std::time::Duration::from_secs(20),
+            };
+            let _ = settings_applet_backends::applet_host_outcome(
+                &roots,
+                module,
+                &runner,
+                crate::settings_personalization::OsKind::current(),
+            );
+        }
+    }
     Ok(true)
+}
+
+/// Resync applet backends after a bulk clear (reset-all):
+/// `cleared_ext_keys` are the `ext.<module>.<native>` override
+/// keys that were removed. Each affected backend module has
+/// exactly those keys reverted to defaults, its external
+/// consumers re-synced, and its round-2 host executor re-run
+/// where one exists. Returns one honest note per affected
+/// module, failures included by name.
+pub fn resync_cleared_applets(cleared_ext_keys: &[String]) -> Vec<String> {
+    let roots = settings_applet_backends::default_roots();
+    let mut by_module: Vec<(&str, Vec<String>)> = Vec::new();
+    for key in cleared_ext_keys {
+        let Some(rest) = key.strip_prefix("ext.") else {
+            continue;
+        };
+        let Some((module, native)) = rest.split_once('.') else {
+            continue;
+        };
+        if !settings_applet_backends::has_backend(module) {
+            continue;
+        }
+        match by_module.iter_mut().find(|(m, _)| *m == module) {
+            Some((_, keys)) => keys.push(native.to_string()),
+            None => by_module.push((module, vec![native.to_string()])),
+        }
+    }
+    let runner = crate::settings_backends::SystemRunner {
+        timeout: std::time::Duration::from_secs(20),
+    };
+    let mut notes = Vec::new();
+    for (module, keys) in by_module {
+        match settings_applet_backends::clear_module_keys(&roots, module, &keys) {
+            Ok(report) => {
+                let mut note = format!("{module}: {}", report.suffix());
+                if let Some(out) = settings_applet_backends::applet_host_outcome(
+                    &roots,
+                    module,
+                    &runner,
+                    crate::settings_personalization::OsKind::current(),
+                ) {
+                    note.push_str(&format!("; host: {}", out.message));
+                }
+                notes.push(note);
+            }
+            Err(e) => notes.push(format!("{module}: backend resync failed: {e}")),
+        }
+    }
+    notes
 }
 
 #[cfg(test)]

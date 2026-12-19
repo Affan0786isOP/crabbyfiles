@@ -762,16 +762,25 @@ pub fn import_apply(current: &Config, text: &str) -> Result<(Config, ImportPrevi
     Ok((out, preview))
 }
 
+/// Every extension override key (`ext.*`) currently stored.
+/// Reset-all captures this before clearing so applet backends
+/// can resync exactly the keys that were removed (see
+/// `settings_registry::resync_cleared_applets`); without the
+/// capture the backend state files keep serving cleared
+/// values.
+pub fn ext_override_keys(cfg: &Config) -> Vec<String> {
+    cfg.flatten()
+        .into_iter()
+        .map(|(k, _)| k)
+        .filter(|k| k.starts_with("ext."))
+        .collect()
+}
+
 /// Remove every extension override (`ext.*`) — the half of
 /// reset-all the core category reset never reached. Returns the
 /// number of overrides removed.
 pub fn reset_ext_overrides(cfg: &mut Config) -> usize {
-    let keys: Vec<String> = cfg
-        .flatten()
-        .into_iter()
-        .map(|(k, _)| k)
-        .filter(|k| k.starts_with("ext."))
-        .collect();
+    let keys = ext_override_keys(cfg);
     let n = keys.len();
     for k in keys {
         cfg.remove(&k);
@@ -1257,7 +1266,11 @@ mod tests {
     #[test]
     fn reset_ext_overrides_removes_only_ext() {
         let mut c = sample();
+        // Captured before the clear so applet backends can
+        // resync exactly the removed keys.
+        assert_eq!(ext_override_keys(&c), vec!["ext.gaming.game_mode"]);
         assert_eq!(reset_ext_overrides(&mut c), 1);
+        assert!(ext_override_keys(&c).is_empty());
         assert!(c.get_string("ext.gaming.game_mode").is_none());
         assert_eq!(c.get_string("personalization.theme"), Some("dark"));
         assert_eq!(reset_ext_overrides(&mut c), 0);

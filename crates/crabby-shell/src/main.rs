@@ -10999,6 +10999,10 @@ fn settings_cli(args: &[String]) -> i32 {
                     return 1;
                 }
             };
+            // Capture cleared keys first: applet backends
+            // resync exactly those keys after the clear, so
+            // backend/consumer files stop serving stale values.
+            let cleared = settings_bundle::ext_override_keys(&cfg);
             let ext = settings_bundle::reset_ext_overrides(&mut cfg);
             match settings::write_config_document(&cfg)
                 .and_then(|()| api.reset(None, true).map_err(std::io::Error::other))
@@ -11010,6 +11014,9 @@ fn settings_cli(args: &[String]) -> i32 {
                         &format!("{ext} ext overrides cleared"),
                     );
                     println!("all settings reset ({ext} extension override(s) cleared)");
+                    for note in settings_registry::resync_cleared_applets(&cleared) {
+                        println!("applet resync: {note}");
+                    }
                     0
                 }
                 Err(e) => {

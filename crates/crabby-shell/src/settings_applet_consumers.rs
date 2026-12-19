@@ -44,10 +44,14 @@
 //!   and writes a bounded probe report beside the state file.
 //!   Probes observe only; no fix is executed.
 //!
-//! Modules with no honest offline consumer (Remote, Speech,
+//! Modules with no honest offline consumer (Remote,
 //! Phone/Modem, Storage Spaces, Optimize, Color) stay
 //! state-only; `sync_consumers` adds an explicit note for each
 //! so the apply status never implies more than happened.
+//! Speech/Explorer Options/Advanced(env) additionally run
+//! their round-2 host executors on confirmed write and
+//! clear/reset resync (see
+//! `settings_applet_backends::applet_host_outcome`).
 
 use std::path::{Path, PathBuf};
 
@@ -325,8 +329,15 @@ fn sync_charmap(
     canonical: &str,
     report: &mut SyncReport,
 ) -> Result<(), String> {
-    let settings =
-        settings_charmap::CharmapSettings::from_text(canonical).map_err(|e| format!("{e:?}"))?;
+    // Counted parse: canonical text must be fully understood;
+    // a partially corrupt buffer never reaches the seam.
+    let (settings, skipped) = settings_charmap::CharmapSettings::from_text_counted(canonical)?;
+    if skipped > 0 {
+        return Err(format!(
+            "charmap state is partially corrupt ({skipped} dropped line(s)/token(s)); \
+             clipboard seam not written"
+        ));
+    }
     let path = clipboard_seam_file(roots);
     if settings.copy_buffer.is_empty() {
         if remove_regular(&path)? {
@@ -709,9 +720,11 @@ pub fn sync_consumers(
         "charmap" => sync_charmap(roots, canonical, report),
         "troubleshooting" => sync_troubleshoot(roots, report),
         "explorer_options" => {
-            report
-                .notes
-                .push("consumed by shell file views via explorer_view_defaults".into());
+            report.notes.push(
+                "consumed by shell file views via explorer_view_defaults; host file-manager \
+                 preferences applied by the round-2 executor on confirmed write/clear"
+                    .into(),
+            );
             Ok(())
         }
         "policy" => {
@@ -733,9 +746,12 @@ pub fn sync_consumers(
             Ok(())
         }
         "speech" => {
-            report
-                .notes
-                .push("no recognition engine; state only (voice inventory/calibration plan in settings_applet_probes)".into());
+            report.notes.push(
+                "no recognition engine (voice inventory/calibration plan in \
+                 settings_applet_probes); platform screen-reader switch applied by the \
+                 round-2 executor on confirmed write/clear"
+                    .into(),
+            );
             Ok(())
         }
         "phone_modem" => {
@@ -1008,13 +1024,7 @@ mod tests {
     #[test]
     fn state_only_modules_say_so() {
         let r = roots("stateonly");
-        for module in [
-            "remote",
-            "speech",
-            "phone_modem",
-            "storage_spaces",
-            "optimize",
-        ] {
+        for module in ["remote", "phone_modem", "storage_spaces", "optimize"] {
             let report = sync_module(&r, module, &[]).expect("sync");
             assert!(
                 report.notes.iter().any(|n| n.contains("state only")),
@@ -1023,6 +1033,18 @@ mod tests {
             );
             assert!(report.external.is_empty(), "{module}");
         }
+        // Speech is no longer state-only: its note names the
+        // round-2 host executor leg and the missing engine.
+        let report = sync_module(&r, "speech", &[]).expect("sync speech");
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("no recognition engine") && n.contains("round-2 executor")),
+            "{:?}",
+            report.notes
+        );
+        assert!(report.external.is_empty());
     }
 
     #[cfg(unix)]

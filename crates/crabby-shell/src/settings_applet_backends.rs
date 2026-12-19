@@ -388,11 +388,7 @@ fn canonical_text(module: &str, text: &str) -> Result<(String, usize), String> {
         "config_editor" => plain!(settings_config_editor::ConfigEditorSettings),
         "color" => counted!(settings_color::ColorSettings),
         "fonts" => plain!(settings_fonts::FontsSettings),
-        "charmap" => {
-            let s =
-                settings_charmap::CharmapSettings::from_text(text).map_err(|e| format!("{e:?}"))?;
-            (s.to_text(), 0)
-        }
+        "charmap" => plain!(settings_charmap::CharmapSettings),
         "remote" => counted!(settings_remote::RemoteSettings),
         "power_plans" => counted!(settings_power_plans::PowerPlanSet),
         "phone_modem" => counted!(settings_phone_modem::PhoneModemSettings),
@@ -628,21 +624,191 @@ pub fn sync_module(
             .push(format!("{duplicates} duplicate override key(s) ignored"));
     }
     write_atomic_0600(&report.state_file, &format!("{canonical}\n"))?;
-    match module {
-        "advanced" => sync_env(roots, &canonical, &mut report)?,
-        "fonts" => sync_fonts(roots, &canonical, &mut report)?,
-        "scheduler" => sync_scheduler(roots, &canonical, &mut report)?,
-        "color" => report
-            .notes
-            .push("color assignments persist in backend state; colord is not driven".into()),
-        _ => crate::settings_applet_consumers::sync_consumers(
-            roots,
-            module,
-            &canonical,
-            &mut report,
-        )?,
-    }
+    dispatch_external(roots, module, &canonical, &mut report)?;
     Ok(report)
+}
+
+/// Sync the external consumers for one module's canonical
+/// state. Shared by [`sync_module`] and the reset/clear
+/// resync ([`clear_module_keys`]) so a cleared value reaches
+/// the same files a written value did.
+fn dispatch_external(
+    roots: &BackendRoots,
+    module: &str,
+    canonical: &str,
+    report: &mut SyncReport,
+) -> Result<(), String> {
+    match module {
+        "advanced" => sync_env(roots, canonical, report),
+        "fonts" => sync_fonts(roots, canonical, report),
+        "scheduler" => sync_scheduler(roots, canonical, report),
+        "color" => {
+            report
+                .notes
+                .push("color assignments persist in backend state; colord is not driven".into());
+            Ok(())
+        }
+        _ => crate::settings_applet_consumers::sync_consumers(roots, module, canonical, report),
+    }
+}
+
+/// Reset/clear resync: revert `keys` (native model keys whose
+/// stored overrides were just cleared) to their model-default
+/// lines in the backend state, persist, and re-sync external
+/// consumers — so rows and consumer files stop serving the
+/// cleared value instead of the stale merged one. Keys with
+/// no default line (per-item lines such as env vars or
+/// scheduler tasks) are dropped. All other backend state —
+/// including model data that never came from an override —
+/// is preserved.
+///
+/// Integrity matches [`sync_module`]: corrupt or partially
+/// corrupt existing state is refused, never overwritten;
+/// recovery is the explicit [`reset_module_state`]. A missing
+/// state file resyncs from defaults (external consumers may
+/// still hold stale files from an earlier state).
+pub fn clear_module_keys(
+    roots: &BackendRoots,
+    module: &str,
+    keys: &[String],
+) -> Result<SyncReport, String> {
+    if !has_backend(module) {
+        return Err(format!("{module} has no applet backend"));
+    }
+    let default = default_text(module).ok_or_else(|| format!("{module} has no applet backend"))?;
+    let base = match load_state(roots, module) {
+        StateLoad::Missing => default.clone(),
+        StateLoad::Present {
+            canonical,
+            skipped: 0,
+        } => canonical,
+        StateLoad::Present { skipped, .. } => {
+            return Err(format!(
+                "{module} backend state is partially corrupt ({skipped} line(s) the parser \
+                 drops); refusing to overwrite it — reset the module state explicitly to recover"
+            ));
+        }
+        StateLoad::Corrupt(reason) => {
+            return Err(format!(
+                "{module} backend state is corrupt ({reason}); refusing to overwrite it — \
+                 reset the module state explicitly to recover"
+            ));
+        }
+    };
+    let default_lines: Vec<&str> = default.lines().collect();
+    let mut reverted = 0usize;
+    let mut lines: Vec<String> = Vec::new();
+    for line in base.lines() {
+        let key = line.split_once('=').map(|(k, _)| k.trim());
+        match key {
+            Some(k) if keys.iter().any(|c| c == k) => {
+                reverted += 1;
+                if let Some(d) = default_lines
+                    .iter()
+                    .find(|l| l.split_once('=').map(|(dk, _)| dk.trim()) == Some(k))
+                {
+                    lines.push((*d).to_string());
+                }
+            }
+            _ => lines.push(line.to_string()),
+        }
+    }
+    let (canonical, skipped) = canonical_text(module, &lines.join("\n"))?;
+    if skipped > 0 {
+        return Err(format!(
+            "{module} resync after clear dropped {skipped} line(s); state left unchanged"
+        ));
+    }
+    let mut report = SyncReport {
+        state_file: state_file(roots, module),
+        ..Default::default()
+    };
+    write_atomic_0600(&report.state_file, &format!("{canonical}\n"))?;
+    dispatch_external(roots, module, &canonical, &mut report)?;
+    report.notes.push(format!(
+        "resynced after clear: {reverted} backend line(s) reverted to defaults"
+    ));
+    Ok(report)
+}
+
+/// Applet modules whose round-2 host executor is wired to
+/// confirmed writes and clear/reset resync. The other applet
+/// modules have no host executor (state/consumer files only,
+/// reported as such); the round-2 executors for non-applet
+/// pages (accounts, devices, display, gaming, notifications,
+/// personalization, power, sound, system_update) are not
+/// applet-backend modules and remain unconsumed — wiring them
+/// needs per-page model reconstruction from overrides, owed.
+pub const APPLET_HOST_EXECUTOR_MODULES: &[&str] = &["advanced", "explorer_options", "speech"];
+
+/// Run a module's round-2 host executor against its current
+/// clean backend state. `None` for modules without one.
+/// Corrupt/partially corrupt state yields a refused outcome
+/// naming the reason — the executor never runs on state the
+/// parser only partly understood, and missing state means
+/// model defaults (the honest post-reset value).
+pub fn applet_host_outcome(
+    roots: &BackendRoots,
+    module: &str,
+    runner: &dyn crate::settings_backends::CommandRunner,
+    os: crate::settings_personalization::OsKind,
+) -> Option<crate::settings_backends::HostOutcome> {
+    if !APPLET_HOST_EXECUTOR_MODULES.contains(&module) {
+        return None;
+    }
+    let canonical = match load_state(roots, module) {
+        StateLoad::Missing => match default_text(module) {
+            Some(d) => d,
+            None => return None,
+        },
+        StateLoad::Present {
+            canonical,
+            skipped: 0,
+        } => canonical,
+        StateLoad::Present { skipped, .. } => {
+            let mut a = crate::settings_backends::HostApply::new();
+            a.leg_refused(
+                "host executor",
+                &format!(
+                    "{module} backend state is partially corrupt ({skipped} dropped line(s)); \
+                     not applying it to the host"
+                ),
+            );
+            return Some(a.finish("Applet host"));
+        }
+        StateLoad::Corrupt(reason) => {
+            let mut a = crate::settings_backends::HostApply::new();
+            a.leg_refused(
+                "host executor",
+                &format!(
+                    "{module} backend state is corrupt ({reason}); not applying it to the host"
+                ),
+            );
+            return Some(a.finish("Applet host"));
+        }
+    };
+    Some(match module {
+        "advanced" => settings_env::apply_env_host_with(
+            runner,
+            os,
+            &settings_env::EnvSettings::from_text(&canonical),
+        ),
+        "explorer_options" => {
+            let (settings, _) = settings_explorer_options::ExplorerSettings::from_text(&canonical)
+                .unwrap_or_default();
+            settings_explorer_options::apply_explorer_options_host_with(
+                runner,
+                os,
+                &settings.options,
+            )
+        }
+        "speech" => {
+            let (settings, _) =
+                settings_speech::SpeechSettings::from_text(&canonical).unwrap_or_default();
+            settings_speech::apply_speech_host_with(runner, os, &settings)
+        }
+        _ => return None,
+    })
 }
 
 /// Translate a stored override value into model-text form:
@@ -1505,5 +1671,178 @@ mod integrity_tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn clear_module_keys_reverts_state_and_external_consumers() {
+        // Scalar key: cleared override returns to the model
+        // default in backend state (row overlay source), other
+        // state preserved.
+        let r = roots("clearfonts");
+        sync_module(
+            &r,
+            "fonts",
+            &[
+                ("fonts.show_hidden".into(), "on".into()),
+                ("fonts.preview".into(), "Crabby".into()),
+            ],
+        )
+        .expect("sync");
+        assert!(state_scalars(&r, "fonts").contains(&("fonts.show_hidden".into(), "true".into())));
+        clear_module_keys(&r, "fonts", &["fonts.show_hidden".into()]).expect("clear resync");
+        let scalars = state_scalars(&r, "fonts");
+        assert!(
+            scalars.contains(&("fonts.show_hidden".into(), "false".into())),
+            "{scalars:?}"
+        );
+        assert!(
+            scalars
+                .iter()
+                .any(|(k, v)| k == "fonts.preview" && v.contains("Crabby")),
+            "non-cleared state preserved: {scalars:?}"
+        );
+        // Per-item key with an external consumer: clearing the
+        // env var drops its line and rewrites environment.d
+        // without it.
+        let r = roots("clearenv");
+        sync_module(&r, "advanced", &[("user.CRABBY_DEMO".into(), "1".into())]).expect("sync env");
+        let env_file = r.config_home.join("environment.d/50-crabby.conf");
+        assert!(std::fs::read_to_string(&env_file)
+            .unwrap()
+            .contains("CRABBY_DEMO"));
+        clear_module_keys(&r, "advanced", &["user.CRABBY_DEMO".into()]).expect("clear env");
+        assert!(!std::fs::read_to_string(&env_file)
+            .unwrap()
+            .contains("CRABBY_DEMO"));
+        assert!(!load_state_text(&r, "advanced")
+            .unwrap()
+            .contains("CRABBY_DEMO"));
+        // Charmap copy buffer clear removes the clipboard seam.
+        let r = roots("clearcharmap");
+        let mut s = settings_charmap::CharmapSettings::default();
+        s.pick('Ω').unwrap();
+        std::fs::create_dir_all(&r.state_dir).unwrap();
+        std::fs::write(state_file(&r, "charmap"), s.to_text()).unwrap();
+        sync_module(&r, "charmap", &[]).expect("sync charmap");
+        let seam = crate::settings_applet_consumers::clipboard_seam_file(&r);
+        assert!(seam.exists());
+        clear_module_keys(&r, "charmap", &["charmap.copy".into()]).expect("clear charmap");
+        assert!(!seam.exists(), "seam removed after clear resync");
+        // Missing state resyncs from defaults instead of
+        // leaving external consumers stale.
+        let r = roots("clearmissing");
+        clear_module_keys(&r, "fonts", &["fonts.show_hidden".into()]).expect("clear missing");
+        assert!(state_scalars(&r, "fonts").contains(&("fonts.show_hidden".into(), "false".into())));
+    }
+
+    #[test]
+    fn clear_module_keys_refuses_corrupt_state() {
+        let r = roots("clearcorrupt");
+        std::fs::create_dir_all(&r.state_dir).unwrap();
+        let corrupt = "charmap.block=No Such Block\ncharmap.favorites=U+D800\n";
+        std::fs::write(state_file(&r, "charmap"), corrupt).unwrap();
+        // Counted charmap parse: partially corrupt, sync and
+        // clear-resync both refuse and preserve the file.
+        match load_state(&r, "charmap") {
+            StateLoad::Present { skipped, .. } => assert_eq!(skipped, 2),
+            other => panic!("expected partially corrupt, got {other:?}"),
+        }
+        assert!(sync_module(&r, "charmap", &[]).is_err());
+        let err = clear_module_keys(&r, "charmap", &["charmap.copy".into()])
+            .expect_err("clear refuses corrupt");
+        assert!(err.contains("partially corrupt"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(state_file(&r, "charmap")).unwrap(),
+            corrupt
+        );
+        // Explicit reset is the recovery path, then resync works.
+        assert!(reset_module_state(&r, "charmap").unwrap());
+        clear_module_keys(&r, "charmap", &["charmap.copy".into()]).expect("resync after reset");
+    }
+
+    #[test]
+    fn applet_host_executor_dispatch_with_fixtures() {
+        use crate::settings_backends::{CommandOutput, HostStatus, MockRunner};
+        use crate::settings_personalization::OsKind;
+        // Env: user var in backend state reaches systemctl.
+        let r = roots("hostenv");
+        sync_module(&r, "advanced", &[("user.CRABBY_DEMO".into(), "a b".into())])
+            .expect("sync env");
+        let mock = MockRunner::new().on(
+            &["systemctl", "--user", "set-environment", "CRABBY_DEMO=a b"],
+            CommandOutput::ok(""),
+        );
+        let out = applet_host_outcome(&r, "advanced", &mock, OsKind::Linux).expect("executor");
+        assert_eq!(mock.calls().len(), 1);
+        assert_ne!(out.status, HostStatus::Unavailable, "{}", out.message);
+        // After clear resync the executor no longer sets it.
+        clear_module_keys(&r, "advanced", &["user.CRABBY_DEMO".into()]).expect("clear");
+        let mock = MockRunner::new();
+        let out = applet_host_outcome(&r, "advanced", &mock, OsKind::Linux).expect("executor");
+        assert!(mock.calls().is_empty(), "cleared var not re-applied");
+        assert!(out.message.contains("no user variables"), "{}", out.message);
+        // Speech: enabled state drives the GNOME screen-reader
+        // leg (gsettings set + read-back get). Enabled requires
+        // a calibrated active profile, so seed that fixture.
+        let r = roots("hostspeech");
+        std::fs::create_dir_all(&r.state_dir).unwrap();
+        std::fs::write(
+            state_file(&r, "speech"),
+            "speech.enabled=true\nspeech.start_on_login=true\n\
+             speech.active_profile=Sam\n\
+             speech.profile=Sam:en-US:Headset Mic:calibrated:3:60\n",
+        )
+        .unwrap();
+        let mock = MockRunner::new()
+            .on(
+                &[
+                    "gsettings",
+                    "set",
+                    "org.gnome.desktop.a11y.applications",
+                    "screen-reader-enabled",
+                    "true",
+                ],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &[
+                    "gsettings",
+                    "get",
+                    "org.gnome.desktop.a11y.applications",
+                    "screen-reader-enabled",
+                ],
+                CommandOutput::ok("true\n"),
+            );
+        let out = applet_host_outcome(&r, "speech", &mock, OsKind::Linux).expect("executor");
+        assert_eq!(mock.calls().len(), 2, "{}", out.message);
+        // Explorer options: hidden-files legs run.
+        let r = roots("hostexplorer");
+        sync_module(
+            &r,
+            "explorer_options",
+            &[("explorer.show_hidden_files".into(), "on".into())],
+        )
+        .expect("sync explorer");
+        let mock = MockRunner::new();
+        let _ =
+            applet_host_outcome(&r, "explorer_options", &mock, OsKind::Linux).expect("executor");
+        assert!(
+            mock.calls()
+                .iter()
+                .any(|c| c.join(" ").contains("show-hidden-files true")),
+            "{:?}",
+            mock.calls()
+        );
+        // Modules without a host executor: None, never faked.
+        assert!(applet_host_outcome(&r, "charmap", &MockRunner::new(), OsKind::Linux).is_none());
+        assert!(applet_host_outcome(&r, "remote", &MockRunner::new(), OsKind::Linux).is_none());
+        // Corrupt state: refused outcome, executor not run.
+        let r = roots("hostcorrupt");
+        std::fs::create_dir_all(&r.state_dir).unwrap();
+        std::fs::write(state_file(&r, "speech"), "speech.enabled=banana\n").unwrap();
+        let mock = MockRunner::new();
+        let out = applet_host_outcome(&r, "speech", &mock, OsKind::Linux).expect("outcome");
+        assert!(mock.calls().is_empty());
+        assert!(out.message.contains("corrupt"), "{}", out.message);
     }
 }
