@@ -48,6 +48,7 @@ pub mod histogram;
 pub mod keymap;
 pub mod largefile;
 pub mod leap15;
+pub mod leap16;
 pub mod links;
 pub mod lsp;
 pub mod macros;
@@ -138,6 +139,14 @@ pub use leap15::{
     AcReplace, AcReport, AhoCorasick, Align, AmbiguousWidth, BkTree, DeleteIndex, IndexBuildStats,
     IndexHit, IndexReport, NormForm, NormalizationReport, PercentSet, SegmentKind, WidthReport,
     WordClass, WordSegReport, WordSegment,
+};
+pub use leap16::{
+    code_metrics, compare_selectors, cron_time, cron_timestamp, find_clones, max_satisfying,
+    parse_cron, parse_gitignore, parse_range, parse_version, selector_report, sort_selectors,
+    sort_versions, specificity, specificity_list, BumpKind, CloneGroup, CloneOccurrence,
+    CloneOptions, CloneReport, CmpOp, CodeMetrics, Comparator, CronExpr, CronTime, FunctionMetric,
+    Halstead, IgnoreAudit, IgnoreDecision, IgnoreRule, IgnoreSet, PreId, SelectorPart,
+    SelectorPartKind, SelectorReport, Specificity, Version, VersionRange,
 };
 pub use lsp::{
     CompletionItem as LspCompletionItem, Diagnostic as LspDiagnostic,
