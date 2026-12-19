@@ -3065,14 +3065,14 @@ pub fn working_days_between13(from: CivilDate, to: CivilDate, defs: &[HolidayDef
 /// The start date itself is not counted; landing is always
 /// on a working day unless `n` is 0.
 pub fn add_working_days13(date: CivilDate, n: i64, defs: &[HolidayDef]) -> Option<CivilDate> {
-    if n.abs() > 36_500 {
+    if n.unsigned_abs() > 36_500 {
         return None;
     }
     if n == 0 {
         return Some(date);
     }
     let step: i64 = if n > 0 { 1 } else { -1 };
-    let mut remaining = n.abs();
+    let mut remaining = n.unsigned_abs() as i64;
     let mut current = date;
     // Bound the walk: at most ~2 calendar days per working
     // day plus holiday slack.
@@ -3099,7 +3099,7 @@ pub fn nth_working_day_of_month(
     n: i64,
     defs: &[HolidayDef],
 ) -> Option<CivilDate> {
-    if !(1..=12).contains(&month) || n == 0 || n.abs() > 31 {
+    if !(1..=12).contains(&month) || n == 0 || n.unsigned_abs() > 31 {
         return None;
     }
     let mut working: Vec<CivilDate> = Vec::new();
@@ -4017,6 +4017,9 @@ mod tests {
                 .is_none()
         );
         assert!(add_working_days13(date(2026, 1, 1), 1_000_000, US_FEDERAL_HOLIDAYS).is_none());
+        // i64::MIN must be refused, not slip past an abs() bound.
+        assert!(add_working_days13(date(2026, 1, 1), i64::MIN, US_FEDERAL_HOLIDAYS).is_none());
+        assert!(nth_working_day_of_month(2026, 12, i64::MIN, US_FEDERAL_HOLIDAYS).is_none());
         assert!(mars_time(i64::MAX).is_none());
         assert!(french_republican_from_gregorian(date(9999, 12, 31)).is_some());
         let many: Vec<PeerInterval> = (0..300)
