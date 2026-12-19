@@ -32,13 +32,44 @@ import hashlib
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+import zipfile
 from pathlib import Path
 
 MAX_TEXT_BYTES = 1024 * 1024
 NOTES_REL = "docs/releases/v0.2.0-draft-notes.md"
+# Fixture copy bounds: the copied trees are packaging scripts,
+# icons, and brand assets -- far below these caps. Anything past
+# them (or a symlink/non-regular entry) is not the tree the dry
+# run claims to exercise.
+MAX_FIXTURE_FILES = 10000
+MAX_FIXTURE_BYTES = 256 * 1024 * 1024
+
+
+class _Once(argparse.Action):
+    """Refuse a repeated flag instead of silently last-winning."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest + "_seen", False):
+            parser.error(f"{option_string} given more than once")
+        setattr(namespace, self.dest + "_seen", True)
+        setattr(namespace, self.dest, values)
+
+
+class _OnceTrue(_Once):
+    def __init__(self, option_strings, dest, default=False, **kw):
+        super().__init__(option_strings, dest, nargs=0, const=True,
+                         default=default, **kw)
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        super().__call__(parser, namespace, True, option_string)
+
+
+class DryRunError(Exception):
+    """A dry-run step failed; reported as FAIL, never a traceback."""
 
 
 def fail(message):
@@ -92,32 +123,107 @@ def expected_assets(notes_text, version, with_setup):
 
 
 def run(argv, env=None):
-    return subprocess.run(argv, capture_output=True, text=True,
-                          timeout=120, env=env)
+    try:
+        return subprocess.run(argv, capture_output=True, text=True,
+                              timeout=120, env=env)
+    except subprocess.TimeoutExpired as exc:
+        raise DryRunError(
+            f"{Path(argv[1] if len(argv) > 1 else argv[0]).name} "
+            f"timed out after {exc.timeout}s") from exc
+    except OSError as exc:
+        raise DryRunError(f"could not run {argv[0]}: {exc}") from exc
+
+
+def sha256_of(path):
+    """Streamed hash: assets are never loaded whole."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+class _CopyBudget:
+    def __init__(self):
+        self.files = 0
+        self.bytes = 0
+
+    def charge(self, path, size):
+        self.files += 1
+        self.bytes += size
+        if self.files > MAX_FIXTURE_FILES or \
+                self.bytes > MAX_FIXTURE_BYTES:
+            raise DryRunError(
+                f"fixture copy exceeds bounds at {path} "
+                f"({self.files} files, {self.bytes} bytes)")
+
+
+def copy_file_checked(src, dst, budget):
+    """Copy one regular, non-symlink file or raise DryRunError."""
+    try:
+        mode = os.lstat(src).st_mode
+    except OSError as exc:
+        raise DryRunError(f"fixture source {src}: {exc}") from exc
+    if stat.S_ISLNK(mode) or not stat.S_ISREG(mode):
+        raise DryRunError(
+            f"fixture source {src} is not a regular file "
+            "(symlink/non-regular entries are refused, so the "
+            "fixture cannot escape the checkout)")
+    budget.charge(src, os.lstat(src).st_size)
+    shutil.copyfile(src, dst)
+    shutil.copymode(src, dst)
+
+
+def copy_tree_checked(src, dst, budget, ignore_names=()):
+    """copytree with symlink/non-regular refusal and bounds."""
+    if os.path.islink(src) or not os.path.isdir(src):
+        raise DryRunError(f"fixture source {src} is not a real "
+                          "directory")
+    dst.mkdir(parents=True, exist_ok=True)
+    for entry in sorted(os.scandir(src), key=lambda e: e.name):
+        if entry.name in ignore_names:
+            continue
+        target = dst / entry.name
+        if entry.is_symlink():
+            raise DryRunError(
+                f"fixture source {entry.path} is a symlink; "
+                "refusing to copy through it")
+        if entry.is_dir(follow_symlinks=False):
+            copy_tree_checked(Path(entry.path), target, budget)
+        elif entry.is_file(follow_symlinks=False):
+            copy_file_checked(Path(entry.path), target, budget)
+        else:
+            raise DryRunError(
+                f"fixture source {entry.path} is not a regular "
+                "file or directory")
 
 
 def build_fixture(root, fix):
     """Copy the minimal tree the three zip scripts read."""
+    budget = _CopyBudget()
     (fix / "packaging").mkdir(parents=True)
-    shutil.copytree(root / "packaging/macos", fix / "packaging/macos")
-    shutil.copytree(root / "packaging/windows", fix / "packaging/windows",
-                    ignore=shutil.ignore_patterns("msix", "store-listing",
-                                                  "winget"))
+    copy_tree_checked(root / "packaging/macos",
+                      fix / "packaging/macos", budget)
+    copy_tree_checked(root / "packaging/windows",
+                      fix / "packaging/windows", budget,
+                      ignore_names=("msix", "store-listing", "winget"))
     (fix / "packaging/linux").mkdir(parents=True)
-    shutil.copy(root / "packaging/linux/package-zip.sh",
-                fix / "packaging/linux/package-zip.sh")
-    shutil.copy(root / "packaging/suite-apps.tsv",
-                fix / "packaging/suite-apps.tsv")
+    copy_file_checked(root / "packaging/linux/package-zip.sh",
+                      fix / "packaging/linux/package-zip.sh", budget)
+    copy_file_checked(root / "packaging/suite-apps.tsv",
+                      fix / "packaging/suite-apps.tsv", budget)
     (fix / "crates/app").mkdir(parents=True)
-    shutil.copy(root / "crates/app/Cargo.toml",
-                fix / "crates/app/Cargo.toml")
+    copy_file_checked(root / "crates/app/Cargo.toml",
+                      fix / "crates/app/Cargo.toml", budget)
     (fix / "docs").mkdir()
     for name in ("LICENSE", "README.md"):
-        shutil.copy(root / name, fix / name)
+        copy_file_checked(root / name, fix / name, budget)
     for name in ("USER_GUIDE.md", "SHELL_INTEGRATION.md"):
-        shutil.copy(root / "docs" / name, fix / "docs" / name)
-    shutil.copytree(root / "assets/icons", fix / "assets/icons")
-    shutil.copytree(root / "brand", fix / "brand")
+        copy_file_checked(root / "docs" / name,
+                          fix / "docs" / name, budget)
+    copy_tree_checked(root / "assets/icons", fix / "assets/icons",
+                      budget)
+    copy_tree_checked(root / "brand", fix / "brand", budget)
     # Stub binaries: distinct bytes per platform so a swapped
     # asset cannot hash-match by accident.
     bins = fix / "stub-bin"
@@ -132,14 +238,76 @@ def build_fixture(root, fix):
     return stub
 
 
+def check_zip_assets(dist, want, version):
+    """Open each zip asset and assert its promised contents.
+
+    The dry run used to hash zips it never opened: a zip missing
+    LICENSE, with the binary at the wrong path, or without the
+    exec bit (unusable on Linux/macOS) passed. Required entries
+    per platform, LICENSE in every zip, exec bit on the
+    linux/mac binary, no duplicate/absolute/escaping/symlink
+    entries. Returns a problem string or None.
+    """
+    stage = f"crabbyfiles-{version}-windows-x64"
+    required = {
+        "linux": ({"crabbyfiles", "LICENSE", "README.md"},
+                  "crabbyfiles"),
+        "macos": ({"LICENSE", "INSTALL-MACOS.md",
+                   "CrabbyFiles.app/Contents/Info.plist",
+                   "CrabbyFiles.app/Contents/MacOS/crabbyfiles"},
+                  "CrabbyFiles.app/Contents/MacOS/crabbyfiles"),
+        "windows": ({f"{stage}/crabbyfiles.exe",
+                     f"{stage}/crabby_shell.dll",
+                     f"{stage}/LICENSE", f"{stage}/README.md",
+                     f"{stage}/docs/USER_GUIDE.md",
+                     f"{stage}/docs/SHELL_INTEGRATION.md"}, None),
+    }
+    for name in want:
+        if not name.endswith(".zip"):
+            continue
+        platform = next((k for k in required if k in name), None)
+        if platform is None:
+            return f"zip asset {name} has no content assertions"
+        want_entries, exec_entry = required[platform]
+        try:
+            with zipfile.ZipFile(dist / name) as archive:
+                infos = archive.infolist()
+        except (OSError, zipfile.BadZipFile) as exc:
+            return f"{name} is not a readable zip: {exc}"
+        names = [i.filename for i in infos]
+        if len(names) != len(set(names)):
+            return f"{name} contains duplicate entries"
+        for info in infos:
+            entry = info.filename
+            if entry.startswith("/") or ".." in entry.split("/"):
+                return f"{name} contains escaping entry {entry!r}"
+            unix_mode = info.external_attr >> 16
+            if stat.S_ISLNK(unix_mode):
+                return f"{name} contains symlink entry {entry!r}"
+        missing = sorted(want_entries - set(names))
+        if missing:
+            return f"{name} is missing entries {missing}"
+        by_name = {i.filename: i for i in infos}
+        for entry in want_entries:
+            if by_name[entry].file_size == 0:
+                return f"{name} entry {entry} is zero bytes"
+        if exec_entry:
+            mode = by_name[exec_entry].external_attr >> 16
+            if not mode & 0o111:
+                return (f"{name} entry {exec_entry} has no exec "
+                        f"bit (mode {mode:o}); it would not run "
+                        "after unzip")
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__.splitlines()[0], allow_abbrev=False)
-    parser.add_argument("--root", default=None,
+    parser.add_argument("--root", action=_Once, default=None,
                         help="checkout root (default: script's repo)")
-    parser.add_argument("--with-setup", action="store_true",
+    parser.add_argument("--with-setup", action=_OnceTrue,
                         help="also stub the conditional setup.exe asset")
-    parser.add_argument("--keep", action="store_true",
+    parser.add_argument("--keep", action=_OnceTrue,
                         help="keep the temp fixture tree (prints path)")
     args = parser.parse_args()
 
@@ -171,13 +339,17 @@ def main():
         stub = build_fixture(root, fix)
         dist = fix / "dist"
 
+        # Stub binaries are text, so the packaging arch gates
+        # (ELF/Mach-O/PE) need their explicit dry-run escape;
+        # without it the packagers rightly refuse.
+        stub_env = dict(os.environ, CRABBY_ALLOW_STUB_BINARIES="1")
         steps = [
             (["sh", str(fix / "packaging/linux/package-zip.sh"),
-              str(stub), "x86_64"], None),
+              str(stub), "x86_64"], stub_env),
             (["sh", str(fix / "packaging/macos/package-zip.sh"),
-              str(stub), "arm64"], None),
+              str(stub), "arm64"], stub_env),
             (["bash", str(fix / "packaging/windows/package-zip.sh")],
-             dict(os.environ, SKIP_BUILD="1")),
+             dict(stub_env, SKIP_BUILD="1")),
         ]
         printed = {}
         for argv, env in steps:
@@ -196,6 +368,9 @@ def main():
         got = sorted(p.name for p in dist.iterdir() if p.is_file())
         if got != want:
             return fail(f"dist assets {got} != draft-notes assets {want}")
+        problem = check_zip_assets(dist, want, version)
+        if problem:
+            return fail(problem)
 
         gen = str(root / "tools/signing/generate-sha256sums.py")
         proc = run([sys.executable, gen, "--dir", str(dist)])
@@ -214,7 +389,7 @@ def main():
         if sorted(listed) != want:
             return fail(f"SHA256SUMS lists {sorted(listed)} != {want}")
         for name, digest in listed.items():
-            actual = hashlib.sha256((dist / name).read_bytes()).hexdigest()
+            actual = sha256_of(dist / name)
             if actual != digest:
                 return fail(f"SHA256SUMS hash mismatch for {name}")
             if name in printed and printed[name] != digest:
@@ -233,22 +408,31 @@ def main():
 
         # Tamper: one flipped byte in a copy must fail verify.
         tampered = tmp / "tampered"
-        shutil.copytree(dist, tampered)
+        copy_tree_checked(dist, tampered, _CopyBudget())
         victim = tampered / want[0]
-        data = bytearray(victim.read_bytes())
-        data[0] ^= 0xFF
-        victim.write_bytes(bytes(data))
+        if victim.stat().st_size == 0:
+            return fail(f"tamper victim {want[0]} is zero bytes")
+        with open(victim, "r+b") as handle:
+            first = handle.read(1)
+            handle.seek(0)
+            handle.write(bytes([first[0] ^ 0xFF]))
         proc = run(["sh", verify, str(tampered)])
         if proc.returncode == 0:
             return fail(f"verify-release accepted tampered {want[0]}")
 
         print(f"release-dry-run: OK ({len(want)} assets + SHA256SUMS.txt, "
               f"version {version}, stub binaries; tamper refused)")
+        return 0
+    except DryRunError as exc:
+        return fail(str(exc))
+    except OSError as exc:
+        return fail(f"filesystem error: {exc}")
+    finally:
+        # --keep prints the fixture path on failure too: that is
+        # exactly when someone needs to inspect it.
         if args.keep:
             print(f"release-dry-run: fixture kept at {tmp}")
-        return 0
-    finally:
-        if not args.keep:
+        else:
             shutil.rmtree(tmp, ignore_errors=True)
 
 

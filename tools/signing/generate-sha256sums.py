@@ -72,7 +72,7 @@ class _OnceTrue(_Once):
 MAX_SUMS_BYTES = 1024 * 1024
 
 
-def open_regular(path):
+def open_regular(path, nofollow=False):
     """Open path read-only, refusing anything but a regular file.
 
     O_NONBLOCK + fstat closes the stat-then-open window: a fifo
@@ -81,6 +81,8 @@ def open_regular(path):
     ValueError for a non-regular file.
     """
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    if nofollow:
+        flags |= getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(path, flags)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -91,13 +93,13 @@ def open_regular(path):
     return os.fdopen(fd, "rb")
 
 
-def read_bounded_text(path, cap=MAX_SUMS_BYTES):
+def read_bounded_text(path, cap=MAX_SUMS_BYTES, nofollow=False):
     """UTF-8 text of a regular file, at most cap bytes.
 
     Oversize is proven by reading cap+1 bytes rather than trusting
     metadata. Raises OSError/ValueError (incl. non-UTF-8).
     """
-    with open_regular(path) as fh:
+    with open_regular(path, nofollow=nofollow) as fh:
         data = fh.read(cap + 1)
     if len(data) > cap:
         raise ValueError(f"{path} is larger than {cap} bytes")
@@ -116,14 +118,28 @@ def digest(path):
 
 
 def collect(inputs, directory, out_path):
-    """[(name, path)] sorted by name, or raises ValueError."""
+    """[(name, path)] sorted by name, or raises ValueError.
+
+    --dir mode accounts for *every* entry in the directory
+    (dotfiles included): a fifo/socket/subdirectory/symlink is
+    named and refused, never silently skipped -- a sums file
+    that ignores an entry in the release dir would verify a
+    different set than the one being published. The sums file
+    itself is the one exclusion. Zero-byte assets, control
+    characters in names, and case-folded duplicate names (which
+    collide on case-insensitive filesystems) also refuse.
+    """
     assets = {}
+    folded = {}
     candidates = []
     if directory is not None:
+        if directory.is_symlink():
+            raise ValueError(f"--dir {directory} is a symlink; "
+                             "hash the real release directory")
         if not directory.is_dir():
             raise ValueError(f"--dir {directory} is not a directory")
-        candidates += [p for p in sorted(directory.iterdir())
-                       if p.is_file() or p.is_symlink()]
+        candidates += sorted(directory.iterdir(),
+                             key=lambda p: p.name)
     candidates += list(inputs)
     out_resolved = out_path.resolve() if out_path else None
     for path in candidates:
@@ -135,16 +151,35 @@ def collect(inputs, directory, out_path):
         if path.is_symlink():
             raise ValueError(f"{path} is a symlink; hash the real "
                              f"published file instead")
-        if not path.is_file():
+        try:
+            mode = os.lstat(path).st_mode
+        except OSError:
             raise ValueError(f"{path} does not exist or is not a file")
+        if not stat.S_ISREG(mode):
+            kind = ("directory" if stat.S_ISDIR(mode) else
+                    "fifo" if stat.S_ISFIFO(mode) else
+                    "socket" if stat.S_ISSOCK(mode) else
+                    "non-regular file")
+            raise ValueError(
+                f"{path} is a {kind}, not a regular file; "
+                "refusing to silently skip it in the release set")
+        if os.lstat(path).st_size == 0:
+            raise ValueError(f"{path} is zero bytes; a release "
+                             "asset cannot be empty")
         name = path.name
         if any(ch.isspace() for ch in name) or "\\" in name:
             raise ValueError(f"asset name {name!r} contains "
                              f"whitespace/backslash, which "
                              f"SHA256SUMS parsers cannot represent")
-        if name in assets:
-            raise ValueError(f"duplicate asset name {name!r} "
-                             f"({assets[name]} and {path})")
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in name):
+            raise ValueError(f"asset name {name!r} contains "
+                             "control characters")
+        if name.casefold() in folded:
+            raise ValueError(
+                f"duplicate asset name {name!r} "
+                f"({folded[name.casefold()]} and {path}); names "
+                "must differ by more than case")
+        folded[name.casefold()] = path
         assets[name] = path
     if not assets:
         raise ValueError("no assets to hash (empty set would "
@@ -161,10 +196,14 @@ def check(out_path, assets):
     """Problems list comparing out_path against the asset set."""
     if not os.path.lexists(out_path):
         return [f"{out_path} does not exist (--check)"]
+    if os.path.islink(out_path):
+        return [f"{out_path} is a symlink; --check verifies the "
+                "sums file inside the release set, not a link "
+                "target outside it"]
     expected = {name: digest(path) for name, path in assets}
     problems, seen = [], {}
     try:
-        text = read_bounded_text(out_path)
+        text = read_bounded_text(out_path, nofollow=True)
     except (OSError, ValueError) as exc:
         return [f"cannot read sums file: {exc}"]
     for lineno, line in enumerate(text.splitlines(), 1):
@@ -301,7 +340,7 @@ def main(argv=None):
         out if out.is_absolute() else pathlib.Path.cwd() / out)
     try:
         assets = collect(args.inputs, args.dir, out)
-    except ValueError as exc:
+    except (OSError, ValueError) as exc:
         print(f"generate-sha256sums: {exc}", file=sys.stderr)
         return 2
     if args.check:
@@ -333,12 +372,25 @@ def main(argv=None):
     except (OSError, ValueError) as exc:
         print(f"generate-sha256sums: {exc}", file=sys.stderr)
         return 2
-    out.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=out.parent, prefix=".SHA256SUMS-")
+    try:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=out.parent,
+                                   prefix=".SHA256SUMS-")
+    except OSError as exc:
+        print(f"generate-sha256sums: cannot create sums file "
+              f"in {out.parent}: {exc}", file=sys.stderr)
+        return 2
     try:
         with os.fdopen(fd, "w", newline="\n") as fh:
             fh.write(text)
+        # mkstemp makes 0600; a published sums file is 0644.
+        os.chmod(tmp, 0o644)
         os.replace(tmp, out)
+    except OSError as exc:
+        pathlib.Path(tmp).unlink(missing_ok=True)
+        print(f"generate-sha256sums: cannot write {out}: {exc}",
+              file=sys.stderr)
+        return 2
     except BaseException:
         pathlib.Path(tmp).unlink(missing_ok=True)
         raise

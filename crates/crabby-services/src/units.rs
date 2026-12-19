@@ -581,6 +581,9 @@ pub fn format_timespan_us(us: u128) -> String {
 // ---------- OnCalendar (UTC subset) ----------
 
 fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y.clamp(0, 9999);
+    let m = m.clamp(1, 12);
+    let d = d.clamp(1, 31);
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = (y - era * 400) as u64;
@@ -591,7 +594,8 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 }
 
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
+    // Clamp to year 0000..=9999 so hostile epochs cannot overflow.
+    let z = z.clamp(-719_528, 2_932_896) + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
@@ -780,6 +784,11 @@ impl CalendarSpec {
     /// Searches at most ~6 years of days; `None` if none matches
     /// (e.g. Feb 30, or a fixed past year).
     pub fn next_elapse_utc(&self, after_epoch_secs: i64) -> Option<i64> {
+        // Refuse epochs outside the modelled year range instead of
+        // overflowing day/candidate arithmetic.
+        if !(-62_167_219_200..=253_402_300_799).contains(&after_epoch_secs) {
+            return None;
+        }
         let start_day = after_epoch_secs.div_euclid(86_400);
         // Sorted times-of-day, capped by expand_field sizes.
         let mut tods: Vec<i64> = Vec::new();
@@ -795,7 +804,7 @@ impl CalendarSpec {
         }
         tods.sort_unstable();
         for offset in 0..(366 * 6) {
-            let day = start_day + offset;
+            let day = start_day.checked_add(offset)?;
             let (y, mo, d) = civil_from_days(day);
             if y < 1970 || y > 9999 {
                 continue;
@@ -818,7 +827,7 @@ impl CalendarSpec {
                 }
             }
             for tod in &tods {
-                let candidate = day * 86_400 + tod;
+                let candidate = day.checked_mul(86_400)?.checked_add(*tod)?;
                 if candidate > after_epoch_secs {
                     return Some(candidate);
                 }
@@ -834,6 +843,8 @@ pub fn next_elapse_utc(spec: &str, after_epoch_secs: i64) -> Result<Option<i64>,
 
 /// Format epoch seconds as `YYYY-MM-DD HH:MM:SS UTC`.
 pub fn format_epoch_utc(secs: i64) -> String {
+    // Clamp to 0000-01-01..=9999-12-31 23:59:59 UTC.
+    let secs = secs.clamp(-62_167_219_200, 253_402_300_799);
     let days = secs.div_euclid(86_400);
     let tod = secs.rem_euclid(86_400);
     let (y, m, d) = civil_from_days(days);
@@ -1150,5 +1161,17 @@ mod tests {
             "out-of-range priority folds to info"
         );
         assert!(entries[0].time_utc().unwrap().ends_with("UTC"));
+    }
+}
+
+#[cfg(test)]
+mod chunk3_epoch_tests {
+    use super::{format_epoch_utc, next_elapse_utc};
+    #[test]
+    fn epoch_clamp_and_next_elapse_overflow() {
+        assert!(format_epoch_utc(i64::MAX).starts_with("9999-12-31"));
+        assert!(format_epoch_utc(i64::MIN).starts_with("0000-01-01"));
+        assert_eq!(next_elapse_utc("daily", i64::MAX).unwrap(), None);
+        assert_eq!(next_elapse_utc("daily", i64::MIN).unwrap(), None);
     }
 }

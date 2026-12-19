@@ -106,6 +106,14 @@ pub struct SavedCursor {
 }
 
 /// The geometry state. All coordinates are 0-based cells.
+///
+/// Fields are public for renderer/agent inspection, so a caller
+/// can write values the constructor would never produce
+/// (`cols = 0`, `scroll_bottom = usize::MAX`, inverted
+/// margins). Every entry point therefore re-validates via
+/// `sanitize` and the bound accessors clamp defensively:
+/// corrupted fields degrade to a clamped geometry, never a
+/// panic (Glint cross-review, Leap-14).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VtGeometry {
     pub cols: usize,
@@ -182,45 +190,77 @@ impl VtGeometry {
         }
     }
 
+    /// Re-validate public fields a caller may have corrupted
+    /// directly. Legitimate state is untouched; out-of-box
+    /// values clamp into the screen, inverted region/margins
+    /// reset to full screen (same policy as DECSTBM/DECSLRM
+    /// rejecting an inverted range).
+    fn sanitize(&mut self) {
+        self.cols = clamp_dim(self.cols);
+        self.rows = clamp_dim(self.rows);
+        self.scroll_top = self.scroll_top.min(self.rows - 1);
+        self.scroll_bottom = self.scroll_bottom.min(self.rows - 1);
+        if self.scroll_bottom < self.scroll_top {
+            self.scroll_top = 0;
+            self.scroll_bottom = self.rows - 1;
+        }
+        self.margin_left = self.margin_left.min(self.cols - 1);
+        self.margin_right = self.margin_right.min(self.cols - 1);
+        if self.margin_right < self.margin_left {
+            self.margin_left = 0;
+            self.margin_right = self.cols - 1;
+        }
+        self.col = self.col.min(self.cols - 1);
+        self.row = self.row.min(self.rows - 1);
+        if self.tab_stops.len() != self.cols {
+            self.tab_stops.resize(self.cols, false);
+        }
+    }
+
     /// Effective horizontal bounds for cursor confinement.
+    /// Defensive against corrupted public fields: always
+    /// returns an ordered pair inside the clamped screen, so
+    /// `clamp(lo, hi)` callers can never see lo > hi.
     pub fn h_bounds(&self) -> (usize, usize) {
+        let max = clamp_dim(self.cols) - 1;
         if self.margin_mode && self.conformance.supports_lr_margins() {
-            (self.margin_left, self.margin_right)
+            let l = self.margin_left.min(max);
+            let r = self.margin_right.min(max);
+            (l.min(r), l.max(r))
         } else {
-            (0, self.cols - 1)
+            (0, max)
         }
     }
     /// Effective vertical bounds (scroll region when origin mode).
     pub fn v_bounds(&self) -> (usize, usize) {
+        let max = clamp_dim(self.rows) - 1;
         if self.origin_mode {
-            (self.scroll_top, self.scroll_bottom)
+            let t = self.scroll_top.min(max);
+            let b = self.scroll_bottom.min(max);
+            (t.min(b), t.max(b))
         } else {
-            (0, self.rows - 1)
+            (0, max)
         }
     }
     fn clamp_cursor(&mut self) {
-        let (l, r) = self.h_bounds();
-        let (t, b) = if self.origin_mode {
-            (self.scroll_top, self.scroll_bottom)
-        } else {
-            (0, self.rows - 1)
-        };
         // Relative moves clamp to the screen; origin mode also
         // confines to the region. Margin confinement applies to
         // absolute addressing and printing, handled by callers
         // passing through clamp_cursor only in origin mode.
         if self.origin_mode {
+            let (l, r) = self.h_bounds();
+            let (t, b) = self.v_bounds();
             self.col = self.col.clamp(l, r);
             self.row = self.row.clamp(t, b);
         } else {
-            self.col = self.col.min(self.cols - 1);
-            self.row = self.row.min(self.rows - 1);
+            self.col = self.col.min(clamp_dim(self.cols) - 1);
+            self.row = self.row.min(clamp_dim(self.rows) - 1);
         }
     }
     fn home(&mut self) {
         if self.origin_mode {
             self.col = self.h_bounds().0;
-            self.row = self.scroll_top;
+            self.row = self.v_bounds().0;
         } else {
             self.col = 0;
             self.row = 0;
@@ -233,8 +273,9 @@ impl VtGeometry {
     /// new screen (the common full-screen case); a partial region
     /// is clamped, and if it collapses it resets to full screen.
     pub fn resize(&mut self, cols: usize, rows: usize) -> Outcome {
-        let full_v = self.scroll_top == 0 && self.scroll_bottom + 1 == self.rows;
-        let full_h = self.margin_left == 0 && self.margin_right + 1 == self.cols;
+        self.sanitize();
+        let full_v = self.scroll_top == 0 && self.scroll_bottom.saturating_add(1) == self.rows;
+        let full_h = self.margin_left == 0 && self.margin_right.saturating_add(1) == self.cols;
         self.cols = clamp_dim(cols);
         self.rows = clamp_dim(rows);
         if full_v {
@@ -271,6 +312,7 @@ impl VtGeometry {
     /// kept, conformance kept. (Mode-level survivals such as
     /// bracketed paste live in `mode_report.rs`.)
     pub fn soft_reset(&mut self) -> Outcome {
+        self.sanitize();
         self.insert_mode = false;
         self.origin_mode = false;
         self.margin_mode = false;
@@ -293,6 +335,7 @@ impl VtGeometry {
     }
 
     pub fn save_cursor(&mut self, dec_style: bool) {
+        self.sanitize();
         self.saved = Some(SavedCursor {
             col: self.col,
             row: self.row,
@@ -303,6 +346,7 @@ impl VtGeometry {
         });
     }
     pub fn restore_cursor(&mut self) -> Outcome {
+        self.sanitize();
         match self.saved {
             Some(s) => {
                 self.col = s.col.min(self.cols - 1);
@@ -327,6 +371,7 @@ impl VtGeometry {
 
     /// Index (IND / LF at margin): move down or scroll region up.
     pub fn index(&mut self) -> Outcome {
+        self.sanitize();
         self.pending_wrap = false;
         if self.row == self.scroll_bottom {
             self.scrolls = self.scrolls.saturating_add(1);
@@ -340,6 +385,7 @@ impl VtGeometry {
     }
     /// Reverse index (RI): move up or scroll region down.
     pub fn reverse_index(&mut self) -> Outcome {
+        self.sanitize();
         self.pending_wrap = false;
         if self.row == self.scroll_top {
             self.scrolls = self.scrolls.saturating_add(1);
@@ -353,11 +399,13 @@ impl VtGeometry {
     }
     /// Next line (NEL): CR + index.
     pub fn next_line(&mut self) -> Outcome {
+        self.sanitize();
         self.col = self.h_bounds().0;
         self.index()
     }
     /// Horizontal tab: next stop, clamped to the right margin.
     pub fn tab(&mut self, forward: bool) -> Outcome {
+        self.sanitize();
         self.pending_wrap = false;
         let (l, r) = self.h_bounds();
         if forward {
@@ -381,6 +429,7 @@ impl VtGeometry {
     /// Advance after printing `width` cells; returns scroll if the
     /// pending wrap fires at the bottom of the scroll region.
     pub fn print_advance(&mut self, width: usize) -> Outcome {
+        self.sanitize();
         let width = width.clamp(1, 2);
         let (_, r) = self.h_bounds();
         let mut outcome = Outcome::CursorMoved;
@@ -394,11 +443,11 @@ impl VtGeometry {
             // with pending wrap (grid paints a blank + wraps).
             self.col = r;
             self.pending_wrap = self.autowrap;
-        } else if self.col + width == r + 1 {
+        } else if self.col.saturating_add(width) == r.saturating_add(1) {
             self.col = r;
             self.pending_wrap = self.autowrap;
         } else {
-            self.col += width;
+            self.col = self.col.saturating_add(width);
         }
         outcome
     }
@@ -419,6 +468,7 @@ impl VtGeometry {
         intermediates: &[u8],
         final_byte: u8,
     ) -> Outcome {
+        self.sanitize();
         let params = &params[..params.len().min(MAX_PARAMS)];
         let outcome = self.apply_csi_inner(private, params, intermediates, final_byte);
         match outcome {
@@ -523,7 +573,8 @@ impl VtGeometry {
                 } else {
                     0
                 };
-                self.col = cb.saturating_add(col - 1).clamp(lo, self.h_bounds().1);
+                let hi = self.h_bounds().1;
+                self.col = cb.saturating_add(col - 1).clamp(lo.min(hi), hi);
                 self.pending_wrap = false;
                 Outcome::CursorMoved
             }
@@ -646,6 +697,7 @@ impl VtGeometry {
 
     /// Apply one ESC sequence (final byte + intermediates).
     pub fn apply_esc(&mut self, intermediates: &[u8], final_byte: u8) -> Outcome {
+        self.sanitize();
         let outcome = if !intermediates.is_empty() {
             Outcome::Ignored
         } else {
@@ -684,6 +736,7 @@ impl VtGeometry {
     /// terminator so payload bytes never move the cursor.
     /// Returns the last outcome; counts accumulate in the state.
     pub fn feed(&mut self, bytes: &[u8]) -> Outcome {
+        self.sanitize();
         let bytes = &bytes[..bytes.len().min(MAX_FEED_BYTES)];
         let mut i = 0usize;
         let mut last = Outcome::None;
@@ -1007,6 +1060,69 @@ mod tests {
         g.feed(&big);
         assert!(g.col < g.cols && g.row < g.rows);
         assert!(!summary(&g).contains("http"), "summary leaks no payload");
+    }
+
+    #[test]
+    fn corrupted_public_fields_never_panic() {
+        // Regression (Glint cross-review): pub fields bypass
+        // constructor invariants — cols=0 underflowed h_bounds,
+        // scroll_bottom=usize::MAX overflowed resize, inverted
+        // margins reached clamp(lo, hi) with lo > hi in CUP.
+        let mut g = VtGeometry::new(80, 24);
+        g.cols = 0;
+        assert_eq!(g.h_bounds(), (0, 0));
+        g.rows = 0;
+        assert_eq!(g.v_bounds(), (0, 0));
+        g.origin_mode = true;
+        g.scroll_top = usize::MAX;
+        g.scroll_bottom = usize::MAX;
+        let (t, b) = g.v_bounds();
+        assert!(t <= b);
+        g.resize(80, 24);
+        assert_eq!((g.cols, g.rows), (80, 24));
+        assert!(g.scroll_bottom < g.rows && g.margin_right < g.cols);
+        assert!(g.col < g.cols && g.row < g.rows);
+
+        // Inverted margins + margin/origin mode + CUP.
+        let mut g = VtGeometry::new(80, 24);
+        g.margin_left = 60;
+        g.margin_right = 10;
+        g.margin_mode = true;
+        let (l, r) = g.h_bounds();
+        assert!(l <= r, "bounds always ordered");
+        g.feed(b"\x1b[?6h\x1b[5;5H");
+        assert!(g.col < g.cols && g.row < g.rows);
+        // Inverted scroll region + origin CUP.
+        g.scroll_top = 20;
+        g.scroll_bottom = 3;
+        g.feed(b"\x1b[1;1H");
+        assert!(g.col < g.cols && g.row < g.rows);
+
+        // Everything maximal, then every entry point.
+        let mut g = VtGeometry::new(80, 24);
+        g.cols = usize::MAX;
+        g.rows = usize::MAX;
+        g.col = usize::MAX;
+        g.row = usize::MAX;
+        g.scroll_bottom = usize::MAX;
+        g.margin_right = usize::MAX;
+        g.feed(b"hello\t\n\x1b[999;999H\x1b[?6;69h\x1b[1;1H");
+        assert!(g.cols <= MAX_DIM && g.rows <= MAX_DIM);
+        assert!(g.col < g.cols && g.row < g.rows);
+        g.print_advance(2);
+        g.tab(true);
+        g.tab(false);
+        g.index();
+        g.reverse_index();
+        g.next_line();
+        g.save_cursor(true);
+        g.restore_cursor();
+        g.soft_reset();
+        g.hard_reset();
+        g.resize(0, 0);
+        assert_eq!((g.cols, g.rows), (1, 1));
+        assert!(g.col < g.cols && g.row < g.rows);
+        let _ = summary(&g);
     }
 
     #[test]

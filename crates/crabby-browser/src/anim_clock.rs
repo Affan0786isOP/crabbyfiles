@@ -685,11 +685,7 @@ impl AnimationRuntime {
         now_ms: f64,
     ) -> Vec<(String, AnimValue)> {
         let mut out: Vec<(String, AnimValue)> = Vec::new();
-        fn merge_into(
-            out: &mut Vec<(String, AnimValue)>,
-            property: String,
-            value: AnimValue,
-        ) {
+        fn merge_into(out: &mut Vec<(String, AnimValue)>, property: String, value: AnimValue) {
             if let Some(slot) = out.iter_mut().find(|(n, _)| *n == property) {
                 slot.1 = value;
             } else {

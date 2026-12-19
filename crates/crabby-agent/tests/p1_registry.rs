@@ -294,7 +294,11 @@ fn every_facade_action_registered_exactly_once() {
     // Mail/Calendar Leap-22): measured 290. The set-equality
     // check above still fails on other lanes' unwired facade
     // verbs (backup/mail/store) landed without adapter rows.
-    assert_eq!(actual.len(), 290);
+    // +8 swoop fold-in adapter rows (notes recurring reminder,
+    // mail carddav preview, archive edit, backup rotation
+    // plan, media playlist import/export, pdf split plan,
+    // store import preview): 298.
+    assert_eq!(actual.len(), 298);
 }
 
 #[test]
@@ -2064,4 +2068,202 @@ fn leap9_site_permissions_scheduling_and_backup_dispatch() {
         assert_ne!(err.code(), "unknown_action", "{id}: {err}");
         assert_ne!(err.code(), "invalid_input", "{id}: {err}");
     }
+}
+
+#[test]
+fn swoop_fold_in_verbs_dispatch() {
+    let mut opts = P1Options::new();
+    let archive_root =
+        std::env::temp_dir().join(format!("crabby-swoop-archive-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&archive_root);
+    std::fs::create_dir_all(&archive_root).unwrap();
+    opts.archive_root = Some(archive_root.clone());
+    let mut registry = registry_with_demo_state(&opts);
+    registry.grant("*");
+    registry.set_trust_client_confirmation(true);
+
+    // notes.set_recurring_reminder + exact undo.
+    let created = call(
+        &mut registry,
+        "notes.create_note",
+        obj(vec![("title", Json::s("Swoop note"))]),
+    )
+    .unwrap();
+    let note_id = created.get("id").and_then(Json::as_u64).unwrap();
+    let set = call(
+        &mut registry,
+        "notes.set_recurring_reminder",
+        obj(vec![
+            ("id", Json::Num(note_id as f64)),
+            ("at", Json::Num((NOW + 86_400) as f64)),
+            ("freq", Json::s("weekly")),
+            ("interval", Json::Num(2.0)),
+            ("remaining", Json::Num(3.0)),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(
+        set.get("repeat").and_then(Json::as_str),
+        Some("every 2 weeks, 3 more")
+    );
+    let reminders = call(&mut registry, "notes.list_reminders", obj(vec![])).unwrap();
+    assert!(reminders
+        .get("reminders")
+        .and_then(Json::as_arr)
+        .unwrap()
+        .iter()
+        .any(|r| r.get("repeat").and_then(Json::as_str) == Some("every 2 weeks, 3 more")));
+    let undo_id = set
+        .get("undo_id")
+        .and_then(Json::as_str)
+        .expect("recurring reminder undo id")
+        .to_string();
+    call(
+        &mut registry,
+        "bus.undo",
+        obj(vec![("undo_id", Json::s(undo_id))]),
+    )
+    .unwrap();
+    let reminders = call(&mut registry, "notes.list_reminders", obj(vec![])).unwrap();
+    assert!(reminders
+        .get("reminders")
+        .and_then(Json::as_arr)
+        .unwrap()
+        .iter()
+        .all(|r| r.get("id").and_then(Json::as_u64) != Some(note_id)));
+
+    // mail.carddav_sync_preview: stateless, empty round.
+    let preview = call(
+        &mut registry,
+        "mail.carddav_sync_preview",
+        obj(vec![
+            ("local_vcards", Json::s("")),
+            (
+                "state_text",
+                Json::s(
+                    "crabby-carddav-state v1\ncollection\t/dav/books/personal/\nsync-token\t\nctag\t\n",
+                ),
+            ),
+            (
+                "listing_xml",
+                Json::s("<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\"></d:multistatus>"),
+            ),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(preview.get("conflicts").and_then(Json::as_u64), Some(0));
+
+    // media playlist import/export round-trip + undo.
+    let imported = call(
+        &mut registry,
+        "media.import_playlist",
+        obj(vec![
+            ("name", Json::s("Swoop mix")),
+            ("text", Json::s("#EXTM3U\nmissing-track.mp3\n")),
+            ("format", Json::s("m3u")),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(imported.get("tracks").and_then(Json::as_u64), Some(0));
+    let exported = call(
+        &mut registry,
+        "media.export_playlist",
+        obj(vec![
+            ("name", Json::s("Swoop mix")),
+            ("format", Json::s("pls")),
+        ]),
+    )
+    .unwrap();
+    assert!(exported
+        .get("text")
+        .and_then(Json::as_str)
+        .unwrap_or("")
+        .contains("[playlist]"));
+    let undo_id = imported
+        .get("undo_id")
+        .and_then(Json::as_str)
+        .expect("playlist import undo id")
+        .to_string();
+    call(
+        &mut registry,
+        "bus.undo",
+        obj(vec![("undo_id", Json::s(undo_id))]),
+    )
+    .unwrap();
+    let err = call(
+        &mut registry,
+        "media.export_playlist",
+        obj(vec![("name", Json::s("Swoop mix"))]),
+    )
+    .unwrap_err();
+    assert_ne!(err.code(), "unknown_action", "{err}");
+
+    // pdf.split_plan validates ranges, plan only.
+    let split = call(
+        &mut registry,
+        "pdf.split_plan",
+        obj(vec![("ranges", Json::s("1"))]),
+    )
+    .unwrap();
+    assert_eq!(
+        split.get("groups").and_then(Json::as_arr).map(|g| g.len()),
+        Some(1)
+    );
+
+    // archive.edit renames into a new archive under the root.
+    let out = archive_root.join("edited.zip");
+    let edited = call(
+        &mut registry,
+        "archive.edit",
+        obj(vec![
+            (
+                "ops",
+                Json::Arr(vec![obj(vec![
+                    ("op", Json::s("rename")),
+                    ("index", Json::Num(0.0)),
+                    ("new_name", Json::s("renamed.txt")),
+                ])]),
+            ),
+            ("out", Json::s(out.to_string_lossy())),
+        ]),
+    )
+    .unwrap();
+    // Entry 0 is a directory: the rename rewrites its prefix
+    // for every child, so renamed counts the whole subtree.
+    assert!(edited.get("renamed").and_then(Json::as_u64).unwrap_or(0) >= 1);
+    assert!(out.exists());
+    let undo_id = edited
+        .get("undo_id")
+        .and_then(Json::as_str)
+        .expect("archive edit undo id")
+        .to_string();
+    call(
+        &mut registry,
+        "bus.undo",
+        obj(vec![("undo_id", Json::s(undo_id))]),
+    )
+    .unwrap();
+    assert!(!out.exists());
+
+    // backup.rotation_plan / store.import_preview dispatch to
+    // the facades (honest refusals here: unknown job, no store
+    // home configured), never unknown-action.
+    for (id, args) in [
+        (
+            "backup.rotation_plan",
+            obj(vec![
+                ("job_id", Json::s("nope")),
+                ("new_public_key_hex", Json::s("00".repeat(32))),
+            ]),
+        ),
+        (
+            "store.import_preview",
+            obj(vec![("bundle_text", Json::s("not a bundle"))]),
+        ),
+    ] {
+        let err = call(&mut registry, id, args).unwrap_err();
+        assert_ne!(err.code(), "unknown_action", "{id}: {err}");
+        assert_ne!(err.code(), "invalid_input", "{id}: {err}");
+    }
+    let _ = std::fs::remove_dir_all(&archive_root);
 }

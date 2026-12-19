@@ -1,5 +1,25 @@
 # Settings backends (Linux + Windows/macOS apply layer)
 
+Current counts (2026-12-19, regenerated from code): 36 registry
+extension modules render under 16 core categories; 17 host-executor
+modules apply confirmed writes to the host (input, accessibility,
+time_language, multitasking, privacy_security, search, storage,
+apps, accounts, devices, display, gaming, notifications,
+personalization, power, sound, system_update); 16 Control Panel
+applet modules have guarded file backends
+(advanced, scheduler, optimize, troubleshooting, storage_spaces,
+policy, config_editor, color, fonts, charmap, remote, power_plans,
+phone_modem, family, explorer_options, speech) and graphics_diag
+is report-only ("not probed" rows, never zero counts). The 59 core
+pages classify as 1 Live / 49 Mixed / 3 Stored / 5 Sibling /
+1 Locked; `audit_catalog()` fails any Stored page whose module has
+a host or applet backend. `crabby-shell settings applet-plan
+<module>` reports read-only plan/status from backend state with
+absent inventory as explicit "not probed" and spawns nothing.
+Sections below are dated where they describe a slice landing;
+undated slice tables describe the state as of 2026-12-18 or
+earlier and are historical where this header disagrees.
+
 Code: `crates/crabby-shell/src/settings_backends.rs` (Linux) and
 `settings_backends_platform.rs` (Windows/macOS + unified `*_for`
 entry points), wired from `settings.rs` (rows, `apply`,
@@ -118,8 +138,13 @@ returned `Effect::None` there; only the agent path applied it).
 ## Known gaps / next integration step
 
 - Display resolution/orientation apply via the direct xrandr path
-  (`apply_display_mode`/`dynamic_backend_status`), not yet through
-  `plan_display_mode`'s advertised-mode validation. Default apps
+  (`apply_display_mode`/`dynamic_backend_status`), now gated by
+  `display_mode_advertised`: when the monitor advertises a mode
+  list, an unadvertised stored resolution stays stored and never
+  reaches xrandr (honest in-row suffix); an empty mode list means
+  the probe learned nothing and the validated resolution is still
+  attempted. Routing the apply through `plan_display_mode`'s
+  runner/read-back chain remains future work. Default apps
   write `mimeapps.list` directly (real, per-user); `xdg-mime
   default` is not additionally invoked.
 - No UPower D-Bus, BlueZ, or NetworkManager D-Bus client yet;
@@ -151,9 +176,13 @@ reasons.
 Time & Language, Gaming, Accessibility, Privacy, Update), each
 with an honest backend status: Live, Mixed, Stored, Sibling
 (devmgr/services/security/firewall/recovery programs), or Locked
-(diagnostics/telemetry). `crabby-shell settings pages` lists them
-and self-audits coverage; Settings search surfaces page hits
-above row hits.
+(diagnostics/telemetry) — as of 2026-12-19: 1 Live, 44 Mixed,
+8 Stored, 5 Sibling, 1 Locked, with an audit invariant that a
+Stored page whose module has a host/applet backend fails the
+audit. `crabby-shell settings pages` lists them and self-audits
+coverage; Settings search surfaces page hits above row hits, and
+clicking a sibling page asks for confirmation, then launches the
+sibling program.
 
 Extension rows that duplicate a core setting
 (`settings_registry::core_dispatch_target`: exact native-id match
@@ -256,6 +285,14 @@ Publishing is no longer manual-only: `session-services
 verdict changes (even under `--dry-run`, which only stops the
 idle actuators; `--no-family-gate-publish` opts out), while
 `family-gate --publish` remains the one-shot manual path.
+The seam is now v2-stamped (`writer-pid` + `updated-epoch-secs`;
+v1 still parses as legacy): the loop refreshes an unchanged
+verdict at least every 120s, and login/lock judge freshness at
+consult time — a clock-skewed (>120s future) or >600s
+unrefreshed stamp fails closed even for an `allowed` verdict,
+while a young writer-gone snapshot (one-shot publish) stays
+usable until it ages out. Pid reuse can mask a dead writer;
+the age bound is the backstop.
 Round 11 adds a counts-only session-services status seam:
 `session-services --status-file PATH` publishes the loop's
 state (`starting`/`running`/`finished`), tick, executed,
@@ -270,9 +307,40 @@ without scraping its stdout. Publishing errors are counted
 are never fatal to the loop. The reader mode,
 `session-services --status --status-file PATH`, loads the
 seam and prints one summary line; it conflicts with every
-loop flag except `--status-file` (strict rc2 args, as does
+loop flag except `--status-file` and the reader-only
+judgements below (strict rc2 args, as does
 `--status-file` with `--touch-activity`), and a load/parse
-failure exits 1. The packaged unit publishes to
+failure exits 1. Seam v2 also stamps the writer pid at
+every publish (v1 still parses, unstamped), and the reader
+prints `writer-pid`, a `freshness` verdict, and `age-secs`
+on its one line: `legacy` (v1, no writer pid, freshness
+unknown), `live` (a process with the writer pid exists
+under `/proc`), `writer-gone` (starting/running but no
+such process — a crashed or killed loop; exits 1),
+`finished` (terminal; pid and age are not judged), and
+`clock-skew` (the update stamp lies ahead of the reader's
+clock beyond a small tolerance, so no age computed from
+it means anything; exits 1). The printed age is advisory
+unless the reader judges it: `--max-age-secs N`
+(reader-only, canonical decimal, `N >= 0`) makes a
+starting/running stamped seam older than `N` seconds
+`stale-age` and exits 1 (an age exactly `N` is still
+live), while without it a merely old seam is judged by
+writer liveness alone; finished and legacy seams are
+never age- or skew-judged. `--require-stamp`
+(reader-only) is the v1 sunset switch: a legacy
+unstamped seam exits 1 instead of 0, so callers that must
+not accept freshness-unknown seams can close the
+migration window, while stamped seams are judged as
+usual. Both flags without `--status`, repeated, or with
+an invalid `--max-age-secs` value are strict rc2 usage
+errors, like the rest of the CLI. Honest limits: `live`
+only proves a process with that pid exists — a recycled
+pid reads live after the real writer died, and `/proc`
+does not cross pid namespaces — and the age/skew
+verdicts are only as good as the writer's stamp and the
+reader's wall clock (an NTP step or hand-set clock can
+manufacture or mask skew). The packaged unit publishes to
 `%t/crabby-session/status.txt` under its existing
 `RuntimeDirectory=crabby-session`, still defaulting to
 `--dry-run`. A live UI consumer of the seam and live-session

@@ -22,8 +22,9 @@ Description: >-
   CPU renderer, and text engine; audited pure-Rust crypto crates, no
   C or UI frameworks). Tabs, search, previews, and nearby sharing,
   with no telemetry. The default install is the Full type:
-  CrabbyFiles core plus 14 suite apps and 15 system tools, each
-  with its own Start Menu entry; the opt-in Crabby Shell layer is
+  CrabbyFiles core plus 15 suite apps and 15 system tools (30
+  extra programs; the headless agent, installer and compat
+  tools get no Start Menu entry); the opt-in Crabby Shell layer is
   not included and never replaces the Windows shell. For
   CrabbyFiles core only, install with --custom "/TYPE=compact".
   The installer is currently unsigned, so SmartScreen will warn.

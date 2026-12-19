@@ -3,8 +3,16 @@
   Build the CrabbyFiles Microsoft Store MSIX package (unsigned).
 
 .DESCRIPTION
-  Stages crabbyfiles.exe + AppxManifest.xml + generated logo assets
-  and packs them with MakeAppx.exe from the Windows SDK.
+  Stages crabbyfiles.exe + crabby_shell.dll (the Explorer
+  thumbnail-provider COM server; it must sit beside the exe or
+  the Settings thumbnail toggle stays disabled) +
+  AppxManifest.xml + generated logo assets and packs them with
+  MakeAppx.exe from the Windows SDK. The DLL is looked up
+  beside -BinaryPath, then in target\release; a real (non-stub)
+  build without it refuses unless -AllowMissingShellDll is
+  passed, so a Store package cannot silently ship without
+  thumbnails. -StubBinary output is named *-stub.msix so a
+  pack-proof artifact cannot be mistaken for a submission.
 
   The package is intentionally UNSIGNED: the Microsoft Store
   re-signs MSIX packages after certification, so no code-signing
@@ -32,9 +40,10 @@ param(
   [switch]$StubBinary,
   [string]$IdentityName = "CrabbyFiles.Placeholder",
   [string]$Publisher = "CN=CrabbyFiles Placeholder",
-  [string]$PublisherDisplayName = "CrabbyFiles",
+  [string]$PublisherDisplayName = "CrabbyFiles Placeholder",
   [string]$Version = "",
   [string]$OutDir = "",
+  [switch]$AllowMissingShellDll,
   [switch]$SelfSign
 )
 $ErrorActionPreference = "Stop"
@@ -102,8 +111,16 @@ if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path (Join-Path $stage "Assets") | Out-Null
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 Write-Host "MSIX version: $Version  identity: $IdentityName  publisher: $Publisher"
-if ($IdentityName -like "*Placeholder*") {
-  Write-Warning "Placeholder identity: pack proof only, Partner Center will reject this package."
+# Placeholder guard covers every identity value, not just the
+# identity name: a placeholder Publisher/PublisherDisplayName
+# with a real IdentityName would still be rejected (or worse,
+# misattributed) by Partner Center.
+$placeholders = @()
+if ($IdentityName -like "*Placeholder*") { $placeholders += "-IdentityName" }
+if ($Publisher -like "*Placeholder*") { $placeholders += "-Publisher" }
+if ($PublisherDisplayName -like "*Placeholder*") { $placeholders += "-PublisherDisplayName" }
+if ($placeholders.Count -gt 0) {
+  Write-Warning "Placeholder identity value(s) $($placeholders -join ', '): pack proof only, Partner Center will reject this package."
 }
 
 # --- Binary
@@ -115,8 +132,32 @@ if ($StubBinary) {
   Write-Host "stub binary staged (CI pack proof only)"
 } else {
   if (-not $BinaryPath) { $BinaryPath = Join-Path $repo "target\release\crabbyfiles.exe" }
-  if (-not (Test-Path $BinaryPath)) { throw "binary not found: $BinaryPath (build: cargo build --release -p crabbyfiles)" }
+  if (-not (Test-Path -LiteralPath $BinaryPath -PathType Leaf)) {
+    throw "binary not found or not a regular file: $BinaryPath (build: cargo build --release -p crabbyfiles -p crabby-shell-dll)"
+  }
   Copy-Item $BinaryPath $exeDest
+  # crabby_shell.dll beside the exe (thumbnail COM server):
+  # beside -BinaryPath first, then the default release dir.
+  $binaryDir = Split-Path -Parent $BinaryPath
+  if (-not $binaryDir) { $binaryDir = "." }
+  $dllCandidates = @(
+    (Join-Path $binaryDir "crabby_shell.dll"),
+    (Join-Path $repo "target\release\crabby_shell.dll")
+  )
+  $dll = $dllCandidates | Where-Object {
+    Test-Path -LiteralPath $_ -PathType Leaf
+  } | Select-Object -First 1
+  if ($dll) {
+    Copy-Item $dll (Join-Path $stage "crabby_shell.dll")
+    Write-Host "staged crabby_shell.dll from $dll"
+  } elseif ($AllowMissingShellDll) {
+    Write-Warning "crabby_shell.dll not found and -AllowMissingShellDll given: package ships WITHOUT Explorer thumbnails (Settings toggle disabled). Do not submit this build."
+  } else {
+    throw "crabby_shell.dll not found beside $BinaryPath or in target\release (build: cargo build --release -p crabby-shell-dll; or pass -AllowMissingShellDll to ship without thumbnails)"
+  }
+}
+if ($StubBinary) {
+  Write-Warning "Stub binary: no crabby_shell.dll staged; pack proof only, output is named *-stub.msix."
 }
 
 # --- Logo assets generated from the 512px brand icon.
@@ -169,7 +210,8 @@ function Find-SdkTool([string]$Name) {
   throw "$Name not found: install the Windows 10/11 SDK"
 }
 $makeappx = Find-SdkTool "makeappx.exe"
-$msix = Join-Path $OutDir "CrabbyFiles_${Version}_x64.msix"
+$stubSuffix = if ($StubBinary) { "-stub" } else { "" }
+$msix = Join-Path $OutDir "CrabbyFiles_${Version}_x64${stubSuffix}.msix"
 if (Test-Path $msix) { Remove-Item $msix -Force }
 & $makeappx pack /d $stage /p $msix /o
 if ($LASTEXITCODE -ne 0) { throw "makeappx failed ($LASTEXITCODE)" }
