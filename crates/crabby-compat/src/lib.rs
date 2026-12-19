@@ -34,28 +34,36 @@ pub mod drag_drop;
 pub mod exec;
 pub mod file_transfer;
 pub mod gaming;
+pub mod gaming_status;
 pub mod guest_agent;
 pub mod guest_agent_client;
 pub mod guest_agent_daemon;
 pub mod guest_serve_status;
 pub mod guest_transport;
 pub mod hyprland_window_control;
+pub mod image_status;
 pub mod launch;
+pub mod learn_status;
 pub mod learning;
 pub mod lifecycle;
+pub mod lifecycle_status;
 pub mod looking_glass;
 pub mod media;
 pub mod prefix;
+pub mod prefix_status;
 pub mod probe;
 pub mod profile;
+pub mod profile_status;
 pub mod qmp;
 pub mod qmp_transport;
 pub mod spice;
+pub mod spice_client;
 pub mod swtpm;
 mod textfmt;
 pub mod vfio;
 pub mod virtio_serial;
 pub mod vm;
+pub mod vm_resources;
 pub mod vmimage;
 pub mod vmstore;
 pub mod wayland_clipboard;
@@ -65,6 +73,17 @@ pub mod window_feed;
 pub mod x11_clipboard;
 pub mod x11_enum;
 pub mod x11_window_control;
+
+pub mod prefix_drive;
+pub mod prefix_run;
+pub mod profile_copy;
+pub mod vm_clone;
+pub mod vm_disk;
+pub mod vm_firmware;
+pub mod vm_network;
+pub mod vm_shared;
+pub mod vm_status;
+pub mod vm_vfio;
 
 pub use association::{
     association_status, decide_open, install_association, parse_lnk_target, uninstall_association,
@@ -105,13 +124,18 @@ pub use guest_transport::{
     serve_session_with_files_and_window_control, ServeWindowControlOptions, TransportReport,
     WindowControlRequest, DEFAULT_MAX_MESSAGES, MAX_WINDOW_CONTROL_REQUESTS,
 };
+pub use image_status::{assess_image, ImageSnapshotStatus, ImageStatus};
 pub use launch::{
     build_launch_plan, CheckStatus, DesktopSpec, LaunchPlan, LaunchRequest, PlanCheck, PlanError,
     RuntimeChoice,
 };
+pub use learn_status::{
+    assess_learn_status, escape_stored_text, LearnStatus, ProgramStatus, RuntimeHistory,
+    STALE_AFTER_DAYS,
+};
 pub use learning::{
     classify_failure, load_store_file, program_key, save_store_file, FailureKind, FailureRecord,
-    FailureStore, LearningConsent, Recommendation, Suggestion, MAX_STORE_BYTES,
+    FailureStore, LearningConsent, Recommendation, Suggestion, MAX_SIGNATURE_LEN, MAX_STORE_BYTES,
 };
 pub use lifecycle::{
     load_ledger_file, observed_state, save_ledger_file, LifecycleLedger, LifecycleState,
@@ -139,6 +163,7 @@ pub use profile::{
     apply_store, apply_to_request, profile_templates, AppProfile, CompatSettings, DllMode,
     DllOverride, ProfileMatch, ProfileRuntime, ProfileStore, ResolvedProfile, WindowsVersion,
 };
+pub use profile_copy::{plan_profile_copy, render_profile_copy_plan, ProfileCopyPlan};
 pub use qmp::{
     parse_json, parse_message, parse_outbound, Json, PasswordProtocol, QmpCommand, QmpMessage,
     QmpSession, MAX_QMP_DEPTH, MAX_QMP_LINE_BYTES, MAX_QMP_PENDING,
@@ -167,6 +192,12 @@ pub use vm::{
     HostOs, HypervisorAvailability, HypervisorCap, HypervisorKind, LookingGlassVm, SeamlessVmSpec,
     SharedFolder, SharedFolderBackend, SnapshotPolicy, VmPlan, VmState,
 };
+pub use vm_status::{probe_vm_status, SeamReport, SeamState, VmStatusReport};
+pub use vm_resources::{
+    assess_resources, parse_meminfo, probe_host_resources, render_resource_plan,
+    render_resource_status, Fit, HostResources, KvmState, ResourceAssessment,
+};
+pub use vm_clone::{plan_vm_clone, render_vm_clone, VmClonePlan};
 pub use vmimage::{
     execute_image_plan, image_command_plan, inspect_image, load_image_registry_file,
     parse_image_size, parse_qcow2_header, parse_qemu_snapshot_list, plan_clone_image,

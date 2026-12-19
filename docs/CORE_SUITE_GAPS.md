@@ -1850,3 +1850,24 @@ resize/fit/reset, per-folder persistence, Extension sort
 key, Rating/Tags display columns, a11y sort stops following
 visible columns. Remaining Explorer debt is real-hardware
 proof only (see TESTING_BACKLOG).
+
+## Closed 2026-12-18 (Explorer network + archive-open workers, chief lane 1)
+
+Network locations and archive opening no longer run
+synchronously on the UI thread. Connect/browse/transfer/
+delete/rename/new-folder run as owned worker jobs (session
+moves to the worker and back, listing snapshot behind the
+modal progress dialog, per-item progress/cancel on tree
+walks incl. core FTP progress variants, cancel-discard for
+single transfers/listings/connects); connect outcomes are
+typed (unreachable / auth-refused / host-key unknown vs
+changed / cancelled / plain failure), host-key prompts stay
+modal on the UI thread, session passwords are scrubbed on
+failure/cancel and never logged or persisted, and remote
+delete is confirmation-gated. Archive open (incl. RAR
+volume-set load and nested archives) and single-entry open
+decode on the archive worker with password retry through
+the worker; cancel discards the result, and the
+single-entry/solid-7z limits are stated in the dialog.
+Remaining Explorer debt is real-hardware / real-server
+proof only (see TESTING_BACKLOG).

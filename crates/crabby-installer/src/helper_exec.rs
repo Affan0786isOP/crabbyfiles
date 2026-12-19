@@ -1040,6 +1040,7 @@ pub fn execute_sandbox_journaled(
                             Some(manifest.disk_serial.clone())
                         },
                         target_present: true,
+                        target_ambiguous: false,
                     },
                 );
                 refusal(
@@ -1143,6 +1144,7 @@ pub fn execute_sandbox_resume(
             Some(manifest.disk_serial.clone())
         },
         target_present: true,
+        target_ambiguous: false,
     };
     let verdict = classify(&journal, &facts);
     // Identity binding: this journal must record this exact

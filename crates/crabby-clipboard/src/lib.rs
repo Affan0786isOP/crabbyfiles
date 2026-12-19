@@ -27,7 +27,38 @@
 //! index (shingling, SimHash, MinHash, LSH), interchange
 //! formats (CF_HTML, uri-list, image containers), and a
 //! redaction vault (checksum-validated spans, reversible
-//! tokens that never store originals).
+//! tokens that never store originals), and Leap-9 depth:
+//! smart paste planning per destination (terminal/formula/
+//! tracking/bidi safety, multi-entry sequences), grid
+//! profiling/rendering/reshaping over structured tables,
+//! and value conversion (colours with WCAG contrast,
+//! dates/durations, URL dissection, unit quantities), and
+//! Leap-10 depth: a boolean/field query language with
+//! scored explanations, bulk-curation planning with a
+//! bounded undo/redo journal, capture/watcher policy
+//! simulation (echo/debounce/rate-limit decisions), and a
+//! provenance lineage graph with prune planning, and
+//! Leap-11 depth: content-addressed storage planning
+//! (chunking/dedupe, tiers, quota eviction, compaction,
+//! Merkle scrub), cross-device sync protocol planning
+//! (vector clocks, tombstones, delta batching, backoff,
+//! clock-skew guard), data-loss-prevention policy
+//! planning (rules, floors, linting, simulation),
+//! frecency ranking with diversity re-ranking and
+//! profile comparison, and script/language detection
+//! with directionality and homoglyph hygiene, and
+//! Leap-12 depth: safe Markdown conversion/outline/link
+//! audit, vCard/iCalendar card parsing/rendering,
+//! typo-tolerant fuzzy search with suggestions,
+//! cross-device handoff planning (channels, frames,
+//! resume), and retention scheduling (per-kind TTLs,
+//! grace, quiet hours, pin review), and Leap-13 depth:
+//! payload compression (LZ77 + length-limited Huffman
+//! container), cron expression parsing/projection with
+//! collision scans, braille/Morse/NATO transcription for
+//! accessibility and dictation, and structured-data
+//! conversion (JSON/YAML/TOML subsets) with JSONPath-lite
+//! queries.
 //!
 //! Pure Rust, no new dependencies. The GUI binary (`main.rs`)
 //! captures/copies through the platform clipboard and renders
@@ -42,29 +73,63 @@ pub mod agent;
 pub mod analytics;
 pub mod announce;
 pub mod bundle;
+pub mod capture;
+pub mod cards;
 pub mod codec;
 pub mod collections;
+pub mod compress;
+pub mod convert;
+pub mod cronlite;
+pub mod dataquery;
+pub mod dlp;
 pub mod exchange;
 pub mod fingerprint;
 pub mod forensics;
+pub mod frecency;
+pub mod fuzzy;
+pub mod grid;
+pub mod handoff;
 pub mod i18n;
 pub mod insights;
 pub mod interchange;
+pub mod journal;
+pub mod langdetect;
+pub mod lineage;
+pub mod markdown;
 pub mod metrics;
 pub mod mime;
 pub mod model;
+pub mod paste;
 pub mod persist;
+pub mod query;
 pub mod rich;
+pub mod schedule;
 pub mod share;
+pub mod storage;
 pub mod structured;
+pub mod syncproto;
+pub mod transcribe;
 pub mod transform;
 pub mod vault;
 pub use crabby_suite_ui::png;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, EntryView, InsightsBundle};
+pub use convert::{
+    color_report, color_report_for_entry, contrast_ratio, convert_entry_value, convert_quantity,
+    datetime_report, datetime_report_for_entry, detect_value_kind, format_duration,
+    format_duration_iso8601, format_iso8601, format_long_date, parse_color, parse_datetime,
+    parse_duration, parse_quantity, parse_url, quantity_report, quantity_report_for_entry,
+    url_report, url_report_for_entry, wcag_grade, ColorReport, DatetimeReport, Dimension, Quantity,
+    QuantityReport, Rgba, UrlParts, UrlReport, ValueKind, MAX_VALUE_BYTES,
+};
 pub use exchange::{
     export_history, import_into, ExportFormat, ExportOutcome, ImportReport, MAX_IMPORT_BYTES,
     MAX_IMPORT_ENTRIES,
+};
+pub use grid::{
+    convert_entry_grid, dedupe_grid, grid_to_aligned_text, grid_to_html, grid_to_json_records,
+    parse_grid_number, profile_grid, render_grid, select_grid_columns, sort_grid, transpose_grid,
+    GridColumnProfile, GridColumnType, GridConversion, GridFormat, MAX_GRID_OUTPUT_BYTES,
 };
 pub use insights::{
     conversion_report_for_entry, explain_match, explain_query, history_report,
@@ -78,6 +143,11 @@ pub use model::{
     classify, demo_history, looks_sensitive, masked_preview, relative_time, AddOutcome, Entry,
     EntryKind, History, HistoryStats, RetentionPolicy, Source, DEFAULT_BYTE_BUDGET,
     MAX_ENTRY_BYTES,
+};
+pub use paste::{
+    plan_paste, plan_paste_sequence, plan_paste_text, strip_ansi_escapes, strip_tracking_params,
+    PastePlan, PasteRisk, PasteSequenceOptions, PasteSequencePlan, PasteTarget, PasteWarning,
+    SequenceSeparator, MAX_PASTE_BYTES, MAX_SEQUENCE_ENTRIES,
 };
 pub use persist::{
     backup_path, deserialize_history, deserialize_history_with_report, load_history,
@@ -179,4 +249,97 @@ pub use vault::{
     nino_valid, redaction_plan_for_entry, restore_text, scan_text, sha256, ssn_parts_valid,
     tokenize_entry, tokenize_text, RedactionPlan, TokenizedText, Validation, VaultEntry, VaultKind,
     VaultSpan, MAX_VAULT_SPANS,
+};
+
+pub use capture::{
+    next_poll_interval_ms, simulate_capture, CaptureConfig, CaptureDecision, CaptureDecisionKind,
+    CaptureReport, CaptureStats, Observation, SizeBucket, MAX_OBSERVATIONS,
+};
+pub use journal::{
+    plan_bulk, BulkAction, BulkDisposition, BulkPlan, BulkStep, Journal, JournalOp, JournalReport,
+    MAX_BULK_IDS, MAX_JOURNAL_OPS,
+};
+pub use lineage::{
+    DerivationKind, Lineage, LineageEdge, LineageNode, LineageSummary, MergeReport,
+    MAX_LINEAGE_EDGES, MAX_LINEAGE_NODES,
+};
+pub use query::{
+    evaluate_entry, parse_query, query_help, search_history, search_history_parsed, FieldFilter,
+    QueryHit, QueryNode, QueryReport, MAX_QUERY_CLAUSES, MAX_QUERY_HITS,
+};
+
+pub use dlp::{
+    balanced_policy, compare_policies, destination_matrix, lint_policy, permissive_policy,
+    preset_policy, simulate_policy, strict_policy, Channel, Destination, DlpAction, DlpDecision,
+    DlpPolicy, DlpReason, DlpRule, DlpSimulation, LintFinding, LintKind, PolicyComparison,
+    MAX_DLP_ENTRIES, MAX_DLP_RULES,
+};
+pub use frecency::{
+    compare_profiles, kind_prior, project_ranking, rank_diverse, rank_frecency, score_entry,
+    staleness_report, DiverseRank, FrecencyWeights, ProfileComparison, RankMover, RankProjection,
+    RankedEntry, ScoreFactors, StaleCandidate, StalenessReport, MAX_FRECENCY_ENTRIES,
+    MAX_FRECENCY_RANKS,
+};
+pub use langdetect::{
+    analyze_entry, analyze_text, count_bidi_controls, guess_language, hygiene_report,
+    language_distribution, paste_direction, script_census, script_of, HygieneReport, Language,
+    LanguageDistribution, LanguageGuess, LanguageReport, PasteDirection, Script, ScriptCensus,
+    MAX_LANG_ENTRIES, MAX_LANG_SCAN_BYTES,
+};
+pub use storage::{
+    compare_quota_policies, merkle_root, merkle_root_hex, plan_chunks, plan_compaction,
+    plan_entry_chunks, plan_quota, plan_scrub, plan_storage, tier_for, verify_merkle_root, Chunk,
+    ChunkConfig, ChunkPlan, ChunkStrategy, CompactionPlan, EntryStorage, EvictionPolicy, QuotaPlan,
+    ScrubPlan, StoragePlan, StorageTier, TierPolicy, TierTotals, MAX_CHUNKS, MAX_STORAGE_ENTRIES,
+};
+pub use syncproto::{
+    assess_clock_skew, backoff_schedule, backoff_total_ms, manifest_from_history,
+    plan_conflict_resolutions, plan_delta, validate_device_id, ClockOrder, ConflictResolution,
+    ConflictStrategy, DeltaAction, DeltaConfig, DeltaPlan, DeltaStep, Manifest, ManifestEntry,
+    SkewAssessment, SkewVerdict, TransferBatch, VectorClock, MAX_MANIFEST_ENTRIES,
+};
+
+pub use cards::{
+    card_summary_for_entry, detect_card, event_for_entry, parse_card_datetime, parse_icalendar,
+    parse_rrule, parse_vcard, render_icalendar, render_vcard, vcard_for_entry, CalendarEvent,
+    CardDateTime, CardKind, Recurrence, VCard, MAX_CARD_INPUT_BYTES,
+};
+pub use fuzzy::{
+    classify_term, damerau_levenshtein, edit_budget, explain_fuzzy, fuzzy_search, soundex,
+    suggest_terms, FuzzyHit, FuzzyReport, Suggestion, TermMatch, MAX_FUZZY_HITS,
+};
+pub use handoff::{
+    build_frames, compare_channels, plan_handoff, plan_resume, verify_frames, HandoffChannel,
+    HandoffFrame, HandoffPlan, PlannedEntry, ResumePlan, SkipReason, MAX_HANDOFF_FRAMES,
+};
+pub use markdown::{
+    audit_links, audit_links_for_entry, convert_entry_markdown, heading_census, heading_slug,
+    html_to_markdown, is_safe_destination, markdown_outline, markdown_to_html, markdown_to_plain,
+    outline_for_entry, HeadingCensus, LinkAudit, LinkReport, MarkdownConversion, Outline,
+    OutlineHeading, MAX_MARKDOWN_INPUT_BYTES,
+};
+pub use schedule::{
+    compare_schedules, defer_out_of_quiet, in_quiet_hours, next_prune_instants, schedule_entry,
+    schedule_report, DayBucket, EntrySchedule, PolicyOutcome, RuleScope, ScheduleComparison,
+    SchedulePolicy, ScheduleReport, Stage, TtlRule, MAX_PROJECTION_DAYS,
+};
+
+pub use compress::{
+    compress_bytes, compress_entry, compress_text, decompress_bytes, decompress_to_text,
+    history_compression_report, CompressMode, CompressReport, HistoryCompressionReport,
+    MAX_COMPRESS_INPUT_BYTES, MAX_DECOMPRESS_OUTPUT_BYTES,
+};
+pub use cronlite::{
+    cron_collisions, cron_report_for_entry, CronCollision, CronCollisionReport, CronExpr,
+    CronGapStats, CronReport, MAX_CRON_NEXT,
+};
+pub use dataquery::{
+    convert_data, convert_entry_data, detect_format, emit_data, parse_data, parse_json, parse_toml,
+    parse_yaml, query_data, query_entry_data, DataFormat, DataQueryHit, DataQueryOutcome,
+    DataValue, ParseOutcome, MAX_DATA_INPUT_BYTES, MAX_QUERY_RESULTS,
+};
+pub use transcribe::{
+    from_braille, from_morse, from_nato, morse_timing, spoken_form, to_braille, to_morse, to_nato,
+    transcribe_entry, transcribe_text, MorseTiming, TranscribeMode, Transcription,
+    MAX_TRANSCRIBE_BYTES,
 };
