@@ -121,10 +121,30 @@
 //! (never silently overwritten) with the remedy named, and
 //! the write itself the same guarded atomic 0600 write as
 //! the seam, re-read afterwards to prove what landed.
-//! Concurrent writers are not locked against each other —
-//! two simultaneous adds can lose one mapping to the later
-//! rename — so this stays a one-operator-at-a-time tool,
-//! like hand-editing was. An identity beginning with `--`
+//! An `--execute` add/remove holds an advisory inter-process
+//! lock for its whole read-modify-write
+//! (`foreground-app-aliases.txt.lock` beside the alias
+//! file, created atomically with `create_new`, owner
+//! operation/pid/start-time recorded in it, mirroring
+//! crabby-backup's job lock), so concurrent executes
+//! serialize instead of silently losing one mapping to the
+//! later rename: a contender waits a bounded time for the
+//! holder, then refuses fail-closed with the owner named
+//! and nothing written. The lock is never stolen
+//! automatically — not by age, not by pid — because a
+//! crashed holder and a live one cannot be told apart
+//! safely; a crash leaves the lock file behind and the
+//! refusal names the remedy (confirm that pid is dead,
+//! remove the lock file by hand, re-run). A symlinked or
+//! non-regular lock path is refused outright, never
+//! followed. Dry runs and `--list` (and the session loop's
+//! reader) take no lock: they write nothing, and the
+//! atomic rename means a reader always sees a whole old or
+//! whole new file. The lock is advisory — a hand editor or
+//! an older binary ignores it — and exclusion relies on
+//! the filesystem honouring atomic `create_new` (`O_EXCL`),
+//! which local filesystems do and some network shares
+//! historically have not. An identity beginning with `--`
 //! cannot be passed as a CLI value (the strict flag parser
 //! reads it as a flag, as with `foreground-app --app`);
 //! such an entry can still be hand-written and is then
@@ -156,6 +176,7 @@
 //! as the account boundary around it.
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::settings_applet_backends::{read_bounded_regular, write_atomic_0600, BackendRoots};
 
@@ -719,6 +740,272 @@ fn refuse_unusable_alias_file(path: &Path, error: String) -> String {
     )
 }
 
+/// Advisory lock file for `--execute` alias writes: the
+/// alias path with `.lock` appended, beside the alias file
+/// (`foreground-app-aliases.txt.lock`).
+pub fn foreground_app_alias_lock_file(alias_path: &Path) -> PathBuf {
+    let mut raw = alias_path.as_os_str().to_owned();
+    raw.push(".lock");
+    PathBuf::from(raw)
+}
+
+/// How long an `--execute` add/remove waits for a held
+/// alias lock before refusing. The critical section is one
+/// small read plus one guarded write, so two seconds is
+/// generous for a live holder; the bound exists so a lock
+/// left by a crashed holder refuses with the owner named
+/// instead of hanging the operator forever.
+const FOREGROUND_APP_ALIAS_LOCK_WAIT: Duration = Duration::from_secs(2);
+
+/// Poll interval while waiting for a held alias lock.
+const FOREGROUND_APP_ALIAS_LOCK_POLL: Duration = Duration::from_millis(10);
+
+/// RAII guard for the alias writer lock. Dropping removes
+/// the lock file — on success, error and panic paths alike
+/// — but only if it still holds exactly this guard's owner
+/// record, so a lock that was broken by hand and re-acquired
+/// by another writer is never deleted by the old owner's
+/// drop. A process crash leaves the file behind; it is
+/// never stolen automatically (see module docs).
+#[derive(Debug)]
+struct ForegroundAppAliasLock {
+    path: PathBuf,
+    raw: String,
+}
+
+impl Drop for ForegroundAppAliasLock {
+    fn drop(&mut self) {
+        if read_alias_lock_raw(&self.path).as_deref() == Some(self.raw.as_str()) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Read a lock file's raw contents (capped; an owner record
+/// is a few short lines). A symlinked or non-regular lock
+/// path reads as `None`: never followed, never interpreted.
+fn read_alias_lock_raw(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let md = std::fs::symlink_metadata(path).ok()?;
+    if md.file_type().is_symlink() || !md.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(4096)
+        .read_to_end(&mut buf)
+        .ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Owner summary from a lock file's record, for the refusal
+/// message: diagnostics for the human stale-lock decision,
+/// never a stealing decision. `None` when the record is
+/// absent or unparseable (crashed mid-write, or not ours).
+fn describe_alias_lock_owner(path: &Path) -> Option<String> {
+    let raw = read_alias_lock_raw(path)?;
+    let mut operation = None;
+    let mut pid = None;
+    let mut started = None;
+    for line in raw.lines() {
+        let (key, value) = line.split_once(' ')?;
+        let value = value.trim();
+        if value.is_empty() || value.len() > 64 || value.chars().any(|c| c.is_control()) {
+            return None;
+        }
+        match key {
+            "operation" => operation = Some(value.to_string()),
+            "pid" => pid = value.parse::<u32>().ok(),
+            "started" => started = value.parse::<u64>().ok(),
+            // Header, token and any future keys are ignored.
+            _ => {}
+        }
+    }
+    Some(format!(
+        "{} by pid {} since epoch {}",
+        operation?, pid?, started?
+    ))
+}
+
+/// Refuse when any existing component of `dir` is a symlink
+/// or not a directory (or a `..` walks out of the intended
+/// tree), mirroring the guarded-IO parent check the alias
+/// read/write already apply, so creating the lock — or the
+/// parent chain for it — cannot be redirected through a
+/// planted link. Missing components are fine.
+fn refuse_symlinked_alias_parent(dir: &Path) -> Result<(), String> {
+    let mut cur = PathBuf::new();
+    for comp in dir.components() {
+        if comp == std::path::Component::ParentDir {
+            return Err(format!(
+                "{} contains a parent-directory component; refusing",
+                dir.display()
+            ));
+        }
+        cur.push(comp.as_os_str());
+        match std::fs::symlink_metadata(&cur) {
+            Ok(md) => {
+                if md.file_type().is_symlink() {
+                    return Err(format!("{} is a symlink; refusing", cur.display()));
+                }
+                if !md.is_dir() {
+                    return Err(format!("{} is not a directory; refusing", cur.display()));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("could not stat {}: {e}", cur.display())),
+        }
+    }
+    Ok(())
+}
+
+/// Acquire the alias writer lock for one `--execute`
+/// read-modify-write, waiting up to `wait` for a live holder
+/// to release, then refusing fail-closed with the owner
+/// named and nothing written. `create_new` is the atomic
+/// test-and-set (and itself refuses a planted symlink at
+/// the lock path); a symlinked or non-regular lock path is
+/// refused immediately rather than waited on, since no
+/// holder of ours ever creates one. A stale-looking lock
+/// is never stolen: the refusal names the manual remedy.
+///
+/// `create_parent` mirrors the writer's existing contract:
+/// an add creates a missing parent chain (guarded) so the
+/// lock can sit beside the alias file, while a remove
+/// creates nothing — with the parent absent the alias file
+/// cannot exist, reported as `Ok(None)` for the caller to
+/// refuse as a missing alias file.
+fn acquire_foreground_app_alias_lock(
+    alias_path: &Path,
+    operation: &str,
+    wait: Duration,
+    create_parent: bool,
+) -> Result<Option<ForegroundAppAliasLock>, String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let lock_path = foreground_app_alias_lock_file(alias_path);
+    let dir = alias_path.parent().unwrap_or_else(|| Path::new("."));
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    refuse_symlinked_alias_parent(dir)?;
+    match std::fs::symlink_metadata(dir) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !create_parent {
+                return Ok(None);
+            }
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+            refuse_symlinked_alias_parent(dir)?;
+        }
+        Err(e) => return Err(format!("could not stat {}: {e}", dir.display())),
+    }
+
+    let started = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let raw = format!(
+        "crabby-foreground-app-alias lock v1\noperation {operation}\npid {}\nstarted {started}\ntoken {}-{nanos:x}-{}\n",
+        std::process::id(),
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed),
+    );
+
+    let deadline = Instant::now() + wait;
+    loop {
+        // A symlinked or non-regular lock path is never a
+        // holder of ours: refuse at once, victim intact,
+        // instead of waiting out the bound. (The create_new
+        // below is still the atomic test-and-set, so a link
+        // planted after this check is refused by O_EXCL and
+        // then seen here on the next pass.)
+        match std::fs::symlink_metadata(&lock_path) {
+            Ok(md) if md.file_type().is_symlink() => {
+                return Err(format!(
+                    "{} is a symlink; refusing to lock through it — move it aside and \
+                     re-run; nothing written",
+                    lock_path.display()
+                ));
+            }
+            Ok(md) if !md.is_file() => {
+                return Err(format!(
+                    "{} is not a regular file; refusing to use it as the alias lock — \
+                     move it aside and re-run; nothing written",
+                    lock_path.display()
+                ));
+            }
+            _ => {}
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&lock_path) {
+            Ok(mut file) => {
+                let written = (|| -> std::io::Result<()> {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+                    }
+                    file.write_all(raw.as_bytes())?;
+                    file.sync_all()
+                })();
+                if let Err(e) = written {
+                    drop(file);
+                    let _ = std::fs::remove_file(&lock_path);
+                    return Err(format!(
+                        "could not write alias lock {}: {e}; nothing written",
+                        lock_path.display()
+                    ));
+                }
+                return Ok(Some(ForegroundAppAliasLock {
+                    path: lock_path,
+                    raw,
+                }));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let owner = describe_alias_lock_owner(&lock_path).unwrap_or_else(|| {
+                        "owner record unreadable or incomplete (crashed mid-write, or \
+                         not a Crabby lock)"
+                            .to_string()
+                    });
+                    return Err(format!(
+                        "alias {operation} refused: {} is held ({owner}); another writer \
+                         may be running — wait and re-run, or if that process is dead, \
+                         remove the lock file by hand and re-run; locks are never stolen \
+                         automatically; nothing written",
+                        lock_path.display()
+                    ));
+                }
+                std::thread::sleep(FOREGROUND_APP_ALIAS_LOCK_POLL.min(deadline - now));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "could not create alias lock {}: {e}; nothing written",
+                    lock_path.display()
+                ));
+            }
+        }
+    }
+}
+
 /// Shared tail of add/remove: prove the candidate text
 /// reads back through the real reader as exactly the
 /// expected entries (caps included), then — only on
@@ -726,8 +1013,10 @@ fn refuse_unusable_alias_file(path: &Path, error: String) -> String {
 /// (temp `create_new` beside the target, rename, symlinked
 /// parent/target refused, missing parents created guarded)
 /// and re-read the file through the reader to prove what
-/// landed is what was planned. A dry run creates nothing,
-/// not even a missing parent directory.
+/// landed is what was planned. On `execute` the caller
+/// holds the alias lock across this and the load that
+/// planned the candidate. A dry run creates nothing, not
+/// even a missing parent directory.
 fn finish_foreground_app_alias_change(
     path: &Path,
     candidate: &str,
@@ -787,13 +1076,41 @@ fn finish_foreground_app_alias_change(
 /// present-but-corrupt or symlinked file is refused with
 /// the fix-or-move-aside remedy and left byte-for-byte
 /// intact; the entry and byte caps refuse the whole add.
+/// With `execute` the whole read-modify-write runs under
+/// the advisory alias lock (bounded wait, then a
+/// fail-closed refusal naming the holder); a dry run takes
+/// no lock and creates nothing.
 pub fn add_foreground_app_alias(
     path: &Path,
     producer: &str,
     allowed: &str,
     execute: bool,
 ) -> Result<ForegroundAppAliasChange, String> {
+    add_foreground_app_alias_with_lock_wait(
+        path,
+        producer,
+        allowed,
+        execute,
+        FOREGROUND_APP_ALIAS_LOCK_WAIT,
+    )
+}
+
+fn add_foreground_app_alias_with_lock_wait(
+    path: &Path,
+    producer: &str,
+    allowed: &str,
+    execute: bool,
+    lock_wait: Duration,
+) -> Result<ForegroundAppAliasChange, String> {
     validate_foreground_app_alias(producer, allowed)?;
+    // Held until the change is written and re-read (or
+    // refused): the load below must see the file the lock
+    // serializes, not a stale pre-lock snapshot.
+    let _lock = if execute {
+        acquire_foreground_app_alias_lock(path, "add", lock_wait, true)?
+    } else {
+        None
+    };
     let existing = load_foreground_app_alias_text(path)
         .map_err(|error| refuse_unusable_alias_file(path, error))?;
     let existed = existing.is_some();
@@ -848,15 +1165,51 @@ pub fn add_foreground_app_alias(
 /// so removing the last alias leaves a present, valid,
 /// comments-only file that maps nothing. An absent file or
 /// an unmapped producer is refused by name (nothing is
-/// created), and a present-but-corrupt or symlinked file
-/// is refused with the fix-or-move-aside remedy and left
-/// byte-for-byte intact.
+/// created, not even a missing parent directory), and a
+/// present-but-corrupt or symlinked file is refused with
+/// the fix-or-move-aside remedy and left byte-for-byte
+/// intact. With `execute` the whole read-modify-write runs
+/// under the advisory alias lock (bounded wait, then a
+/// fail-closed refusal naming the holder); a dry run takes
+/// no lock and creates nothing.
 pub fn remove_foreground_app_alias(
     path: &Path,
     producer: &str,
     execute: bool,
 ) -> Result<ForegroundAppAliasChange, String> {
+    remove_foreground_app_alias_with_lock_wait(
+        path,
+        producer,
+        execute,
+        FOREGROUND_APP_ALIAS_LOCK_WAIT,
+    )
+}
+
+fn remove_foreground_app_alias_with_lock_wait(
+    path: &Path,
+    producer: &str,
+    execute: bool,
+    lock_wait: Duration,
+) -> Result<ForegroundAppAliasChange, String> {
     validate_foreground_app_alias_producer(producer)?;
+    // Held until the change is written and re-read (or
+    // refused), as in the add path. A missing parent means
+    // no alias file can exist: refuse without creating the
+    // parent chain just to hold a lock in it.
+    let _lock = if execute {
+        match acquire_foreground_app_alias_lock(path, "remove", lock_wait, false)? {
+            Some(lock) => Some(lock),
+            None => {
+                return Err(format!(
+                    "{}: no alias file exists, so producer {producer:?} has no alias to \
+                     remove; nothing written",
+                    path.display()
+                ));
+            }
+        }
+    } else {
+        None
+    };
     let existing = load_foreground_app_alias_text(path)
         .map_err(|error| refuse_unusable_alias_file(path, error))?;
     let Some((text, aliases)) = existing else {
@@ -1693,6 +2046,283 @@ mod tests {
         let error = add_foreground_app_alias(&path, "Firefox", "Browser", true).unwrap_err();
         assert!(error.contains("exceeds"), "{error}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), padded);
+    }
+
+    #[test]
+    fn alias_writer_concurrent_execute_adds_lose_nothing() {
+        // Regression: concurrent --execute adds are a
+        // read-modify-write; without locking, interleaved
+        // writers base their candidate on the same stale
+        // file and the later rename silently drops the
+        // earlier mapping (lost update).
+        let temp = TempDir::new("alias-writer-concurrent");
+        let path = temp.aliases();
+        std::fs::write(&path, "Firefox\tBrowser\n").unwrap();
+        const WRITERS: usize = 8;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(WRITERS));
+        let mut handles = Vec::new();
+        for i in 0..WRITERS {
+            let path = path.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                add_foreground_app_alias(
+                    &path,
+                    &format!("Producer{i}"),
+                    &format!("Allowed{i}"),
+                    true,
+                )
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap().unwrap();
+        }
+        let aliases = load_foreground_app_aliases(&path).unwrap().unwrap();
+        assert_eq!(aliases.len(), WRITERS + 1, "{:?}", aliases.entries());
+        assert_eq!(aliases.get("Firefox"), Some("Browser"));
+        for i in 0..WRITERS {
+            assert_eq!(
+                aliases.get(&format!("Producer{i}")),
+                Some(format!("Allowed{i}").as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn alias_writer_concurrent_execute_adds_and_removes_serialize() {
+        let temp = TempDir::new("alias-writer-concurrent-mixed");
+        let path = temp.aliases();
+        std::fs::write(&path, "Keep\tKept\nDropA\tA\nDropB\tB\n").unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for producer in ["DropA", "DropB"] {
+            let path = path.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                remove_foreground_app_alias(&path, producer, true).map(|_| ())
+            }));
+        }
+        for (producer, allowed) in [("NewA", "A2"), ("NewB", "B2")] {
+            let path = path.clone();
+            let barrier = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                add_foreground_app_alias(&path, producer, allowed, true).map(|_| ())
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap().unwrap();
+        }
+        let aliases = load_foreground_app_aliases(&path).unwrap().unwrap();
+        assert_eq!(aliases.len(), 3, "{:?}", aliases.entries());
+        assert_eq!(aliases.get("Keep"), Some("Kept"));
+        assert_eq!(aliases.get("DropA"), None);
+        assert_eq!(aliases.get("DropB"), None);
+        assert_eq!(aliases.get("NewA"), Some("A2"));
+        assert_eq!(aliases.get("NewB"), Some("B2"));
+        assert!(
+            !foreground_app_alias_lock_file(&path).exists(),
+            "lock released after concurrent writers finish"
+        );
+    }
+
+    #[test]
+    fn alias_writer_held_lock_refuses_execute_and_is_never_stolen() {
+        let temp = TempDir::new("alias-writer-lock-held");
+        let path = temp.aliases();
+        std::fs::write(&path, "Firefox\tBrowser\n").unwrap();
+        let lock_path = foreground_app_alias_lock_file(&path);
+        assert_eq!(lock_path, temp.base.join("foreground-app-aliases.txt.lock"));
+        // A stale-looking leftover: dead pid, ancient start.
+        // Age and pid never make it stealable.
+        let stale = "crabby-foreground-app-alias lock v1\noperation add\npid 999999\n\
+                     started 1\ntoken dead-token\n";
+        std::fs::write(&lock_path, stale).unwrap();
+        let short = Duration::from_millis(60);
+        let error = add_foreground_app_alias_with_lock_wait(&path, "Paint", "Drawing", true, short)
+            .unwrap_err();
+        assert!(error.contains("is held"), "{error}");
+        assert!(error.contains("pid 999999"), "{error}");
+        assert!(error.contains("never stolen"), "{error}");
+        assert!(error.contains("nothing written"), "{error}");
+        let error =
+            remove_foreground_app_alias_with_lock_wait(&path, "Firefox", true, short).unwrap_err();
+        assert!(error.contains("is held"), "{error}");
+        // Fail-closed: alias file and lock both byte-intact.
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "Firefox\tBrowser\n"
+        );
+        assert_eq!(std::fs::read_to_string(&lock_path).unwrap(), stale);
+        // Dry runs and listing take no lock and are unaffected.
+        let plan = add_foreground_app_alias(&path, "Paint", "Drawing", false).unwrap();
+        assert!(!plan.written);
+        let plan = remove_foreground_app_alias(&path, "Firefox", false).unwrap();
+        assert!(!plan.written);
+        assert_eq!(
+            load_foreground_app_aliases(&path)
+                .unwrap()
+                .unwrap()
+                .get("Firefox"),
+            Some("Browser")
+        );
+        assert_eq!(std::fs::read_to_string(&lock_path).unwrap(), stale);
+        // The documented manual remedy works: remove the
+        // dead holder's lock, re-run, succeed, lock released.
+        std::fs::remove_file(&lock_path).unwrap();
+        add_foreground_app_alias(&path, "Paint", "Drawing", true).unwrap();
+        assert!(!lock_path.exists(), "lock released after success");
+        assert_eq!(
+            load_foreground_app_aliases(&path)
+                .unwrap()
+                .unwrap()
+                .get("Paint"),
+            Some("Drawing")
+        );
+    }
+
+    #[test]
+    fn alias_writer_lock_record_and_bounded_wait_then_proceeds() {
+        let temp = TempDir::new("alias-writer-lock-wait");
+        let path = temp.aliases();
+        std::fs::write(&path, "Firefox\tBrowser\n").unwrap();
+        let lock_path = foreground_app_alias_lock_file(&path);
+        // Hold the lock as another writer would; the record
+        // names operation, pid and start time, owner-only.
+        let guard =
+            acquire_foreground_app_alias_lock(&path, "add", Duration::from_millis(60), true)
+                .unwrap()
+                .unwrap();
+        let record = std::fs::read_to_string(&lock_path).unwrap();
+        assert!(record.contains("operation add"), "{record}");
+        assert!(
+            record.contains(&format!("pid {}", std::process::id())),
+            "{record}"
+        );
+        assert!(record.contains("started "), "{record}");
+        assert!(record.contains("token "), "{record}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&lock_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "lock file is owner-only");
+        }
+        // A contender whose wait expires refuses, file intact.
+        let error = add_foreground_app_alias_with_lock_wait(
+            &path,
+            "Paint",
+            "Drawing",
+            true,
+            Duration::from_millis(60),
+        )
+        .unwrap_err();
+        assert!(error.contains("is held"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "Firefox\tBrowser\n"
+        );
+        drop(guard);
+        assert!(!lock_path.exists(), "lock released on guard drop");
+        // A contender that waits within the bound proceeds
+        // once the holder releases, basing its change on the
+        // holder's landed file rather than a stale snapshot.
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel::<()>();
+        let holder_path = path.clone();
+        let holder = std::thread::spawn(move || {
+            let guard = acquire_foreground_app_alias_lock(
+                &holder_path,
+                "add",
+                Duration::from_secs(2),
+                true,
+            )
+            .unwrap()
+            .unwrap();
+            acquired_tx.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(250));
+            drop(guard);
+        });
+        acquired_rx.recv().unwrap();
+        let done = add_foreground_app_alias(&path, "Paint", "Drawing", true).unwrap();
+        assert!(done.written);
+        holder.join().unwrap();
+        assert!(!lock_path.exists());
+        let aliases = load_foreground_app_aliases(&path).unwrap().unwrap();
+        assert_eq!(aliases.get("Firefox"), Some("Browser"));
+        assert_eq!(aliases.get("Paint"), Some("Drawing"));
+    }
+
+    #[test]
+    fn alias_writer_lock_released_after_failure_and_dry_run_creates_none() {
+        let temp = TempDir::new("alias-writer-lock-release");
+        let path = temp.aliases();
+        let lock_path = foreground_app_alias_lock_file(&path);
+        // Dry run on an absent file creates neither file nor lock.
+        add_foreground_app_alias(&path, "Firefox", "Browser", false).unwrap();
+        assert!(!path.exists());
+        assert!(!lock_path.exists(), "dry run takes no lock");
+        // Success releases.
+        add_foreground_app_alias(&path, "Firefox", "Browser", true).unwrap();
+        assert!(!lock_path.exists());
+        // Refusals under the lock release it too: duplicate
+        // add, unmapped remove, corrupt existing file.
+        assert!(add_foreground_app_alias(&path, "Firefox", "Web", true).is_err());
+        assert!(!lock_path.exists(), "released after duplicate refusal");
+        assert!(remove_foreground_app_alias(&path, "Paint", true).is_err());
+        assert!(!lock_path.exists(), "released after unmapped refusal");
+        std::fs::write(&path, "not a mapping\n").unwrap();
+        assert!(add_foreground_app_alias(&path, "Paint", "Drawing", true).is_err());
+        assert!(!lock_path.exists(), "released after corrupt refusal");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not a mapping\n");
+        // Remove against an absent file in an existing
+        // directory refuses and leaves no lock behind.
+        std::fs::remove_file(&path).unwrap();
+        let error = remove_foreground_app_alias(&path, "Firefox", true).unwrap_err();
+        assert!(error.contains("no alias file exists"), "{error}");
+        assert!(!lock_path.exists());
+        assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn alias_writer_symlinked_lock_refused_victim_intact() {
+        let temp = TempDir::new("alias-writer-lock-symlink");
+        let path = temp.aliases();
+        std::fs::write(&path, "Firefox\tBrowser\n").unwrap();
+        let lock_path = foreground_app_alias_lock_file(&path);
+        // Lock path symlinked at a victim: refused outright,
+        // never followed, waited on, or written through.
+        let victim = temp.base.join("victim.txt");
+        std::fs::write(&victim, "victim\n").unwrap();
+        std::os::unix::fs::symlink(&victim, &lock_path).unwrap();
+        let error = add_foreground_app_alias(&path, "Paint", "Drawing", true).unwrap_err();
+        assert!(error.contains("symlink"), "{error}");
+        assert!(error.contains("nothing written"), "{error}");
+        let error = remove_foreground_app_alias(&path, "Firefox", true).unwrap_err();
+        assert!(error.contains("symlink"), "{error}");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "victim\n");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "Firefox\tBrowser\n"
+        );
+        assert!(lock_path
+            .symlink_metadata()
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        // A dangling symlink at the lock path refuses too,
+        // and its target is not created.
+        std::fs::remove_file(&lock_path).unwrap();
+        let dangling_target = temp.base.join("dangling-target.txt");
+        std::os::unix::fs::symlink(&dangling_target, &lock_path).unwrap();
+        assert!(add_foreground_app_alias(&path, "Paint", "Drawing", true).is_err());
+        assert!(!dangling_target.exists());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "Firefox\tBrowser\n"
+        );
+        // Dry runs ignore the planted link entirely.
+        assert!(add_foreground_app_alias(&path, "Paint", "Drawing", false).is_ok());
     }
 
     #[test]
