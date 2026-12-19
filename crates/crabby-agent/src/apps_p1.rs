@@ -3404,7 +3404,7 @@ impl SemanticApp for MailApp {
                     false,
                     &[
                         ("local_vcards", "string", true),
-                        ("state_text", "string", false),
+                        ("state_text", "string", true),
                         ("listing_xml", "string", true),
                         ("allow_deletes", "boolean", false),
                         ("full_listing", "boolean", false),
@@ -4927,7 +4927,7 @@ impl SemanticApp for MailApp {
                     .api
                     .carddav_sync_preview(
                         arg_str(args, "local_vcards")?,
-                        opt_str(args, "state_text").unwrap_or(""),
+                        arg_str(args, "state_text")?,
                         arg_str(args, "listing_xml")?,
                         opt_bool(args, "allow_deletes", false),
                         opt_bool(args, "full_listing", false),

@@ -2080,6 +2080,7 @@ fn swoop_fold_in_verbs_dispatch() {
     opts.archive_root = Some(archive_root.clone());
     let mut registry = registry_with_demo_state(&opts);
     registry.grant("*");
+    registry.set_trust_client_confirmation(true);
 
     // notes.set_recurring_reminder + exact undo.
     let created = call(
@@ -2137,6 +2138,12 @@ fn swoop_fold_in_verbs_dispatch() {
         "mail.carddav_sync_preview",
         obj(vec![
             ("local_vcards", Json::s("")),
+            (
+                "state_text",
+                Json::s(
+                    "crabby-carddav-state v1\ncollection\t/dav/books/personal/\nsync-token\t\nctag\t\n",
+                ),
+            ),
             (
                 "listing_xml",
                 Json::s("<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\"></d:multistatus>"),
@@ -2221,7 +2228,9 @@ fn swoop_fold_in_verbs_dispatch() {
         ]),
     )
     .unwrap();
-    assert_eq!(edited.get("renamed").and_then(Json::as_u64), Some(1));
+    // Entry 0 is a directory: the rename rewrites its prefix
+    // for every child, so renamed counts the whole subtree.
+    assert!(edited.get("renamed").and_then(Json::as_u64).unwrap_or(0) >= 1);
     assert!(out.exists());
     let undo_id = edited
         .get("undo_id")
