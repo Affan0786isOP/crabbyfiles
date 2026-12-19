@@ -135,12 +135,13 @@ highlight/note/underline/strikeout/free-text; signing seed
   update (full_name=Ada Lovelace, agree=Yes, color=blue;
   byte-equal to the generator pinned in
   `../third_party_fixtures.rs`). Verified with poppler
-  24.02 on 2026-12-17: `pdfinfo` Title/Author,
-  `Form: AcroForm`, 3 pages; `pdftotext` extracts the
-  regenerated appearance text "Ada Lovelace" on page 1;
-  `pdftoppm` renders cleanly. Appearance text is Helvetica
-  sized to the widget; the document `/DA` styling is not
-  reproduced (recorded limit).
+  on 2026-12-19 (regenerated after `/DA` size/colour, `/Q`
+  alignment and comb appearances landed): `pdfinfo`
+  Title, `Form: AcroForm`, 3 pages; `pdftotext` extracts
+  the regenerated appearance text "Ada Lovelace" on page 1;
+  `pdftoppm` renders cleanly. Appearance text honours the
+  document `/DA` size/colour and `/Q` alignment; the DA
+  font name is substituted with Helvetica (recorded limit).
 - `crabby-signed.pdf` — `sign_pdf` incremental update
   (Ed25519 detached CMS, RFC 8419). Poppler `pdfsig`
   parses the signature field, signer CN, signing time,

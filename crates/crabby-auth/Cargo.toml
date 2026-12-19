@@ -13,3 +13,7 @@ description = "Shared login/lock model: length-only masked entry, lockout/backof
 greetd-ipc = []
 
 [dependencies]
+# Signature verification primitives (ECDSA P-256, Ed25519, RSA
+# PKCS#1 v1.5) for passkey assertion verification; already a
+# workspace crate used by login/lock/security/shell.
+foundation = { path = "../foundation" }
