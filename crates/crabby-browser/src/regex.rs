@@ -61,7 +61,7 @@
 //! required empty iterations of a backreference-containing atom
 //! (e.g. `(?:(?=(a))(?=\1)){100000}`) error instead of recursing
 //! once per iteration (backreference-free atoms are shortcut);
-//! and live matcher frames past 512 error, which bounds long
+//! and live matcher frames past 384 error, which bounds long
 //! concatenations and repetitions of non-trivial atoms.
 //! Single-char/class/literal repetitions (`a+`, `\d+`,
 //! `(?:abc)*`) and literal runs are scanned iteratively, so
@@ -86,7 +86,12 @@ pub const MAX_PATTERN_DEPTH: usize = 64;
 /// Past the cap the search errors honestly (like the step
 /// budget) instead of aborting. Single-char and literal
 /// repetitions are scanned iteratively and never hit this.
-pub const MAX_MATCH_DEPTH: usize = 512;
+/// 384, not more: matcher frames are large (continuation
+/// closures, capture snapshots), and 512 live frames
+/// overflow a 2 MiB thread stack in debug builds before
+/// the cap trips; the cap must trip first on any thread
+/// the matcher can run on (shell threads included).
+pub const MAX_MATCH_DEPTH: usize = 384;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Match {
@@ -2263,14 +2268,16 @@ mod tests {
 
     #[test]
     fn long_concat_and_group_repeat_error_instead_of_crashing() {
-        // 600 non-foldable atoms: concatenation recursion is
+        // 300 non-foldable atoms (2 live frames each, past
+        // the 384-frame cap; pattern stays under the
+        // 4096-char compile cap): concatenation recursion is
         // bounded by the live-frame cap, an honest error.
         // (Plain `(?:a)` repeats fold into one literal node
         // and match iteratively instead.)
-        let pattern = "(?:a|b)".repeat(600);
+        let pattern = "(?:a|b)".repeat(300);
         let re = Regex::compile(&pattern, "").unwrap();
         let err = re
-            .find_from(&"a".repeat(600), 0)
+            .find_from(&"a".repeat(300), 0)
             .expect_err("frame cap must trip");
         assert!(err.contains("cap"), "{err}");
         // Repetition of a capturing group recurses per

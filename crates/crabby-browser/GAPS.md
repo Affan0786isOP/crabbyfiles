@@ -86,7 +86,7 @@ what is real today; this file is the owed list.
   eval/exec nesting caps, expression-chain cap, DOM depth
   256 on appendChild with cycle rejection, cyclic
   JSON.stringify throws TypeError, regex group nesting 64 /
-  matcher frames 512 (simple repeats iterative), media
+  matcher frames 384 (simple repeats iterative), media
   condition nesting 32, `@supports` group nesting 32
   (`not`/`and`/`or` chains iterative), media `calc()`
   factor nesting 32, selector combinator chains 64,
