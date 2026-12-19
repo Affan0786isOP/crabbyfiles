@@ -231,7 +231,8 @@ impl<'a> Tiff<'a> {
         // A first-IFD offset past EOF (or into the header)
         // is corrupt; without this, offset arithmetic on a
         // near-usize::MAX BigTIFF offset can overflow.
-        if ifd0 < 8 || ifd0 >= data.len() {
+        let header_len = if t.big { 16 } else { 8 };
+        if ifd0 < header_len || ifd0 >= data.len() {
             return Err("TIFF image directory offset is outside the file".into());
         }
         Ok((t, ifd0))
@@ -395,6 +396,47 @@ impl<'a> Tiff<'a> {
         self.tag(entries, tag).and_then(|v| v.into_iter().next())
     }
 
+    /// Like `tag`, but a present-yet-unreadable entry
+    /// (value array past EOF, zero count, non-numeric type)
+    /// is a named error instead of looking absent: falling
+    /// back to defaults would fabricate geometry (1-bit
+    /// samples, uncompressed, 4:4:4) the file never said.
+    fn tag_checked(&self, entries: &[Entry], tag: u16) -> Result<Option<Vec<i64>>, String> {
+        match entries.iter().find(|e| e.tag == tag) {
+            None => Ok(None),
+            Some(e) => {
+                let v = self.values(e);
+                if v.is_empty() {
+                    Err(format!(
+                        "TIFF tag {tag} is present but its value is unreadable"
+                    ))
+                } else {
+                    Ok(Some(v))
+                }
+            }
+        }
+    }
+
+    fn tag1_checked(&self, entries: &[Entry], tag: u16) -> Result<Option<i64>, String> {
+        Ok(self
+            .tag_checked(entries, tag)?
+            .and_then(|v| v.into_iter().next()))
+    }
+
+    fn rationals_checked(&self, entries: &[Entry], tag: u16) -> Result<Vec<f64>, String> {
+        if entries.iter().any(|e| e.tag == tag) {
+            let v = self.rationals(entries, tag);
+            if v.is_empty() {
+                return Err(format!(
+                    "TIFF tag {tag} is present but its value is unreadable"
+                ));
+            }
+            Ok(v)
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
     /// RATIONAL (type 5) / SRATIONAL (type 10) values as f64.
     /// A zero denominator yields 0, matching libtiff's
     /// tolerance for the coefficient tags that use these.
@@ -556,12 +598,12 @@ fn header(t: &Tiff, entries: &[Entry]) -> Result<Header, String> {
             MAX_PIXELS / (1024 * 1024)
         ));
     }
-    let spp = t.tag1(entries, 277).unwrap_or(1);
+    let spp = t.tag1_checked(entries, 277)?.unwrap_or(1);
     if !(1..=8).contains(&spp) {
         return Err(format!("TIFF SamplesPerPixel {spp} is not supported (1-8)"));
     }
     let spp = spp as usize;
-    let mut bits: Vec<u16> = match t.tag(entries, 258) {
+    let mut bits: Vec<u16> = match t.tag_checked(entries, 258)? {
         Some(v) => {
             let mut out = Vec::with_capacity(v.len());
             for &x in &v {
@@ -581,20 +623,20 @@ fn header(t: &Tiff, entries: &[Entry]) -> Result<Header, String> {
         return Err("TIFF BitsPerSample does not cover every sample".into());
     }
     bits.truncate(spp);
-    let compression = u16::try_from(t.tag1(entries, 259).unwrap_or(1))
+    let compression = u16::try_from(t.tag1_checked(entries, 259)?.unwrap_or(1))
         .map_err(|_| "TIFF Compression value is out of range".to_string())?;
     let photometric = t
         .tag1(entries, 262)
         .and_then(|v| u16::try_from(v).ok())
         .ok_or("TIFF PhotometricInterpretation is missing or out of range")?;
-    let planar = u16::try_from(t.tag1(entries, 284).unwrap_or(1))
+    let planar = u16::try_from(t.tag1_checked(entries, 284)?.unwrap_or(1))
         .map_err(|_| "TIFF PlanarConfiguration value is out of range".to_string())?;
     if planar != 1 && planar != 2 {
         return Err(format!(
             "TIFF PlanarConfiguration {planar} is not supported"
         ));
     }
-    let mut sample_format: Vec<u16> = match t.tag(entries, 339) {
+    let mut sample_format: Vec<u16> = match t.tag_checked(entries, 339)? {
         Some(v) => v
             .iter()
             .map(|&x| u16::try_from(x).unwrap_or(u16::MAX))
@@ -630,7 +672,7 @@ fn header(t: &Tiff, entries: &[Entry]) -> Result<Header, String> {
         .tag(entries, 320)
         .map(|v| v.iter().map(|&x| x.clamp(0, 65535) as u16).collect())
         .unwrap_or_default();
-    let tile = match (t.tag1(entries, 322), t.tag1(entries, 323)) {
+    let tile = match (t.tag1_checked(entries, 322)?, t.tag1_checked(entries, 323)?) {
         (Some(w), Some(h)) => {
             if w <= 0 || h <= 0 {
                 return Err(format!("TIFF tile dimensions {w}x{h} are not positive"));
@@ -660,7 +702,7 @@ fn header(t: &Tiff, entries: &[Entry]) -> Result<Header, String> {
     } else {
         (273, 279) // StripOffsets / StripByteCounts
     };
-    let raw_offsets = t.tag(entries, off_tag).unwrap_or_default();
+    let raw_offsets = t.tag_checked(entries, off_tag)?.unwrap_or_default();
     // A negative (SLONG/SLONG8) offset clamped to 0 would
     // decode the TIFF header as pixels; an offset into the
     // header is likewise forged.
@@ -676,7 +718,7 @@ fn header(t: &Tiff, entries: &[Entry]) -> Result<Header, String> {
             "TIFF is missing StripOffsets".into()
         });
     }
-    let raw_counts = t.tag(entries, count_tag);
+    let raw_counts = t.tag_checked(entries, count_tag)?;
     let byte_counts_present = raw_counts.is_some();
     let raw_counts = raw_counts.unwrap_or_default();
     // A negative byte count clamped to 0 used to mean "read
@@ -695,9 +737,9 @@ fn header(t: &Tiff, entries: &[Entry]) -> Result<Header, String> {
             }
         })
         .unwrap_or(height);
-    let subsampling = t.tag(entries, 530).unwrap_or_default();
-    let coefficients = t.rationals(entries, 529);
-    let reference = t.rationals(entries, 532);
+    let subsampling = t.tag_checked(entries, 530)?.unwrap_or_default();
+    let coefficients = t.rationals_checked(entries, 529)?;
+    let reference = t.rationals_checked(entries, 532)?;
     // Reference defaults are stated for 8-bit samples; scale
     // them to this file's sample range when the tag is absent.
     let full = ((1u64 << bits[0].min(32)) - 1) as f64;
@@ -733,12 +775,12 @@ fn header(t: &Tiff, entries: &[Entry]) -> Result<Header, String> {
         photometric,
         spp,
         planar,
-        fill_order: match t.tag1(entries, 266).unwrap_or(1) {
+        fill_order: match t.tag1_checked(entries, 266)?.unwrap_or(1) {
             1 => 1,
             2 => 2,
             other => return Err(format!("TIFF FillOrder {other} is not supported")),
         },
-        predictor: u16::try_from(t.tag1(entries, 317).unwrap_or(1)).unwrap_or(u16::MAX),
+        predictor: u16::try_from(t.tag1_checked(entries, 317)?.unwrap_or(1)).unwrap_or(u16::MAX),
         sample_format,
         extra_samples,
         color_map,
@@ -1007,8 +1049,17 @@ fn unpack_row(
     channels: &[usize],
     le: bool,
     fill_order: u16,
-) -> Vec<u64> {
-    let mut out = Vec::with_capacity(count);
+) -> Result<Vec<u64>, String> {
+    // A row of values is bounded by the pixel/sample caps
+    // in every legitimate geometry; past this, the count
+    // is forged geometry and the infallible allocation
+    // (8 bytes/value) would OOM instead of erroring.
+    if count > 128 * 1024 * 1024 {
+        return Err("TIFF row has too many samples to decode".into());
+    }
+    let mut out: Vec<u64> = Vec::new();
+    out.try_reserve_exact(count)
+        .map_err(|_| "TIFF row is too large to decode".to_string())?;
     if bits.iter().any(|b| b % 8 != 0) {
         // Mixed widths pack as one continuous bit stream:
         // a byte-multiple sample following a sub-byte sample
@@ -1036,7 +1087,7 @@ fn unpack_row(
             }
             out.push(v);
         }
-        return out;
+        return Ok(out);
     }
     let mut bit_pos = 0usize; // for sub-byte / non-multiple widths
     let mut byte_pos = 0usize; // for byte-multiple widths
@@ -1080,7 +1131,7 @@ fn unpack_row(
         };
         out.push(value);
     }
-    out
+    Ok(out)
 }
 
 fn half_to_f32(bits: u16) -> f32 {
@@ -1703,6 +1754,17 @@ pub fn decode_tiff_page(data: &[u8], page: usize) -> Result<Image, String> {
         ));
     }
 
+    // Aggregate decompressed-segment budget: tile padding
+    // is decompressed even where it falls outside the
+    // image, and offsets may repeat one small segment, so
+    // per-segment caps alone allow gigabytes of churn from
+    // a small file. Bound total expected segment bytes by
+    // a multiple of the image's own sample bytes.
+    let max_bps = h.bits.iter().max().copied().unwrap_or(8).div_ceil(8) as u64;
+    let aggregate_cap = (w as u64 * ht as u64 * spp as u64 * max_bps)
+        .saturating_mul(4)
+        .max(16 * 1024 * 1024);
+    let mut aggregate_expected: u64 = 0;
     for seg in 0..total_segments {
         let plane = seg / per_plane;
         let within = seg % per_plane;
@@ -1745,7 +1807,12 @@ pub fn decode_tiff_page(data: &[u8], page: usize) -> Result<Image, String> {
         let expected = row_bytes
             .checked_mul(eff_rows as u64)
             .filter(|&n| n <= MAX_SEGMENT_BYTES)
-            .ok_or("TIFF segment is too large to decode")? as usize;
+            .ok_or("TIFF segment is too large to decode")?;
+        aggregate_expected = aggregate_expected.saturating_add(expected);
+        if aggregate_expected > aggregate_cap {
+            return Err("TIFF aggregate segment size exceeds the decode budget".into());
+        }
+        let expected = expected as usize;
         let offset = h.offsets[seg] as usize;
         let declared = h.byte_counts.get(seg).copied().unwrap_or(0) as usize;
         let available = data.len().saturating_sub(offset);
@@ -1800,7 +1867,7 @@ pub fn decode_tiff_page(data: &[u8], page: usize) -> Result<Image, String> {
                 let row = &bytes[r * row_bytes..(r + 1) * row_bytes];
                 let blocks = seg_w.div_ceil(hsub);
                 let count = blocks * (hsub * vsub + 2);
-                let values = unpack_row(row, count, &h.bits, &[0, 1, 2], t.le, h.fill_order);
+                let values = unpack_row(row, count, &h.bits, &[0, 1, 2], t.le, h.fill_order)?;
                 let mut at = 0usize;
                 for bx in 0..blocks {
                     let ys = &values[at..at + hsub * vsub];
@@ -1832,7 +1899,7 @@ pub fn decode_tiff_page(data: &[u8], page: usize) -> Result<Image, String> {
             // padding past the right edge is attacker-declared
             // width that must not size the row allocation.
             let needed = values_per_row.min(w.saturating_sub(x0) * channels.len());
-            let mut raw_row = unpack_row(row, needed, &h.bits, &channels, t.le, h.fill_order);
+            let mut raw_row = unpack_row(row, needed, &h.bits, &channels, t.le, h.fill_order)?;
             if h.predictor == 2 {
                 // Horizontal differencing, modulo 2^bits per channel.
                 let stride = channels.len();
@@ -3376,5 +3443,139 @@ mod proof_tests2 {
             pixels: vec![0; 3],
         };
         assert!(encode_tiff(&bad).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod proof_tests3 {
+    use super::tests::{build, rgb_tags};
+    use super::*;
+
+    #[test]
+    fn bigtiff_ifd_inside_header_refused() {
+        // First-IFD offset 8 points into the BigTIFF header
+        // (the offset field itself would read as a count).
+        let mut data = Vec::new();
+        data.extend(b"II");
+        data.extend(43u16.to_le_bytes());
+        data.extend(8u16.to_le_bytes());
+        data.extend(0u16.to_le_bytes());
+        data.extend(8u64.to_le_bytes());
+        data.extend([0u8; 64]);
+        assert!(decode_tiff(&data).is_err());
+        assert!(tiff_info(&data).is_err());
+    }
+
+    #[test]
+    fn corrupt_present_tags_do_not_become_defaults() {
+        // BitsPerSample present but pointing past EOF must
+        // not silently become 1-bit.
+        let (shorts, longs) = rgb_tags(1, 1);
+        let mut data = build(true, shorts, longs, &[&[0xE0, 0, 0]], false);
+        // Find BitsPerSample entry (tag 258) in the IFD and
+        // point its external array past EOF. IFD at 8, count
+        // at 8..10, entries from 10.
+        let count = u16::from_le_bytes(data[8..10].try_into().unwrap()) as usize;
+        let mut patched = false;
+        for i in 0..count {
+            let e = 10 + i * 12;
+            if u16::from_le_bytes(data[e..e + 2].try_into().unwrap()) == 258 {
+                data[e + 8..e + 12].copy_from_slice(&0xFFFF_FF00u32.to_le_bytes());
+                patched = true;
+            }
+        }
+        assert!(patched);
+        assert!(decode_tiff(&data).is_err());
+        assert!(tiff_info(&data).is_err());
+    }
+
+    #[test]
+    fn unpack_row_huge_count_refused_without_allocating() {
+        let row = [0u8; 16];
+        assert!(unpack_row(&row, 200_000_000, &[1], &[0], true, 1).is_err());
+    }
+
+    #[test]
+    fn aggregate_tile_padding_work_capped() {
+        // 16000x64 gray8, tiles 16x65536: 1000 tiles each
+        // decompressing 1 MiB of padding, all sharing one
+        // PackBits segment. Aggregate segment work must be
+        // capped, not ~1 GiB from a small file.
+        let tiles = 1000u32;
+        let segment: Vec<u8> = {
+            // PackBits: repeat 0x40; 1 MiB = 8192 runs of 128.
+            let mut s = Vec::new();
+            for _ in 0..8192 {
+                s.extend([0x81, 0x40]);
+            }
+            s
+        };
+        let shorts = |vals: &[u16]| {
+            vals.iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>()
+        };
+        let longs = |vals: &[u32]| {
+            vals.iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<u8>>()
+        };
+        let mut entries: Vec<(u16, u16, u32, Vec<u8>)> = vec![
+            (256, 4, 1, longs(&[16000])),
+            (257, 4, 1, longs(&[64])),
+            (258, 3, 1, shorts(&[8])),
+            (259, 3, 1, shorts(&[32773])),
+            (262, 3, 1, shorts(&[1])),
+            (277, 3, 1, shorts(&[1])),
+            (322, 4, 1, longs(&[16])),
+            (323, 4, 1, longs(&[65536])),
+            (324, 4, tiles, vec![0u8; tiles as usize * 4]),
+            (
+                325,
+                4,
+                tiles,
+                longs(&vec![segment.len() as u32; tiles as usize]),
+            ),
+        ];
+        // Layout: header 8 + IFD + external arrays + segment.
+        let ext: usize = entries
+            .iter()
+            .filter(|e| e.3.len() > 4)
+            .map(|e| e.3.len() + (e.3.len() % 2))
+            .sum();
+        let seg_at = (8 + 2 + entries.len() * 12 + 4 + ext) as u32;
+        entries[8].3 = longs(&vec![seg_at; tiles as usize]);
+        let mut data = Vec::new();
+        data.extend(b"II");
+        data.extend(42u16.to_le_bytes());
+        data.extend(8u32.to_le_bytes());
+        data.extend((entries.len() as u16).to_le_bytes());
+        let ext_at = 8 + 2 + entries.len() * 12 + 4;
+        let mut ext_blob: Vec<u8> = Vec::new();
+        for (tag, typ, count, bytes) in &entries {
+            data.extend(tag.to_le_bytes());
+            data.extend(typ.to_le_bytes());
+            data.extend(count.to_le_bytes());
+            if bytes.len() <= 4 {
+                let mut f = bytes.clone();
+                f.resize(4, 0);
+                data.extend(f);
+            } else {
+                data.extend(((ext_at + ext_blob.len()) as u32).to_le_bytes());
+                ext_blob.extend(bytes);
+                if bytes.len() % 2 == 1 {
+                    ext_blob.push(0);
+                }
+            }
+        }
+        data.extend(0u32.to_le_bytes());
+        data.extend(ext_blob);
+        assert_eq!(data.len() as u32, seg_at);
+        data.extend(&segment);
+        let err = decode_tiff(&data).unwrap_err();
+        assert!(
+            err.contains("aggregate") || err.contains("segment"),
+            "{err}"
+        );
     }
 }

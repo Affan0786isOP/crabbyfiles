@@ -1058,7 +1058,7 @@ struct TiffAudit<'a> {
 
 impl TiffAudit<'_> {
     fn u16(&self, at: usize) -> Option<u16> {
-        let b = self.data.get(at..at + 2)?;
+        let b = self.data.get(at..at.checked_add(2)?)?;
         Some(if self.le {
             u16::from_le_bytes([b[0], b[1]])
         } else {
@@ -1066,7 +1066,7 @@ impl TiffAudit<'_> {
         })
     }
     fn u32(&self, at: usize) -> Option<u32> {
-        let b = self.data.get(at..at + 4)?;
+        let b = self.data.get(at..at.checked_add(4)?)?;
         Some(if self.le {
             u32::from_le_bytes(b.try_into().ok()?)
         } else {
@@ -1074,7 +1074,7 @@ impl TiffAudit<'_> {
         })
     }
     fn u64(&self, at: usize) -> Option<u64> {
-        let b = self.data.get(at..at + 8)?;
+        let b = self.data.get(at..at.checked_add(8)?)?;
         Some(if self.le {
             u64::from_le_bytes(b.try_into().ok()?)
         } else {
@@ -1147,7 +1147,13 @@ impl TiffAudit<'_> {
                 }
             }
         };
-        let entries_end = at + header_size + count * entry_size;
+        let Some(entries_end) = at
+            .checked_add(header_size)
+            .and_then(|v| v.checked_add(count * entry_size))
+        else {
+            report.error("tiff-ifd-truncated", format!("IFD at {at} is truncated"));
+            return (0, sub_ifds);
+        };
         if entries_end > self.data.len() {
             report.error(
                 "tiff-ifd-entries-overrun-file",
@@ -1225,7 +1231,7 @@ impl TiffAudit<'_> {
                     self.u32(value_field).unwrap_or(0) as u64
                 };
                 if ptr != 0 {
-                    sub_ifds.push(ptr as usize);
+                    sub_ifds.push(usize::try_from(ptr).unwrap_or(usize::MAX));
                 }
             }
             if tag == 274 {
@@ -1240,7 +1246,7 @@ impl TiffAudit<'_> {
             }
         }
         let next = if self.big {
-            self.u64(entries_end).unwrap_or(0) as usize
+            usize::try_from(self.u64(entries_end).unwrap_or(0)).unwrap_or(usize::MAX)
         } else {
             self.u32(entries_end).unwrap_or(0) as usize
         };
@@ -1271,7 +1277,7 @@ fn audit_tiff_like(data: &[u8], format: &'static str) -> AuditReport {
                 report.error("bigtiff-bad-offset-size", "BigTIFF offset size is not 8");
                 return report;
             }
-            t.u64(8).unwrap_or(0) as usize
+            usize::try_from(t.u64(8).unwrap_or(0)).unwrap_or(usize::MAX)
         }
         other => {
             report.error(
@@ -3031,5 +3037,34 @@ mod tests {
         let mut a = CorpusStats::default();
         a.merge(corpus_sweep(&[seed_png(2, 2, false)], 4, 7));
         assert_eq!(a.cases, 4);
+    }
+}
+
+#[cfg(test)]
+mod proof_tests {
+    use super::*;
+
+    #[test]
+    fn bigtiff_huge_ifd_pointers_no_panic() {
+        // First-IFD offset near usize::MAX.
+        let mut data = Vec::new();
+        data.extend(b"II");
+        data.extend(43u16.to_le_bytes());
+        data.extend(8u16.to_le_bytes());
+        data.extend(0u16.to_le_bytes());
+        data.extend((u64::MAX - 3).to_le_bytes());
+        let report = audit_image(&data);
+        assert!(report.error_count() > 0);
+        // Valid IFD0 whose next-IFD pointer is huge.
+        let mut data = Vec::new();
+        data.extend(b"II");
+        data.extend(43u16.to_le_bytes());
+        data.extend(8u16.to_le_bytes());
+        data.extend(0u16.to_le_bytes());
+        data.extend(16u64.to_le_bytes());
+        data.extend(0u64.to_le_bytes()); // zero entries
+        data.extend((u64::MAX - 3).to_le_bytes()); // next IFD
+        let report = audit_image(&data);
+        assert!(report.error_count() > 0, "{report:?}");
     }
 }
