@@ -31,6 +31,9 @@ gaming import <settings.txt> [--program <exe>] |
   vm guest <registry.txt> <name> plan |
   status [--status-file PATH] |
   serve [--execute] [guest-agent serve flags...] |
+  vm firmware <registry.txt> <name> plan|status|
+  init-vars --template FILE [--execute]|
+  reset-vars --template FILE --state stopped [--execute] |
   learn show|consent|record-failure|record-success|recommend|
   forget|exclude|include|prune <store>`.
 `run`/`vm-run`/`open` are dry-run by default; only `--execute`
@@ -975,6 +978,40 @@ refuse to launch, and `assoc decide` stays decision-only.
   so neither half proves a guest is attached. Evidence is
   fixture/socket CLI tests; a live QEMU guest and a
   shell/UI consumer are still owed.
+- The saved firmware spec has the same managed bridge:
+  `vm firmware <registry.txt> <name> plan|status|
+  init-vars --template FILE [--execute]|reset-vars
+  --template FILE --state stopped [--execute]`
+  (`vm_firmware.rs`) resolves the registered spec's OVMF
+  code/vars paths instead of making the operator retype
+  them; a spec registered without `--firmware-code`/
+  `--firmware-vars` is refused with the re-register remedy.
+  `plan` prints the resolved code/vars surface read-only
+  and exits 0; `status` probes both files and exits 0 only
+  when both are ready — a missing file, or a symlinked
+  vars path, reports not-ready (exit 1) with the victim
+  untouched. `init-vars` copies an explicit vars template
+  to the per-VM vars path (the copy Windows 11's UEFI/
+  Secure Boot install needs before first boot; never share
+  one vars file between VMs) and `reset-vars` replaces an
+  existing vars file from the template, discarding its
+  boot entries and enrolled keys; both are dry-run by
+  default and write only on `--execute`. Reset additionally
+  requires `--state stopped`, because replacing vars under
+  a running guest would corrupt its boot entries — that
+  state is operator-asserted, not verified: nothing here
+  proves QEMU is not running. Arguments are validated
+  strictly (exit 2) before the registry is read:
+  plan/status take no flags, init-vars forbids `--state`,
+  reset-vars requires exactly `--state stopped`, and an
+  unknown flag, a repeat, or a missing value is refused.
+  Honest limits: file presence/readiness is not OVMF
+  content validation — neither the code image nor the vars
+  template is parsed, a Secure-Boot-capable OVMF build and
+  enrolled Secure Boot keys in the vars image are not
+  verified, and a ready status does not prove the guest
+  will boot. Evidence is fixture-file CLI tests; a live
+  QEMU boot against real OVMF firmware is still owed.
 - Failure learning is counts, not a model, and only as good as
   the recorded history. Signatures are stored locally only, in a
   caller-supplied store file; nothing records until consent is
