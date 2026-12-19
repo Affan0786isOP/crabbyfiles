@@ -90,7 +90,13 @@ pub fn find_table(rsdp_addr: u64, signature: &[u8; 4]) -> Option<(u64, usize)> {
     let mut tables = [0u64; 64];
     let mut count = 0usize;
     if let Some(xsdt_addr) = rsdp.xsdt_addr {
+        if xsdt_addr == 0 {
+            return None;
+        }
         let header = unsafe { core::slice::from_raw_parts(xsdt_addr as *const u8, 36) };
+        if &header[0..4] != b"XSDT" {
+            return None;
+        }
         let parsed = parse_sdt(unsafe {
             let len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
             if !(36..=64 * 1024).contains(&len) {
@@ -109,7 +115,13 @@ pub fn find_table(rsdp_addr: u64, signature: &[u8; 4]) -> Option<(u64, usize)> {
         }
     } else {
         let rsdt_addr = rsdp.rsdt_addr as u64;
+        if rsdt_addr == 0 {
+            return None;
+        }
         let header = unsafe { core::slice::from_raw_parts(rsdt_addr as *const u8, 36) };
+        if &header[0..4] != b"RSDT" {
+            return None;
+        }
         let len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
         if !(36..=64 * 1024).contains(&len) {
             return None;
@@ -260,21 +272,31 @@ pub struct IoApicSetup {
 /// entry (ISA IRQ1 via MADT override resolution) masked; the caller
 /// unmasks it once the PS/2 controller is initialized.
 pub fn init_ioapic(madt: &MadtInfo, dest_lapic_id: u32) -> Option<IoApicSetup> {
+    // Redirection destination is 8 bits: an x2APIC id above 255
+    // must not truncate/alias another CPU.
+    if dest_lapic_id > 0xFF {
+        return None;
+    }
     let (gsi, polarity, trigger) = madt.gsi_for_isa_irq(1);
     let ioapic = madt.ioapic_for_gsi(gsi)?;
+    let pin = gsi.checked_sub(ioapic.gsi_base)?;
     unsafe {
         *core::ptr::addr_of_mut!(IOAPIC_BASE) = ioapic.address;
+        *core::ptr::addr_of_mut!(KEYBOARD_PIN) = None;
     }
     let id = ioapic_read(0x00) >> 24;
     let version_reg = ioapic_read(0x01);
     let max_entry = (version_reg >> 16) & 0xFF;
+    // Absent/bogus IOAPIC reads all-ones; a real one has a sane
+    // version and entry count. Validate BEFORE masking entries:
+    // a failed init must not leave every IRQ masked as a side
+    // effect of a probe that reported failure.
+    if version_reg == 0xFFFF_FFFF || max_entry > 63 || pin > max_entry {
+        return None;
+    }
     for pin in 0..=max_entry {
         ioapic_write(0x10 + pin * 2, crabby_kernel_core::apic::LVT_MASKED);
         ioapic_write(0x11 + pin * 2, 0);
-    }
-    let pin = gsi.checked_sub(ioapic.gsi_base)?;
-    if pin > max_entry {
-        return None;
     }
     let (low, high) =
         ioapic_redir_entry(VEC_KEYBOARD, dest_lapic_id as u8, polarity, trigger, true);

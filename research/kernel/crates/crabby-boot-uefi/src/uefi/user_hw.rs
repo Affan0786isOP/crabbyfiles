@@ -295,6 +295,25 @@ fn build_proc(
             return None;
         }
     };
+    // Image pages must not claim the user stack/guard or the
+    // APIC MMIO pages mapped UC in this root: stack mapping
+    // would silently overwrite the image, and an image page over
+    // the LAPIC would turn timer EOI into a user-frame write.
+    let lapic_page = cfg.lapic_addr & !(pg::PAGE_SIZE - 1);
+    let ioapic_page = cfg.ioapic_addr & !(pg::PAGE_SIZE - 1);
+    if process::image_conflicts_with_reserved(
+        &image,
+        &[
+            (lapic_page, lapic_page + pg::PAGE_SIZE),
+            (ioapic_page, ioapic_page + pg::PAGE_SIZE),
+        ],
+    ) {
+        let _ = writeln!(
+            serial,
+            "user: ELF image overlaps stack/guard/MMIO; refusing {name}"
+        );
+        return None;
+    }
     let mut store = PoolStore;
     let identity = pg::build_identity(&mut store, cfg.identity_gib).ok()?;
     let root = identity.root_phys;
@@ -482,6 +501,15 @@ pub fn handle_user_fault(frame: &mut cpu::InterruptFrame, cr2: Option<u64>) {
     let vector = frame.vector as u8;
     let cur = sched().current().unwrap_or(IDLE_ID);
     let mut serial = Serial;
+    if cur == IDLE_ID || unsafe { (*core::ptr::addr_of!(PROCS))[cur].is_none() } {
+        // Fault with no user process current: nothing to kill,
+        // and killing idle would strand the scheduler.
+        let _ = writeln!(
+            serial,
+            "user: fault vector={vector} with no process; leaving"
+        );
+        leave_userspace();
+    }
     let _ = writeln!(
         serial,
         "user: pid={cur} killed by vector={vector} ({}) error={:#x} rip={:#x} cr2={:#x}",
@@ -502,10 +530,15 @@ pub fn handle_user_fault(frame: &mut cpu::InterruptFrame, cr2: Option<u64>) {
 // ---- syscalls ----
 
 fn copy_from_user(root: u64, ptr: u64, len: u64, buf: &mut [u8]) -> bool {
+    if len as usize > buf.len() {
+        return false;
+    }
     // Page-walk every page before copying (VMA check already done
     // in core dispatch; this catches table/VMA disagreement).
     let mut va = ptr & !(pg::PAGE_SIZE - 1);
-    let end = ptr + len;
+    let Some(end) = ptr.checked_add(len) else {
+        return false;
+    };
     let store = PoolStore;
     while va < end {
         if !pg::user_accessible(&store, root, va, false, false) {
@@ -528,7 +561,20 @@ fn copy_from_user(root: u64, ptr: u64, len: u64, buf: &mut [u8]) -> bool {
 }
 
 fn sync_brk_mappings(proc: &mut Proc) -> u64 {
-    let target = proc.space.brk_current.div_ceil(pg::PAGE_SIZE) * pg::PAGE_SIZE;
+    // Never sync mappings to a forged break (overflow, stack,
+    // kernel space): leave mappings exactly as they are.
+    if !proc.space.brk_invariants_ok()
+        || proc.brk_mapped_end < proc.space.brk_start
+        || proc.brk_mapped_end > proc.space.brk_max
+        || !proc.brk_mapped_end.is_multiple_of(pg::PAGE_SIZE)
+    {
+        return proc.brk_mapped_end;
+    }
+    let target = proc
+        .space
+        .brk_current
+        .div_ceil(pg::PAGE_SIZE)
+        .saturating_mul(pg::PAGE_SIZE);
     let mut store = PoolStore;
     while proc.brk_mapped_end < target {
         let Some(frame) = pool_alloc_frame() else {
@@ -567,6 +613,10 @@ pub fn handle_syscall(frame: &mut cpu::InterruptFrame) {
         return;
     }
     let cur = sched().current().unwrap_or(IDLE_ID);
+    if cur == IDLE_ID || unsafe { (*core::ptr::addr_of!(PROCS))[cur].is_none() } {
+        frame.rax = process::errno::ENOSYS as u64;
+        return;
+    }
     let (number, a0, a1, a2) = (frame.rax, frame.rdi, frame.rsi, frame.rdx);
     let action = unsafe {
         let proc = (*core::ptr::addr_of_mut!(PROCS))[cur]

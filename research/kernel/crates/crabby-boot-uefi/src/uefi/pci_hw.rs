@@ -30,9 +30,9 @@ use crabby_kernel_core::driver::{
     builtin, BindingState, Bus, Capabilities, DeviceDescriptor, Registry,
 };
 use crabby_kernel_core::pci::{
-    cap_id, command, decode_virtio_cap, enumerate, parse_nvme_cap, parse_nvme_csts, parse_nvme_vs,
-    virtio_cfg, virtio_kind, walk_capabilities, Capability, ConfigSpace, PciAddress, PciDevice,
-    VirtioKind, VirtioProbe,
+    bar_window, cap_id, command, decode_virtio_cap, enumerate, parse_nvme_cap, parse_nvme_csts,
+    parse_nvme_vs, virtio_cfg, virtio_kind, walk_capabilities, Capability, ConfigSpace, PciAddress,
+    PciDevice, VirtioKind, VirtioProbe,
 };
 
 use super::apic_hw;
@@ -138,6 +138,7 @@ pub struct PciSummary {
     pub bound: usize,
     pub denied: usize,
     pub unmatched: usize,
+    pub design_only: usize,
     pub virtio_probed: usize,
     pub virtio_net: bool,
     pub virtio_blk: bool,
@@ -153,15 +154,20 @@ pub struct PciSummary {
 /// can be read. Firmware usually leaves it on; if we turned it on
 /// we leave it on and say so in the log via the returned flag.
 fn ensure_memory_decode(cfg: &mut HwConfig, dev: &PciDevice) -> bool {
-    if dev.command & command::MEMORY_SPACE != 0 {
+    // Re-read: enumeration-time command may be stale. Write only
+    // if memory decode is off or bus-master is on (probe must not
+    // touch a DMA-enabled device). The value zeroes the W1C
+    // status half — writing back read status would clear pending
+    // error bits.
+    let cmd_status = cfg.read32(dev.address, 0x04);
+    let cmd = (cmd_status & 0xFFFF) as u16;
+    if cmd & command::MEMORY_SPACE != 0 && cmd & command::BUS_MASTER == 0 {
         return false;
     }
-    let cmd_status = cfg.read32(dev.address, 0x04);
-    let new_command = (cmd_status & 0xFFFF) as u16 | command::MEMORY_SPACE;
     cfg.write32(
         dev.address,
         0x04,
-        (cmd_status & 0xFFFF_0000) | new_command as u32,
+        command::enable_memory_decode_value(cmd_status),
     );
     true
 }
@@ -172,10 +178,16 @@ fn probe_virtio(cfg: &mut HwConfig, dev: &PciDevice, serial: &mut Serial) -> Opt
     let cap_count = walk_capabilities(cfg, dev.address, dev.cap_ptr, &mut caps);
     let mut common = None;
     let mut notify_multiplier = 0u32;
+    let mut notify_seen = false;
     let mut cap_types = [0u8; 8];
     let mut cap_type_count = 0usize;
     for cap in &caps[..cap_count] {
         if cap.id != cap_id::VENDOR_SPECIFIC {
+            continue;
+        }
+        // The 5-dword vendor cap must fit standard config space;
+        // reading past 0xFF aliases extended config / absent reads.
+        if cap.offset as usize + 20 > 256 {
             continue;
         }
         let mut dwords = [0u32; 5];
@@ -187,10 +199,25 @@ fn probe_virtio(cfg: &mut HwConfig, dev: &PciDevice, serial: &mut Serial) -> Opt
                 cap_types[cap_type_count] = vcap.cfg_type;
                 cap_type_count += 1;
             }
+            // Duplicate COMMON/NOTIFY caps are ambiguous: which
+            // structure is real is device-chosen. Refuse the probe
+            // rather than letting the last cap win.
             if vcap.cfg_type == virtio_cfg::COMMON {
+                if common.is_some() {
+                    let _ = writeln!(
+                        serial,
+                        "virtio probe: duplicate common-config cap; refusing"
+                    );
+                    return None;
+                }
                 common = Some(vcap);
             }
             if vcap.cfg_type == virtio_cfg::NOTIFY {
+                if notify_seen {
+                    let _ = writeln!(serial, "virtio probe: duplicate notify cap; refusing");
+                    return None;
+                }
+                notify_seen = true;
                 notify_multiplier = vcap.notify_off_multiplier;
             }
         }
@@ -205,19 +232,26 @@ fn probe_virtio(cfg: &mut HwConfig, dev: &PciDevice, serial: &mut Serial) -> Opt
         return None;
     };
     let bar = dev.bars.get(common.bar as usize).copied().flatten()?;
-    if bar.base == 0 || common.length < 0x16 {
+    if common.length < 0x16 {
         return None;
     }
-    if bar.size != 0 && (common.offset as u64 + common.length as u64) > bar.size {
+    // Sized memory BAR only, window fully inside it, no wrap:
+    // an IO/unsized BAR must never be dereferenced as MMIO.
+    let Some(base) = bar_window(
+        &bar,
+        dev.bar_count,
+        common.bar as usize,
+        common.offset as u64,
+        common.length as u64,
+    ) else {
         let _ = writeln!(
             serial,
-            "virtio probe: common cfg exceeds BAR{} size; refusing",
+            "virtio probe: common cfg not in a sized memory BAR{}; refusing",
             common.bar
         );
         return None;
-    }
+    };
     let enabled = ensure_memory_decode(cfg, dev);
-    let base = bar.base + common.offset as u64;
     // Common-config layout: feature select/feature (u32 pair),
     // num_queues u16 @0x12, device_status u8 @0x14, generation
     // u8 @0x15. Selecting a feature bank to read is side-effect
@@ -264,7 +298,7 @@ fn probe_nvme(
         let _ = writeln!(serial, "nvme probe: no memory BAR; cannot probe");
         return false;
     };
-    if bar.size != 0 && bar.size < 0x1000 {
+    if bar.size < 0x1000 {
         let _ = writeln!(
             serial,
             "nvme probe: BAR{} size {:#x} too small for registers",
@@ -368,6 +402,10 @@ pub fn enumerate_and_probe(rsdp_addr: u64, serial: &mut Serial) -> PciSummary {
                 summary.denied += 1;
                 registry.driver(driver).map(|d| d.name).unwrap_or("?")
             }
+            Some(BindingState::DesignOnly { driver, .. }) => {
+                summary.design_only += 1;
+                registry.driver(driver).map(|d| d.name).unwrap_or("?")
+            }
             _ => {
                 summary.unmatched += 1;
                 "-"
@@ -376,6 +414,7 @@ pub fn enumerate_and_probe(rsdp_addr: u64, serial: &mut Serial) -> PciSummary {
         let binding_kind = match binding {
             Some(BindingState::Bound { .. }) => "bound",
             Some(BindingState::Denied { .. }) => "denied(no DMA/IRQ policy)",
+            Some(BindingState::DesignOnly { .. }) => "design-only(not bound)",
             _ => "unmatched",
         };
         let bar0 = dev.bars[0];
@@ -409,8 +448,8 @@ pub fn enumerate_and_probe(rsdp_addr: u64, serial: &mut Serial) -> PciSummary {
     }
     let _ = writeln!(
         serial,
-        "pci registry: bound={} denied={} unmatched={} (probe policy MMIO|PORT_IO)",
-        summary.bound, summary.denied, summary.unmatched
+        "pci registry: bound={} denied={} design_only={} unmatched={} (probe policy MMIO|PORT_IO)",
+        summary.bound, summary.denied, summary.design_only, summary.unmatched
     );
     summary
 }

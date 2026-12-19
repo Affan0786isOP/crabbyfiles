@@ -148,6 +148,64 @@ pub fn sanitize(regions: &mut [MemoryRegion]) -> Result<usize, SanitizeError> {
     Ok(out)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemmapDecodeError {
+    /// Descriptor size below the v1 descriptor (40) or absurd.
+    BadDescriptorSize,
+    /// Map size is not a whole number of descriptors.
+    PartialDescriptor,
+    /// A descriptor's phys+pages*4096 wraps.
+    Overflow { start: u64 },
+    /// More descriptors than output slots. Truncating would drop
+    /// regions (possibly reserved/MMIO) and let the frame
+    /// allocator hand out their frames, so this fails closed.
+    TooManyRegions { count: usize },
+}
+
+/// Decode raw UEFI memory descriptors into `out`. All-or-nothing:
+/// on error `out` is untouched, so a caller cannot accidentally
+/// sanitize/allocate from a half-decoded map.
+pub fn decode_uefi_memory_map(
+    bytes: &[u8],
+    desc_size: usize,
+    out: &mut [MemoryRegion],
+) -> Result<usize, MemmapDecodeError> {
+    if !(40..=1024).contains(&desc_size) {
+        return Err(MemmapDecodeError::BadDescriptorSize);
+    }
+    if bytes.len() % desc_size != 0 {
+        return Err(MemmapDecodeError::PartialDescriptor);
+    }
+    let count = bytes.len() / desc_size;
+    if count > out.len() {
+        return Err(MemmapDecodeError::TooManyRegions { count });
+    }
+    // Preflight every descriptor before writing any output.
+    let read = |i: usize| {
+        let d = &bytes[i * desc_size..i * desc_size + 40];
+        let ty = u32::from_le_bytes(d[0..4].try_into().unwrap());
+        let phys = u64::from_le_bytes(d[8..16].try_into().unwrap());
+        let pages = u64::from_le_bytes(d[24..32].try_into().unwrap());
+        (ty, phys, pages)
+    };
+    for i in 0..count {
+        let (_, phys, pages) = read(i);
+        match pages.checked_mul(PAGE_SIZE) {
+            Some(len) if phys.checked_add(len).is_some() => {}
+            _ => return Err(MemmapDecodeError::Overflow { start: phys }),
+        }
+    }
+    for i in 0..count {
+        let (ty, phys, pages) = read(i);
+        out[i] = MemoryRegion {
+            start: phys,
+            len: pages * PAGE_SIZE,
+            kind: MemoryKind::from_uefi_type(ty),
+        };
+    }
+    Ok(count)
+}
+
 pub fn usable_bytes(regions: &[MemoryRegion]) -> u64 {
     // Saturating: unsanitized/overlapping hostile regions must
     // not overflow the accounting.
@@ -457,5 +515,48 @@ mod hostile_tests {
         assert_eq!(a.allocate_frame(), Some(0x10_1000));
         assert_eq!(a.allocate_frame(), Some(0x10_2000));
         assert_eq!(a.allocate_frame(), None);
+    }
+}
+
+#[cfg(test)]
+mod hostile_round3_tests {
+    use super::*;
+    fn desc(ty: u32, phys: u64, pages: u64) -> [u8; 40] {
+        let mut d = [0u8; 40];
+        d[0..4].copy_from_slice(&ty.to_le_bytes());
+        d[8..16].copy_from_slice(&phys.to_le_bytes());
+        d[24..32].copy_from_slice(&pages.to_le_bytes());
+        d
+    }
+    #[test]
+    fn decode_descriptors_truncation_and_overflow_fail_closed() {
+        let mut bytes = [0u8; 120];
+        bytes[0..40].copy_from_slice(&desc(7, 0x10_0000, 16));
+        bytes[40..80].copy_from_slice(&desc(0, 0x20_0000, 16));
+        bytes[80..120].copy_from_slice(&desc(7, 0x30_0000, 16));
+        let sentinel = MemoryRegion {
+            start: 0xAA,
+            len: 0xBB,
+            kind: MemoryKind::Mmio,
+        };
+        // More descriptors than output slots: error, out untouched
+        // (truncating would drop the reserved region and let the
+        // frame allocator hand out its frames).
+        let mut out = [sentinel; 2];
+        assert!(decode_uefi_memory_map(&bytes, 40, &mut out).is_err());
+        assert_eq!(out, [sentinel; 2]);
+        // Partial trailing descriptor.
+        let mut out = [sentinel; 4];
+        assert!(decode_uefi_memory_map(&bytes[..100], 40, &mut out).is_err());
+        assert_eq!(out, [sentinel; 4]);
+        // Page count wrapping len.
+        let mut bad = [0u8; 40];
+        bad.copy_from_slice(&desc(7, 0x10_0000, u64::MAX / 4096 + 1));
+        assert!(decode_uefi_memory_map(&bad, 40, &mut out).is_err());
+        assert_eq!(out, [sentinel; 4]);
+        // Happy path.
+        let n = decode_uefi_memory_map(&bytes, 40, &mut out).unwrap();
+        assert_eq!(n, 3);
+        assert_eq!(out[1].kind, MemoryKind::Reserved);
     }
 }

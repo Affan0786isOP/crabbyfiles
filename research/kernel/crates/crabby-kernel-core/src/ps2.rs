@@ -62,7 +62,11 @@ impl ScancodeDecoder {
             return None;
         }
         if byte == 0x00 || byte == 0xFF {
-            return None; // overrun / keyboard error, not a key
+            // Overrun / keyboard error, not a key — and it cancels
+            // a pending E0 prefix, or the next real key decodes as
+            // a phantom extended key.
+            self.extended_pending = false;
+            return None;
         }
         if byte == 0xE0 {
             self.extended_pending = true;
@@ -376,5 +380,25 @@ mod hostile_tests {
         assert_eq!(d.feed(0xAA), None);
         // No phantom shift left behind.
         assert_eq!(d.feed(0x1E).unwrap().ascii, Some(b'a'));
+    }
+}
+
+#[cfg(test)]
+mod hostile_round3_tests {
+    use super::*;
+    #[test]
+    fn error_byte_cancels_extended_prefix() {
+        let mut d = ScancodeDecoder::new();
+        assert_eq!(d.feed(0xE0), None);
+        assert_eq!(d.feed(0x00), None); // overrun
+        let ev = d.feed(0x1E).unwrap(); // 'a', not extended
+        assert!(!ev.extended);
+        assert_eq!(ev.ascii, Some(b'a'));
+        let mut d = ScancodeDecoder::new();
+        assert_eq!(d.feed(0xE0), None);
+        assert_eq!(d.feed(0xFF), None); // keyboard error
+        let ev = d.feed(0x1E).unwrap();
+        assert!(!ev.extended);
+        assert_eq!(ev.ascii, Some(b'a'));
     }
 }

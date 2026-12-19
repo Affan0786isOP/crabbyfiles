@@ -117,12 +117,20 @@ pub enum BindingState {
     },
     /// No driver matched.
     Unmatched,
+    /// Best match is design-only: it must never be reported as
+    /// bound/working hardware support, whatever policy grants.
+    DesignOnly {
+        driver: usize,
+        score: u32,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegistryError {
     Full,
     DuplicateDriver(&'static str),
+    /// Same PCI address / named device registered twice.
+    DuplicateDevice,
     /// Descriptor fields contradict each other or the bus model
     /// (empty name, unknown capability bits, PCI driver with no
     /// rules, PCI device with no id/address, ...).
@@ -198,6 +206,17 @@ impl<const MAX_DRIVERS: usize, const MAX_DEVICES: usize> Registry<MAX_DRIVERS, M
         if !bus_shape_ok {
             return Err(RegistryError::InvalidDescriptor);
         }
+        // One registration per physical device: a duplicate would
+        // double-bind/double-probe the same hardware.
+        if self.devices.iter().flatten().any(|existing| {
+            existing.bus == d.bus
+                && match d.bus {
+                    Bus::Pci => existing.pci_address == d.pci_address,
+                    Bus::Acpi | Bus::Platform => existing.named_id == d.named_id,
+                }
+        }) {
+            return Err(RegistryError::DuplicateDevice);
+        }
         if self.device_count >= MAX_DEVICES {
             return Err(RegistryError::Full);
         }
@@ -261,7 +280,9 @@ impl<const MAX_DRIVERS: usize, const MAX_DEVICES: usize> Registry<MAX_DRIVERS, M
             None => BindingState::Unmatched,
             Some((i, score)) => {
                 let driver = self.drivers[i].unwrap();
-                if granted.contains(driver.requires) {
+                if driver.stage == DriverStage::DesignOnly {
+                    BindingState::DesignOnly { driver: i, score }
+                } else if granted.contains(driver.requires) {
                     BindingState::Bound { driver: i, score }
                 } else {
                     BindingState::Denied {
@@ -511,5 +532,58 @@ mod tests {
             r.register_device(dev),
             Err(RegistryError::InvalidDescriptor)
         );
+    }
+}
+
+#[cfg(test)]
+mod hostile_round3_tests {
+    use super::*;
+    #[test]
+    fn design_only_driver_never_binds() {
+        let mut r = Registry::<16, 16>::new();
+        for d in builtin::ALL {
+            r.register_driver(*d).unwrap();
+        }
+        // xHCI is DesignOnly: even with every capability granted it
+        // must not report Bound (false hardware support).
+        let dev = r
+            .register_device(DeviceDescriptor {
+                bus: Bus::Pci,
+                pci_id: PciId::from_config_dwords(0x1E31_8086, 0x0C03_3000),
+                pci_address: Some(PciAddress::new(0, 0, 20, 0)),
+                named_id: "",
+                label: "xhci",
+            })
+            .unwrap();
+        let all = Capabilities::MMIO
+            .union(Capabilities::PORT_IO)
+            .union(Capabilities::IRQ)
+            .union(Capabilities::DMA)
+            .union(Capabilities::FIRMWARE)
+            .union(Capabilities::POWER);
+        assert!(matches!(r.bind(dev, all), BindingState::DesignOnly { .. }));
+    }
+    #[test]
+    fn duplicate_device_registration_rejected() {
+        let mut r = Registry::<16, 16>::new();
+        let dev = DeviceDescriptor {
+            bus: Bus::Pci,
+            pci_id: PciId::from_config_dwords(0x100E_8086, 0x0200_0000),
+            pci_address: Some(PciAddress::new(0, 0, 3, 0)),
+            named_id: "",
+            label: "nic",
+        };
+        r.register_device(dev).unwrap();
+        // Same PCI address again: double-bind/double-probe.
+        assert!(r.register_device(dev).is_err());
+        let plat = DeviceDescriptor {
+            bus: Bus::Platform,
+            pci_id: None,
+            pci_address: None,
+            named_id: "COM1",
+            label: "com1",
+        };
+        r.register_device(plat).unwrap();
+        assert!(r.register_device(plat).is_err());
     }
 }

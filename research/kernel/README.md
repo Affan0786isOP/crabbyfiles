@@ -78,9 +78,33 @@ probe decode against a synthetic config space, the boundary-tag
 heap allocator, scheduler policy (RR/priority/aging/sleep/
 preemption contract), ELF64 parsing + load planning, syscall
 dispatch + user-pointer validation, and TSS field offsets.
-**161 unit tests, all passing** (`cargo test` in this directory;
+**181 unit tests, all passing** (`cargo test` in this directory;
 count re-verified 2026-12-19 — it drifts as core models land, so
 trust `cargo test` over this number).
+
+Hostile-input round 3 (2026-12-19, host/script evidence only; no
+new QEMU, UEFI-target, or real-hardware claim) tightened the
+firmware/device/user boundaries: zero ACPI table addresses and
+physically overlapping MCFG windows are rejected/skipped;
+duplicate MADT IOAPIC/override entries, forged `BootInfo`
+reserved/flag/map-shape fields, and truncated or wrapping UEFI
+memory-map decodes fail closed; design-only drivers now report a
+distinct non-bound state and duplicate device registration is
+rejected; PCI vendor 0 is absent, BAR probing clears bus-master
+and never writes back W1C status bits, and probe windows must lie
+inside a sized memory BAR; ELF entry/`AT_PHDR` and segment file
+ranges must name mapped file bytes, images may not claim the user
+stack/guard or APIC MMIO pages, and forged brk state cannot drive
+mapping sync; heap alignment is payload-address alignment; paging
+rejects duplicate table frames and reserved bits in an existing
+path before mutation; personality spawn cannot alias a registered
+PID and its undo table is an explicit bounded window (oldest
+unspent record evicted, never a silent missing token); PS/2 error
+bytes cancel a pending extended prefix. The QEMU smoke verdict
+now requires each marker exactly once in emission order and does
+not grep an oversize/unmeasurable serial log. Boot-shell wiring
+for these rules still needs a fresh QEMU/UEFI boot to be called
+boot-verified.
 
 The hardware-touching shell (`crates/crabby-boot-uefi`) contains
 hand-written raw UEFI structs and the only `unsafe` in the
@@ -89,10 +113,10 @@ prototype. It is verified by booting, not by unit tests:
 QEMU/OVMF with virtio-blk + virtio-net + NVMe devices attached,
 injects a key press through the QEMU monitor after the kernel
 prints `CRABBY-KERNEL-IRQ-READY`, and passes only if the serial
-log reaches every marker: `PCI-OK`, `VIRTIO-PROBE-OK`,
-`NVME-PROBE-OK`, `HEAP-OK`, `SCHED-OK`, `USER-OK`, `ELF-OK`,
-`SYSCALL-OK`, `PREEMPT-OK`, `CPU-IRQ-OK`, `HELLO-OK`
-(all prefixed `CRABBY-KERNEL-`). The earlier hello rung was **verified
+log reaches every marker exactly once and in emission order:
+`PCI-OK`, `VIRTIO-PROBE-OK`, `NVME-PROBE-OK`, `HEAP-OK`,
+`SCHED-OK`, `USER-OK`, `ELF-OK`, `SYSCALL-OK`, `PREEMPT-OK`,
+`CPU-IRQ-OK`, `HELLO-OK` (all prefixed `CRABBY-KERNEL-`). The earlier hello rung was **verified
 2026-12-16** (QEMU 8.2.2, OVMF 2024.02, q35, 256 MiB): GOP
 1280x800 BGRX, `ExitBootServices` succeeded, ~205 MiB usable,
 hello reached, framebuffer console confirmed by screendump.
@@ -154,7 +178,7 @@ a regression test. Real hardware remains untested.
 | ACPI table parsing (RSDP/XSDT/MADT/MCFG, checksums) | Implemented in core, host-tested, wired to real tables |
 | PCI decode (IDs, BARs, match rules) | Implemented in core, host-tested |
 | PCI enumeration (ECAM + CF8/CFC) | Implemented + QEMU-verified (bridge recursion, multi-function, BAR sizing/restore, capability walk) |
-| Driver registry (match + capability policy) | Implemented; enumerated devices bound under probe policy (DMA drivers Denied until IOMMU) |
+| Driver registry (match + capability policy) | Implemented; enumerated devices bound under probe policy (DMA drivers Denied until IOMMU; design-only matches report `DesignOnly`, never Bound) |
 | Own GDT/TSS/IDT, exception handling | Implemented (all 256 vectors, IST stacks for DF/NMI, int3 + guard-fault self-tests) |
 | Own paging / page tables | Implemented (identity 2 MiB map + high guarded stacks + UC MMIO pages; identity is RW supervisor — **not W^X** — while user pages are W^X per-process) |
 | Own stack | Implemented (64 KiB kernel stack, guard page, firmware stack abandoned) |
@@ -199,7 +223,7 @@ decision point, not a silent drift.
 
 ```sh
 cd research/kernel
-cargo test                                   # 161 host tests
+cargo test                                   # 181 host tests
 ./scripts/test-scripts.sh                    # offline script/verdict tests (stubbed QEMU; boots nothing)
 rustup target add x86_64-unknown-uefi        # one-time
 cargo build --release -p crabby-boot-uefi --target x86_64-unknown-uefi
@@ -210,7 +234,8 @@ cargo build --release -p crabby-boot-uefi --target x86_64-unknown-uefi
 input is unusable (no qemu/OVMF/UEFI target, oversize or
 comma-bearing firmware path) and **nothing was tested** — it is
 not a pass and not a boot failure. Exit 1 is a real verdict
-failure: a required marker missing as an exact serial line, or a
+failure: a required marker missing, duplicated, or out of order
+as an exact serial line, an oversize/unmeasurable serial log, or a
 FAIL/PANIC/EXCEPTION/NO-KEY marker present even alongside every
 OK marker. On a host without qemu/OVMF/the UEFI target, QEMU
 boot evidence is owed, not implied by `cargo test` or
