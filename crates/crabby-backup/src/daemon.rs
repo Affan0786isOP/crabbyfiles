@@ -162,16 +162,24 @@ pub fn daemon_state_path(job: &BackupJob) -> PathBuf {
 /// must not guess whether a failing job may run).
 pub fn load_daemon_state(job: &BackupJob) -> Result<DaemonJobState> {
     let path = daemon_state_path(job);
-    let text = match fs::read_to_string(&path) {
-        Ok(t) => t,
+    // Bounded read: the size check must not come after reading
+    // a hostile/runaway file whole into memory.
+    let mut bytes = Vec::new();
+    match fs::File::open(&path) {
+        Ok(f) => {
+            f.take(64 * 1024 + 1).read_to_end(&mut bytes)?;
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(DaemonJobState::default()),
         Err(e) => return Err(e.into()),
-    };
-    if text.len() > 64 * 1024 {
+    }
+    if bytes.len() > 64 * 1024 {
         return crate::invalid(format!("{} is implausibly large", path.display()));
     }
+    let text = String::from_utf8(bytes)
+        .map_err(|_| BackupError::Invalid(format!("{} is not valid UTF-8", path.display())))?;
     let mut state = DaemonJobState::default();
     let mut seen_header = false;
+    let mut seen_keys: BTreeSet<&str> = BTreeSet::new();
     for line in text.lines() {
         if line.is_empty() {
             continue;
@@ -186,6 +194,11 @@ pub fn load_daemon_state(job: &BackupJob) -> Result<DaemonJobState> {
         let Some((key, value)) = line.split_once(' ') else {
             return crate::invalid(format!("{}: bad line {line:?}", path.display()));
         };
+        // A duplicate key is splicing, not an update: a second
+        // `failures 0` must not silently reset backoff.
+        if !seen_keys.insert(key) {
+            return crate::invalid(format!("{}: duplicate key {key:?}", path.display()));
+        }
         match key {
             "failures" => {
                 state.consecutive_failures = value.parse().map_err(|_| {
@@ -202,7 +215,15 @@ pub fn load_daemon_state(job: &BackupJob) -> Result<DaemonJobState> {
                     BackupError::Invalid(format!("{}: bad next-retry", path.display()))
                 })?)
             }
-            "error" => state.last_error = value.chars().take(512).collect(),
+            "error" => {
+                if value.chars().any(|c| c.is_control()) {
+                    return crate::invalid(format!(
+                        "{}: error contains a control character",
+                        path.display()
+                    ));
+                }
+                state.last_error = value.chars().take(512).collect()
+            }
             other => return crate::invalid(format!("{}: unknown key {other:?}", path.display())),
         }
     }
@@ -904,6 +925,7 @@ pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
     let mut jobs: Vec<BackupJob> = Vec::new();
     let mut current: Option<BackupJob> = None;
     let mut seen_destination = false;
+    let mut seen_singletons: BTreeSet<&str> = BTreeSet::new();
     let finish = |jobs: &mut Vec<BackupJob>,
                   current: &mut Option<BackupJob>,
                   seen_destination: bool|
@@ -935,6 +957,7 @@ pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
         if key == "job" {
             finish(&mut jobs, &mut current, seen_destination)?;
             seen_destination = false;
+            seen_singletons.clear();
             if value.is_empty() || value.contains(char::is_whitespace) {
                 return Err(err("job id must be one slug"));
             }
@@ -955,6 +978,17 @@ pub fn parse_jobs_file(text: &str) -> Result<Vec<BackupJob>> {
         let Some(job) = current.as_mut() else {
             return Err(err("entry before first `job` line"));
         };
+        // Singleton keys: a duplicate is a spliced/merged config,
+        // not an override — a second `enabled false` (or
+        // `schedule manual`) must not silently win over the
+        // first. `source`/`exclude`/`depends` are the multi
+        // keys, and `signing-key-file` keeps its documented
+        // later-`none`-clears override.
+        if !matches!(key, "source" | "exclude" | "depends" | "signing-key-file")
+            && !seen_singletons.insert(key)
+        {
+            return Err(err(&format!("duplicate key {key:?}")));
+        }
         match key {
             "name" => job.name = value.to_string(),
             "source" => {
@@ -1973,5 +2007,34 @@ enabled false
         for d in [&dir, &dir2, &dir3] {
             let _ = fs::remove_dir_all(d);
         }
+    }
+
+    #[test]
+    fn duplicate_singleton_keys_are_refused_not_last_wins() {
+        // Jobs file: a spliced second `enabled`/`schedule` must
+        // not silently override the first.
+        for text in [
+            "job a\nsource /x\ndestination /y\nenabled true\nenabled false\n",
+            "job a\nsource /x\ndestination /y\nschedule daily 02:00\nschedule manual\n",
+            "job a\nname A\nname B\nsource /x\ndestination /y\n",
+            "job a\nsource /x\ndestination /y\nretention 7\nretention 1\n",
+        ] {
+            assert!(parse_jobs_file(text).is_err(), "{text:?}");
+        }
+        // Daemon state: duplicate `failures 0` must not reset
+        // backoff, oversized and control-bearing state refuse.
+        let dir = temp_dir("dupstate");
+        let job = BackupJob::new("Docs", vec![dir.join("src")], dir.join("dest"));
+        fs::create_dir_all(job.job_dir()).unwrap();
+        for body in [
+            "crabby-backup-daemon-state v1\nfailures 5\nfailures 0\n",
+            "crabby-backup-daemon-state v1\nerror boom\u{1b}[31m\n",
+        ] {
+            fs::write(daemon_state_path(&job), body).unwrap();
+            assert!(load_daemon_state(&job).is_err(), "{body:?}");
+        }
+        fs::write(daemon_state_path(&job), vec![b'x'; 64 * 1024 + 1]).unwrap();
+        assert!(load_daemon_state(&job).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

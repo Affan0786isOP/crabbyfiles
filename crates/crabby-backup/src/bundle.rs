@@ -226,7 +226,7 @@ pub fn export_bundle(snapshot_dir: &Path, out_path: &Path) -> Result<BundleInfo>
     }
     let tmp = out_path.with_extension("crabbundle-partial");
     let write = |tmp: &Path| -> Result<u64> {
-        let mut out = std::io::BufWriter::new(fs::File::create(tmp)?);
+        let mut out = std::io::BufWriter::new(crate::create_temp_file(tmp)?);
         out.write_all(BUNDLE_MAGIC)?;
         let mbytes = manifest_text.as_bytes();
         write_record_header(
@@ -691,8 +691,24 @@ pub fn execute_bundle_import_with_trust(
             signature: info.signature.clone(),
             ..Default::default()
         };
+        // Re-validate every streamed record against the
+        // inspected manifest, exactly as inspect did: the file
+        // may have been swapped between inspect and this second
+        // pass, and an unreferenced/duplicate/oversized record
+        // must not land just because its own digest matches.
+        let (want_chunks, want_legacy) = expected_records(&manifest)?;
+        let mut seen_chunks: BTreeSet<String> = BTreeSet::new();
+        let mut seen_legacy: BTreeSet<String> = BTreeSet::new();
         let mut reader = BundleReader::open(bundle)?;
-        let head = reader.next_head()?.expect("inspect verified manifest");
+        let head = reader
+            .next_head()?
+            .ok_or_else(|| BackupError::Invalid("bundle has no manifest record".into()))?;
+        if head.kind != b'M'
+            || head.name != manifest.snapshot_id
+            || head.len > crate::MAX_MANIFEST_BYTES
+        {
+            return invalid("bundle changed between inspect and import; refusing");
+        }
         let mut manifest_bytes = Vec::new();
         let digest = reader.consume(head.len, Some(&mut manifest_bytes))?;
         let reparsed = String::from_utf8(manifest_bytes.clone())
@@ -704,7 +720,10 @@ pub fn execute_bundle_import_with_trust(
         let mut streamed_signature: Option<String> = None;
         while let Some(head) = reader.next_head()? {
             if head.kind == b'S' {
-                if streamed_signature.is_some() || head.len > MAX_SIGNATURE_BYTES {
+                if streamed_signature.is_some()
+                    || head.name != manifest.snapshot_id
+                    || head.len > MAX_SIGNATURE_BYTES
+                {
                     return invalid("bundle signature record is duplicated or oversized");
                 }
                 let mut bytes = Vec::with_capacity(head.len as usize);
@@ -719,6 +738,18 @@ pub fn execute_bundle_import_with_trust(
             }
             match head.kind {
                 b'C' => {
+                    let Some(want_len) = want_chunks.get(&head.name) else {
+                        return invalid(format!("bundle carries unreferenced chunk {}", head.name));
+                    };
+                    if head.len != u64::from(*want_len) || head.sha256_hex != head.name {
+                        return invalid(format!(
+                            "bundle chunk {} header is inconsistent",
+                            head.name
+                        ));
+                    }
+                    if !seen_chunks.insert(head.name.clone()) {
+                        return invalid(format!("bundle carries chunk {} twice", head.name));
+                    }
                     let path = chunk_path(&store, &head.name)?;
                     if let Ok(md) = fs::symlink_metadata(&path) {
                         if md.file_type().is_symlink() || !md.is_file() || md.len() != head.len {
@@ -739,9 +770,20 @@ pub fn execute_bundle_import_with_trust(
                     } else {
                         if let Some(parent) = path.parent() {
                             fs::create_dir_all(parent)?;
+                            // A symlinked fanout would land the
+                            // chunk outside the store.
+                            if fs::symlink_metadata(parent)
+                                .map(|md| md.file_type().is_symlink() || !md.is_dir())
+                                .unwrap_or(true)
+                            {
+                                return invalid(format!(
+                                    "chunk store fanout {} is not a real directory",
+                                    parent.display()
+                                ));
+                            }
                         }
                         let tmp = path.with_extension("partial");
-                        let mut file = fs::File::create(&tmp)?;
+                        let mut file = crate::create_temp_file(&tmp)?;
                         let digest = reader.consume(head.len, Some(&mut file))?;
                         file.sync_all()?;
                         drop(file);
@@ -768,6 +810,24 @@ pub fn execute_bundle_import_with_trust(
                 }
                 b'F' => {
                     check_rel_path(&head.name)?;
+                    let Some((want_len, want_hash)) = want_legacy.get(&head.name) else {
+                        return invalid(format!(
+                            "bundle carries unreferenced legacy file {:?}",
+                            head.name
+                        ));
+                    };
+                    if head.len != *want_len || &head.sha256_hex != want_hash {
+                        return invalid(format!(
+                            "bundle legacy file {:?} header is inconsistent",
+                            head.name
+                        ));
+                    }
+                    if !seen_legacy.insert(head.name.clone()) {
+                        return invalid(format!(
+                            "bundle carries legacy file {:?} twice",
+                            head.name
+                        ));
+                    }
                     let path = partial.join("files").join(&head.name);
                     if let Some(parent) = path.parent() {
                         fs::create_dir_all(parent)?;
@@ -782,6 +842,15 @@ pub fn execute_bundle_import_with_trust(
                 }
                 _ => return invalid("bundle record kind is unknown"),
             }
+        }
+        if seen_chunks.len() != want_chunks.len() || seen_legacy.len() != want_legacy.len() {
+            return invalid(format!(
+                "bundle is incomplete: {} of {} chunks and {} of {} legacy files present",
+                seen_chunks.len(),
+                want_chunks.len(),
+                seen_legacy.len(),
+                want_legacy.len()
+            ));
         }
         // Recreate empty dirs + materialized symlinks the way a
         // backup run would have left them, so verify sees the
@@ -1127,5 +1196,122 @@ mod tests {
         assert!(strict.check(&unsigned).is_err());
         assert!(strict.check(&untrusted).is_err());
         assert!(strict.check(&trusted).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundle_swapped_between_inspect_and_import_cannot_smuggle_records() {
+        // A FIFO bundle: the first open (inspect) is fed a valid
+        // bundle, the second open (import streaming) a bundle
+        // with an extra unreferenced legacy record appended.
+        // Import must re-validate the streamed records against
+        // the inspected manifest, not trust the first pass.
+        let root = tempdir("swap");
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), b"hello bundle").unwrap();
+        let job = BackupJob::new("Docs", vec![src], root.join("dest"));
+        run_backup(&job, 1_700_000_000).unwrap();
+        let snap = list_snapshots(&job).pop().unwrap();
+        let bundle = root.join("snap.crabbundle");
+        let info = export_bundle(&snap.dir, &bundle).unwrap();
+        let good = fs::read(&bundle).unwrap();
+        let mut evil = good.clone();
+        let payload = b"smuggled";
+        let name = "0-src/evil.txt";
+        evil.push(b'F');
+        evil.extend_from_slice(&(name.len() as u32).to_be_bytes());
+        evil.extend_from_slice(name.as_bytes());
+        evil.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        evil.extend_from_slice(crate::hex(&foundation::crypto::sha256(payload)).as_bytes());
+        evil.extend_from_slice(payload);
+        let fifo = root.join("bundle.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let dest2 = root.join("dest2");
+        let partial = dest2
+            .join(&info.job_id)
+            .join("snapshots")
+            .join(format!(".partial-import-{}", info.snapshot_id));
+        let writer = {
+            let fifo = fifo.clone();
+            std::thread::spawn(move || {
+                let mut f = fs::File::create(&fifo).unwrap();
+                f.write_all(&good).unwrap();
+                drop(f);
+                // Wait until inspect has finished and import is
+                // about to stream the bundle a second time
+                // (partial dir created), so the evil bytes go
+                // to the second open, not the inspect stream.
+                for _ in 0..10_000 {
+                    if partial.exists() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                let mut f = fs::File::create(&fifo).unwrap();
+                f.write_all(&evil).unwrap();
+            })
+        };
+        let result = execute_bundle_import(&fifo, &dest2);
+        writer.join().unwrap();
+        assert!(result.is_err(), "swapped bundle imported: {result:?}");
+        let imported = dest2
+            .join(&info.job_id)
+            .join("snapshots")
+            .join(&info.snapshot_id);
+        assert!(!imported.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundle_import_does_not_write_through_planted_chunk_symlinks() {
+        let root = tempdir("planted");
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), b"hello bundle").unwrap();
+        let job = BackupJob::new("Docs", vec![src], root.join("dest"));
+        run_backup(&job, 1_700_000_000).unwrap();
+        let snap = list_snapshots(&job).pop().unwrap();
+        let bundle = root.join("snap.crabbundle");
+        let info = export_bundle(&snap.dir, &bundle).unwrap();
+        let (manifest, _) = inspect_bundle(&bundle).unwrap();
+        let hash = &manifest.files[0].chunks[0].sha256_hex;
+        // Plant <hash>.partial as a symlink to a victim file in
+        // the destination chunk store.
+        let dest2 = root.join("dest2");
+        let fanout = dest2.join(&info.job_id).join("chunks").join(&hash[..2]);
+        fs::create_dir_all(&fanout).unwrap();
+        let victim = root.join("victim.txt");
+        fs::write(&victim, b"keep me").unwrap();
+        std::os::unix::fs::symlink(&victim, fanout.join(format!("{}.partial", &hash[2..])))
+            .unwrap();
+        let result = execute_bundle_import(&bundle, &dest2);
+        assert_eq!(fs::read(&victim).unwrap(), b"keep me");
+        assert!(result.is_err(), "planted symlink import: {result:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundle_export_does_not_write_through_planted_temp_symlink() {
+        let root = tempdir("export-planted");
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), b"hello bundle").unwrap();
+        let job = BackupJob::new("Docs", vec![src], root.join("dest"));
+        run_backup(&job, 1_700_000_000).unwrap();
+        let snap = list_snapshots(&job).pop().unwrap();
+        let bundle = root.join("snap.crabbundle");
+        let victim = root.join("victim.txt");
+        fs::write(&victim, b"keep me").unwrap();
+        std::os::unix::fs::symlink(&victim, bundle.with_extension("crabbundle-partial")).unwrap();
+        assert!(export_bundle(&snap.dir, &bundle).is_err());
+        assert_eq!(fs::read(&victim).unwrap(), b"keep me");
+        let _ = fs::remove_dir_all(&root);
     }
 }

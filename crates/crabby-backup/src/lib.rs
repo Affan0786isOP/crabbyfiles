@@ -213,10 +213,9 @@ pub mod daemon;
 pub mod editor;
 pub use editor::{
     create_job_in_file, cycle_schedule, execute_delete_job, orchestration_text,
-    parse_excludes_field, parse_orchestration_text,
-    parse_retention_text, parse_schedule_text, parse_sources_field, plan_delete_job,
-    retention_text, schedule_text, set_job_enabled_in_file, unique_job_id, update_job_in_file,
-    DeleteJobPlan, JobDraft,
+    parse_excludes_field, parse_orchestration_text, parse_retention_text, parse_schedule_text,
+    parse_sources_field, plan_delete_job, retention_text, schedule_text, set_job_enabled_in_file,
+    unique_job_id, update_job_in_file, DeleteJobPlan, JobDraft,
 };
 pub mod i18n;
 pub use compare::{
@@ -1105,6 +1104,9 @@ impl SnapshotManifest {
             }
             match parts[0] {
                 "crabby-backup-manifest" => {
+                    if parts.len() != 2 {
+                        return Err(bad("manifest header needs exactly one version"));
+                    }
                     m.version = parts
                         .get(1)
                         .and_then(|v| v.parse().ok())
@@ -1114,32 +1116,50 @@ impl SnapshotManifest {
                     }
                 }
                 "snapshot" => {
-                    m.snapshot_id = unescape(parts.get(1).ok_or_else(|| bad("snapshot"))?)
+                    if parts.len() != 2 {
+                        return Err(bad("snapshot needs exactly one id"));
+                    }
+                    m.snapshot_id = unescape(parts[1])
                 }
                 "job" => {
-                    m.job_id = unescape(parts.get(1).ok_or_else(|| bad("job id"))?);
+                    if !(2..=3).contains(&parts.len()) {
+                        return Err(bad("job needs id and optional name"));
+                    }
+                    m.job_id = unescape(parts[1]);
                     m.job_name = unescape(parts.get(2).copied().unwrap_or(""));
                 }
                 "created" => {
+                    if parts.len() != 2 {
+                        return Err(bad("created needs exactly one timestamp"));
+                    }
                     m.created_unix = parts
                         .get(1)
                         .and_then(|v| v.parse().ok())
                         .ok_or_else(|| bad("bad created"))?
                 }
                 "parent" => {
-                    let v = unescape(parts.get(1).copied().unwrap_or("-"));
+                    if parts.len() != 2 {
+                        return Err(bad("parent needs exactly one id"));
+                    }
+                    let v = unescape(parts[1]);
                     m.parent_id = if v == "-" { None } else { Some(v) };
                 }
                 "parent-manifest-sha256" => {
-                    let v = parts.get(1).copied().unwrap_or("");
+                    if parts.len() != 2 {
+                        return Err(bad("parent-manifest-sha256 needs exactly one digest"));
+                    }
+                    let v = parts[1];
                     if !is_sha256_hex(v) {
                         return Err(bad("parent-manifest-sha256 is not 64 hex digits"));
                     }
                     m.parent_manifest_sha256 = Some(v.to_ascii_lowercase());
                 }
-                "source" => m
-                    .sources
-                    .push(unescape(parts.get(1).ok_or_else(|| bad("source"))?)),
+                "source" => {
+                    if parts.len() != 2 {
+                        return Err(bad("source needs exactly one path"));
+                    }
+                    m.sources.push(unescape(parts[1]))
+                }
                 "empty-dir" => {
                     if parts.len() != 2 {
                         return Err(bad("empty-dir needs exactly one rel path"));
@@ -1318,6 +1338,25 @@ impl SnapshotManifest {
                     return invalid("manifest sources are empty or duplicated");
                 }
             }
+        }
+        // Control characters (raw or %-escaped, e.g. ESC) in
+        // header fields are terminal/log injection when ids and
+        // names are rendered; the writer only ever escapes
+        // tab/newline/CR, and only job_name/sources may carry
+        // those. Anything else is a spliced manifest.
+        let bad_control = |s: &str, allow_ws: bool| {
+            s.chars()
+                .any(|c| c.is_control() && !(allow_ws && matches!(c, '\t' | '\n' | '\r')))
+        };
+        if bad_control(&m.snapshot_id, false)
+            || bad_control(&m.job_id, false)
+            || bad_control(&m.job_name, true)
+            || m.parent_id
+                .as_deref()
+                .is_some_and(|id| bad_control(id, false))
+            || m.sources.iter().any(|src| bad_control(src, true))
+        {
+            return invalid("manifest header field contains a control character");
         }
         if m.snapshot_id.len() > 256
             || m.job_id.len() > 256
@@ -1648,6 +1687,38 @@ fn unescape(s: &str) -> String {
 
 // ---------------------------------------------------------------- hashing / scan
 
+/// Create a staging temp file without ever writing through a
+/// planted symlink at its (often predictable) name:
+/// `create_new` only. A leftover *regular* temp from a crashed
+/// run is removed and retried once; a symlink or other
+/// non-regular entry is refused, never followed or removed.
+pub(crate) fn create_temp_file(path: &Path) -> Result<fs::File> {
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(f) => Ok(f),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let regular = fs::symlink_metadata(path)
+                .map(|md| md.is_file() && !md.file_type().is_symlink())
+                .unwrap_or(false);
+            if !regular {
+                return invalid(format!(
+                    "temp file {} already exists and is not a regular file; refusing",
+                    path.display()
+                ));
+            }
+            fs::remove_file(path)?;
+            Ok(fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)?)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 pub fn hash_file(path: &Path) -> Result<(u64, String)> {
     let mut file = fs::File::open(path)?;
     let mut hasher = Sha256::new();
@@ -1783,6 +1854,22 @@ pub fn scan_sources(job: &BackupJob) -> Result<ScanResult> {
             .map(|d| d.rel_path.clone())
             .filter(|d| !excluded.contains(d.as_str()))
             .collect();
+        // Ancestors of every kept file/link, once: scanning all
+        // files per directory is quadratic on large trees.
+        let mut content_ancestors: std::collections::HashSet<&str> =
+            std::collections::HashSet::new();
+        for rel in scan
+            .files
+            .iter()
+            .map(|(f, _)| f.rel_path.as_str())
+            .chain(scan.symlinks.iter().map(|l| l.rel_path.as_str()))
+        {
+            let mut rest = rel;
+            while let Some((parent, _)) = rest.rsplit_once('/') {
+                content_ancestors.insert(parent);
+                rest = parent;
+            }
+        }
         let mut deepest_first: Vec<&DirEntry> = dirs.iter().collect();
         deepest_first.sort_by_key(|d| std::cmp::Reverse(d.rel_path.matches('/').count()));
         for dir in deepest_first {
@@ -1790,11 +1877,7 @@ pub fn scan_sources(job: &BackupJob) -> Result<ScanResult> {
                 continue;
             }
             let under = format!("{}/", dir.rel_path);
-            let keeps_something = scan
-                .files
-                .iter()
-                .any(|(f, _)| f.rel_path.starts_with(&under))
-                || scan.symlinks.iter().any(|l| l.rel_path.starts_with(&under))
+            let keeps_something = content_ancestors.contains(dir.rel_path.as_str())
                 || kept.iter().any(|k| k.starts_with(&under));
             if keeps_something {
                 kept.insert(dir.rel_path.clone());
@@ -1802,19 +1885,25 @@ pub fn scan_sources(job: &BackupJob) -> Result<ScanResult> {
         }
         dirs.retain(|d| kept.contains(&d.rel_path));
     }
+    // Ancestor set once, not a full file/link scan per
+    // directory (quadratic on large trees).
+    let mut content_ancestors: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for rel in scan
+        .files
+        .iter()
+        .map(|(f, _)| f.rel_path.as_str())
+        .chain(scan.symlinks.iter().map(|l| l.rel_path.as_str()))
+    {
+        let mut rest = rel;
+        while let Some((parent, _)) = rest.rsplit_once('/') {
+            content_ancestors.insert(parent);
+            rest = parent;
+        }
+    }
     scan.empty_dirs = dirs
         .iter()
         .map(|d| d.rel_path.clone())
-        .filter(|dir| {
-            !scan
-                .files
-                .iter()
-                .any(|(f, _)| f.rel_path.starts_with(&format!("{dir}/")))
-                && !scan
-                    .symlinks
-                    .iter()
-                    .any(|l| l.rel_path.starts_with(&format!("{dir}/")))
-        })
+        .filter(|dir| !content_ancestors.contains(dir.as_str()))
         .collect();
     scan.dirs = dirs;
     Ok(scan)
@@ -3183,23 +3272,33 @@ pub fn verify_snapshot(snapshot_dir: &Path) -> Result<VerifyReport> {
     // deleted file's folder) is unlisted content. For a legacy
     // manifest with no empty-dir records this reduces to exactly
     // the file ancestors an old snapshot would contain.
-    let expected_dir = |dir: &str| {
-        manifest.empty_dirs.iter().any(|d| d == dir)
-            || manifest
-                .files
-                .iter()
-                .filter(|f| !f.is_chunked())
-                .any(|f| f.rel_path.starts_with(&format!("{dir}/")))
-            || manifest
-                .empty_dirs
-                .iter()
-                .any(|d| d.starts_with(&format!("{dir}/")))
-            || manifest
+    // Expected dirs = recorded empty dirs plus every ancestor
+    // of a listed path, computed once: testing each on-disk
+    // directory against every manifest record (with a fresh
+    // format! per pair) is quadratic on hostile snapshots.
+    let mut expected_dirs: std::collections::HashSet<&str> =
+        manifest.empty_dirs.iter().map(String::as_str).collect();
+    for rel in manifest
+        .files
+        .iter()
+        .filter(|f| !f.is_chunked())
+        .map(|f| f.rel_path.as_str())
+        .chain(manifest.empty_dirs.iter().map(String::as_str))
+        .chain(
+            manifest
                 .symlinks
                 .iter()
                 .filter(|l| l.stored)
-                .any(|l| l.rel_path.starts_with(&format!("{dir}/")))
-    };
+                .map(|l| l.rel_path.as_str()),
+        )
+    {
+        let mut rest = rel;
+        while let Some((parent, _)) = rest.rsplit_once('/') {
+            expected_dirs.insert(parent);
+            rest = parent;
+        }
+    }
+    let expected_dir = |dir: &str| expected_dirs.contains(dir);
     report.missing_chunks.sort();
     report.missing_chunks.dedup();
     report.corrupt_chunks.sort();
@@ -3223,33 +3322,43 @@ fn collect_snapshot_files(
     dirs_out: &mut Vec<String>,
     report: &mut VerifyReport,
 ) {
-    let entries = match fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(e) if e.kind() == io::ErrorKind::NotFound && prefix.is_empty() => return,
-        Err(_) => {
-            if !prefix.is_empty() {
-                report.corrupt.push(prefix.to_string());
+    // Explicit stack, not recursion: nesting depth on disk is
+    // attacker-controlled and must not become stack depth.
+    let mut stack: Vec<(PathBuf, String)> = vec![(dir.to_path_buf(), prefix.to_string())];
+    while let Some((dir, prefix)) = stack.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && prefix.is_empty() => continue,
+            Err(_) => {
+                if !prefix.is_empty() {
+                    report.corrupt.push(prefix);
+                }
+                continue;
             }
-            return;
-        }
-    };
-    let mut names: Vec<_> = entries.flatten().collect();
-    names.sort_by_key(|e| e.file_name());
-    for entry in names {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let rel = if prefix.is_empty() {
-            name
-        } else {
-            format!("{prefix}/{name}")
         };
-        match fs::symlink_metadata(entry.path()) {
-            Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {
-                dirs_out.push(rel.clone());
-                collect_snapshot_files(&entry.path(), &rel, out, dirs_out, report)
+        let mut names: Vec<_> = entries.flatten().collect();
+        names.sort_by_key(|e| e.file_name());
+        // Push in reverse so traversal order matches the old
+        // recursive walk (callers sort, but corrupt order is
+        // user-visible).
+        let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
+        for entry in names {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rel = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            match fs::symlink_metadata(entry.path()) {
+                Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {
+                    dirs_out.push(rel.clone());
+                    subdirs.push((entry.path(), rel));
+                }
+                Ok(_) => out.push(rel),
+                Err(_) => report.corrupt.push(rel),
             }
-            Ok(_) => out.push(rel),
-            Err(_) => report.corrupt.push(rel),
         }
+        stack.extend(subdirs.into_iter().rev());
     }
 }
 
@@ -9359,5 +9468,24 @@ mod hardlink_tests {
         assert!(job.validate().is_err());
         job.retention.keep_last = 7;
         assert!(job.validate().is_ok());
+    }
+
+    #[test]
+    fn manifest_header_extra_fields_and_controls_are_refused() {
+        let base = "crabby-backup-manifest\t1\nsnapshot\ts1\njob\tj\tJob\ncreated\t100\nparent\t-\nsource\t/src\n";
+        assert!(SnapshotManifest::from_text(base).is_ok());
+        for evil in [
+            base.replace("snapshot\ts1", "snapshot\ts1\textra"),
+            base.replace("created\t100", "created\t100\tgarbage"),
+            base.replace("job\tj\tJob", "job\tj\tJob\textra"),
+            base.replace("source\t/src", "source\t/src\textra"),
+            base.replace("parent\t-", "parent\t-\textra"),
+            // ESC smuggled through percent-escaping or raw.
+            base.replace("job\tj\tJob", "job\tj\tJob%1B[31m"),
+            base.replace("snapshot\ts1", "snapshot\ts%1B1"),
+            base.replace("job\tj\tJob", "job\tj%00x\tJob"),
+        ] {
+            assert!(SnapshotManifest::from_text(&evil).is_err(), "{evil:?}");
+        }
     }
 }

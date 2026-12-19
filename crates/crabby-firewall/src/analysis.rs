@@ -26,12 +26,16 @@ pub fn parse_port_spec(spec: &str) -> Result<(u16, u16), String> {
     }
     let parse_one = |s: &str| -> Result<u16, String> {
         let s = s.trim();
-        if s.is_empty() || !s.chars().all(|c| c.is_ascii_digit()) {
-            return Err(format!("{s:?} is not a port number"));
+        // Strict decimal: no sign, no leading zeros, bounded length.
+        // The error never echoes the (possibly huge) hostile input.
+        if s.is_empty()
+            || s.len() > 5
+            || !s.bytes().all(|b| b.is_ascii_digit())
+            || (s.len() > 1 && s.starts_with('0'))
+        {
+            return Err("not a port number (1-65535, no leading zeros)".into());
         }
-        let n: u32 = s
-            .parse()
-            .map_err(|_| format!("{s:?} is not a port number"))?;
+        let n: u32 = s.parse().map_err(|_| "not a port number".to_string())?;
         if n == 0 || n > 65535 {
             return Err(format!("port {n} is out of range (1-65535)"));
         }
@@ -54,22 +58,30 @@ pub fn parse_port_spec(spec: &str) -> Result<(u16, u16), String> {
 
 /// Parse a comma list such as `"80,443,8000-8010"` into ranges,
 /// rejecting duplicates/overlaps so the UI can show one clear error.
+/// Hard cap on port-list entries: overlap checking stays
+/// O(n log n) (sort + adjacent scan), never quadratic in input size.
+pub const MAX_PORT_LIST: usize = 1024;
+
 pub fn parse_port_list(spec: &str) -> Result<Vec<(u16, u16)>, String> {
+    if spec.matches(',').count() >= MAX_PORT_LIST {
+        return Err(format!("port list has more than {MAX_PORT_LIST} entries"));
+    }
     let mut out: Vec<(u16, u16)> = Vec::new();
     for part in spec.split(',') {
-        let r = parse_port_spec(part)?;
-        if out.iter().any(|&(a, b)| r.0 <= b && a <= r.1) {
-            return Err(format!(
-                "port range {}-{} overlaps an earlier entry",
-                r.0, r.1
-            ));
-        }
-        out.push(r);
+        out.push(parse_port_spec(part)?);
     }
     if out.is_empty() {
         return Err("port list is empty".into());
     }
     out.sort_unstable();
+    for w in out.windows(2) {
+        if w[1].0 <= w[0].1 {
+            return Err(format!(
+                "port range {}-{} overlaps an earlier entry",
+                w[1].0, w[1].1
+            ));
+        }
+    }
     Ok(out)
 }
 
@@ -77,9 +89,22 @@ pub fn parse_port_list(spec: &str) -> Result<Vec<(u16, u16)>, String> {
 
 /// Parse `addr[/prefix]` into (masked network address, prefix length).
 /// A bare address is a host route (/32 or /128).
+/// Strict CIDR prefix: decimal digits only, no sign, no leading
+/// zeros (`+24` / `024` are garbage, not a prefix).
+pub(crate) fn parse_prefix_strict(p: &str) -> Option<u32> {
+    if p.is_empty()
+        || p.len() > 3
+        || !p.bytes().all(|b| b.is_ascii_digit())
+        || (p.len() > 1 && p.starts_with('0'))
+    {
+        return None;
+    }
+    p.parse().ok()
+}
+
 pub fn parse_network(s: &str) -> Option<(IpAddr, u8)> {
     let (addr, prefix) = match s.trim().split_once('/') {
-        Some((a, p)) => (a, Some(p.parse::<u8>().ok()?)),
+        Some((a, p)) => (a, Some(u8::try_from(parse_prefix_strict(p)?).ok()?)),
         None => (s.trim(), None),
     };
     let ip: IpAddr = addr.parse().ok()?;
@@ -181,6 +206,13 @@ fn profile_covers(a: Profile, b: Profile) -> bool {
     a == Profile::All || a == b
 }
 
+/// Profiles overlap when either is All or they are equal. (Conflict
+/// detection needs overlap, not coverage: a Home rule and an
+/// All-profiles rule do collide on Home.)
+fn profile_overlaps(a: Profile, b: Profile) -> bool {
+    a == Profile::All || b == Profile::All || a == b
+}
+
 /// Scope coverage, deliberately conservative: a port rule only covers
 /// port rules, an app rule only covers the same app. Cross-scope
 /// coverage (app rule vs port rule) depends on which process owns a
@@ -224,8 +256,18 @@ fn same_scope(a: &Rule, b: &Rule) -> bool {
         && a.profile == b.profile
         && a.protocol == b.protocol
         && a.ports == b.ports
-        && a.app == b.app
-        && a.remote == b.remote
+        && match (&a.app, &b.app) {
+            (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+            (None, None) => true,
+            _ => false,
+        }
+        && match (&a.remote, &b.remote) {
+            (Some(x), Some(y)) => {
+                canonical_remote(x).is_some() && canonical_remote(x) == canonical_remote(y)
+            }
+            (None, None) => true,
+            _ => false,
+        }
 }
 
 // ------------------------------------------------------------ findings
@@ -266,13 +308,40 @@ pub struct RuleFinding {
     pub message: String,
 }
 
+/// Pairwise analysis is inherently O(n^2); cap the work so a hostile
+/// or merely huge ruleset cannot make analysis (called per UI frame)
+/// unbounded. Rules past the cap are not analysed — callers that
+/// surface findings must say so (see `bundle::analyze`).
+pub const MAX_ANALYZE_RULES: usize = 4096;
+
+/// Parsed remote scope: `None` = any, `Some(None)` = unparsable
+/// (contains/overlaps nothing), `Some(Some(net))` = a network.
+/// Precomputed once per rule so the pairwise loop never re-parses
+/// CIDR strings O(n^2) times.
+type ParsedRemote = Option<Option<(IpAddr, u8)>>;
+
+fn contains_parsed(outer: ParsedRemote, inner: ParsedRemote) -> bool {
+    let Some(outer) = outer else { return true };
+    let Some(inner) = inner else { return false };
+    let (Some((onet, opfx)), Some((inet, ipfx))) = (outer, inner) else {
+        return false;
+    };
+    onet.is_ipv4() == inet.is_ipv4() && opfx <= ipfx && mask_ip(inet, opfx) == onet
+}
+
 /// Analyse an ordered rule list (first match wins, as in ufw/nft/
 /// iptables/netsh). Disabled rules neither shadow nor are reported.
 /// `Log` rules are non-terminal, so they never shadow anything.
 /// At most one finding is reported per later rule (the earliest
 /// covering rule wins; conflicts are only reported when nothing
-/// fully covers the rule).
+/// fully covers the rule). At most [`MAX_ANALYZE_RULES`] rules are
+/// analysed.
 pub fn analyze_rules(rules: &[Rule]) -> Vec<RuleFinding> {
+    let rules = &rules[..rules.len().min(MAX_ANALYZE_RULES)];
+    let parsed: Vec<ParsedRemote> = rules
+        .iter()
+        .map(|r| r.remote.as_deref().map(parse_network))
+        .collect();
     let mut findings = Vec::new();
     for (j, later) in rules.iter().enumerate() {
         if !later.enabled {
@@ -284,7 +353,12 @@ pub fn analyze_rules(rules: &[Rule]) -> Vec<RuleFinding> {
             if !earlier.enabled || earlier.action == Action::Log {
                 continue;
             }
-            if rule_covers(earlier, later) {
+            if earlier.direction == later.direction
+                && profile_covers(earlier.profile, later.profile)
+                && protocol_covers(earlier.protocol, later.protocol)
+                && scope_covers(earlier, later)
+                && contains_parsed(parsed[i], parsed[j])
+            {
                 let kind = if earlier.action == later.action {
                     if same_scope(earlier, later) {
                         FindingKind::Duplicate
@@ -322,10 +396,10 @@ pub fn analyze_rules(rules: &[Rule]) -> Vec<RuleFinding> {
             if conflict.is_none()
                 && earlier.action != later.action
                 && earlier.direction == later.direction
-                && profile_covers(earlier.profile, later.profile)
+                && profile_overlaps(earlier.profile, later.profile)
                 && protocol_overlaps(earlier.protocol, later.protocol)
                 && scope_overlaps(earlier, later)
-                && remote_overlaps(earlier.remote.as_deref(), later.remote.as_deref())
+                && (contains_parsed(parsed[i], parsed[j]) || contains_parsed(parsed[j], parsed[i]))
             {
                 conflict = Some(RuleFinding {
                     kind: FindingKind::Conflict,
@@ -370,6 +444,9 @@ pub struct Packet {
 /// `Log` rules are skipped (non-terminal). `None` means no rule
 /// matched and the profile default policy decides.
 pub fn effective_rule<'a>(rules: &'a [Rule], packet: &Packet) -> Option<&'a Rule> {
+    if !matches!(packet.protocol, Protocol::Tcp | Protocol::Udp | Protocol::Icmp) {
+        return None; // a real packet has one concrete protocol
+    }
     rules.iter().find(|r| {
         r.enabled
             && r.action != Action::Log
@@ -467,11 +544,34 @@ impl<'a> JsonReader<'a> {
                             let code =
                                 u32::from_str_radix(hex, 16).map_err(|_| "bad \\u escape")?;
                             self.pos += 4;
-                            out.push(char::from_u32(code).ok_or("bad \\u code point")?);
+                            if (0xD800..0xDC00).contains(&code) {
+                                // High surrogate: a low-surrogate
+                                // \u escape must follow.
+                                if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                    return Err("lone high surrogate in \\u escape".into());
+                                }
+                                let hex2 = self
+                                    .bytes
+                                    .get(self.pos + 2..self.pos + 6)
+                                    .ok_or("short \\u escape")?;
+                                let hex2 =
+                                    std::str::from_utf8(hex2).map_err(|_| "bad \\u escape")?;
+                                let low = u32::from_str_radix(hex2, 16)
+                                    .map_err(|_| "bad \\u escape")?;
+                                if !(0xDC00..0xE000).contains(&low) {
+                                    return Err("bad low surrogate in \\u escape".into());
+                                }
+                                self.pos += 6;
+                                let c = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                                out.push(char::from_u32(c).ok_or("bad \\u code point")?);
+                            } else {
+                                out.push(char::from_u32(code).ok_or("bad \\u code point")?);
+                            }
                         }
                         _ => return Err("unknown JSON escape".into()),
                     }
                 }
+                b if b < 0x20 => return Err("raw control character in JSON string".into()),
                 _ => {
                     // Reassemble UTF-8: copy the full char.
                     let start = self.pos - 1;
@@ -505,6 +605,9 @@ impl<'a> JsonReader<'a> {
         if start == self.pos {
             return Err(format!("expected number at byte {start}"));
         }
+        if self.pos - start > 1 && self.bytes[start] == b'0' {
+            return Err("leading zeros are not valid JSON numbers".into());
+        }
         std::str::from_utf8(&self.bytes[start..self.pos])
             .unwrap()
             .parse()
@@ -530,6 +633,9 @@ fn backend_from_label(s: &str) -> Option<Backend> {
 /// imported rule is a new-rule template, never a claim about an
 /// existing OS rule.
 pub fn rule_from_json(text: &str) -> Result<Rule, String> {
+    if text.len() > 64 * 1024 {
+        return Err("rule JSON exceeds 64 KiB limit".into());
+    }
     let mut r = JsonReader {
         bytes: text.as_bytes(),
         pos: 0,
@@ -550,8 +656,15 @@ pub fn rule_from_json(text: &str) -> Result<Rule, String> {
     if r.peek() == Some(b'}') {
         r.pos += 1;
     } else {
+        let mut seen: Vec<String> = Vec::new();
         loop {
             let key = r.string()?;
+            // Duplicate keys must never silently overwrite (a second
+            // "action" flipping Allow->Block is exactly the attack).
+            if seen.contains(&key) {
+                return Err(format!("duplicate rule field {key:?}"));
+            }
+            seen.push(key.clone());
             r.expect(b':')?;
             match key.as_str() {
                 "id" => id = Some(r.string()?),
@@ -635,6 +748,11 @@ pub fn rule_from_json(text: &str) -> Result<Rule, String> {
     }
     if r.peek().is_some() {
         return Err("trailing data after rule JSON".into());
+    }
+    if let Some(id) = &id {
+        if id.len() > 256 || id.chars().any(|c| c.is_control()) {
+            return Err("rule id is too long or contains control characters".into());
+        }
     }
     let name = name.ok_or("rule JSON has no name")?;
     let rule = Rule {
@@ -844,5 +962,44 @@ mod tests {
             r#"{"name":"x","action":"Allow","direction":"Inbound","protocol":"TCP","ports":[80,80],"evil":1}"#
         )
         .is_err());
+    }
+
+    #[test]
+    fn hostile_port_and_network_parsing() {
+        for bad in ["0443", "+443", "443-0444", "0x1bb"] {
+            assert!(parse_port_spec(bad).is_err(), "{bad:?}");
+        }
+        let huge = "9".repeat(100_000);
+        let err = parse_port_spec(&huge).unwrap_err();
+        assert!(err.len() < 120, "error echoes hostile input: {}", err.len());
+        let many = (1..=2000).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+        assert!(parse_port_list(&many).is_err(), "unbounded port list accepted");
+        assert!(parse_port_list("80,80").is_err());
+        for bad in ["10.0.0.0/+24", "10.0.0.0/024", "10.0.0.0/24x"] {
+            assert_eq!(parse_network(bad), None, "{bad:?}");
+        }
+    }
+    #[test]
+    fn hostile_conflict_profile_overlap_and_packet_proto() {
+        let mut earlier = port_rule("home-allow", Action::Allow, (80, 90));
+        earlier.profile = Profile::Home;
+        let later = port_rule("block-part", Action::Block, (85, 100));
+        let f = analyze_rules(&[earlier, later]);
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].kind, FindingKind::Conflict);
+        let rules = vec![port_rule("web", Action::Allow, (80, 80))];
+        let pkt = Packet { direction: Direction::Inbound, protocol: Protocol::TcpUdp, port: Some(80), remote: None, profile: Profile::All };
+        assert!(effective_rule(&rules, &pkt).is_none(), "non-concrete packet protocol matched");
+    }
+    #[test]
+    fn hostile_json_duplicates_controls_and_surrogates() {
+        assert!(rule_from_json(r#"{"name":"x","action":"Allow","action":"Block","direction":"Inbound","protocol":"TCP","ports":[80,80]}"#).is_err());
+        assert!(rule_from_json(r#"{"name":"x","action":"Allow","direction":"Inbound","protocol":"TCP","ports":[80,80],"ports":null}"#).is_err());
+        assert!(rule_from_json(r#"{"name":"x","action":"Allow","direction":"Inbound","protocol":"TCP","ports":[080,80]}"#).is_err());
+        let bad = format!("{{\"name\":\"x\",\"action\":\"Allow\",\"direction\":\"Inbound\",\"protocol\":\"Any\",\"app\":\"/bin/a{}b\"}}", '\u{1}');
+        assert!(rule_from_json(&bad).is_err());
+        assert!(rule_from_json(r#"{"id":"a\nb","name":"x","action":"Allow","direction":"Inbound","protocol":"TCP","ports":[80,80]}"#).is_err());
+        let r = rule_from_json(r#"{"name":"x","action":"Allow","direction":"Inbound","protocol":"Any","app":"/bin/\ud83d\ude00"}"#).unwrap();
+        assert_eq!(r.app.as_deref(), Some("/bin/\u{1f600}"));
     }
 }
