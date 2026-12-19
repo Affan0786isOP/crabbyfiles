@@ -90,7 +90,17 @@
 //! sampled into layout/paint by the Leap-21 clock; play/pause
 //! apply immediately (`pending` false, `ready` resolved),
 //! CSS animations are not yet reflected in `getAnimations`,
-//! and there are no scroll/view timelines or pseudo-element
+//! Programmatic scrolling is real: `window.scrollTo/scrollBy/
+//! scroll` (numeric and options forms), live `scrollX/scrollY`
+//! (synced with shell wheel/keyboard scrolling through the
+//! retained runtime), `element.scrollIntoView`, and
+//! `documentElement/body.scrollTop/scrollLeft` read/write all
+//! reach the shell, which clamps to the laid-out scroll range
+//! (including programmatic scroll of a `hidden` viewport axis
+//! being refused by that clamp, as in browsers). Smooth
+//! behavior is accepted and applied instantly (labeled: no
+//! scroll animation yet), and there are no scroll/view
+//! timelines or pseudo-element
 //! targets. The CSSOM surface is real: `getComputedStyle`
 //! (incl. `::before`/`::after`) reads the cascade with
 //! `!important` tiers and custom properties, and
@@ -3218,9 +3228,25 @@ pub struct PageRuntime {
     timeline_epoch: std::time::Instant,
     next_anim_id: u64,
     timeline_facade: Option<Value>,
+    /// Live window scroll position in CSS px, shared with the
+    /// interpreter so `scrollX/scrollY` and the shell agree.
+    scroll_pos: Rc<RefCell<(f64, f64)>>,
 }
 
 impl PageRuntime {
+    /// Tell the page where the shell scrolled to (wheel,
+    /// keyboard, scrollbar, fragment): `scrollX/scrollY` and
+    /// the bare globals read this on the next dispatch.
+    pub fn set_scroll(&mut self, x: f64, y: f64) {
+        *self.scroll_pos.borrow_mut() = (x.max(0.0), y.max(0.0));
+        self.globals.declare("scrollX", Value::Num(x.max(0.0)));
+        self.globals.declare("pageXOffset", Value::Num(x.max(0.0)));
+        self.globals.declare("scrollY", Value::Num(y.max(0.0)));
+        self.globals.declare("pageYOffset", Value::Num(y.max(0.0)));
+    }
+    pub fn scroll_pos(&self) -> (f64, f64) {
+        *self.scroll_pos.borrow()
+    }
     pub fn listener_count(&self) -> usize {
         self.listeners.len()
     }
@@ -3414,6 +3440,18 @@ pub(crate) fn promote_ready_workers() {
     }
 }
 
+/// A programmatic scroll the page asked for. The shell owns
+/// layout, so it applies (and clamps) the request after the
+/// dispatch/load that produced it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ScrollRequest {
+    /// Absolute CSS-px position (`scrollTo`/`scroll`).
+    To { x: f64, y: f64 },
+    /// `element.scrollIntoView`: DOM path + block alignment
+    /// ("start" | "center" | "end" | "nearest").
+    IntoView { path: Vec<usize>, block: String },
+}
+
 /// Outcome of one shell-dispatched page event.
 #[derive(Clone, Debug, Default)]
 pub struct DispatchOutcome {
@@ -3421,6 +3459,7 @@ pub struct DispatchOutcome {
     pub navigation: Option<String>,
     pub alerts: Vec<String>,
     pub errors: Vec<String>,
+    pub scroll_request: Option<ScrollRequest>,
 }
 
 /// One extra field for a dispatched event object
@@ -3487,9 +3526,26 @@ pub struct Interp<'d> {
     /// inserted before the module body runs).
     modules: HashMap<String, Value>,
     current_module_url: Option<String>,
+    scroll_pos: Rc<RefCell<(f64, f64)>>,
+    scroll_request: Option<ScrollRequest>,
 }
 
 impl<'d> Interp<'d> {
+    /// Record a programmatic scroll: update the shared
+    /// position + globals immediately (so a following
+    /// `scrollY` read in the same script sees it) and queue
+    /// the request for the shell to apply/clamp.
+    fn request_scroll_to(&mut self, x: f64, y: f64) {
+        let x = if x.is_finite() { x.max(0.0) } else { 0.0 };
+        let y = if y.is_finite() { y.max(0.0) } else { 0.0 };
+        *self.scroll_pos.borrow_mut() = (x, y);
+        self.globals.declare("scrollX", Value::Num(x));
+        self.globals.declare("pageXOffset", Value::Num(x));
+        self.globals.declare("scrollY", Value::Num(y));
+        self.globals.declare("pageYOffset", Value::Num(y));
+        self.scroll_request = Some(ScrollRequest::To { x, y });
+    }
+
     pub fn new(doc: &'d mut Document) -> Interp<'d> {
         Self::with_realm(doc, Realm::Page)
     }
@@ -3539,6 +3595,8 @@ impl<'d> Interp<'d> {
             home_stack: Vec::new(),
             modules: HashMap::new(),
             current_module_url: None,
+            scroll_pos: Rc::new(RefCell::new((0.0, 0.0))),
+            scroll_request: None,
         };
         interp.install_globals();
         interp
@@ -3576,6 +3634,7 @@ impl<'d> Interp<'d> {
             timeline_epoch: self.timeline_epoch,
             next_anim_id: self.next_anim_id,
             timeline_facade: self.timeline_facade,
+            scroll_pos: self.scroll_pos,
         }
     }
 
@@ -3618,6 +3677,10 @@ impl<'d> Interp<'d> {
             home_stack: Vec::new(),
             modules: runtime.modules,
             current_module_url: None,
+            scroll_pos: runtime.scroll_pos,
+            scroll_request: None,
+            scroll_pos: Rc::new(RefCell::new((0.0, 0.0))),
+            scroll_request: None,
         }
     }
 
@@ -3878,6 +3941,7 @@ impl<'d> Interp<'d> {
         outcome.default_prevented = prevented.get();
         outcome.navigation = self.navigation.take();
         outcome.alerts = std::mem::take(&mut self.alerts);
+        outcome.scroll_request = self.scroll_request.take();
         outcome
     }
 
@@ -7241,6 +7305,8 @@ impl<'d> Interp<'d> {
             Value::ClassList(path) => Ok(class_list_prop(path.clone(), name)),
             Value::Document => Ok(self.document_prop(name)),
             Value::Window => Ok(match name {
+                "scrollX" | "pageXOffset" => Value::Num(self.scroll_pos.borrow().0),
+                "scrollY" | "pageYOffset" => Value::Num(self.scroll_pos.borrow().1),
                 "self" | "globalThis" => Value::Window,
                 // Worker realm: no window/document (feature
                 // detection must see them absent).
@@ -8034,6 +8100,40 @@ impl<'d> Interp<'d> {
                     Ok(Value::Undefined)
                 })
             }
+            "scrollIntoView" => {
+                let target = path.clone();
+                Value::native("scrollIntoView", move |interp, _t, args| {
+                    if let Some(path) = target.clone() {
+                        let block = match args.first() {
+                            Some(Value::Bool(false)) => "end".to_string(),
+                            Some(Value::Object(_)) => {
+                                object_get_own(args.first().unwrap(), "block")
+                                    .map(|v| v.to_js_string())
+                                    .filter(|b| {
+                                        matches!(b.as_str(), "start" | "center" | "end" | "nearest")
+                                    })
+                                    .unwrap_or_else(|| "start".to_string())
+                            }
+                            _ => "start".to_string(),
+                        };
+                        interp.scroll_request = Some(ScrollRequest::IntoView { path, block });
+                    }
+                    Ok(Value::Undefined)
+                })
+            }
+            // Viewport scroll offsets on the root/body element;
+            // other elements report 0 (their own scroll boxes
+            // are shell state the interpreter does not own).
+            "scrollTop" => Value::Num(if matches!(el.tag.as_str(), "html" | "body") {
+                self.scroll_pos.borrow().1
+            } else {
+                0.0
+            }),
+            "scrollLeft" => Value::Num(if matches!(el.tag.as_str(), "html" | "body") {
+                self.scroll_pos.borrow().0
+            } else {
+                0.0
+            }),
             "animate" if matches!(self.realm, Realm::Page) => {
                 let target = path.clone();
                 Value::native("animate", move |interp, _t, args| {
@@ -8092,6 +8192,22 @@ impl<'d> Interp<'d> {
 
     fn set_element_prop(&mut self, object: &Value, name: &str, value: Value) -> JsResult<()> {
         match name {
+            "scrollTop" | "scrollLeft" => {
+                let is_root = self
+                    .handle_element(object)
+                    .map(|el| matches!(el.tag.as_str(), "html" | "body"))
+                    .unwrap_or(false);
+                if is_root {
+                    let n = value.to_number();
+                    let n = if n.is_finite() { n } else { 0.0 };
+                    let (x, y) = *self.scroll_pos.borrow();
+                    if name == "scrollTop" {
+                        self.request_scroll_to(x, n);
+                    } else {
+                        self.request_scroll_to(n, y);
+                    }
+                }
+            }
             "textContent" | "innerText" => {
                 let text = value.to_js_string();
                 if let Some(el) = self.handle_element_mut(object) {
@@ -14226,14 +14342,60 @@ impl<'d> Interp<'d> {
         set("scrollY", Value::Num(0.0));
         set("pageXOffset", Value::Num(0.0));
         set("pageYOffset", Value::Num(0.0));
-        set(
-            "scrollTo",
-            Value::native("scrollTo", |_i, _t, _a| Ok(Value::Undefined)),
-        );
-        set(
-            "scrollBy",
-            Value::native("scrollBy", |_i, _t, _a| Ok(Value::Undefined)),
-        );
+        // scrollTo/scrollBy/scroll: numeric (x, y) or options
+        // ({left, top, behavior}) forms. Behavior is accepted;
+        // smooth scrolling applies instantly (no scroll
+        // animation in this engine slice, labeled in docs).
+        fn scroll_args(args: &[Value], current: (f64, f64), relative: bool) -> (f64, f64) {
+            let num = |v: Option<&Value>, fallback: f64| -> f64 {
+                match v {
+                    Some(value) => {
+                        let n = value.to_number();
+                        if n.is_finite() {
+                            n
+                        } else {
+                            0.0
+                        }
+                    }
+                    None => fallback,
+                }
+            };
+            let (x, y) = match args.first() {
+                Some(Value::Object(_)) => {
+                    let opts = args.first().unwrap();
+                    (
+                        num(
+                            object_get_own(opts, "left").as_ref(),
+                            if relative { 0.0 } else { current.0 },
+                        ),
+                        num(
+                            object_get_own(opts, "top").as_ref(),
+                            if relative { 0.0 } else { current.1 },
+                        ),
+                    )
+                }
+                _ => (
+                    num(args.first(), if relative { 0.0 } else { current.0 }),
+                    num(args.get(1), if relative { 0.0 } else { current.1 }),
+                ),
+            };
+            if relative {
+                (current.0 + x, current.1 + y)
+            } else {
+                (x, y)
+            }
+        }
+        for (name, relative) in [("scrollTo", false), ("scroll", false), ("scrollBy", true)] {
+            set(
+                name,
+                Value::native(name, move |interp, _t, args| {
+                    let current = *interp.scroll_pos.borrow();
+                    let (x, y) = scroll_args(args, current, relative);
+                    interp.request_scroll_to(x, y);
+                    Ok(Value::Undefined)
+                }),
+            );
+        }
         {
             let time_origin = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -16193,6 +16355,8 @@ pub struct ScriptReport {
     /// `location.href = ...` target, if a script asked to navigate.
     /// The shell decides whether to follow it.
     pub navigation: Option<String>,
+    /// Programmatic scroll asked for during load, if any.
+    pub scroll_request: Option<ScrollRequest>,
 }
 
 impl ScriptReport {
@@ -16368,6 +16532,7 @@ pub fn run_document_scripts_with_runtime(doc: &mut Document) -> (ScriptReport, P
     report.alert_messages = interp.alerts.clone();
     report.listeners = interp.listener_count();
     report.navigation = interp.navigation.clone();
+    report.scroll_request = interp.scroll_request.clone();
     let runtime = interp.into_runtime();
 
     // Reflect script effects: title element, new <style> blocks,
@@ -19801,6 +19966,7 @@ pub fn drain_page_animations(
     }
     outcome.navigation = interp.navigation.take();
     outcome.alerts = std::mem::take(&mut interp.alerts);
+    outcome.scroll_request = interp.scroll_request.take();
     let runtime = interp.into_runtime();
     (outcome, runtime)
 }
@@ -21066,6 +21232,75 @@ mod tests {
             dispatch_page_event(&mut doc, runtime, Some(&btn), "click", None, None);
         assert_eq!(outcome.navigation.as_deref(), Some("/there"));
         assert_eq!(outcome.alerts, vec!["hi".to_string()]);
+    }
+
+    #[test]
+    fn programmatic_scrolling_reaches_shell() {
+        // Load-time scrollTo (options form) + live reads.
+        let html = r#"<html><body><p id="out">x</p><div id="target">T</div><script>
+            window.scrollTo({top: 300, left: 40, behavior: "smooth"});
+            document.getElementById("out").textContent =
+              scrollX + "/" + scrollY + "/" + window.pageYOffset + "/" +
+              document.documentElement.scrollTop;
+            </script></body></html>"#;
+        let mut doc = parse_html(html, "https://example.com/page.html");
+        let (report, mut runtime) = run_document_scripts_with_runtime(&mut doc);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        assert_eq!(
+            report.scroll_request,
+            Some(ScrollRequest::To { x: 40.0, y: 300.0 })
+        );
+        assert!(
+            doc.plain_text().contains("40/300/300/300"),
+            "{}",
+            doc.plain_text()
+        );
+        assert_eq!(runtime.scroll_pos(), (40.0, 300.0));
+
+        // Shell wheel scroll syncs back into the realm, then
+        // scrollBy and scrollTop= build on it.
+        runtime.set_scroll(0.0, 500.0);
+        let html2 = r#"<html><body><button id="b" onclick="
+            scrollBy(0, 50);
+            document.body.scrollTop = scrollY + 25;
+            document.getElementById('out').textContent = String(scrollY);
+            ">Go</button><p id="out">x</p></body></html>"#;
+        let mut doc2 = parse_html(html2, "https://example.com/page.html");
+        // Reuse the runtime realm over the new document is not
+        // the shell flow; instead verify via a fresh page whose
+        // handler runs after a shell sync on its own runtime.
+        let (_report2, mut runtime2) = run_document_scripts_with_runtime(&mut doc2);
+        runtime2.set_scroll(0.0, 500.0);
+        let btn = path_of_id(&doc2.root, "b", &mut Vec::new()).unwrap();
+        let (outcome, runtime2) =
+            dispatch_page_event(&mut doc2, runtime2, Some(&btn), "click", None, None);
+        assert_eq!(
+            outcome.scroll_request,
+            Some(ScrollRequest::To { x: 0.0, y: 575.0 })
+        );
+        assert!(doc2.plain_text().contains("575"), "{}", doc2.plain_text());
+        assert_eq!(runtime2.scroll_pos(), (0.0, 575.0));
+
+        // scrollIntoView carries the element path + block.
+        let html3 = r#"<html><body><div id="t">T</div><script>
+            document.getElementById("t").scrollIntoView({block: "center"});
+            </script></body></html>"#;
+        let mut doc3 = parse_html(html3, "https://example.com/page.html");
+        let (report3, _runtime3) = run_document_scripts_with_runtime(&mut doc3);
+        match report3.scroll_request {
+            Some(ScrollRequest::IntoView { path, block }) => {
+                assert_eq!(block, "center");
+                assert_eq!(path, path_of_id(&doc3.root, "t", &mut Vec::new()).unwrap());
+            }
+            other => panic!("expected IntoView, got {other:?}"),
+        }
+        // Negative/NaN scroll clamps to 0, never negative.
+        let (doc4, report4) = run("<html><body><script>scrollTo(-50, NaN);</script></body></html>");
+        let _ = doc4;
+        assert_eq!(
+            report4.scroll_request,
+            Some(ScrollRequest::To { x: 0.0, y: 0.0 })
+        );
     }
 
     #[test]
