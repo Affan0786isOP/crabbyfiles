@@ -2688,22 +2688,27 @@ pub fn run_backup_with_progress(
     // Unique snapshot id even for two runs in the same second.
     let base_id = snapshot_id_for(now_unix);
     let snapshots_dir = job.snapshots_dir();
-    fs::create_dir_all(&snapshots_dir)?;
+    // The job dir is lock-guarded and real (see JobLock); the
+    // snapshots component below it must be real too, or a
+    // planted symlink redirects every snapshot outside the
+    // destination the user chose.
+    ensure_real_dir(&snapshots_dir)?;
     let mut snapshot_id = base_id.clone();
     let mut n = 2;
-    while snapshots_dir.join(&snapshot_id).exists() {
+    while fs::symlink_metadata(snapshots_dir.join(&snapshot_id)).is_ok() {
         snapshot_id = format!("{base_id}-{n}");
         n += 1;
     }
     let partial = snapshots_dir.join(format!(".partial-{snapshot_id}"));
-    if partial.exists() {
+    if fs::symlink_metadata(&partial).is_ok() {
         return invalid(format!(
             "leftover partial snapshot {} - remove it to retry",
             partial.display()
         ));
     }
     let files_root = partial.join("files");
-    fs::create_dir_all(&files_root)?;
+    fs::create_dir(&partial)?;
+    fs::create_dir(&files_root)?;
 
     let unchanged: Vec<&str> = diff.unchanged.iter().map(|s| s.as_str()).collect();
     let store = job.chunk_store_dir();
@@ -2721,16 +2726,18 @@ pub fn run_backup_with_progress(
         let mut files_done = 0usize;
         let mut bytes_done = 0u64;
         for dir in &scan.empty_dirs {
-            fs::create_dir_all(files_root.join(dir))?;
+            ensure_rel_dirs(&files_root, dir)?;
         }
         for link in symlinks.iter_mut() {
             let dest = files_root.join(&link.rel_path);
-            let made = dest
-                .parent()
-                .map(fs::create_dir_all)
-                .transpose()
-                .map_err(BackupError::from)
-                .and_then(|_| create_symlink(&link.target, link.target_kind, &dest));
+            // Parents component-checked: a link stored earlier
+            // in this loop must not become a redirect for a
+            // later link's parent chain.
+            let made = match link.rel_path.rsplit_once('/') {
+                Some((parent_rel, _)) => ensure_rel_dirs(&files_root, parent_rel).map(|_| ()),
+                None => Ok(()),
+            }
+            .and_then(|_| create_symlink(&link.target, link.target_kind, &dest));
             // Manifest-only fallback: a platform that refuses
             // link creation (Windows privilege) must not fail
             // the whole backup, and the record says so honestly.
@@ -2802,7 +2809,7 @@ pub fn run_backup_with_progress(
         // Best-effort cleanup of the partial we just created.
         // Chunks already written stay in the store unreferenced;
         // plan-first GC reclaims them, never an implicit delete.
-        let _ = fs::remove_dir_all(&partial);
+        remove_partial_dir(&partial);
         let _ = append_history(
             &job.job_dir(),
             &HistoryEntry {
@@ -2826,7 +2833,7 @@ pub fn run_backup_with_progress(
         bytes_total,
         current: String::new(),
     }) {
-        let _ = fs::remove_dir_all(&partial);
+        remove_partial_dir(&partial);
         let _ = append_history(
             &job.job_dir(),
             &HistoryEntry {
@@ -2859,7 +2866,14 @@ pub fn run_backup_with_progress(
         dirs: scan.dirs.clone(),
         files: current,
     };
-    fs::write(partial.join(MANIFEST_NAME), manifest.to_text())?;
+    {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(partial.join(MANIFEST_NAME))?;
+        f.write_all(manifest.to_text().as_bytes())?;
+        f.sync_all()?;
+    }
     // Sign inside the partial folder so the sidecar lands
     // atomically with the snapshot rename; a signing failure
     // removes the partial and records the failure, exactly
@@ -2868,7 +2882,7 @@ pub fn run_backup_with_progress(
         Some(seed) => match signing::sign_manifest(&partial, &job.id, seed, now_unix) {
             Ok(sig) => Some(signing::key_id(&sig.public_key)),
             Err(e) => {
-                let _ = fs::remove_dir_all(&partial);
+                remove_partial_dir(&partial);
                 let _ = append_history(
                     &job.job_dir(),
                     &HistoryEntry {
@@ -2887,6 +2901,13 @@ pub fn run_backup_with_progress(
         None => None,
     };
     let snapshot_dir = snapshots_dir.join(&snapshot_id);
+    if fs::symlink_metadata(&snapshot_dir).is_ok() {
+        remove_partial_dir(&partial);
+        return invalid(format!(
+            "snapshot {} appeared during backup; refusing to overwrite it",
+            snapshot_id
+        ));
+    }
     fs::rename(&partial, &snapshot_dir)?;
 
     append_history(
@@ -4075,18 +4096,23 @@ fn restore_ancestor_has_symlink(target_root: &Path, destination: &Path) -> bool 
     false
 }
 
-/// Create the staging temp file beside a restore destination
-/// (same directory, so landing is a same-filesystem rename).
-fn stage_restore_temp(destination: &Path) -> Result<(PathBuf, fs::File)> {
+/// Create a staging temp file in `dir` that no pre-planted
+/// entry can redirect: the name carries pid + a process-wide
+/// sequence and is opened `create_new`, so a symlink (or any
+/// file) planted at a guessed name is never followed or
+/// truncated — the next sequence number is tried instead.
+/// Every atomic-write path in this crate (restore, bundle
+/// export/import, encryption, signing, repair, chunk store,
+/// shared store) stages through here; a predictable
+/// `File::create` temp name would let anyone who can write
+/// the directory aim the write at a victim file through a
+/// planted symlink.
+pub(crate) fn create_unique_temp(dir: &Path, prefix: &str) -> Result<(PathBuf, fs::File)> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static SEQ: AtomicUsize = AtomicUsize::new(0);
-    let parent = destination
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("."));
     for _ in 0..100 {
         let seq = SEQ.fetch_add(1, Ordering::SeqCst);
-        let candidate = parent.join(format!(".crabby-restore-{}-{seq}", std::process::id()));
+        let candidate = dir.join(format!(".{prefix}-{}-{seq}", std::process::id()));
         match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -4097,7 +4123,104 @@ fn stage_restore_temp(destination: &Path) -> Result<(PathBuf, fs::File)> {
             Err(e) => return Err(e.into()),
         }
     }
-    invalid("restore refused: cannot create a temp file beside the destination")
+    invalid(format!(
+        "cannot create a temp file in {}; refusing",
+        dir.display()
+    ))
+}
+
+/// Refuse when `path` exists but is not a real directory (a
+/// planted symlink must never redirect writes below a root
+/// the caller chose), creating it when absent. Only the
+/// final component is created; callers walk components so
+/// every level below their root is checked.
+pub(crate) fn ensure_real_dir(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(md) if md.is_dir() && !md.file_type().is_symlink() => Ok(()),
+        Ok(_) => invalid(format!(
+            "{} exists but is not a real directory; refusing to write through it",
+            path.display()
+        )),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => match fs::create_dir(path) {
+            Ok(()) => Ok(()),
+            // A concurrent creator (another ingest landing the
+            // same fanout) is fine iff what appeared is a real
+            // directory; anything else still refuses.
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                match fs::symlink_metadata(path) {
+                    Ok(md) if md.is_dir() && !md.file_type().is_symlink() => Ok(()),
+                    _ => invalid(format!(
+                        "{} exists but is not a real directory; refusing to write through it",
+                        path.display()
+                    )),
+                }
+            }
+            Err(e) => Err(e.into()),
+        },
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Create `root/<rel>` component by component, refusing any
+/// existing component that is not a real directory: a planted
+/// symlink inside a tree we are writing (partial snapshot,
+/// bundle import, repair) must never redirect a file, empty
+/// dir or link outside that tree. `rel` must already be
+/// `check_rel_path`-clean (or scan-produced with the same
+/// shape).
+pub(crate) fn ensure_rel_dirs(root: &Path, rel: &str) -> Result<PathBuf> {
+    let mut cur = root.to_path_buf();
+    for component in rel.split('/') {
+        cur.push(component);
+        ensure_real_dir(&cur)?;
+    }
+    Ok(cur)
+}
+
+/// Remove a partial snapshot/import directory we created, but
+/// only while it is still a real directory: if it was swapped
+/// for a symlink meanwhile, leave the link (and its target)
+/// alone.
+pub(crate) fn remove_partial_dir(partial: &Path) {
+    if fs::symlink_metadata(partial)
+        .map(|md| md.is_dir() && !md.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        let _ = fs::remove_dir_all(partial);
+    }
+}
+
+/// Land a staged temp over its target. Plain rename replaces a
+/// symlink at the target itself (never its target) on Unix;
+/// Windows rename refuses an existing file, so fall back to
+/// removing the file/link itself and renaming again. A
+/// directory at the target is never removed.
+pub(crate) fn rename_replace(tmp: &Path, dst: &Path) -> Result<()> {
+    match fs::rename(tmp, dst) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let replaceable = fs::symlink_metadata(dst)
+                .map(|m| m.is_file() || m.file_type().is_symlink())
+                .unwrap_or(false);
+            if replaceable && fs::remove_file(dst).is_ok() {
+                fs::rename(tmp, dst)?;
+                Ok(())
+            } else {
+                Err(e.into())
+            }
+        }
+    }
+}
+
+/// Create the staging temp file beside a restore destination
+/// (same directory, so landing is a same-filesystem rename).
+fn stage_restore_temp(destination: &Path) -> Result<(PathBuf, fs::File)> {
+    let parent = destination
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    create_unique_temp(&parent, "crabby-restore")
+        .map_err(|_| BackupError::Invalid("restore refused: cannot create a temp file beside the destination".into()))
 }
 
 /// Land a hash-verified, fsynced staging temp at its destination
@@ -8543,6 +8666,46 @@ mod empty_dir_tests {
         assert!(dirs[2].join("files/0-documents/empty/nested/deep").is_dir());
         assert!(verify_snapshot(&dirs[2]).unwrap().is_healthy());
         assert_eq!(list_snapshots(&job).len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn planted_symlinks_never_redirect_backup_writes() {
+        let (tmp, job) = fixture();
+        // Victim directory outside the job destination.
+        let victim = tmp.path().join("victim");
+        fs::create_dir_all(&victim).unwrap();
+        // snapshots/ planted as a symlink: backup refuses and
+        // nothing lands in the victim.
+        fs::create_dir_all(job.job_dir()).unwrap();
+        std::os::unix::fs::symlink(&victim, job.snapshots_dir()).unwrap();
+        assert!(run_backup(&job, 1_765_000_000).is_err());
+        assert_eq!(fs::read_dir(&victim).unwrap().count(), 0);
+        fs::remove_file(job.snapshots_dir()).unwrap();
+        // ensure_rel_dirs refuses a symlinked component and
+        // creates real nested dirs otherwise.
+        let root = tmp.path().join("tree");
+        fs::create_dir_all(&root).unwrap();
+        std::os::unix::fs::symlink(&victim, root.join("link")).unwrap();
+        assert!(ensure_rel_dirs(&root, "link/sub").is_err());
+        assert_eq!(fs::read_dir(&victim).unwrap().count(), 0);
+        let made = ensure_rel_dirs(&root, "a/b").unwrap();
+        assert!(made.is_dir());
+        assert!(ensure_rel_dirs(&root, "a/b").is_ok(), "idempotent");
+        // A regular file where a directory must go refuses.
+        fs::write(root.join("plain"), "x").unwrap();
+        assert!(ensure_real_dir(&root.join("plain")).is_err());
+        // Job dir itself planted as a symlink: the lock (and
+        // therefore the backup) refuses before writing.
+        let job2 = BackupJob::new(
+            "Other",
+            vec![tmp.path().join("src")],
+            tmp.path().join("dest2"),
+        );
+        fs::create_dir_all(tmp.path().join("dest2")).unwrap();
+        std::os::unix::fs::symlink(&victim, job2.job_dir()).unwrap();
+        assert!(run_backup(&job2, 1_765_000_000).is_err());
+        assert_eq!(fs::read_dir(&victim).unwrap().count(), 0);
     }
 
     #[test]

@@ -62,8 +62,9 @@ use crate::signing::{
     SIGNATURE_NAME,
 };
 use crate::{
-    check_case_collisions, check_rel_path, create_symlink, hex, invalid, is_sha256_hex,
-    read_manifest_text, BackupError, Result, SnapshotManifest, MANIFEST_NAME,
+    check_case_collisions, check_rel_path, create_symlink, create_unique_temp, ensure_real_dir,
+    ensure_rel_dirs, hex, invalid, is_sha256_hex, read_manifest_text, remove_partial_dir,
+    BackupError, Result, SnapshotManifest, MANIFEST_NAME,
 };
 
 pub const BUNDLE_MAGIC: &[u8] = b"CRABBY-BUNDLE 1\n";
@@ -179,7 +180,10 @@ fn write_record_header(
 /// renamed, so a failed export never leaves a partial bundle
 /// under the final name.
 pub fn export_bundle(snapshot_dir: &Path, out_path: &Path) -> Result<BundleInfo> {
-    if out_path.exists() {
+    // symlink_metadata, not exists(): a dangling symlink at the
+    // output path is still an existing entry we must not
+    // replace or write through.
+    if fs::symlink_metadata(out_path).is_ok() {
         return invalid(format!(
             "bundle file {} already exists; refusing to overwrite it",
             out_path.display()
@@ -224,9 +228,13 @@ pub fn export_bundle(snapshot_dir: &Path, out_path: &Path) -> Result<BundleInfo>
             legacy.push(f);
         }
     }
-    let tmp = out_path.with_extension("crabbundle-partial");
-    let write = |tmp: &Path| -> Result<u64> {
-        let mut out = std::io::BufWriter::new(fs::File::create(tmp)?);
+    let parent = out_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let (tmp, tmp_file) = create_unique_temp(parent, "crabbundle-partial")?;
+    let write = |tmp_file: fs::File| -> Result<u64> {
+        let mut out = std::io::BufWriter::new(tmp_file);
         out.write_all(BUNDLE_MAGIC)?;
         let mbytes = manifest_text.as_bytes();
         write_record_header(
@@ -251,6 +259,14 @@ pub fn export_bundle(snapshot_dir: &Path, out_path: &Path) -> Result<BundleInfo>
         let mut stored = 0u64;
         for (hash, len) in &chunks {
             let path = chunk_path(&store, hash)?;
+            match fs::symlink_metadata(&path) {
+                Ok(md) if md.is_file() && !md.file_type().is_symlink() => {}
+                _ => {
+                    return invalid(format!(
+                        "chunk {hash} is not a regular file in the store; bundle not written"
+                    ))
+                }
+            }
             let file = fs::File::open(&path).map_err(|e| {
                 BackupError::NotFound(format!("referenced chunk {hash} missing: {e}"))
             })?;
@@ -263,10 +279,19 @@ pub fn export_bundle(snapshot_dir: &Path, out_path: &Path) -> Result<BundleInfo>
                     "chunk {hash} on disk is {n} bytes hashing to {digest}; snapshot is corrupt, bundle not written"
                 ));
             }
-            stored += n;
+            stored = stored.saturating_add(n);
         }
         for f in &legacy {
             let path = snapshot_dir.join("files").join(&f.rel_path);
+            match fs::symlink_metadata(&path) {
+                Ok(md) if md.is_file() && !md.file_type().is_symlink() => {}
+                _ => {
+                    return invalid(format!(
+                        "legacy file {} is not a regular file; bundle not written",
+                        f.rel_path
+                    ))
+                }
+            }
             let file = fs::File::open(&path).map_err(|e| {
                 BackupError::NotFound(format!("legacy file {} missing: {e}", f.rel_path))
             })?;
@@ -278,15 +303,32 @@ pub fn export_bundle(snapshot_dir: &Path, out_path: &Path) -> Result<BundleInfo>
                     f.rel_path
                 ));
             }
-            stored += n;
+            stored = stored.saturating_add(n);
         }
         out.flush()?;
         out.get_ref().sync_all()?;
         Ok(stored)
     };
-    match write(&tmp) {
+    match write(tmp_file) {
         Ok(stored) => {
-            fs::rename(&tmp, out_path)?;
+            // Land create-only: hard_link refuses when the
+            // output appeared meanwhile (rename would silently
+            // replace it, symlink included). Filesystems
+            // without hard links fall back to rename only
+            // while the output is still absent.
+            match fs::hard_link(&tmp, out_path) {
+                Ok(()) => {
+                    let _ = fs::remove_file(&tmp);
+                }
+                Err(_) if fs::symlink_metadata(out_path).is_ok() => {
+                    let _ = fs::remove_file(&tmp);
+                    return invalid(format!(
+                        "bundle file {} already exists; refusing to overwrite it",
+                        out_path.display()
+                    ));
+                }
+                Err(_) => fs::rename(&tmp, out_path)?,
+            }
             Ok(BundleInfo {
                 job_id: manifest.job_id.clone(),
                 job_name: manifest.job_name.clone(),
@@ -547,7 +589,7 @@ fn inspect_bundle_full(
                 head.name
             ));
         }
-        stored += head.len;
+        stored = stored.saturating_add(head.len);
     }
     if seen_chunks.len() != want_chunks.len() || seen_legacy.len() != want_legacy.len() {
         return invalid(format!(
@@ -624,7 +666,9 @@ pub fn plan_bundle_import_with_trust(
     let (_manifest, info) = inspect_bundle_with_trust(bundle, policy)?;
     let job_dir = destination.join(&info.job_id);
     let snapshot_dir = job_dir.join("snapshots").join(&info.snapshot_id);
-    let snapshot_exists = snapshot_dir.exists();
+    // symlink_metadata: a dangling symlink at the snapshot
+    // path still blocks the import and must plan as existing.
+    let snapshot_exists = fs::symlink_metadata(&snapshot_dir).is_ok();
     Ok(BundleImportPlan {
         info,
         job_dir,
@@ -664,28 +708,38 @@ pub fn execute_bundle_import_with_trust(
     policy: &BundleTrustPolicy,
 ) -> Result<BundleImportReport> {
     let (manifest, info, signature_text) = inspect_bundle_full(bundle, policy)?;
+    // Containment below the caller-chosen destination: the
+    // job/snapshots/chunks components are named by the bundle
+    // (job id) or fixed, and a pre-planted symlink at any of
+    // them would redirect the whole import outside the
+    // destination. Refuse non-real directories before the
+    // lock file or any payload lands.
+    fs::create_dir_all(destination)?;
     let job_dir = destination.join(&info.job_id);
+    ensure_real_dir(&job_dir)?;
     let _lock = JobLock::acquire(&job_dir, "bundle-import")?;
     let snapshots_dir = job_dir.join("snapshots");
+    ensure_real_dir(&snapshots_dir)?;
+    let store = job_dir.join("chunks");
+    ensure_real_dir(&store)?;
     let snapshot_dir = snapshots_dir.join(&info.snapshot_id);
-    if snapshot_dir.exists() {
+    if fs::symlink_metadata(&snapshot_dir).is_ok() {
         return invalid(format!(
             "snapshot {} already exists in {}; refusing to overwrite it",
             info.snapshot_id,
             job_dir.display()
         ));
     }
-    fs::create_dir_all(&snapshots_dir)?;
-    let store = job_dir.join("chunks");
     let partial = snapshots_dir.join(format!(".partial-import-{}", info.snapshot_id));
-    if partial.exists() {
+    if fs::symlink_metadata(&partial).is_ok() {
         return invalid(format!(
             "leftover partial import {} exists; inspect/remove it first",
             partial.display()
         ));
     }
     let result = (|| -> Result<BundleImportReport> {
-        fs::create_dir_all(partial.join("files"))?;
+        fs::create_dir(&partial)?;
+        fs::create_dir(partial.join("files"))?;
         let mut report = BundleImportReport {
             snapshot_id: info.snapshot_id.clone(),
             signature: info.signature.clone(),
@@ -737,11 +791,9 @@ pub fn execute_bundle_import_with_trust(
                         }
                         report.reused_chunks += 1;
                     } else {
-                        if let Some(parent) = path.parent() {
-                            fs::create_dir_all(parent)?;
-                        }
-                        let tmp = path.with_extension("partial");
-                        let mut file = fs::File::create(&tmp)?;
+                        let fanout = path.parent().expect("chunk path has a fanout parent");
+                        ensure_real_dir(fanout)?;
+                        let (tmp, mut file) = create_unique_temp(fanout, "chunk-partial")?;
                         let digest = reader.consume(head.len, Some(&mut file))?;
                         file.sync_all()?;
                         drop(file);
@@ -758,21 +810,46 @@ pub fn execute_bundle_import_with_trust(
                                 let _ = fs::remove_file(&tmp);
                                 report.new_chunks += 1;
                             }
-                            Err(_) if path.exists() => {
+                            // Landed meanwhile as a regular file
+                            // of the right length: reused. A
+                            // symlink or wrong shape there is a
+                            // corrupt store, never "reused".
+                            Err(_)
+                                if fs::symlink_metadata(&path)
+                                    .map(|md| {
+                                        md.is_file()
+                                            && !md.file_type().is_symlink()
+                                            && md.len() == head.len
+                                    })
+                                    .unwrap_or(false) =>
+                            {
                                 let _ = fs::remove_file(&tmp);
                                 report.reused_chunks += 1;
                             }
-                            Err(e) => return Err(e.into()),
+                            // No hard links on this filesystem
+                            // and the chunk is still absent:
+                            // rename lands it.
+                            Err(_) if fs::symlink_metadata(&path).is_err() => {
+                                fs::rename(&tmp, &path)?;
+                                report.new_chunks += 1;
+                            }
+                            Err(e) => {
+                                let _ = fs::remove_file(&tmp);
+                                return Err(e.into());
+                            }
                         }
                     }
                 }
                 b'F' => {
                     check_rel_path(&head.name)?;
-                    let path = partial.join("files").join(&head.name);
-                    if let Some(parent) = path.parent() {
-                        fs::create_dir_all(parent)?;
+                    if let Some((parent_rel, _)) = head.name.rsplit_once('/') {
+                        ensure_rel_dirs(&partial.join("files"), parent_rel)?;
                     }
-                    let mut file = fs::File::create(&path)?;
+                    let path = partial.join("files").join(&head.name);
+                    let mut file = fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&path)?;
                     let digest = reader.consume(head.len, Some(&mut file))?;
                     file.sync_all()?;
                     if digest != head.sha256_hex {
@@ -788,15 +865,15 @@ pub fn execute_bundle_import_with_trust(
         // same snapshot shape.
         for dir in &manifest.empty_dirs {
             check_rel_path(dir)?;
-            fs::create_dir_all(partial.join("files").join(dir))?;
+            ensure_rel_dirs(&partial.join("files"), dir)?;
         }
         for link in &manifest.symlinks {
             if link.stored {
                 check_rel_path(&link.rel_path)?;
-                let path = partial.join("files").join(&link.rel_path);
-                if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent)?;
+                if let Some((parent_rel, _)) = link.rel_path.rsplit_once('/') {
+                    ensure_rel_dirs(&partial.join("files"), parent_rel)?;
                 }
+                let path = partial.join("files").join(&link.rel_path);
                 // Best-effort like backup: an OS refusal (Windows
                 // symlink privilege) leaves the manifest record,
                 // which restore uses either way.
@@ -809,12 +886,22 @@ pub fn execute_bundle_import_with_trust(
         // Exact bundled manifest bytes, not a re-serialisation:
         // a Leap-24 signature binds these bytes, and any
         // canonicalisation drift would break it on landing.
-        fs::write(partial.join(MANIFEST_NAME), &manifest_bytes)?;
+        {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(partial.join(MANIFEST_NAME))?;
+            f.write_all(&manifest_bytes)?;
+            f.sync_all()?;
+        }
         if let Some(sig) = &signature_text {
             // Exact sidecar bytes, fsynced before the rename so
             // a crash cannot land a signed-claiming snapshot
             // without its signature (or vice versa).
-            let mut f = fs::File::create(partial.join(SIGNATURE_NAME))?;
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(partial.join(SIGNATURE_NAME))?;
             f.write_all(sig.as_bytes())?;
             f.sync_all()?;
             report.signature_imported = true;
@@ -823,7 +910,7 @@ pub fn execute_bundle_import_with_trust(
         Ok(report)
     })();
     if result.is_err() {
-        let _ = fs::remove_dir_all(&partial);
+        remove_partial_dir(&partial);
     }
     result
 }
@@ -882,6 +969,43 @@ mod tests {
         // Second import refuses: snapshot exists.
         assert!(plan_bundle_import(&bundle, &dest2).unwrap().snapshot_exists);
         assert!(execute_bundle_import(&bundle, &dest2).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn planted_symlinks_never_redirect_bundle_writes() {
+        let root = tempdir("planted");
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), b"bundle me").unwrap();
+        let job = BackupJob::new("Docs", vec![src], root.join("dest"));
+        run_backup(&job, 1_700_000_000).unwrap();
+        let snap = list_snapshots(&job).pop().unwrap();
+        // Dangling symlink at the export path refuses (it is an
+        // existing entry, not an absent one) and stays put.
+        let out = root.join("snap.crabbundle");
+        std::os::unix::fs::symlink(root.join("nowhere"), &out).unwrap();
+        assert!(export_bundle(&snap.dir, &out).is_err());
+        assert!(fs::symlink_metadata(&out).unwrap().file_type().is_symlink());
+        fs::remove_file(&out).unwrap();
+        let info = export_bundle(&snap.dir, &out).unwrap();
+        // Import destination with snapshots/ planted as a
+        // symlink to a victim dir: refuses, victim untouched.
+        let victim = root.join("victim");
+        fs::create_dir_all(&victim).unwrap();
+        let dest2 = root.join("dest2");
+        let job_dir = dest2.join(&info.job_id);
+        fs::create_dir_all(&job_dir).unwrap();
+        std::os::unix::fs::symlink(&victim, job_dir.join("snapshots")).unwrap();
+        assert!(execute_bundle_import(&out, &dest2).is_err());
+        assert_eq!(fs::read_dir(&victim).unwrap().count(), 0);
+        // Job dir itself planted: also refuses.
+        fs::remove_file(job_dir.join("snapshots")).unwrap();
+        fs::remove_dir(&job_dir).unwrap();
+        std::os::unix::fs::symlink(&victim, &job_dir).unwrap();
+        assert!(execute_bundle_import(&out, &dest2).is_err());
+        assert_eq!(fs::read_dir(&victim).unwrap().count(), 0);
         let _ = fs::remove_dir_all(&root);
     }
 

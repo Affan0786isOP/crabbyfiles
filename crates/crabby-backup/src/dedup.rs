@@ -63,12 +63,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use foundation::crypto::Sha256;
 
 use crate::lock::JobLock;
-use crate::{hex, invalid, is_sha256_hex, BackupError, BackupJob, Result, SnapshotManifest};
+use crate::{
+    create_unique_temp, ensure_real_dir, hex, invalid, is_sha256_hex, BackupError, BackupJob,
+    Result, SnapshotManifest,
+};
 
 /// Smallest chunk the boundary search may emit (the final chunk of
 /// a file, and a whole small file, may be smaller; an empty file
@@ -217,8 +219,6 @@ pub struct IngestStats {
     pub reused_bytes: u64,
 }
 
-static TEMP_SEQ: AtomicUsize = AtomicUsize::new(0);
-
 /// Store one chunk if absent. A present chunk must be a regular
 /// non-symlink file of exactly the chunk length; anything else is
 /// a corrupt store and is reported, never silently overwritten
@@ -241,14 +241,17 @@ fn store_chunk(store: &Path, chunk: &[u8], sha256_hex: &str) -> Result<bool> {
         Err(e) => return Err(e.into()),
     }
     let fanout = path.parent().expect("chunk path has a fanout parent");
-    fs::create_dir_all(fanout)?;
+    if let Some(store_parent) = fanout.parent() {
+        ensure_real_dir(store_parent)?;
+    }
+    ensure_real_dir(fanout)?;
     // Write-then-rename in the same directory: a crash leaves a
     // `.tmp-` file (reported by GC planning, never deleted by it),
-    // never a truncated chunk under its final hash name.
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::SeqCst);
-    let temp = fanout.join(format!(".tmp-{sha256_hex}-{}-{seq}", std::process::id()));
+    // never a truncated chunk under its final hash name. The
+    // temp is create_new (see create_unique_temp): a planted
+    // symlink at a guessed name is never followed.
+    let (temp, mut f) = create_unique_temp(fanout, &format!("tmp-{sha256_hex}"))?;
     {
-        let mut f = fs::File::create(&temp)?;
         if chunk.iter().all(|&b| b == 0) {
             // Zero chunk as a hole (see crate docs): same length,
             // same bytes on read, no allocation where the
@@ -675,7 +678,7 @@ pub fn execute_gc(job: &BackupJob, plan: &GcPlan) -> Result<GcReport> {
 mod tests {
     use super::*;
     use crate::{run_backup, verify_snapshot};
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     static SEQ: AtomicUsize = AtomicUsize::new(0);
 
