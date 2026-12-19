@@ -2827,7 +2827,7 @@ fn draw_timer_tab(
             HitMeta::button(format!(
                 "{} custom timer by {} minutes",
                 if step < 0 { "Decrease" } else { "Increase" },
-                step.abs()
+                step.unsigned_abs()
             )),
         );
         cx += 68.0;

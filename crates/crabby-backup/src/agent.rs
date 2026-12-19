@@ -43,7 +43,10 @@ use crate::orchestration::{OrchestrationPlan, OrchestrationPolicy};
 use crate::planning::CatchUpPolicy;
 use crate::planning::{assess_job, last_success_from_history, plan_gfs_retention, GfsPolicy};
 use crate::retention::{plan_prune, PrunePlan, PrunePolicy, SnapshotMeta};
-use crate::signing::{parse_hex_32, verify_job_signatures, SignatureReport, MAX_TRUSTED_KEYS};
+use crate::signing::{
+    parse_hex_32, plan_key_rotation, verify_job_signatures, RotationPlan, SignatureReport,
+    MAX_TRUSTED_KEYS,
+};
 use crate::verify_plan::{
     plan_verification, prune_guard, PruneGuardReport, RestorePointKind, RestorePointMeta,
     VerificationPlan, VerifyEntry, VerifyPolicy,
@@ -618,6 +621,44 @@ impl AgentApi {
             "no state changed",
         );
         Ok(report)
+    }
+
+    /// Signing-key rotation plan (Swoop-D): every snapshot,
+    /// its current signing key, invalid sidecars blocking,
+    /// and the confirmation fingerprint for rotating to the
+    /// given new public key (64 hex). Read-only; audited.
+    /// There is deliberately no execute verb: the new seed
+    /// must never pass through the facade — execution is CLI
+    /// (`--rotate-signing-key <job>:<fingerprint>
+    /// --signing-key-file <new-seed>`), which also repoints
+    /// auto-sign custody.
+    pub fn rotation_plan(
+        &mut self,
+        job_id: &str,
+        new_public_key_hex: &str,
+        now: i64,
+    ) -> Result<RotationPlan, String> {
+        self.read_gate("rotation_plan", now)?;
+        let new_public_key =
+            parse_hex_32(new_public_key_hex, "new public key").map_err(|e| e.to_string())?;
+        let job = self.job(job_id)?.clone();
+        let mut plan = plan_key_rotation(&job, new_public_key);
+        // Exact counts/fingerprint stay; listed rows bounded.
+        if plan.rows.len() > MAX_AGENT_LIST {
+            plan.rows.drain(..plan.rows.len() - MAX_AGENT_LIST);
+        }
+        self.log(
+            now,
+            "rotation_plan",
+            format!(
+                "{job_id}: {} (fingerprint {})",
+                plan.summary(),
+                plan.fingerprint
+            ),
+            plan.is_ready(),
+            "plan only; rotation executes via CLI with the seed file",
+        );
+        Ok(plan)
     }
 
     /// Orchestration wave plan for jobs due now (Leap-22):
@@ -2633,6 +2674,13 @@ impl AgentApi {
                 } else {
                     control_reason.clone()
                 },
+            ),
+            mk(
+                "rotation_plan",
+                "Signing-key rotation plan for a job (snapshots, current keys, blockers, confirmation fingerprint; plan only, execution is CLI with the seed file)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
             ),
             mk(
                 "apply_retention",

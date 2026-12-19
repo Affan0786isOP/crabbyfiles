@@ -894,10 +894,11 @@ pub fn business_seconds_between(
 /// invalid schedule/instant or a walk over ~10 years.
 pub fn add_business_minutes(schedule: &WorkSchedule, start_unix: i64, minutes: i64) -> Option<i64> {
     schedule.validate().ok()?;
-    if !unix_in_range(start_unix) || minutes.abs() > MAX_BUSINESS_SPAN_DAYS * 1440 {
+    if !unix_in_range(start_unix) || minutes.unsigned_abs() > (MAX_BUSINESS_SPAN_DAYS * 1440) as u64
+    {
         return None;
     }
-    let mut remaining = minutes.abs() * 60; // seconds to consume
+    let mut remaining = minutes.unsigned_abs() as i64 * 60; // seconds to consume
     let forward = minutes >= 0;
     let offset_secs = schedule.offset_min as i64 * 60;
     let mut cursor = start_unix;
@@ -1622,6 +1623,8 @@ mod tests {
         );
         assert_eq!(add_business_minutes(&sched, i64::MAX, 60), None);
         assert_eq!(add_business_minutes(&sched, start, i64::MAX), None);
+        // i64::MIN must be refused, not slip past an abs() bound.
+        assert_eq!(add_business_minutes(&sched, start, i64::MIN), None);
         let mut bad = WorkSchedule::standard(0);
         bad.offset_min = 99 * 60;
         assert_eq!(business_seconds_between(&bad, start, end), None);

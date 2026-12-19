@@ -688,6 +688,10 @@ impl SemanticApp for TaskManagerApp {
                 ("limit", "integer", false),
             ]))),
             "history_series" => Some(read(schema(&[("limit", "integer", false)]))),
+            "process_report" => Some(read(schema(&[
+                ("pid", "integer", true),
+                ("include_paths", "boolean", false),
+            ]))),
             "read_cmdline" => Some(sensitive_read(schema(&[("pid", "integer", true)]))),
             "refresh" => Some(control(schema(&[("dt_secs", "number", false)]))),
             "kill_process" => Some(destructive(schema(&[
@@ -712,6 +716,20 @@ impl SemanticApp for TaskManagerApp {
                 ("pid", "integer", true),
                 ("expected_name", "string", true),
                 ("nice", "integer", true),
+            ]))),
+            // Swoop inspector: path-bearing fields stay behind
+            // the facade cmdline grant; the rest is process
+            // metadata, sensitive like read_cmdline.
+            "process_inspector" => Some(sensitive_read(schema(&[("pid", "integer", true)]))),
+            "set_efficiency_mode" => Some(destructive(schema(&[
+                ("pid", "integer", true),
+                ("expected_name", "string", true),
+                ("enable", "boolean", true),
+            ]))),
+            "set_affinity" => Some(destructive(schema(&[
+                ("pid", "integer", true),
+                ("expected_name", "string", true),
+                ("cpus", "array", true),
             ]))),
             _ => None,
         })
@@ -750,6 +768,31 @@ impl SemanticApp for TaskManagerApp {
                 arg_i64(args, "nice")?
             ),
             "read_cmdline" => format!("Read command line of pid {}", arg_u64(args, "pid")?),
+            "process_report" => format!(
+                "Build {} diagnostic report for pid {} (read-only)",
+                if opt_bool(args, "include_paths", false) {
+                    "unredacted (paths/cmdline; needs cmdline capability, audited)"
+                } else {
+                    "redacted"
+                },
+                arg_u64(args, "pid")?
+            ),
+            "process_inspector" => format!(
+                "Inspect pid {} in depth (paths/fd targets only with the cmdline capability)",
+                arg_u64(args, "pid")?
+            ),
+            "set_efficiency_mode" => format!(
+                "Turn efficiency mode {} for pid {} ({:?}); exact pid+name rechecked, undo restores the previous nice where readable",
+                if opt_bool(args, "enable", true) { "on" } else { "off" },
+                arg_u64(args, "pid")?,
+                arg_str(args, "expected_name")?
+            ),
+            "set_affinity" => format!(
+                "Set pid {} ({:?}) CPU affinity to {:?}; exact pid+name rechecked, undo restores the previous mask where readable",
+                arg_u64(args, "pid")?,
+                arg_str(args, "expected_name")?,
+                args.get("cpus")
+            ),
             "health" => "Evaluate threshold health findings (read-only)".into(),
             "process_tree" => {
                 format!("Read subtree rollup for pid {}", arg_u64(args, "pid")?)
@@ -988,6 +1031,24 @@ impl SemanticApp for TaskManagerApp {
                                 .collect(),
                         ),
                     ),
+                ])))
+            }
+            "process_report" => {
+                let report = self
+                    .api
+                    .process_report(
+                        arg_u64(args, "pid")? as u32,
+                        opt_bool(args, "include_paths", false),
+                        now,
+                    )
+                    .map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![
+                    ("pid", Json::Num(report.pid as f64)),
+                    ("name", Json::s(&report.name)),
+                    ("redacted", Json::Bool(report.redacted)),
+                    ("truncated", Json::Bool(report.truncated)),
+                    ("findings", Json::Num(report.findings as f64)),
+                    ("report", Json::s(&report.text)),
                 ])))
             }
             "resource_summary" => {
@@ -1244,6 +1305,229 @@ impl SemanticApp for TaskManagerApp {
                     None,
                 ))
             }
+            "process_inspector" => {
+                let s = self
+                    .api
+                    .process_inspector(arg_u64(args, "pid")? as u32, now)
+                    .map_err(classify)?;
+                let opt_str_json =
+                    |v: &Option<String>| v.as_ref().map(Json::s).unwrap_or(Json::Null);
+                let opt_num_json =
+                    |v: &Option<u64>| v.map(|n| Json::Num(n as f64)).unwrap_or(Json::Null);
+                let strs = |v: &[&'static str]| Json::Arr(v.iter().map(|x| Json::s(*x)).collect());
+                Ok(CallOutcome::read(Json::obj(vec![
+                    ("pid", Json::Num(s.pid as f64)),
+                    ("available", Json::Bool(s.available)),
+                    ("summary", Json::s(&s.summary)),
+                    ("notes", Json::Arr(s.notes.iter().map(Json::s).collect())),
+                    // Path-bearing fields are empty unless the
+                    // host enabled cmdline reads (facade-enforced).
+                    ("exe", opt_str_json(&s.exe)),
+                    ("cwd", opt_str_json(&s.cwd)),
+                    ("wait_channel", opt_str_json(&s.wait_channel)),
+                    ("cgroup", opt_str_json(&s.cgroup)),
+                    (
+                        "affinity",
+                        s.affinity
+                            .as_ref()
+                            .map(|cpus| {
+                                Json::Arr(cpus.iter().map(|c| Json::Num(*c as f64)).collect())
+                            })
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "voluntary_ctx_switches",
+                        opt_num_json(&s.voluntary_ctx_switches),
+                    ),
+                    (
+                        "nonvoluntary_ctx_switches",
+                        opt_num_json(&s.nonvoluntary_ctx_switches),
+                    ),
+                    ("peak_rss_kb", opt_num_json(&s.peak_rss_kb)),
+                    ("pss_kb", opt_num_json(&s.pss_kb)),
+                    ("uss_kb", opt_num_json(&s.uss_kb)),
+                    ("shared_kb", opt_num_json(&s.shared_kb)),
+                    ("swap_kb", opt_num_json(&s.swap_kb)),
+                    ("blocked_signals", strs(&s.blocked_signals)),
+                    ("ignored_signals", strs(&s.ignored_signals)),
+                    ("caught_signals", strs(&s.caught_signals)),
+                    ("pending_signals", strs(&s.pending_signals)),
+                    (
+                        "threads",
+                        Json::Arr(
+                            s.threads
+                                .iter()
+                                .map(|(tid, name, state, cpu)| {
+                                    Json::obj(vec![
+                                        ("tid", Json::Num(*tid as f64)),
+                                        ("name", Json::s(name)),
+                                        ("state", Json::s(state.to_string())),
+                                        ("cpu_time_secs", Json::Num(*cpu)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("thread_total", Json::Num(s.thread_total as f64)),
+                    ("threads_truncated", Json::Bool(s.threads_truncated)),
+                    (
+                        "fd_kinds",
+                        Json::Arr(
+                            s.fd_kinds
+                                .iter()
+                                .map(|(kind, count)| {
+                                    Json::obj(vec![
+                                        ("kind", Json::s(*kind)),
+                                        ("count", Json::Num(*count as f64)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "fds",
+                        Json::Arr(
+                            s.fds
+                                .iter()
+                                .map(|(fd, kind, target)| {
+                                    Json::obj(vec![
+                                        ("fd", Json::Num(*fd as f64)),
+                                        ("kind", Json::s(*kind)),
+                                        ("target", Json::s(target)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("fd_total", Json::Num(s.fd_total as f64)),
+                    ("fds_truncated", Json::Bool(s.fds_truncated)),
+                    (
+                        "limits",
+                        Json::Arr(
+                            s.limits
+                                .iter()
+                                .map(|(name, soft, hard, units)| {
+                                    Json::obj(vec![
+                                        ("name", Json::s(name)),
+                                        ("soft", Json::s(soft)),
+                                        ("hard", Json::s(hard)),
+                                        ("units", Json::s(units)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                ])))
+            }
+            "set_efficiency_mode" => {
+                let pid = arg_u64(args, "pid")? as u32;
+                let name = arg_str(args, "expected_name")?.to_string();
+                let enable = opt_bool(args, "enable", true);
+                let change = self
+                    .api
+                    .set_efficiency_mode(pid, &name, enable, confirmed, now)
+                    .map_err(classify)?;
+                let result = Json::obj(vec![
+                    ("pid", Json::Num(pid as f64)),
+                    ("enabled", Json::Bool(change.enabled)),
+                    (
+                        "previous_nice",
+                        change
+                            .previous_nice
+                            .map(|n| Json::Num(n as f64))
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("message", Json::s(&change.message)),
+                ]);
+                match change.previous_nice {
+                    Some(previous) => undoable(
+                        result,
+                        format!("Restore pid {pid} ({name:?}) nice to {previous}"),
+                        Json::obj(vec![
+                            ("op", Json::s("set_priority")),
+                            ("pid", Json::Num(pid as f64)),
+                            ("expected_name", Json::s(name)),
+                            ("nice", Json::Num(previous as f64)),
+                        ]),
+                    ),
+                    None => undoable(
+                        result,
+                        format!(
+                            "Turn efficiency mode {} for pid {pid} ({name:?})",
+                            if enable { "off" } else { "on" }
+                        ),
+                        Json::obj(vec![
+                            ("op", Json::s("set_efficiency_mode")),
+                            ("pid", Json::Num(pid as f64)),
+                            ("expected_name", Json::s(name)),
+                            ("enable", Json::Bool(!enable)),
+                        ]),
+                    ),
+                }
+            }
+            "set_affinity" => {
+                let pid = arg_u64(args, "pid")? as u32;
+                let name = arg_str(args, "expected_name")?.to_string();
+                let cpus: Vec<u32> = match args.get("cpus") {
+                    Some(Json::Arr(items)) => items
+                        .iter()
+                        .map(|i| {
+                            i.as_u64()
+                                .map(|n| n as u32)
+                                .ok_or_else(|| BusError::InvalidInput {
+                                    reason: "cpus must be an array of integers".into(),
+                                })
+                        })
+                        .collect::<Result<Vec<_>, BusError>>()?,
+                    _ => {
+                        return Err(BusError::InvalidInput {
+                            reason: "missing array argument \"cpus\"".into(),
+                        })
+                    }
+                };
+                let change = self
+                    .api
+                    .set_affinity(pid, &name, &cpus, confirmed, now)
+                    .map_err(classify)?;
+                let result = Json::obj(vec![
+                    ("pid", Json::Num(pid as f64)),
+                    (
+                        "cpus",
+                        Json::Arr(change.cpus.iter().map(|c| Json::Num(*c as f64)).collect()),
+                    ),
+                    (
+                        "previous_cpus",
+                        change
+                            .previous_cpus
+                            .as_ref()
+                            .map(|cpus| {
+                                Json::Arr(cpus.iter().map(|c| Json::Num(*c as f64)).collect())
+                            })
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("message", Json::s(&change.message)),
+                ]);
+                match change.previous_cpus {
+                    Some(previous) => undoable(
+                        result,
+                        format!("Restore pid {pid} ({name:?}) affinity to CPUs {previous:?}"),
+                        Json::obj(vec![
+                            ("op", Json::s("set_affinity")),
+                            ("pid", Json::Num(pid as f64)),
+                            ("expected_name", Json::s(name)),
+                            (
+                                "cpus",
+                                Json::Arr(previous.iter().map(|c| Json::Num(*c as f64)).collect()),
+                            ),
+                        ]),
+                    ),
+                    None => Ok(CallOutcome::mutated(
+                        result,
+                        None,
+                        Some("previous affinity unreadable; no undo token".into()),
+                    )),
+                }
+            }
             other => Err(BusError::UnknownAction {
                 id: format!("task_manager.{other}"),
             }),
@@ -1274,6 +1558,48 @@ impl SemanticApp for TaskManagerApp {
                 Ok(Json::obj(vec![
                     ("pid", Json::Num(pid as f64)),
                     ("nice", Json::Num(change.nice as f64)),
+                    ("message", Json::s(&change.message)),
+                ]))
+            }
+            Some("set_efficiency_mode") => {
+                let pid = arg_u64(&token.payload, "pid")? as u32;
+                let name = arg_str(&token.payload, "expected_name")?;
+                let enable = token
+                    .payload
+                    .get("enable")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false);
+                let change = self
+                    .api
+                    .set_efficiency_mode(pid, name, enable, true, now)
+                    .map_err(classify)?;
+                Ok(Json::obj(vec![
+                    ("pid", Json::Num(pid as f64)),
+                    ("enabled", Json::Bool(change.enabled)),
+                    ("message", Json::s(&change.message)),
+                ]))
+            }
+            Some("set_affinity") => {
+                let pid = arg_u64(&token.payload, "pid")? as u32;
+                let name = arg_str(&token.payload, "expected_name")?;
+                let cpus: Vec<u32> = match token.payload.get("cpus") {
+                    Some(Json::Arr(items)) => items
+                        .iter()
+                        .filter_map(|i| i.as_u64())
+                        .map(|n| n as u32)
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let change = self
+                    .api
+                    .set_affinity(pid, name, &cpus, true, now)
+                    .map_err(classify)?;
+                Ok(Json::obj(vec![
+                    ("pid", Json::Num(pid as f64)),
+                    (
+                        "cpus",
+                        Json::Arr(change.cpus.iter().map(|c| Json::Num(*c as f64)).collect()),
+                    ),
                     ("message", Json::s(&change.message)),
                 ]))
             }
@@ -2711,6 +3037,27 @@ impl SemanticApp for ImageViewerApp {
                 ("vignette", "number", false),
                 ("reset", "boolean", false),
             ]))),
+            // Swoop metadata strip: writes a new copy into
+            // crabby-export/ (never overwrites, original
+            // untouched); host-confirmation like edit_image.
+            "strip_metadata_copy" => Some(destructive(schema(&[
+                ("index", "integer", false),
+                ("strip_icc", "boolean", false),
+            ]))),
+            // Chunk-2 XMP embed: writes a new tagged copy into
+            // crabby-export/ (never overwrites, original
+            // untouched, existing XMP replaced in the copy);
+            // host-confirmation like strip_metadata_copy.
+            "write_metadata_copy" => Some(destructive(schema(&[
+                ("index", "integer", false),
+                ("title", "string", false),
+                ("description", "string", false),
+                ("creator", "string", false),
+                ("rights", "string", false),
+                ("keywords", "array", false),
+                ("rating", "integer", false),
+                ("label", "string", false),
+            ]))),
             // Without a host-wired shared clipboard history the
             // verb is honestly unavailable in this host.
             "copy_to_clipboard" if has_clipboard => {
@@ -2761,6 +3108,37 @@ impl SemanticApp for ImageViewerApp {
                 opt_usize(args, "index")
                     .map(|i| i.to_string())
                     .unwrap_or_else(|| "current".into())
+            ),
+            "strip_metadata_copy" => format!(
+                "Write a metadata-stripped copy of image {} into crabby-export/ (EXIF/XMP/IPTC/comments removed{}, original untouched, never overwrites)",
+                opt_usize(args, "index")
+                    .map(|i| i.to_string())
+                    .unwrap_or_else(|| "current".into()),
+                if opt_bool(args, "strip_icc", false) {
+                    ", ICC profile too"
+                } else {
+                    ""
+                }
+            ),
+            "write_metadata_copy" => format!(
+                "Write an XMP-tagged copy of image {} into crabby-export/ (fields: {}; original untouched, never overwrites)",
+                opt_usize(args, "index")
+                    .map(|i| i.to_string())
+                    .unwrap_or_else(|| "current".into()),
+                [
+                    "title",
+                    "description",
+                    "creator",
+                    "rights",
+                    "keywords",
+                    "rating",
+                    "label",
+                ]
+                .iter()
+                .filter(|k| args.get(k).is_some())
+                .copied()
+                .collect::<Vec<_>>()
+                .join(", ")
             ),
             "copy_to_clipboard" => format!(
                 "Copy path of image {} to the clipboard history",
@@ -3340,6 +3718,147 @@ impl SemanticApp for ImageViewerApp {
                     }
                 }
             }
+            "strip_metadata_copy" => {
+                let index = match opt_usize(args, "index") {
+                    Some(index) => index,
+                    None => self.api.view_state().map_err(classify)?.index,
+                };
+                let current = self
+                    .api
+                    .list_images(usize::MAX)
+                    .map_err(classify)?
+                    .into_iter()
+                    .find(|i| i.index == index)
+                    .map(|i| i.path)
+                    .ok_or_else(|| BusError::NotFound {
+                        reason: format!("no image with index {index}"),
+                    })?;
+                // The copy lands beside the gallery, so the
+                // source must sit in a write root like edit.
+                confine_existing(Path::new(&current), &self.write_roots, "viewer strip")?;
+                let outcome = self
+                    .api
+                    .strip_metadata_copy(
+                        Some(index),
+                        opt_bool(args, "strip_icc", false),
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                undoable(
+                    Json::obj(vec![
+                        ("index", Json::Num(index as f64)),
+                        ("path", Json::s(outcome.path.to_string_lossy())),
+                        ("format", Json::s(outcome.report.format)),
+                        (
+                            "removed",
+                            Json::Arr(outcome.report.removed.iter().map(Json::s).collect()),
+                        ),
+                        (
+                            "bytes_before",
+                            Json::Num(outcome.report.bytes_before as f64),
+                        ),
+                        ("bytes_after", Json::Num(outcome.report.bytes_after as f64)),
+                    ]),
+                    format!(
+                        "Delete stripped copy {}",
+                        basename(&outcome.path.to_string_lossy())
+                    ),
+                    Json::obj(vec![
+                        ("op", Json::s("delete_stripped_copy")),
+                        ("path", Json::s(outcome.path.to_string_lossy())),
+                    ]),
+                )
+            }
+            "write_metadata_copy" => {
+                let index = match opt_usize(args, "index") {
+                    Some(index) => index,
+                    None => self.api.view_state().map_err(classify)?.index,
+                };
+                let current = self
+                    .api
+                    .list_images(usize::MAX)
+                    .map_err(classify)?
+                    .into_iter()
+                    .find(|i| i.index == index)
+                    .map(|i| i.path)
+                    .ok_or_else(|| BusError::NotFound {
+                        reason: format!("no image with index {index}"),
+                    })?;
+                confine_existing(Path::new(&current), &self.write_roots, "viewer tag")?;
+                let keywords = match args.get("keywords") {
+                    None => Vec::new(),
+                    Some(Json::Arr(rows)) => rows
+                        .iter()
+                        .map(|row| {
+                            row.as_str().map(str::to_string).ok_or_else(|| {
+                                BusError::InvalidInput {
+                                    reason: "keywords rows must be strings".into(),
+                                }
+                            })
+                        })
+                        .collect::<Result<Vec<_>, BusError>>()?,
+                    Some(_) => {
+                        return Err(BusError::InvalidInput {
+                            reason: "keywords must be an array of strings".into(),
+                        })
+                    }
+                };
+                let rating = match args.get("rating") {
+                    None => None,
+                    Some(v) => Some(
+                        i8::try_from(v.as_i64().ok_or_else(|| BusError::InvalidInput {
+                            reason: "rating must be an integer".into(),
+                        })?)
+                        .map_err(|_| BusError::InvalidInput {
+                            reason: "rating out of range (-1 or 0..=5)".into(),
+                        })?,
+                    ),
+                };
+                let metadata = crabby_image_viewer::XmpMetadata {
+                    title: opt_str(args, "title").map(str::to_string),
+                    description: opt_str(args, "description").map(str::to_string),
+                    creator: opt_str(args, "creator").map(str::to_string),
+                    rights: opt_str(args, "rights").map(str::to_string),
+                    keywords,
+                    rating,
+                    label: opt_str(args, "label").map(str::to_string),
+                    create_date: None,
+                };
+                if metadata.is_empty() {
+                    return Err(BusError::InvalidInput {
+                        reason: "write_metadata_copy needs at least one metadata field".into(),
+                    });
+                }
+                let outcome = self
+                    .api
+                    .write_metadata_copy(Some(index), &metadata, confirmed, now)
+                    .map_err(classify)?;
+                undoable(
+                    Json::obj(vec![
+                        ("index", Json::Num(index as f64)),
+                        ("path", Json::s(outcome.path.to_string_lossy())),
+                        ("format", Json::s(outcome.report.format)),
+                        (
+                            "replaced_existing",
+                            Json::Bool(outcome.report.replaced_existing),
+                        ),
+                        (
+                            "bytes_before",
+                            Json::Num(outcome.report.bytes_before as f64),
+                        ),
+                        ("bytes_after", Json::Num(outcome.report.bytes_after as f64)),
+                    ]),
+                    format!(
+                        "Delete tagged copy {}",
+                        basename(&outcome.path.to_string_lossy())
+                    ),
+                    Json::obj(vec![
+                        ("op", Json::s("delete_tagged_copy")),
+                        ("path", Json::s(outcome.path.to_string_lossy())),
+                    ]),
+                )
+            }
             other => Err(BusError::UnknownAction {
                 id: format!("image_viewer.{other}"),
             }),
@@ -3476,6 +3995,44 @@ impl SemanticApp for ImageViewerApp {
                     }),
                     None => Ok(Json::obj(vec![("deleted", Json::Num(id as f64))])),
                 }
+            }
+            Some(op @ ("delete_stripped_copy" | "delete_tagged_copy")) => {
+                let raw = arg_str(&token.payload, "path")?;
+                let path =
+                    confine_existing(Path::new(raw), &self.write_roots, "viewer strip undo")?;
+                // Only the facade's own export shape is
+                // deletable: crabby-export/<stem>-clean.<ext>
+                // (strip) or <stem>-tagged.<ext> (XMP embed),
+                // matching the undo op. A tampered token must
+                // not become a delete verb.
+                let suffix = if op == "delete_tagged_copy" {
+                    "-tagged"
+                } else {
+                    "-clean"
+                };
+                let in_export_dir = path
+                    .parent()
+                    .and_then(|d| d.file_name())
+                    .is_some_and(|n| n == "crabby-export");
+                let clean_name = path
+                    .file_stem()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .is_some_and(|stem| stem.ends_with(suffix));
+                if !in_export_dir || !clean_name || !path.is_file() {
+                    return Err(BusError::Failed {
+                        reason: format!(
+                            "refusing to delete {}: not a facade export copy in crabby-export/",
+                            path.display()
+                        ),
+                    });
+                }
+                std::fs::remove_file(&path).map_err(|e| BusError::Failed {
+                    reason: format!("delete {}: {e}", path.display()),
+                })?;
+                Ok(Json::obj(vec![(
+                    "deleted",
+                    Json::s(path.to_string_lossy()),
+                )]))
             }
             _ => Err(no_undo("image_viewer")),
         }
