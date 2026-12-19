@@ -24,6 +24,7 @@ pub mod agent;
 pub mod analysis;
 pub mod annotations;
 pub mod autopair;
+pub mod brackets;
 pub mod breadcrumbs;
 pub mod colors;
 pub mod column;
@@ -51,10 +52,13 @@ pub mod multi_plan;
 pub mod multicursor;
 pub mod outline;
 pub mod patch;
+pub mod patience;
+pub mod phonetic;
 pub mod piecetable;
 pub mod prose;
 pub mod quickfix;
 pub mod references;
+pub mod rope;
 pub mod save;
 pub mod session;
 pub mod snippet_regex;
@@ -68,6 +72,7 @@ pub mod table_ops;
 pub mod textobjects;
 pub mod transforms;
 pub mod unicode_audit;
+pub mod workspace;
 pub mod wrap;
 
 pub use agent::{
@@ -225,6 +230,26 @@ pub use links::{
     audit_links, classify_target, host_counts, host_of, link_summary, looks_like_email,
     normalize_label, valid_percent_escapes, Link, LinkDefinition, LinkDiagKind, LinkDiagnostic,
     LinkKind, LinkReport, LinkStats, TargetKind,
+};
+
+pub use brackets::{
+    apply_repair, depth_histogram, depth_profile, diagnose as diagnose_brackets, enclosing_chain,
+    pair_at, repair as repair_brackets, repair_plan, BracketChar, BracketDiagnosis, BracketIssue,
+    DiagnoseOptions, EnclosingPair, IssueKind, RepairEdit, RepairPlan, RepairStrategy,
+};
+pub use patience::{
+    apply_ops as apply_diff_ops, char_diff, choose_algorithm, compare_algorithms, histogram_diff,
+    lcs_diff, patience_diff, similarity_percent, COp, CharDiff, DiffAlgorithm, PDiff, PDiffStats,
+    POp,
+};
+pub use phonetic::{
+    affix_variants, edit_distance, keyboard_distance, metaphone_lite, nysiis_lite,
+    phonetic_profile, rank_suggestions, soundex, stem_lite, strip_affixes, Suggestion,
+};
+pub use rope::{chunk_plan, recommend_core, CoreChoice, Rope, RopeStats};
+pub use workspace::{
+    estimate_restore_cost, eviction_plan, group_tabs, normalize_path, plan_restore, DesiredTab,
+    DiskFact, RememberedEntry, RestoreAction, RestoreCost, RestoreOptions, RestorePlan,
 };
 
 use std::path::{Path, PathBuf};
