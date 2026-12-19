@@ -349,12 +349,15 @@ struct App {
     /// Pane a mouse press was reported to the program in, so
     /// motion/release keep reporting there (and selection
     /// does not also start). Shift bypasses reporting.
-    /// Pane + button of a press reported to a tracking
-    /// program; motion/release route back to this pane
-    /// even if the pointer crosses the split, and a
-    /// release with no matching reported press (e.g.
-    /// Shift-bypassed) is never reported.
-    mouse_report_pane: Option<(PaneId, MouseButtonKind)>,
+    /// Pane + button of each press reported to a tracking
+    /// program, in press order (one entry per held button);
+    /// motion/release route back to that button's pane even
+    /// if the pointer crosses the split, and a release with
+    /// no matching reported press (e.g. Shift-bypassed) is
+    /// never reported. Per-button tracking: a second button's
+    /// press must not clobber the first button's claim, or
+    /// its release would never be reported (stuck button).
+    mouse_report_panes: Vec<(PaneId, MouseButtonKind)>,
     /// IME preedit (composition) text shown underlined at
     /// the focused pane's cursor; commit arrives as Text.
     preedit: Option<String>,
@@ -422,7 +425,7 @@ impl App {
             cursor_blink: true,
             notifications_enabled: true,
             window_focused: true,
-            mouse_report_pane: None,
+            mouse_report_panes: Vec::new(),
             preedit: None,
             announcement: None,
             pointer_shape_seen: None,
@@ -3696,9 +3699,16 @@ fn chord_from_event(key: Key, modifiers: Modifiers) -> Option<BindChord> {
 /// not refuse the whole file).
 fn read_config_text(path: &std::path::Path) -> Option<String> {
     use std::io::Read;
-    // Open first, then cap the read itself: a metadata
-    // check followed by fs::read is a TOCTOU/FIFO-swap
-    // hole that defeats the size cap.
+    // Metadata gate BEFORE open: opening a FIFO blocks
+    // until a writer appears, so a config path that is a
+    // FIFO (or device/socket/directory) must never be
+    // opened at all, or startup hangs. The post-open
+    // re-check plus the capped `take` below keep the
+    // regular-file/size bounds even if the path is swapped
+    // or the file grows between the gate and the read.
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
     let file = std::fs::File::open(path).ok()?;
     if !file.metadata().ok()?.is_file() {
         return None;
@@ -3709,6 +3719,36 @@ fn read_config_text(path: &std::path::Path) -> Option<String> {
         return None;
     }
     Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Record a press reported to a tracking program. Only a
+/// press that was actually reported (`pane` is `Some`)
+/// claims an entry, and it replaces only its own button's
+/// entry: an unreported press (program not tracking,
+/// outside the pane) or another button's press must never
+/// clear a held button's claim, or that button's release
+/// would go unreported and the program would see it stuck.
+fn claim_mouse_report(
+    held: &mut Vec<(PaneId, MouseButtonKind)>,
+    pane: Option<PaneId>,
+    kind: MouseButtonKind,
+) {
+    if let Some(pane) = pane {
+        held.retain(|(_, held_kind)| *held_kind != kind);
+        held.push((pane, kind));
+    }
+}
+
+/// Take the claim for a released button, returning the pane
+/// its press was reported to. Clears only that button's
+/// entry; `None` (no matching reported press) clears
+/// nothing, so other held buttons still report releases.
+fn take_mouse_report(
+    held: &mut Vec<(PaneId, MouseButtonKind)>,
+    kind: MouseButtonKind,
+) -> Option<PaneId> {
+    let index = held.iter().position(|(_, held_kind)| *held_kind == kind)?;
+    Some(held.remove(index).0)
 }
 
 /// Config path resolution shared by keybindings + scheme:
@@ -4008,7 +4048,7 @@ fn click(
         };
         if wants {
             app.selection = None;
-            app.mouse_report_pane = report_mouse(
+            let reported = report_mouse(
                 app,
                 text,
                 w,
@@ -4018,8 +4058,8 @@ fn click(
                 Some(MouseButtonKind::Left),
                 modifiers,
                 None,
-            )
-            .map(|pane| (pane, MouseButtonKind::Left));
+            );
+            claim_mouse_report(&mut app.mouse_report_panes, reported, MouseButtonKind::Left);
             return true;
         }
     }
@@ -5002,8 +5042,8 @@ fn main() {
                     // Drag motion goes to the pressed pane,
                     // not the pane under the pointer; hover
                     // motion (no press) routes by position.
-                    let (target, button) = match app.mouse_report_pane {
-                        Some((pane, kind)) => (Some(pane), Some(kind)),
+                    let (target, button) = match app.mouse_report_panes.last() {
+                        Some((pane, kind)) => (Some(*pane), Some(*kind)),
                         None => (None, None),
                     };
                     let hover = app.hover;
@@ -5060,8 +5100,8 @@ fn main() {
                     MouseButton::Right => Some(MouseButtonKind::Right),
                     MouseButton::Other(_) => None,
                 };
-                if let (Some(kind), Some((pane, pressed))) = (released, app.mouse_report_pane) {
-                    if pressed == kind {
+                if let Some(kind) = released {
+                    if let Some(pane) = take_mouse_report(&mut app.mouse_report_panes, kind) {
                         report_mouse(
                             &mut app,
                             &text,
@@ -5073,7 +5113,6 @@ fn main() {
                             modifiers,
                             Some(pane),
                         );
-                        app.mouse_report_pane = None;
                     }
                 }
                 if let Some(sel) = &mut app.selection {
@@ -5129,7 +5168,7 @@ fn main() {
                         _ => MouseButtonKind::Left,
                     };
                     if matches!(button, MouseButton::Middle | MouseButton::Right) {
-                        app.mouse_report_pane = report_mouse(
+                        let reported = report_mouse(
                             &mut app,
                             &text,
                             w as f32,
@@ -5139,8 +5178,8 @@ fn main() {
                             Some(kind),
                             modifiers,
                             None,
-                        )
-                        .map(|pane| (pane, kind));
+                        );
+                        claim_mouse_report(&mut app.mouse_report_panes, reported, kind);
                     }
                 }
                 dirty = true;
@@ -5662,11 +5701,84 @@ mod tests {
             cursor_blink: true,
             notifications_enabled: true,
             window_focused: true,
-            mouse_report_pane: None,
+            mouse_report_panes: Vec::new(),
             preedit: None,
             announcement: None,
             pointer_shape_seen: None,
         }
+    }
+
+    #[test]
+    fn multi_button_press_does_not_clobber_held_button_release() {
+        // Left press reported, then right press reported:
+        // the left release must still route to its pane
+        // (previously the right press overwrote the single
+        // claim slot and the left button stuck down).
+        let mut held = Vec::new();
+        claim_mouse_report(&mut held, Some(PaneId::Primary), MouseButtonKind::Left);
+        claim_mouse_report(&mut held, Some(PaneId::Secondary), MouseButtonKind::Right);
+        assert_eq!(
+            take_mouse_report(&mut held, MouseButtonKind::Left),
+            Some(PaneId::Primary),
+            "left release still reported after right press"
+        );
+        // Taking left cleared only left; right still held.
+        assert_eq!(
+            take_mouse_report(&mut held, MouseButtonKind::Right),
+            Some(PaneId::Secondary)
+        );
+        assert!(held.is_empty());
+
+        // An unreported press (pane None: not tracking /
+        // outside) must not clear a held button's claim,
+        // and a release with no reported press clears
+        // nothing.
+        claim_mouse_report(&mut held, Some(PaneId::Primary), MouseButtonKind::Left);
+        claim_mouse_report(&mut held, None, MouseButtonKind::Middle);
+        assert_eq!(take_mouse_report(&mut held, MouseButtonKind::Middle), None);
+        assert_eq!(
+            take_mouse_report(&mut held, MouseButtonKind::Left),
+            Some(PaneId::Primary)
+        );
+    }
+
+    #[test]
+    fn read_config_text_rejects_non_regular_without_opening() {
+        // A directory is a non-regular path on every
+        // platform: the metadata gate rejects it.
+        assert_eq!(read_config_text(&std::env::temp_dir()), None);
+        // Regular file still reads, oversize still capped.
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-terminal-config-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("keybindings.txt");
+        std::fs::write(&file, "ctrl+shift+t new-tab\n").unwrap();
+        assert_eq!(
+            read_config_text(&file).as_deref(),
+            Some("ctrl+shift+t new-tab\n")
+        );
+        std::fs::write(&file, vec![b'x'; 256 * 1024 + 1]).unwrap();
+        assert_eq!(read_config_text(&file), None, "size cap kept");
+        // FIFO regression: opening one blocks until a writer
+        // appears, so read_config_text must reject it from
+        // metadata alone and return promptly (this test
+        // hanging is the failure mode). Created via the
+        // mkfifo utility to avoid a libc dependency; skip
+        // where it is unavailable.
+        #[cfg(unix)]
+        {
+            let fifo = dir.join("config.fifo");
+            let made = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .is_ok_and(|status| status.success());
+            if made {
+                assert_eq!(read_config_text(&fifo), None, "FIFO rejected, not opened");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
