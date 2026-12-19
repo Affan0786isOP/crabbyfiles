@@ -27,6 +27,7 @@ use crate::leap14::{self, DctReport, WaveletKind, WaveletReport};
 use crate::leap15::{self, GaborReport, GuidedReport, SampleReport, StegoAudit};
 use crate::leap16::{self, CannyReport, DistanceReport, GlcmReport};
 use crate::leap17::{self, HogReport, KeypointReport, SaliencyReport};
+use crate::leap18::{self, ForensicReport, PerceptualReport};
 use crate::png::encode_png_rgba;
 use crate::pro_tools::{
     self, DitherMethod, DitherPreview, MeasureUnit, Measurement, PathStats, SeamScore,
@@ -968,6 +969,37 @@ impl AgentApi {
             .ok_or_else(|| String::from("canvas dimensions do not match its pixel buffer"))
     }
 
+    /// Perceptual colour summary (read-only; Leap-18): mean
+    /// OKLab, chroma/lightness spread, achromatic fraction and
+    /// hue histogram.
+    pub fn perceptual_report(&self) -> Result<PerceptualReport, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        if self.canvas.width > 1024 || self.canvas.height > 1024 {
+            return Err("canvas too large for perceptual report".into());
+        }
+        leap18::perceptual_report(&self.canvas)
+            .ok_or_else(|| String::from("no opaque pixels to report on"))
+    }
+
+    /// Image-forensics audit summary (read-only; Leap-18):
+    /// noise inconsistency, JPEG blockiness, error level,
+    /// copy-move pairs, double-quantisation score and a
+    /// heuristic suspicion triage value.
+    pub fn forensic_report(&self) -> Result<ForensicReport, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        if self.canvas.width > 1024 || self.canvas.height > 1024 {
+            return Err("canvas too large for forensic report".into());
+        }
+        leap18::forensic_report(&self.canvas)
+            .ok_or_else(|| String::from("canvas too small for forensic report"))
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read_reason = if self.permissions.can_read {
             "allowed".to_string()
@@ -1291,6 +1323,20 @@ impl AgentApi {
             ActionInfo {
                 name: "saliency_report",
                 description: "Visual saliency peak/centroid/crop summary (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "perceptual_report",
+                description: "OKLab perceptual colour summary (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "forensic_report",
+                description: "Image-forensics audit summary (read-only)",
                 allowed: self.permissions.can_read,
                 requires_confirmation: false,
                 reason: read_reason.clone(),
@@ -3074,7 +3120,17 @@ mod tests {
         assert!(hog.mean_magnitude > 0.0, "{hog:?}");
         let saliency = api.saliency_report().unwrap();
         assert!(saliency.max > 0.9, "{saliency:?}");
-        for name in ["keypoint_report", "hog_report", "saliency_report"] {
+        let perceptual = api.perceptual_report().unwrap();
+        assert!(perceptual.counted > 0, "{perceptual:?}");
+        let forensic = api.forensic_report().unwrap();
+        assert!((0.0..=1.0).contains(&forensic.suspicion), "{forensic:?}");
+        for name in [
+            "keypoint_report",
+            "hog_report",
+            "saliency_report",
+            "perceptual_report",
+            "forensic_report",
+        ] {
             assert!(
                 api.actions().iter().any(|a| a.name == name && a.allowed),
                 "{name}"
@@ -3091,5 +3147,7 @@ mod tests {
         assert!(denied.keypoint_report().is_err());
         assert!(denied.hog_report().is_err());
         assert!(denied.saliency_report().is_err());
+        assert!(denied.perceptual_report().is_err());
+        assert!(denied.forensic_report().is_err());
     }
 }

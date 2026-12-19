@@ -210,6 +210,14 @@
 //! Schneider cubic Bezier), all in `leap16`. All
 //! library/agent-API only; GUI wiring is owed integration.
 
+//! Leap-18 depth: OKLab/OKLCh perceptual colour with Bradford
+//! adaptation and CCT, image-forensics audit (noise, JPEG
+//! blockiness, error-level, copy-move, double quantisation),
+//! keyframe timelines with easing/motion paths, a software
+//! 3-D mesh renderer, and polygon booleans/ear clipping, all
+//! in `leap18`. All library/agent-API only; GUI wiring is
+//! owed integration.
+//!
 //! Leap-17 depth: scale-space keypoints with SIFT-like
 //! descriptors, mutual matching and affine RANSAC
 //! verification, HOG descriptors, integral images with
@@ -241,6 +249,7 @@ pub mod leap14;
 pub mod leap15;
 pub mod leap16;
 pub mod leap17;
+pub mod leap18;
 pub mod lut3d;
 pub mod morphology;
 pub mod optical_flow;
@@ -415,8 +424,8 @@ pub use color_mgmt::{
     MAX_ICC_TAGS, MAX_METADATA_BYTES, MAX_METADATA_ITEMS, MAX_METADATA_STRING_CHARS,
 };
 pub use vector_path::{
-    boolean_mask, clip_polygon_convex, fill_path, stroke_path, BoolOp, FillRule, NodeKind,
-    PathNode, VectorPath, MAX_BOOLEAN_PIXELS, MAX_FLATTENED_POINTS, MAX_PATH_COORD, MAX_PATH_NODES,
+    boolean_mask, fill_path, stroke_path, BoolOp, FillRule, NodeKind, PathNode, VectorPath,
+    MAX_BOOLEAN_PIXELS, MAX_FLATTENED_POINTS, MAX_PATH_COORD, MAX_PATH_NODES,
 };
 
 pub use frequency::{
@@ -593,4 +602,22 @@ pub use leap17::{
     MAX_KEYPOINT_OCTAVES, MAX_LEAP17_PIXELS, MAX_LEAP17_WORK, MAX_LOCAL_RADIUS, MAX_MATCH_PAIRS,
     MAX_POINT_COORD_17, MAX_RANSAC_ITERATIONS_17, MAX_SALIENCY_PEAKS, MAX_SCALES_PER_OCTAVE,
     MAX_ZERNIKE_ORDER,
+};
+
+pub use leap18::{
+    argb_to_cct, argb_to_oklab, argb_to_oklch, argb_to_xyz, blockiness_report, bradford_adapt,
+    cct_to_argb, copy_move_detect, delta_e_94, delta_e_cmc, delta_e_ok, dirty_rect, dirty_tiles,
+    double_quantization_score, ear_clip_triangulate, error_level_canvas, forensic_report,
+    forensic_suspicion, frame_schedule, gamut_map_oklch, interpolate_oklch, lab_to_xyz,
+    linear_to_srgb, mesh_report, noise_heat_canvas, noise_report, noise_residual, oklab_to_argb,
+    oklab_to_oklch, oklch_in_gamut, oklch_to_argb, oklch_to_oklab, perceptual_gradient,
+    perceptual_report, polygon_boolean, polygon_centroid18, polygon_contains_point,
+    polygon_is_convex, polygon_is_simple, polygons_intersect, region_area, render_mesh,
+    retime_frames, srgb_to_linear, white_balance, xyz_to_argb, xyz_to_lab, BlockinessReport,
+    BooleanOp, Camera, ColourKey, ColourTrack, CopyMovePair, DirtyRect, Easing, ForensicReport,
+    Mesh, MeshReport, MotionPath, NoiseReport, Oklab, Oklch, PerceptualReport, Polygon18,
+    PolygonRegion, RenderOptions, ScalarKey, ScalarTrack, Shading, TrackLoopMode, Vec3, WhitePoint,
+    Xyz, MAX_BOOLEAN_POINTS, MAX_COORD_18, MAX_COPY_MOVE_PAIRS, MAX_FORENSIC_BLOCK,
+    MAX_GRADIENT_STEPS, MAX_KEYFRAMES, MAX_LEAP18_PIXELS, MAX_LEAP18_WORK, MAX_MESH_FACES,
+    MAX_MESH_VERTICES, MAX_MOTION_PATH_POINTS, MAX_RENDER_DIM,
 };
