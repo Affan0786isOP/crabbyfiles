@@ -14,14 +14,23 @@
 //! Format (fixed key order, tab-separated, trailing newline):
 //!
 //! ```text
-//! crabby-family-gate 1
+//! crabby-family-gate 2
 //! child<TAB><name>
 //! date<TAB>YYYY-MM-DD
 //! hour<TAB><0-23>
 //! decision<TAB>allowed|bedtime|screen-time-exhausted|category-blocked|no-profile
 //! remaining-mins<TAB><N|none>
 //! category<TAB><name|none>
+//! writer-pid<TAB><N>
+//! updated-epoch-secs<TAB><N>
 //! ```
+//!
+//! The v2 stamp (writer pid + publish epoch) lets login/lock
+//! judge freshness: the session loop refreshes an unchanged
+//! verdict at least every 120s, and readers fail closed on a
+//! clock-skewed or >600s-unrefreshed stamp. A one-shot CLI
+//! publish is a snapshot whose writer exits at once; it stays
+//! usable until it ages out.
 //!
 //! `remaining-mins` is a number only for `allowed` with a
 //! known remainder; every other decision writes `none`.
@@ -45,6 +54,11 @@ use std::path::PathBuf;
 use crate::family_usage::family_decision_now;
 use crate::settings_applet_backends::{write_atomic_0600, BackendRoots};
 use crate::settings_applet_consumers::FamilyDecision;
+
+/// Refresh cadence for an unchanged verdict; mirrors
+/// `crabby_auth::family_gate::GATE_REFRESH_SECS` (readers
+/// fail closed past 600s unrefreshed).
+pub const GATE_REFRESH_SECS: u64 = 120;
 
 /// Seam file path: `<settings dir>/applets/family-gate.txt`
 /// (`state_dir` already is the `applets` directory).
@@ -143,13 +157,7 @@ pub fn decision_token(decision: &FamilyDecision) -> (&'static str, Option<u32>) 
     }
 }
 
-/// Render the seam text for one decision. Pure: validates
-/// every field and writes nothing. For
-/// `CategoryBlocked`, the blocked category carried by the
-/// decision is the one rendered (it is the category that was
-/// checked); otherwise the supplied `category` is rendered,
-/// or `none` when absent.
-pub fn render_family_gate(
+fn render_body(
     child: &str,
     date: &str,
     hour: u8,
@@ -166,14 +174,76 @@ pub fn render_family_gate(
     let remaining = remaining.map_or_else(|| "none".to_string(), |n| n.to_string());
     let category = effective_category.unwrap_or("none");
     Ok(format!(
-        "crabby-family-gate 1\n\
-         child\t{child}\n\
+        "child\t{child}\n\
          date\t{date}\n\
          hour\t{hour}\n\
          decision\t{token}\n\
          remaining-mins\t{remaining}\n\
          category\t{category}\n"
     ))
+}
+
+/// Dedup key for an unchanged verdict: the seam body without
+/// the stamp, so a refresh republishes only the stamp.
+pub fn family_gate_dedup_key(
+    child: &str,
+    date: &str,
+    hour: u8,
+    decision: &FamilyDecision,
+    category: Option<&str>,
+) -> Result<String, String> {
+    render_body(child, date, hour, decision, category)
+}
+
+/// Render the v2 seam text with an explicit stamp. Pure:
+/// validates every field and writes nothing. For
+/// `CategoryBlocked`, the blocked category carried by the
+/// decision is the one rendered (it is the category that was
+/// checked); otherwise the supplied `category` is rendered,
+/// or `none` when absent.
+pub fn render_family_gate_stamped(
+    child: &str,
+    date: &str,
+    hour: u8,
+    decision: &FamilyDecision,
+    category: Option<&str>,
+    writer_pid: u32,
+    updated_epoch_secs: u64,
+) -> Result<String, String> {
+    if writer_pid == 0 {
+        return Err("invalid writer-pid: 0 (must be >= 1)".into());
+    }
+    let body = render_body(child, date, hour, decision, category)?;
+    Ok(format!(
+        "crabby-family-gate 2\n{body}writer-pid\t{writer_pid}\n\
+         updated-epoch-secs\t{updated_epoch_secs}\n"
+    ))
+}
+
+fn now_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Render stamped with this process and the current epoch.
+pub fn render_family_gate(
+    child: &str,
+    date: &str,
+    hour: u8,
+    decision: &FamilyDecision,
+    category: Option<&str>,
+) -> Result<String, String> {
+    render_family_gate_stamped(
+        child,
+        date,
+        hour,
+        decision,
+        category,
+        std::process::id(),
+        now_epoch_secs(),
+    )
 }
 
 /// Publish an already-computed `decision` for `child` at
@@ -192,8 +262,41 @@ pub fn publish_family_gate_decision(
     decision: &FamilyDecision,
     category: Option<&str>,
 ) -> io::Result<String> {
-    let text = render_family_gate(child, date, hour, decision, category)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    publish_family_gate_decision_at(
+        roots,
+        child,
+        date,
+        hour,
+        decision,
+        category,
+        std::process::id(),
+        now_epoch_secs(),
+    )
+}
+
+/// [`publish_family_gate_decision`] with an explicit stamp,
+/// for the session loop (tick epoch) and tests.
+#[allow(clippy::too_many_arguments)]
+pub fn publish_family_gate_decision_at(
+    roots: &BackendRoots,
+    child: &str,
+    date: &str,
+    hour: u8,
+    decision: &FamilyDecision,
+    category: Option<&str>,
+    writer_pid: u32,
+    updated_epoch_secs: u64,
+) -> io::Result<String> {
+    let text = render_family_gate_stamped(
+        child,
+        date,
+        hour,
+        decision,
+        category,
+        writer_pid,
+        updated_epoch_secs,
+    )
+    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     write_atomic_0600(&family_gate_file(roots), &text).map_err(io::Error::other)?;
     Ok(text)
 }
@@ -299,17 +402,28 @@ mod tests {
             ),
         ];
         for (decision, category, token, remaining, rendered_category) in cases {
-            let text = render_family_gate("Kid", "2026-12-18", 12, &decision, category).unwrap();
+            let text = render_family_gate_stamped(
+                "Kid",
+                "2026-12-18",
+                12,
+                &decision,
+                category,
+                4242,
+                1_000_000,
+            )
+            .unwrap();
             assert_eq!(
                 text,
                 format!(
-                    "crabby-family-gate 1\n\
+                    "crabby-family-gate 2\n\
                      child\tKid\n\
                      date\t2026-12-18\n\
                      hour\t12\n\
                      decision\t{token}\n\
                      remaining-mins\t{remaining}\n\
-                     category\t{rendered_category}\n"
+                     category\t{rendered_category}\n\
+                     writer-pid\t4242\n\
+                     updated-epoch-secs\t1000000\n"
                 ),
                 "{decision:?}"
             );
@@ -324,7 +438,8 @@ mod tests {
             None,
         )
         .unwrap();
-        assert!(text.ends_with("category\tgames\n"), "{text:?}");
+        assert!(text.contains("category\tgames\n"), "{text:?}");
+        assert!(text.starts_with("crabby-family-gate 2\n"), "{text:?}");
         assert!(text.contains("hour\t0\n"), "{text:?}");
     }
 
@@ -383,16 +498,15 @@ mod tests {
         );
         let path = family_gate_file(&r);
         assert_eq!(path, r.state_dir.join("family-gate.txt"));
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "crabby-family-gate 1\n\
-             child\tKid\n\
-             date\t2026-12-18\n\
-             hour\t12\n\
-             decision\tallowed\n\
-             remaining-mins\t60\n\
-             category\tschool\n"
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.starts_with(
+                "crabby-family-gate 2\nchild\tKid\ndate\t2026-12-18\nhour\t12\n\
+                 decision\tallowed\nremaining-mins\t60\ncategory\tschool\nwriter-pid\t"
+            ),
+            "{text:?}"
         );
+        assert!(text.contains("\nupdated-epoch-secs\t"), "{text:?}");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -405,7 +519,7 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("decision\tbedtime\n"), "{text:?}");
         assert!(text.contains("remaining-mins\tnone\n"), "{text:?}");
-        assert!(text.ends_with("category\tnone\n"), "{text:?}");
+        assert!(text.contains("category\tnone\nwriter-pid\t"), "{text:?}");
     }
 
     #[test]
@@ -413,15 +527,13 @@ mod tests {
         let r = roots("noprofile");
         let decision = publish_family_gate(&r, "Ghost", 12, "2026-12-18", None).unwrap();
         assert_eq!(decision, FamilyDecision::NoProfile);
-        assert_eq!(
-            std::fs::read_to_string(family_gate_file(&r)).unwrap(),
-            "crabby-family-gate 1\n\
-             child\tGhost\n\
-             date\t2026-12-18\n\
-             hour\t12\n\
-             decision\tno-profile\n\
-             remaining-mins\tnone\n\
-             category\tnone\n"
+        let text = std::fs::read_to_string(family_gate_file(&r)).unwrap();
+        assert!(
+            text.starts_with(
+                "crabby-family-gate 2\nchild\tGhost\ndate\t2026-12-18\nhour\t12\n\
+                 decision\tno-profile\nremaining-mins\tnone\ncategory\tnone\nwriter-pid\t"
+            ),
+            "{text:?}"
         );
     }
 
@@ -478,12 +590,39 @@ mod tests {
         let decision = FamilyDecision::Allowed {
             remaining_mins: Some(9),
         };
-        let text =
-            publish_family_gate_decision(&r, "Kid", "2026-12-18", 12, &decision, Some("school"))
-                .unwrap();
+        let text = publish_family_gate_decision_at(
+            &r,
+            "Kid",
+            "2026-12-18",
+            12,
+            &decision,
+            Some("school"),
+            4242,
+            1_000_000,
+        )
+        .unwrap();
         assert_eq!(
             text,
-            render_family_gate("Kid", "2026-12-18", 12, &decision, Some("school")).unwrap()
+            render_family_gate_stamped(
+                "Kid",
+                "2026-12-18",
+                12,
+                &decision,
+                Some("school"),
+                4242,
+                1_000_000
+            )
+            .unwrap()
+        );
+        // Dedup key ignores the stamp; pid 0 is refused.
+        assert_eq!(
+            family_gate_dedup_key("Kid", "2026-12-18", 12, &decision, Some("school")).unwrap(),
+            "child\tKid\ndate\t2026-12-18\nhour\t12\ndecision\tallowed\n\
+             remaining-mins\t9\ncategory\tschool\n"
+        );
+        assert!(
+            render_family_gate_stamped("Kid", "2026-12-18", 12, &decision, None, 0, 1_000_000)
+                .is_err()
         );
         assert_eq!(std::fs::read_to_string(family_gate_file(&r)).unwrap(), text);
         // Invalid input: InvalidInput, existing file untouched.

@@ -81,7 +81,10 @@
 //!   [`LoopSummary::status_errors`] and the loop continues;
 //!   the seam is a snapshot for readers, not liveness
 //!   proof, and a crashed run leaves a stale `running`
-//!   file behind.
+//!   file behind. Each snapshot stamps this process's pid
+//!   as the writer pid, so readers can judge freshness
+//!   (live writer, writer gone, finished, or a legacy
+//!   pid-less file) instead of trusting `running` alone.
 //! - A family block is counted and reported, and each tick's
 //!   family decision is published to the family-gate seam
 //!   (`applets/family-gate.txt`) by the tick itself, unless
@@ -678,6 +681,7 @@ fn publish_loop_status(
         next_wake_delay_secs,
         dry_run: options.status_dry_run,
         family_child_configured: options.status_family_child_configured,
+        writer_pid: Some(std::process::id()),
     };
     if publish_status(status_file, &status).is_err() {
         summary.status_errors = summary.status_errors.saturating_add(1);
@@ -1704,8 +1708,10 @@ mod tests {
     #[test]
     fn loop_counts_family_gate_publishes_with_dedup() {
         // Jo with no cap: every tick renders the same
-        // allowed/none snapshot within the hour, so three
-        // ticks publish once and dedup twice.
+        // allowed/none snapshot within the hour. Ticks at
+        // +0/+60/+120s: publish, dedup, then stamp refresh
+        // at GATE_REFRESH_SECS so readers never see the
+        // verdict age out under a live loop.
         let temp = TempDir::new("gate-publishes");
         let roots = temp.roots();
         let mut svc = family_services(roots.clone(), None);
@@ -1723,14 +1729,18 @@ mod tests {
             &mut |report| published_flags.push(report.family_gate_published),
         );
         assert_eq!(summary.ticks, 3);
-        assert_eq!(published_flags, vec![true, false, false]);
-        assert_eq!(summary.family_gate_publishes, 1);
+        assert_eq!(published_flags, vec![true, false, true]);
+        assert_eq!(summary.family_gate_publishes, 2);
         assert_eq!(summary.family_gate_errors, 0);
         let gate = crate::family_gate::family_gate_file(&roots);
         let text = std::fs::read_to_string(&gate).unwrap();
         assert!(text.contains("child\tJo\n"), "{text:?}");
         assert!(text.contains("decision\tallowed\n"), "{text:?}");
         assert!(text.contains("remaining-mins\tnone\n"), "{text:?}");
+        assert!(
+            text.contains("updated-epoch-secs\t1797595320\n"),
+            "{text:?}"
+        );
     }
 
     #[cfg(unix)]
@@ -1954,6 +1964,9 @@ mod tests {
             next_wake_delay_secs,
             dry_run: true,
             family_child_configured: true,
+            // The loop stamps its own pid on every publish,
+            // so the seam roundtrips with this process's pid.
+            writer_pid: Some(std::process::id()),
         }
     }
 
@@ -2048,6 +2061,7 @@ mod tests {
         assert_eq!(finished.updated_epoch_secs, 500);
         assert_eq!(finished.ticks, 0);
         assert_eq!(finished.next_wake_delay_secs, None);
+        assert_eq!(finished.writer_pid, Some(std::process::id()));
     }
 
     #[test]
