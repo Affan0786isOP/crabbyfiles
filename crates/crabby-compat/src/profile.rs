@@ -255,25 +255,62 @@ pub struct AppProfile {
     pub notes: String,
 }
 
+/// Count caps for a settings block, aligned with the launch
+/// plan's extra-env cap and argument preflight so a profile that
+/// validates here is never silently truncated at plan time.
+/// Env reserves one extra-env slot for the rendered
+/// `WINEDLLOVERRIDES` entry.
+pub const MAX_PROFILE_ENV: usize = crate::launch::MAX_EXTRA_ENV - 1;
+pub const MAX_PROFILE_ARGS: usize = 256;
+pub const MAX_PROFILE_DLL_OVERRIDES: usize = 64;
+
+/// A DLL override base name: `d3d11`, never `d3d11.dll`, and never
+/// anything that could inject a second `WINEDLLOVERRIDES` entry
+/// (`;`, `=`, whitespace, path separators are all excluded by the
+/// character set). Shared with the launch builder's
+/// `WINEDLLOVERRIDES` grammar check.
+pub(crate) fn dll_name_allowed(dll: &str) -> bool {
+    !dll.is_empty()
+        && dll.len() <= 64
+        && dll
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        && !dll.starts_with(['.', '-'])
+        && !dll.ends_with(['.', '-'])
+        && !dll.contains("..")
+        && !dll.to_ascii_lowercase().ends_with(".dll")
+}
+
+fn arg_allowed(arg: &str) -> bool {
+    arg.len() <= 8192 && !arg.contains('\0')
+}
+
 /// Validation errors for a profile/settings block. Env keys follow
-/// the launch plan's allowlist shape (uppercase, no loader keys);
-/// the launch builder still re-checks at plan time.
+/// the launch plan's allowlist shape (uppercase, no loader or
+/// plan-owned keys); the launch builder still re-checks at plan
+/// time, and `apply_to_request` re-validates because a parsed
+/// store never passed through `ProfileStore::add`.
 pub fn validate_settings(settings: &CompatSettings) -> Vec<String> {
     let mut errors = Vec::new();
+    if settings.dll_overrides.len() > MAX_PROFILE_DLL_OVERRIDES {
+        errors.push(format!(
+            "{} DLL overrides, cap is {MAX_PROFILE_DLL_OVERRIDES}",
+            settings.dll_overrides.len()
+        ));
+    }
     for o in &settings.dll_overrides {
-        let dll = o.dll.trim();
-        if dll.is_empty()
-            || dll.len() > 64
-            || !dll
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-            || dll.to_ascii_lowercase().ends_with(".dll")
-        {
+        if !dll_name_allowed(&o.dll) {
             errors.push(format!(
                 "DLL override {:?} must be a base name like d3d11 (no .dll suffix)",
                 o.dll
             ));
         }
+    }
+    if settings.env.len() > MAX_PROFILE_ENV {
+        errors.push(format!(
+            "{} env entries, cap is {MAX_PROFILE_ENV}",
+            settings.env.len()
+        ));
     }
     for (k, v) in &settings.env {
         // Same allowlist the launch builder enforces, so a profile
@@ -285,6 +322,18 @@ pub fn validate_settings(settings: &CompatSettings) -> Vec<String> {
             errors.push(format!(
                 "env value for {k} contains NUL/newline or exceeds 4096 bytes"
             ));
+        }
+    }
+    if settings.args.len() > MAX_PROFILE_ARGS {
+        errors.push(format!(
+            "{} launch args, cap is {MAX_PROFILE_ARGS}",
+            settings.args.len()
+        ));
+    }
+    for arg in &settings.args {
+        if !arg_allowed(arg) {
+            errors.push("launch arg exceeds 8192 bytes or contains NUL".into());
+            break;
         }
     }
     if let Some((w, h)) = settings.virtual_desktop {
@@ -347,11 +396,19 @@ impl ProfileStore {
     pub fn resolve(&self, program: &Path) -> ResolvedProfile {
         let mut settings = self.global.clone();
         let mut provenance = vec!["global defaults".to_string()];
-        let winner = self
-            .profiles
-            .iter()
-            .filter(|p| p.matcher.matches(program))
-            .max_by_key(|p| p.matcher.specificity());
+        // Most specific matcher wins; ties keep the earliest-added
+        // profile. (`Iterator::max_by_key` returns the *last*
+        // maximum, so fold manually with a strict comparison.)
+        let mut winner: Option<&AppProfile> = None;
+        for p in self.profiles.iter().filter(|p| p.matcher.matches(program)) {
+            let better = match winner {
+                None => true,
+                Some(w) => p.matcher.specificity() > w.matcher.specificity(),
+            };
+            if better {
+                winner = Some(p);
+            }
+        }
         let profile_id = match winner {
             Some(p) => {
                 settings.overlay(&p.settings);
@@ -547,6 +604,13 @@ impl ProfileStore {
 /// Apply resolved settings to a launch request. Returns notes for
 /// settings that cannot be expressed in the request (the caller
 /// surfaces them; nothing is silently dropped).
+///
+/// Settings are re-validated here, item by item: a parsed or
+/// hand-built store never passed `ProfileStore::add`, so an
+/// injected DLL name (`d3d11=n;evil`), a loader env key, or an
+/// over-cap list must be dropped with a note rather than ride
+/// into `WINEDLLOVERRIDES` / extra env / argv. Valid items in the
+/// same block still apply.
 pub fn apply_to_request(resolved: &ResolvedProfile, req: &mut LaunchRequest) -> Vec<String> {
     let s = &resolved.settings;
     let mut notes = Vec::new();
@@ -565,29 +629,76 @@ pub fn apply_to_request(resolved: &ResolvedProfile, req: &mut LaunchRequest) -> 
     if let Some(v) = s.fsync {
         req.fsync = v;
     }
-    if !s.dll_overrides.is_empty() {
-        let value = s
-            .dll_overrides
-            .iter()
-            .map(|o| format!("{}={}", o.dll, o.mode.token()))
-            .collect::<Vec<_>>()
-            .join(";");
-        req.extra_env.push(("WINEDLLOVERRIDES".into(), value));
+    let mut overrides: Vec<String> = Vec::new();
+    for o in &s.dll_overrides {
+        if overrides.len() >= MAX_PROFILE_DLL_OVERRIDES {
+            notes.push(format!(
+                "dropped DLL overrides past the {MAX_PROFILE_DLL_OVERRIDES} cap"
+            ));
+            break;
+        }
+        if dll_name_allowed(&o.dll) {
+            overrides.push(format!("{}={}", o.dll, o.mode.token()));
+        } else {
+            notes.push(format!(
+                "dropped invalid DLL override {:?}: must be a base name like d3d11",
+                o.dll
+            ));
+        }
     }
+    if !overrides.is_empty() {
+        req.extra_env
+            .push(("WINEDLLOVERRIDES".into(), overrides.join(";")));
+    }
+    let mut env_applied = 0usize;
     for (k, v) in &s.env {
-        req.extra_env.push((k.clone(), v.clone()));
+        if env_applied >= MAX_PROFILE_ENV {
+            notes.push(format!(
+                "dropped profile env past the {MAX_PROFILE_ENV}-entry cap"
+            ));
+            break;
+        }
+        if !crate::launch::env_key_allowed(k) {
+            notes.push(format!("dropped profile env key {k:?}: not allowed"));
+        } else if !crate::launch::env_value_allowed(v) {
+            notes.push(format!(
+                "dropped profile env key {k}: value contains NUL/newline or exceeds 4096 bytes"
+            ));
+        } else {
+            req.extra_env.push((k.clone(), v.clone()));
+            env_applied += 1;
+        }
     }
-    if !s.args.is_empty() {
-        let mut args = s.args.clone();
+    let mut args: Vec<String> = Vec::new();
+    for arg in &s.args {
+        if args.len() >= MAX_PROFILE_ARGS {
+            notes.push(format!(
+                "dropped profile args past the {MAX_PROFILE_ARGS} cap"
+            ));
+            break;
+        }
+        if arg_allowed(arg) {
+            args.push(arg.clone());
+        } else {
+            notes.push("dropped profile arg: exceeds 8192 bytes or contains NUL".into());
+        }
+    }
+    if !args.is_empty() {
         args.extend(req.args.iter().cloned());
         req.args = args;
     }
     if let Some((w, h)) = s.virtual_desktop {
-        req.desktop = Some(DesktopSpec {
-            name: "crabby".into(),
-            width: w,
-            height: h,
-        });
+        if (320..=7680).contains(&w) && (200..=4320).contains(&h) {
+            req.desktop = Some(DesktopSpec {
+                name: "crabby".into(),
+                width: w,
+                height: h,
+            });
+        } else {
+            notes.push(format!(
+                "dropped virtual desktop {w}x{h}: outside 320x200..7680x4320"
+            ));
+        }
     }
     if let Some(w) = s.windows_version {
         // Windows version lives in the prefix registry, not in a
@@ -973,5 +1084,135 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&stale).unwrap(), "not ours");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_tie_keeps_earliest_added_profile() {
+        let mut store = ProfileStore::new();
+        for (id, dxvk) in [("first", true), ("second", false)] {
+            store
+                .add(AppProfile {
+                    id: id.into(),
+                    name: id.into(),
+                    matcher: ProfileMatch::FileName("game.exe".into()),
+                    settings: CompatSettings {
+                        dxvk: Some(dxvk),
+                        ..Default::default()
+                    },
+                    notes: String::new(),
+                })
+                .unwrap();
+        }
+        // A later, more specific profile still beats both.
+        store
+            .add(AppProfile {
+                id: "exact".into(),
+                name: "exact".into(),
+                matcher: ProfileMatch::ExactPath("/games/other.exe".into()),
+                settings: CompatSettings::default(),
+                notes: String::new(),
+            })
+            .unwrap();
+        let resolved = store.resolve(Path::new("/games/Game.exe"));
+        assert_eq!(resolved.profile_id.as_deref(), Some("first"));
+        assert_eq!(resolved.settings.dxvk, Some(true));
+    }
+
+    #[test]
+    fn apply_drops_injected_dll_env_and_overcap_items() {
+        // Hand-built/parsed settings that never passed `add`:
+        // DLL-name injection, a loader env key, a plan-owned env
+        // key, and over-cap lists are dropped with notes; the
+        // valid items still apply.
+        let mut settings = CompatSettings {
+            dll_overrides: vec![
+                DllOverride {
+                    dll: "d3d11=n;evil".into(),
+                    mode: DllMode::Native,
+                },
+                DllOverride {
+                    dll: "d3d12".into(),
+                    mode: DllMode::Native,
+                },
+            ],
+            env: vec![
+                ("LD_PRELOAD".into(), "/tmp/evil.so".into()),
+                ("WINEARCH".into(), "win32".into()),
+                ("DXVK_HUD".into(), "fps".into()),
+            ],
+            virtual_desktop: Some((100, 100)),
+            ..Default::default()
+        };
+        settings.args = (0..MAX_PROFILE_ARGS + 5)
+            .map(|i| format!("-a{i}"))
+            .collect();
+        let resolved = ResolvedProfile {
+            profile_id: Some("hostile".into()),
+            settings,
+            provenance: Vec::new(),
+        };
+        let mut req = LaunchRequest::new(
+            PathBuf::from("/games/Game.exe"),
+            BinaryKind::PeExecutable,
+            PathBuf::from("/home/u/compat/game"),
+        );
+        let notes = apply_to_request(&resolved, &mut req);
+        assert!(req
+            .extra_env
+            .contains(&("WINEDLLOVERRIDES".into(), "d3d12=n".into())));
+        assert!(req
+            .extra_env
+            .iter()
+            .all(|(k, v)| { k != "LD_PRELOAD" && k != "WINEARCH" && !v.contains("evil") }));
+        assert!(req.extra_env.contains(&("DXVK_HUD".into(), "fps".into())));
+        assert_eq!(req.args.len(), MAX_PROFILE_ARGS);
+        assert!(req.desktop.is_none());
+        assert!(
+            notes.iter().any(|n| n.contains("invalid DLL override")),
+            "{notes:?}"
+        );
+        assert!(notes.iter().any(|n| n.contains("LD_PRELOAD")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("cap")), "{notes:?}");
+
+        // Same through apply_store with a hostile global layer
+        // (the parse path): notes surface, request stays clean.
+        let mut store = ProfileStore::new();
+        store.global.dll_overrides.push(DllOverride {
+            dll: "d3d11=n;evil".into(),
+            mode: DllMode::Native,
+        });
+        let mut req = LaunchRequest::new(
+            PathBuf::from("/games/Game.exe"),
+            BinaryKind::PeExecutable,
+            PathBuf::from("/home/u/compat/game"),
+        );
+        let lines = apply_store(&store, Path::new("/games/Game.exe"), &mut req);
+        assert!(req.extra_env.is_empty(), "{:?}", req.extra_env);
+        assert!(
+            lines.iter().any(|l| l.contains("invalid DLL override")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn validate_settings_enforces_count_caps() {
+        let settings = CompatSettings {
+            dll_overrides: (0..MAX_PROFILE_DLL_OVERRIDES + 1)
+                .map(|i| DllOverride {
+                    dll: format!("dll{i}"),
+                    mode: DllMode::Native,
+                })
+                .collect(),
+            env: (0..MAX_PROFILE_ENV + 1)
+                .map(|i| (format!("CUSTOM_{i}"), "1".to_string()))
+                .collect(),
+            args: (0..MAX_PROFILE_ARGS + 1)
+                .map(|i| format!("-a{i}"))
+                .collect(),
+            ..Default::default()
+        };
+        let errors = validate_settings(&settings);
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        assert!(errors.iter().all(|e| e.contains("cap")), "{errors:?}");
     }
 }

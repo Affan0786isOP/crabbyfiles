@@ -478,6 +478,10 @@ pub fn save_ledger_file(path: &std::path::Path, ledger: &LifecycleLedger) -> std
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "ledger".to_string());
     let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    // Only remove the temp file if we created it: if create_new
+    // failed because something already sat at the predictable
+    // temp path, that pre-existing file is not ours to delete.
+    let mut created = false;
     let write = (|| -> std::io::Result<()> {
         use std::io::Write;
         let mut opts = std::fs::OpenOptions::new();
@@ -488,12 +492,13 @@ pub fn save_ledger_file(path: &std::path::Path, ledger: &LifecycleLedger) -> std
             opts.mode(0o600);
         }
         let mut file = opts.open(&tmp)?;
+        created = true;
         file.write_all(ledger.to_text().as_bytes())?;
         file.sync_all()?;
         drop(file);
         std::fs::rename(&tmp, path)
     })();
-    if write.is_err() {
+    if write.is_err() && created {
         let _ = std::fs::remove_file(&tmp);
     }
     write
@@ -690,6 +695,22 @@ mod tests {
             std::os::unix::fs::symlink(&file, &link).unwrap();
             assert!(save_ledger_file(&link, &ledger).is_err());
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_never_deletes_preexisting_temp_file() {
+        let dir = fixture_dir("ledger-foreign-tmp");
+        let file = dir.join("ledger.txt");
+        // A foreign file already sits at the predictable temp
+        // path: the save fails (create_new) and must leave that
+        // file exactly as it was, writing nothing.
+        let tmp = dir.join(format!(".ledger.txt.tmp-{}", std::process::id()));
+        std::fs::write(&tmp, "foreign sentinel").unwrap();
+        let ledger = LifecycleLedger::new();
+        assert!(save_ledger_file(&file, &ledger).is_err());
+        assert_eq!(std::fs::read_to_string(&tmp).unwrap(), "foreign sentinel");
+        assert!(!file.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

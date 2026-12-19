@@ -48,7 +48,9 @@ tests are the truth and this doc is the bug.
    (printers, scanners, exotic USB classes, filesystems beyond the
    root) should, once userspace + IOMMU exist: a crashed userspace
    driver restarts; a crashed ring-0 driver is a panic. This is a
-   direction, not a current capability — there is no userspace yet.
+   direction, not a current capability — ring-3 processes exist
+   (`USERSPACE.md`) but there is no IPC boundary or IOMMU yet, so
+   no driver runs in userspace.
 
 ## Buses and enumeration (planned order)
 
