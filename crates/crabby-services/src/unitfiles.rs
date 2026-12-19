@@ -357,6 +357,34 @@ pub const UNIT_DIRS: [&str; 5] = [
     "/lib/systemd/system",
 ];
 
+/// Open + fstat + take(cap+1) bounded read of a unit file.
+/// Symlinks to regular files are followed (unit dirs use them);
+/// the opened file itself must be regular and within the cap.
+fn read_unit_file_bounded(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(0o4000); // O_NONBLOCK
+    }
+    let mut f = opts.open(path).ok()?;
+    let m = f.metadata().ok()?;
+    if !m.is_file() || m.len() > MAX_UNIT_FILE_BYTES {
+        return None;
+    }
+    let mut buf = Vec::new();
+    f.by_ref()
+        .take(MAX_UNIT_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > MAX_UNIT_FILE_BYTES {
+        return None;
+    }
+    Some(buf)
+}
+
 /// Enumerate `.service` files in `dirs` (earlier = higher precedence,
 /// first definition wins, matching systemd). Masked units (symlink
 /// to /dev/null) and enablement links (`*.wants/` symlinks) are
@@ -420,23 +448,17 @@ pub fn enumerate_unit_files_in_kinds(dirs: &[PathBuf], include_templates: bool) 
                     ..Default::default()
                 }
             } else {
-                // Bounded regular-file read only: a symlinked FIFO /
-                // device / huge file in a unit dir must not block or
-                // exhaust memory. Metadata first, then capped read.
-                match std::fs::metadata(&path) {
-                    Ok(m) if m.is_file() && m.len() <= MAX_UNIT_FILE_BYTES => {
-                        match std::fs::read(&path) {
-                            Ok(bytes) if bytes.len() as u64 <= MAX_UNIT_FILE_BYTES => {
-                                parse_unit_file(
-                                    &name,
-                                    &path.display().to_string(),
-                                    &String::from_utf8_lossy(&bytes),
-                                )
-                            }
-                            _ => continue,
-                        }
-                    }
-                    _ => continue,
+                // Bounded regular-file read only: open nonblocking,
+                // fstat the opened file, then take(cap+1) so a
+                // FIFO/device/huge or swapped file cannot block or
+                // exhaust memory (no stat-then-read race).
+                match read_unit_file_bounded(&path) {
+                    Some(bytes) => parse_unit_file(
+                        &name,
+                        &path.display().to_string(),
+                        &String::from_utf8_lossy(&bytes),
+                    ),
+                    None => continue,
                 }
             };
             u.enabled_link = enabled.contains(&name);
@@ -510,9 +532,15 @@ pub fn apply_proc_evidence(
 }
 
 pub fn read_proc_cmdlines() -> Vec<(u32, Vec<String>)> {
+    // Total byte budget across all cmdlines, not just per-file.
+    const MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+    let mut total = 0usize;
     let mut out = Vec::new();
     if let Ok(rd) = std::fs::read_dir("/proc") {
         for e in rd.flatten().take(8192) {
+            if total >= MAX_TOTAL_BYTES {
+                break;
+            }
             let name = e.file_name().to_string_lossy().into_owned();
             if let Ok(pid) = name.parse::<u32>() {
                 use std::io::Read;
@@ -521,6 +549,7 @@ pub fn read_proc_cmdlines() -> Vec<(u32, Vec<String>)> {
                     f.by_ref().take(64 * 1024).read_to_end(&mut b).map(|_| b)
                 });
                 if let Ok(bytes) = bytes {
+                    total = total.saturating_add(bytes.len());
                     let argv = parse_proc_cmdline(&bytes);
                     if !argv.is_empty() {
                         out.push((pid, argv));

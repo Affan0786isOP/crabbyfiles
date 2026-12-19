@@ -2573,17 +2573,17 @@ mod tests {
 
     #[test]
     fn unknown_keys_warn_and_dry_run_summary_renders() {
-        let incoming = cfg(&[("mystery.deep.key", ConfigValue::Integer(1))]);
+        let incoming = cfg(&[("mystery.deep.value", ConfigValue::Integer(1))]);
         let parsed = parse_bundle(&export(&incoming)).unwrap();
         let plan = plan_import(
             &Config::new(),
             &parsed,
             &PlanOptions::new(MergePolicy::PreferIncoming),
         );
-        assert!(plan.warnings.iter().any(|w| w.contains("mystery.deep.key")));
+        assert!(plan.warnings.iter().any(|w| w.contains("mystery.deep.value")));
         let lines = plan.summary_lines();
         assert!(lines[0].contains("1 to set"));
-        assert!(lines.iter().any(|l| l.contains("set mystery.deep.key")));
+        assert!(lines.iter().any(|l| l.contains("set mystery.deep.value")));
         assert!(!plan.is_noop());
         let noop = plan_import(
             &incoming,

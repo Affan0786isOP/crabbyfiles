@@ -6,25 +6,31 @@
 //! ETag / Last-Modified instead of always refetching.
 //!
 //! Honest limits, labeled rather than hidden:
-//! * Same-site computation uses the last two host labels; there is
-//!   no Public Suffix List yet, so e.g. `a.example.co.uk` and
-//!   `b.example.co.uk` are treated as different sites (stricter,
-//!   never looser, for SameSite) and a `Domain=co.uk` cookie is
-//!   rejected by the single-label/suffix guard below only when it
-//!   has fewer than two labels -- `Domain=example.co.uk` from a
-//!   subdomain is accepted as in real browsers.
+//! * Same-site computation uses the curated Public Suffix List
+//!   subset in [`crate::public_suffix`]: `a.example.co.uk` and
+//!   `b.example.co.uk` are the same site, `Domain=co.uk` (or any
+//!   listed public suffix, incl. private ones like `github.io`)
+//!   is rejected, and tenant subdomains of private suffixes are
+//!   separate sites. Unlisted multi-label registries fall back
+//!   to the last-two-labels rule (see that module's limits).
 //! * `Vary` responses other than `Accept-Encoding` are not stored
 //!   (we always send the same Accept-Encoding), `Vary: *` never.
 //! * Responses to authorized requests are not stored.
 //! * Cache/cookie persistence is opt-in via a directory the shell
 //!   supplies ([`NetState::open`]); the default process state is
 //!   in-memory only, so nothing is written to disk silently.
-//! * No partitioned cookies (CHIPS), no cookie prefixes beyond
-//!   `__Secure-`/`__Host-` enforcement.
+//! * CHIPS partitioned cookies are real: `Partitioned` requires
+//!   `Secure` from a trustworthy origin, the cookie is keyed by
+//!   the top-level site, is stored/sent in third-party contexts
+//!   despite the third-party block (that is the point of CHIPS),
+//!   and is only ever sent back under the same top-level site.
+//!   Cookie prefixes beyond `__Secure-`/`__Host-` enforcement
+//!   are not modeled.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use crate::public_suffix::{is_public_suffix, site_of_host};
 use crate::url::{parse_absolute, ParsedUrl};
 
 pub fn now_unix() -> i64 {
@@ -181,6 +187,9 @@ pub struct Cookie {
     pub secure: bool,
     pub http_only: bool,
     pub same_site: SameSite,
+    /// CHIPS partition key: the top-level site this cookie is
+    /// partitioned under. `None` = unpartitioned.
+    pub partition_key: Option<String>,
     /// Unix seconds; `None` = session cookie.
     pub expires_at: Option<i64>,
     /// Insertion order, for RFC 6265 send-ordering.
@@ -216,20 +225,11 @@ impl Default for CookieContext {
     }
 }
 
-/// Registrable-domain approximation (last two labels; IPs and
-/// single labels are their own site). No PSL yet -- see module
-/// docs; the error direction is stricter SameSite, not looser.
+/// Registrable domain (eTLD+1) via the curated Public Suffix
+/// List subset in [`crate::public_suffix`]; IPs, localhost and
+/// single labels are their own site.
 pub fn site_of(host: &str) -> String {
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    if host == "localhost" || host.contains(':') || is_ipv4(&host) {
-        return host;
-    }
-    let labels: Vec<&str> = host.split('.').filter(|l| !l.is_empty()).collect();
-    if labels.len() <= 2 {
-        host
-    } else {
-        labels[labels.len() - 2..].join(".")
-    }
+    site_of_host(host)
 }
 
 fn is_ipv4(host: &str) -> bool {
@@ -276,6 +276,45 @@ fn is_trustworthy(parsed: &ParsedUrl) -> bool {
 pub struct CookieJar {
     cookies: Vec<Cookie>,
     next_seq: u64,
+}
+
+/// Per-cookie applicability shared by the normal and the
+/// partitioned-only send paths. `same_site_request` is false on
+/// the partitioned path: CHIPS cookies are third-party by
+/// design, so SameSite does not gate them (the partition does).
+fn cookie_applies(
+    c: &Cookie,
+    parsed: &ParsedUrl,
+    ctx: &CookieContext,
+    now: i64,
+    for_script: bool,
+    same_site_request: bool,
+) -> bool {
+    if c.expires_at.map(|e| e <= now).unwrap_or(false) {
+        return false;
+    }
+    if for_script && c.http_only {
+        return false;
+    }
+    if c.secure && !is_trustworthy(parsed) {
+        return false;
+    }
+    let domain_ok = if c.host_only {
+        parsed.host == c.domain
+    } else {
+        domain_matches(&parsed.host, &c.domain)
+    };
+    if !domain_ok || !path_matches(&parsed.path, &c.path) {
+        return false;
+    }
+    if c.partition_key.is_some() {
+        return true;
+    }
+    match c.same_site {
+        SameSite::Strict => same_site_request,
+        SameSite::Lax => same_site_request || (ctx.top_level_navigation && ctx.method_is_get),
+        SameSite::None => true,
+    }
 }
 
 impl CookieJar {
@@ -339,9 +378,6 @@ impl CookieJar {
         if !matches!(parsed.scheme.as_str(), "http" | "https") {
             return false;
         }
-        if ctx.block_third_party && self.is_third_party(&parsed.host, ctx) {
-            return false;
-        }
         let mut parts = header.split(';');
         let Some(first) = parts.next() else {
             return false;
@@ -371,6 +407,7 @@ impl CookieJar {
         let mut secure = false;
         let mut http_only = false;
         let mut same_site: Option<SameSite> = None;
+        let mut partitioned = false;
         for part in parts {
             let part = part.trim();
             let (key, val) = match part.split_once('=') {
@@ -395,12 +432,30 @@ impl CookieJar {
                         _ => SameSite::Lax,
                     })
                 }
-                _ => {} // Partitioned etc.: unknown attrs ignored.
+                "partitioned" => partitioned = true,
+                _ => {} // Unknown attrs ignored.
             }
         }
         if from_script && http_only {
             return false;
         }
+        // CHIPS: Partitioned requires Secure (checked against a
+        // trustworthy origin below) and keys the cookie to the
+        // top-level site. A partitioned cookie is the one
+        // third-party cookie the block lets through.
+        if partitioned && !secure {
+            return false;
+        }
+        if ctx.block_third_party && !partitioned && self.is_third_party(&parsed.host, ctx) {
+            return false;
+        }
+        let partition_key = if partitioned {
+            Some(site_of(
+                ctx.top_level_host.as_deref().unwrap_or(&parsed.host),
+            ))
+        } else {
+            None
+        };
         let same_site = same_site.unwrap_or(SameSite::Lax);
         if same_site == SameSite::None && !secure {
             return false;
@@ -421,6 +476,9 @@ impl CookieJar {
                         && parsed.host != "localhost"
                         && !d.contains('.'))
                     || (is_ipv4(&parsed.host) && d != parsed.host)
+                    // Never a cookie for a public suffix itself
+                    // (Domain=co.uk / Domain=github.io).
+                    || is_public_suffix(&d)
                 {
                     return false;
                 }
@@ -446,11 +504,13 @@ impl CookieJar {
             None => expires.map(|e| e.min(now + MAX_COOKIE_LIFETIME_SECS)),
         };
 
-        // Replacement identity: (name, domain, path).
-        let existing = self
-            .cookies
-            .iter()
-            .position(|c| c.name == name && c.domain == domain && c.path == path);
+        // Replacement identity: (name, domain, path, partition).
+        let existing = self.cookies.iter().position(|c| {
+            c.name == name
+                && c.domain == domain
+                && c.path == path
+                && c.partition_key == partition_key
+        });
         if let Some(i) = existing {
             let old = &self.cookies[i];
             if from_script && old.http_only {
@@ -476,6 +536,7 @@ impl CookieJar {
             secure,
             http_only,
             same_site,
+            partition_key,
             expires_at,
             seq: self.next_seq,
         });
@@ -533,38 +594,36 @@ impl CookieJar {
         now: i64,
         for_script: bool,
     ) -> Vec<&'a Cookie> {
-        if ctx.block_third_party && self.is_third_party(&parsed.host, ctx) {
-            return Vec::new();
+        let third_party = self.is_third_party(&parsed.host, ctx);
+        // The partition this request runs under: the top-level
+        // site, or the request's own site when it is top-level.
+        let partition = site_of(ctx.top_level_host.as_deref().unwrap_or(&parsed.host));
+        if ctx.block_third_party && third_party {
+            // Only CHIPS cookies for this partition may pass.
+            let mut out: Vec<&Cookie> = self
+                .cookies
+                .iter()
+                .filter(|c| {
+                    c.partition_key.as_deref() == Some(partition.as_str())
+                        && cookie_applies(c, parsed, ctx, now, for_script, false)
+                })
+                .collect();
+            out.sort_by(|a, b| b.path.len().cmp(&a.path.len()).then(a.seq.cmp(&b.seq)));
+            return out;
         }
         let same_site_request = !self.is_third_party(&parsed.host, ctx);
         let mut out: Vec<&Cookie> = self
             .cookies
             .iter()
             .filter(|c| {
-                if c.expires_at.map(|e| e <= now).unwrap_or(false) {
-                    return false;
-                }
-                if for_script && c.http_only {
-                    return false;
-                }
-                if c.secure && !is_trustworthy(parsed) {
-                    return false;
-                }
-                let domain_ok = if c.host_only {
-                    parsed.host == c.domain
-                } else {
-                    domain_matches(&parsed.host, &c.domain)
-                };
-                if !domain_ok || !path_matches(&parsed.path, &c.path) {
-                    return false;
-                }
-                match c.same_site {
-                    SameSite::Strict => same_site_request,
-                    SameSite::Lax => {
-                        same_site_request || (ctx.top_level_navigation && ctx.method_is_get)
+                // Partitioned cookies only travel under their
+                // own top-level site, even first-party.
+                if let Some(key) = &c.partition_key {
+                    if *key != partition {
+                        return false;
                     }
-                    SameSite::None => true,
                 }
+                cookie_applies(c, parsed, ctx, now, for_script, same_site_request)
             })
             .collect();
         // Longer paths first, then earlier creation (RFC 6265 5.4).
@@ -609,7 +668,7 @@ impl CookieJar {
     // -- persistence: tab-separated, percent-escaped fields. Only
     // persistent (non-session) cookies are written.
     pub fn serialize(&self, now: i64) -> String {
-        let mut out = String::from("# crabby-cookies v1\n");
+        let mut out = String::from("# crabby-cookies v2\n");
         for c in &self.cookies {
             let Some(exp) = c.expires_at else { continue };
             if exp <= now {
@@ -629,6 +688,13 @@ impl CookieJar {
                     SameSite::None => "none".into(),
                 },
                 exp.to_string(),
+                // CHIPS partition key; "-" = unpartitioned.
+                // v1 readers skip 10-field lines (partitioned
+                // cookies simply do not survive a downgrade).
+                c.partition_key
+                    .as_deref()
+                    .map(esc)
+                    .unwrap_or_else(|| "-".into()),
             ];
             out.push_str(&fields.join("\t"));
             out.push('\n');
@@ -643,7 +709,7 @@ impl CookieJar {
                 continue;
             }
             let f: Vec<&str> = line.split('\t').collect();
-            if f.len() != 9 {
+            if f.len() != 9 && f.len() != 10 {
                 continue;
             }
             let (Some(name), Some(value), Some(domain), Some(path)) =
@@ -670,6 +736,11 @@ impl CookieJar {
                     "strict" => SameSite::Strict,
                     "none" => SameSite::None,
                     _ => SameSite::Lax,
+                },
+                partition_key: if f.len() == 10 && f[9] != "-" {
+                    unesc(f[9])
+                } else {
+                    None
                 },
                 expires_at: Some(exp),
                 seq: jar.next_seq,
@@ -1323,6 +1394,128 @@ mod tests {
         assert_eq!(parse_http_date("Sun Nov  6 08:49:37 1994"), Some(784111777));
         assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
         assert_eq!(parse_http_date("not a date"), None);
+    }
+
+    #[test]
+    fn public_suffix_domain_and_same_site() {
+        let mut jar = CookieJar::new();
+        // Domain=co.uk is a public suffix: refused.
+        assert!(!jar.store_from_header(
+            "https://www.example.co.uk/",
+            "a=1; Domain=co.uk; Path=/",
+            &ctx_nav(),
+            NOW
+        ));
+        // Domain=github.io likewise.
+        assert!(!jar.store_from_header(
+            "https://alice.github.io/",
+            "a=1; Domain=github.io; Path=/",
+            &ctx_nav(),
+            NOW
+        ));
+        // Registrable domain cookie spans subdomains, and
+        // a.example.co.uk is same-site with b.example.co.uk
+        // (not third-party under the block).
+        assert!(jar.store_from_header(
+            "https://a.example.co.uk/",
+            "sid=1; Domain=example.co.uk; Path=/; SameSite=Strict",
+            &ctx_sub("b.example.co.uk"),
+            NOW
+        ));
+        assert_eq!(
+            jar.cookie_header("https://b.example.co.uk/", &ctx_sub("b.example.co.uk"), NOW)
+                .as_deref(),
+            Some("sid=1")
+        );
+        // A different registrable domain under co.uk is
+        // third-party and blocked.
+        assert!(!jar.store_from_header(
+            "https://tracker.other.co.uk/",
+            "t=1; Path=/",
+            &ctx_sub("www.example.co.uk"),
+            NOW
+        ));
+    }
+
+    #[test]
+    fn chips_partitioned_cookies() {
+        let mut jar = CookieJar::new();
+        // Partitioned without Secure is refused.
+        assert!(!jar.store_from_header(
+            "https://embed.example.net/",
+            "p=1; Path=/; Partitioned",
+            &ctx_sub("news.example.com"),
+            NOW
+        ));
+        // Third-party partitioned cookie stores despite the
+        // third-party block, keyed to the top-level site.
+        assert!(jar.store_from_header(
+            "https://embed.example.net/",
+            "p=1; Path=/; Secure; Partitioned; SameSite=None; Max-Age=3600",
+            &ctx_sub("news.example.com"),
+            NOW
+        ));
+        // Unpartitioned third-party cookie still blocked.
+        assert!(!jar.store_from_header(
+            "https://embed.example.net/",
+            "u=1; Path=/; Secure; SameSite=None",
+            &ctx_sub("news.example.com"),
+            NOW
+        ));
+        // Sent back under the same top-level site only.
+        assert_eq!(
+            jar.cookie_header(
+                "https://embed.example.net/",
+                &ctx_sub("news.example.com"),
+                NOW
+            )
+            .as_deref(),
+            Some("p=1")
+        );
+        assert_eq!(
+            jar.cookie_header(
+                "https://embed.example.net/",
+                &ctx_sub("shop.example.org"),
+                NOW
+            ),
+            None
+        );
+        // Not visible to document.cookie on the embed origin
+        // itself (its partition is news.example.com), and a
+        // first-party partitioned cookie is separate identity.
+        assert_eq!(jar.document_cookie("https://embed.example.net/", NOW), "");
+        assert!(jar.store_from_script(
+            "https://embed.example.net/",
+            "p=first; Path=/; Secure; Partitioned",
+            NOW
+        ));
+        assert_eq!(
+            jar.document_cookie("https://embed.example.net/", NOW),
+            "p=first"
+        );
+        assert_eq!(jar.len(), 2, "partitions are distinct cookies");
+        // Persistence round-trips the partition key; a v1
+        // (9-field) line still loads as unpartitioned.
+        let text = jar.serialize(NOW);
+        let restored = CookieJar::deserialize(&text, NOW);
+        assert_eq!(
+            restored
+                .cookie_header(
+                    "https://embed.example.net/",
+                    &ctx_sub("news.example.com"),
+                    NOW
+                )
+                .as_deref(),
+            Some("p=1")
+        );
+        let v1 = "# crabby-cookies v1\nold\tv\texample.com\t1\t/\t0\t0\tlax\t9999999999\n";
+        let jar_v1 = CookieJar::deserialize(v1, NOW);
+        assert_eq!(
+            jar_v1
+                .cookie_header("https://example.com/", &ctx_nav(), NOW)
+                .as_deref(),
+            Some("old=v")
+        );
     }
 
     #[test]

@@ -121,7 +121,6 @@ pub(crate) fn run_bounded(
     extra_arg: Option<&Path>,
     timeout_secs: u64,
 ) -> Result<(String, Option<i32>), String> {
-    use std::io::Read as _;
     let mut cmd = std::process::Command::new(prog);
     cmd.args(args)
         .env_clear()
@@ -136,14 +135,35 @@ pub(crate) fn run_bounded(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("could not run {}: {e}", prog.display()))?;
-    let mut out_pipe = child.stdout.take();
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(pipe) = out_pipe.as_mut() {
-            let _ = pipe.take(1024 * 1024).read_to_end(&mut buf);
-        }
-        buf
-    });
+    // Drain BOTH pipes on threads, retaining a cap but discarding
+    // past it: a tool spewing stderr (or >1MiB stdout) must never
+    // block on a full pipe and false-timeout.
+    fn drain<R: std::io::Read + Send + 'static>(
+        pipe: Option<R>,
+        cap: usize,
+    ) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut kept = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let room = cap.saturating_sub(kept.len());
+                            if room > 0 {
+                                kept.extend_from_slice(&chunk[..n.min(room)]);
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+            kept
+        })
+    }
+    let reader = drain(child.stdout.take(), 1024 * 1024);
+    let err_reader = drain(child.stderr.take(), 64 * 1024);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs.max(1));
     let status = loop {
         match child.try_wait() {
@@ -153,6 +173,7 @@ pub(crate) fn run_bounded(
                     let _ = child.kill();
                     let _ = child.wait();
                     let _ = reader.join();
+                    let _ = err_reader.join();
                     return Err(format!(
                         "{} timed out after {timeout_secs}s",
                         prog.display()
@@ -164,6 +185,7 @@ pub(crate) fn run_bounded(
         }
     };
     let stdout = reader.join().unwrap_or_default();
+    let _stderr = err_reader.join().unwrap_or_default();
     Ok((String::from_utf8_lossy(&stdout).into_owned(), status.code()))
 }
 
@@ -3885,6 +3907,401 @@ pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
     }
 }
 
+
+// ---------- chunk3 hardening helpers (argv/render/audit/subprocess) ----------
+
+/// Collect argv as UTF-8 strings. `std::env::args()` panics on a
+/// non-UTF8 argument; a usage error is the honest refusal.
+pub fn utf8_args<I: Iterator<Item = std::ffi::OsString>>(args: I) -> Result<Vec<String>, String> {
+    args.map(|a| {
+        a.into_string()
+            .map_err(|_| "argument is not valid UTF-8".to_string())
+    })
+    .collect()
+}
+
+/// Refuse a render destination written through a symlink: the file
+/// itself and every existing parent component must be plain
+/// (macOS canonical /tmp, /var, /etc links exempt).
+pub fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!(
+                "refusing symlinked/non-regular render destination {}",
+                path.display()
+            ));
+        }
+    }
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    let canonical = std::fs::canonicalize(dir).unwrap_or_default();
+                    let exempt = matches!(dir.to_str(), Some("/tmp" | "/var" | "/etc"))
+                        && canonical
+                            .to_str()
+                            .map(|c| c.starts_with("/private/"))
+                            .unwrap_or(false);
+                    if !exempt {
+                        return Err(format!(
+                            "refusing symlinked render parent {}",
+                            dir.display()
+                        ));
+                    }
+                } else if !meta.is_dir() {
+                    return Err(format!(
+                        "render parent is not a directory: {}",
+                        dir.display()
+                    ));
+                }
+            }
+            Err(_) => break,
+        }
+        cur = dir.parent();
+    }
+    Ok(())
+}
+
+/// Write a render PNG through the destination guard; errors, never panics.
+pub fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
+    let dest = std::path::Path::new(path);
+    check_render_destination(dest)?;
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create render parent: {e}"))?;
+            check_render_destination(dest)?;
+        }
+    }
+    std::fs::write(dest, png).map_err(|e| format!("write screenshot png: {e}"))
+}
+
+/// In-memory audit retention cap (oldest dropped, counted).
+pub const AUDIT_CAP: usize = 512;
+/// Per-field audit string cap (chars).
+pub const AUDIT_FIELD_CAP: usize = 512;
+
+/// Strip control/bidi-override chars and cap length for untrusted
+/// strings (device names, audit fields, partition names, ...).
+#[allow(dead_code)]
+pub(crate) fn sanitize_untrusted(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}'
+                        | '\u{feff}'
+                )
+        })
+        .take(max_chars)
+        .collect()
+}
+
+#[allow(dead_code)]
+pub(crate) fn cap_audit_field(text: &str) -> String {
+    sanitize_untrusted(text, AUDIT_FIELD_CAP)
+}
+
+/// Current Unix time in seconds (0 before epoch / on clock failure).
+pub fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Age of a snapshot in seconds; `None` when unstamped (0) or future.
+pub fn snapshot_age_secs(captured_at: i64, now: i64) -> Option<i64> {
+    if captured_at <= 0 || now < captured_at {
+        None
+    } else {
+        Some(now - captured_at)
+    }
+}
+
+pub fn snapshot_is_stale(captured_at: i64, now: i64, max_age_secs: i64) -> bool {
+    match snapshot_age_secs(captured_at, now) {
+        Some(age) => age > max_age_secs.max(0),
+        None => true,
+    }
+}
+
+/// Human freshness label, e.g. `captured 5s ago` / `stale (2m old)` /
+/// `capture time unknown`.
+pub fn freshness_label(captured_at: i64, now: i64, max_age_secs: i64) -> String {
+    match snapshot_age_secs(captured_at, now) {
+        None => "capture time unknown".to_string(),
+        Some(age) => {
+            let human = if age < 60 {
+                format!("{age}s")
+            } else if age < 3600 {
+                format!("{}m", age / 60)
+            } else {
+                format!("{}h", age / 3600)
+            };
+            if age > max_age_secs.max(0) {
+                format!("stale ({human} old)")
+            } else {
+                format!("captured {human} ago")
+            }
+        }
+    }
+}
+
+/// Bounded read of a regular file (sysfs/proc/config): opens
+/// nonblocking on unix so a FIFO swap cannot hang us, refuses
+/// non-regular files, retains at most `cap` bytes.
+pub fn read_bounded_bytes(path: &std::path::Path, cap: usize) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(0o4000); // O_NONBLOCK
+    }
+    let mut f = opts.open(path).ok()?;
+    if !f.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    f.by_ref().take(cap as u64).read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+pub fn read_bounded_text(path: &std::path::Path, cap: usize) -> Option<String> {
+    read_bounded_bytes(path, cap).map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+/// Output of a bounded subprocess run.
+#[allow(dead_code)]
+#[derive(Debug)]
+pub(crate) struct BoundedOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub status: std::process::ExitStatus,
+    pub timed_out: bool,
+    pub truncated: bool,
+}
+
+#[allow(dead_code)]
+impl BoundedOutput {
+    pub fn success(&self) -> bool {
+        !self.timed_out && self.status.success()
+    }
+    pub fn stdout_text(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+    pub fn stderr_text(&self) -> String {
+        String::from_utf8_lossy(&self.stderr).into_owned()
+    }
+}
+
+#[allow(dead_code)]
+fn drain_capped<R: std::io::Read + Send + 'static>(
+    mut pipe: R,
+    cap: usize,
+) -> std::thread::JoinHandle<(Vec<u8>, bool)> {
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let mut truncated = false;
+        let mut chunk = [0u8; 8192];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let room = cap.saturating_sub(kept.len());
+                    if room > 0 {
+                        kept.extend_from_slice(&chunk[..n.min(room)]);
+                    }
+                    if n > room {
+                        truncated = true;
+                    }
+                    // Keep draining past the cap: a spewing child
+                    // must never block on a full pipe (deadlock /
+                    // false timeout).
+                }
+                Err(_) => break,
+            }
+        }
+        (kept, truncated)
+    })
+}
+
+/// Run a tool with pinned PATH, cleared environment (small allowlist
+/// passthrough for session buses / display / Windows system vars),
+/// stdin closed, stdout+stderr drained on threads with byte caps,
+/// and a deadline kill. Never a shell.
+#[allow(dead_code)]
+pub(crate) fn run_bounded_cmd<S: AsRef<std::ffi::OsStr>>(
+    prog: &str,
+    args: &[S],
+    timeout: std::time::Duration,
+    cap: usize,
+) -> std::io::Result<BoundedOutput> {
+    let mut cmd = std::process::Command::new(prog);
+    cmd.args(args)
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    cmd.env("PATH", r"C:\Windows\System32;C:\Windows");
+    #[cfg(not(windows))]
+    cmd.env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin");
+    cmd.env("LANG", "C");
+    for key in [
+        "DBUS_SESSION_BUS_ADDRESS",
+        "XDG_RUNTIME_DIR",
+        "HOME",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "XAUTHORITY",
+        "SystemRoot",
+        "SystemDrive",
+        "TEMP",
+        "TMP",
+    ] {
+        if let Some(v) = std::env::var_os(key) {
+            cmd.env(key, v);
+        }
+    }
+    let mut child = cmd.spawn()?;
+    let out_thread = child.stdout.take().map(|p| drain_capped(p, cap));
+    let err_thread = child.stderr.take().map(|p| drain_capped(p, cap));
+    let deadline = std::time::Instant::now() + timeout;
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    break child.wait()?;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        }
+    };
+    let (stdout, t1) = out_thread
+        .and_then(|t| t.join().ok())
+        .unwrap_or_default();
+    let (stderr, t2) = err_thread
+        .and_then(|t| t.join().ok())
+        .unwrap_or_default();
+    Ok(BoundedOutput {
+        stdout,
+        stderr,
+        status,
+        timed_out,
+        truncated: t1 || t2,
+    })
+}
+
+#[cfg(test)]
+mod chunk3_guard_tests {
+    use super::*;
+    #[test]
+    fn non_utf8_arg_refused_not_panicked() {
+        assert!(utf8_args([std::ffi::OsString::from("--help")].into_iter()).is_ok());
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt as _;
+            let bad = std::ffi::OsString::from_vec(vec![0xff, 0xfe]);
+            assert!(utf8_args([bad].into_iter()).is_err());
+        }
+    }
+    #[test]
+    fn symlinked_render_destination_and_parent_refused_victim_intact() {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-chunk3-render-{}-{}",
+            std::process::id(),
+            module_path!().replace("::", "-")
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("real")).unwrap();
+        std::fs::write(base.join("real/victim.png"), b"keep").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(base.join("real/victim.png"), base.join("link.png"))
+                .unwrap();
+            std::os::unix::fs::symlink(base.join("real"), base.join("linkdir")).unwrap();
+            assert!(write_render_png(base.join("link.png").to_str().unwrap(), b"evil").is_err());
+            assert!(
+                write_render_png(base.join("linkdir/new.png").to_str().unwrap(), b"evil")
+                    .is_err()
+            );
+            assert_eq!(
+                std::fs::read(base.join("real/victim.png")).unwrap(),
+                b"keep"
+            );
+        }
+        assert!(write_render_png(base.join("real/new.png").to_str().unwrap(), b"png").is_ok());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn freshness_labels() {
+        assert_eq!(freshness_label(0, 100, 30), "capture time unknown");
+        assert_eq!(freshness_label(95, 100, 30), "captured 5s ago");
+        assert!(freshness_label(0 + 10, 1000, 30).starts_with("stale"));
+        assert!(snapshot_is_stale(0, 100, 30));
+        assert!(!snapshot_is_stale(95, 100, 30));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn bounded_cmd_drains_stderr_spew_and_caps() {
+        // ~200KB to stderr: must not deadlock/false-timeout.
+        let out = run_bounded_cmd(
+            "sh",
+            &[
+                "-c",
+                "i=0; while [ $i -lt 3000 ]; do echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx >&2; i=$((i+1)); done; echo done",
+            ],
+            std::time::Duration::from_secs(20),
+            4096,
+        )
+        .unwrap();
+        assert!(!out.timed_out, "stderr spew false-timed-out");
+        assert!(out.success());
+        assert!(out.stderr.len() <= 4096 && out.truncated);
+        assert!(out.stdout_text().contains("done"));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn bounded_cmd_deadline_kills() {
+        let out = run_bounded_cmd(
+            "sleep",
+            &["30"],
+            std::time::Duration::from_millis(200),
+            1024,
+        )
+        .unwrap();
+        assert!(out.timed_out && !out.success());
+    }
+}
+
+
+#[cfg(test)]
+mod chunk3_args_tests {
+    #[test]
+    fn duplicate_and_boolean_value_flags_refused() {
+        for bad in [vec!["--once","--once"], vec!["--json=x"], vec!["--render","a.png","--render=b.png"], vec!["--render","--once"], vec!["--render="]] {
+            let v: Vec<String> = bad.iter().map(|s| s.to_string()).collect();
+            assert!(super::parse_args(v.into_iter()).is_err(), "{bad:?}");
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Args {
     pub theme: Option<ThemeChoice>,
@@ -3915,76 +4332,89 @@ Env: CRABBY_SEC_THEME, CRABBY_SEC_RENDER, CRABBY_LOCALE
 ";
 
 pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
-    let mut out = Args::default();
+
+    fn no_value(inline: &Option<String>, name: &str) -> Result<(), String> {
+        match inline {
+            Some(v) => Err(format!("{name} takes no value, got {v:?}")),
+            None => Ok(()),
+        }
+    }
+    fn take_value<I: Iterator<Item = String>>(
+        inline: Option<String>,
+        it: &mut std::iter::Peekable<I>,
+        name: &str,
+    ) -> Result<String, String> {
+        let v = match inline {
+            Some(v) => v,
+            None => match it.peek() {
+                Some(n) if !n.starts_with("--") => it.next().unwrap(),
+                _ => return Err(format!("{name} needs a value")),
+            },
+        };
+        if v.is_empty() {
+            return Err(format!("{name} needs a non-empty value"));
+        }
+        Ok(v)
+    }
+    let mut a = Args::default();
     let mut seen: Vec<&'static str> = Vec::new();
-    let mut it = args.into_iter();
-    while let Some(a) = it.next() {
-        if a.len() > 4096 {
+    let mut it = args.into_iter().peekable();
+    while let Some(arg) = it.next() {
+        if arg.len() > 8192 {
             return Err("argument is oversized".into());
         }
-        // Normalize --flag=value and --flag value uniformly.
-        let (flag, inline) = match a.split_once('=') {
-            Some((f, v)) if f.starts_with("--") => (f.to_string(), Some(v.to_string())),
-            _ => (a.clone(), None),
+        let (key, inline) = match arg.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k.to_string(), Some(v.to_string())),
+            _ => (arg.clone(), None),
         };
-        let value = |it: &mut I::IntoIter, what: &str| -> Result<String, String> {
-            match &inline {
-                Some(v) if !v.is_empty() => Ok(v.clone()),
-                _ => it.next().ok_or_else(|| format!("{what} needs a value")),
+        // Duplicate flags (any spelling) are refused.
+        let canon: &'static str = match key.as_str() {
+            "--help" | "-h" => "--help",
+            "--once" => "--once",
+            "--json" => "--json",
+            "--theme" => "--theme",
+            "--render" => "--render",
+            "--page" => "--page",
+            "--locale" => "--locale",
+            "--hash" => "--hash",
+            "--scan" => "--scan",
+            _ => "",
+        };
+        if !canon.is_empty() {
+            if seen.contains(&canon) {
+                return Err(format!("{canon} given more than once"));
             }
-        };
-        let mut once = |name: &'static str| -> Result<(), String> {
-            if seen.contains(&name) {
-                return Err(format!("duplicate argument {name}"));
-            }
-            seen.push(name);
-            Ok(())
-        };
-        match flag.as_str() {
-            "--help" | "-h" => out.help = true,
-            "--once" => out.once = true,
-            "--json" => out.json = true,
+            seen.push(canon);
+        }
+        match key.as_str() {
+            "--help" | "-h" => { no_value(&inline, "--help")?; a.help = true; }
+            "--once" => { no_value(&inline, "--once")?; a.once = true; }
+            "--json" => { no_value(&inline, "--json")?; a.json = true; }
             "--theme" => {
-                once("--theme")?;
-                let v = value(&mut it, "--theme")?;
-                out.theme = Some(parse_theme(&v).ok_or("unknown theme (light|dark|glass)")?);
+                let v = take_value(inline, &mut it, "--theme")?;
+                a.theme = Some(parse_theme(&v).ok_or("unknown theme (light|dark|glass)")?);
             }
-            "--render" => {
-                once("--render")?;
-                out.render = Some(value(&mut it, "--render")?);
-            }
+            "--render" => a.render = Some(take_value(inline, &mut it, "--render")?),
             "--page" => {
-                once("--page")?;
-                let v = value(&mut it, "--page")?;
+                let v = take_value(inline, &mut it, "--page")?;
                 match v.as_str() {
-                    "overview" | "scan" | "privacy" | "agent" | "vault" => out.page = Some(v),
+                    "overview" | "scan" | "privacy" | "agent" | "vault" => a.page = Some(v),
                     _ => return Err("unknown page (overview|scan|privacy|agent|vault)".into()),
                 }
             }
             "--locale" => {
-                once("--locale")?;
-                let v = value(&mut it, "--locale")?;
-                if v.len() > 32
-                    || !v.bytes().all(|b| {
-                        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@')
-                    })
-                {
+                let v = take_value(inline, &mut it, "--locale")?;
+                if v.len() > 32 || !v.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@')) {
                     return Err("invalid locale tag".into());
                 }
-                out.locale = Some(v);
+                a.locale = Some(v);
             }
-            "--hash" => {
-                once("--hash")?;
-                out.hash = Some(value(&mut it, "--hash")?);
-            }
-            "--scan" => {
-                once("--scan")?;
-                out.scan = Some(value(&mut it, "--scan")?);
-            }
-            _ => return Err("unknown argument (try --help)".into()),
+            "--hash" => a.hash = Some(take_value(inline, &mut it, "--hash")?),
+            "--scan" => a.scan = Some(take_value(inline, &mut it, "--scan")?),
+            other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
     }
-    Ok(out)
+    Ok(a)
 }
 
 // ------------------------------------------------------------------ PNG (screenshots)
@@ -4995,5 +5425,25 @@ mod hostile_tests {
         let text = "export A=1\nA=2 # note\n# B=3\nB='x y'\n";
         assert_eq!(parse_kv(text, "A").as_deref(), Some("2"));
         assert_eq!(parse_kv(text, "B").as_deref(), Some("x y"));
+    }
+}
+
+#[cfg(test)]
+mod chunk3_run_bounded_tests {
+    #[cfg(unix)]
+    #[test]
+    fn stderr_spew_does_not_false_timeout() {
+        let (out, code) = super::run_bounded(
+            std::path::Path::new("/bin/sh"),
+            &[
+                "-c",
+                "i=0; while [ $i -lt 3000 ]; do echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx >&2; i=$((i+1)); done; echo done",
+            ],
+            None,
+            20,
+        )
+        .unwrap();
+        assert_eq!(code, Some(0));
+        assert!(out.contains("done"), "{out}");
     }
 }

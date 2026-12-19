@@ -16,15 +16,26 @@
 //!   Settings category / sibling program / honest refusal, and
 //!   persists favourites+recent via the applet `UserState` format.
 //!
-//! Pure Rust, no new dependencies, no telemetry, no process
-//! execution here (the shell integrator acts on plans).
+//! Pure Rust, no new dependencies, no telemetry. The
+//! effectful corner is import-apply follow-through:
+//! `resync_imported_applets` drives the existing applet
+//! backend sync (and its allowlisted host executors, through a
+//! caller-supplied runner) so imported `ext.*` values reach
+//! backend/consumer state exactly like a confirmed row write
+//! or a reset/clear resync does, and `run_import_system_batch`
+//! runs the batch engine over the core/host surfaces an
+//! import touched, so core values reach the system instead
+//! of only the document.
 
 use std::path::PathBuf;
 
 use foundation::{Config, ConfigValue};
 
 use crate::settings::{self, Category};
+use crate::settings_applet_backends::{self, BackendRoots};
+use crate::settings_backends::CommandRunner;
 use crate::settings_control_applets::{self as applets, LaunchKind};
+use crate::settings_personalization::OsKind;
 
 // ------------------------------------------------------------------ i18n
 
@@ -290,46 +301,104 @@ pub fn fold(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         let c = c.to_lowercase().next().unwrap_or(c);
-        out.push(match c {
-            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
-            'è' | 'é' | 'ê' | 'ë' => 'e',
-            'ì' | 'í' | 'î' | 'ï' => 'i',
-            'ò' | 'ó' | 'ô' | 'õ' | 'ö' => 'o',
-            'ù' | 'ú' | 'û' | 'ü' => 'u',
-            'ý' | 'ÿ' => 'y',
-            'ñ' => 'n',
-            'ç' => 'c',
-            'ß' => 's',
-            other => other,
-        });
+        match c {
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => out.push('a'),
+            'è' | 'é' | 'ê' | 'ë' => out.push('e'),
+            'ì' | 'í' | 'î' | 'ï' => out.push('i'),
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' => out.push('o'),
+            'ù' | 'ú' | 'û' | 'ü' => out.push('u'),
+            'ý' | 'ÿ' => out.push('y'),
+            'ñ' => out.push('n'),
+            'ç' => out.push('c'),
+            'ł' => out.push('l'),
+            'ą' => out.push('a'),
+            'ć' => out.push('c'),
+            'ę' => out.push('e'),
+            'ń' => out.push('n'),
+            'ś' => out.push('s'),
+            'ź' | 'ż' => out.push('z'),
+            'đ' | 'ð' => out.push('d'),
+            // Ligatures / sharp-s expand to their two-letter
+            // spelling so "strasse" finds "Straße" and "oeuvre"
+            // finds "œuvre"; a single-letter fold would lose the
+            // second letter a searcher actually types.
+            'ß' => out.push_str("ss"),
+            'æ' => out.push_str("ae"),
+            'œ' => out.push_str("oe"),
+            'þ' => out.push_str("th"),
+            other => out.push(other),
+        }
     }
     out
 }
 
+/// Picker label for one display language: languages without a
+/// Settings catalogue (chrome falls back to English, row bodies
+/// stay English) are labelled partial so the picker never
+/// implies a full translation exists. `label` is the picker's
+/// own spelling; the catalogue check keys off the language id.
+pub fn language_picker_label(id: &str, label: &str) -> String {
+    if Lang::has_catalogue(id) {
+        label.to_string()
+    } else {
+        format!("{label} (partial)")
+    }
+}
+
+/// Same labelling keyed by picker display name, for renderers
+/// whose choice options carry names rather than ids. Unknown
+/// names pass through unchanged (never guessed partial).
+pub fn language_picker_label_for_name(name: &str) -> String {
+    match settings::LANGUAGES.iter().find(|(_, label)| *label == name) {
+        Some((id, label)) => language_picker_label(id, label),
+        None => name.to_string(),
+    }
+}
+
 // ------------------------------------------------------- sensitive keys
 
-const SENSITIVE_MARKERS: &[&str] = &[
+/// Whole-token markers: a key is split into segments on
+/// `.`/`_`/`-` and a segment must match exactly, so `pin`,
+/// `wifi_key`, `encryption_key`, `user_pin`, `remote.auth` and
+/// `auth` are sensitive while `keyboard`, `author` and
+/// `shipping` (which merely contain those letters) are not.
+const SENSITIVE_SEGMENTS: &[&str] = &[
     "password",
     "passwd",
     "passphrase",
     "secret",
+    "secrets",
     "token",
     "credential",
-    "private_key",
-    "api_key",
-    "apikey",
-    "pin_code",
-    ".pin",
-    "auth_key",
+    "credentials",
+    "pin",
+    "key",
+    "auth",
     "bearer",
     "cookie",
-    "session_key",
     "totp",
-    "otp_code",
+    "otp",
     "psk",
+    "apikey",
+    "autologin",
+    // Security-posture segments, not just secrets: an import
+    // must not flip auto-login, agent permissions, sign-in
+    // options or the privacy sensors, wherever spelled.
+    "agent",
+    "signin",
+    "location",
+    "microphone",
+    "camera",
+    "hotspot",
+];
+
+/// Multi-segment markers that only mean something together
+/// (`agent_access`, `auto_login`, `remote_desktop`,
+/// `nearby_discoverable`, `activity_history`, `private_key`
+/// is already covered by the `key` segment).
+const SENSITIVE_PHRASES: &[&str] = &[
     "agent_access",
     "auto_login",
-    "autologin",
     "remote_desktop",
     "nearby_discoverable",
     "activity_history",
@@ -337,28 +406,55 @@ const SENSITIVE_MARKERS: &[&str] = &[
 
 pub fn is_sensitive_key(key: &str) -> bool {
     let k = key.to_ascii_lowercase();
-    if SENSITIVE_MARKERS.iter().any(|m| k.contains(m)) {
+    if SENSITIVE_PHRASES.iter().any(|m| k.contains(m)) {
         return true;
     }
-    // Security-posture keys, not just secrets: an import must not
-    // flip auto-login, agent permissions, sign-in options or the
-    // privacy sensors the settings agent API already treats as
-    // sensitive, and export/history must not disclose them either.
-    let segments: Vec<&str> = k.split('.').collect();
-    if segments.iter().any(|s| matches!(*s, "agent" | "signin")) {
+    let segments: Vec<&str> = k
+        .split(['.', '_', '-'])
+        .filter(|seg| !seg.is_empty())
+        .collect();
+    if segments.iter().any(|seg| SENSITIVE_SEGMENTS.contains(seg)) {
         return true;
     }
-    // Sensor toggles under any prefix (core or ext.*): an import
-    // must not turn location/mic/camera on, wherever spelled.
-    k.split('.').any(|seg| {
-        matches!(
-            seg,
-            "location" | "microphone" | "camera" | "hotspot" | "agent_access"
-        )
-    }) || matches!(
-        k.as_str(),
-        "accounts.auto_login" | "privacy.location" | "privacy.microphone" | "privacy.camera"
-    )
+    // Family child data: names, limits, bedtimes and app lists
+    // under a `family` segment that names a child (or the ext
+    // family module at all) never export or import — an import
+    // must not invent or relax a child's restrictions, and an
+    // export must not disclose them.
+    if segments.contains(&"family")
+        && segments
+            .iter()
+            .any(|seg| matches!(*seg, "child" | "children" | "kid" | "kids"))
+    {
+        return true;
+    }
+    if k.starts_with("ext.family.") {
+        return true;
+    }
+    // Proxy credentials by key shape (`proxy_user`,
+    // `network.proxy.password` is already caught above).
+    if segments.contains(&"proxy")
+        && segments
+            .iter()
+            .any(|seg| matches!(*seg, "user" | "username" | "login"))
+    {
+        return true;
+    }
+    false
+}
+
+/// A value that embeds credentials in a URL
+/// (`scheme://user:pass@host`, `scheme://token@host`) is
+/// sensitive whatever key holds it — the classic case is a
+/// proxy URL. Checked on export (redact) and import (refuse).
+pub fn value_has_url_credentials(value: &str) -> bool {
+    let Some((_, rest)) = value.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // userinfo is everything before the last '@' in the
+    // authority; a bare host never contains one.
+    authority.contains('@')
 }
 
 pub const REDACTED: &str = "<redacted>";
@@ -376,7 +472,9 @@ pub const MAX_VALUE_CHARS: usize = 4096;
 pub fn export_text(cfg: &Config) -> String {
     let mut clean = Config::new();
     for (key, value) in cfg.flatten() {
-        if is_sensitive_key(&key) {
+        if is_sensitive_key(&key)
+            || matches!(&value, ConfigValue::String(v) if value_has_url_credentials(v))
+        {
             clean.set(&key, ConfigValue::String(REDACTED.into()));
         } else {
             clean.set(&key, value);
@@ -542,6 +640,22 @@ fn validate_known_core_key(key: &str, value: &ConfigValue) -> Result<(), String>
     }
 }
 
+/// Unicode bidi controls and zero-width format characters:
+/// invisible in the panel, able to reorder or hide text.
+pub fn is_bidi_or_zero_width(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+            | '\u{00ad}'
+            | '\u{061c}'
+            | '\u{180e}'
+    )
+}
+
 fn validate_import(text: &str) -> Result<Config, String> {
     if text.len() > MAX_IMPORT_BYTES {
         return Err(format!(
@@ -563,7 +677,23 @@ fn validate_import(text: &str) -> Result<Config, String> {
                 if s.chars().count() > MAX_VALUE_CHARS {
                     return Err(format!("value for {key} exceeds {MAX_VALUE_CHARS} chars"));
                 }
-                if s.chars().any(|c| c.is_control() && c != '\t') {
+                // Bidi/zero-width format characters are refused
+                // in every value: they make a stored label or
+                // path render as something other than what it
+                // is (Trojan-Source style spoofing in the panel).
+                if s.chars().any(is_bidi_or_zero_width) {
+                    return Err(format!(
+                        "value for {key} contains bidi or zero-width characters"
+                    ));
+                }
+                // Extension overrides are single-line scalars
+                // the registry replays into rows and backend
+                // state files; tab/control characters there can
+                // forge extra state lines, so ext values refuse
+                // them outright (core values keep the tab
+                // allowance their owners already rely on).
+                let ext = key.starts_with("ext.");
+                if s.chars().any(|c| c.is_control() && (ext || c != '\t')) {
                     return Err(format!("value for {key} contains control characters"));
                 }
                 Ok(())
@@ -607,7 +737,9 @@ pub fn import_preview(current: &Config, text: &str) -> Result<ImportPreview, Str
     let mut refused = Vec::new();
     let mut unchanged = 0;
     for (key, value) in incoming.flatten() {
-        if is_sensitive_key(&key) {
+        if is_sensitive_key(&key)
+            || matches!(&value, ConfigValue::String(v) if value_has_url_credentials(v))
+        {
             refused.push(key);
         } else if current.get(&key) == Some(&value) {
             unchanged += 1;
@@ -632,23 +764,354 @@ pub fn import_apply(current: &Config, text: &str) -> Result<(Config, ImportPrevi
     let incoming = validate_import(text)?;
     let mut out = current.clone();
     for (key, value) in incoming.flatten() {
-        if !is_sensitive_key(&key) {
+        if !is_sensitive_key(&key)
+            && !matches!(&value, ConfigValue::String(v) if value_has_url_credentials(v))
+        {
             out.set(&key, value);
         }
     }
     Ok((out, preview))
 }
 
+// -------------------------------------------------- import applet resync
+
+/// One applet-backend module an import touched, with everything
+/// needed to resync it after the merged document is written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportAppletResync {
+    pub module: String,
+    /// Native keys the import changed to a string value — the
+    /// keys the backend sync must carry.
+    pub changed_keys: Vec<String>,
+    /// Native keys the import changed that no backend sync can
+    /// carry: non-string values (overrides are strings) and
+    /// action keys (`host.*`, `uninstall.target`). They stay
+    /// stored-only and are reported as such, never claimed as
+    /// backend-applied.
+    pub stored_only_keys: Vec<String>,
+    /// The module's full string override set in the merged
+    /// document (native key -> value), mirroring a confirmed
+    /// row write: resyncing only the changed keys would drop
+    /// pre-existing overrides from a missing/stale backend
+    /// state file. Sensitive keys and URL-credential values
+    /// are excluded — an import-triggered resync must not push
+    /// them into backend/consumer files.
+    pub overrides: Vec<(String, String)>,
+}
+
+/// Plan the applet resync for an applied import: group the
+/// preview's changed keys by applet-backend module. Core keys
+/// (the system batch owns them), extension modules without a
+/// backend, and sensitive keys (refused by the preview, so
+/// they should never appear — excluded defensively, e.g.
+/// `ext.family.*`) plan nothing. Pure: callers can show the
+/// plan in a dry-run preview before anything is written.
+pub fn import_applet_resync_plan(merged: &Config, changed: &[String]) -> Vec<ImportAppletResync> {
+    let mut by_module: std::collections::BTreeMap<String, (Vec<String>, Vec<String>)> =
+        std::collections::BTreeMap::new();
+    for key in changed {
+        let Some(rest) = key.strip_prefix("ext.") else {
+            continue;
+        };
+        let Some((module, native)) = rest.split_once('.') else {
+            continue;
+        };
+        if native.is_empty()
+            || !settings_applet_backends::has_backend(module)
+            || is_sensitive_key(key)
+        {
+            continue;
+        }
+        let entry = by_module.entry(module.to_string()).or_default();
+        let syncable = !native.starts_with("host.")
+            && native != "uninstall.target"
+            && matches!(merged.get(key), Some(ConfigValue::String(_)));
+        if syncable {
+            entry.0.push(native.to_string());
+        } else {
+            entry.1.push(native.to_string());
+        }
+    }
+    by_module
+        .into_iter()
+        .map(|(module, (mut changed_keys, mut stored_only_keys))| {
+            changed_keys.sort();
+            changed_keys.dedup();
+            stored_only_keys.sort();
+            stored_only_keys.dedup();
+            let prefix = format!("ext.{module}.");
+            let mut overrides: Vec<(String, String)> =
+                crate::settings_registry::flatten_config_strings(merged, &format!("ext.{module}"))
+                    .into_iter()
+                    .filter(|(k, v)| !is_sensitive_key(k) && !value_has_url_credentials(v))
+                    .filter_map(|(k, v)| {
+                        let native = k.strip_prefix(&prefix)?;
+                        if native.starts_with("host.") || native == "uninstall.target" {
+                            return None;
+                        }
+                        Some((native.to_string(), v))
+                    })
+                    .collect();
+            overrides.sort();
+            ImportAppletResync {
+                module,
+                changed_keys,
+                stored_only_keys,
+                overrides,
+            }
+        })
+        .collect()
+}
+
+/// Outcome of resyncing one affected applet module after an
+/// import. `ok` is false only when the backend sync refused
+/// (e.g. corrupt state, preserved byte-for-byte): the imported
+/// values are then stored in settings but NOT applied to the
+/// applet, and callers must not report the import as fully
+/// applied. Stored-only keys and host-executor legs are
+/// reported in `note` without flipping `ok`, mirroring
+/// confirmed writes and reset/clear resync.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportResyncOutcome {
+    pub module: String,
+    pub ok: bool,
+    pub note: String,
+}
+
+/// Resync every applet module an import changed, against
+/// explicit backend roots and host runner (tests inject both).
+/// Semantics mirror reset/clear (`resync_cleared_applets`) and
+/// confirmed row writes: full override set into
+/// `sync_module` (external consumers synced inside it,
+/// corrupt state refused fail-closed), then the round-2 host
+/// executor where one exists. Call after the merged document
+/// is written; a module whose changed keys are all stored-only
+/// is reported without touching its backend.
+pub fn resync_imported_applets_with(
+    roots: &BackendRoots,
+    merged: &Config,
+    changed: &[String],
+    runner: &dyn CommandRunner,
+    os: OsKind,
+) -> Vec<ImportResyncOutcome> {
+    import_applet_resync_plan(merged, changed)
+        .into_iter()
+        .map(|plan| {
+            let stored_only = if plan.stored_only_keys.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "; {} imported key(s) stay stored-only (non-string or action keys \
+                     are not backend preferences): {}",
+                    plan.stored_only_keys.len(),
+                    plan.stored_only_keys.join(", ")
+                )
+            };
+            if plan.changed_keys.is_empty() {
+                return ImportResyncOutcome {
+                    module: plan.module.clone(),
+                    ok: true,
+                    note: format!("{}: backend not resynced{stored_only}", plan.module),
+                };
+            }
+            match settings_applet_backends::sync_module(roots, &plan.module, &plan.overrides) {
+                Ok(report) => {
+                    let mut note = format!("{}: {}{stored_only}", plan.module, report.suffix());
+                    if let Some(out) = settings_applet_backends::applet_host_outcome(
+                        roots,
+                        &plan.module,
+                        runner,
+                        os,
+                    ) {
+                        note.push_str(&format!("; host: {}", out.message));
+                    }
+                    ImportResyncOutcome {
+                        module: plan.module,
+                        ok: true,
+                        note,
+                    }
+                }
+                Err(e) => ImportResyncOutcome {
+                    module: plan.module.clone(),
+                    ok: false,
+                    note: format!(
+                        "{}: backend resync failed: {e}; imported values are stored \
+                         in settings but not applied to the applet backend{stored_only}",
+                        plan.module
+                    ),
+                },
+            }
+        })
+        .collect()
+}
+
+/// [`resync_imported_applets_with`] against the real backend
+/// roots and system runner — the one call import-apply
+/// callers (CLI, agent) make after writing the merged
+/// document.
+pub fn resync_imported_applets(merged: &Config, changed: &[String]) -> Vec<ImportResyncOutcome> {
+    let roots = settings_applet_backends::default_roots();
+    let runner = crate::settings_backends::SystemRunner {
+        timeout: std::time::Duration::from_secs(20),
+    };
+    resync_imported_applets_with(&roots, merged, changed, &runner, OsKind::current())
+}
+
+// -------------------------------------------------- import core system batch
+//
+// The applet resync above only reaches `ext.*` modules with a
+// backend state file. Everything else an import can change
+// that has a system/host follow-through is the batch engine's
+// surface (`settings_apply_engine::run_config_change_batch`):
+// core keys with a backend plan (`row_id_for_config_key`:
+// power timeouts, night light, language/keyboard, system
+// sounds, metered, battery saver, bluetooth discoverable,
+// printer options, lid action, lock timing, location,
+// accessibility toggles), the core host-surface keys
+// (privacy microphone/camera/activity, storage sense/
+// cleanup, high contrast/text scale, time/date format,
+// first day), and `ext.<module>.*` overrides on host pages
+// (round-1 surfaces plus the nine non-applet pages — gaming,
+// sound, display, ...), which have no applet backend for the
+// resync to reach. The CLI import has always run this batch
+// after writing; the agent import did not, so those imported
+// values landed in the document and were reported as a plain
+// successful import while the system kept the old values.
+// These helpers are the one call both shapes of caller make:
+// plan (dry-run naming, executes nothing) and run (confirmed,
+// best-effort, merged document injected — never reloaded from
+// disk, where a corrupt/racing file would silently default).
+
+/// One step the core system batch would run for an import,
+/// named for dry-run previews and confirmation prompts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportSystemStep {
+    /// Batch step id: a core row id (`power.sleep`) or a host
+    /// surface id (`host.gaming`).
+    pub id: &'static str,
+    /// Whether running it needs confirmation (host surfaces
+    /// always do; core rows per their plan). A confirmed
+    /// import already carries that confirmation.
+    pub gated: bool,
+    /// Set when no safe plan could be formed for the imported
+    /// value: the step will report stored-only with this
+    /// reason instead of running, and previews must say so.
+    pub unplannable: Option<String>,
+}
+
+/// Name the core system batch steps for an import without
+/// executing anything: core backend-plan rows, unplannable
+/// core rows (named, with the reason), and one host-surface
+/// step per touched surface. Stored-only keys (theme, volume,
+/// radios with their own effect path, applet-backend ext
+/// keys the resync owns) plan nothing.
+pub fn import_system_batch_plan(
+    snap: &settings::Snapshot,
+    current: &Config,
+    merged: &Config,
+    changed: &[String],
+) -> Vec<ImportSystemStep> {
+    use crate::settings_apply_engine as engine;
+    let old = settings::Settings::from_config(current);
+    let new = settings::Settings::from_config(merged);
+    let (steps, unplannable) = engine::steps_for_config_change(snap, &old, &new, changed);
+    let mut plan: Vec<ImportSystemStep> = steps
+        .iter()
+        .map(|s| ImportSystemStep {
+            id: s.id(),
+            gated: s.plan.confirmation_required,
+            unplannable: None,
+        })
+        .collect();
+    plan.extend(
+        unplannable
+            .into_iter()
+            .map(|(id, reason)| ImportSystemStep {
+                id,
+                gated: false,
+                unplannable: Some(reason),
+            }),
+    );
+    let mut host_modules: Vec<&'static str> = Vec::new();
+    for key in changed {
+        if let Some(module) = engine::host_module_for_config_key(key) {
+            if !host_modules.contains(&module) {
+                host_modules.push(module);
+            }
+        }
+    }
+    plan.extend(host_modules.into_iter().map(|module| ImportSystemStep {
+        id: engine::host_step_id(module),
+        gated: true,
+        unplannable: None,
+    }));
+    plan
+}
+
+/// Run the core system batch for a confirmed import, against
+/// an injected runner/snapshot (tests). Best-effort like the
+/// CLI: the document is already written, so a failed step is
+/// reported stored-only/partial in the report — never rolled
+/// back into desync, never upgraded to applied. Corrupt host
+/// overrides refuse their surface fail-closed inside the
+/// executors and surface here as stored-only steps.
+pub fn run_import_system_batch_with(
+    runner: &dyn CommandRunner,
+    snap: &settings::Snapshot,
+    current: &Config,
+    merged: &Config,
+    changed: &[String],
+) -> Result<crate::settings_apply_engine::BatchReport, crate::settings_apply_engine::BatchError> {
+    use crate::settings_apply_engine::{BatchOptions, FailurePolicy};
+    crate::settings_apply_engine::run_config_change_batch_with_cfg(
+        runner,
+        snap,
+        &settings::Settings::from_config(current),
+        &settings::Settings::from_config(merged),
+        changed,
+        BatchOptions {
+            confirmed: true,
+            dry_run: false,
+            policy: FailurePolicy::BestEffort,
+        },
+        merged,
+    )
+}
+
+/// [`run_import_system_batch_with`] against the live snapshot
+/// and system runner — the call a confirmed import-apply
+/// makes after writing the merged document and resyncing
+/// applet backends, mirroring the CLI import order.
+pub fn run_import_system_batch(
+    current: &Config,
+    merged: &Config,
+    changed: &[String],
+) -> Result<crate::settings_apply_engine::BatchReport, String> {
+    let snap = settings::snapshot();
+    let runner = crate::settings_backends::SystemRunner::default();
+    run_import_system_batch_with(&runner, &snap, current, merged, changed)
+        .map_err(|e| e.to_string())
+}
+
+/// Every extension override key (`ext.*`) currently stored.
+/// Reset-all captures this before clearing so applet backends
+/// can resync exactly the keys that were removed (see
+/// `settings_registry::resync_cleared_applets`); without the
+/// capture the backend state files keep serving cleared
+/// values.
+pub fn ext_override_keys(cfg: &Config) -> Vec<String> {
+    cfg.flatten()
+        .into_iter()
+        .map(|(k, _)| k)
+        .filter(|k| k.starts_with("ext."))
+        .collect()
+}
+
 /// Remove every extension override (`ext.*`) — the half of
 /// reset-all the core category reset never reached. Returns the
 /// number of overrides removed.
 pub fn reset_ext_overrides(cfg: &mut Config) -> usize {
-    let keys: Vec<String> = cfg
-        .flatten()
-        .into_iter()
-        .map(|(k, _)| k)
-        .filter(|k| k.starts_with("ext."))
-        .collect();
+    let keys = ext_override_keys(cfg);
     let n = keys.len();
     for k in keys {
         cfg.remove(&k);
@@ -674,7 +1137,12 @@ pub fn history_path() -> PathBuf {
 }
 
 fn sanitize_field(s: &str) -> String {
+    // Control characters become spaces (one entry stays one
+    // line); bidi/zero-width format characters are stripped
+    // entirely so a planted log cannot make an id or value
+    // render as something other than what it is.
     s.chars()
+        .filter(|c| !is_bidi_or_zero_width(*c))
         .map(|c| if c.is_control() { ' ' } else { c })
         .take(256)
         .collect()
@@ -683,7 +1151,7 @@ fn sanitize_field(s: &str) -> String {
 /// One history line: `<unix>\t<id>\t<value>` with sensitive values
 /// redacted at write time, never merely hidden on read.
 pub fn history_line(unix_secs: i64, id: &str, value: &str) -> String {
-    let v = if is_sensitive_key(id) {
+    let v = if is_sensitive_key(id) || value_has_url_credentials(value) {
         REDACTED.to_string()
     } else {
         sanitize_field(value)
@@ -694,9 +1162,13 @@ pub fn history_line(unix_secs: i64, id: &str, value: &str) -> String {
 pub fn parse_history(text: &str) -> Vec<HistoryEntry> {
     // Bounded even for direct callers: a planted multi-MB log
     // yields at most the newest-cap worth of entries, and each
-    // field is sanitized/capped like the write path.
-    text.lines()
-        .take(MAX_HISTORY_ENTRIES * 4)
+    // field is sanitized/capped like the write path. The tail
+    // is taken, not the head: history is append-only, so the
+    // newest entries are at the end and a head-take would
+    // freeze the panel on the oldest 800 lines forever.
+    let lines: Vec<&str> = text.lines().collect();
+    let tail = &lines[lines.len().saturating_sub(MAX_HISTORY_ENTRIES * 4)..];
+    tail.iter()
         .filter_map(|line| {
             let mut parts = line.splitn(3, '\t');
             let unix_secs: i64 = parts.next()?.trim().parse().ok()?;
@@ -829,23 +1301,68 @@ pub fn recent_history(limit: usize) -> Vec<HistoryEntry> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AppletActivation {
-    /// Switch the Settings panel to this category.
-    OpenCategory(Category),
+    /// Switch the Settings panel to this category, scrolled to
+    /// the applet's anchor row. `page`/`anchor` are the launch
+    /// plan's own target, carried through so the integrator can
+    /// resolve the anchor instead of dropping it.
+    OpenCategory {
+        category: Category,
+        page: &'static str,
+        anchor: &'static str,
+        requires_confirmation: bool,
+    },
     /// Registry-authored sibling binary + fixed argv; the shell
     /// launches it (never caller-supplied).
-    LaunchSibling { program: String, args: Vec<String> },
+    LaunchSibling {
+        program: String,
+        args: Vec<String>,
+        requires_confirmation: bool,
+    },
     /// Filtered Control Panel collection view.
-    Collection { filter: &'static str },
+    Collection {
+        filter: &'static str,
+        requires_confirmation: bool,
+    },
     /// Honest refusal with the registry's reason.
     Unavailable(String),
 }
 
-/// Settings page slug (applet mapping) -> panel category.
+impl AppletActivation {
+    /// Admin applets and Credential Manager must be confirmed
+    /// by the integrator before anything opens or launches;
+    /// the flag travels with the activation so it cannot be
+    /// dropped between plan and execution.
+    pub fn requires_confirmation(&self) -> bool {
+        match self {
+            AppletActivation::OpenCategory {
+                requires_confirmation,
+                ..
+            }
+            | AppletActivation::LaunchSibling {
+                requires_confirmation,
+                ..
+            }
+            | AppletActivation::Collection {
+                requires_confirmation,
+                ..
+            } => *requires_confirmation,
+            AppletActivation::Unavailable(_) => false,
+        }
+    }
+}
+
+/// Settings page slug (applet mapping) -> panel category. Every
+/// page in the applet catalogue's allowlist resolves; the
+/// category is the one the registry actually hosts the module
+/// under (notifications under Sound, search under Startup,
+/// multitasking under Personalization), so an applet click and
+/// a deep link land on the same page.
 pub fn category_for_page(page: &str) -> Option<Category> {
     Some(match page {
         "display" => Category::Display,
         "personalization" => Category::Personalization,
         "sound" => Category::Sound,
+        "notifications" => Category::Sound,
         "network" => Category::Network,
         "power" => Category::Power,
         "storage" => Category::Storage,
@@ -853,16 +1370,18 @@ pub fn category_for_page(page: &str) -> Option<Category> {
         "printers" => Category::Printers,
         "apps" | "default-apps" => Category::DefaultApps,
         "startup" => Category::Startup,
+        "search" => Category::Startup,
         "gaming" => Category::Gaming,
         "accounts" | "users" => Category::Users,
         "time-language" | "time" | "language" => Category::TimeLanguage,
         "update" | "system-update" => Category::Update,
         "privacy" | "privacy-security" => Category::Privacy,
         "accessibility" | "input" => Category::Accessibility,
+        "multitasking" => Category::Personalization,
         "control-panel" => Category::DefaultApps,
         "advanced" | "troubleshooting" | "policy" | "config_editor" => Category::Update,
         "scheduler" => Category::Startup,
-        "storage_spaces" => Category::Storage,
+        "storage_spaces" | "optimize" => Category::Storage,
         "color" => Category::Display,
         "fonts" => Category::Personalization,
         "charmap" => Category::Accessibility,
@@ -876,20 +1395,77 @@ pub fn category_for_page(page: &str) -> Option<Category> {
     })
 }
 
+/// Registry module slug behind an applet page slug, when the
+/// page is an extension module (`privacy-security` ->
+/// `privacy_security`, `system-update` -> `system_update`).
+pub fn module_for_page(page: &str) -> Option<&'static str> {
+    Some(match page {
+        "privacy-security" => "privacy_security",
+        "system-update" => "system_update",
+        "time-language" => "time_language",
+        "control-panel" => "control_applets",
+        other => crate::settings_registry::page_for_module(other)?.module,
+    })
+}
+
+/// Resolve an applet anchor to a row index in the target
+/// category's row list, for scroll/focus on open. Exact
+/// `ext.<module>.<anchor>` first, then any row of that module
+/// whose id carries the anchor as a segment, then the module
+/// header row — the anchor always lands somewhere honest on
+/// its own page rather than at the top of the category.
+pub fn resolve_anchor_row(row_ids: &[String], page: &str, anchor: &str) -> Option<usize> {
+    let module = module_for_page(page)?;
+    let exact = format!("ext.{module}.{anchor}");
+    if let Some(i) = row_ids.iter().position(|id| *id == exact) {
+        return Some(i);
+    }
+    let prefix = format!("ext.{module}.");
+    let anchor_norm = anchor.replace('-', "_");
+    if let Some(i) = row_ids.iter().position(|id| {
+        id.strip_prefix(&prefix).is_some_and(|native| {
+            native
+                .split(['.', '_', '-'])
+                .any(|seg| seg == anchor || seg == anchor_norm)
+                || native.replace('-', "_").contains(&anchor_norm)
+        })
+    }) {
+        return Some(i);
+    }
+    row_ids
+        .iter()
+        .position(|id| *id == format!("ext.{module}.__header"))
+}
+
 pub fn activate_applet(applet_id: &str) -> AppletActivation {
     match applets::plan_launch(applet_id, &[]) {
-        Ok(plan) => match plan.kind {
-            LaunchKind::SettingsDeepLink { page, .. } => match category_for_page(page) {
-                Some(cat) => AppletActivation::OpenCategory(cat),
-                None => AppletActivation::Unavailable(format!(
-                    "Settings page '{page}' is not in this panel yet"
-                )),
-            },
-            LaunchKind::SiblingBinary { program, args } => {
-                AppletActivation::LaunchSibling { program, args }
+        Ok(plan) => {
+            let requires_confirmation = plan.requires_confirmation;
+            match plan.kind {
+                LaunchKind::SettingsDeepLink { page, anchor, .. } => {
+                    match category_for_page(page) {
+                        Some(category) => AppletActivation::OpenCategory {
+                            category,
+                            page,
+                            anchor,
+                            requires_confirmation,
+                        },
+                        None => AppletActivation::Unavailable(format!(
+                            "Settings page '{page}' is not in this panel yet"
+                        )),
+                    }
+                }
+                LaunchKind::SiblingBinary { program, args } => AppletActivation::LaunchSibling {
+                    program,
+                    args,
+                    requires_confirmation,
+                },
+                LaunchKind::Collection { filter } => AppletActivation::Collection {
+                    filter,
+                    requires_confirmation,
+                },
             }
-            LaunchKind::Collection { filter } => AppletActivation::Collection { filter },
-        },
+        }
         Err(e) => AppletActivation::Unavailable(e.to_string()),
     }
 }
@@ -1021,7 +1597,11 @@ mod tests {
     #[test]
     fn reset_ext_overrides_removes_only_ext() {
         let mut c = sample();
+        // Captured before the clear so applet backends can
+        // resync exactly the removed keys.
+        assert_eq!(ext_override_keys(&c), vec!["ext.gaming.game_mode"]);
         assert_eq!(reset_ext_overrides(&mut c), 1);
+        assert!(ext_override_keys(&c).is_empty());
         assert!(c.get_string("ext.gaming.game_mode").is_none());
         assert_eq!(c.get_string("personalization.theme"), Some("dark"));
         assert_eq!(reset_ext_overrides(&mut c), 0);
@@ -1045,7 +1625,7 @@ mod tests {
         // refusal; none panics, none invents a target.
         for a in applets::icon_view() {
             match activate_applet(a.id) {
-                AppletActivation::OpenCategory(_) => {}
+                AppletActivation::OpenCategory { .. } => {}
                 AppletActivation::LaunchSibling { program, .. } => {
                     assert!(program.starts_with("crabby-"), "{program}");
                 }
@@ -1158,5 +1738,448 @@ mod tests {
         assert_eq!(entries.len(), 1);
         // Sanitized on parse; redaction still applied by readers.
         assert!(!entries[0].id.contains('\t'));
+    }
+    #[test]
+    fn chunk3_sensitive_key_segment_based() {
+        for key in [
+            "pin",
+            "wifi.pin",
+            "wifi_key",
+            "network.wifi_key",
+            "encryption_key",
+            "user_pin",
+            "auth",
+            "remote.auth",
+            "ext.remote.auth",
+            "proxy_user",
+            "network.proxy.username",
+            "family.child.sam.screen_time",
+            "ext.family.family.child.sam",
+            "api_key",
+            "session_key",
+        ] {
+            assert!(is_sensitive_key(key), "{key} must be sensitive");
+        }
+        for key in [
+            "time.keyboard_layout",
+            "author.name",
+            "shipping.enabled",
+            "network.proxy_url",
+            "personalization.theme",
+            "display.brightness_pct",
+        ] {
+            assert!(!is_sensitive_key(key), "{key} must not be sensitive");
+        }
+        // Proxy URL credentials are sensitive by value.
+        assert!(value_has_url_credentials("http://user:pass@proxy:8080"));
+        assert!(value_has_url_credentials("socks5://token@proxy:1080"));
+        assert!(!value_has_url_credentials("http://proxy:8080"));
+        assert!(!value_has_url_credentials("not a url @ all"));
+        let current = sample();
+        let incoming = "network.proxy_url = \"http://user:pass@proxy:8080\"\n\
+                        wifi_key = \"hunter2\"\n\
+                        family.child.sam.limit = 60\n\
+                        personalization.theme = \"light\"\n";
+        let preview = import_preview(&current, incoming).unwrap();
+        assert_eq!(preview.changed, vec!["personalization.theme"]);
+        assert_eq!(preview.refused.len(), 3);
+        let mut c = sample();
+        c.set(
+            "network.proxy_url",
+            ConfigValue::String("http://user:pass@proxy:8080".into()),
+        );
+        assert!(!export_text(&c).contains("pass@"));
+    }
+
+    #[test]
+    fn chunk3_ext_values_refuse_control_tab_bidi() {
+        let current = sample();
+        for hostile in [
+            "ext.gaming.mode = \"on\tforged=line\"",
+            "ext.gaming.mode = \"on\u{202e}evil\"",
+            "ext.gaming.mode = \"on\u{200b}evil\"",
+            "personalization.theme = \"dark\u{2066}\"",
+        ] {
+            assert!(
+                import_preview(&current, hostile).is_err(),
+                "accepted hostile ext value: {hostile:?}"
+            );
+        }
+        assert!(import_preview(&current, "ext.gaming.mode = \"on\"").is_ok());
+    }
+
+    #[test]
+    fn chunk3_history_tail_and_sanitize() {
+        let mut text = String::new();
+        for i in 0..2000 {
+            text.push_str(&format!("{i}\text.gaming.game_mode\ton\n"));
+        }
+        let entries = parse_history(&text);
+        assert_eq!(entries.len(), MAX_HISTORY_ENTRIES * 4);
+        assert_eq!(entries.first().unwrap().unix_secs, 1200);
+        assert_eq!(entries.last().unwrap().unix_secs, 1999);
+        let line = history_line(1, "ext.x\u{202e}y", "a\u{200b}b\u{feff}c");
+        assert!(!line.contains('\u{202e}'));
+        assert!(line.ends_with("\tabc"), "{line:?}");
+    }
+
+    #[test]
+    fn chunk3_fold_and_picker_partial() {
+        assert_eq!(fold("Straße"), "strasse");
+        assert_eq!(fold("Œuvre"), "oeuvre");
+        assert_eq!(fold("Æsop"), "aesop");
+        assert_eq!(fold("Łódź"), "lodz");
+        assert_eq!(fold("Đakovo"), "dakovo");
+        assert_eq!(fold("Øresund"), "oresund");
+        assert_eq!(
+            language_picker_label("ja", "Japanese"),
+            "Japanese (partial)"
+        );
+        assert_eq!(language_picker_label("de", "German"), "German");
+        assert_eq!(language_picker_label_for_name("Hindi"), "Hindi (partial)");
+        assert_eq!(language_picker_label_for_name("Spanish"), "Spanish");
+        assert_eq!(language_picker_label_for_name("Klingon"), "Klingon");
+    }
+
+    #[test]
+    fn chunk3_activation_carries_confirmation_page_anchor() {
+        // Credential Manager is not admin but must confirm, and
+        // its page/anchor survive activation.
+        match activate_applet("credential-manager") {
+            AppletActivation::OpenCategory {
+                category,
+                page,
+                anchor,
+                requires_confirmation,
+            } => {
+                assert_eq!(category, Category::Users);
+                assert_eq!(page, "accounts");
+                assert_eq!(anchor, "credentials");
+                assert!(requires_confirmation);
+            }
+            other => panic!("credential-manager: {other:?}"),
+        }
+        // Admin sibling launch carries the flag.
+        let services = activate_applet("services");
+        assert!(services.requires_confirmation(), "{services:?}");
+        // Non-admin applet does not.
+        assert!(!activate_applet("display").requires_confirmation());
+        // Every allowlisted page resolves to a category, and
+        // the previously missing three land where the registry
+        // hosts them.
+        for page in applets::ALLOWED_PAGES {
+            assert!(category_for_page(page).is_some(), "page {page}");
+        }
+        assert_eq!(
+            category_for_page("multitasking"),
+            Some(Category::Personalization)
+        );
+        assert_eq!(category_for_page("notifications"), Some(Category::Sound));
+        assert_eq!(category_for_page("search"), Some(Category::Startup));
+        // Anchor resolution: exact, segment, header fallback.
+        let rows: Vec<String> = [
+            "display.brightness",
+            "ext.notifications.__header",
+            "ext.notifications.notifications.dnd",
+            "ext.accounts.__header",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(resolve_anchor_row(&rows, "notifications", "icons"), Some(1));
+        assert_eq!(
+            resolve_anchor_row(&rows, "notifications", "notifications.dnd"),
+            Some(2)
+        );
+        assert_eq!(
+            resolve_anchor_row(&rows, "accounts", "credentials"),
+            Some(3)
+        );
+        assert_eq!(resolve_anchor_row(&rows, "nope", "x"), None);
+    }
+
+    fn import_roots(tag: &str) -> crate::settings_applet_backends::BackendRoots {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-import-resync-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        crate::settings_applet_backends::BackendRoots {
+            state_dir: base.join("applets"),
+            config_home: base.join("config"),
+        }
+    }
+
+    #[test]
+    fn import_resync_plan_groups_affected_applet_modules_only() {
+        // Pre-existing override for the same module rides along
+        // (full override set, like a confirmed row write), core
+        // and non-backend ext keys plan nothing, and sensitive
+        // ext keys never plan even if a caller passes them.
+        let mut current = Config::new();
+        current.set(
+            "ext.fonts.fonts.preview",
+            ConfigValue::String("Crabby".into()),
+        );
+        let incoming = "personalization.theme = \"light\"\n\
+                        ext.fonts.fonts.show_hidden = \"on\"\n\
+                        ext.gaming.game_mode = \"on\"\n\
+                        ext.advanced.env.show_system = \"on\"\n";
+        let (merged, preview) = import_apply(&current, incoming).unwrap();
+        let mut changed = preview.changed.clone();
+        changed.push("ext.family.child.name".into());
+        changed.push("ext.remote.remote.auth".into());
+        let plan = import_applet_resync_plan(&merged, &changed);
+        let modules: Vec<&str> = plan.iter().map(|p| p.module.as_str()).collect();
+        assert_eq!(modules, vec!["advanced", "fonts"], "{plan:?}");
+        let fonts = plan.iter().find(|p| p.module == "fonts").unwrap();
+        assert_eq!(fonts.changed_keys, vec!["fonts.show_hidden"]);
+        assert!(fonts
+            .overrides
+            .contains(&("fonts.show_hidden".into(), "on".into())));
+        assert!(fonts
+            .overrides
+            .contains(&("fonts.preview".into(), "Crabby".into())));
+        assert!(fonts.stored_only_keys.is_empty());
+    }
+
+    #[test]
+    fn import_resync_applies_to_backend_state() {
+        let roots = import_roots("apply");
+        let current = Config::new();
+        let (merged, preview) =
+            import_apply(&current, "ext.fonts.fonts.show_hidden = \"on\"\n").unwrap();
+        let runner = crate::settings_backends::MockRunner::new();
+        let outcomes = resync_imported_applets_with(
+            &roots,
+            &merged,
+            &preview.changed,
+            &runner,
+            crate::settings_personalization::OsKind::Other,
+        );
+        assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+        assert!(outcomes[0].ok, "{outcomes:?}");
+        assert_eq!(outcomes[0].module, "fonts");
+        let state = std::fs::read_to_string(roots.state_dir.join("fonts.txt")).unwrap();
+        assert!(state.contains("fonts.show_hidden=true"), "{state}");
+        let _ = std::fs::remove_dir_all(roots.state_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn import_resync_refuses_corrupt_backend_state() {
+        // Fail-closed like reset/clear: corrupt state is never
+        // overwritten, and the outcome says so instead of
+        // claiming the import applied to the applet.
+        let roots = import_roots("corrupt");
+        std::fs::create_dir_all(&roots.state_dir).unwrap();
+        let state_file = roots.state_dir.join("fonts.txt");
+        std::fs::write(&state_file, "fonts.show_hidden=banana\n").unwrap();
+        let current = Config::new();
+        let (merged, preview) =
+            import_apply(&current, "ext.fonts.fonts.show_hidden = \"on\"\n").unwrap();
+        let runner = crate::settings_backends::MockRunner::new();
+        let outcomes = resync_imported_applets_with(
+            &roots,
+            &merged,
+            &preview.changed,
+            &runner,
+            crate::settings_personalization::OsKind::Other,
+        );
+        assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+        assert!(!outcomes[0].ok, "{outcomes:?}");
+        assert!(outcomes[0].note.contains("resync failed"), "{outcomes:?}");
+        assert_eq!(
+            std::fs::read_to_string(&state_file).unwrap(),
+            "fonts.show_hidden=banana\n"
+        );
+        let _ = std::fs::remove_dir_all(roots.state_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn import_resync_no_applet_keys_is_noop_and_unmerged_is_honest() {
+        let roots = import_roots("noop");
+        let runner = crate::settings_backends::MockRunner::new();
+        let os = crate::settings_personalization::OsKind::Other;
+        let (merged, preview) =
+            import_apply(&Config::new(), "personalization.theme = \"light\"\n").unwrap();
+        let outcomes = resync_imported_applets_with(&roots, &merged, &preview.changed, &runner, os);
+        assert!(outcomes.is_empty(), "{outcomes:?}");
+        assert!(!roots.state_dir.exists());
+        // A value the model parser does not accept stays
+        // stored-only and the note says so.
+        let (merged, preview) =
+            import_apply(&Config::new(), "ext.fonts.fonts.nonexistent = \"on\"\n").unwrap();
+        let outcomes = resync_imported_applets_with(&roots, &merged, &preview.changed, &runner, os);
+        assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+        assert!(outcomes[0].note.contains("stored-only"), "{outcomes:?}");
+        let _ = std::fs::remove_dir_all(roots.state_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn import_resync_non_string_and_action_keys_stay_stored_only() {
+        // Overrides are strings; an imported bool under an
+        // applet module and an action key must not be claimed
+        // as backend-applied.
+        let roots = import_roots("stored-only");
+        let (merged, preview) = import_apply(
+            &Config::new(),
+            "ext.fonts.fonts.show_hidden = true\n\
+             ext.fonts.host.apply = \"requested\"\n",
+        )
+        .unwrap();
+        let plan = import_applet_resync_plan(&merged, &preview.changed);
+        assert_eq!(plan.len(), 1, "{plan:?}");
+        assert!(plan[0].changed_keys.is_empty(), "{plan:?}");
+        assert_eq!(plan[0].stored_only_keys.len(), 2, "{plan:?}");
+        let runner = crate::settings_backends::MockRunner::new();
+        let outcomes = resync_imported_applets_with(
+            &roots,
+            &merged,
+            &preview.changed,
+            &runner,
+            crate::settings_personalization::OsKind::Other,
+        );
+        assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+        assert!(outcomes[0].note.contains("stored-only"), "{outcomes:?}");
+        assert!(!roots.state_dir.join("fonts.txt").exists());
+        let _ = std::fs::remove_dir_all(roots.state_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn import_resync_runs_host_executor_for_host_applet_modules() {
+        let roots = import_roots("host");
+        let (merged, preview) =
+            import_apply(&Config::new(), "ext.advanced.env.show_system = \"on\"\n").unwrap();
+        let runner = crate::settings_backends::MockRunner::new();
+        let outcomes = resync_imported_applets_with(
+            &roots,
+            &merged,
+            &preview.changed,
+            &runner,
+            crate::settings_personalization::OsKind::Other,
+        );
+        assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+        assert!(outcomes[0].ok, "{outcomes:?}");
+        assert!(outcomes[0].note.contains("host:"), "{outcomes:?}");
+        let state = std::fs::read_to_string(roots.state_dir.join("advanced.txt")).unwrap();
+        assert!(state.contains("env.show_system=true"), "{state}");
+        let _ = std::fs::remove_dir_all(roots.state_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn import_system_batch_plan_names_core_and_host_steps_only() {
+        // The gap this closes: core keys and host-page ext
+        // overrides have no applet backend, so the resync
+        // plans nothing for them — the system batch is their
+        // only follow-through and previews must name it.
+        // Stored-only keys and applet-backend keys plan no
+        // batch step.
+        let current = Config::new();
+        let (merged, preview) = import_apply(
+            &current,
+            "power.sleep_min = 30\n\
+             display.night_light = true\n\
+             storage.sense = true\n\
+             ext.gaming.gaming.game_mode.enabled = \"on\"\n\
+             ext.fonts.fonts.show_hidden = \"on\"\n\
+             personalization.theme = \"light\"\n\
+             sound.volume_pct = 40\n",
+        )
+        .unwrap();
+        let snap = settings::Snapshot::default();
+        let plan = import_system_batch_plan(&snap, &current, &merged, &preview.changed);
+        let ids: Vec<&str> = plan.iter().map(|s| s.id).collect();
+        assert!(ids.contains(&"power.sleep"), "{plan:?}");
+        assert!(ids.contains(&"display.night_light"), "{plan:?}");
+        // Core host-surface key and non-applet host page.
+        assert!(ids.contains(&"host.storage"), "{plan:?}");
+        assert!(ids.contains(&"host.gaming"), "{plan:?}");
+        assert_eq!(ids.len(), 4, "{plan:?}");
+        assert!(
+            plan.iter()
+                .filter(|s| s.id.starts_with("host."))
+                .all(|s| s.gated),
+            "host surfaces are confirmation-gated: {plan:?}"
+        );
+        assert!(plan.iter().all(|s| s.unplannable.is_none()), "{plan:?}");
+        // Theme/volume-only import: no batch, nothing claimed.
+        let (merged, preview) =
+            import_apply(&current, "personalization.theme = \"light\"\n").unwrap();
+        assert!(import_system_batch_plan(&snap, &current, &merged, &preview.changed).is_empty());
+    }
+
+    #[test]
+    fn import_system_batch_refuses_corrupt_host_override_fail_closed() {
+        // A corrupt gaming override (the resync never sees
+        // gaming — no applet backend) must refuse its host
+        // surface with zero commands run and report
+        // stored-only, never a fake applied.
+        use crate::settings_apply_engine::StepOutcome;
+        let current = Config::new();
+        let (merged, preview) = import_apply(
+            &current,
+            "ext.gaming.gaming.game_mode.enabled = \"banana\"\n",
+        )
+        .unwrap();
+        let snap = settings::Snapshot::default();
+        let runner = crate::settings_backends::MockRunner::new();
+        let report =
+            run_import_system_batch_with(&runner, &snap, &current, &merged, &preview.changed)
+                .unwrap();
+        assert_eq!(report.steps.len(), 1, "{report:?}");
+        assert_eq!(report.steps[0].id, "host.gaming");
+        assert!(
+            matches!(report.steps[0].outcome, StepOutcome::StoredOnly { .. }),
+            "{report:?}"
+        );
+        assert!(
+            runner.calls().is_empty(),
+            "corrupt override ran commands: {:?}",
+            runner.calls()
+        );
+    }
+
+    #[test]
+    fn import_system_batch_unplannable_core_row_is_stored_only() {
+        // A core value no safe plan can be formed for (here an
+        // option-shaped printer name a hand-edited document
+        // could carry past import validation) is named in the plan
+        // with the reason, stored-only in the report, and
+        // nothing runs for it.
+        use crate::settings_apply_engine::StepOutcome;
+        let current = Config::new();
+        let mut merged = Config::new();
+        merged.set("printers.default", ConfigValue::String("-evil".into()));
+        merged.set("printers.duplex", ConfigValue::Bool(true));
+        let changed = vec![
+            "printers.default".to_string(),
+            "printers.duplex".to_string(),
+        ];
+        let snap = settings::Snapshot::default();
+        let plan = import_system_batch_plan(&snap, &current, &merged, &changed);
+        assert_eq!(plan.len(), 1, "{plan:?}");
+        assert_eq!(plan[0].id, "printers.duplex");
+        assert!(plan[0].unplannable.is_some(), "{plan:?}");
+        let runner = crate::settings_backends::MockRunner::new();
+        let report =
+            run_import_system_batch_with(&runner, &snap, &current, &merged, &changed)
+                .unwrap();
+        assert_eq!(report.steps.len(), 1, "{report:?}");
+        assert!(
+            matches!(report.steps[0].outcome, StepOutcome::StoredOnly { .. }),
+            "{report:?}"
+        );
+        assert!(runner.calls().is_empty(), "{:?}", runner.calls());
+        // No system keys: empty report, no commands, no claim.
+        let (merged, preview) =
+            import_apply(&current, "personalization.theme = \"light\"\n").unwrap();
+        let report =
+            run_import_system_batch_with(&runner, &snap, &current, &merged, &preview.changed)
+                .unwrap();
+        assert!(report.steps.is_empty(), "{report:?}");
+        assert!(runner.calls().is_empty(), "{:?}", runner.calls());
     }
 }

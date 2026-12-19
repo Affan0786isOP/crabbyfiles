@@ -78,14 +78,23 @@ EXPECTED_EDITION = "2021"
 
 
 def load_toml(path, problems):
+    # Bounded regular-file read like every other checker: a
+    # fifo Cargo.toml hung this checker on open, and an
+    # oversized one loaded whole, because load_toml bypassed
+    # read_text_bounded with a plain path open.
     try:
-        with path.open("rb") as fh:
-            return tomllib.load(fh)
+        data = tomllib.loads(read_text_bounded(path))
     except FileNotFoundError:
         problems.append(f"{path} is missing")
-    except tomllib.TOMLDecodeError as exc:
+        return None
+    except (OSError, UnicodeDecodeError,
+            tomllib.TOMLDecodeError) as exc:
         problems.append(f"{path} does not parse: {exc}")
-    return None
+        return None
+    if not isinstance(data, dict):
+        problems.append(f"{path} is not a TOML table")
+        return None
+    return data
 
 
 def dep_tables(manifest):
@@ -113,8 +122,20 @@ def check(root):
     if workspace is None:
         return problems
     ws = workspace.get("workspace", {})
+    if not isinstance(ws, dict):
+        problems.append("root Cargo.toml [workspace] is not a table")
+        return problems
     members = ws.get("members", [])
     exclude = ws.get("exclude", [])
+    # TOML type confusion (members = "crates/app", members =
+    # [123]) iterated characters / crashed on .startswith
+    # instead of listing the drift.
+    for label, value in (("members", members), ("exclude", exclude)):
+        if not isinstance(value, list) or not all(
+                isinstance(v, str) and v for v in value):
+            problems.append(
+                f"workspace {label} must be a list of paths")
+            return problems
     if not members:
         problems.append("root Cargo.toml lists no workspace members")
         return problems
@@ -144,7 +165,8 @@ def check(root):
         if manifest is not None:
             manifests[rel] = manifest
 
-    app = manifests.get("crates/app", {}).get("package", {})
+    app_pkg = manifests.get("crates/app", {}).get("package", {})
+    app = app_pkg if isinstance(app_pkg, dict) else {}
     app_version = app.get("version")
     if app_version is None:
         problems.append("crates/app has no package version")
@@ -163,6 +185,9 @@ def check(root):
                 continue
             manifests[rel] = manifest
         pkg = manifest.get("package", {})
+        if not isinstance(pkg, dict):
+            problems.append(f"{rel} [package] is not a table")
+            continue
         name = pkg.get("name")
         if not name:
             problems.append(f"{rel} has no package name")
@@ -194,6 +219,12 @@ def check(root):
             for dep_name, spec in deps.items():
                 if not isinstance(spec, dict) or "path" not in spec:
                     continue
+                if not isinstance(spec["path"], str) or not isinstance(
+                        spec.get("package", dep_name), str):
+                    problems.append(
+                        f"{rel} {table}.{dep_name} path/package "
+                        "must be strings")
+                    continue
                 target = (root / rel / spec["path"]).resolve()
                 try:
                     target_rel = target.relative_to(
@@ -211,6 +242,8 @@ def check(root):
                     continue
                 target_pkg = manifests.get(target_rel, {}).get(
                     "package", {})
+                if not isinstance(target_pkg, dict):
+                    target_pkg = {}
                 expected = spec.get("package", dep_name)
                 if target_pkg.get("name") != expected:
                     problems.append(

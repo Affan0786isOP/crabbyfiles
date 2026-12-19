@@ -74,6 +74,21 @@ def lock_sets(root, rel):
         packages = tomllib.loads(read_text_bounded(path))["package"]
     except Exception as exc:  # malformed lockfile is a problem, not a crash
         return None, [f"{rel}: unparseable ({exc})"]
+    # Type confusion here (package = 123, name = ["x"]) used to
+    # crash outside the try; a duplicated [[package]] entry
+    # silently inflated the total/workspace counts the audit
+    # doc is pinned against.
+    if not isinstance(packages, list) or not all(
+            isinstance(p, dict)
+            and isinstance(p.get("name"), str)
+            and isinstance(p.get("version"), str)
+            for p in packages):
+        return None, [f"{rel}: [[package]] entries must be tables "
+                      "with string name/version"]
+    seen = [(p["name"], p["version"], p.get("source"))
+            for p in packages]
+    if len(seen) != len(set(seen)):
+        return None, [f"{rel}: duplicate [[package]] entries"]
     external = {(p["name"], p["version"]) for p in packages if "source" in p}
     return (len(packages), len(packages) - len(external), external), []
 
@@ -92,9 +107,9 @@ def audit_counts(root):
         return None, ["docs/DEPENDENCY_AUDIT.md: missing"]
     text = read_text_bounded(doc)
     shipped = re.search(
-        r"\*\*(\d+) external crates\*\* in `Cargo\.lock` "
-        r"\((\d+) packages total, (\d+)\s+workspace crates\)", text)
-    proto = re.search(r"Prototype lockfile: (\d+) external crates", text)
+        r"\*\*(\d{1,9}) external crates\*\* in `Cargo\.lock` "
+        r"\((\d{1,9}) packages total, (\d{1,9})\s+workspace crates\)", text)
+    proto = re.search(r"Prototype lockfile: (\d{1,9}) external crates", text)
     if not shipped or not proto:
         return None, ["docs/DEPENDENCY_AUDIT.md: headline counts not found "
                       "(external/total/workspace + prototype)"]

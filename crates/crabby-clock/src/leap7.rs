@@ -179,7 +179,7 @@ pub fn format_rfc3339(unix_secs: i64, offset_min: i32, z_for_utc: bool) -> Optio
         "Z".to_string()
     } else {
         let sign = if offset_min < 0 { '-' } else { '+' };
-        let abs = offset_min.abs();
+        let abs = offset_min.unsigned_abs() as i32;
         format!("{sign}{:02}:{:02}", abs / 60, abs % 60)
     };
     Some(format!(
@@ -297,7 +297,7 @@ pub fn format_rfc2822(unix_secs: i64, offset_min: i32) -> Option<String> {
         return None;
     }
     let sign = if offset_min < 0 { '-' } else { '+' };
-    let abs = offset_min.abs();
+    let abs = offset_min.unsigned_abs() as i32;
     Some(format!(
         "{}, {:02} {} {:04} {:02}:{:02}:{:02} {sign}{:02}{:02}",
         WEEKDAYS_SHORT[c.weekday as usize],
@@ -881,7 +881,7 @@ pub fn jetlag_plan(from_offset_min: i32, to_offset_min: i32) -> Option<JetlagPla
     } else {
         TravelDirection::None
     };
-    let magnitude = shift.abs();
+    let magnitude = shift.unsigned_abs() as i32;
     if magnitude < 60 {
         return Some(JetlagPlan {
             direction,
@@ -978,7 +978,7 @@ pub fn social_jetlag_min(work_mid_sleep: i32, free_mid_sleep: i32) -> Option<i32
     if !(0..2880).contains(&work_mid_sleep) || !(0..2880).contains(&free_mid_sleep) {
         return None;
     }
-    Some((work_mid_sleep - free_mid_sleep).abs())
+    Some((work_mid_sleep - free_mid_sleep).unsigned_abs() as i32)
 }
 
 /// Sleep debt over a week: `need` per night minus actual

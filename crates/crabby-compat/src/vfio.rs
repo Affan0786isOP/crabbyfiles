@@ -149,74 +149,165 @@ pub struct IommuGroup {
     pub devices: Vec<PciDevice>,
 }
 
-/// Probe `<sysfs>/kernel/iommu_groups/*/devices/*`. A missing
-/// directory means no IOMMU groups are exposed (IOMMU off or
-/// unsupported) and yields an empty list, never a guess. Counts
-/// are capped so a hostile or corrupt tree cannot blow up memory.
-pub fn probe_iommu_groups(sysfs_root: &Path) -> Vec<IommuGroup> {
+/// Probe `<sysfs>/kernel/iommu_groups/*/devices/*`, fail-closed.
+///
+/// A missing `iommu_groups` directory means no IOMMU groups are
+/// exposed (IOMMU off or unsupported) and yields an empty list,
+/// never a guess. Everything else that prevents a *complete*
+/// picture is an error, not a silent truncation or fallback:
+/// group/device counts over the caps, unparseable group/device
+/// entries, duplicate groups/devices, vendor/device/class
+/// attributes that are missing, unreadable, non-hex, or out of
+/// range (vendor/device must fit u16 without truncation, class
+/// must be 24-bit), a `boot_vga` attribute that exists but is
+/// unreadable/a fifo/not `0`/`1` (a *missing* `boot_vga` is the
+/// normal non-VGA case), and a driver name that fails
+/// [`driver_name_safe`]. Planning from a partial group picture
+/// is how a sibling device gets split from its group or the
+/// boot display gets passed through, so none of it is guessed.
+pub fn probe_iommu_groups_checked(sysfs_root: &Path) -> Result<Vec<IommuGroup>, String> {
     const MAX_GROUPS: usize = 4096;
     const MAX_DEVICES_PER_GROUP: usize = 256;
+    const MAX_ATTR_BYTES: u64 = 4096;
     let root = sysfs_root.join("kernel/iommu_groups");
-    let Ok(entries) = std::fs::read_dir(&root) else {
-        return Vec::new();
-    };
-    let mut groups = Vec::new();
-    for entry in entries.flatten() {
-        if groups.len() >= MAX_GROUPS {
-            break;
+    let entries = match std::fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(format!(
+                "cannot read IOMMU groups {}: {e}; refusing to plan from an incomplete probe",
+                root.display()
+            ))
         }
-        let Some(id) = entry
+    };
+    let mut groups: Vec<IommuGroup> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot read IOMMU group entry: {e}"))?;
+        if groups.len() >= MAX_GROUPS {
+            return Err(format!(
+                "more than {MAX_GROUPS} IOMMU groups; probe would be incomplete, refusing"
+            ));
+        }
+        let id = entry
             .file_name()
             .to_str()
             .and_then(|n| n.parse::<u32>().ok())
-        else {
-            continue;
-        };
+            .ok_or_else(|| {
+                format!(
+                    "unparseable IOMMU group entry {:?}; refusing an incomplete probe",
+                    entry.file_name()
+                )
+            })?;
+        if groups.iter().any(|g| g.id == id) {
+            return Err(format!("IOMMU group {id} probed twice; refusing"));
+        }
         let devices_dir = entry.path().join("devices");
-        let Ok(dev_entries) = std::fs::read_dir(&devices_dir) else {
-            continue;
-        };
-        let mut devices = Vec::new();
-        for dev in dev_entries.flatten() {
+        let dev_entries = std::fs::read_dir(&devices_dir).map_err(|e| {
+            format!(
+                "cannot read devices of IOMMU group {id} ({}): {e}; refusing an incomplete probe",
+                devices_dir.display()
+            )
+        })?;
+        let mut devices: Vec<PciDevice> = Vec::new();
+        for dev in dev_entries {
+            let dev = dev.map_err(|e| format!("cannot read device entry in group {id}: {e}"))?;
             if devices.len() >= MAX_DEVICES_PER_GROUP {
-                break;
+                return Err(format!(
+                    "IOMMU group {id} has more than {MAX_DEVICES_PER_GROUP} devices; \
+                     probe would be incomplete, refusing"
+                ));
             }
-            let Some(address) = dev
+            let address = dev
                 .file_name()
                 .to_str()
                 .and_then(|n| PciAddress::parse(n).ok())
-            else {
-                continue;
-            };
+                .ok_or_else(|| {
+                    format!(
+                        "unparseable device entry {:?} in IOMMU group {id}; refusing an incomplete probe",
+                        dev.file_name()
+                    )
+                })?;
+            if devices.iter().any(|d| d.address == address)
+                || groups
+                    .iter()
+                    .any(|g| g.devices.iter().any(|d| d.address == address))
+            {
+                return Err(format!("device {address} probed twice; refusing"));
+            }
             let dir = dev.path();
-            // Attr reads are bounded like every other compat
-            // read: counts above are capped, but a fifo or huge
-            // planted attr under the sysfs root would otherwise
-            // hang the probe or load whole. Real sysfs attrs are
-            // a few bytes; refusal keeps the same fallback
-            // values (0 / false) an unreadable attr already got.
-            const MAX_ATTR_BYTES: u64 = 4096;
-            let read_hex = |name: &str| -> u32 {
-                crate::textfmt::read_bounded_text(&dir.join(name), MAX_ATTR_BYTES)
-                    .ok()
-                    .and_then(|s| {
-                        let s = s.trim().strip_prefix("0x").unwrap_or(s.trim());
-                        u32::from_str_radix(s, 16).ok()
-                    })
-                    .unwrap_or(0)
+            // Attr reads are bounded: a fifo or huge planted attr
+            // under the sysfs root would otherwise hang the probe
+            // or load whole. Real sysfs attrs are a few bytes.
+            let read_hex = |name: &str, max: u32| -> Result<u32, String> {
+                let text = crate::textfmt::read_bounded_text(&dir.join(name), MAX_ATTR_BYTES)
+                    .map_err(|e| {
+                        format!("device {address} {name} attribute unreadable: {e}; unplannable")
+                    })?;
+                let trimmed = text.trim();
+                let digits = trimmed.strip_prefix("0x").unwrap_or(trimmed);
+                let value = u32::from_str_radix(digits, 16).map_err(|_| {
+                    format!("device {address} {name} attribute {trimmed:?} is not hex; unplannable")
+                })?;
+                if value > max {
+                    return Err(format!(
+                        "device {address} {name} attribute {value:#x} exceeds {max:#x}; unplannable"
+                    ));
+                }
+                Ok(value)
             };
-            let driver = std::fs::read_link(dir.join("driver"))
-                .ok()
-                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-                .filter(|d| !d.is_empty());
-            let boot_vga = crate::textfmt::read_bounded_text(&dir.join("boot_vga"), MAX_ATTR_BYTES)
-                .map(|s| s.trim() == "1")
-                .unwrap_or(false);
+            let vendor_id = read_hex("vendor", 0xffff)? as u16;
+            let device_id = read_hex("device", 0xffff)? as u16;
+            let class_code = read_hex("class", 0xff_ffff)?;
+            let driver = match std::fs::read_link(dir.join("driver")) {
+                Ok(target) => {
+                    let name = target
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(str::to_string)
+                        .ok_or_else(|| {
+                            format!("device {address} driver link has no usable name; unplannable")
+                        })?;
+                    if !driver_name_safe(&name) {
+                        return Err(format!(
+                            "device {address} driver name {name:?} is unsafe; unplannable"
+                        ));
+                    }
+                    Some(name)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    return Err(format!(
+                        "device {address} driver link unreadable: {e}; unplannable"
+                    ))
+                }
+            };
+            // Missing boot_vga is normal for non-VGA devices;
+            // present-but-unreadable (fifo, oversized, garbage)
+            // means we cannot prove this is not the boot
+            // display, so the device is unplannable.
+            let boot_vga =
+                match crate::textfmt::read_bounded_text(&dir.join("boot_vga"), MAX_ATTR_BYTES) {
+                    Ok(text) => match text.trim() {
+                        "1" => true,
+                        "0" => false,
+                        other => {
+                            return Err(format!(
+                            "device {address} boot_vga attribute {other:?} is not 0/1; unplannable"
+                        ))
+                        }
+                    },
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(e) => {
+                        return Err(format!(
+                            "device {address} boot_vga attribute unreadable: {e}; unplannable"
+                        ))
+                    }
+                };
             devices.push(PciDevice {
                 address,
-                vendor_id: read_hex("vendor") as u16,
-                device_id: read_hex("device") as u16,
-                class_code: read_hex("class"),
+                vendor_id,
+                device_id,
+                class_code,
                 driver,
                 boot_vga,
             });
@@ -225,7 +316,16 @@ pub fn probe_iommu_groups(sysfs_root: &Path) -> Vec<IommuGroup> {
         groups.push(IommuGroup { id, devices });
     }
     groups.sort_by_key(|g| g.id);
-    groups
+    Ok(groups)
+}
+
+/// Compatibility wrapper over [`probe_iommu_groups_checked`]:
+/// an incomplete/hostile probe yields no groups at all (so
+/// planning refuses every device) rather than a partial picture.
+/// Callers that can surface the reason should use the checked
+/// form.
+pub fn probe_iommu_groups(sysfs_root: &Path) -> Vec<IommuGroup> {
+    probe_iommu_groups_checked(sysfs_root).unwrap_or_default()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -309,6 +409,19 @@ pub fn plan_passthrough(
                 "device {addr} is in no IOMMU group (IOMMU off, or wrong address)"
             )),
             Some((group, device)) => {
+                if device.class_code > 0xff_ffff {
+                    errors.push(format!(
+                        "device {addr} class code {:#x} is not 24-bit; refusing",
+                        device.class_code
+                    ));
+                }
+                if let Some(driver) = &device.driver {
+                    if !driver_name_safe(driver) {
+                        errors.push(format!(
+                            "device {addr} driver name {driver:?} is unsafe; refusing"
+                        ));
+                    }
+                }
                 if device.boot_vga {
                     errors.push(format!(
                         "device {addr} is the host boot VGA; refusing to pass through the host display"
@@ -464,7 +577,46 @@ pub fn plan_passthrough(
 /// unbind from `vfio-pci`, rebind the recorded original driver
 /// (or note there was none). Built from the persisted record, not
 /// a fresh probe — after prepare every device reports `vfio-pci`.
-pub fn restore_steps_for(recorded: &[(PciAddress, Option<String>)]) -> Vec<VfioStep> {
+/// Validate a recorded-driver list (restore/save share this):
+/// non-empty, capped, no duplicates, no `vfio-pci` (prepare
+/// never records devices it did not move), driver names safe.
+fn validate_recorded(recorded: &[(PciAddress, Option<String>)]) -> Result<(), String> {
+    const MAX_DEVICES: usize = 256;
+    if recorded.is_empty() {
+        return Err("recorded driver list is empty".into());
+    }
+    if recorded.len() > MAX_DEVICES {
+        return Err(format!(
+            "recorded driver list holds {} devices (max {MAX_DEVICES})",
+            recorded.len()
+        ));
+    }
+    for (i, (addr, driver)) in recorded.iter().enumerate() {
+        if recorded[..i].iter().any(|(a, _)| a == addr) {
+            return Err(format!("recorded driver list records {addr} twice"));
+        }
+        match driver {
+            Some(name) if name == "vfio-pci" => {
+                return Err(format!(
+                    "recorded driver list records {addr} as originally on vfio-pci; refusing"
+                ))
+            }
+            Some(name) if !driver_name_safe(name) => {
+                return Err(format!(
+                    "recorded driver name {name:?} for {addr} is unsafe; refusing"
+                ))
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Checked form of [`restore_steps_for`].
+pub fn restore_steps_for_checked(
+    recorded: &[(PciAddress, Option<String>)],
+) -> Result<Vec<VfioStep>, String> {
+    validate_recorded(recorded)?;
     let mut steps = Vec::new();
     for (addr, driver) in recorded {
         let sysfs = format!("/sys/bus/pci/devices/{addr}");
@@ -486,16 +638,39 @@ pub fn restore_steps_for(recorded: &[(PciAddress, Option<String>)]) -> Vec<VfioS
             ))),
         }
     }
-    steps
+    Ok(steps)
 }
 
+pub fn restore_steps_for(recorded: &[(PciAddress, Option<String>)]) -> Vec<VfioStep> {
+    match restore_steps_for_checked(recorded) {
+        Ok(steps) => steps,
+        // Fail closed within the infallible signature: a single
+        // step the executor's allowlist refuses, so an invalid
+        // record can never execute as a partial restore. Prefer
+        // restore_steps_for_checked to surface the reason.
+        Err(reason) => vec![VfioStep::Command(vec![
+            "modprobe".into(),
+            format!("invalid-restore-record: {reason}"),
+        ])],
+    }
+}
+
+/// Driver names become sysfs path components
+/// (`/sys/bus/pci/drivers/<name>/bind`) and TAB-separated state
+/// fields, so: start alphanumeric, then `[A-Za-z0-9_.-]`, no
+/// `..`, no trailing dot — TAB/newline/`/`/leading `-`/`.` can
+/// never appear.
 fn driver_name_safe(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
+    name.len() <= 64
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-        && !name.starts_with('.')
+        && !name.contains("..")
+        && !name.ends_with('.')
 }
 
 /// Render the prepared-state record: one `addr<TAB>driver` line
@@ -561,6 +736,19 @@ pub fn save_prepared_state(
     path: &Path,
     recorded: &[(PciAddress, Option<String>)],
 ) -> std::io::Result<()> {
+    // Save is a gate too: an invalid record (duplicates,
+    // vfio-pci, unsafe driver name, over-cap, empty) must not
+    // be persisted for a later restore to execute, and the
+    // serialized form must fit the load cap.
+    validate_recorded(recorded)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let text = render_prepared_state(recorded);
+    if text.len() as u64 > 64 * 1024 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "vfio state exceeds the 64 KiB load cap; refusing to save",
+        ));
+    }
     if std::fs::symlink_metadata(path).is_ok() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
@@ -580,6 +768,9 @@ pub fn save_prepared_state(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "vfio-state".to_string());
     let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    // Cleanup removes only the temp file this call created
+    // (identity-pinned at creation).
+    let mut created: Option<(u64, u64)> = None;
     let write = (|| -> std::io::Result<()> {
         use std::io::Write;
         let mut opts = std::fs::OpenOptions::new();
@@ -590,13 +781,40 @@ pub fn save_prepared_state(
             opts.mode(0o600);
         }
         let mut file = opts.open(&tmp)?;
-        file.write_all(render_prepared_state(recorded).as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(meta) = file.metadata() {
+                created = Some((meta.dev(), meta.ino()));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            created = Some((0, 0));
+        }
+        file.write_all(text.as_bytes())?;
         file.sync_all()?;
         drop(file);
         std::fs::rename(&tmp, path)
     })();
     if write.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+        if let Some(identity) = created {
+            #[cfg(unix)]
+            let still_ours = {
+                use std::os::unix::fs::MetadataExt;
+                std::fs::symlink_metadata(&tmp)
+                    .map(|m| !m.file_type().is_symlink() && (m.dev(), m.ino()) == identity)
+                    .unwrap_or(false)
+            };
+            #[cfg(not(unix))]
+            let still_ours = {
+                let _ = identity;
+                true
+            };
+            if still_ours {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
     }
     write
 }
@@ -709,11 +927,157 @@ impl std::fmt::Display for VfioExecError {
 enum ValidatedStep {
     Modprobe(PathBuf),
     Write {
+        root: PathBuf,
+        rel: String,
         target: PathBuf,
         contents: String,
         describe: String,
     },
     Note(String),
+}
+
+/// Check every intermediate component of `root/<rel>` before a
+/// sysfs write. Real sysfs has exactly two symlinks on these
+/// paths: `bus/pci/devices/<addr>` (to the device's real
+/// directory under `devices/pci.../`) and
+/// `bus/pci/devices/<addr>/driver` (to `bus/pci/drivers/<name>`).
+/// Those two are allowed only when their canonical target stays
+/// under the canonical sysfs root and names the same device /
+/// a safe driver under `drivers/`. Every other intermediate
+/// component must be a plain directory: a symlinked `bus`,
+/// `pci`, `devices`, `drivers`, or `drivers/<name>` would
+/// redirect a privileged write outside the tree the plan named.
+/// The final component must be a regular non-symlink file.
+fn check_sysfs_target(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    let parts: Vec<&str> = rel.split('/').collect();
+    let canonical_root = std::fs::canonicalize(root)
+        .map_err(|e| format!("sysfs root {} unavailable: {e}", root.display()))?;
+    let mut current = root.to_path_buf();
+    for (index, part) in parts.iter().enumerate() {
+        current.push(part);
+        let meta = std::fs::symlink_metadata(&current)
+            .map_err(|e| format!("sysfs target {} unavailable: {e}", current.display()))?;
+        let last = index + 1 == parts.len();
+        if last {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to write through symlinked {}",
+                    current.display()
+                ));
+            }
+            if !meta.is_file() {
+                return Err(format!("sysfs target {} is not a file", current.display()));
+            }
+            break;
+        }
+        // Allowed-symlink positions: devices/<addr> and its
+        // driver link, in the devices/<addr>/... shapes.
+        let device_link = parts.len() >= 5
+            && parts[0] == "bus"
+            && parts[1] == "pci"
+            && parts[2] == "devices"
+            && index == 3;
+        let driver_link = device_link_shape(&parts) && index == 4 && *part == "driver";
+        if meta.file_type().is_symlink() {
+            if !device_link && !driver_link {
+                return Err(format!(
+                    "refusing sysfs write through symlinked intermediate component {}",
+                    current.display()
+                ));
+            }
+            let canonical = std::fs::canonicalize(&current)
+                .map_err(|e| format!("sysfs link {} cannot be resolved: {e}", current.display()))?;
+            if !canonical.starts_with(&canonical_root) {
+                return Err(format!(
+                    "sysfs link {} resolves outside the sysfs root ({}); refusing",
+                    current.display(),
+                    canonical.display()
+                ));
+            }
+            if device_link && canonical.file_name().and_then(|n| n.to_str()) != Some(parts[3]) {
+                return Err(format!(
+                    "sysfs device link {} resolves to a different device ({}); refusing",
+                    current.display(),
+                    canonical.display()
+                ));
+            }
+            if driver_link {
+                let name_ok = canonical
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(driver_name_safe);
+                let parent_ok = canonical
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    == Some("drivers");
+                if !name_ok || !parent_ok {
+                    return Err(format!(
+                        "sysfs driver link {} resolves outside bus/pci/drivers ({}); refusing",
+                        current.display(),
+                        canonical.display()
+                    ));
+                }
+            }
+            if !canonical.is_dir() {
+                return Err(format!(
+                    "sysfs component {} does not resolve to a directory",
+                    current.display()
+                ));
+            }
+        } else if !meta.is_dir() {
+            return Err(format!(
+                "sysfs component {} is not a directory; refusing",
+                current.display()
+            ));
+        }
+    }
+    Ok(current)
+}
+
+fn device_link_shape(parts: &[&str]) -> bool {
+    parts.len() >= 5 && parts[0] == "bus" && parts[1] == "pci" && parts[2] == "devices"
+}
+
+/// Write one validated sysfs target: re-check the component
+/// chain (swap window since preflight), then open guarded
+/// (see [`open_sysfs_target`]) and write.
+fn write_sysfs_target(root: &Path, rel: &str, target: &Path, payload: &str) -> Result<(), String> {
+    use std::io::Write;
+    check_sysfs_target(root, rel)?;
+    let mut file = open_sysfs_target(target)?;
+    file.write_all(payload.as_bytes())
+        .map_err(|e| format!("write {} failed: {e}", target.display()))
+}
+
+/// Open a checked sysfs target for writing. The component
+/// check and this open are separate steps, so the final
+/// component can be swapped in between: the open itself is
+/// O_NOFOLLOW|O_NONBLOCK on Unix, so a swapped-in symlink
+/// refuses (ELOOP) and a swapped-in fifo refuses (ENXIO)
+/// instead of blocking the executor forever before the
+/// regular-file re-check could run — the same shape as
+/// `textfmt::open_store_file`. O_NONBLOCK is a no-op for
+/// regular files and sysfs attributes.
+fn open_sysfs_target(target: &Path) -> Result<std::fs::File, String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(target_os = "linux")]
+        const FLAGS: i32 = 0o400000 | 0o4000; // O_NOFOLLOW | O_NONBLOCK
+        #[cfg(not(target_os = "linux"))]
+        const FLAGS: i32 = 0x0100 | 0x0004; // O_NOFOLLOW | O_NONBLOCK
+        opts.custom_flags(FLAGS);
+    }
+    let file = opts
+        .open(target)
+        .map_err(|e| format!("write {} failed: {e}", target.display()))?;
+    if !file.metadata().map(|m| m.is_file()).unwrap_or(false) {
+        return Err(format!("sysfs target {} is not a file", target.display()));
+    }
+    Ok(file)
 }
 
 /// Re-validate one planned step against the executor allowlist.
@@ -737,10 +1101,17 @@ fn validate_step(
                 ));
             }
             for dir in path_dirs {
+                // Absolute search dirs only (a relative dir would
+                // resolve against whatever cwd the executor
+                // happens to run in), and the binary itself must
+                // be a regular non-symlink executable.
+                if !dir.is_absolute() {
+                    continue;
+                }
                 let candidate = dir.join("modprobe");
-                let executable = std::fs::metadata(&candidate)
+                let executable = std::fs::symlink_metadata(&candidate)
                     .map(|m| {
-                        if !m.is_file() {
+                        if m.file_type().is_symlink() || !m.is_file() {
                             return false;
                         }
                         #[cfg(unix)]
@@ -784,26 +1155,10 @@ fn validate_step(
                     "refusing sysfs write {contents:?} to {path}: not a prepare/restore shape"
                 ));
             }
-            let target = sysfs_root.join(rel);
-            match std::fs::symlink_metadata(&target) {
-                Ok(meta) if meta.file_type().is_symlink() => {
-                    return Err(format!(
-                        "refusing to write through symlinked {}",
-                        target.display()
-                    ));
-                }
-                Ok(meta) if !meta.is_file() => {
-                    return Err(format!("sysfs target {} is not a file", target.display()));
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    return Err(format!(
-                        "sysfs target {} unavailable: {e}",
-                        target.display()
-                    ));
-                }
-            }
+            let target = check_sysfs_target(sysfs_root, rel)?;
             Ok(ValidatedStep::Write {
+                root: sysfs_root.to_path_buf(),
+                rel: rel.to_string(),
                 target,
                 contents: contents.clone(),
                 describe: step.describe(),
@@ -823,6 +1178,15 @@ pub fn execute_vfio_steps(
     sysfs_root: &Path,
     path_dirs: &[PathBuf],
 ) -> Result<VfioExecReport, VfioExecError> {
+    // Prepare/restore for the 256-device cap needs at most
+    // 1 + 3*256 steps; anything beyond is not a plan we built.
+    const MAX_VFIO_STEPS: usize = 1024;
+    if steps.len() > MAX_VFIO_STEPS {
+        return Err(VfioExecError {
+            completed: Vec::new(),
+            message: format!("refusing {} VFIO steps (max {MAX_VFIO_STEPS})", steps.len()),
+        });
+    }
     let mut validated = Vec::with_capacity(steps.len());
     for step in steps {
         match validate_step(step, sysfs_root, path_dirs) {
@@ -843,6 +1207,8 @@ pub fn execute_vfio_steps(
                 run_modprobe(&binary).map(|()| format!("run: {} vfio-pci", binary.display()))
             }
             ValidatedStep::Write {
+                root,
+                rel,
                 target,
                 contents,
                 describe,
@@ -851,9 +1217,7 @@ pub fn execute_vfio_steps(
                 // for the kernel store handler to run; a bare
                 // newline is the empty value sysfs accepts.
                 let payload = if contents.is_empty() { "\n" } else { &contents };
-                std::fs::write(&target, payload)
-                    .map(|()| describe)
-                    .map_err(|e| format!("write {} failed: {e}", target.display()))
+                write_sysfs_target(&root, &rel, &target, payload).map(|()| describe)
             }
         };
         match result {
@@ -876,7 +1240,10 @@ fn run_modprobe(binary: &Path) -> Result<(), String> {
         .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        // Null, not piped: nothing drains a pipe here, so a
+        // modprobe writing more than the pipe buffer to stderr
+        // would block until the timeout kill.
+        .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("spawn {} failed: {e}", binary.display()))?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -1125,8 +1492,8 @@ mod tests {
         std::fs::create_dir_all(&drivers).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(&drivers, dev.join("driver")).unwrap();
-        // Junk entries are skipped, not fatal.
-        std::fs::create_dir_all(root.join("kernel/iommu_groups/junk/devices")).unwrap();
+        // (Junk entries are fatal to the checked probe; see
+        // probe_fail_closed_on_incomplete_picture.)
 
         let groups = probe_iommu_groups(&root);
         assert_eq!(groups.len(), 1);
@@ -1144,8 +1511,10 @@ mod tests {
     #[test]
     fn probe_hostile_attr_files_do_not_hang_or_load() {
         // A fifo or oversized planted attr under the sysfs root
-        // must not hang the probe or load whole; the device is
-        // still listed with the unreadable-attr fallbacks.
+        // must not hang the probe or load whole — and now fails
+        // closed: the checked probe errors (unplannable) and the
+        // wrapper yields no groups, instead of fallback values
+        // that would let planning proceed on a guess.
         let root = fixture_dir("vfio-hostile-attrs");
         let dev = root.join("kernel/iommu_groups/3/devices/0000:02:00.0");
         std::fs::create_dir_all(&dev).unwrap();
@@ -1164,13 +1533,200 @@ mod tests {
         #[cfg(not(unix))]
         std::fs::write(dev.join("boot_vga"), "1".repeat(8192)).unwrap();
 
-        let groups = probe_iommu_groups(&root);
+        let err = probe_iommu_groups_checked(&root).unwrap_err();
+        assert!(err.contains("unplannable"), "{err}");
+        assert!(probe_iommu_groups(&root).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn plant_probe_device(root: &Path, group: u32, addr: &str) -> PathBuf {
+        let dev = root.join(format!("kernel/iommu_groups/{group}/devices/{addr}"));
+        std::fs::create_dir_all(&dev).unwrap();
+        std::fs::write(dev.join("vendor"), "0x10de\n").unwrap();
+        std::fs::write(dev.join("device"), "0x2684\n").unwrap();
+        std::fs::write(dev.join("class"), "0x030000\n").unwrap();
+        std::fs::write(dev.join("boot_vga"), "0\n").unwrap();
+        dev
+    }
+
+    #[test]
+    fn probe_fail_closed_on_incomplete_picture() {
+        // Out-of-range vendor (would truncate as u16), class
+        // beyond 24 bits, garbage boot_vga, unsafe driver name,
+        // junk group entry: each is a completeness error.
+        for tag in ["vendor", "class", "boot", "driver", "junk"] {
+            let root = fixture_dir(&format!("vfio-probe-{tag}"));
+            let dev = plant_probe_device(&root, 1, "0000:01:00.0");
+            match tag {
+                "vendor" => std::fs::write(dev.join("vendor"), "0x110de\n").unwrap(),
+                "class" => std::fs::write(dev.join("class"), "0x1030000\n").unwrap(),
+                "boot" => std::fs::write(dev.join("boot_vga"), "yes\n").unwrap(),
+                "driver" => {
+                    #[cfg(unix)]
+                    std::os::unix::fs::symlink("../../drivers/..evil", dev.join("driver")).unwrap();
+                    #[cfg(not(unix))]
+                    std::fs::write(dev.join("class"), "0xzz\n").unwrap();
+                }
+                _ => {
+                    std::fs::create_dir_all(root.join("kernel/iommu_groups/junk/devices")).unwrap();
+                }
+            }
+            assert!(
+                probe_iommu_groups_checked(&root).is_err(),
+                "{tag} must fail closed"
+            );
+            assert!(probe_iommu_groups(&root).is_empty(), "{tag}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        // Missing boot_vga (normal non-VGA) still probes fine.
+        let root = fixture_dir("vfio-probe-ok");
+        let dev = plant_probe_device(&root, 1, "0000:01:00.0");
+        std::fs::remove_file(dev.join("boot_vga")).unwrap();
+        let groups = probe_iommu_groups_checked(&root).unwrap();
         assert_eq!(groups.len(), 1);
-        let d = &groups[0].devices[0];
-        assert_eq!(d.vendor_id, 0x8086);
-        assert_eq!(d.device_id, 0, "oversized attr falls back, not loaded");
-        assert_eq!(d.class_code, 0x020000);
-        assert!(!d.boot_vga, "fifo/oversized boot_vga falls back");
+        assert!(!groups[0].devices[0].boot_vga);
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Device-cap truncation is an error, not a partial group.
+        let root = fixture_dir("vfio-probe-cap");
+        for n in 0..257u32 {
+            plant_probe_device(&root, 1, &format!("0000:{:02x}:{:02x}.0", n / 32, n % 32));
+        }
+        let err = probe_iommu_groups_checked(&root).unwrap_err();
+        assert!(err.contains("incomplete"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executor_refuses_symlinked_intermediates_and_bad_modprobe() {
+        use crate::detection::testutil::make_exe;
+        let root = fixture_dir("vfio-exec-links");
+        let sysfs = root.join("sys");
+        let dev = sysfs.join("bus/pci/devices/0000:01:00.0");
+        std::fs::create_dir_all(dev.join("driver")).unwrap();
+        std::fs::write(dev.join("driver_override"), "untouched").unwrap();
+        std::fs::write(dev.join("driver/unbind"), "").unwrap();
+        let bin = root.join("bin");
+        make_exe(&bin.join("modprobe"));
+        let write_step = VfioStep::WriteFile {
+            path: "/sys/bus/pci/devices/0000:01:00.0/driver_override".into(),
+            contents: "vfio-pci".into(),
+        };
+        // Plain tree writes fine.
+        execute_vfio_steps(std::slice::from_ref(&write_step), &sysfs, &[bin.clone()]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dev.join("driver_override")).unwrap(),
+            "vfio-pci"
+        );
+        std::fs::write(dev.join("driver_override"), "untouched").unwrap();
+
+        // Symlinked intermediate (devices -> outside) refuses,
+        // victim untouched.
+        let outside = root.join("outside");
+        std::fs::create_dir_all(outside.join("0000:01:00.0")).unwrap();
+        std::fs::write(outside.join("0000:01:00.0/driver_override"), "victim").unwrap();
+        std::fs::remove_dir_all(sysfs.join("bus/pci/devices")).unwrap();
+        std::os::unix::fs::symlink(&outside, sysfs.join("bus/pci/devices")).unwrap();
+        assert!(
+            execute_vfio_steps(std::slice::from_ref(&write_step), &sysfs, &[bin.clone()]).is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.join("0000:01:00.0/driver_override")).unwrap(),
+            "victim"
+        );
+        std::fs::remove_file(sysfs.join("bus/pci/devices")).unwrap();
+
+        // Real-sysfs shape: devices/<addr> symlink to the real
+        // device dir under the root is allowed...
+        let real_dev = sysfs.join("devices/pci0000:00/0000:01:00.0");
+        std::fs::create_dir_all(&real_dev).unwrap();
+        std::fs::write(real_dev.join("driver_override"), "untouched").unwrap();
+        std::fs::create_dir_all(sysfs.join("bus/pci/devices")).unwrap();
+        std::os::unix::fs::symlink(&real_dev, sysfs.join("bus/pci/devices/0000:01:00.0")).unwrap();
+        execute_vfio_steps(std::slice::from_ref(&write_step), &sysfs, &[bin.clone()]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(real_dev.join("driver_override")).unwrap(),
+            "vfio-pci"
+        );
+        // ...but a device link naming a different device refuses.
+        let other_dev = sysfs.join("devices/pci0000:00/0000:02:00.0");
+        std::fs::create_dir_all(&other_dev).unwrap();
+        std::fs::write(other_dev.join("driver_override"), "victim").unwrap();
+        std::fs::remove_file(sysfs.join("bus/pci/devices/0000:01:00.0")).unwrap();
+        std::os::unix::fs::symlink(&other_dev, sysfs.join("bus/pci/devices/0000:01:00.0")).unwrap();
+        assert!(
+            execute_vfio_steps(std::slice::from_ref(&write_step), &sysfs, &[bin.clone()]).is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(other_dev.join("driver_override")).unwrap(),
+            "victim"
+        );
+
+        // modprobe: relative search dir and symlinked binary refuse.
+        let cmd = vec![VfioStep::Command(vec![
+            "modprobe".into(),
+            "vfio-pci".into(),
+        ])];
+        assert!(execute_vfio_steps(&cmd, &sysfs, &[PathBuf::from("relative/bin")]).is_err());
+        let link_bin = root.join("link-bin");
+        std::fs::create_dir_all(&link_bin).unwrap();
+        std::os::unix::fs::symlink(bin.join("modprobe"), link_bin.join("modprobe")).unwrap();
+        assert!(execute_vfio_steps(&cmd, &sysfs, &[link_bin]).is_err());
+        // Steps cap.
+        let many = vec![VfioStep::Note("x".into()); 1025];
+        assert!(execute_vfio_steps(&many, &sysfs, &[bin]).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restore_and_save_validate_recorded_drivers() {
+        let root = fixture_dir("vfio-restore-validate");
+        for recorded in [
+            vec![
+                (addr("01:00.0"), Some("nvidia".to_string())),
+                (addr("01:00.0"), Some("nouveau".to_string())),
+            ],
+            vec![(addr("01:00.0"), Some("vfio-pci".to_string()))],
+            vec![(addr("01:00.0"), Some("../evil".to_string()))],
+            vec![(addr("01:00.0"), Some("bad\tname".to_string()))],
+            vec![(addr("01:00.0"), Some("bad\nname".to_string()))],
+            vec![],
+        ] {
+            assert!(
+                restore_steps_for_checked(&recorded).is_err(),
+                "{recorded:?}"
+            );
+            // Infallible form fails closed: executor refuses it.
+            let steps = restore_steps_for(&recorded);
+            assert!(
+                execute_vfio_steps(&steps, &root, &[]).is_err(),
+                "{recorded:?}"
+            );
+            assert!(
+                save_prepared_state(&root.join("state.txt"), &recorded).is_err(),
+                "{recorded:?}"
+            );
+            assert!(!root.join("state.txt").exists());
+        }
+        // Plan refuses an unsafe hand-built driver name / class.
+        let mut g = groups();
+        g[0].devices[0].driver = Some("../evil".into());
+        let req = PassthroughRequest {
+            devices: vec![addr("01:00.0"), addr("01:00.1")],
+            ..Default::default()
+        };
+        assert!(plan_passthrough(&req, &g).is_err());
+        let mut g = groups();
+        g[0].devices[0].class_code = 0x103_0000;
+        assert!(plan_passthrough(&req, &g).is_err());
+
+        // Pre-existing temp path survives a failed save.
+        let recorded = vec![(addr("01:00.0"), Some("nvidia".to_string()))];
+        let tmp = root.join(format!(".state.txt.tmp-{}", std::process::id()));
+        std::fs::write(&tmp, b"planted").unwrap();
+        assert!(save_prepared_state(&root.join("state.txt"), &recorded).is_err());
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"planted");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1288,6 +1844,33 @@ mod tests {
         ] {
             assert!(parse_prepared_state(bad).is_err(), "{bad:?}");
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The component check and the open are separate steps, so
+    /// the final component can be swapped in between: a fifo
+    /// must refuse at open, never block the (privileged)
+    /// executor, and a symlink must refuse, victim intact.
+    #[cfg(unix)]
+    #[test]
+    fn sysfs_open_refuses_fifo_and_symlink_swap() {
+        let root = fixture_dir("vfio-open-swap");
+        let fifo = root.join("driver_override");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+        assert!(open_sysfs_target(&fifo).is_err());
+        std::fs::remove_file(&fifo).unwrap();
+        let victim = root.join("victim");
+        std::fs::write(&victim, "keep").unwrap();
+        let link = root.join("bind");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        assert!(open_sysfs_target(&link).is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+        // A plain regular file still opens.
+        assert!(open_sysfs_target(&victim).is_ok());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

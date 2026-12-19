@@ -12,6 +12,14 @@ if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
   exit 2
 fi
 dir=$1
+# A symlinked release dir verifies some other directory than the
+# one named; refuse it (strip trailing slashes first, which
+# would make -L follow the link).
+while [ "$dir" != "/" ] && [ "${dir%/}" != "$dir" ]; do dir=${dir%/}; done
+if [ -L "$dir" ]; then
+  echo "verify-release: $dir is a symlink; verify the real release dir" >&2
+  exit 2
+fi
 if [ -z "$dir" ] || [ ! -d "$dir" ]; then
   echo "usage: verify-release.sh <release-dir> [sums-file]" >&2
   exit 2
@@ -114,7 +122,9 @@ if [ "$entries" -eq 0 ]; then
   fail=1
 fi
 
-for path in "$dir"/*; do
+# Dotfiles too: an unlisted .hidden file or .fifo in the release
+# dir is present-but-unaccounted, exactly like a visible stray.
+for path in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
   # Symlinks (even dangling) and non-regular entries are present in
   # the dir and must be accounted for, never silently skipped.
   if [ -L "$path" ]; then
