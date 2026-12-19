@@ -1979,6 +1979,127 @@ impl AgentApi {
         result
     }
 
+    /// Point count (Leap-15) of `y^2 = x^3 + a x + b` over
+    /// `F_p`, including the point at infinity.
+    pub fn ec_count_points(&mut self, a: i64, b: i64, p: u64, now: i64) -> Result<u64, String> {
+        self.read_gate("ec_count_points", now)?;
+        let result = crate::leap15::EcCurve::new(a, b, p)
+            .and_then(|curve| curve.count_points())
+            .ok_or_else(|| "need prime p > 3 (capped), nonsingular curve".to_string());
+        self.log(
+            now,
+            "ec_count_points",
+            format!("a {a}, b {b}, p {p}"),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// LLL-reduced basis (Leap-15) of an integer lattice
+    /// typed as `;`-separated rows of comma-separated
+    /// entries, returned in the same format.
+    pub fn lll_reduce(&mut self, text: &str, now: i64) -> Result<String, String> {
+        self.read_gate("lll_reduce", now)?;
+        let result = (|| {
+            if text.len() > 64 * 1024 {
+                return Err("input too long".to_string());
+            }
+            let mut basis: Vec<Vec<i64>> = Vec::new();
+            for row in text.split(';') {
+                let mut entries = Vec::new();
+                for part in row.split(',') {
+                    entries.push(
+                        part.trim()
+                            .parse::<i64>()
+                            .map_err(|_| "basis entries must be integers".to_string())?,
+                    );
+                }
+                basis.push(entries);
+            }
+            let reduced = crate::leap15::lll_reduce(&basis, 0.99)
+                .ok_or_else(|| "invalid or dependent basis".to_string())?;
+            Ok(reduced
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|v| v.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .collect::<Vec<_>>()
+                .join(";"))
+        })();
+        self.log(
+            now,
+            "lll_reduce",
+            format!("basis text len {}", text.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Exact integer convolution (Leap-15 NTT) of two
+    /// comma-separated integer sequences.
+    pub fn ntt_convolution(&mut self, a: &str, b: &str, now: i64) -> Result<Vec<i128>, String> {
+        self.read_gate("ntt_convolution", now)?;
+        let parse = |text: &str| -> Result<Vec<i64>, String> {
+            if text.len() > 64 * 1024 {
+                return Err("input too long".to_string());
+            }
+            text.split(',')
+                .map(|part| {
+                    part.trim()
+                        .parse::<i64>()
+                        .map_err(|_| "entries must be integers".to_string())
+                })
+                .collect()
+        };
+        let result = (|| {
+            let a = parse(a)?;
+            let b = parse(b)?;
+            crate::leap15::ntt_convolution(&a, &b)
+                .ok_or_else(|| "convolution too large for exact NTT bound".to_string())
+        })();
+        self.log(
+            now,
+            "ntt_convolution",
+            format!("a len {}, b len {}", a.len(), b.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Affine-arithmetic enclosure (Leap-15) of `x / x` for
+    /// `x` in `[lo, hi]` — tight around 1 where plain
+    /// interval division would give `[lo/hi, hi/lo]`.
+    pub fn affine_self_division(
+        &mut self,
+        lo: f64,
+        hi: f64,
+        now: i64,
+    ) -> Result<(f64, f64), String> {
+        self.read_gate("affine_self_division", now)?;
+        let result = (|| {
+            let x = crate::leap15::AffineForm::variable(0, lo, hi)
+                .ok_or_else(|| "need finite lo <= hi".to_string())?;
+            let quotient = x
+                .div(&x, 1, 2)
+                .ok_or_else(|| "interval must not contain 0".to_string())?;
+            Ok(quotient.interval())
+        })();
+        self.log(
+            now,
+            "affine_self_division",
+            format!("lo {lo}, hi {hi}"),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
     /// Read-only health summary: counts, caps and policy flags
     /// only — never expression/history content — so a readonly
     /// caller can tell the facade is alive and bounded without
@@ -2620,6 +2741,50 @@ impl AgentApi {
             ActionInfo::new(
                 "var_es",
                 "Historical VaR and expected shortfall of a return series",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "ec_count_points",
+                "Count points on an elliptic curve over F_p",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "lll_reduce",
+                "LLL-reduce an integer lattice basis",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "ntt_convolution",
+                "Exact integer convolution via NTT",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "affine_self_division",
+                "Affine enclosure of x/x over an interval",
                 self.permissions.can_read,
                 false,
                 if self.permissions.can_read {
@@ -3510,5 +3675,41 @@ mod tests {
         assert!(denied.bigfloat_sqrt("2", 64, 1).is_err());
         assert!(denied.sturm_roots("-2,0,1", 2).is_err());
         assert!(denied.var_es("0.01,-0.02", 0.95, 3).is_err());
+    }
+    #[test]
+    fn leap15_agent_verbs_read_gated_and_audited() {
+        let mut api = AgentApi::new(Calculator::new(), AgentPermissions::read_only());
+        // y^2 = x^3 + x + 1 over F_5 has 9 points.
+        assert_eq!(api.ec_count_points(1, 1, 5, 1).unwrap(), 9);
+        assert!(api.ec_count_points(0, 0, 5, 2).is_err());
+        let reduced = api.lll_reduce("10,0;0,10", 3).unwrap();
+        assert_eq!(reduced, "10,0;0,10");
+        assert!(api.lll_reduce("1,2;2,4", 4).is_err());
+        assert_eq!(
+            api.ntt_convolution("1,2,3", "4,5", 5).unwrap(),
+            vec![4, 13, 22, 15]
+        );
+        assert!(api.ntt_convolution("a", "1", 6).is_err());
+        let (lo, hi) = api.affine_self_division(1.0, 2.0, 7).unwrap();
+        assert!(lo < 1.0 && hi > 1.0 && hi - lo < 0.6);
+        assert!(api.affine_self_division(-1.0, 1.0, 8).is_err());
+        assert_eq!(api.audit().len(), 8);
+        let actions = api.actions();
+        for name in [
+            "ec_count_points",
+            "lll_reduce",
+            "ntt_convolution",
+            "affine_self_division",
+        ] {
+            assert!(
+                actions.iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        let mut denied = AgentApi::new(Calculator::new(), AgentPermissions::denied());
+        assert!(denied.ec_count_points(1, 1, 5, 1).is_err());
+        assert!(denied.lll_reduce("1,0;0,1", 2).is_err());
+        assert!(denied.ntt_convolution("1", "1", 3).is_err());
+        assert!(denied.affine_self_division(1.0, 2.0, 4).is_err());
     }
 }
