@@ -1582,7 +1582,7 @@ pub fn host_module_for_config_key(key: &str) -> Option<&'static str> {
         "storage.sense" | "storage.cleanup_schedule" => "storage",
         "accessibility.high_contrast" | "accessibility.text_scale_pct" => "accessibility",
         "time.time_format" | "time.date_format" | "time.first_day" => "time_language",
-        // Round-2 surfaces: core keys the builders overlay.
+        // Round-2 surfaces: core keys the reconstruction overlays.
         "power.plan" | "power.battery_saver" | "power.screen_off_min" | "power.sleep_min" => {
             "power"
         }
@@ -1596,7 +1596,7 @@ pub fn host_module_for_config_key(key: &str) -> Option<&'static str> {
     })
 }
 
-fn host_step_id(module: &str) -> &'static str {
+pub(crate) fn host_step_id(module: &str) -> &'static str {
     match module {
         "input" => "host.input",
         "accessibility" => "host.accessibility",
@@ -2734,9 +2734,20 @@ mod tests {
             host_module_for_config_key("ext.notifications.global.banners_enabled"),
             Some("notifications")
         );
+        // Applet host surfaces (advanced / explorer_options /
+        // speech) apply through the applet-backend sync, not a
+        // batch host step: mapping them here would double-apply.
         assert_eq!(
             host_module_for_config_key("ext.advanced.env.expand_preview"),
-            Some("advanced")
+            None
+        );
+        assert_eq!(
+            host_module_for_config_key("ext.explorer_options.explorer.show_hidden"),
+            None
+        );
+        assert_eq!(
+            host_module_for_config_key("ext.speech.speech.enabled"),
+            None
         );
         assert_eq!(host_module_for_config_key("power.plan"), Some("power"));
         assert_eq!(
@@ -2745,6 +2756,13 @@ mod tests {
         );
         assert_eq!(host_step_id("notifications"), "host.notifications");
         assert_eq!(host_step_id("advanced"), "host.advanced");
+        // Round-2 non-applet pages are batch host surfaces too,
+        // each with its own step id (never host.unknown).
+        for module in crate::settings_applet_backends::NON_APPLET_HOST_EXECUTOR_MODULES {
+            let key = format!("ext.{module}.some.row");
+            assert_eq!(host_module_for_config_key(&key), Some(*module), "{key}");
+            assert_eq!(host_step_id(module), format!("host.{module}"), "{module}");
+        }
         let cfg = foundation::Config::new();
         // Dry run: host steps planned + gated, nothing executes.
         let runner = MockRunner::new();

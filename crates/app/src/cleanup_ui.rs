@@ -32,6 +32,11 @@ pub(crate) struct CleanupDlg {
     selected: usize,
     scroll: usize,
     confirm_trash: bool,
+    /// Fingerprint of the reviewed report + ticked set,
+    /// captured when the confirm arms; execution refuses if
+    /// it no longer matches, so what was reviewed is what
+    /// gets trashed.
+    confirm_fingerprint: Option<String>,
     note: String,
 }
 
@@ -85,6 +90,17 @@ impl CleanupDlg {
             .sum()
     }
 
+    fn reviewed_fingerprint(&self) -> Option<String> {
+        let report = self.report.as_ref()?;
+        let mut ticked: Vec<String> = self
+            .checked
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        ticked.sort();
+        Some(format!("{}:{}", report.fingerprint(), ticked.join("\n")))
+    }
+
     fn toggle_selected(&mut self) {
         let rows = self.rows();
         let Some(row) = rows.get(self.selected).copied() else {
@@ -116,6 +132,7 @@ impl CleanupDlg {
             }
         }
         self.confirm_trash = false;
+        self.confirm_fingerprint = None;
     }
 }
 
@@ -148,6 +165,7 @@ impl App {
             selected: 0,
             scroll: 0,
             confirm_trash: false,
+            confirm_fingerprint: None,
             note: String::new(),
         });
         self.focus = Focus::None;
@@ -195,8 +213,20 @@ impl App {
             return;
         }
         if !dlg.confirm_trash {
+            let fingerprint = dlg.reviewed_fingerprint();
             if let Some(dlg) = &mut self.cleanup_dlg {
                 dlg.confirm_trash = true;
+                dlg.confirm_fingerprint = fingerprint;
+            }
+            return;
+        }
+        if dlg.confirm_fingerprint.is_none()
+            || dlg.confirm_fingerprint != dlg.reviewed_fingerprint()
+        {
+            if let Some(dlg) = &mut self.cleanup_dlg {
+                dlg.confirm_trash = false;
+                dlg.confirm_fingerprint = None;
+                dlg.note = i18n::t("cleanui.confirm_stale");
             }
             return;
         }
@@ -225,6 +255,7 @@ impl App {
             }
             dlg.checked.retain(|p| !trashed.contains(p));
             dlg.confirm_trash = false;
+            dlg.confirm_fingerprint = None;
             dlg.note = summary;
             dlg.clamp();
         }
@@ -627,6 +658,7 @@ mod tests {
                 candidates,
                 totals,
                 skipped_hidden: 0,
+                excluded_entries: 0,
                 depth_limited_dirs: 0,
                 errors: Vec::new(),
                 error_count: 0,
@@ -639,6 +671,7 @@ mod tests {
             selected: 0,
             scroll: 0,
             confirm_trash: false,
+            confirm_fingerprint: None,
             note: String::new(),
         }
     }

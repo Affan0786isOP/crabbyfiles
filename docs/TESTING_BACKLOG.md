@@ -2299,22 +2299,88 @@ app, the testing still owed before the app can be called done.
       connect cancel lands only when the server answers or
       the core timeout fires, by design
 
-## Fold-in recount + Leap-12 / compat union (2026-12-19, chief lane 5)
-- [x] Release-facts recount offline: gallery 2,163 PNGs on
-      disk, catalog pin 691, 51 crates, suite 40 rows;
-      `packaging/check-release-facts.py` green after fixing
-      stale 2,154 claims / duplicated union lines
+## Swoop agent fold-in (2026-12-18, chief chunk 5, catalog 691 -> 739)
+- [ ] GUI/gallery proof for the wired verbs' surfaces in
+      Light/Dark/Glass where a GUI surface exists (Notes
+      recurring reminder, Archive edit dialog, Media playlist
+      import/export, PDF split, Store portability preview,
+      Task Manager inspector/efficiency/affinity, Image
+      Viewer strip-copy, Explorer cleanup dialog): headless
+      renders owed, gallery recount after
+- [ ] Real-host proof: task_manager efficiency/affinity on
+      real Linux/Windows processes (taskset/NtSetInformation
+      paths), process inspector against real /proc + Windows
+      process handles, strip-copy on real JPEG/PNG/WebP
+      photos, CardDAV preview against a real server listing,
+      backup rotation plan against a real signed job +
+      CLI execute round-trip, store import preview against a
+      real persisted store home
+- [ ] Agent-host/MCP live proof of the 13 verbs through the
+      host confirmation flow (offline registry dispatch
+      covered; host prompt rendering owed)
+
+## Settings display advertised-mode gate (2026-12-18, chief chunk 5)
+- [ ] Real-display proof: advertised resolution applies via
+      xrandr on a real X11 session, unadvertised stored value
+      shows the stored/not-advertised suffix and leaves the
+      mode untouched, orientation-only apply keeps the
+      preferred mode (offline unit tests cover the gate)
+- [ ] Route GUI display apply through `plan_display_mode`
+      runner/read-back chain (gate landed; read-back
+      verification still owed)
+
+## Integrator landing chunks 1-5 + Remy Leap-13 (2026-12-19, catalog 739 -> 761)
+- [ ] Chunk 1/2/4 test suites were NOT completed before
+      landing (load/OOM): run Explorer trash/cleanup +
+      Task Manager report, Browser PSL/CHIPS/forms +
+      Viewer PCX/XMP/metadata, Archive TAR.BZ2 + PDF/Media/
+      Store/Backup/Office GUI-adjacent suites offline and
+      record results; chunk 3 (3 crates check + 3 targeted
+      tests) and chunk 5 (agent check, bus/host/ttev subsets,
+      catalog pin, release-facts) had partial proof, with
+      pre-existing failures distinguished (calculator typo,
+      live undo env, gated facade verbs set-equality)
+- [ ] Integrator union proof: files.cleanup_plan categories/
+      fingerprint/protected-root + kind-aware exclusion
+      targeted tests, office 6-verb bus dispatch,
+      write_metadata_copy bus call/undo, process_report
+      redaction through the bus (offline registry covered
+      only by catalog pin + check at landing)
+- [ ] GUI Light/Dark/Glass renders + gallery indexing for
+      new surfaces (trash batch/health, CardDAV/scheduling/
+      reminder dialogs, PDF merge/split, XSPF, Store
+      portability, Backup editor, Office TOC/stats/slides,
+      cleanup dialog); gallery stays 2,163 until rendered
+- [ ] Real-hardware proof: Windows/macOS trash + cleanup
+      scan on a large profile, process_report on real
+      Linux/Windows processes, XMP embed on real
+      JPEG/PNG/WebP photos, CardDAV against a real server
+
+## Integrator union: lane 5 onto main bad4bee4 (2026-12-19)
+- [ ] Full `cargo test -p crabby-shell` suite at end gate
+      on the union tree (targeted journal/search/registry/
+      deeplink/apply-engine subsets run offline at union;
+      CI stays disabled_manually)
+- [ ] Real-host proof: journal undo/redo on applet-backend
+      pages (advanced / explorer_options / speech) resyncs
+      backend state and re-runs the host executor on
+      GNOME/Windows/macOS; host-page undo re-applies;
+      backend-write undo stored-only copy in the GUI
 - [ ] Remy Leap-12 surfaces (Paint/Text Editor/Terminal/
-      Calculator/Clock/Clipboard): full offline test suites
-      per crate at end gate, Light/Dark/Glass renders for
-      new UI states, real-input proof on Windows/macOS
+      Calculator/Clock/Clipboard): full offline suites per
+      crate at end gate, Light/Dark/Glass renders for new
+      UI states, real-input proof on Windows/macOS
 - [ ] Compat union status bridges (VM/prefix/profile/
       gaming/learn/image): live QEMU guest + real
       Proton/Wine prefix proof; fixture/status-seam
       evidence only so far
 - [ ] Agent catalog bus dispatch for every verb counted in
-      the 691 pin (facade-only verbs still owed dispatch
+      the 761 pin (facade-only verbs still owed dispatch
       tests where noted in `crates/crabby-agent/src/apps.rs`)
+- [ ] Light/Dark/Glass captures owed for Leap-14 and Glint
+      depth-superset surfaces landed on main without
+      renders (gallery still 2,163); #695 Clock landed in
+      bad4bee4, its surfaces included
 
 ## Settings round-2 registry wiring (2026-12-19, chief lane 5)
 - [ ] Real-host proof for the twelve round-2 surfaces:
@@ -2330,10 +2396,10 @@ app, the testing still owed before the app can be called done.
       subsets run offline this cycle)
 
 ## Shell/Settings/Search depth: journal + deep links (2026-12-19, chief lane 5)
-- [ ] Undo/redo from the Settings GUI surface (keyboard +
-      button) with Light/Dark/Glass status lines; journal
-      restore is library-wired and unit-tested, no GUI
-      affordance yet
+- [ ] Undo/redo GUI affordances (Ctrl+Z / Ctrl+Shift+Z /
+      Ctrl+Y, Search actions, CLI) real-input proof with
+      Light/Dark/Glass status lines (see affordances
+      section below)
 - [ ] Real-host proof: undo on a host-module page re-applies
       through the executor on GNOME/Windows/macOS;
       backend-write row undo stored-only copy verified in
@@ -2356,49 +2422,6 @@ app, the testing still owed before the app can be called done.
       lines; CLI `settings undo|redo|journal` against a
       seeded journal on GNOME/Windows/macOS
 
-## Integrator landing on main 4417231e: owed evidence (2026-12-19, chief lane 5 fold-in)
-Branch-side record of what the chief chunks 1-5 + Remy
-Leap-13 landing (`6155e7c6`, then #688/#690 to `4417231e`)
-still owes; `origin/main` carries the same items in its
-swoop/display-gate/integrator sections — at union keep one
-copy, not both. This branch (base `b1c42fc2`, catalog 691
-measured) does not contain that code, so none of it is
-verified here; main measures catalog 761, gallery 2,163
-PNGs on both trees (no screenshot diff).
-- [ ] Chunk 1/2/4 offline test suites (Explorer trash/
-      cleanup + Task Manager report; Browser PSL/CHIPS/
-      forms + Viewer PCX/XMP/metadata; Archive TAR.BZ2 +
-      PDF/Media/Store/Backup/Office) — not completed
-      before landing (load/OOM); chunk 3/5 partial proof
-      only, pre-existing failures distinguished there
-- [ ] Integrator union proof: `files.cleanup_plan`
-      categories/fingerprint/protected-root + kind-aware
-      exclusion targeted tests; office 6-verb bus
-      dispatch; `image_viewer.write_metadata_copy` bus
-      call/undo; `task_manager.process_report` redaction
-      through the bus (catalog pin + check only at
-      landing)
-- [ ] Remy Leap-13 (Paint/Text Editor/Terminal/Calculator/
-      Clock/Clipboard, #685-#690) full offline suites at
-      end gate; Calculator/Clipboard fix commits
-      (55d64c97/86fc6367) targeted proof recorded there
-- [ ] GUI Light/Dark/Glass renders + gallery indexing for
-      the new chunk/Leap-13 surfaces (trash batch/health,
-      CardDAV/scheduling/reminder dialogs, PDF merge/
-      split, XSPF, Store portability, Backup editor,
-      Office TOC/stats/slides, cleanup dialog); gallery
-      stays 2,163 until rendered
-- [ ] Real-hardware proof: Windows/macOS trash + cleanup
-      scan on a large profile, process_report on real
-      Linux/Windows processes, XMP embed on real photos,
-      CardDAV against a real server, advertised-mode
-      display gate on a real X11 session
-- [ ] At union of this lane: catalog pin/docs 691 -> 761
-      in one move with the verb code, release-facts
-      re-run green on the union tree; journal undo/redo
-      surfaces re-checked against the 761 catalog (this
-      lane added no verbs)
-
 ## Shell/Settings/Search hostile-input hardening (2026-12-19, chief lane 5)
 - [ ] Real-input proof: Search overlay with a host corpus
       containing duplicate installed-app/recent ids and
@@ -2413,23 +2436,3 @@ PNGs on both trees (no screenshot diff).
 - [ ] Full `cargo test -p crabby-shell` suite at end gate
       (targeted journal/search/registry subsets run
       offline this cycle; see commit message for results)
-
-## Integrator union owed: lane 5 vs main 28abbb9c (2026-12-19 05:11 EST cycle)
-- [ ] Push-last union next cycle (branch ahead 7 incl. this note /
-      behind 134, base b1c42fc2): union CHANGELOG.md
-      and this file (changed both sides), resolve
-      settings_registry.rs overlap by hand — main-side
-      search/host-row changes plus this lane's bounded
-      scan, deterministic tie-break and journal peek
-      status must all survive; search_overlay_model.rs
-      and settings_change_history.rs are branch-only
-- [ ] On the union tree: catalog pin/docs 691 -> 761
-      in one move, packaging/check-release-facts.py
-      green, targeted crabby-shell journal/search/
-      registry subsets re-run, then full suite at the
-      end gate (CI stays disabled_manually)
-- [ ] Light/Dark/Glass captures owed for Leap-14 and
-      Glint depth-superset surfaces landed on main
-      without renders (gallery still 2,163 both trees);
-      #695 Clock was still pending at claim time, so
-      its surfaces join this list when it lands

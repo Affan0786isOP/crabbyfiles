@@ -35,9 +35,9 @@
 //! read-to-EOF on a keep-alive stream.
 //!
 //! Honest limits: no socket/TLS dialing here (host owns it, as
-//! with ManageSieve), no Digest auth, no OAuth flow, no GUI
-//! dialog paints [`CardDavSyncModel`] yet, and no real-server
-//! proof — mock-stream tested only.
+//! with ManageSieve; the Mail GUI dials since Chunk 3), no
+//! Digest auth, no OAuth flow, and no real-server proof —
+//! mock-stream tested only.
 
 use std::io::{Read, Write};
 

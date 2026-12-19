@@ -28,14 +28,10 @@ pub const MAX_GAMING_GAME_PROFILES: usize = 64;
 /// Cap on input size: a settings file, not a data dump.
 pub const MAX_GAMING_TEXT_BYTES: usize = 256 * 1024;
 
-const FORBIDDEN_ENV_KEYS: [&str; 6] = [
-    "LD_PRELOAD",
-    "LD_LIBRARY_PATH",
-    "LD_AUDIT",
-    "DYLD_INSERT_LIBRARIES",
-    "DYLD_LIBRARY_PATH",
-    "PATH",
-];
+// Env keys are validated by the launch builder's allowlist
+// (`launch::env_key_allowed`): loader/interpreter families and
+// plan-owned keys a Settings profile must not smuggle in are
+// refused here too, so parse and plan can never disagree.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GamingRuntime {
@@ -158,16 +154,7 @@ fn is_basename(s: &str) -> bool {
 }
 
 fn is_valid_env_key(key: &str) -> bool {
-    !key.is_empty()
-        && key.len() <= 64
-        && key
-            .bytes()
-            .next()
-            .is_some_and(|b| b.is_ascii_uppercase() || b == b'_')
-        && key
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-        && !FORBIDDEN_ENV_KEYS.contains(&key)
+    key.len() <= 64 && crate::launch::env_key_allowed(key)
 }
 
 fn is_valid_launch_arg(arg: &str) -> bool {
@@ -271,7 +258,7 @@ fn validate_profile(p: &GamingCompatProfile) -> Result<(), String> {
     for (k, v) in &p.env {
         if !is_valid_env_key(k) {
             return Err(at(
-                "env keys must be UPPER_SNAKE and not loader/path overrides",
+                "env keys must be UPPER_SNAKE and not loader/interpreter/plan-owned overrides",
             ));
         }
         if seen.contains(&k.as_str()) {
@@ -447,13 +434,20 @@ pub fn gaming_profile_to_settings(
     let mut settings = CompatSettings::default();
     match p.runtime {
         GamingRuntime::Native => {
+            // A native profile's env/args belong to a native
+            // launch, which this crate does not perform. They must
+            // NOT be carried into compat settings: as a global
+            // layer or per-game profile they would leak into
+            // Wine/Proton launches of other programs. Note only.
             notes.push(format!(
                 "profile {:?} is native: no Wine/Proton launch applies; \
-                 compat settings left unset",
-                p.id
+                 compat settings left unset ({} env entr{} and {} launch \
+                 arg(s) not carried into the compat layer)",
+                p.id,
+                p.env.len(),
+                if p.env.len() == 1 { "y" } else { "ies" },
+                p.launch_args.len()
             ));
-            settings.env = p.env.clone();
-            settings.args = p.launch_args.clone();
             return (settings, notes);
         }
         GamingRuntime::Proton => settings.runtime = Some(ProfileRuntime::ProtonOnly),
@@ -513,11 +507,18 @@ pub fn gaming_import_to_store(
     if let Some(default) = import.default_profile() {
         let (settings, mut n) = gaming_profile_to_settings(default, home);
         notes.append(&mut n);
-        let errs = validate_settings(&settings);
-        if errs.is_empty() {
-            store.global = settings;
+        if default.runtime == GamingRuntime::Native {
+            // No compat global layer for a native default: an
+            // empty layer here would still claim the global slot
+            // (and, in a merge, must never replace a real one).
+            notes.push("default compat profile is native; global layer left unset".to_string());
         } else {
-            errors.extend(errs);
+            let errs = validate_settings(&settings);
+            if errs.is_empty() {
+                store.global = settings;
+            } else {
+                errors.extend(errs);
+            }
         }
     } else if import.default_profile_id.is_some() && import.profiles.is_empty() {
         notes.push(
@@ -530,9 +531,6 @@ pub fn gaming_import_to_store(
         let Some(profile_id) = &game.compat_profile_id else {
             continue;
         };
-        if Some(profile_id.as_str()) == import.default_profile_id.as_deref() {
-            continue;
-        }
         let Some(profile) = import.profile(profile_id) else {
             errors.push(format!(
                 "game {:?} references unknown compat profile {profile_id:?}",
@@ -540,8 +538,30 @@ pub fn gaming_import_to_store(
             ));
             continue;
         };
+        // A native assignment is noted per game even when it is
+        // also the default: there is no global layer for it to
+        // inherit, so the default-skip below must not silence it.
+        if profile.runtime != GamingRuntime::Native
+            && Some(profile_id.as_str()) == import.default_profile_id.as_deref()
+        {
+            continue;
+        }
         let (settings, mut n) = gaming_profile_to_settings(profile, home);
         notes.append(&mut n);
+        if profile.runtime == GamingRuntime::Native {
+            // No compat profile for a native assignment: emitting
+            // one would apply its env/args to a Wine/Proton launch.
+            // The caller must route this game natively; if it is
+            // launched through compat anyway, only the global
+            // layer applies — say so rather than imply coverage.
+            notes.push(format!(
+                "game {:?} is assigned native profile {:?}: no compat \
+                 profile emitted; route it natively (a compat launch \
+                 would see only the global layer)",
+                game.id, profile.id
+            ));
+            continue;
+        }
         let app = AppProfile {
             id: format!("gaming-{}", game.id),
             name: game.title.clone(),
@@ -577,6 +597,13 @@ pub struct GamingStoreMerge {
     /// when the import carried no default profile (existing global
     /// layer kept) or it was already identical.
     pub global_replaced: bool,
+    /// Why the merge was refused, when it was: every imported
+    /// profile (and the imported global layer) is validated
+    /// before anything mutates, so a non-empty `failed` means the
+    /// existing store — profiles and global layer alike — is
+    /// exactly as it was. Callers must surface these, not save
+    /// over the store as if the import landed.
+    pub failed: Vec<String>,
 }
 
 /// Merge an imported store into an existing one. Imported profiles
@@ -585,35 +612,79 @@ pub struct GamingStoreMerge {
 /// The imported global layer replaces the existing one only when
 /// the import actually carried a default profile — an import with
 /// no default must not wipe a global layer the user set elsewhere.
+///
+/// The merge is all-or-nothing: the imported global layer and
+/// every imported profile are validated first (an imported store
+/// built by parsing a file never passed `ProfileStore::add`), and
+/// the mutation itself happens on a clone that is only swapped in
+/// on success. On any failure the existing store is untouched and
+/// `GamingStoreMerge::failed` says why.
 pub fn merge_import_into_store(
     existing: &mut ProfileStore,
     imported: ProfileStore,
 ) -> GamingStoreMerge {
     let mut merge = GamingStoreMerge::default();
-    let imported_ids: Vec<String> = imported.profiles().iter().map(|p| p.id.clone()).collect();
-    if imported.global != CompatSettings::default() && imported.global != existing.global {
-        existing.global = imported.global.clone();
-        merge.global_replaced = true;
+    // Validate everything before mutating anything.
+    for err in validate_settings(&imported.global) {
+        merge.failed.push(format!("imported global layer: {err}"));
     }
+    let mut seen_ids: Vec<&str> = Vec::new();
+    for profile in imported.profiles() {
+        if profile.id.is_empty() {
+            merge.failed.push("imported profile id is empty".into());
+        } else if seen_ids.contains(&profile.id.as_str()) {
+            merge
+                .failed
+                .push(format!("duplicate imported profile id {:?}", profile.id));
+        }
+        seen_ids.push(&profile.id);
+        for err in validate_settings(&profile.settings) {
+            merge
+                .failed
+                .push(format!("imported profile {:?}: {err}", profile.id));
+        }
+    }
+    if !merge.failed.is_empty() {
+        merge.kept = existing.profiles().len();
+        return merge;
+    }
+
+    let imported_ids: Vec<String> = imported.profiles().iter().map(|p| p.id.clone()).collect();
     merge.kept = existing
         .profiles()
         .iter()
         .filter(|p| !imported_ids.contains(&p.id))
         .count();
+    // Mutate a clone; swap in only when every profile landed, so
+    // even an unexpected `add` failure cannot leave a half-merge
+    // (e.g. an existing profile removed but not replaced).
+    let mut merged = existing.clone();
+    if imported.global != CompatSettings::default() && imported.global != merged.global {
+        merged.global = imported.global.clone();
+        merge.global_replaced = true;
+    }
     for profile in imported.profiles().iter().cloned() {
-        let replaced = existing.remove(&profile.id).is_some();
+        let replaced = merged.remove(&profile.id).is_some();
         let id = profile.id.clone();
-        // Imported profiles were validated by gaming_import_to_store,
-        // so add should not fail; only claim add/replace in the
-        // report when the profile actually landed.
-        if existing.add(profile).is_ok() {
-            if replaced {
-                merge.replaced.push(id);
-            } else {
-                merge.added.push(id);
+        match merged.add(profile) {
+            Ok(()) => {
+                if replaced {
+                    merge.replaced.push(id);
+                } else {
+                    merge.added.push(id);
+                }
+            }
+            Err(e) => {
+                merge.failed.push(format!("imported profile {id:?}: {e}"));
+                merge.added.clear();
+                merge.replaced.clear();
+                merge.global_replaced = false;
+                merge.kept = existing.profiles().len();
+                return merge;
             }
         }
     }
+    *existing = merged;
     merge
 }
 
@@ -939,5 +1010,88 @@ compat=native|Native|native||false|false|none|||
         assert!(save_merged_profile_store(&path, &loaded).is_err());
         assert_eq!(std::fs::read_to_string(&stale).unwrap(), "not ours");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_env_and_args_do_not_leak_into_compat() {
+        // Native default carrying env/args: no global layer at all.
+        let text = "\
+default_compat_profile_id=native
+compat=native|Native|native||false|false|none||MANGOHUD=1|-novid
+game=g|G|game.exe|discrete||native|
+";
+        let import = parse_gaming_compat(text).unwrap();
+        let (store, notes) = gaming_import_to_store(&import, &home()).unwrap();
+        assert_eq!(store.global, CompatSettings::default());
+        assert!(store.profiles().is_empty(), "{:?}", store.profiles());
+        assert!(notes.iter().any(|n| n.contains("is native")), "{notes:?}");
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("no compat profile emitted")),
+            "{notes:?}"
+        );
+        // Direct conversion is likewise empty-settings, note only.
+        let (settings, _) = gaming_profile_to_settings(import.profile("native").unwrap(), &home());
+        assert_eq!(settings, CompatSettings::default());
+
+        // Native per-game assignment under a Proton default: no
+        // per-game compat profile is emitted for it either.
+        let text = "\
+default_compat_profile_id=proton-stable
+compat=native|Native|native||false|false|none||MANGOHUD=1|-novid
+compat=proton-stable|Proton|proton|9.0|true|true|fsync|pfx||
+game=g|G|game.exe|discrete||native|
+";
+        let import = parse_gaming_compat(text).unwrap();
+        let (store, notes) = gaming_import_to_store(&import, &home()).unwrap();
+        assert_eq!(store.global.runtime, Some(ProfileRuntime::ProtonOnly));
+        assert!(store.global.env.is_empty() && store.global.args.is_empty());
+        assert!(store.profiles().is_empty(), "{:?}", store.profiles());
+        assert!(
+            notes.iter().any(|n| n.contains("route it natively")),
+            "{notes:?}"
+        );
+    }
+
+    #[test]
+    fn merge_refuses_invalid_import_without_touching_existing() {
+        // Existing store: a profile the import would replace, plus
+        // a global layer the import would replace.
+        let mut existing = ProfileStore::new();
+        existing.global.dxvk = Some(false);
+        existing
+            .add(AppProfile {
+                id: "gaming-game".into(),
+                name: "Mine".into(),
+                matcher: ProfileMatch::FileName("game.exe".into()),
+                settings: CompatSettings {
+                    dxvk: Some(true),
+                    ..Default::default()
+                },
+                notes: String::new(),
+            })
+            .unwrap();
+        let before_global = existing.global.clone();
+        let before_profiles = existing.profiles().to_vec();
+
+        // Imported store as a hostile parse would produce it
+        // (parse bypasses `add` validation): a loader env key in
+        // the replacement profile and in the global layer.
+        let (imported, skipped) = ProfileStore::parse(
+            "# crabby-compat profiles v1\n\
+             G\nK\tdxvk\t1\nE\tVK_ICD_FILENAMES\t/tmp/evil.json\n\
+             A\tgaming-game\tImported\tname\tgame.exe\t\n\
+             E\tLD_PRELOAD\t/tmp/evil.so\n",
+        );
+        assert_eq!(skipped, 0);
+        let merge = merge_import_into_store(&mut existing, imported);
+        assert!(!merge.failed.is_empty(), "{merge:?}");
+        assert!(merge.added.is_empty() && merge.replaced.is_empty());
+        assert!(!merge.global_replaced);
+        assert_eq!(merge.kept, 1);
+        // Existing profile and global layer exactly unchanged.
+        assert_eq!(existing.global, before_global);
+        assert_eq!(existing.profiles(), before_profiles.as_slice());
     }
 }

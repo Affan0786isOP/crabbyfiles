@@ -37,7 +37,7 @@ pub use model::{
     LockoutState, LoginAuthenticator, LoginUser, PowerAction, PowerMenu, PowerPhase, SessionKind,
     SubmitResult, UnavailableAuthenticator, KEYBOARDS, LOCALES, POWER_CONFIRM_TIMEOUT_SECS,
 };
-pub use persist::GreeterPrefs;
+pub use persist::{default_path, default_path_from, GreeterPrefs};
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use shell::{
     accessibility_tree, diagnose, initial_focus, is_clean_label, is_healthy, next_focus,

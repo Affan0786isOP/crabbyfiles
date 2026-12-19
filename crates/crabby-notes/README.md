@@ -294,9 +294,11 @@ a network service or MCP endpoint.
 ## Not yet (honest stubs)
 
 - Reminders do not fire while the app is closed (no daemon /
-  OS notification integration) and there is no custom
-  date-time picker (presets + snooze in the GUI; arbitrary
-  instants via the agent `set_reminder` verb). Recurring
+  OS notification integration). Custom instants: since Chunk
+  3 (2026-12-18) the Remind panel accepts a typed
+  `YYYY-MM-DD HH:MM` UTC time (strict real-calendar parsing)
+  beside the presets + snooze; arbitrary instants also via
+  the agent `set_reminder` verb. No graphical date picker. Recurring
   reminders landed 2026-12-18: daily/weekly/monthly/yearly
   with interval, optional remaining-count/until and an
   anchor day (Jan 31 -> Feb 28 -> Mar 31); marking done

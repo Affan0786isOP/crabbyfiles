@@ -338,6 +338,10 @@ pub fn export_csv(services: &[Service]) -> String {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Health {
+    /// Unix seconds the underlying list was captured (0 = unknown);
+    /// `health()` stamps computation time, AgentApi overwrites with
+    /// its list capture time.
+    pub captured_at: i64,
     pub counts: Counts,
     pub unknown: usize,
     pub masked: usize,
@@ -364,6 +368,7 @@ pub fn health(services: &[Service]) -> Health {
         "all discovered services healthy".to_string()
     };
     Health {
+        captured_at: crate::now_unix_secs(),
         counts,
         unknown,
         masked,

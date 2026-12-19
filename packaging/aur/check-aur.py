@@ -135,6 +135,13 @@ def main():
         return 1
     pkg = parse_pkgbuild(pkgbuild)
     src = parse_srcinfo(srcinfo)
+    # Bash assignment is last-wins but parse_pkgbuild takes the
+    # first match: a second pkgver=/depends= appended to the
+    # PKGBUILD would build something this checker never saw.
+    for name in SCALARS + ARRAYS:
+        if len(re.findall(rf"^{name}=", pkgbuild, re.M)) > 1:
+            err(f"{name} assigned more than once in PKGBUILD "
+                "(bash last-wins; checker reads the first)")
 
     for name in SCALARS + ARRAYS:
         if pkg.get(name) != src.get(name):

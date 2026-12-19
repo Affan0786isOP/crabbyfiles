@@ -7,6 +7,8 @@
 //!             [--view tiling|overview|alttab|snap|dialog]
 //!   crabby-wm --render out.png   (headless screenshot)
 //!   crabby-wm --list-windows     (real X11/EWMH readout)
+//!   crabby-wm --publish-foreground-app FILE [--watch-secs N]
+//!             (foreground-app seam producer, EWMH/Wayland-fed)
 //! Env equivalents: CRABBY_WM_THEME / _VIEW / _RENDER.
 //!
 //! Honest scope: the windows on the canvas are model windows.
@@ -1512,10 +1514,22 @@ struct Args {
     control: Option<String>,
     yes: bool,
     display: Option<String>,
+    publish_foreground_app: Option<String>,
+    watch_secs: Option<u64>,
     help: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
+    parse_args_from(std::env::args().skip(1))
+}
+
+/// Strict parser: unknown flags, duplicates, values attached
+/// to boolean flags, empty/missing values (a following
+/// `--flag` is never swallowed as a value; use `--flag=value`
+/// for a value that starts with `--`), and conflicting modes
+/// are all usage errors. `--help` still wins over mode
+/// conflicts, but not over syntax errors.
+fn parse_args_from(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut a = Args {
         theme: None,
         view: None,
@@ -1525,24 +1539,47 @@ fn parse_args() -> Result<Args, String> {
         control: None,
         yes: false,
         display: None,
+        publish_foreground_app: None,
+        watch_secs: None,
         help: false,
     };
-    let mut it = std::env::args().skip(1);
+    let mut it = args.into_iter().collect::<Vec<_>>().into_iter();
     while let Some(arg) = it.next() {
         let (key, inline) = match arg.split_once('=') {
             Some((k, v)) => (k.to_string(), Some(v.to_string())),
             None => (arg.clone(), None),
         };
+        // A value flag's value: inline `--flag=value`, else the
+        // next argument unless it looks like another flag.
         let value =
-            |it: &mut std::iter::Skip<std::env::Args>, name: &str| -> Result<String, String> {
-                inline
-                    .clone()
-                    .or_else(|| it.next())
-                    .ok_or_else(|| format!("{name} needs a value"))
+            |it: &mut std::vec::IntoIter<String>, name: &str| -> Result<String, String> {
+                let v = match inline.clone() {
+                    Some(v) => v,
+                    None => match it.next() {
+                        Some(next) if !next.starts_with("--") => next,
+                        _ => return Err(format!("{name} needs a value")),
+                    },
+                };
+                if v.is_empty() {
+                    return Err(format!("{name} needs a non-empty value"));
+                }
+                Ok(v)
             };
+        let no_value = |name: &str| -> Result<(), String> {
+            if inline.is_some() {
+                return Err(format!("{name} takes no value"));
+            }
+            Ok(())
+        };
         match key.as_str() {
-            "--help" | "-h" => a.help = true,
+            "--help" | "-h" => {
+                no_value("--help")?;
+                a.help = true;
+            }
             "--theme" => {
+                if a.theme.is_some() {
+                    return Err("duplicate --theme".into());
+                }
                 let v = value(&mut it, "--theme")?;
                 a.theme = Some(
                     chrome::theme_from_str(&v)
@@ -1550,6 +1587,9 @@ fn parse_args() -> Result<Args, String> {
                 );
             }
             "--view" => {
+                if a.view.is_some() {
+                    return Err("duplicate --view".into());
+                }
                 let v = value(&mut it, "--view")?;
                 if v.eq_ignore_ascii_case("dialog") {
                     a.dialog = true;
@@ -1560,15 +1600,119 @@ fn parse_args() -> Result<Args, String> {
                     })?);
                 }
             }
-            "--render" => a.render = Some(value(&mut it, "--render")?),
-            "--list-windows" => a.list_windows = true,
-            "--control" => a.control = Some(value(&mut it, "--control")?),
-            "--yes" => a.yes = true,
-            "--display" => a.display = Some(value(&mut it, "--display")?),
+            "--render" => {
+                if a.render.is_some() {
+                    return Err("duplicate --render".into());
+                }
+                a.render = Some(value(&mut it, "--render")?);
+            }
+            "--list-windows" => {
+                no_value("--list-windows")?;
+                if a.list_windows {
+                    return Err("duplicate --list-windows".into());
+                }
+                a.list_windows = true;
+            }
+            "--control" => {
+                if a.control.is_some() {
+                    return Err("duplicate --control".into());
+                }
+                a.control = Some(value(&mut it, "--control")?);
+            }
+            "--yes" => {
+                no_value("--yes")?;
+                if a.yes {
+                    return Err("duplicate --yes".into());
+                }
+                a.yes = true;
+            }
+            "--display" => {
+                if a.display.is_some() {
+                    return Err("duplicate --display".into());
+                }
+                let v = value(&mut it, "--display")?;
+                if v.chars().any(char::is_control) {
+                    return Err(format!("invalid --display {v:?} (control characters)"));
+                }
+                a.display = Some(v);
+            }
+            "--publish-foreground-app" => {
+                if a.publish_foreground_app.is_some() {
+                    return Err("duplicate --publish-foreground-app".into());
+                }
+                a.publish_foreground_app = Some(value(&mut it, "--publish-foreground-app")?);
+            }
+            "--watch-secs" => {
+                if a.watch_secs.is_some() {
+                    return Err("duplicate --watch-secs".into());
+                }
+                let v = value(&mut it, "--watch-secs")?;
+                a.watch_secs = Some(parse_watch_secs(&v)?);
+            }
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
     }
+    if !a.help {
+        let modes = [
+            a.list_windows,
+            a.control.is_some(),
+            a.render.is_some(),
+            a.publish_foreground_app.is_some(),
+        ]
+        .iter()
+        .filter(|m| **m)
+        .count();
+        if modes > 1 {
+            return Err(
+                "--list-windows, --control, --render and --publish-foreground-app are mutually exclusive"
+                    .into(),
+            );
+        }
+        if a.watch_secs.is_some() && a.publish_foreground_app.is_none() {
+            return Err("--watch-secs requires --publish-foreground-app".into());
+        }
+        if a.yes && a.control.is_none() {
+            return Err("--yes requires --control".into());
+        }
+        if a.display.is_some()
+            && !a.list_windows
+            && a.control.is_none()
+            && a.publish_foreground_app.is_none()
+        {
+            return Err(
+                "--display requires --list-windows, --control or --publish-foreground-app".into(),
+            );
+        }
+        if (a.theme.is_some() || a.view.is_some())
+            && (a.list_windows || a.control.is_some() || a.publish_foreground_app.is_some())
+        {
+            return Err(
+                "--theme/--view apply to the GUI and --render, not to --list-windows, --control or --publish-foreground-app"
+                    .into(),
+            );
+        }
+    }
     Ok(a)
+}
+
+/// `--watch-secs N`: canonical decimal, 5..=120. The bounds
+/// are the seam contract: poll no faster than 5s, and never
+/// let the stamp age past the 120s producer refresh cadence
+/// between checks.
+fn parse_watch_secs(v: &str) -> Result<u64, String> {
+    let canonical = !v.is_empty()
+        && v.bytes().all(|b| b.is_ascii_digit())
+        && (v.len() == 1 || !v.starts_with('0'));
+    let n: u64 = if canonical {
+        v.parse()
+            .map_err(|_| format!("invalid --watch-secs {v:?} (5..=120)"))?
+    } else {
+        return Err(format!("invalid --watch-secs {v:?} (5..=120)"));
+    };
+    if !(5..=120).contains(&n) {
+        return Err(format!("invalid --watch-secs {v:?} (5..=120)"));
+    }
+    Ok(n)
 }
 
 const HELP: &str = "\
@@ -1579,6 +1723,8 @@ Usage: crabby-wm [--theme light|dark|glass]
                  [--render out.png]
                  [--list-windows [--display :0]]
                  [--control SPEC [--yes] [--display :0]]
+                 [--publish-foreground-app FILE
+                    [--watch-secs N] [--display :0]]
 
   --theme <name>   Light, Dark or Glass (default: light;
                    env CRABBY_WM_THEME works too)
@@ -1588,7 +1734,35 @@ Usage: crabby-wm [--theme light|dark|glass]
                    (env CRABBY_WM_RENDER too)
   --list-windows   List real windows read-only from the
                    X11/EWMH window manager and exit
-  --display <name> X display for --list-windows/--control
+  --display <name> X display for --list-windows/--control/
+                   --publish-foreground-app (with the last,
+                   pins the X11 readout even in a Wayland
+                   session)
+  --publish-foreground-app <file>
+                   Publish the foreground app identity to
+                   the shell's foreground-app seam file and
+                   exit. X11: the EWMH active window's
+                   WM_CLASS class. Wayland session (no
+                   --display): the activated toplevel's
+                   app_id via zwlr_foreign_toplevel_manager_v1
+                   (wlroots compositors; GNOME/KDE do not
+                   offer it). Never a window title. Explicit
+                   'none' when no identity is established
+                   (no EWMH WM / no manager global, no or
+                   minimized active window, invalid class/
+                   app_id). The parent directory must exist;
+                   symlinks are refused. On a readout error,
+                   'none' is still published (fail closed)
+                   and the exit code is 1.
+  --watch-secs <n> With --publish-foreground-app only:
+                   keep publishing until killed, on identity
+                   change or when the stamp is 60s old. X11
+                   re-checks every n seconds (5..=120);
+                   Wayland holds the compositor connection
+                   and wakes on activation changes, using n
+                   as the reconnect cadence after an error.
+                   A readout error publishes 'none' and
+                   keeps watching; a publish error exits 1.
   --control <spec> EWMH control request, DRY RUN unless --yes:
                    activate:ID | minimize:ID | close:ID |
                    moveresize:ID:x,y,w,h |
@@ -1607,8 +1781,11 @@ The canvas windows are a model desktop. The host probe in
 the sidebar reads the real session/DRM/compositor state on
 Linux, --list-windows reads the real EWMH window list, and
 --control (gated, dry-run by default) can ask the host WM to
-focus/move/restate/close real windows. The GUI itself does
-not drive control yet. Closing always asks first.
+focus/move/restate/close real windows, and
+--publish-foreground-app feeds the shell's foreground-app
+seam from the same EWMH readout, or from the compositor's
+foreign-toplevel readout in a Wayland session. The GUI
+itself does not drive control yet. Closing always asks first.
 ";
 
 /// `--control`: dry-run by default. Sending requires `--yes`
@@ -1657,6 +1834,199 @@ fn run_control(spec: &str, yes: bool, display: Option<&str>) -> i32 {
                 eprintln!("crabby-wm: {e}");
                 1
             }
+        }
+    }
+}
+
+/// One X11 foreground reading: the identity to publish,
+/// plus the snapshot error when the readout itself failed
+/// or no EWMH WM answered. An error reading always carries
+/// `None` — publish explicit `none`, fail closed, never the
+/// last known identity.
+fn read_foreground_identity(display: Option<&str>) -> (Option<String>, Option<String>) {
+    match crabby_wm::ewmh_list_windows(display) {
+        Ok(snap) if snap.supported => (crabby_wm::foreground_identity_from_snapshot(&snap), None),
+        Ok(snap) => (
+            None,
+            Some(format!(
+                "no EWMH window manager answered on {}",
+                snap.display
+            )),
+        ),
+        Err(e) => (None, Some(e)),
+    }
+}
+
+/// Publish one reading when the seam needs it (identity
+/// change or stamp refresh), naming any readout error that
+/// came with it. `Err` means the publish itself failed and
+/// the producer should exit — a supervisor should restart
+/// a producer that cannot write its seam.
+fn publish_foreground_reading(
+    path: &std::path::Path,
+    pid: u32,
+    published: &mut Option<crabby_wm::PublishedForeground>,
+    identity: Option<String>,
+    readout_error: Option<&str>,
+) -> Result<(), ()> {
+    let now = crabby_wm::now_unix().max(0) as u64;
+    if !crabby_wm::should_publish_foreground(published.as_ref(), identity.as_deref(), now) {
+        return Ok(());
+    }
+    match crabby_wm::publish_foreground_app(path, identity.as_deref(), pid, now) {
+        Ok(_) => {
+            let name = identity.as_deref().unwrap_or("none (explicit)");
+            match readout_error {
+                None => println!("published foreground app {name} to {path:?}"),
+                Some(e) => {
+                    eprintln!("crabby-wm: {e}; published foreground app {name} to {path:?}")
+                }
+            }
+            *published = Some(crabby_wm::PublishedForeground {
+                app: identity,
+                epoch_secs: now,
+            });
+            Ok(())
+        }
+        Err(e) => {
+            match readout_error {
+                None => eprintln!("crabby-wm: could not publish foreground app: {e}"),
+                Some(read_e) => {
+                    eprintln!("crabby-wm: {read_e}; and could not publish foreground app none: {e}")
+                }
+            }
+            Err(())
+        }
+    }
+}
+
+/// `--publish-foreground-app` on X11: one-shot, or a watch
+/// loop re-reading the EWMH snapshot every `watch_secs`.
+/// Exit 0 on publish (explicit `none` included), 1 on
+/// snapshot/publish error. On a snapshot error `none` is
+/// still published first (fail closed for the family gate)
+/// and the error is named; in watch mode a snapshot error
+/// keeps watching (the X session may come back).
+fn run_publish_foreground_app_x11(
+    path: &std::path::Path,
+    display: Option<&str>,
+    watch_secs: Option<u64>,
+) -> i32 {
+    let pid = std::process::id();
+    let mut published: Option<crabby_wm::PublishedForeground> = None;
+    loop {
+        let (identity, snapshot_error) = read_foreground_identity(display);
+        if publish_foreground_reading(
+            path,
+            pid,
+            &mut published,
+            identity,
+            snapshot_error.as_deref(),
+        )
+        .is_err()
+        {
+            return 1;
+        }
+        match watch_secs {
+            None => return if snapshot_error.is_some() { 1 } else { 0 },
+            Some(secs) => std::thread::sleep(Duration::from_secs(secs)),
+        }
+    }
+}
+
+/// `--publish-foreground-app` on Wayland: one-shot, or a
+/// watch loop holding the compositor connection and waking
+/// on activation changes. Same exit and fail-closed rules
+/// as the X11 producer: an unsupported/unreachable/broken
+/// compositor publishes explicit `none` (exit 1 one-shot);
+/// in watch mode it keeps retrying on the `watch_secs`
+/// cadence (the compositor may come back), and a publish
+/// error exits. While connected, the poll slice is the
+/// watch cadence capped at the seam's stamp-refresh age,
+/// so an unchanged identity is still republished in time
+/// and a change is published as it commits, not at the
+/// next tick.
+fn run_publish_foreground_app_wayland(path: &std::path::Path, watch_secs: Option<u64>) -> i32 {
+    let pid = std::process::id();
+    let mut published: Option<crabby_wm::PublishedForeground> = None;
+    loop {
+        let mut conn = match crabby_wm::WaylandForeground::connect_env(
+            crabby_wm::WAYLAND_FOREGROUND_HANDSHAKE_TIMEOUT,
+        ) {
+            Ok(conn) => conn,
+            Err(e) => {
+                if publish_foreground_reading(path, pid, &mut published, None, Some(&e)).is_err() {
+                    return 1;
+                }
+                match watch_secs {
+                    None => return 1,
+                    Some(secs) => {
+                        std::thread::sleep(Duration::from_secs(secs));
+                        continue;
+                    }
+                }
+            }
+        };
+        if publish_foreground_reading(path, pid, &mut published, conn.identity(), None).is_err() {
+            return 1;
+        }
+        let Some(secs) = watch_secs else {
+            return 0;
+        };
+        loop {
+            let now = crabby_wm::now_unix().max(0) as u64;
+            let stamp_age = published
+                .as_ref()
+                .map(|p| now.saturating_sub(p.epoch_secs))
+                .unwrap_or(crabby_wm::FOREGROUND_REFRESH_SECS);
+            let slice = secs
+                .min(
+                    crabby_wm::FOREGROUND_REFRESH_SECS
+                        .saturating_sub(stamp_age)
+                        .max(1),
+                )
+                .max(1);
+            match conn.poll(Duration::from_secs(slice)) {
+                Ok(_) => {
+                    if publish_foreground_reading(path, pid, &mut published, conn.identity(), None)
+                        .is_err()
+                    {
+                        return 1;
+                    }
+                }
+                Err(e) => {
+                    if publish_foreground_reading(path, pid, &mut published, None, Some(&e))
+                        .is_err()
+                    {
+                        return 1;
+                    }
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_secs(secs));
+    }
+}
+
+/// `--publish-foreground-app`: pick the readout for the
+/// session (see `select_foreground_source`: `--display`
+/// pins X11, a Wayland session uses the compositor's
+/// foreign-toplevel readout, anything else is X11/EWMH)
+/// and run it.
+fn run_publish_foreground_app(path: &str, display: Option<&str>, watch_secs: Option<u64>) -> i32 {
+    let path = std::path::Path::new(path);
+    let wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
+    let session_type = std::env::var("XDG_SESSION_TYPE").ok();
+    match crabby_wm::select_foreground_source(
+        display,
+        wayland_display.as_deref(),
+        session_type.as_deref(),
+    ) {
+        crabby_wm::ForegroundSource::Wayland => {
+            run_publish_foreground_app_wayland(path, watch_secs)
+        }
+        crabby_wm::ForegroundSource::X11 => {
+            run_publish_foreground_app_x11(path, display, watch_secs)
         }
     }
 }
@@ -1736,6 +2106,10 @@ fn main() {
     }
     if let Some(spec) = &args.control {
         let code = run_control(spec, args.yes, args.display.as_deref());
+        std::process::exit(code);
+    }
+    if let Some(path) = &args.publish_foreground_app {
+        let code = run_publish_foreground_app(path, args.display.as_deref(), args.watch_secs);
         std::process::exit(code);
     }
     let kind = args
@@ -1828,6 +2202,144 @@ fn main() {
             draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
             window.present(fb.pixels(), pw, ph);
             dirty = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    fn parse(argv: &[&str]) -> Result<Args, String> {
+        parse_args_from(argv.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn publish_and_watch_parse() {
+        let a = parse(&["--publish-foreground-app", "/tmp/fg.txt"]).unwrap();
+        assert_eq!(a.publish_foreground_app.as_deref(), Some("/tmp/fg.txt"));
+        assert_eq!(a.watch_secs, None);
+        let a = parse(&[
+            "--publish-foreground-app=/tmp/fg.txt",
+            "--watch-secs",
+            "30",
+            "--display",
+            ":0",
+        ])
+        .unwrap();
+        assert_eq!(a.watch_secs, Some(30));
+        assert_eq!(a.display.as_deref(), Some(":0"));
+        // Bounds are inclusive.
+        assert_eq!(
+            parse(&["--publish-foreground-app", "f", "--watch-secs=5"])
+                .unwrap()
+                .watch_secs,
+            Some(5)
+        );
+        assert_eq!(
+            parse(&["--publish-foreground-app", "f", "--watch-secs=120"])
+                .unwrap()
+                .watch_secs,
+            Some(120)
+        );
+        // A value starting with `--` works in inline form.
+        let a = parse(&["--publish-foreground-app=--odd-name"]).unwrap();
+        assert_eq!(a.publish_foreground_app.as_deref(), Some("--odd-name"));
+    }
+
+    #[test]
+    fn watch_secs_is_strict() {
+        for bad in [
+            "0",
+            "4",
+            "121",
+            "030",
+            "+30",
+            "-30",
+            "30.0",
+            " 30",
+            "30 ",
+            "abc",
+            "999999999999999999999",
+        ] {
+            let argv = ["--publish-foreground-app", "f", "--watch-secs", bad];
+            // A leading-dash value is not swallowed as a value.
+            assert!(parse(&argv).is_err(), "{bad:?}");
+            let inline = format!("--watch-secs={bad}");
+            assert!(
+                parse(&["--publish-foreground-app", "f", &inline]).is_err(),
+                "{bad:?} inline"
+            );
+        }
+    }
+
+    #[test]
+    fn publish_conflicts_and_duplicates_are_usage_errors() {
+        for argv in [
+            vec!["--watch-secs", "30"],
+            vec!["--publish-foreground-app"],
+            vec!["--publish-foreground-app", "--watch-secs", "30"],
+            vec!["--publish-foreground-app="],
+            vec![
+                "--publish-foreground-app",
+                "a",
+                "--publish-foreground-app",
+                "b",
+            ],
+            vec![
+                "--publish-foreground-app",
+                "a",
+                "--watch-secs",
+                "30",
+                "--watch-secs",
+                "31",
+            ],
+            vec!["--publish-foreground-app", "a", "--list-windows"],
+            vec!["--publish-foreground-app", "a", "--control", "activate:1"],
+            vec!["--publish-foreground-app", "a", "--render", "out.png"],
+            vec!["--publish-foreground-app", "a", "--yes"],
+            vec!["--publish-foreground-app", "a", "--theme", "dark"],
+            vec!["--publish-foreground-app", "a", "--view", "tiling"],
+            vec![
+                "--publish-foreground-app",
+                "a",
+                "--display",
+                ":0",
+                "--display",
+                ":1",
+            ],
+            vec!["--publish-foreground-app", "a", "--bogus"],
+            vec!["--publish-foreground-app", "a", "positional"],
+        ] {
+            assert!(parse(&argv).is_err(), "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn existing_modes_stay_strict() {
+        // Previously-working invocations still parse.
+        assert!(parse(&[]).is_ok());
+        assert!(parse(&["--theme", "glass", "--view", "alttab"]).is_ok());
+        assert!(parse(&["--view", "overview", "--render", "out.png"]).is_ok());
+        assert!(parse(&["--list-windows", "--display", ":0"]).is_ok());
+        assert!(parse(&["--control", "close:0x200", "--yes"]).is_ok());
+        assert!(parse(&["--help"]).unwrap().help);
+        // Help wins over mode conflicts, not syntax errors.
+        assert!(parse(&["--help", "--list-windows", "--control", "activate:1"]).is_ok());
+        for argv in [
+            vec!["--list-windows=x"],
+            vec!["--yes=true", "--control", "activate:1"],
+            vec!["--help=x"],
+            vec!["--list-windows", "--list-windows"],
+            vec!["--theme", "dark", "--theme", "light"],
+            vec!["--list-windows", "--control", "activate:1"],
+            vec!["--yes"],
+            vec!["--display", ":0"],
+            vec!["--render"],
+            vec!["--render", "--theme", "dark"],
+            vec!["--bogus"],
+        ] {
+            assert!(parse(&argv).is_err(), "{argv:?}");
         }
     }
 }

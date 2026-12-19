@@ -196,7 +196,7 @@ pub fn edited_name(display_name: &str, spec: CreateSpec) -> String {
 }
 
 /// The writable spec that keeps an opened archive's format
-/// where one exists (ZIP/TAR/TAR.GZ/TAR.XZ/7Z); read-only
+/// where one exists (ZIP/TAR/TAR.GZ/TAR.XZ/TAR.BZ2/7Z); read-only
 /// containers (RAR/ar/cpio/ISO, single-file wrappers) edit
 /// into ZIP, which the plan/report format label states.
 pub fn edit_spec_for(format: ArchiveFormat, level: crate::CompressionLevel) -> CreateSpec {
@@ -205,6 +205,7 @@ pub fn edit_spec_for(format: ArchiveFormat, level: crate::CompressionLevel) -> C
         ArchiveFormat::Tar => CreateFormat::Tar,
         ArchiveFormat::Gzip => CreateFormat::TarGz,
         ArchiveFormat::Xz => CreateFormat::TarXz,
+        ArchiveFormat::Bzip2 => CreateFormat::TarBz2,
         ArchiveFormat::SevenZip => CreateFormat::SevenZip,
         _ => CreateFormat::Zip,
     };

@@ -7,74 +7,25 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
-### Integrator recount: main 28abbb9c vs this branch (2026-12-19 05:11 EST cycle, chief lane 5)
-- **Main moved again while this lane built offline**:
-  `origin/main` fetched this cycle is `28abbb9c` (Glint
-  depth-superset + Remy Leap-14 merges #693/#694/#696;
-  #695 Clock still pending at claim time). This branch
-  (`chief/0011-lane5`, base `b1c42fc2`) is ahead 7 (incl. this note) /
-  behind 134 commits and is deliberately not rebased,
-  pushed or PR'd this cycle; push-last integrator
-  landing is next cycle while other chief lanes finish
-  offline.
-- **Shared-file counts, re-measured both trees**:
-  catalog pin **761** typed actions on `origin/main`,
-  **691** on this branch (this lane added no verbs;
-  pin/docs move to 761 only at union with the verb
-  code); gallery **2,163** PNGs under `screenshots/`
-  on both trees (Leap-14 surfaces landed without new
-  renders, Light/Dark/Glass captures owed);
-  `CHANGELOG.md` 3,956 lines on main vs 4,043 here
-  (before this note), `docs/TESTING_BACKLOG.md`
-  2,357 vs 2,415 — both
-  shared files changed on both sides since base, so
-  union (not overwrite) at landing.
-  `packaging/check-release-facts.py` green on this
-  tree: catalog 691, suite 40 rows, 2163 screenshots,
-  51 crates.
-- **Known union overlap**: `settings_registry.rs`
-  changed on both sides since base, including the
-  `search` function (main-side ranking/host rows vs
-  this lane's bounded scan + deterministic tie-break
-  + journal peek status); `search_overlay_model.rs`
-  and `settings_change_history.rs` changed only here.
-  Owed union evidence is listed in
-  `docs/TESTING_BACKLOG.md`.
-- CI remains all `disabled_manually`; nothing here
-  re-enables or triggers it, and no outreach, email,
-  spending, signing or store step is implied.
-
-### Integrator fold-in note: main 4417231e vs this branch (2026-12-19, chief lane 5)
-- **Main moved while this lane was offline**: `origin/main`
-  is now `4417231e` (integrator landing `6155e7c6` of chief
-  chunks 1-5 + Remy Leap-13 #685-#687/#689, then #688/#690
-  merged; PR queue 0 at claim time). This branch
-  (`chief/0011-lane5`, base `b1c42fc2`) does not contain
-  those landings and is not rebased; the integrator unions
-  at push-last.
-- **Catalog delta, measured both sides**: `origin/main`
-  re-measured **761 typed actions** (`CATALOG_PIN` in
-  `crates/crabby-agent/src/apps.rs` on that tree: 739
-  2026-12-18 fold-in + 6 office verbs +
-  `task_manager.process_report` +
-  `image_viewer.write_metadata_copy` + 14 facade-action
-  descriptors). This branch's tree still measures **691**
-  (its pin, README, architecture, checklist and draft
-  notes agree; `packaging/check-release-facts.py` green:
-  catalog 691, suite 40 rows, 2163 screenshots, 51
-  crates). The +70 difference is exactly the verbs this
-  branch does not have yet; the pin and doc claims move
-  to 761 at union, not before — claiming 761 on this
-  tree would be false. This lane added no agent verbs.
-- **Gallery identical both sides**: 2,163 PNGs on disk in
-  `screenshots/` on this branch and on `origin/main`
-  (no screenshot diff between the trees); Leap-13/chunk
-  surfaces landed without new renders, so Light/Dark/
-  Glass captures for them remain owed (see
-  `docs/TESTING_BACKLOG.md`).
-- CI remains all `disabled_manually`; nothing here
-  re-enables or triggers it, and no outreach, spending,
-  signing or store step is implied by this note.
+### Integrator union: chief lane 5 onto main bad4bee4 (2026-12-19)
+- **Lane 5 (Shell+Settings+Search) merged with
+  `origin/main` `bad4bee4`** (merge, not rebase): journal
+  undo/redo (GUI/Search/CLI), hostile-input hardening and
+  search caps unioned onto main's depth wiring. Main's
+  fold-in truth kept everywhere: catalog **761 typed
+  actions**, gallery **2,163 screenshots**; the lane's
+  stale 691 recount entries were dropped, not merged.
+  Main already carried the round-2 host-executor dispatch
+  (17 registry surfaces + 3 applet surfaces), the bounded
+  checked settings loader and colon-row deep links, so
+  those lane duplicates yielded to main's versions; lane
+  payload kept: change-journal wiring, case-insensitive
+  deep-link schemes, hostile bare-id refusal, core-key
+  batch mapping + double-apply guard, search/journal
+  hardening. No new agent verbs. Offline targeted
+  crabby-shell tests only; full suite + real-host proof
+  owed in `docs/TESTING_BACKLOG.md` (CI stays
+  disabled_manually).
 
 ### Shell/Settings/Search: hostile-input hardening (2026-12-19, chief lane 5)
 - **Planted settings journal cannot rewrite history**:
@@ -106,8 +57,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   materialized as Search overlay rows cap at 512 with
   labels cleaned like every other title (a control-char
   label drops its row). No new agent verbs; catalog
-  unchanged on this branch (691; 761 on main, see the
-  fold-in note above).
+  unchanged (761 typed actions, 2,163 screenshots).
 
 ### Shell/Settings/Search: journal undo/redo affordances (2026-12-19)
 - **Undo/redo reachable**: the Settings change journal now
@@ -134,8 +84,9 @@ version (currently 0.2.0, pre-release; packaging prep on
   dropped, owner-only atomic save, bounded load), and
   `undo_last_ext_write` / `redo_last_ext_write` restore the
   previous override — host-module pages re-apply through
-  their executor, backend-write rows restore stored-only
-  and say so. A planted journal naming a core key is
+  their executor, applet-backend pages resync backend state
+  (plus host executor where one exists), and other
+  backend-write rows restore stored-only and say so. A planted journal naming a core key is
   refused; undo can only touch extension overrides. The
   journal model previously had no writer.
 - **Batch double-apply fixed**: a config key with a precise
@@ -156,64 +107,104 @@ version (currently 0.2.0, pre-release; packaging prep on
   an arbitrarily large planted file.
 
 ### Settings round-2 host-executor registry wiring (2026-12-19)
-- **All twenty host surfaces wired end to end**: the twelve
-  round-2 executors (notifications, power, devices, gaming,
-  accounts, personalization, sound, display, system &
-  update, explorer options, speech, advanced/environment)
-  now run through the same single
-  `settings_registry::host_apply_outcome` entry point as
-  round 1 — every confirmed write and each page's localized
-  "Apply to host now" button. Model reconstruction from
-  persisted overrides (native-id to model-key mapping,
-  choice labels slugified, on/off and percent translated,
-  parser-rejected values dropped rather than poisoning the
-  page), core-value overlays (power, bluetooth/printer,
-  game mode/capture, auto-login, reduce-motion/taskbar
-  clock, volume/mute, update channel), applet-backend
-  state for explorer options/speech/advanced, no
-  double-apply for rows with their own backend leg, and
-  one confirmation-gated `host.<module>` batch step per
-  changed round-2 surface. MockRunner/fixture evidence
-  only; real-host proof owed. Salvaged from the 19:41
-  chief lane-5 bundle and landed on current main.
+- **All twenty host surfaces wired end to end**: main's
+  depth wiring already dispatched the nine round-2 non-applet
+  pages through `settings_applet_backends::
+  non_applet_host_outcome` (fail-closed reconstruction) and
+  explorer options / speech / advanced through the
+  applet-backend dispatch after state sync; this lane's
+  duplicate registry builders were dropped at union in
+  favour of that single dispatch (no double-apply). What
+  the lane adds on top: core-key batch mapping for the
+  round-2 surfaces (power plan/timeouts, bluetooth/printer,
+  game mode/capture, auto-login, taskbar clock,
+  volume/mute/system sounds, update channel) with the
+  batch double-apply guard (a key with a precise core plan
+  does not also trigger the whole-page executor), stable
+  `host.<module>` step ids, and journal undo/redo resync
+  for applet-backend pages. MockRunner/fixture evidence
+  only; real-host proof owed.
 
-### Fold-in recount + Remy Leap-12 / compat union landing (2026-12-19)
-- **Shared-file truth recount (chief lane 5 integrator)**:
-  gallery re-measured at **2,163 PNGs** on disk
-  (`screenshots/README.md` header/refs/disk already exact);
-  stale 2,154 claims and duplicated union lines fixed in
-  `README.md`, `docs/ARCHITECTURE.md`,
-  `docs/RELEASE_CHECKLIST.md` and the v0.2.0 draft notes.
-  Agent catalog re-verified at **691 typed actions**
-  (`CATALOG_PIN` in `crates/crabby-agent/src/apps.rs`);
-  `packaging/check-release-facts.py` green (catalog 691,
-  suite 40 rows, 2163 screenshots, 51 crates). Duplicated
-  union sections in this changelog (installer recovery
-  identity re-probe, Tasks Leap-1, Disk Management)
-  de-duplicated; no content dropped.
-- **Remy Leap-12 app depth landed** (PRs #679-#684):
-  Paint (3D LUTs, tone curves, Poisson blending/matting,
-  contours/offset, Delaunay/Voronoi), Text Editor (rope
-  core, patience/histogram diff, bracket repair, phonetic
-  spell, workspace restore planning), Terminal (VT stream
-  reassembler, secret redaction, history-file parser, tmux
-  control-mode model, damage planner), Calculator (BigInt,
-  PDE finite differences, HMM, global optimisation,
-  time-series depth), Clock (full RRULE depth, scheduling
-  optimisation, planetary/eclipse astronomy, multi-zone
-  DST planning, time-series analytics) and Clipboard
-  (markdown, cards, fuzzy search, handoff, schedule),
-  including Glint cross-review fixes (stale-offset/overflow
-  guards, non-ASCII card date-time refusal, i64::MIN bound
-  checks, bounded damage merging/history/redaction spans).
-- **Compat union landing**: 26 push-last Glint branches
-  union-integrated (VM guest/display/network/disk/firmware/
-  resources/shared-folders/TPM/VFIO/Looking Glass status
-  bridges, prefix lifecycle/drive/run/status, profile
-  copy/show, gaming/learn/image status, family-gate and
-  session-services freshness seams, recovery hardening);
-  fixture/status-seam evidence only, live QEMU/hardware
-  proof still owed in `docs/TESTING_BACKLOG.md`.
+### Integrator landing: chief chunks 1-5 + Remy Leap-13 (2026-12-19)
+- **One push-at-last landing** onto `b1c42fc2`: Remy Leap-13
+  Paint/Text Editor/Terminal/Calculator/Clock/Clipboard
+  (#685-#690) and chief offline chunks 1-5 (Explorer
+  trash batch/sort/prune/health + cleanup fingerprint;
+  Browser PSL/CHIPS/image-button/scrolling; Viewer
+  PCX/XMP/hue-gray-sepia; Mail CardDAV dialog+sync, Calendar
+  scheduling dialog, Notes custom reminder; Archive TAR.BZ2,
+  PDF merge/split GUI, Media XSPF GUI, Store portability
+  GUI, Backup editor, Office TOC/stats/slides GUI; swoop
+  fold-in + Settings display gate). Glint had no open PRs
+  (local offline union still in progress, nothing pushed).
+- **`files.cleanup_plan` unioned to one implementation**:
+  kind-aware in-walk policy exclusion + broken-link grant
+  check (chunk 5) with categories filter, protected-root
+  refusal, and plan fingerprint (chunk 1); flattened
+  response carries scanned_at/depth_limited/complete.
+  Excluded entries are counted only, never named; nothing
+  is trashed by the verb.
+- **New verbs wired honestly, none faked**:
+  `task_manager.process_report` (redacted by default;
+  unredacted paths/cmdline need the cmdline grant, audited),
+  `image_viewer.write_metadata_copy` (XMP embed into a new
+  crabby-export copy, host-confirmation, undo deletes the
+  tagged copy), and office `writer_toc` / `writer_stats` /
+  `writer_insert_toc` / `slides_find` / `slides_replace_all`
+  / `slides_timing` (sensitive reads; writes confirm-gated,
+  not bus-undoable).
+- **Catalog re-measured 761** (739 fold-in + 6 office +
+  process_report + write_metadata_copy + 14 facade-action
+  descriptors auto-counted from main/Remy Leap-12/13 since
+  the chunk base); pin updated everywhere (apps.rs, bus/
+  host/ttev tests, README, architecture, checklist, draft
+  notes). Gallery recounted exact: header == disk == 2,163
+  PNGs, every disk path indexed, no drift.
+- Proof owed is recorded in `docs/TESTING_BACKLOG.md`
+  (chunk 1/2/4 test suites unrun at landing, GUI
+  Light/Dark/Glass renders, real-hardware proof). CI stays
+  off; nothing signed, published, or outreached.
+
+### Settings display advertised-mode gate (2026-12-18, chief chunk 5)
+- **Unadvertised resolutions no longer reach xrandr**: the
+  direct GUI apply paths (`apply_display_mode` and the
+  `display.resolution` backend suffix) now check
+  `display_mode_advertised` first. When the monitor advertises
+  a mode list, a stored resolution outside it stays stored
+  with an honest in-row suffix ("not an advertised mode for
+  this monitor") instead of a doomed/unsafe xrandr call; no
+  monitor detected is named too. An empty mode list (probe
+  learned nothing) keeps the previous validated-attempt
+  behavior. No new agent verbs; catalog stays 739.
+### Swoop agent fold-in: catalog recount 739 (2026-12-18)
+- **Thirteen swoop verbs wired into the agent bus**, none
+  faked: `notes.set_recurring_reminder` (exact undo incl.
+  recurrence anchor), `mail.carddav_sync_preview` (sensitive,
+  stateless), `archive.edit` (rename/delete/add/replace into
+  a new archive, undo deletes it), `backup.rotation_plan`
+  (plan only; execution stays CLI with the seed file),
+  `media.import_playlist` / `media.export_playlist` (export
+  sensitive: paths disclosed), `pdf.split_plan`,
+  `store.import_preview` (plan only; host store-home opt-in
+  via `P1Options.store_home`, refused without one), and
+  `files.cleanup_plan` (Explorer cleanup recommendations as
+  a read-only, policy-filtered plan; nothing trashed,
+  credential/denied/hidden excluded inside the walk and
+  counted only, escaping links excluded entirely) are newly
+  advertised (+9). `task_manager.process_inspector`
+  (sensitive), `task_manager.set_efficiency_mode`,
+  `task_manager.set_affinity`, and
+  `image_viewer.strip_metadata_copy` were already counted
+  unavailable and are now wired available (host-confirmation
+  for the writers; undo restores previous nice/mask or
+  deletes the stripped copy). Measured catalog 739 (the old 691 pin was stale by 39:
+  730 descriptors were actually registered at fold-in base,
+  +9 newly advertised here). Catalog pin 739 everywhere
+  (README, architecture, checklist, draft notes);
+  `packaging/check-release-facts.py` green. Gallery
+  recounted exact: header == refs == disk == 2,163; stale
+  2,154 claims in README/architecture/checklist/draft notes
+  fixed and duplicated count lines from merges removed.
 
 ### Explorer network + archive-open worker jobs (2026-12-18)
 - **Network locations no longer block the window**: connect,

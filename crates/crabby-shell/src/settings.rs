@@ -790,31 +790,24 @@ impl Settings {
     }
 }
 
-/// Hard cap for the settings document on every read path.
-/// The checked variant refuses whole-document writes past it;
-/// the lenient loader treats an oversized file as corrupt.
+/// Hard bound for the settings document, shared by the plain
+/// and checked loaders: a hostile/oversized file must never be
+/// read into memory whole, and must never be treated as an
+/// empty document a following write may replace.
 pub const MAX_SETTINGS_BYTES: u64 = 2 * 1024 * 1024;
 
-/// Bounded file read: `None` when missing, unreadable, not
-/// UTF-8, or larger than `cap` (a planted multi-GB settings
-/// file must not be slurped whole on every settings open).
-fn read_text_bounded(path: &Path, cap: u64) -> Option<String> {
-    use std::io::Read;
-    let mut f = std::fs::File::open(path).ok()?;
-    let mut buf = Vec::new();
-    f.by_ref().take(cap + 1).read_to_end(&mut buf).ok()?;
-    if buf.len() as u64 > cap {
-        return None;
-    }
-    String::from_utf8(buf).ok()
+/// The on-disk settings document, or an empty config when the file
+/// is missing/corrupt/oversized (never a startup failure). The
+/// read is bounded exactly like the checked loader; callers that
+/// write afterwards must use [`load_config_file_checked`] (or
+/// [`write_config_merged`], which does) so a corrupt original is
+/// refused, not silently replaced by the empty fallback.
+pub fn load_config_file() -> Config {
+    load_config_file_at(&Settings::file_path())
 }
 
-/// The on-disk settings document, or an empty config when the file
-/// is missing/corrupt/oversized (never a startup failure).
-pub fn load_config_file() -> Config {
-    read_text_bounded(&Settings::file_path(), MAX_SETTINGS_BYTES)
-        .and_then(|t| Config::parse(&t).ok())
-        .unwrap_or_default()
+fn load_config_file_at(path: &Path) -> Config {
+    load_config_file_checked_at(path).unwrap_or_default()
 }
 
 /// Checked variant for whole-document operations (import,
@@ -824,9 +817,12 @@ pub fn load_config_file() -> Config {
 /// following whole-document write destroy the recoverable
 /// original. Bounded read for the same reason.
 pub fn load_config_file_checked() -> Result<Config, String> {
+    load_config_file_checked_at(&Settings::file_path())
+}
+
+fn load_config_file_checked_at(path: &Path) -> Result<Config, String> {
     use std::io::Read;
-    let path = Settings::file_path();
-    let mut f = match std::fs::File::open(&path) {
+    let mut f = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Config::new()),
         Err(e) => return Err(format!("could not read {}: {e}", path.display())),
@@ -858,11 +854,20 @@ pub fn load_config_file_checked() -> Result<Config, String> {
 
 /// Overlay `owned` onto the on-disk document and write it back
 /// atomically, preserving every key the caller does not own.
+/// The disk document is loaded with the checked (bounded)
+/// loader: a corrupt/oversized file is refused with the
+/// original left byte-for-byte intact for recovery, never
+/// overwritten with the owned keys over an empty fallback —
+/// that was silent data loss for every other writer's keys.
 pub fn write_config_merged(owned: &Config) -> std::io::Result<()> {
-    let path = Settings::file_path();
-    let mut disk = load_config_file();
+    write_config_merged_at(&Settings::file_path(), owned)
+}
+
+fn write_config_merged_at(path: &Path, owned: &Config) -> std::io::Result<()> {
+    let mut disk = load_config_file_checked_at(path)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     disk.merge(owned);
-    write_config_atomic(&path, &disk)
+    write_config_atomic(path, &disk)
 }
 
 /// Replace the whole settings document atomically. Only for
@@ -3594,9 +3599,14 @@ pub fn is_sensitive(id: &str) -> bool {
 /// remembering to add it here.
 pub fn is_secret_id(id: &str) -> bool {
     let id = id.to_ascii_lowercase();
-    [
+    // Boolean policy rows about passwords are not secrets.
+    if id == "accounts.require_password_on_wake" {
+        return false;
+    }
+    if [
         "password",
         "passphrase",
+        "passwd",
         "secret",
         "token",
         "credential",
@@ -3610,10 +3620,17 @@ pub fn is_secret_id(id: &str) -> bool {
         "otp_code",
         "psk",
     ]
-        .iter()
-        .any(|needle| id.contains(needle))
-        // Boolean policy rows about passwords are not secrets.
-        && id != "accounts.require_password_on_wake"
+    .iter()
+    .any(|needle| id.contains(needle))
+    {
+        return true;
+    }
+    // Whole-segment matches for short needles that would
+    // false-positive as substrings (`keyboard`, `monkey`):
+    // `accounts.signin.pin`, `ext.accounts.auth.code`,
+    // `wifi.key`, `signing.key` are secret-shaped by segment.
+    id.split(|c: char| matches!(c, '.' | '_' | '-' | ':' | '/'))
+        .any(|segment| matches!(segment, "pin" | "auth" | "key" | "otp" | "pwd"))
 }
 
 /// Apply one interaction. Returns the effect + a status line.
@@ -4729,6 +4746,24 @@ pub fn xrandr_args(connector: &str, resolution: &str, orientation: &str) -> Opti
     ])
 }
 
+/// Whether `resolution` may be handed to xrandr for `monitor`:
+/// when the monitor advertises a mode list, only an advertised
+/// resolution is applied (an unadvertised stored value is kept
+/// stored, never forced — xrandr would reject it or, worse, a
+/// custom mode could drive the panel out of spec). An empty
+/// mode list means the probe learned nothing, so the validated
+/// resolution is attempted as before. Unparseable resolutions
+/// are never advertised.
+pub fn display_mode_advertised(monitor: &MonitorInfo, resolution: &str) -> bool {
+    if monitor.modes.is_empty() {
+        return Resolution::parse(resolution).is_some_and(|r| r.is_valid());
+    }
+    let Some(want) = Resolution::parse(resolution) else {
+        return false;
+    };
+    monitor.modes.iter().any(|m| m.resolution == want)
+}
+
 fn run_argv(argv: &[String]) -> bool {
     !argv.is_empty()
         && std::process::Command::new(&argv[0])
@@ -5060,8 +5095,13 @@ pub fn dynamic_backend_status(snap: &Snapshot, s: &Settings, id: &str, value: &s
                     .unwrap_or("no backend on this platform");
                 return format!(" (stored; {reason})");
             }
-            let connector = snap.monitors.first().map(|m| m.id.0.as_str()).unwrap_or("");
-            match xrandr_args(connector, value, &s.display_orientation) {
+            let Some(monitor) = snap.monitors.first() else {
+                return " (stored; no monitor detected)".into();
+            };
+            if !display_mode_advertised(monitor, value) {
+                return " (stored; not an advertised mode for this monitor)".into();
+            }
+            match xrandr_args(&monitor.id.0, value, &s.display_orientation) {
                 Some(argv) if run_argv(&argv) => " (applied via xrandr)".into(),
                 _ => " (stored; xrandr unavailable)".into(),
             }
@@ -5084,6 +5124,9 @@ pub fn apply_display_mode(snap: &Snapshot, s: &Settings) -> bool {
     } else {
         s.display_resolution.clone()
     };
+    if !display_mode_advertised(monitor, &resolution) {
+        return false;
+    }
     xrandr_args(&monitor.id.0, &resolution, &s.display_orientation)
         .map(|argv| run_argv(&argv))
         .unwrap_or(false)
@@ -5267,9 +5310,83 @@ pub struct AgentApi {
     pub permissions: AgentPermissions,
     /// When true (default), confirmed consequential sets also perform
     /// the system write (mimeapps.list, autostart file, rfkill,
-    /// lpoptions). Tests disable it to stay hermetic.
+    /// lpoptions). Tests disable it to stay hermetic. Extension
+    /// rows with a real backend (dispatched/host/applet/network/
+    /// sound/power/bluetooth-discoverable) refuse while this is
+    /// false instead of storing an override the backend never
+    /// applied.
     pub apply_system_writes: bool,
+    /// When true, stored extension-row writes/clear-override may
+    /// persist to the shared settings file even while
+    /// `apply_system_writes` is false (the live-persisting bus
+    /// adapter: the host persists the model, the shell applies
+    /// it). Default false, so a non-persisting adapter — and a
+    /// hermetic test facade with system writes off — never
+    /// writes the settings file through an ext row. A facade
+    /// with `apply_system_writes` on is live by definition and
+    /// may persist ext rows regardless of this flag.
+    pub persist_ext_writes: bool,
+    /// Policy backend roots for the `agent.access` policy gate.
+    /// `None` (default) reads the live roots; hosts/tests may
+    /// pin explicit roots. An explicitly Disabled policy
+    /// refuses agent writes even when Privacy > Agent access
+    /// is on.
+    pub policy_roots: Option<crate::settings_applet_backends::BackendRoots>,
     audit: Vec<AuditEntry>,
+}
+
+/// Why an extension row is a backend write (not a plain stored
+/// override), or `None` for a stored-only row. Mirrors the
+/// registry's `apply_write` branches: dispatched core rows, host
+/// modules, applet-backend modules (state file + external sync),
+/// and the exact network/sound/power/gaming/bluetooth rows whose
+/// write runs a system backend. The agent facade refuses these
+/// while `apply_system_writes` is false.
+fn ext_backend_write_reason(id: &str) -> Option<&'static str> {
+    if crate::settings_registry::core_dispatch_target(id).is_some() {
+        return Some("dispatched");
+    }
+    let module = id
+        .strip_prefix("ext.")
+        .and_then(|rest| rest.split('.').next())?;
+    if crate::settings_registry::is_host_module(module) {
+        return Some("host-surface");
+    }
+    if crate::settings_applet_backends::has_backend(module) {
+        return Some("applet-backend");
+    }
+    if matches!(
+        id,
+        "ext.devices.bluetooth.discoverable"
+            | "ext.network.network.wifi_enabled"
+            | "ext.network.network.airplane_mode"
+            | "ext.network.network.ethernet_enabled"
+            | "ext.network.network.wifi.auto_connect"
+            | "ext.network.network.wifi.mac_randomization"
+            | "ext.network.network.proxy.mode"
+            | "ext.network.network.dns.mode"
+            | "ext.network.network.firewall.enabled"
+            | "ext.network.network.firewall.profile"
+            | "ext.network.network.ip.v4_mode"
+            | "ext.network.network.ip.v6_mode"
+            | "ext.network.network.metered_default"
+            | "ext.network.network.hotspot.enabled"
+            | "ext.gaming.gaming.game_mode.enabled"
+            | "ext.sound.sound.mono_audio"
+            | "ext.sound.sound.spatial"
+            | "ext.sound.sound.virtual_surround"
+            | "ext.sound.sound.equalizer"
+            | "ext.sound.sound.bass_boost"
+            | "ext.sound.sound.loudness_equalization"
+            | "ext.sound.sound.noise_suppression"
+            | "ext.sound.sound.echo_cancellation"
+            | "ext.sound.sound.auto_gain_control"
+            | "ext.power.power.profile.ac"
+            | "ext.power.power.profile.battery"
+    ) {
+        return Some("backend-write");
+    }
+    None
 }
 
 impl AgentApi {
@@ -5279,6 +5396,8 @@ impl AgentApi {
             snapshot,
             permissions,
             apply_system_writes: true,
+            persist_ext_writes: false,
+            policy_roots: None,
             audit: Vec::new(),
         }
     }
@@ -5401,15 +5520,43 @@ impl AgentApi {
     }
 
     fn write_gate(&self) -> Result<(), String> {
+        self.check_agent_write(self.settings.agent_access)
+    }
+
+    /// The agent write gate against an explicit agent-access
+    /// state: permission, Privacy > Agent access, and the
+    /// `agent.access` policy (Disabled refuses even with the
+    /// privacy switch on; unconfigured keeps the switch as the
+    /// deciding gate). Settings import passes the on-disk
+    /// document's switch, which is authoritative for the file
+    /// being merged, instead of a possibly stale in-memory copy.
+    pub fn check_agent_write(&self, agent_access_on: bool) -> Result<(), String> {
         if !self.permissions.can_write {
             return Err("permission denied: agent has read-only access".into());
         }
-        if !self.settings.agent_access {
+        if !agent_access_on {
             return Err(
                 "agent access is off: enable Privacy > Agent access in Settings first".into(),
             );
         }
+        let roots = match &self.policy_roots {
+            Some(roots) => roots.clone(),
+            None => crate::settings_applet_backends::default_roots(),
+        };
+        if !crate::settings_applet_consumers::agent_access_allowed(&roots) {
+            return Err(
+                "agent access is disabled by policy (agent.access): \
+                 an administrator policy overrides Privacy > Agent access"
+                    .into(),
+            );
+        }
         Ok(())
+    }
+
+    /// Whether stored extension-row writes may touch the
+    /// settings file (see `persist_ext_writes`).
+    fn ext_writes_persist(&self) -> bool {
+        self.persist_ext_writes || self.apply_system_writes
     }
 
     /// Dry-run plan for [`AgentApi::set`]: validates the id and
@@ -5688,7 +5835,15 @@ impl AgentApi {
                     .map_err(|_| format!("expected a percent for {id}, got {value}"))?;
                 let effect = set_stepper_value(&mut self.settings, id, pct_value)
                     .ok_or_else(|| format!("{id} is not a stepper"))?;
-                let mut status = format!("{}: {pct_value}%", desc.label);
+                // Report the landed (clamped/quantized) value,
+                // never the requested percent: a 77% display
+                // scale request lands on the 75% grid point and
+                // the status must say so.
+                let landed = self
+                    .get(id)
+                    .map(|d| d.value)
+                    .unwrap_or_else(|_| format!("{pct_value}%"));
+                let mut status = format!("{}: {landed}", desc.label);
                 if self.apply_system_writes {
                     use crate::settings_backends as backends;
                     use crate::settings_backends_platform as platform_backends;
@@ -5807,20 +5962,24 @@ impl AgentApi {
             }
             _ => return Err(format!("{id} is not writable ({})", desc.kind)),
         };
-        if !self.apply_system_writes && crate::settings_registry::core_dispatch_target(id).is_some()
-        {
-            return Err("system writes disabled for agent: dispatched setting not changed".into());
-        }
-        if !self.apply_system_writes
-            && id
-                .strip_prefix("ext.")
-                .and_then(|rest| rest.split('.').next())
-                .map(crate::settings_registry::is_host_module)
-                .unwrap_or(false)
-        {
+        // Ext honesty gates, before any file write:
+        // a non-persisting facade must not write the settings
+        // file at all, and a backend-write row must refuse
+        // while system writes are off instead of storing an
+        // override its backend never applied.
+        if !self.ext_writes_persist() {
             return Err(
-                "system writes disabled for agent: host-surface setting not changed".into(),
+                "non-persisting agent adapter: extension setting not changed \
+                 (no settings file write)"
+                    .into(),
             );
+        }
+        if !self.apply_system_writes {
+            if let Some(reason) = ext_backend_write_reason(id) {
+                return Err(format!(
+                    "system writes disabled for agent: {reason} setting not changed"
+                ));
+            }
         }
         let status = crate::settings_registry::apply_write(&row, action, choice_value.as_deref())?;
         // Keep the in-process core settings in sync for
@@ -5895,6 +6054,25 @@ impl AgentApi {
                             return Ok(format!("Reset {id} (shared {core_id}) to its default"));
                         }
                         return Err(format!("{id} is not a resettable preference"));
+                    }
+                    // Clearing an override writes the settings
+                    // file: a non-persisting facade must not, and
+                    // a backend-write row must refuse while
+                    // system writes are off (the backend state
+                    // would keep the old value).
+                    if !self.ext_writes_persist() {
+                        return Err(
+                            "non-persisting agent adapter: extension setting not reset \
+                             (no settings file write)"
+                                .into(),
+                        );
+                    }
+                    if !self.apply_system_writes {
+                        if let Some(reason) = ext_backend_write_reason(id) {
+                            return Err(format!(
+                                "system writes disabled for agent: {reason} setting not reset"
+                            ));
+                        }
                     }
                     return match crate::settings_registry::clear_override(id) {
                         Ok(true) => Ok(format!("Reset {id} to its default")),
@@ -6439,21 +6617,25 @@ mod tests {
 
     #[test]
     fn bounded_config_read_rejects_oversized_and_non_utf8() {
+        // Both loaders share the 2 MiB bound: the checked loader
+        // refuses an oversized/non-UTF-8 document by name (never
+        // silently empty, which a following write could replace),
+        // and the lenient loader falls back to defaults without
+        // slurping the planted file whole.
         let base =
             std::env::temp_dir().join(format!("crabby-settings-bounded-{}", std::process::id()));
         std::fs::create_dir_all(&base).unwrap();
         let path = base.join("settings.toml");
         std::fs::write(&path, b"theme = \"dark\"\n").unwrap();
-        assert_eq!(
-            read_text_bounded(&path, 64).as_deref(),
-            Some("theme = \"dark\"\n")
-        );
+        assert!(load_config_file_checked_at(&path).is_ok());
         // One byte over the cap: refused, not truncated-parsed.
-        std::fs::write(&path, vec![b'x'; 65]).unwrap();
-        assert_eq!(read_text_bounded(&path, 64), None);
+        std::fs::write(&path, vec![b'x'; (MAX_SETTINGS_BYTES + 1) as usize]).unwrap();
+        let err = load_config_file_checked_at(&path).unwrap_err();
+        assert!(err.contains("exceeds"), "{err}");
+        assert!(load_config_file_at(&path).get_string("theme").is_none());
         std::fs::write(&path, [0xff, 0xfe]).unwrap();
-        assert_eq!(read_text_bounded(&path, 64), None);
-        assert_eq!(read_text_bounded(&base.join("missing.toml"), 64), None);
+        assert!(load_config_file_checked_at(&path).is_err());
+        assert!(load_config_file_checked_at(&base.join("missing.toml")).is_ok());
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -6626,6 +6808,15 @@ mod tests {
             .set("ext.accessibility.vision.reduce_motion", want, false)
             .unwrap_err()
             .contains("confirmation required"));
+        // Non-persisting facade: ext set/reset refuse before
+        // any settings-file write.
+        let err = api
+            .set("ext.accessibility.vision.reduce_motion", want, true)
+            .unwrap_err();
+        assert!(err.contains("non-persisting"), "{err}");
+        // Persisting adapter with system writes off: a
+        // host-surface (backend-write) row still refuses.
+        api.persist_ext_writes = true;
         let err = api
             .set("ext.accessibility.vision.reduce_motion", want, true)
             .unwrap_err();
@@ -6798,6 +6989,24 @@ mod tests {
             ]
         );
         assert!(xrandr_args("HDMI-A-1;evil", "1920x1080", "landscape").is_none());
+        // Advertised-mode gate: listed modes pass, unlisted or
+        // unparseable stored values never reach xrandr.
+        let monitor = &snap.monitors[0];
+        assert!(display_mode_advertised(monitor, "1920x1080"));
+        assert!(display_mode_advertised(monitor, "3840x2160"));
+        assert!(!display_mode_advertised(monitor, "800x600"));
+        assert!(!display_mode_advertised(monitor, "huge"));
+        // Unknown mode list (probe learned nothing): validated
+        // resolutions still attempt, invalid ones do not.
+        let mut unknown = monitor.clone();
+        unknown.modes.clear();
+        assert!(display_mode_advertised(&unknown, "800x600"));
+        assert!(!display_mode_advertised(&unknown, "12x9"));
+        // apply_display_mode refuses an unadvertised stored
+        // resolution without invoking xrandr.
+        let mut unadvertised = Settings::default();
+        unadvertised.display_resolution = "800x600".into();
+        assert!(!apply_display_mode(&snap, &unadvertised));
         assert!(confirmation_for("display.resolution", Action::Choice(0), &s, &snap).is_some());
         // Round-trip + corrupt fallback.
         let back = Settings::from_config(&Config::parse(&s.to_config().serialize()).unwrap());
@@ -6939,5 +7148,229 @@ mod tests {
         );
         assert_eq!(host_surface_module("display.scale"), None);
         assert_eq!(core_host_suffix(&s, "display.scale"), "");
+    }
+
+    fn temp_settings_path(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-settings-gates-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("settings.toml")
+    }
+
+    #[test]
+    fn merge_save_refuses_corrupt_and_oversized_preserving_original() {
+        // Corrupt: merge-save must refuse and leave the
+        // recoverable original byte-for-byte intact, not
+        // overwrite it with owned keys over an empty fallback.
+        let path = temp_settings_path("corrupt");
+        std::fs::write(&path, "[personalization\ntheme = ").unwrap();
+        let mut owned = Config::new();
+        owned.set("personalization.theme", ConfigValue::String("dark".into()));
+        let err = write_config_merged_at(&path, &owned).unwrap_err();
+        assert!(err.to_string().contains("corrupt"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "[personalization\ntheme = "
+        );
+        assert!(load_config_file_at(&path).flatten().is_empty());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+        // Oversized: plain loader is bounded (empty fallback,
+        // no whole-file read) and merge-save refuses, original
+        // preserved.
+        let path = temp_settings_path("oversized");
+        let big = format!("# {}\n", "x".repeat(MAX_SETTINGS_BYTES as usize));
+        std::fs::write(&path, &big).unwrap();
+        assert!(load_config_file_at(&path).flatten().is_empty());
+        assert!(load_config_file_checked_at(&path).is_err());
+        assert!(write_config_merged_at(&path, &owned).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), big);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+
+        // Valid: merge preserves other writers' keys.
+        let path = temp_settings_path("valid");
+        std::fs::write(
+            &path,
+            "[ext.gaming.game]\nmode = \"on\"\n[personalization]\ntheme = \"glass\"\n",
+        )
+        .unwrap();
+        write_config_merged_at(&path, &owned).unwrap();
+        let back = load_config_file_checked_at(&path).unwrap();
+        assert_eq!(back.get_string("ext.gaming.game.mode"), Some("on"));
+        assert_eq!(back.get_string("personalization.theme"), Some("dark"));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn secret_id_segments_pin_auth_key_masked() {
+        for id in [
+            "accounts.signin.pin",
+            "ext.accounts.auth.code",
+            "wifi.key",
+            "signing.key",
+            "account.user_pin",
+            "remote.auth",
+            "wifi.password",
+        ] {
+            assert!(is_secret_id(id), "{id}");
+        }
+        for id in [
+            "time.keyboard_layout",
+            "accounts.require_password_on_wake",
+            "personalization.theme",
+            "ext.input.keyboard.repeat_rate",
+        ] {
+            assert!(!is_secret_id(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn agent_write_gate_policy_disabled_overrides_agent_access() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!(
+            "crabby-settings-policy-{}-{nanos}",
+            std::process::id()
+        ));
+        let roots = crate::settings_applet_backends::BackendRoots {
+            state_dir: base.join("applets"),
+            config_home: base.join("config"),
+        };
+        std::fs::create_dir_all(&roots.state_dir).unwrap();
+        let mut policy = crate::settings_policy::PolicySettings::default();
+        policy
+            .set
+            .set(
+                crate::settings_policy::PolicyScope::Computer,
+                "agent.access",
+                crate::settings_policy::PolicyState::Disabled,
+            )
+            .unwrap();
+        std::fs::write(
+            crate::settings_applet_backends::state_file(&roots, "policy"),
+            policy.to_text(),
+        )
+        .unwrap();
+        let mut api = AgentApi::new(
+            Settings::default(),
+            test_snapshot(),
+            AgentPermissions {
+                can_read: true,
+                can_write: true,
+                require_confirmation: true,
+            },
+        );
+        api.apply_system_writes = false;
+        api.settings.agent_access = true;
+        api.policy_roots = Some(roots);
+        let err = api.set("personalization.theme", "dark", true).unwrap_err();
+        assert!(err.contains("disabled by policy"), "{err}");
+        assert_eq!(api.settings.theme, "glass");
+        // Import gate shares the same check.
+        assert!(api
+            .check_agent_write(true)
+            .unwrap_err()
+            .contains("disabled by policy"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ext_backend_rows_refuse_without_system_writes() {
+        // Classification mirrors the registry apply_write
+        // branches; stored-only rows stay allowed to persist.
+        // wifi_enabled is a backend write (dispatched to the
+        // core network row or via the network backend), never
+        // stored-only.
+        assert!(matches!(
+            ext_backend_write_reason("ext.network.network.wifi_enabled"),
+            Some("dispatched" | "backend-write")
+        ));
+        assert!(matches!(
+            ext_backend_write_reason("ext.devices.bluetooth.discoverable"),
+            Some("dispatched" | "backend-write")
+        ));
+        // Sound/gaming are host-executor pages now: every row
+        // on them is a host-surface write, backend-write rows
+        // included.
+        assert_eq!(
+            ext_backend_write_reason("ext.sound.sound.mono_audio"),
+            Some("host-surface")
+        );
+        assert_eq!(
+            ext_backend_write_reason("ext.gaming.gaming.game_mode.enabled"),
+            Some("host-surface")
+        );
+        assert_eq!(
+            ext_backend_write_reason("ext.policy.policy.agent_access"),
+            Some("applet-backend")
+        );
+        assert_eq!(
+            ext_backend_write_reason("ext.gaming.game.mode"),
+            Some("host-surface")
+        );
+        assert_eq!(ext_backend_write_reason("ext.network.network.mode"), None);
+
+        let mut api = AgentApi::new(
+            Settings::default(),
+            test_snapshot(),
+            AgentPermissions {
+                can_read: true,
+                can_write: true,
+                require_confirmation: true,
+            },
+        );
+        api.apply_system_writes = false;
+        api.settings.agent_access = true;
+        // Non-persisting: clear-override reset refuses, no
+        // settings-file write.
+        let err = api
+            .reset(Some("ext.gaming.gaming.game_mode.enabled"), true)
+            .unwrap_err();
+        assert!(err.contains("non-persisting"), "{err}");
+        // Persisting but system writes off: backend-write set
+        // and reset both refuse.
+        api.persist_ext_writes = true;
+        let d = api.get("ext.gaming.gaming.game_mode.enabled").unwrap();
+        let want = if d.value == "on" { "off" } else { "on" };
+        let err = api
+            .set("ext.gaming.gaming.game_mode.enabled", want, true)
+            .unwrap_err();
+        assert!(err.contains("system writes disabled"), "{err}");
+        let err = api
+            .reset(Some("ext.gaming.gaming.game_mode.enabled"), true)
+            .unwrap_err();
+        assert!(err.contains("system writes disabled"), "{err}");
+    }
+
+    #[test]
+    fn stepper_status_reports_landed_quantized_value() {
+        let mut api = AgentApi::new(
+            Settings::default(),
+            test_snapshot(),
+            AgentPermissions {
+                can_read: true,
+                can_write: true,
+                require_confirmation: true,
+            },
+        );
+        api.apply_system_writes = false;
+        api.settings.agent_access = true;
+        // 77% snaps to the 75% grid point; status says 75%.
+        let (_, status) = api.set("display.scale", "77%", false).unwrap();
+        assert_eq!(api.settings.display_scale_pct, 75);
+        assert!(status.contains("75%"), "{status}");
+        assert!(!status.contains("77%"), "{status}");
+        // Radius moves in 10% steps: 14% lands on 10%.
+        let (_, status) = api.set("personalization.radius", "14%", false).unwrap();
+        assert_eq!(api.settings.radius_pct, 10);
+        assert!(status.contains("10%"), "{status}");
     }
 }

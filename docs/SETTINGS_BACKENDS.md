@@ -1,5 +1,25 @@
 # Settings backends (Linux + Windows/macOS apply layer)
 
+Current counts (2026-12-19, regenerated from code): 36 registry
+extension modules render under 16 core categories; 17 host-executor
+modules apply confirmed writes to the host (input, accessibility,
+time_language, multitasking, privacy_security, search, storage,
+apps, accounts, devices, display, gaming, notifications,
+personalization, power, sound, system_update); 16 Control Panel
+applet modules have guarded file backends
+(advanced, scheduler, optimize, troubleshooting, storage_spaces,
+policy, config_editor, color, fonts, charmap, remote, power_plans,
+phone_modem, family, explorer_options, speech) and graphics_diag
+is report-only ("not probed" rows, never zero counts). The 59 core
+pages classify as 1 Live / 49 Mixed / 3 Stored / 5 Sibling /
+1 Locked; `audit_catalog()` fails any Stored page whose module has
+a host or applet backend. `crabby-shell settings applet-plan
+<module>` reports read-only plan/status from backend state with
+absent inventory as explicit "not probed" and spawns nothing.
+Sections below are dated where they describe a slice landing;
+undated slice tables describe the state as of 2026-12-18 or
+earlier and are historical where this header disagrees.
+
 Code: `crates/crabby-shell/src/settings_backends.rs` (Linux) and
 `settings_backends_platform.rs` (Windows/macOS + unified `*_for`
 entry points), wired from `settings.rs` (rows, `apply`,
@@ -118,8 +138,13 @@ returned `Effect::None` there; only the agent path applied it).
 ## Known gaps / next integration step
 
 - Display resolution/orientation apply via the direct xrandr path
-  (`apply_display_mode`/`dynamic_backend_status`), not yet through
-  `plan_display_mode`'s advertised-mode validation. Default apps
+  (`apply_display_mode`/`dynamic_backend_status`), now gated by
+  `display_mode_advertised`: when the monitor advertises a mode
+  list, an unadvertised stored resolution stays stored and never
+  reaches xrandr (honest in-row suffix); an empty mode list means
+  the probe learned nothing and the validated resolution is still
+  attempted. Routing the apply through `plan_display_mode`'s
+  runner/read-back chain remains future work. Default apps
   write `mimeapps.list` directly (real, per-user); `xdg-mime
   default` is not additionally invoked.
 - No UPower D-Bus, BlueZ, or NetworkManager D-Bus client yet;
@@ -151,9 +176,13 @@ reasons.
 Time & Language, Gaming, Accessibility, Privacy, Update), each
 with an honest backend status: Live, Mixed, Stored, Sibling
 (devmgr/services/security/firewall/recovery programs), or Locked
-(diagnostics/telemetry). `crabby-shell settings pages` lists them
-and self-audits coverage; Settings search surfaces page hits
-above row hits.
+(diagnostics/telemetry) — as of 2026-12-19: 1 Live, 44 Mixed,
+8 Stored, 5 Sibling, 1 Locked, with an audit invariant that a
+Stored page whose module has a host/applet backend fails the
+audit. `crabby-shell settings pages` lists them and self-audits
+coverage; Settings search surfaces page hits above row hits, and
+clicking a sibling page asks for confirmation, then launches the
+sibling program.
 
 Extension rows that duplicate a core setting
 (`settings_registry::core_dispatch_target`: exact native-id match
@@ -438,33 +467,35 @@ evidence only; no real Windows/Mac/GNOME run yet.
 
 ## Round-2 registry wiring (all twenty host surfaces)
 
-The twelve round-2 executors are now wired through the same
-single `settings_registry::host_apply_outcome` entry point as
-round 1: `HOST_MODULES` covers notifications, power, devices,
-gaming, accounts, personalization, sound, display, system &
-update, explorer options, speech and advanced (environment) in
-addition to the original eight. Every confirmed write on those
-pages stores its override, reconstructs the surface model from
-all persisted overrides (native-id to model-key mapping, choice
-labels slugified to model spellings, on/off and percent
-translated against the model line, parser-rejected values dropped
-from reconstruction rather than poisoning the page), overlays
-core Settings values where the core page owns the preference
-(power plan/timeouts, bluetooth/default printer, game mode/
-capture, auto-login/wake sign-in, reduce-motion/taskbar clock,
-volume/mute/system sounds, update channel/auto-check), reads
-applet backend state for explorer options / speech / advanced
-(the environment variable set lives there; the Advanced page
-rows carry only editor toggles), and runs the executor. The
+All twenty host surfaces apply on confirmed write. Seventeen
+go through the single `settings_registry::host_apply_outcome`
+entry point: the original eight plus the nine round-2
+non-applet pages (notifications, power, devices, gaming,
+accounts, personalization, sound, display, system & update),
+whose reconstruction from persisted overrides (with core
+Settings overlays where the core page owns the preference:
+power plan/timeouts, bluetooth/default printer, game
+mode/capture, auto-login/wake sign-in, taskbar clock,
+volume/mute/system sounds, update channel) lives in
+`settings_applet_backends::non_applet_host_outcome` and is
+fail-closed — a corrupt override refuses by name and no host
+command runs. Explorer options, speech and
+advanced/environment are applet-backend pages: the write
+syncs backend state first, then
+`settings_applet_backends::applet_host_outcome` runs the
+executor against that state (the environment variable set
+lives there; the Advanced page rows carry only editor
+toggles), and the status line reports both outcomes. The
 status line carries the Applied/Partial/Refused/Unavailable
-outcome with per-leg reasons. Each page gains the localized
-"Apply to host now" button; explorer/speech/advanced writes
-report both the applet backend sync and the host outcome.
-Specific rows that already had a backend leg (game mode, sound
-mono/spatial/EQ/mic enhancements, power profile, bluetooth
-discoverable) keep that leg and do not double-apply through the
-whole-surface executor. Batch profile/bundle apply gains one
-confirmation-gated `host.<module>` step per changed round-2
-surface (extension keys and the mapped core keys); the agent
-system-writes gate covers the new host rows automatically.
-MockRunner/fixture evidence only; real-host proof stays owed.
+outcome with per-leg reasons. Registry host pages carry the
+localized "Apply to host now" button. Rows that already had
+a backend leg (game mode, sound mono/spatial/EQ/mic
+enhancements, power profile, bluetooth discoverable) keep
+that leg; batch profile/bundle apply gains one
+confirmation-gated `host.<module>` step per changed host
+surface (extension keys and the mapped core keys), and a key
+with a precise core plan does not also trigger the
+whole-page executor. Journal undo/redo restores the stored
+override, resyncs applet backend state where one exists,
+and re-runs the page executor. MockRunner/fixture evidence
+only; real-host proof stays owed.

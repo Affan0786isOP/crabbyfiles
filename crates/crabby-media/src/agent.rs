@@ -33,7 +33,7 @@ use crate::library::{Library, Query, ScanOptions, ScanReport};
 use crate::player::Player;
 use crate::playlist::{Playlist, RecentlyPlayed};
 use crate::playlist_io::{
-    export_m3u, export_pls, parse_playlist, playlist_from_import, resolve_import, PlaylistFormat,
+    export_m3u, export_pls, export_xspf, parse_playlist, playlist_from_import, resolve_import, PlaylistFormat,
 };
 
 /// Audit log cap; oldest entries drop past this.
@@ -234,7 +234,7 @@ impl AgentApi {
         Ok(summary)
     }
 
-    /// Export a playlist as M3U8/PLS text. The text contains
+    /// Export a playlist as M3U8/PLS/XSPF text. The text contains
     /// filesystem paths, so this is a control verb (audited),
     /// not a read verb: read grants never leak folder layout.
     pub fn export_playlist(
@@ -253,6 +253,7 @@ impl AgentApi {
         let report = match format {
             PlaylistFormat::M3u => export_m3u(&playlist, &self.library, None),
             PlaylistFormat::Pls => export_pls(&playlist, &self.library, None),
+            PlaylistFormat::Xspf => export_xspf(&playlist, &self.library, None),
         };
         self.log(
             now,
