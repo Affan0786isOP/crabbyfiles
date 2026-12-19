@@ -2490,3 +2490,35 @@ app, the testing still owed before the app can be called done.
       native-speaker i18n, high-DPI; Windows/macOS/Linux
       real-host equivalents for every leg above. Previews
       and stored prefs here claim none of it.
+## Shell update/apps/display/accounts (2026-12-19, chief/shell-next18)
+- [x] Offline scoped tests + CLI smoke + screenshots
+      (2026-12-19): shell lib filtered (shell_surfaces,
+      agent::, core::, settings_applet_backends,
+      settings_applet_consumers) 90 passed; shell bin layout
+      36 passed; crabby-agent shell/catalog 12 passed
+      (catalog pin measured 759 = 751 + 8). CLI smoke in an
+      isolated HOME for all four surfaces incl. unconfirmed,
+      out-of-bound, incapable-default and overlap refusals,
+      honest check-unavailable, reset/uninstall preview
+      refusals, sync-master refusal; state files 0600.
+      12 screenshots (update-recovery/apps-defaults/
+      display-graphics/accounts-signin x Light/Dark/Glass,
+      seeded state) read visually; gallery exact 2250
+      (header == refs == disk == TOC); 3 pre-existing
+      media-aac sha256 duplicate groups noted, untouched.
+      Pre-existing unrelated crabby-agent lib failures
+      (calculator programmer decimal; live-undo Wi-Fi
+      nmcli/rfkill absent) not chased.
+- [ ] Real-host proof: package-manager/update backend check,
+      download, install, pause/restart enforcement and
+      snapshot backend restore points/reset/go-back on a
+      real system; default-apps registry/xdg-mime apply,
+      startup-entry apply and uninstall/modify execution;
+      compositor display arrangement/mode/scale/night-light/
+      HDR/colour-profile apply on real multi-monitor
+      hardware; accountsservice/logind sign-in policy,
+      dynamic lock, guest and work/school connection;
+      GUI pointer/keyboard, screen reader, native-speaker
+      i18n, high-DPI; Windows/macOS/Linux real-host
+      equivalents for every leg above. Previews and stored
+      prefs here claim none of it.

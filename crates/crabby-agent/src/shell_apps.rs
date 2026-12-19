@@ -160,6 +160,13 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "power_state"
                 | "focus_state"
                 | "devices_state"
+                // Shell-next18: update history, app inventory,
+                // display arrangement, account/sign-in state
+                // are personal/device data.
+                | "update_state"
+                | "apps_state"
+                | "display_state"
+                | "accounts_state"
         ) | (
             "notifications",
             // list/search carry titles/bodies; list_schedules
@@ -219,7 +226,8 @@ fn is_host_confirmation_only(app: &str, name: &str) -> bool {
                 "shell",
                 "lock_policy_apply" | "window_apply" | "idle_apply" | "policy_audit_apply"
                         | "family_apply" | "policy_apply" | "sound_apply" | "power_apply"
-                        | "focus_apply" | "devices_apply"
+                        | "focus_apply" | "devices_apply" | "update_apply" | "apps_apply"
+                        | "display_apply" | "accounts_apply"
             )
             | ("launcher", "launch")
             | ("wm", "close")
@@ -1524,10 +1532,12 @@ impl SemanticApp for ShellApp {
                         ]),
                     ),
                     // Shell-next17 surfaces.
-                    "sound_state" | "power_state" | "focus_state" | "devices_state" => {
+                    "sound_state" | "power_state" | "focus_state" | "devices_state"
+                    | "update_state" | "apps_state" | "display_state" | "accounts_state" => {
                         (false, schema(&[]))
                     }
-                    "sound_apply" | "power_apply" | "focus_apply" | "devices_apply" => (
+                    "sound_apply" | "power_apply" | "focus_apply" | "devices_apply"
+                    | "update_apply" | "apps_apply" | "display_apply" | "accounts_apply" => (
                         true,
                         schema(&[
                             ("op", "string", true),
@@ -3465,6 +3475,89 @@ impl SemanticApp for ShellApp {
                     .devices_apply(action, confirmed, now)
                     .map_err(err)?;
                 mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "discoverable/autoplay loosening is user-only in Settings; nothing paired, connected, printed or scanned")
+            }
+            "update_state" => {
+                let rows = self.api.update_state(now).map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "update_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_update_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0),
+                    opt_bool(args, "on", false),
+                    now,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self.api.update_apply(action, confirmed, now).map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "pause shortening and restart scheduling are user-only in Settings; nothing was checked, installed, restarted or reset")
+            }
+            "apps_state" => {
+                let rows = self.api.apps_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "apps_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_apps_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0),
+                    opt_bool(args, "on", false),
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self.api.apps_apply(action, confirmed, now).map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "granting defaults or aliases is user-only in Settings; nothing was installed or uninstalled")
+            }
+            "display_state" => {
+                let rows = self.api.display_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "display_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_display_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0),
+                    opt_bool(args, "on", false),
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .display_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "display loosening is user-only in Settings; nothing was reconfigured, compositor leg owed")
+            }
+            "accounts_state" => {
+                let rows = self.api.accounts_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "accounts_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_accounts_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0),
+                    opt_bool(args, "on", false),
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .accounts_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "weakening sign-in is user-only in Settings; no credential or unlock action exists")
             }
             other => Err(unknown("shell", other)),
         }

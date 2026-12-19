@@ -206,15 +206,17 @@ use crabby_shell::settings_bundle::{self, AppletActivation, Chrome, Lang};
 use crabby_shell::settings_profiles::{self, ProfileStore};
 use crabby_shell::settings_registry;
 use crabby_shell::shell_surfaces::{
-    desktop_grid, desktop_metas as shared_desktop_metas, DesktopAction, DesktopSurface,
-    DevicesAction, DevicesSurface, DigestAction, FamilyAction, FamilySurface, FocusAction,
+    desktop_grid, desktop_metas as shared_desktop_metas, AccountsAction, AccountsSurface,
+    AppsAction, AppsSurface, DesktopAction, DesktopSurface, DevicesAction, DevicesSurface,
+    DigestAction, DisplayAction, DisplaySurface, FamilyAction, FamilySurface, FocusAction,
     FocusSurface, IdleAction2, IdleSurface, LayoutAction, LayoutSurface, LockSurface,
     NotificationAction2, NotificationSurface, PlanRequest, PlansSurface, PolicyAction,
     PolicyAuditAction, PolicyAuditSurface, PolicySurface, PowerAction, PowerSurface,
     ProgressAction, ProgressSurface, QuickAction, QuickSurface, SearchAction, SearchSurface,
     SessionAction, SessionSurface, SoundAction, SoundSurface, StartAction, StartSurface,
     StatusInputs, SwitcherAction, SwitcherSurface, TaskbarPinAction, TaskbarSurface, ToastVerdict,
-    TraySurface, TraySurfaceAction, WindowAction, WindowSurface, DESKTOP_SUITE_ICONS,
+    TraySurface, TraySurfaceAction, UpdateAction, UpdateSurface, WindowAction, WindowSurface,
+    DESKTOP_SUITE_ICONS,
 };
 use crabby_shell::start_menu_model::{GridCell, RecentKind, StartLayout};
 use crabby_shell::switcher::{
@@ -582,6 +584,18 @@ struct Shell {
     power_lines: Vec<String>,
     focus_lines: Vec<String>,
     devices_lines: Vec<String>,
+    /// Update-recovery / apps-defaults / display-graphics /
+    /// accounts-signin shared surfaces (shell-next18; Settings
+    /// search "update-recovery" / "apps-defaults" /
+    /// "display-graphics" / "accounts-signin").
+    update: UpdateSurface,
+    apps_surface: AppsSurface,
+    display_surface: DisplaySurface,
+    accounts: AccountsSurface,
+    update_lines: Vec<String>,
+    apps_lines: Vec<String>,
+    display_lines: Vec<String>,
+    accounts_lines: Vec<String>,
     /// Selected layout row in the Settings layouts card.
     layout_sel: usize,
     /// Layout rename text entry: (old name, draft).
@@ -833,6 +847,14 @@ impl Shell {
             power_lines: Vec::new(),
             focus_lines: Vec::new(),
             devices_lines: Vec::new(),
+            update: UpdateSurface::load(),
+            apps_surface: AppsSurface::load(),
+            display_surface: DisplaySurface::load(),
+            accounts: AccountsSurface::load(),
+            update_lines: Vec::new(),
+            apps_lines: Vec::new(),
+            display_lines: Vec::new(),
+            accounts_lines: Vec::new(),
             layout_sel: 0,
             layout_rename: None,
             last_surface_poll: Instant::now(),
@@ -1649,6 +1671,10 @@ impl Shell {
                     "power-battery",
                     "focus",
                     "devices",
+                    "update-recovery",
+                    "apps-defaults",
+                    "display-graphics",
+                    "accounts-signin",
                 ]
                 .iter()
                 .find(|term| link.contains(&format!("shell.{term}.open")))
@@ -2528,6 +2554,14 @@ impl Shell {
         self.focus_lines = self.focus.state_rows();
         self.devices.reload();
         self.devices_lines = self.devices.state_rows();
+        self.update.reload();
+        self.update_lines = self.update.state_rows_at(unix_now());
+        self.apps_surface.reload();
+        self.apps_lines = self.apps_surface.state_rows();
+        self.display_surface.reload();
+        self.display_lines = self.display_surface.state_rows();
+        self.accounts.reload();
+        self.accounts_lines = self.accounts.state_rows();
     }
     /// Poll the cross-process seams on the existing tick:
     /// progress reports, snooze wake-ups, tray attention badge.
@@ -10149,6 +10183,42 @@ fn shell_settings_rows(shell: &Shell) -> Vec<settings::Row> {
                 shell.devices.config.bluetooth_discoverable
             ),
         ),
+        (
+            "shell.update-recovery.open",
+            shell.locale.t("update_recovery").to_string(),
+            format!(
+                "Update and recovery: {} channel, auto check {}; search update-recovery for pause, active hours and recovery plans",
+                shell.update.state.settings.update.channel.key(),
+                shell.update.state.settings.update.auto_check
+            ),
+        ),
+        (
+            "shell.apps-defaults.open",
+            shell.locale.t("apps_defaults").to_string(),
+            format!(
+                "Apps and defaults: {} installed record(s), {} default(s); search apps-defaults for slots, startup and aliases",
+                shell.apps_surface.state.inventory.len(),
+                shell.apps_surface.state.settings.defaults.assignments().len()
+            ),
+        ),
+        (
+            "shell.display-graphics.open",
+            shell.locale.t("display_graphics").to_string(),
+            format!(
+                "Display and graphics: {} display(s), {} arrangement; search display-graphics for night light, HDR and graphics prefs",
+                shell.display_surface.state.settings.monitors.len(),
+                shell.display_surface.state.settings.arrangement.name()
+            ),
+        ),
+        (
+            "shell.accounts-signin.open",
+            shell.locale.t("accounts_signin").to_string(),
+            format!(
+                "Accounts and sign-in: require sign-in {}, dynamic lock {}; search accounts-signin for sign-in options and sync",
+                shell.accounts.state.require_signin,
+                shell.accounts.state.dynamic_lock
+            ),
+        ),
     ] {
         rows.push(settings::Row {
             id: id.into(),
@@ -10807,6 +10877,10 @@ fn surface_card_term(shell: &Shell) -> Option<&'static str> {
         "power-battery" | "power" | "battery" => Some("power-battery"),
         "focus" | "notifications-focus" | "notifications and focus" => Some("focus"),
         "devices" | "autoplay" | "bluetooth devices" => Some("devices"),
+        "update-recovery" | "update and recovery" | "recovery" => Some("update-recovery"),
+        "apps-defaults" | "installed apps" | "default apps" => Some("apps-defaults"),
+        "display-graphics" | "night light" | "graphics preference" => Some("display-graphics"),
+        "accounts-signin" | "sign-in options" | "accounts and sign-in" => Some("accounts-signin"),
         _ => None,
     }
 }
@@ -11165,6 +11239,50 @@ fn humanize_surface_row(row: &str) -> String {
         "autoplay_enabled" => format!("Autoplay: {}", if rest == "true" { "on" } else { "off" }),
         "autoplay" => format!("Autoplay: {}", rest.replace(':', " - ").replace('_', " ")),
         "inventory_note" => rest.to_string(),
+        "channel" => format!("Update channel: {rest}"),
+        "auto_check" => format!(
+            "Automatic check: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "active_hours" => format!("Active hours: {rest}"),
+        "pause_active" => format!(
+            "Updates paused: {}",
+            if rest == "true" { "yes" } else { "no" }
+        ),
+        "pending_restart" => format!("Pending restart: {rest}"),
+        "delivery_enabled" => format!(
+            "Delivery optimization: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "optional_updates" => format!("Optional/driver updates listed: {rest}"),
+        "history_entries" => format!("Update history entries: {rest}"),
+        "restore_points" => format!("Restore points known: {rest}"),
+        "status" => rest.to_string(),
+        "installed_apps" => format!("Installed app records: {rest}"),
+        "total_storage" => format!("App storage: {rest}"),
+        "defaults" => format!("Default handlers set: {rest}"),
+        "startup_enabled" => format!("Startup entries enabled: {rest}"),
+        "boot_impact" => format!("Startup boot impact: {rest}"),
+        "conflicts" => format!("Default conflicts: {rest}"),
+        "slot" => format!("Default {}", rest.replace(':', ": ")),
+        "monitors" => format!("Displays registered: {rest}"),
+        "arrangement" => format!("Multiple displays: {}", rest.replace('-', " ")),
+        "primary" => format!("Main display: {rest}"),
+        "night_light_enabled" => {
+            format!("Night light: {}", if rest == "true" { "on" } else { "off" })
+        }
+        "night_light_schedule" => format!("Night light schedule: {}", rest.replace('-', " ")),
+        "text_size_pct" => format!("Text size: {rest}%"),
+        "density_preset" => format!("Density preset: {rest}"),
+        "monitor" => format!("Display {}", rest.replace(':', " - ")),
+        "current_user" => format!("Signed in: {}", rest.replace(':', " - ")),
+        "other_users" => format!("Other users: {rest}"),
+        "require_signin" => format!("Require sign-in: {}", rest.replace('-', " ")),
+        "guest_enabled" => format!(
+            "Guest account: {}",
+            if rest == "true" { "on" } else { "off" }
+        ),
+        "signin_method" => format!("Sign-in {}", rest.replace(':', ": ")),
         "load_error" => format!("State file problem: {rest}"),
         _ => row.replace('_', " "),
     }
@@ -11527,6 +11645,173 @@ fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<
                     },
                     "Autoplay ask".into(),
                     "USB notices".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+        "update-recovery" => {
+            let lines: Vec<String> = if shell.update_lines.is_empty() {
+                vec!["Update state loads on the next surface poll.".into()]
+            } else {
+                shell
+                    .update_lines
+                    .iter()
+                    .filter(|r| {
+                        [
+                            "channel:",
+                            "auto_check:",
+                            "active_hours:",
+                            "pause_active:",
+                            "pending_restart:",
+                            "delivery_enabled:",
+                            "optional_updates:",
+                            "history_entries:",
+                            "restore_points:",
+                        ]
+                        .iter()
+                        .any(|k| r.starts_with(k))
+                    })
+                    .take(9)
+                    .map(|r| humanize_surface_row(r))
+                    .chain(std::iter::once(
+                        "Stored prefs; update backend leg checks and installs, recovery is preview only.".into(),
+                    ))
+                    .collect()
+            };
+            (
+                shell.locale.t("update_recovery").into(),
+                lines,
+                vec![
+                    "Pause 7 days".into(),
+                    "Active 8-22".into(),
+                    "Check now".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+        "apps-defaults" => {
+            let lines: Vec<String> = if shell.apps_lines.is_empty() {
+                vec!["Apps state loads on the next surface poll.".into()]
+            } else {
+                shell
+                    .apps_lines
+                    .iter()
+                    .filter(|r| {
+                        [
+                            "installed_apps:",
+                            "total_storage:",
+                            "defaults:",
+                            "startup_enabled:",
+                            "boot_impact:",
+                            "conflicts:",
+                            "slot:browser:",
+                            "slot:mail:",
+                            "slot:photo:",
+                        ]
+                        .iter()
+                        .any(|k| r.starts_with(k))
+                    })
+                    .take(9)
+                    .map(|r| humanize_surface_row(r))
+                    .chain(std::iter::once(
+                        "Stored records; registry/xdg-mime leg applies defaults, uninstall is preview only.".into(),
+                    ))
+                    .collect()
+            };
+            (
+                shell.locale.t("apps_defaults").into(),
+                lines,
+                vec![
+                    "Reset defaults".into(),
+                    "Recommended plan".into(),
+                    "Conflicts".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+        "display-graphics" => {
+            let lines: Vec<String> = if shell.display_lines.is_empty() {
+                vec!["Display state loads on the next surface poll.".into()]
+            } else {
+                shell
+                    .display_lines
+                    .iter()
+                    .filter(|r| {
+                        [
+                            "monitors:",
+                            "arrangement:",
+                            "primary:",
+                            "night_light_enabled:",
+                            "night_light_schedule:",
+                            "text_size_pct:",
+                            "density_preset:",
+                            "monitor:",
+                        ]
+                        .iter()
+                        .any(|k| r.starts_with(k))
+                    })
+                    .take(9)
+                    .map(|r| humanize_surface_row(r))
+                    .chain(std::iter::once(
+                        "Stored prefs; compositor leg applies arrangement, modes and night light."
+                            .into(),
+                    ))
+                    .collect()
+            };
+            (
+                shell.locale.t("display_graphics").into(),
+                lines,
+                vec![
+                    if shell.display_surface.state.settings.night_light.enabled {
+                        "Night light off".into()
+                    } else {
+                        "Night light on".into()
+                    },
+                    "Text 115%".into(),
+                    "Extend displays".into(),
+                    shell.locale.t("refresh").into(),
+                ],
+            )
+        }
+        "accounts-signin" => {
+            let lines: Vec<String> = if shell.accounts_lines.is_empty() {
+                vec!["Accounts state loads on the next surface poll.".into()]
+            } else {
+                shell
+                    .accounts_lines
+                    .iter()
+                    .filter(|r| {
+                        [
+                            "current_user:",
+                            "other_users:",
+                            "require_signin:",
+                            "dynamic_lock:",
+                            "guest_enabled:",
+                            "signin_method:password:",
+                            "signin_method:pin:",
+                            "signin_method:security-key:",
+                        ]
+                        .iter()
+                        .any(|k| r.starts_with(k))
+                    })
+                    .take(9)
+                    .map(|r| humanize_surface_row(r))
+                    .chain(std::iter::once(
+                        "Stored prefs plus read-only inventory; no credential is stored or handled here.".into(),
+                    ))
+                    .collect()
+            };
+            (
+                shell.locale.t("accounts_signin").into(),
+                lines,
+                vec![
+                    if shell.accounts.state.dynamic_lock {
+                        "Dynamic lock off".into()
+                    } else {
+                        "Dynamic lock on".into()
+                    },
+                    "Require always".into(),
+                    "Guest off".into(),
                     shell.locale.t("refresh").into(),
                 ],
             )
@@ -14066,6 +14351,137 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                     shell.refresh_surface_caches();
                                     shell.status = "Devices refreshed".into();
                                 }
+                                ("update-recovery", 0) => {
+                                    let out = shell.update.apply(
+                                        UpdateAction::Pause {
+                                            days: 7,
+                                            now_unix: unix_now(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("update-recovery", 1) => {
+                                    let out = shell.update.apply(
+                                        UpdateAction::SetActiveHours { start: 8, end: 22 },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("update-recovery", 2) => {
+                                    let out = shell.update.apply(
+                                        UpdateAction::CheckNow {
+                                            now_unix: unix_now(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("update-recovery", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Update refreshed".into();
+                                }
+                                ("apps-defaults", 0) => {
+                                    let out =
+                                        shell.apps_surface.apply(AppsAction::ResetDefaults, true);
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("apps-defaults", 1) => {
+                                    shell.apps_lines =
+                                        shell.apps_surface.plan_rows("reset-recommended", "");
+                                    shell.status = "Recommended defaults plan: preview only".into();
+                                }
+                                ("apps-defaults", 2) => {
+                                    let conflicts = shell.apps_surface.state.conflicts();
+                                    shell.status = if conflicts.is_empty() {
+                                        "No default conflicts".into()
+                                    } else {
+                                        format!("{} default conflict(s)", conflicts.len())
+                                    };
+                                    shell.refresh_surface_caches();
+                                }
+                                ("apps-defaults", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Apps refreshed".into();
+                                }
+                                ("display-graphics", 0) => {
+                                    let on =
+                                        !shell.display_surface.state.settings.night_light.enabled;
+                                    let temp = shell
+                                        .display_surface
+                                        .state
+                                        .settings
+                                        .night_light
+                                        .temperature_k;
+                                    let out = shell.display_surface.apply(
+                                        DisplayAction::SetNightLight {
+                                            on,
+                                            temperature_k: temp,
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("display-graphics", 1) => {
+                                    let out = shell
+                                        .display_surface
+                                        .apply(DisplayAction::SetTextSize { percent: 115 }, true);
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("display-graphics", 2) => {
+                                    let out = shell.display_surface.apply(
+                                        DisplayAction::SetArrangement {
+                                            mode: crabby_shell::settings_display::ArrangementMode::Extend,
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("display-graphics", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Display refreshed".into();
+                                }
+                                ("accounts-signin", 0) => {
+                                    let on = !shell.accounts.state.dynamic_lock;
+                                    let delay = shell.accounts.state.dynamic_lock_delay_secs;
+                                    let out = shell.accounts.apply(
+                                        AccountsAction::SetDynamicLock {
+                                            on,
+                                            delay_secs: delay,
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("accounts-signin", 1) => {
+                                    let out = shell.accounts.apply(
+                                        AccountsAction::SetRequireSignin {
+                                            policy: "always".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("accounts-signin", 2) => {
+                                    let out = shell
+                                        .accounts
+                                        .apply(AccountsAction::SetGuest { on: false }, true);
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("accounts-signin", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Accounts refreshed".into();
+                                }
                                 _ => {
                                     shell.refresh_surface_caches();
                                     shell.status = "Policy audit refreshed".into();
@@ -14122,6 +14538,10 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                             "power-battery",
                             "focus",
                             "devices",
+                            "update-recovery",
+                            "apps-defaults",
+                            "display-graphics",
+                            "accounts-signin",
                         ]
                         .iter()
                         .find(|term| row.id == format!("shell.{term}.open"))
@@ -16778,7 +17198,44 @@ fn surfaces_cli(args: &[String]) -> i32 {
         devices bluetooth-enabled|discoverable|autoplay-enabled <on|off> --confirm | \
         devices scan-timeout <secs> --confirm | devices autoplay <media> <action> --confirm | \
         devices default-device <printer|scanner|camera|pen|bluetooth-audio> <id|default> --confirm | \
-        devices system-manage-printer|usb-notifications|pen-pressure|pen-left-handed|camera-indicator <on|off> --confirm";
+        devices system-manage-printer|usb-notifications|pen-pressure|pen-left-handed|camera-indicator <on|off> --confirm | \
+        update state | update plan <check|reset-keep-files|reset-remove-everything|reset-settings|advanced-startup|restore-points|create-restore-point|go-back> [arg] | \
+        update channel <stable|beta|dev> --confirm | update auto-check|auto-download|allow-metered <on|off> --confirm | \
+        update check-interval <hours> --confirm | update active-hours <start> <end> --confirm | \
+        update restart-policy <manual|schedule|notify_only> --confirm | update pause <days> --confirm | \
+        update resume|cancel-restart|check-now --confirm | update schedule-restart <unix> --confirm | \
+        update delivery <on|off> <lan|no-lan> <kbps> --confirm | \
+        update register-optional <id> <driver:Title|optional:Title> --confirm | \
+        update optional-selected <id> <on|off> --confirm | \
+        apps state | apps plan <uninstall|modify|reset-recommended|capable> [app|ext:key] | \
+        apps register-app <id> <Name|exec|exts|protocols|mimes> --confirm | \
+        apps set-default <ext|protocol|mime> <key:app> --confirm | apps clear-default <kind> <key> --confirm | \
+        apps set-slot <browser|mail|music|video|photo|maps> <app> --confirm | apps clear-slot <slot> --confirm | \
+        apps reset-defaults --confirm | apps startup-enabled <id> <on|off> --confirm | \
+        apps startup-delay <id> <secs> --confirm | apps startup-add <id> <Name|command|impact> <on|off> --confirm | \
+        apps set-alias <alias> <app> --confirm | apps remove-alias <alias> --confirm | \
+        apps offline-bytes <app> <bytes> --confirm | apps feature-installed <id> <on|off> --confirm | \
+        display state | display plan <arrangement|hdr> | \
+        display register-monitor <id> <WxH@Hz> <hdr on|off> --confirm | display remove-monitor|primary <id> --confirm | \
+        display mode <id> <WxH@Hz> --confirm | display scale <id> <pct> --confirm | \
+        display orientation <id> <landscape|portrait|landscape-flipped|portrait-flipped> --confirm | \
+        display position <id> <x,y> --confirm | display enabled <id> <on|off> --confirm | \
+        display arrangement <extend|mirror|primary-only> --confirm | \
+        display night-light <on|off> <kelvin> --confirm | display night-schedule <manual|sunset|custom:S-E> --confirm | \
+        display night-location <off|approximate> --confirm | display hdr <id> <off|auto|always> --confirm | \
+        display color-profile <id> <space|custom-icc:name> --confirm | \
+        display graphics <app> <power-saving|high-performance|default> --confirm | \
+        display text-size <pct> --confirm | display density <preset> --confirm | \
+        display sleep <mins> <lock on|off> --confirm | \
+        accounts state | accounts plan <add-user|remove-user|change-role|picture|family> [user] | \
+        accounts display-name <name> --confirm | accounts picture <initials|file> --confirm | \
+        accounts require-signin <always|if-away|never> --confirm | \
+        accounts dynamic-lock <on|off> <secs> --confirm | accounts guest|auto-login|require-on-wake <on|off> --confirm | \
+        accounts pin-length <digits> --confirm | accounts sync <theme|wallpaper|settings> <on|off> --confirm | \
+        accounts presence <password|pin|picture|security-key|fingerprint|face> <on|off> --confirm | \
+        accounts work-school-add <label> <domain> --confirm | accounts work-school-remove <label> --confirm | \
+        accounts email-add <label> <address|provider> --confirm | accounts email-remove <address> --confirm | \
+        accounts family-member <user> <on|off> --confirm";
     let confirm = args.iter().any(|a| a == "--confirm");
     let args: Vec<&str> = args
         .iter()
@@ -18250,6 +18707,294 @@ fn surfaces_cli(args: &[String]) -> i32 {
                 }
             };
             outcome_code(&DevicesSurface::load().apply(action, true))
+        }
+        ["update", "state"] => {
+            for row in UpdateSurface::load().state_rows_at(now) {
+                println!("{row}");
+            }
+            0
+        }
+        ["update", "plan", what, rest @ ..] => {
+            // Preview only: no --confirm, nothing executes.
+            let rows = UpdateSurface::load().plan_rows(what, rest.first().copied().unwrap_or(""));
+            let refused = rows.iter().any(|r| r.starts_with("plan_refused:"));
+            for row in rows {
+                println!("{row}");
+            }
+            if refused {
+                1
+            } else {
+                0
+            }
+        }
+        ["update", op, rest @ ..] => {
+            if let Some(code) = need_confirm("update") {
+                return code;
+            }
+            let on_off = |v: &str| match v {
+                "on" => Some(true),
+                "off" => Some(false),
+                _ => None,
+            };
+            let parsed: Option<(&str, &str, &str, u64, bool)> = match (*op, rest) {
+                ("channel", [v]) => Some(("channel", "", *v, 0, false)),
+                ("auto-check", [v]) => on_off(v).map(|on| ("auto_check", "", "", 0, on)),
+                ("auto-download", [v]) => on_off(v).map(|on| ("auto_download", "", "", 0, on)),
+                ("check-interval", [n]) => {
+                    n.parse().ok().map(|n| ("check_interval", "", "", n, false))
+                }
+                ("active-hours", [start, end]) => start
+                    .parse()
+                    .ok()
+                    .map(|n| ("active_hours", "", *end, n, false)),
+                ("restart-policy", [v]) => Some(("restart_policy", "", *v, 0, false)),
+                ("allow-metered", [v]) => on_off(v).map(|on| ("allow_metered", "", "", 0, on)),
+                ("pause", [days]) => days.parse().ok().map(|n| ("pause", "", "", n, false)),
+                ("resume", []) => Some(("resume", "", "", 0, false)),
+                ("schedule-restart", [at]) => at
+                    .parse()
+                    .ok()
+                    .map(|n| ("schedule_restart", "", "", n, false)),
+                ("cancel-restart", []) => Some(("cancel_restart", "", "", 0, false)),
+                ("check-now", []) => Some(("check_now", "", "", 0, false)),
+                ("delivery", [v, lan, kbps]) => match (on_off(v), kbps.parse::<u64>()) {
+                    (Some(on), Ok(n)) => Some(("delivery", "", *lan, n, on)),
+                    _ => None,
+                },
+                ("register-optional", [id, kind_title]) => {
+                    Some(("register_optional", *id, *kind_title, 0, false))
+                }
+                ("optional-selected", [id, v]) => {
+                    on_off(v).map(|on| ("optional_selected", *id, "", 0, on))
+                }
+                _ => None,
+            };
+            let Some((op2, name, value, number, on)) = parsed else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_update_action(
+                op2, name, value, number, on, now,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces update: {e}");
+                    return 2;
+                }
+            };
+            outcome_code(&UpdateSurface::load().apply(action, true))
+        }
+        ["apps", "state"] => {
+            for row in AppsSurface::load().state_rows() {
+                println!("{row}");
+            }
+            0
+        }
+        ["apps", "plan", what, rest @ ..] => {
+            let rows = AppsSurface::load().plan_rows(what, rest.first().copied().unwrap_or(""));
+            let refused = rows.iter().any(|r| r.starts_with("plan_refused:"));
+            for row in rows {
+                println!("{row}");
+            }
+            if refused {
+                1
+            } else {
+                0
+            }
+        }
+        ["apps", op, rest @ ..] => {
+            if let Some(code) = need_confirm("apps") {
+                return code;
+            }
+            let on_off = |v: &str| match v {
+                "on" => Some(true),
+                "off" => Some(false),
+                _ => None,
+            };
+            let parsed: Option<(&str, &str, &str, u64, bool)> = match (*op, rest) {
+                ("register-app", [id, spec]) => Some(("register_app", *id, *spec, 0, false)),
+                ("set-default", [kind, key_app]) => {
+                    Some(("set_default", *kind, *key_app, 0, false))
+                }
+                ("clear-default", [kind, key]) => Some(("clear_default", *kind, *key, 0, false)),
+                ("set-slot", [slot, app]) => Some(("set_slot", *slot, *app, 0, false)),
+                ("clear-slot", [slot]) => Some(("clear_slot", *slot, "", 0, false)),
+                ("reset-defaults", []) => Some(("reset_defaults", "", "", 0, false)),
+                ("startup-enabled", [id, v]) => {
+                    on_off(v).map(|on| ("startup_enabled", *id, "", 0, on))
+                }
+                ("startup-delay", [id, secs]) => secs
+                    .parse()
+                    .ok()
+                    .map(|n| ("startup_delay", *id, "", n, false)),
+                ("startup-add", [id, spec, v]) => {
+                    on_off(v).map(|on| ("startup_add", *id, *spec, 0, on))
+                }
+                ("set-alias", [alias, app]) => Some(("set_alias", *alias, *app, 0, false)),
+                ("remove-alias", [alias]) => Some(("remove_alias", *alias, "", 0, false)),
+                ("offline-bytes", [app, bytes]) => bytes
+                    .parse()
+                    .ok()
+                    .map(|n| ("offline_bytes", *app, "", n, false)),
+                ("feature-installed", [id, v]) => {
+                    on_off(v).map(|on| ("feature_installed", *id, "", 0, on))
+                }
+                _ => None,
+            };
+            let Some((op2, name, value, number, on)) = parsed else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_apps_action(
+                op2, name, value, number, on,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces apps: {e}");
+                    return 2;
+                }
+            };
+            outcome_code(&AppsSurface::load().apply(action, true))
+        }
+        ["display", "state"] => {
+            for row in DisplaySurface::load().state_rows() {
+                println!("{row}");
+            }
+            0
+        }
+        ["display", "plan", what] => {
+            let rows = DisplaySurface::load().plan_rows(what);
+            let refused = rows.iter().any(|r| r.starts_with("plan_refused:"));
+            for row in rows {
+                println!("{row}");
+            }
+            if refused {
+                1
+            } else {
+                0
+            }
+        }
+        ["display", op, rest @ ..] => {
+            if let Some(code) = need_confirm("display") {
+                return code;
+            }
+            let on_off = |v: &str| match v {
+                "on" => Some(true),
+                "off" => Some(false),
+                _ => None,
+            };
+            let parsed: Option<(&str, &str, &str, u64, bool)> = match (*op, rest) {
+                ("register-monitor", [id, mode, hdr]) => {
+                    on_off(hdr).map(|on| ("register_monitor", *id, *mode, 0, on))
+                }
+                ("remove-monitor", [id]) => Some(("remove_monitor", *id, "", 0, false)),
+                ("mode", [id, mode]) => Some(("mode", *id, *mode, 0, false)),
+                ("scale", [id, pct]) => pct.parse().ok().map(|n| ("scale", *id, "", n, false)),
+                ("orientation", [id, v]) => Some(("orientation", *id, *v, 0, false)),
+                ("position", [id, xy]) => Some(("position", *id, *xy, 0, false)),
+                ("primary", [id]) => Some(("primary", *id, "", 0, false)),
+                ("enabled", [id, v]) => on_off(v).map(|on| ("enabled", *id, "", 0, on)),
+                ("arrangement", [v]) => Some(("arrangement", "", *v, 0, false)),
+                ("night-light", [v, kelvin]) => match (on_off(v), kelvin.parse::<u64>()) {
+                    (Some(on), Ok(n)) => Some(("night_light", "", "", n, on)),
+                    _ => None,
+                },
+                ("night-schedule", [v]) => Some(("night_schedule", "", *v, 0, false)),
+                ("night-location", [v]) => Some(("night_location", "", *v, 0, false)),
+                ("hdr", [id, v]) => Some(("hdr", *id, *v, 0, false)),
+                ("color-profile", [id, v]) => Some(("color_profile", *id, *v, 0, false)),
+                ("graphics", [app, pref]) => Some(("graphics", *app, *pref, 0, false)),
+                ("text-size", [pct]) => pct.parse().ok().map(|n| ("text_size", "", "", n, false)),
+                ("density", [v]) => Some(("density", "", *v, 0, false)),
+                ("sleep", [mins, lock]) => match (mins.parse::<u64>(), on_off(lock)) {
+                    (Ok(n), Some(on)) => Some(("sleep", "", "", n, on)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let Some((op2, name, value, number, on)) = parsed else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_display_action(
+                op2, name, value, number, on,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces display: {e}");
+                    return 2;
+                }
+            };
+            outcome_code(&DisplaySurface::load().apply(action, true))
+        }
+        ["accounts", "state"] => {
+            for row in AccountsSurface::load().state_rows() {
+                println!("{row}");
+            }
+            0
+        }
+        ["accounts", "plan", what, rest @ ..] => {
+            let rows = AccountsSurface::load().plan_rows(what, rest.first().copied().unwrap_or(""));
+            let refused = rows.iter().any(|r| r.starts_with("plan_refused:"));
+            for row in rows {
+                println!("{row}");
+            }
+            if refused {
+                1
+            } else {
+                0
+            }
+        }
+        ["accounts", op, rest @ ..] => {
+            if let Some(code) = need_confirm("accounts") {
+                return code;
+            }
+            let on_off = |v: &str| match v {
+                "on" => Some(true),
+                "off" => Some(false),
+                _ => None,
+            };
+            let parsed: Option<(&str, &str, &str, u64, bool)> = match (*op, rest) {
+                ("display-name", [v]) => Some(("display_name", "", *v, 0, false)),
+                ("picture", [v]) => Some(("picture", "", *v, 0, false)),
+                ("require-signin", [v]) => Some(("require_signin", "", *v, 0, false)),
+                ("dynamic-lock", [v, secs]) => match (on_off(v), secs.parse::<u64>()) {
+                    (Some(on), Ok(n)) => Some(("dynamic_lock", "", "", n, on)),
+                    _ => None,
+                },
+                ("guest", [v]) => on_off(v).map(|on| ("guest", "", "", 0, on)),
+                ("auto-login", [v]) => on_off(v).map(|on| ("auto_login", "", "", 0, on)),
+                ("require-on-wake", [v]) => on_off(v).map(|on| ("require_on_wake", "", "", 0, on)),
+                ("pin-length", [n]) => n.parse().ok().map(|n| ("pin_length", "", "", n, false)),
+                ("sync", [which, v]) => on_off(v).map(|on| ("sync", *which, "", 0, on)),
+                ("presence", [method, v]) => on_off(v).map(|on| ("presence", *method, "", 0, on)),
+                ("work-school-add", [label, domain]) => {
+                    Some(("work_school_add", *label, *domain, 0, false))
+                }
+                ("work-school-remove", [label]) => {
+                    Some(("work_school_remove", *label, "", 0, false))
+                }
+                ("email-add", [label, spec]) => Some(("email_add", *label, *spec, 0, false)),
+                ("email-remove", [address]) => Some(("email_remove", "", *address, 0, false)),
+                ("family-member", [user, v]) => {
+                    on_off(v).map(|on| ("family_member", *user, "", 0, on))
+                }
+                _ => None,
+            };
+            let Some((op2, name, value, number, on)) = parsed else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let action = match crabby_shell::agent::AgentApi::parse_accounts_action(
+                op2, name, value, number, on,
+            ) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces accounts: {e}");
+                    return 2;
+                }
+            };
+            outcome_code(&AccountsSurface::load().apply(action, true))
         }
         _ => {
             eprintln!("{USAGE}");
@@ -19746,10 +20491,11 @@ mod layout_tests {
         // apply row per saved profile) + layouts header/open +
         // session + quick/switcher/idle/audit + family/policy/
         // search-privacy/plans + sound-mic/power-battery/focus/
-        // devices + clear launch history.
+        // devices + update-recovery/apps-defaults/
+        // display-graphics/accounts-signin + clear history.
         assert_eq!(
             rows.len(),
-            ShellAction::all().len() + 19 + shell.profiles.len()
+            ShellAction::all().len() + 23 + shell.profiles.len()
         );
         assert!(rows.iter().all(|r| r.id.starts_with("shell.")));
         assert!(rows.iter().any(|r| r.id == "shell.profiles.__header"));

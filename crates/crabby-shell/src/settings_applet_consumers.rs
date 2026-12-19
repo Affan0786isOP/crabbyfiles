@@ -661,6 +661,36 @@ pub fn sync_consumers(
             );
             Ok(())
         }
+        // Shell-next18 surfaces: state only here; the surface
+        // outcome says which host backend leg is still owed.
+        "update" => {
+            report.notes.push(
+                "update/recovery prefs stored; package-manager/update backend leg not driven from here, nothing is checked, installed, restarted or reset"
+                    .into(),
+            );
+            Ok(())
+        }
+        "apps" => {
+            report.notes.push(
+                "apps/defaults records stored; default-apps registry/xdg-mime host leg not driven from here, nothing is installed or uninstalled"
+                    .into(),
+            );
+            Ok(())
+        }
+        "display" => {
+            report.notes.push(
+                "display/graphics prefs stored; compositor/display host leg not driven from here, nothing is reconfigured"
+                    .into(),
+            );
+            Ok(())
+        }
+        "accounts" => {
+            report.notes.push(
+                "accounts/sign-in prefs stored; accountsservice/logind host leg not driven from here, no account or credential is changed"
+                    .into(),
+            );
+            Ok(())
+        }
         _ => Ok(()),
     }
 }

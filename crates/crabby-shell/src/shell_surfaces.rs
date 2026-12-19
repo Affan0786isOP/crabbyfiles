@@ -7197,6 +7197,3314 @@ impl DevicesSurface {
     }
 }
 
+// ---- Update-recovery / apps-defaults / display-graphics /
+// ---- accounts-signin ----
+//
+// Shell-next18 model-only audit: settings_system_update (3,602
+// lines), settings_apps (3,340), settings_display (3,199) and
+// settings_accounts (2,548) were the largest remaining shell
+// models with no shared entry point (only `pub mod` in lib.rs,
+// plus the display Platform helper read by main.rs). Nothing
+// could read or write the models themselves through one
+// surface, no CLI or agent verb reached them, and their
+// decision logic (pause/active-hours/restart scheduling,
+// default-handler capability + conflict checks, arrangement
+// validation, sign-in/sync validation) had no consumer. The
+// surfaces below are their single shared entry points for the
+// Settings cards, CLI and agent verbs. Each surface owns one
+// shared state struct wrapping the model plus the surface-only
+// preferences the model has no field for (delivery
+// optimization, default-app slots/aliases, per-app graphics
+// preference, sign-in presence flags); that state is what the
+// guarded applet-backend file persists.
+//
+// Safety: state persists through the applet-backend guarded
+// state files (canonicalized, atomic 0600, symlink/corrupt
+// refused; see SURFACE_BACKEND_MODULES). Bounds refuse, never
+// clamp. Agent writes are tighten-only (pause protection and
+// sign-in requirements can only strengthen, defaults/aliases
+// cannot be granted, startup entries cannot be enabled); the
+// confirmed user in Settings/CLI may loosen. Nothing here
+// installs, downloads, reboots, resets, restores, uninstalls,
+// changes a host default, drives a compositor, creates or
+// removes an account, or touches a credential: update,
+// recovery, uninstall/modify and arrangement execution are
+// preview plans with honest refusals, sign-in methods are
+// presence flags only, and host backend legs are named as
+// owed in every outcome. No credential, unlock, pairing-
+// secret or reset-execute verb exists anywhere here.
+use std::collections::BTreeMap;
+
+use crate::settings_accounts::{
+    AccountsSettings, AccountsSnapshot, EmailAccount, EmailProvider, SignInMethod,
+};
+use crate::settings_apps::{
+    format_bytes, normalize_extension, normalize_mime, normalize_protocol, validate_app_id,
+    AppsSettings, DefaultKind, InstallSource, InstalledApp, InstalledApps, StartupEntry,
+    StartupImpact, StartupSource, UninstallPlan,
+};
+use crate::settings_display::{
+    ArrangementMode, ColorSpace, DisplayMode, DisplaySettings, HdrMode, MonitorId, MonitorSettings,
+    NightLight, NightLightSchedule, Orientation, RefreshRate, Resolution, Scale,
+};
+use crate::settings_system_update::{
+    advanced_startup_options, build_recovery_plan, CheckOutcome, RecoveryOptions, ResetMode,
+    ResetScope, RestartPolicy, SystemUpdateSettings, UpdateChannel, UPDATE_UNAVAILABLE_REASON,
+};
+
+/// Percent-escape the delimiters of the surface state formats
+/// (`%`, `=`, `,`, `;`, `|`, control chars) so free text
+/// (app names, exec lines, titles) round-trips exactly and a
+/// crafted value cannot inject extra keys.
+fn esc18(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        match b {
+            b'%' | b'=' | b',' | b';' | b'|' | b'\n' | b'\r' | b'\t' => {
+                out.push_str(&format!("%{b:02X}"));
+            }
+            _ => out.push(b as char),
+        }
+    }
+    // The byte loop above mangles multi-byte UTF-8; rebuild
+    // char-wise when the input is not plain ASCII.
+    if !value.is_ascii() {
+        out.clear();
+        for c in value.chars() {
+            match c {
+                '%' | '=' | ',' | ';' | '|' | '\n' | '\r' | '\t' => {
+                    out.push_str(&format!("%{:02X}", c as u32));
+                }
+                _ => out.push(c),
+            }
+        }
+    }
+    out
+}
+
+fn unesc18(value: &str) -> Result<String, String> {
+    let bytes = value.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = value
+                .get(i + 1..i + 3)
+                .ok_or_else(|| format!("bad escape in {value:?}"))?;
+            let byte =
+                u8::from_str_radix(hex, 16).map_err(|_| format!("bad escape in {value:?}"))?;
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| format!("state value {value:?} is not UTF-8"))
+}
+
+/// Strict `key=value` lines: comments/blank lines skipped,
+/// malformed lines and duplicate keys refuse (corrupt state is
+/// never silently reset or merged).
+fn kv18(text: &str, surface: &str) -> Result<Vec<(String, String)>, String> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            return Err(format!("{surface} state refused: malformed line {line:?}"));
+        };
+        let (k, v) = (k.trim().to_string(), v.trim().to_string());
+        if out.iter().any(|(seen, _)| *seen == k) {
+            return Err(format!("{surface} state refused: duplicate key {k:?}"));
+        }
+        out.push((k, v));
+    }
+    Ok(out)
+}
+
+fn bool18(surface: &str, key: &str, v: &str) -> Result<bool, String> {
+    match v {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(format!(
+            "{surface} state refused: {key} must be true or false, not {v:?}"
+        )),
+    }
+}
+
+fn num18<T: std::str::FromStr>(surface: &str, key: &str, v: &str) -> Result<T, String> {
+    v.parse::<T>()
+        .map_err(|_| format!("{surface} state refused: {key} must be a number, not {v:?}"))
+}
+
+/// Free text stored in state: bounded, no control characters.
+fn clean18(surface: &str, what: &str, value: &str, max: usize) -> Result<String, String> {
+    let value = value.trim();
+    if value.is_empty() || value.chars().count() > max || value.chars().any(|c| c.is_control()) {
+        return Err(format!(
+            "{surface} {what} refused: must be 1..={max} printable characters"
+        ));
+    }
+    Ok(value.to_string())
+}
+
+fn commit18<T: Clone>(
+    roots: &Option<BackendRoots>,
+    module: &str,
+    text: String,
+    next: T,
+    slot: &mut T,
+    message: String,
+    owed: &str,
+) -> SurfaceOutcome {
+    match roots {
+        None => {
+            *slot = next;
+            SurfaceOutcome::applied(format!("{message}; {owed}"))
+        }
+        Some(roots) => match write_state_text(roots, module, &text) {
+            Ok(report) => {
+                *slot = next;
+                SurfaceOutcome::applied(format!(
+                    "{message}; saved to {} (atomic, 0600); {owed}",
+                    report.state_file.display()
+                ))
+            }
+            Err(e) => SurfaceOutcome::refused(format!("{module} write refused: {e}")),
+        },
+    }
+}
+
+// ---- Update & recovery ----
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OptionalUpdate {
+    pub id: String,
+    /// "driver" or "optional".
+    pub kind: String,
+    pub title: String,
+    /// Stored preference only; nothing is installed here.
+    pub selected: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateHistoryEntry {
+    pub unix: i64,
+    pub title: String,
+    /// "unavailable", "checked", "installed", "failed".
+    pub result: String,
+}
+
+/// The one shared update/recovery state: the model settings
+/// plus pause/restart scheduling, delivery-optimization
+/// preferences, the optional/driver list, check history and
+/// known restore points (all stored; no backend inventory is
+/// fabricated, so the lists start empty and honest).
+#[derive(Clone, Debug, PartialEq)]
+pub struct UpdateState {
+    pub settings: SystemUpdateSettings,
+    pub pause_until: Option<i64>,
+    pub restart_at: Option<i64>,
+    pub last_check_attempt: Option<i64>,
+    pub last_successful_check: Option<i64>,
+    pub delivery_enabled: bool,
+    pub delivery_allow_lan: bool,
+    /// 0 = no stored cap.
+    pub delivery_upload_kbps: u32,
+    pub optional: Vec<OptionalUpdate>,
+    pub history: Vec<UpdateHistoryEntry>,
+    /// (name, created unix) as reported by a snapshot backend;
+    /// empty until one exists.
+    pub restore_points: Vec<(String, i64)>,
+}
+
+impl Default for UpdateState {
+    fn default() -> Self {
+        UpdateState {
+            settings: SystemUpdateSettings::default(),
+            pause_until: None,
+            restart_at: None,
+            last_check_attempt: None,
+            last_successful_check: None,
+            delivery_enabled: false,
+            delivery_allow_lan: false,
+            delivery_upload_kbps: 0,
+            optional: Vec::new(),
+            history: Vec::new(),
+            restore_points: Vec::new(),
+        }
+    }
+}
+
+impl UpdateState {
+    pub fn to_text(&self) -> String {
+        let mut s = self.settings.to_config_text();
+        let opt = |v: Option<i64>| v.map(|n| n.to_string()).unwrap_or_default();
+        s.push_str(&format!(
+            "surface.pause_until={}\nsurface.restart_at={}\n\
+             surface.last_check_attempt={}\nsurface.last_successful_check={}\n\
+             surface.delivery_enabled={}\nsurface.delivery_allow_lan={}\n\
+             surface.delivery_upload_kbps={}\n",
+            opt(self.pause_until),
+            opt(self.restart_at),
+            opt(self.last_check_attempt),
+            opt(self.last_successful_check),
+            self.delivery_enabled,
+            self.delivery_allow_lan,
+            self.delivery_upload_kbps,
+        ));
+        for (i, o) in self.optional.iter().enumerate() {
+            s.push_str(&format!(
+                "surface.optional.{i}={}|{}|{}|{}\n",
+                esc18(&o.id),
+                o.kind,
+                esc18(&o.title),
+                o.selected
+            ));
+        }
+        for (i, h) in self.history.iter().enumerate() {
+            s.push_str(&format!(
+                "surface.history.{i}={}|{}|{}\n",
+                h.unix,
+                esc18(&h.title),
+                h.result
+            ));
+        }
+        for (i, (name, unix)) in self.restore_points.iter().enumerate() {
+            s.push_str(&format!("surface.restore.{i}={}|{}\n", esc18(name), unix));
+        }
+        s
+    }
+
+    pub fn parse_checked(text: &str) -> Result<UpdateState, String> {
+        // Bounds the model parser would sanitize (clamp) are
+        // refused here first: stored state never silently
+        // changes meaning on load.
+        for (k, v) in kv18(text, "update")? {
+            match k.as_str() {
+                "update.check_interval_hours" => {
+                    let n: u32 = num18("update", &k, &v)?;
+                    if !(1..=168).contains(&n) {
+                        return Err(format!(
+                            "update state refused: check interval {n}h outside 1..=168"
+                        ));
+                    }
+                }
+                "update.active_hours_start" | "update.active_hours_end" => {
+                    let n: u32 = num18("update", &k, &v)?;
+                    if n > 23 {
+                        return Err(format!("update state refused: {k} {n} outside 0..=23"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut model_lines = String::new();
+        let mut state = UpdateState::default();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("surface.") {
+                let Some((k, v)) = rest.split_once('=') else {
+                    return Err(format!("update state refused: malformed line {trimmed:?}"));
+                };
+                let (k, v) = (k.trim(), v.trim());
+                let opt_unix = |v: &str| -> Result<Option<i64>, String> {
+                    if v.is_empty() {
+                        Ok(None)
+                    } else {
+                        let n: i64 = num18("update", k, v)?;
+                        if n <= 0 {
+                            return Err(format!("update state refused: {k} must be positive"));
+                        }
+                        Ok(Some(n))
+                    }
+                };
+                match k {
+                    "pause_until" => state.pause_until = opt_unix(v)?,
+                    "restart_at" => state.restart_at = opt_unix(v)?,
+                    "last_check_attempt" => state.last_check_attempt = opt_unix(v)?,
+                    "last_successful_check" => state.last_successful_check = opt_unix(v)?,
+                    "delivery_enabled" => {
+                        state.delivery_enabled = bool18("update", k, v)?;
+                    }
+                    "delivery_allow_lan" => {
+                        state.delivery_allow_lan = bool18("update", k, v)?;
+                    }
+                    "delivery_upload_kbps" => {
+                        let n: u32 = num18("update", k, v)?;
+                        if n > 1_000_000 {
+                            return Err(format!(
+                                "update state refused: delivery upload cap {n} kbps above 1000000"
+                            ));
+                        }
+                        state.delivery_upload_kbps = n;
+                    }
+                    _ if k.starts_with("optional.") => {
+                        let f: Vec<&str> = v.split('|').collect();
+                        if f.len() != 4 || !matches!(f[1], "driver" | "optional") {
+                            return Err(format!("update state refused: bad optional row {v:?}"));
+                        }
+                        state.optional.push(OptionalUpdate {
+                            id: clean18("update", "optional id", &unesc18(f[0])?, 128)?,
+                            kind: f[1].to_string(),
+                            title: clean18("update", "optional title", &unesc18(f[2])?, 160)?,
+                            selected: bool18("update", k, f[3])?,
+                        });
+                    }
+                    _ if k.starts_with("history.") => {
+                        let f: Vec<&str> = v.split('|').collect();
+                        if f.len() != 3
+                            || !matches!(f[2], "unavailable" | "checked" | "installed" | "failed")
+                        {
+                            return Err(format!("update state refused: bad history row {v:?}"));
+                        }
+                        state.history.push(UpdateHistoryEntry {
+                            unix: num18("update", k, f[0])?,
+                            title: clean18("update", "history title", &unesc18(f[1])?, 160)?,
+                            result: f[2].to_string(),
+                        });
+                    }
+                    _ if k.starts_with("restore.") => {
+                        let f: Vec<&str> = v.split('|').collect();
+                        if f.len() != 2 {
+                            return Err(format!("update state refused: bad restore row {v:?}"));
+                        }
+                        state.restore_points.push((
+                            clean18("update", "restore point name", &unesc18(f[0])?, 80)?,
+                            num18("update", k, f[1])?,
+                        ));
+                    }
+                    _ => return Err(format!("update state refused: unknown key surface.{k}")),
+                }
+            } else {
+                model_lines.push_str(line);
+                model_lines.push('\n');
+            }
+        }
+        if state.optional.len() > 128
+            || state.history.len() > 256
+            || state.restore_points.len() > 64
+        {
+            return Err("update state refused: stored lists exceed their bounds".into());
+        }
+        let (settings, warnings) = SystemUpdateSettings::from_config_text(&model_lines);
+        if !warnings.is_empty() {
+            return Err(format!("update state refused: {}", warnings.join("; ")));
+        }
+        state.settings = settings;
+        // Validate with scheduling state applied at a neutral
+        // instant so a stored pause/restart is not refused for
+        // merely being in the past; the apply path enforces
+        // future/bounded scheduling against the real clock.
+        let mut probe = state.settings.clone();
+        probe.update.pause_until = None;
+        probe.update.restart_at = None;
+        let errors = probe.validate(0);
+        if !errors.is_empty() {
+            return Err(format!("update state refused: {errors:?}"));
+        }
+        if state.restart_at.is_some()
+            && state.settings.update.restart_policy != RestartPolicy::Schedule
+        {
+            return Err(
+                "update state refused: a restart time is set but the policy is not Scheduled"
+                    .into(),
+            );
+        }
+        Ok(state)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateAction {
+    SetChannel {
+        channel: UpdateChannel,
+    },
+    SetAutoCheck {
+        on: bool,
+    },
+    SetAutoDownload {
+        on: bool,
+    },
+    SetCheckInterval {
+        hours: u32,
+    },
+    SetActiveHours {
+        start: u8,
+        end: u8,
+    },
+    SetRestartPolicy {
+        policy: RestartPolicy,
+    },
+    SetAllowMetered {
+        on: bool,
+    },
+    Pause {
+        days: u32,
+        now_unix: i64,
+    },
+    Resume,
+    ScheduleRestart {
+        at_unix: i64,
+        now_unix: i64,
+    },
+    CancelRestart,
+    /// Records the attempt and history; the outcome is the
+    /// honest unavailable refusal (no backend inventory).
+    CheckNow {
+        now_unix: i64,
+    },
+    SetDelivery {
+        enabled: bool,
+        allow_lan: bool,
+        upload_kbps: u32,
+    },
+    RegisterOptional {
+        id: String,
+        kind: String,
+        title: String,
+    },
+    SetOptionalSelected {
+        id: String,
+        on: bool,
+    },
+}
+
+pub struct UpdateSurface {
+    roots: Option<BackendRoots>,
+    pub state: UpdateState,
+    pub load_error: Option<String>,
+}
+
+impl UpdateSurface {
+    pub fn load() -> UpdateSurface {
+        UpdateSurface::with_roots(default_roots())
+    }
+    pub fn with_roots(roots: BackendRoots) -> UpdateSurface {
+        let (state, load_error) = match load_module_state(
+            &roots,
+            "update",
+            UpdateState::parse_checked,
+            UpdateState::default,
+        ) {
+            Ok(s) => (s, None),
+            Err(e) => (UpdateState::default(), Some(e)),
+        };
+        UpdateSurface {
+            roots: Some(roots),
+            state,
+            load_error,
+        }
+    }
+    pub fn in_memory() -> UpdateSurface {
+        UpdateSurface {
+            roots: None,
+            state: UpdateState::default(),
+            load_error: None,
+        }
+    }
+    pub fn reload(&mut self) {
+        if let Some(roots) = self.roots.clone() {
+            *self = UpdateSurface::with_roots(roots);
+        }
+    }
+    pub fn attached(&self) -> bool {
+        self.roots.is_some()
+    }
+    pub fn state_rows(&self) -> Vec<String> {
+        self.state_rows_at(0)
+    }
+    pub fn state_rows_at(&self, now_unix: i64) -> Vec<String> {
+        let u = &self.state.settings.update;
+        let opt = |v: Option<i64>| v.map(|n| n.to_string()).unwrap_or_else(|| "none".into());
+        let mut out = vec![
+            format!("attached:{}", self.attached()),
+            format!("channel:{}", u.channel.key()),
+            format!("auto_check:{}", u.auto_check),
+            format!("auto_download:{}", u.auto_download),
+            format!("check_interval_hours:{}", u.check_interval_hours),
+            format!(
+                "active_hours:{}-{}",
+                u.active_hours_start, u.active_hours_end
+            ),
+            format!("restart_policy:{}", u.restart_policy.key()),
+            format!("allow_on_metered:{}", u.allow_on_metered),
+            format!("pause_until:{}", opt(self.state.pause_until)),
+            format!(
+                "pause_active:{}",
+                self.state.pause_until.is_some_and(|p| p > now_unix)
+            ),
+            format!("pending_restart:{}", opt(self.state.restart_at)),
+            format!("last_check_attempt:{}", opt(self.state.last_check_attempt)),
+            format!(
+                "last_successful_check:{}",
+                opt(self.state.last_successful_check)
+            ),
+            format!("delivery_enabled:{}", self.state.delivery_enabled),
+            format!("delivery_allow_lan:{}", self.state.delivery_allow_lan),
+            format!("delivery_upload_kbps:{}", self.state.delivery_upload_kbps),
+            format!("optional_updates:{}", self.state.optional.len()),
+            format!("history_entries:{}", self.state.history.len()),
+            format!("restore_points:{}", self.state.restore_points.len()),
+            format!("status:{}", {
+                let mut probe = u.clone();
+                probe.last_check_attempt = self.state.last_check_attempt;
+                probe.last_successful_check = self.state.last_successful_check;
+                probe.status_line()
+            }),
+        ];
+        if let Some(e) = &self.load_error {
+            out.push(format!("load_error:{e}"));
+        }
+        for o in &self.state.optional {
+            out.push(format!(
+                "optional:{}:{}:{}:{}",
+                o.kind, o.id, o.title, o.selected
+            ));
+        }
+        for h in self.state.history.iter().rev().take(12) {
+            out.push(format!("history:{}:{}:{}", h.unix, h.result, h.title));
+        }
+        for (name, unix) in &self.state.restore_points {
+            out.push(format!("restore_point:{name}:{unix}"));
+        }
+        out.push(
+            "backend:stored preference; package-manager/update backend leg is owed, nothing is checked, downloaded, installed or restarted here"
+                .into(),
+        );
+        out
+    }
+    /// Preview-only recovery plans. Nothing resets, reboots or
+    /// restores; gates from the model are reported verbatim.
+    pub fn plan_rows(&self, what: &str, arg: &str) -> Vec<String> {
+        let mut out = vec![format!("plan:{what}")];
+        let recovery =
+            |scope: ResetScope, mode: ResetMode, opts: &RecoveryOptions| match build_recovery_plan(
+                scope, mode, opts,
+            ) {
+                Ok(plan) => {
+                    let mut rows: Vec<String> = plan
+                        .steps
+                        .iter()
+                        .map(|s| {
+                            format!(
+                                "plan_step:{}:{}{}",
+                                s.title,
+                                s.detail,
+                                if s.destructive { " (destructive)" } else { "" }
+                            )
+                        })
+                        .collect();
+                    rows.extend(plan.warnings.iter().map(|w| format!("plan_warning:{w}")));
+                    rows.push(format!(
+                        "execution:{}",
+                        plan.execution_blocker
+                            .as_deref()
+                            .unwrap_or("preview only; the shell reset leg is not driven from here")
+                    ));
+                    rows
+                }
+                Err(gates) => gates
+                    .into_iter()
+                    .map(|g| format!("plan_refused:{g}"))
+                    .collect(),
+            };
+        let gated = RecoveryOptions {
+            backup_confirmed: arg == "backup-confirmed",
+            backup_waived: arg == "backup-waived",
+            confirm_phrase: if arg == "RESET" {
+                "RESET".into()
+            } else {
+                String::new()
+            },
+            plugged_in: matches!(arg, "backup-confirmed" | "backup-waived" | "RESET"),
+        };
+        match what {
+            "check" => {
+                out.push(format!("plan_refused:{UPDATE_UNAVAILABLE_REASON}"));
+                out.push("execution:preview only; no package manager was queried".into());
+            }
+            "reset-keep-files" => out.extend(recovery(ResetScope::System, ResetMode::KeepFiles, &gated)),
+            "reset-remove-everything" => {
+                out.extend(recovery(ResetScope::System, ResetMode::RemoveEverything, &gated))
+            }
+            "reset-settings" => {
+                out.extend(recovery(ResetScope::CrabbySettings, ResetMode::KeepFiles, &gated))
+            }
+            "advanced-startup" => {
+                for option in advanced_startup_options() {
+                    out.push(format!(
+                        "startup_option:{}:{}:{}",
+                        option.id, option.available, option.reason
+                    ));
+                }
+                out.push("execution:preview only; nothing reboots into recovery here".into());
+            }
+            "restore-points" => {
+                if self.state.restore_points.is_empty() {
+                    out.push(
+                        "plan_refused:no snapshot backend inventory; no restore points are known and none were created"
+                            .into(),
+                    );
+                }
+                for (name, unix) in &self.state.restore_points {
+                    out.push(format!("restore_point:{name}:{unix}"));
+                }
+                out.push("execution:preview only; creating or applying a restore point needs the snapshot backend leg".into());
+            }
+            "create-restore-point" => {
+                out.push(format!(
+                    "plan_refused:no snapshot backend; restore point {:?} was not created",
+                    if arg.is_empty() { "unnamed" } else { arg }
+                ));
+            }
+            "go-back" => {
+                out.push(
+                    "plan_refused:no previous-version inventory; going back needs the update backend leg"
+                        .into(),
+                );
+            }
+            other => out.push(format!(
+                "plan_refused:unknown recovery plan {other:?}; use check, reset-keep-files, reset-remove-everything, reset-settings, advanced-startup, restore-points, create-restore-point or go-back"
+            )),
+        }
+        out
+    }
+    pub fn apply(&mut self, action: UpdateAction, allow_loosen: bool) -> SurfaceOutcome {
+        if let Some(e) = &self.load_error {
+            return SurfaceOutcome::refused(format!("update write refused: {e}"));
+        }
+        let mut next = self.state.clone();
+        let mut unavailable: Option<String> = None;
+        let result: Result<String, SurfaceOutcome> = (|| match &action {
+            UpdateAction::SetChannel { channel } => {
+                let rank = |c: UpdateChannel| match c {
+                    UpdateChannel::Stable => 0,
+                    UpdateChannel::Beta => 1,
+                    UpdateChannel::Dev => 2,
+                };
+                if rank(*channel) > rank(next.settings.update.channel) && !allow_loosen {
+                    return Err(refuse_loosen("update", "channel move away from stable"));
+                }
+                next.settings.update.channel = *channel;
+                Ok(format!("update channel stored: {}", channel.key()))
+            }
+            UpdateAction::SetAutoCheck { on } => {
+                if !*on && !allow_loosen {
+                    return Err(refuse_loosen("update", "automatic check off"));
+                }
+                next.settings.update.auto_check = *on;
+                if !*on {
+                    next.settings.update.auto_download = false;
+                }
+                Ok(format!("automatic check stored: {on}"))
+            }
+            UpdateAction::SetAutoDownload { on } => {
+                if *on && !next.settings.update.auto_check {
+                    return Err(SurfaceOutcome::refused(
+                        "automatic download refused: it requires automatic checking",
+                    ));
+                }
+                if *on && !allow_loosen {
+                    return Err(refuse_loosen("update", "automatic download on"));
+                }
+                next.settings.update.auto_download = *on;
+                Ok(format!("automatic download stored: {on}"))
+            }
+            UpdateAction::SetCheckInterval { hours } => {
+                if !(1..=168).contains(hours) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "check interval {hours}h refused: bound is 1..=168 (never clamped)"
+                    )));
+                }
+                if *hours > next.settings.update.check_interval_hours && !allow_loosen {
+                    return Err(refuse_loosen("update", "check interval lengthen"));
+                }
+                next.settings.update.check_interval_hours = *hours;
+                Ok(format!("check interval stored: {hours}h"))
+            }
+            UpdateAction::SetActiveHours { start, end } => {
+                if *start > 23 || *end > 23 {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "active hours {start}-{end} refused: hours must be 0..=23"
+                    )));
+                }
+                let len = (*end as i32 - *start as i32).rem_euclid(24) as u32;
+                if len == 0 || len > 18 {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "active hours {start}-{end} refused: span must be 1..=18 hours"
+                    )));
+                }
+                if len < next.settings.update.active_hours_len() && !allow_loosen {
+                    return Err(refuse_loosen("update", "active hours shrink"));
+                }
+                next.settings.update.active_hours_start = *start;
+                next.settings.update.active_hours_end = *end;
+                Ok(format!("active hours stored: {start}-{end}"))
+            }
+            UpdateAction::SetRestartPolicy { policy } => {
+                next.settings.update.restart_policy = *policy;
+                if *policy != RestartPolicy::Schedule {
+                    next.restart_at = None;
+                }
+                Ok(format!("restart policy stored: {}", policy.key()))
+            }
+            UpdateAction::SetAllowMetered { on } => {
+                if *on && !allow_loosen {
+                    return Err(refuse_loosen("update", "updates on metered connections"));
+                }
+                next.settings.update.allow_on_metered = *on;
+                Ok(format!("allow on metered stored: {on}"))
+            }
+            UpdateAction::Pause { days, now_unix } => {
+                if *days == 0 || *days > 35 {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "pause {days} days refused: bound is 1..=35 (never clamped)"
+                    )));
+                }
+                let until = now_unix + *days as i64 * 86_400;
+                if next.pause_until.is_some_and(|p| until < p) && !allow_loosen {
+                    return Err(refuse_loosen("update", "pause shorten"));
+                }
+                next.pause_until = Some(until);
+                Ok(format!(
+                    "updates paused stored: {days} day(s) until {until}"
+                ))
+            }
+            UpdateAction::Resume => {
+                if next.pause_until.is_some() && !allow_loosen {
+                    return Err(refuse_loosen("update", "resume (pause shorten)"));
+                }
+                next.pause_until = None;
+                Ok("updates resumed stored: pause cleared".into())
+            }
+            UpdateAction::ScheduleRestart { at_unix, now_unix } => {
+                if !allow_loosen {
+                    return Err(SurfaceOutcome::refused(
+                        "update schedule restart refused: an agent cannot force a restart; the confirmed user schedules it in Settings",
+                    ));
+                }
+                let mut probe = next.settings.update.clone();
+                probe.schedule_restart(*now_unix, *at_unix).map_err(|e| {
+                    SurfaceOutcome::refused(format!("schedule restart refused: {e}"))
+                })?;
+                next.settings.update.restart_policy = RestartPolicy::Schedule;
+                next.restart_at = Some(*at_unix);
+                Ok(format!(
+                    "restart scheduled stored: {at_unix} (stored only; nothing restarts here)"
+                ))
+            }
+            UpdateAction::CancelRestart => {
+                if next.restart_at.is_some() && !allow_loosen {
+                    return Err(refuse_loosen("update", "pending restart cancel"));
+                }
+                next.restart_at = None;
+                if next.settings.update.restart_policy == RestartPolicy::Schedule {
+                    next.settings.update.restart_policy = RestartPolicy::NotifyOnly;
+                }
+                Ok("pending restart cancelled stored".into())
+            }
+            UpdateAction::CheckNow { now_unix } => {
+                let mut probe = next.settings.update.clone();
+                let outcome = probe.check_for_updates(*now_unix);
+                let CheckOutcome::Unavailable { reason, .. } = outcome else {
+                    return Err(SurfaceOutcome::refused(
+                        "check refused: unexpected backend outcome",
+                    ));
+                };
+                next.last_check_attempt = Some(*now_unix);
+                next.history.push(UpdateHistoryEntry {
+                    unix: *now_unix,
+                    title: "Check for updates".into(),
+                    result: "unavailable".into(),
+                });
+                if next.history.len() > 256 {
+                    next.history.drain(..next.history.len() - 256);
+                }
+                unavailable = Some(reason);
+                Ok("check attempt recorded".into())
+            }
+            UpdateAction::SetDelivery {
+                enabled,
+                allow_lan,
+                upload_kbps,
+            } => {
+                if *upload_kbps > 1_000_000 {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "delivery upload cap {upload_kbps} kbps refused: bound is 0..=1000000"
+                    )));
+                }
+                if ((*enabled && !next.delivery_enabled)
+                    || (*allow_lan && !next.delivery_allow_lan)
+                    || (*upload_kbps > next.delivery_upload_kbps && next.delivery_upload_kbps != 0))
+                    && !allow_loosen
+                {
+                    return Err(refuse_loosen("update", "delivery optimization widen"));
+                }
+                next.delivery_enabled = *enabled;
+                next.delivery_allow_lan = *allow_lan;
+                next.delivery_upload_kbps = *upload_kbps;
+                Ok(format!(
+                    "delivery optimization stored: enabled={enabled} lan={allow_lan} upload_kbps={upload_kbps}"
+                ))
+            }
+            UpdateAction::RegisterOptional { id, kind, title } => {
+                if !allow_loosen {
+                    return Err(refuse_loosen("update", "optional update register"));
+                }
+                if !matches!(kind.as_str(), "driver" | "optional") {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "optional kind {kind:?} refused: use driver or optional"
+                    )));
+                }
+                let id =
+                    clean18("update", "optional id", id, 128).map_err(SurfaceOutcome::refused)?;
+                let title = clean18("update", "optional title", title, 160)
+                    .map_err(SurfaceOutcome::refused)?;
+                if next.optional.iter().any(|o| o.id == id) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "optional update {id:?} refused: already listed"
+                    )));
+                }
+                if next.optional.len() >= 128 {
+                    return Err(SurfaceOutcome::refused(
+                        "optional update refused: list bound is 128",
+                    ));
+                }
+                next.optional.push(OptionalUpdate {
+                    id: id.clone(),
+                    kind: kind.clone(),
+                    title,
+                    selected: false,
+                });
+                Ok(format!(
+                    "optional update listed (caller-supplied): {id}; no backend inventory was probed"
+                ))
+            }
+            UpdateAction::SetOptionalSelected { id, on } => {
+                if *on && !allow_loosen {
+                    return Err(refuse_loosen("update", "optional update select"));
+                }
+                let Some(entry) = next.optional.iter_mut().find(|o| o.id == *id) else {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "optional update {id:?} refused: not in the stored list (no backend inventory)"
+                    )));
+                };
+                entry.selected = *on;
+                Ok(format!(
+                    "optional update selection stored: {id} {on} (nothing is installed here)"
+                ))
+            }
+        })();
+        let message = match result {
+            Ok(m) => m,
+            Err(out) => return out,
+        };
+        let text = next.to_text();
+        if let Err(e) = UpdateState::parse_checked(&text) {
+            return SurfaceOutcome::refused(format!("update write refused: {e}"));
+        }
+        let out = commit18(
+            &self.roots,
+            "update",
+            text,
+            next,
+            &mut self.state,
+            message,
+            "package-manager/update backend leg owed (nothing was checked, downloaded, installed or restarted)",
+        );
+        match unavailable {
+            Some(reason) if out.is_applied() => SurfaceOutcome::unavailable(format!(
+                "check for updates unavailable: {reason}; the attempt was recorded, the system is not claimed up to date"
+            )),
+            _ => out,
+        }
+    }
+}
+
+// ---- Apps & default apps ----
+
+pub const DEFAULT_SLOTS: [&str; 6] = ["browser", "mail", "music", "video", "photo", "maps"];
+
+fn slot_capability(slot: &str) -> Option<(&'static str, &'static str)> {
+    // (kind, key): the protocol/MIME a slot app must declare.
+    Some(match slot {
+        "browser" => ("protocol", "https"),
+        "mail" => ("protocol", "mailto"),
+        "music" => ("mime", "audio/mpeg"),
+        "video" => ("mime", "video/mp4"),
+        "photo" => ("mime", "image/png"),
+        "maps" => ("protocol", "geo"),
+        _ => return None,
+    })
+}
+
+fn source_key(source: InstallSource) -> &'static str {
+    match source {
+        InstallSource::System => "system",
+        InstallSource::User => "user",
+        InstallSource::CrabbyStore => "crabby-store",
+        InstallSource::Flatpak => "flatpak",
+        InstallSource::Sideloaded => "sideloaded",
+        InstallSource::Portable => "portable",
+    }
+}
+
+fn source_from_key(key: &str) -> Option<InstallSource> {
+    Some(match key {
+        "system" => InstallSource::System,
+        "user" => InstallSource::User,
+        "crabby-store" => InstallSource::CrabbyStore,
+        "flatpak" => InstallSource::Flatpak,
+        "sideloaded" => InstallSource::Sideloaded,
+        "portable" => InstallSource::Portable,
+        _ => return None,
+    })
+}
+
+fn impact_key(impact: StartupImpact) -> &'static str {
+    match impact {
+        StartupImpact::Low => "low",
+        StartupImpact::Medium => "medium",
+        StartupImpact::High => "high",
+    }
+}
+
+fn impact_from_key(key: &str) -> Option<StartupImpact> {
+    Some(match key {
+        "low" => StartupImpact::Low,
+        "medium" => StartupImpact::Medium,
+        "high" => StartupImpact::High,
+        _ => return None,
+    })
+}
+
+fn startup_source_key(source: StartupSource) -> &'static str {
+    match source {
+        StartupSource::XdgAutostart => "xdg-autostart",
+        StartupSource::SystemdUser => "systemd-user",
+        StartupSource::CrabbyShell => "crabby-shell",
+        StartupSource::RegistryRun => "registry-run",
+    }
+}
+
+fn startup_source_from_key(key: &str) -> Option<StartupSource> {
+    Some(match key {
+        "xdg-autostart" => StartupSource::XdgAutostart,
+        "systemd-user" => StartupSource::SystemdUser,
+        "crabby-shell" => StartupSource::CrabbyShell,
+        "registry-run" => StartupSource::RegistryRun,
+        _ => return None,
+    })
+}
+
+/// The one shared apps/defaults state: the installed-apps
+/// inventory model, the AppsSettings model (defaults, startup,
+/// optional features, permissions, agent policy) plus the
+/// default-app slots, execution aliases and per-app offline
+/// storage the model has no field for. Inventory rows are
+/// caller-registered records labelled as such; no package
+/// database is probed or fabricated here.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AppsState {
+    pub inventory: InstalledApps,
+    pub settings: AppsSettings,
+    pub slots: BTreeMap<String, String>,
+    pub aliases: BTreeMap<String, String>,
+    pub offline_bytes: BTreeMap<String, u64>,
+}
+
+impl AppsState {
+    pub fn to_text(&self) -> String {
+        let mut s =
+            String::from("# Crabby apps/defaults state (stored records; see shell_surfaces)\n");
+        for app in self.inventory.iter() {
+            let p = format!("app.{}", app.id);
+            s.push_str(&format!(
+                "{p}.name={}\n{p}.publisher={}\n{p}.version={}\n{p}.source={}\n\
+                 {p}.size_bytes={}\n{p}.data_bytes={}\n{p}.cache_bytes={}\n\
+                 {p}.installed_unix={}\n{p}.exec={}\n{p}.system={}\n\
+                 {p}.extensions={}\n{p}.protocols={}\n{p}.mime_types={}\n{p}.categories={}\n",
+                esc18(&app.name),
+                esc18(&app.publisher),
+                esc18(&app.version),
+                source_key(app.source),
+                app.size_bytes,
+                app.data_bytes,
+                app.cache_bytes,
+                app.installed_unix,
+                esc18(&app.exec),
+                app.system,
+                app.extensions.join(","),
+                app.protocols.join(","),
+                app.mime_types.join(","),
+                app.categories
+                    .iter()
+                    .map(|c| esc18(c))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ));
+            if let Some(v) = &app.update_version {
+                s.push_str(&format!("{p}.update_version={}\n", esc18(v)));
+            }
+        }
+        for a in self.settings.defaults.assignments() {
+            let kind = match a.kind {
+                DefaultKind::Extension => "ext",
+                DefaultKind::Protocol => "protocol",
+                DefaultKind::MimeType => "mime",
+            };
+            s.push_str(&format!("default.{kind}.{}={}\n", a.key, a.app_id));
+        }
+        for (slot, app) in &self.slots {
+            s.push_str(&format!("slot.{slot}={app}\n"));
+        }
+        for e in self.settings.startup.entries() {
+            s.push_str(&format!(
+                "startup.{}.name={}\nstartup.{}.command={}\nstartup.{}.enabled={}\n\
+                 startup.{}.delay_secs={}\nstartup.{}.impact={}\nstartup.{}.source={}\n",
+                e.id,
+                esc18(&e.name),
+                e.id,
+                esc18(&e.command),
+                e.id,
+                e.enabled,
+                e.id,
+                e.delay_secs,
+                e.id,
+                impact_key(e.impact),
+                e.id,
+                startup_source_key(e.source),
+            ));
+        }
+        for f in self.settings.features.features() {
+            s.push_str(&format!(
+                "feature.{}.name={}\nfeature.{}.installed={}\nfeature.{}.size_bytes={}\n\
+                 feature.{}.requires_restart={}\nfeature.{}.dependencies={}\n",
+                f.id,
+                esc18(&f.name),
+                f.id,
+                f.installed,
+                f.id,
+                f.size_bytes,
+                f.id,
+                f.requires_restart,
+                f.id,
+                f.dependencies.join(","),
+            ));
+        }
+        for (alias, app) in &self.aliases {
+            s.push_str(&format!("alias.{alias}={app}\n"));
+        }
+        for (app, bytes) in &self.offline_bytes {
+            s.push_str(&format!("offline.{app}={bytes}\n"));
+        }
+        s
+    }
+
+    pub fn parse_checked(text: &str) -> Result<AppsState, String> {
+        let mut state = AppsState::default();
+        let mut apps: BTreeMap<String, InstalledApp> = BTreeMap::new();
+        let mut startup: BTreeMap<String, StartupEntry> = BTreeMap::new();
+        let mut features: BTreeMap<String, crate::settings_apps::OptionalFeature> = BTreeMap::new();
+        let mut defaults: Vec<(String, String, String)> = Vec::new();
+        let csv = |v: &str| -> Vec<String> {
+            if v.is_empty() {
+                Vec::new()
+            } else {
+                v.split(',').map(|x| x.to_string()).collect()
+            }
+        };
+        for (k, v) in kv18(text, "apps")? {
+            let parts: Vec<&str> = k.split('.').collect();
+            match parts.as_slice() {
+                ["app", rest @ ..] if rest.len() >= 2 => {
+                    // App ids contain dots; the field is last.
+                    let (field, id_parts) = rest.split_last().unwrap();
+                    let id = id_parts.join(".");
+                    validate_app_id(&id).map_err(|e| format!("apps state refused: {e}"))?;
+                    let app = apps
+                        .entry(id.clone())
+                        .or_insert_with(|| InstalledApp::new(&id, "unnamed", "true"));
+                    match *field {
+                        "name" => app.name = unesc18(&v)?,
+                        "publisher" => app.publisher = unesc18(&v)?,
+                        "version" => app.version = unesc18(&v)?,
+                        "source" => {
+                            app.source = source_from_key(&v).ok_or_else(|| {
+                                format!("apps state refused: unknown source {v:?}")
+                            })?;
+                        }
+                        "size_bytes" => app.size_bytes = num18("apps", &k, &v)?,
+                        "data_bytes" => app.data_bytes = num18("apps", &k, &v)?,
+                        "cache_bytes" => app.cache_bytes = num18("apps", &k, &v)?,
+                        "installed_unix" => app.installed_unix = num18("apps", &k, &v)?,
+                        "exec" => app.exec = unesc18(&v)?,
+                        "system" => app.system = bool18("apps", &k, &v)?,
+                        "extensions" => app.extensions = csv(&v),
+                        "protocols" => app.protocols = csv(&v),
+                        "mime_types" => app.mime_types = csv(&v),
+                        "categories" => {
+                            app.categories = csv(&v)
+                                .iter()
+                                .map(|c| unesc18(c))
+                                .collect::<Result<_, _>>()?;
+                        }
+                        "update_version" => app.update_version = Some(unesc18(&v)?),
+                        _ => return Err(format!("apps state refused: unknown key {k:?}")),
+                    }
+                }
+                ["default", kind, key @ ..] if !key.is_empty() => {
+                    defaults.push((kind.to_string(), key.join("."), v.clone()));
+                }
+                ["slot", slot] => {
+                    if slot_capability(slot).is_none() {
+                        return Err(format!("apps state refused: unknown slot {slot:?}"));
+                    }
+                    state.slots.insert(slot.to_string(), v.clone());
+                }
+                ["startup", rest @ ..] if rest.len() >= 2 => {
+                    let (field, id_parts) = rest.split_last().unwrap();
+                    let id = id_parts.join(".");
+                    let entry = startup.entry(id.clone()).or_insert_with(|| StartupEntry {
+                        id: id.clone(),
+                        name: "unnamed".into(),
+                        command: "true".into(),
+                        enabled: false,
+                        delay_secs: 0,
+                        impact: StartupImpact::Low,
+                        source: StartupSource::CrabbyShell,
+                    });
+                    match *field {
+                        "name" => entry.name = unesc18(&v)?,
+                        "command" => entry.command = unesc18(&v)?,
+                        "enabled" => entry.enabled = bool18("apps", &k, &v)?,
+                        "delay_secs" => entry.delay_secs = num18("apps", &k, &v)?,
+                        "impact" => {
+                            entry.impact = impact_from_key(&v).ok_or_else(|| {
+                                format!("apps state refused: unknown impact {v:?}")
+                            })?;
+                        }
+                        "source" => {
+                            entry.source = startup_source_from_key(&v).ok_or_else(|| {
+                                format!("apps state refused: unknown startup source {v:?}")
+                            })?;
+                        }
+                        _ => return Err(format!("apps state refused: unknown key {k:?}")),
+                    }
+                }
+                ["feature", rest @ ..] if rest.len() >= 2 => {
+                    let (field, id_parts) = rest.split_last().unwrap();
+                    let id = id_parts.join(".");
+                    let feature = features.entry(id.clone()).or_insert_with(|| {
+                        crate::settings_apps::OptionalFeature {
+                            id: id.clone(),
+                            name: "unnamed".into(),
+                            description: String::new(),
+                            category: String::new(),
+                            installed: false,
+                            size_bytes: 0,
+                            requires_restart: false,
+                            dependencies: Vec::new(),
+                        }
+                    });
+                    match *field {
+                        "name" => feature.name = unesc18(&v)?,
+                        "installed" => feature.installed = bool18("apps", &k, &v)?,
+                        "size_bytes" => feature.size_bytes = num18("apps", &k, &v)?,
+                        "requires_restart" => {
+                            feature.requires_restart = bool18("apps", &k, &v)?;
+                        }
+                        "dependencies" => feature.dependencies = csv(&v),
+                        _ => return Err(format!("apps state refused: unknown key {k:?}")),
+                    }
+                }
+                ["alias", alias] => {
+                    if !valid_token(alias, 64) {
+                        return Err(format!("apps state refused: bad alias {alias:?}"));
+                    }
+                    state.aliases.insert(alias.to_string(), v.clone());
+                }
+                ["offline", rest @ ..] if !rest.is_empty() => {
+                    let bytes: u64 = num18("apps", &k, &v)?;
+                    if bytes > 64 * 1024 * 1024 * 1024 {
+                        return Err(format!(
+                            "apps state refused: offline storage {bytes} above 64 GiB bound"
+                        ));
+                    }
+                    state.offline_bytes.insert(rest.join("."), bytes);
+                }
+                _ => return Err(format!("apps state refused: unknown key {k:?}")),
+            }
+        }
+        if apps.len() > 512 || startup.len() > 256 || features.len() > 256 {
+            return Err("apps state refused: stored lists exceed their bounds".into());
+        }
+        for (_, app) in apps {
+            state
+                .inventory
+                .add(app)
+                .map_err(|e| format!("apps state refused: {e}"))?;
+        }
+        for (kind, key, app_id) in defaults {
+            let set = match kind.as_str() {
+                "ext" => state
+                    .settings
+                    .defaults
+                    .set_for_extension(&state.inventory, &key, &app_id),
+                "protocol" => {
+                    state
+                        .settings
+                        .defaults
+                        .set_for_protocol(&state.inventory, &key, &app_id)
+                }
+                "mime" => state
+                    .settings
+                    .defaults
+                    .set_for_mime(&state.inventory, &key, &app_id),
+                _ => return Err(format!("apps state refused: unknown default kind {kind:?}")),
+            };
+            set.map_err(|e| format!("apps state refused: default {kind} {key}: {e}"))?;
+        }
+        for (_, entry) in startup {
+            state
+                .settings
+                .startup
+                .add(entry)
+                .map_err(|e| format!("apps state refused: {e}"))?;
+        }
+        for (_, feature) in features {
+            state
+                .settings
+                .features
+                .add(feature)
+                .map_err(|e| format!("apps state refused: {e}"))?;
+        }
+        for (slot, app_id) in &state.slots {
+            let (kind, key) = slot_capability(slot).unwrap();
+            let capable = state.inventory.get(app_id).is_some_and(|a| match kind {
+                "protocol" => a.protocols.iter().any(|p| p == key),
+                _ => a.mime_types.iter().any(|m| m == key),
+            });
+            if !capable {
+                return Err(format!(
+                    "apps state refused: slot {slot} points at {app_id}, which does not declare {kind} {key}"
+                ));
+            }
+        }
+        for (alias, app_id) in &state.aliases {
+            if state.inventory.get(app_id).is_none() {
+                return Err(format!(
+                    "apps state refused: alias {alias} points at unlisted app {app_id}"
+                ));
+            }
+        }
+        let report = state.settings.validate(&state.inventory);
+        if !report.is_valid() {
+            return Err(format!("apps state refused: {:?}", report.errors));
+        }
+        Ok(state)
+    }
+
+    /// Default/slot/alias disagreements, reported not hidden.
+    pub fn conflicts(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for orphan in self.settings.defaults.orphans(&self.inventory) {
+            out.push(format!(
+                "orphan default {} {} -> {} (not in inventory)",
+                orphan.kind.label(),
+                orphan.key,
+                orphan.app_id
+            ));
+        }
+        for slot in DEFAULT_SLOTS {
+            if let Some(app_id) = self.slots.get(slot) {
+                let (kind, key) = slot_capability(slot).unwrap();
+                let default = match kind {
+                    "protocol" => self.settings.defaults.for_protocol(key),
+                    _ => self.settings.defaults.for_mime(key),
+                };
+                if let Some(default) = default {
+                    if default != app_id {
+                        out.push(format!(
+                            "slot {slot} is {app_id} but the {kind} {key} default is {default}"
+                        ));
+                    }
+                }
+            }
+        }
+        for alias in self.aliases.keys() {
+            if self.inventory.get(alias).is_some() {
+                out.push(format!("alias {alias} shadows an installed app id"));
+            }
+        }
+        out
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AppsAction {
+    RegisterApp {
+        app: Box<InstalledApp>,
+    },
+    SetDefault {
+        kind: String,
+        key: String,
+        app_id: String,
+    },
+    ClearDefault {
+        kind: String,
+        key: String,
+    },
+    SetSlot {
+        slot: String,
+        app_id: String,
+    },
+    ClearSlot {
+        slot: String,
+    },
+    ResetDefaults,
+    SetStartupEnabled {
+        id: String,
+        on: bool,
+    },
+    SetStartupDelay {
+        id: String,
+        delay_secs: u32,
+    },
+    AddStartup {
+        entry: Box<StartupEntry>,
+    },
+    SetAlias {
+        alias: String,
+        app_id: String,
+    },
+    RemoveAlias {
+        alias: String,
+    },
+    SetOfflineBytes {
+        app_id: String,
+        bytes: u64,
+    },
+    SetFeatureInstalled {
+        id: String,
+        on: bool,
+    },
+}
+
+pub struct AppsSurface {
+    roots: Option<BackendRoots>,
+    pub state: AppsState,
+    pub load_error: Option<String>,
+}
+
+impl AppsSurface {
+    pub fn load() -> AppsSurface {
+        AppsSurface::with_roots(default_roots())
+    }
+    pub fn with_roots(roots: BackendRoots) -> AppsSurface {
+        let (state, load_error) =
+            match load_module_state(&roots, "apps", AppsState::parse_checked, AppsState::default) {
+                Ok(s) => (s, None),
+                Err(e) => (AppsState::default(), Some(e)),
+            };
+        AppsSurface {
+            roots: Some(roots),
+            state,
+            load_error,
+        }
+    }
+    pub fn in_memory() -> AppsSurface {
+        AppsSurface {
+            roots: None,
+            state: AppsState::default(),
+            load_error: None,
+        }
+    }
+    pub fn reload(&mut self) {
+        if let Some(roots) = self.roots.clone() {
+            *self = AppsSurface::with_roots(roots);
+        }
+    }
+    pub fn attached(&self) -> bool {
+        self.roots.is_some()
+    }
+    pub fn state_rows(&self) -> Vec<String> {
+        let st = &self.state;
+        let mut out = vec![
+            format!("attached:{}", self.attached()),
+            format!("installed_apps:{}", st.inventory.len()),
+            format!(
+                "total_storage:{}",
+                format_bytes(st.inventory.total_storage_bytes())
+            ),
+            format!("defaults:{}", st.settings.defaults.assignments().len()),
+            format!("startup_entries:{}", st.settings.startup.entries().len()),
+            format!("startup_enabled:{}", st.settings.startup.enabled().len()),
+            format!("boot_impact:{}", st.settings.startup.boot_impact_score()),
+            format!("aliases:{}", st.aliases.len()),
+            format!("conflicts:{}", st.conflicts().len()),
+        ];
+        for slot in DEFAULT_SLOTS {
+            out.push(format!(
+                "slot:{slot}:{}",
+                st.slots.get(slot).map(|s| s.as_str()).unwrap_or("unset")
+            ));
+        }
+        if let Some(e) = &self.load_error {
+            out.push(format!("load_error:{e}"));
+        }
+        for app in st.inventory.sorted(crate::settings_apps::AppSort::Name) {
+            out.push(format!(
+                "app:{}:{}:{}:{}:{}",
+                app.id,
+                app.name,
+                format_bytes(app.total_bytes()),
+                source_key(app.source),
+                if app.installed_unix > 0 {
+                    app.installed_unix.to_string()
+                } else {
+                    "unknown-date".into()
+                }
+            ));
+        }
+        for a in st.settings.defaults.assignments() {
+            out.push(format!("default:{}:{}:{}", a.kind.label(), a.key, a.app_id));
+        }
+        for e in st.settings.startup.entries() {
+            out.push(format!(
+                "startup:{}:{}:{}:{}",
+                e.id,
+                e.enabled,
+                impact_key(e.impact),
+                e.delay_secs
+            ));
+        }
+        for (alias, app) in &st.aliases {
+            out.push(format!("alias:{alias}:{app}"));
+        }
+        for (app, bytes) in &st.offline_bytes {
+            out.push(format!("offline:{app}:{}", format_bytes(*bytes)));
+        }
+        for conflict in st.conflicts() {
+            out.push(format!("conflict:{conflict}"));
+        }
+        out.push(
+            "backend:stored records (caller-registered inventory); default-apps registry/xdg-mime host leg is owed, nothing is installed or uninstalled here"
+                .into(),
+        );
+        out
+    }
+    /// Preview-only plans: uninstall/modify/reset-to-recommended.
+    pub fn plan_rows(&self, what: &str, arg: &str) -> Vec<String> {
+        let st = &self.state;
+        let mut out = vec![format!("plan:{what}")];
+        match what {
+            "uninstall" | "modify" => {
+                match UninstallPlan::build(
+                    &st.inventory,
+                    &st.settings.defaults,
+                    &st.settings.startup,
+                    &st.settings.permissions,
+                    arg,
+                    false,
+                ) {
+                    Ok(plan) => {
+                        out.push(format!("plan_app:{}:{}", plan.app_id, plan.app_name));
+                        out.push(format!(
+                            "plan_reclaim:{}",
+                            format_bytes(plan.reclaim_bytes)
+                        ));
+                        out.push(format!(
+                            "plan_kept_data:{}",
+                            format_bytes(plan.kept_data_bytes)
+                        ));
+                        out.push(format!(
+                            "plan_affected_defaults:{}",
+                            plan.affected_defaults.len()
+                        ));
+                        out.push(format!("plan_requires_admin:{}", plan.requires_admin));
+                        for w in &plan.warnings {
+                            out.push(format!("plan_warning:{w}"));
+                        }
+                        out.push(format!(
+                            "execution:preview only; {} needs the package-manager host leg, nothing was removed or changed",
+                            if what == "modify" { "modifying" } else { "uninstalling" }
+                        ));
+                    }
+                    Err(e) => out.push(format!("plan_refused:{e}")),
+                }
+            }
+            "reset-recommended" => {
+                // Recommended = first capable app by name per
+                // slot/key; the plan lists what would change.
+                let mut changes = 0;
+                for slot in DEFAULT_SLOTS {
+                    let (kind, key) = slot_capability(slot).unwrap();
+                    let capable: Vec<&InstalledApp> = st
+                        .inventory
+                        .iter()
+                        .filter(|a| match kind {
+                            "protocol" => a.protocols.iter().any(|p| p == key),
+                            _ => a.mime_types.iter().any(|m| m == key),
+                        })
+                        .collect();
+                    let recommended = capable
+                        .iter()
+                        .min_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+                    match recommended {
+                        Some(app) => {
+                            if st.slots.get(slot).map(|s| s.as_str()) != Some(app.id.as_str()) {
+                                changes += 1;
+                            }
+                            out.push(format!("plan_slot:{slot}:{}", app.id));
+                        }
+                        None => out.push(format!(
+                            "plan_slot:{slot}:none (no capable app in inventory)"
+                        )),
+                    }
+                }
+                out.push(format!("plan_changes:{changes}"));
+                out.push(
+                    "execution:preview only; resetting defaults needs the confirmed user and the xdg-mime/registry host leg"
+                        .into(),
+                );
+            }
+            "capable" => {
+                // arg = ext:<ext> or protocol:<protocol>
+                let (kind, key) = arg.split_once(':').unwrap_or(("", arg));
+                let capable = match kind {
+                    "ext" => st.inventory.apps_for_extension(key),
+                    "protocol" => st.inventory.apps_for_protocol(key),
+                    _ => Err(crate::settings_apps::AppsError::AppNotFound(arg.into())),
+                };
+                match capable {
+                    Ok(apps) => {
+                        if apps.is_empty() {
+                            out.push(format!(
+                                "plan_refused:no app in inventory declares {kind} {key}"
+                            ));
+                        }
+                        for app in apps {
+                            out.push(format!("capable:{}:{}", app.id, app.name));
+                        }
+                    }
+                    Err(e) => out.push(format!("plan_refused:{e}")),
+                }
+            }
+            other => out.push(format!(
+                "plan_refused:unknown apps plan {other:?}; use uninstall, modify, reset-recommended or capable"
+            )),
+        }
+        out
+    }
+    pub fn apply(&mut self, action: AppsAction, allow_loosen: bool) -> SurfaceOutcome {
+        if let Some(e) = &self.load_error {
+            return SurfaceOutcome::refused(format!("apps write refused: {e}"));
+        }
+        let mut next = self.state.clone();
+        let result: Result<String, SurfaceOutcome> = (|| match &action {
+            AppsAction::RegisterApp { app } => {
+                if !allow_loosen {
+                    return Err(refuse_loosen("apps", "inventory register"));
+                }
+                let mut app = (**app).clone();
+                clean18("apps", "app name", &app.name, 120).map_err(SurfaceOutcome::refused)?;
+                clean18("apps", "app exec", &app.exec, 512).map_err(SurfaceOutcome::refused)?;
+                if next.inventory.len() >= 512 {
+                    return Err(SurfaceOutcome::refused(
+                        "register app refused: inventory bound is 512",
+                    ));
+                }
+                app.validate()
+                    .map_err(|e| SurfaceOutcome::refused(format!("register app refused: {e}")))?;
+                let id = app.id.clone();
+                next.inventory
+                    .add(app)
+                    .map_err(|e| SurfaceOutcome::refused(format!("register app refused: {e}")))?;
+                Ok(format!(
+                    "app record stored (caller-registered): {id}; no package database was probed"
+                ))
+            }
+            AppsAction::SetDefault { kind, key, app_id } => {
+                if !allow_loosen {
+                    return Err(SurfaceOutcome::refused(
+                        "apps set default refused: an agent cannot grant a new default; the confirmed user sets it in Settings",
+                    ));
+                }
+                let previous = match kind.as_str() {
+                    "ext" => next
+                        .settings
+                        .defaults
+                        .set_for_extension(&next.inventory, key, app_id),
+                    "protocol" => {
+                        next.settings
+                            .defaults
+                            .set_for_protocol(&next.inventory, key, app_id)
+                    }
+                    "mime" => next
+                        .settings
+                        .defaults
+                        .set_for_mime(&next.inventory, key, app_id),
+                    _ => {
+                        return Err(SurfaceOutcome::refused(format!(
+                            "default kind {kind:?} refused: use ext, protocol or mime"
+                        )))
+                    }
+                }
+                .map_err(|e| SurfaceOutcome::refused(format!("set default refused: {e}")))?;
+                Ok(format!(
+                    "default stored: {kind} {key} -> {app_id}{}",
+                    previous.map(|p| format!(" (was {p})")).unwrap_or_default()
+                ))
+            }
+            AppsAction::ClearDefault { kind, key } => {
+                // Clearing is a tightening of stored grants, but
+                // removing a user-chosen default is still a
+                // user decision; agents may not do it silently.
+                if !allow_loosen {
+                    return Err(refuse_loosen("apps", "default clear"));
+                }
+                let normalized = match kind.as_str() {
+                    "ext" => normalize_extension(key),
+                    "protocol" => normalize_protocol(key),
+                    "mime" => normalize_mime(key),
+                    _ => {
+                        return Err(SurfaceOutcome::refused(format!(
+                            "default kind {kind:?} refused: use ext, protocol or mime"
+                        )))
+                    }
+                }
+                .map_err(|e| SurfaceOutcome::refused(format!("clear default refused: {e}")))?;
+                let before = next.settings.defaults.assignments().len();
+                let kept: Vec<_> = next
+                    .settings
+                    .defaults
+                    .assignments()
+                    .into_iter()
+                    .filter(|a| {
+                        !(a.key == normalized
+                            && matches!(
+                                (kind.as_str(), a.kind),
+                                ("ext", DefaultKind::Extension)
+                                    | ("protocol", DefaultKind::Protocol)
+                                    | ("mime", DefaultKind::MimeType)
+                            ))
+                    })
+                    .collect();
+                next.settings.defaults.reset();
+                for a in kept {
+                    let _ = match a.kind {
+                        DefaultKind::Extension => next.settings.defaults.set_for_extension(
+                            &next.inventory,
+                            &a.key,
+                            &a.app_id,
+                        ),
+                        DefaultKind::Protocol => next.settings.defaults.set_for_protocol(
+                            &next.inventory,
+                            &a.key,
+                            &a.app_id,
+                        ),
+                        DefaultKind::MimeType => {
+                            next.settings
+                                .defaults
+                                .set_for_mime(&next.inventory, &a.key, &a.app_id)
+                        }
+                    };
+                }
+                if next.settings.defaults.assignments().len() == before {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "clear default refused: no {kind} default for {normalized}"
+                    )));
+                }
+                Ok(format!("default cleared stored: {kind} {normalized}"))
+            }
+            AppsAction::SetSlot { slot, app_id } => {
+                if !allow_loosen {
+                    return Err(SurfaceOutcome::refused(
+                        "apps set slot refused: an agent cannot grant a new default; the confirmed user sets it in Settings",
+                    ));
+                }
+                let Some((kind, key)) = slot_capability(slot) else {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "slot {slot:?} refused: use {}",
+                        DEFAULT_SLOTS.join(", ")
+                    )));
+                };
+                let capable = next.inventory.get(app_id).is_some_and(|a| match kind {
+                    "protocol" => a.protocols.iter().any(|p| p == key),
+                    _ => a.mime_types.iter().any(|m| m == key),
+                });
+                if !capable {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "slot {slot} refused: {app_id} is not in inventory declaring {kind} {key}"
+                    )));
+                }
+                next.slots.insert(slot.clone(), app_id.clone());
+                Ok(format!("default {slot} stored: {app_id}"))
+            }
+            AppsAction::ClearSlot { slot } => {
+                if !allow_loosen {
+                    return Err(refuse_loosen("apps", "slot clear"));
+                }
+                if next.slots.remove(slot).is_none() {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "slot {slot:?} refused: not set"
+                    )));
+                }
+                Ok(format!("default {slot} cleared stored"))
+            }
+            AppsAction::ResetDefaults => {
+                if !allow_loosen {
+                    return Err(refuse_loosen("apps", "defaults reset"));
+                }
+                next.settings.defaults.reset();
+                next.slots.clear();
+                Ok("defaults reset stored: assignments and slots cleared".into())
+            }
+            AppsAction::SetStartupEnabled { id, on } => {
+                if *on && !allow_loosen {
+                    return Err(refuse_loosen("apps", "startup enable"));
+                }
+                next.settings
+                    .startup
+                    .set_enabled(id, *on)
+                    .map_err(|e| SurfaceOutcome::refused(format!("startup refused: {e}")))?;
+                Ok(format!("startup entry stored: {id} enabled={on}"))
+            }
+            AppsAction::SetStartupDelay { id, delay_secs } => {
+                let current = next
+                    .settings
+                    .startup
+                    .get(id)
+                    .map(|e| e.delay_secs)
+                    .ok_or_else(|| {
+                        SurfaceOutcome::refused(format!("startup refused: unknown entry {id:?}"))
+                    })?;
+                if *delay_secs < current && !allow_loosen {
+                    return Err(refuse_loosen("apps", "startup delay shorten"));
+                }
+                next.settings
+                    .startup
+                    .set_delay(id, *delay_secs)
+                    .map_err(|e| SurfaceOutcome::refused(format!("startup refused: {e}")))?;
+                Ok(format!("startup delay stored: {id} {delay_secs}s"))
+            }
+            AppsAction::AddStartup { entry } => {
+                if !allow_loosen {
+                    return Err(refuse_loosen("apps", "startup add"));
+                }
+                clean18("apps", "startup name", &entry.name, 120)
+                    .map_err(SurfaceOutcome::refused)?;
+                clean18("apps", "startup command", &entry.command, 512)
+                    .map_err(SurfaceOutcome::refused)?;
+                next.settings
+                    .startup
+                    .add((**entry).clone())
+                    .map_err(|e| SurfaceOutcome::refused(format!("startup refused: {e}")))?;
+                Ok(format!("startup entry stored: {}", entry.id))
+            }
+            AppsAction::SetAlias { alias, app_id } => {
+                if !allow_loosen {
+                    return Err(SurfaceOutcome::refused(
+                        "apps set alias refused: an agent cannot grant an execution alias; the confirmed user sets it in Settings",
+                    ));
+                }
+                if !valid_token(alias, 64) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "alias {alias:?} refused: must be a plain token"
+                    )));
+                }
+                if next.inventory.get(app_id).is_none() {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "alias refused: {app_id} is not in inventory"
+                    )));
+                }
+                next.aliases.insert(alias.clone(), app_id.clone());
+                Ok(format!("execution alias stored: {alias} -> {app_id}"))
+            }
+            AppsAction::RemoveAlias { alias } => {
+                if next.aliases.remove(alias).is_none() {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "alias {alias:?} refused: not set"
+                    )));
+                }
+                Ok(format!("execution alias removed stored: {alias}"))
+            }
+            AppsAction::SetOfflineBytes { app_id, bytes } => {
+                if *bytes > 64 * 1024 * 1024 * 1024 {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "offline storage {bytes} refused: bound is 64 GiB (never clamped)"
+                    )));
+                }
+                if next.inventory.get(app_id).is_none() {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "offline storage refused: {app_id} is not in inventory"
+                    )));
+                }
+                let current = next.offline_bytes.get(app_id).copied().unwrap_or(0);
+                if *bytes > current && !allow_loosen {
+                    return Err(refuse_loosen("apps", "offline storage grow"));
+                }
+                if *bytes == 0 {
+                    next.offline_bytes.remove(app_id);
+                } else {
+                    next.offline_bytes.insert(app_id.clone(), *bytes);
+                }
+                Ok(format!(
+                    "offline storage stored: {app_id} {}",
+                    format_bytes(*bytes)
+                ))
+            }
+            AppsAction::SetFeatureInstalled { id, on } => {
+                if *on && !allow_loosen {
+                    return Err(refuse_loosen("apps", "optional feature install"));
+                }
+                let changed = next
+                    .settings
+                    .features
+                    .set_installed(id, *on)
+                    .map_err(|e| SurfaceOutcome::refused(format!("feature refused: {e}")))?;
+                Ok(format!(
+                    "optional feature stored: {id} installed={on} ({} changed; nothing is installed here)",
+                    changed.len()
+                ))
+            }
+        })();
+        let message = match result {
+            Ok(m) => m,
+            Err(out) => return out,
+        };
+        let text = next.to_text();
+        if let Err(e) = AppsState::parse_checked(&text) {
+            return SurfaceOutcome::refused(format!("apps write refused: {e}"));
+        }
+        commit18(
+            &self.roots,
+            "apps",
+            text,
+            next,
+            &mut self.state,
+            message,
+            "default-apps registry/xdg-mime host leg owed (nothing was installed, uninstalled or launched)",
+        )
+    }
+}
+
+// ---- Display & graphics ----
+
+/// The one shared display/graphics state: the DisplaySettings
+/// model (arrangement, per-monitor mode/scale/orientation/
+/// colour/HDR, night light) plus per-app graphics preference,
+/// text size and density preset (same preset names and text
+/// scale bounds as the existing density system in settings.rs)
+/// and the night-light location mode.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DisplayState {
+    pub settings: DisplaySettings,
+    /// app id -> "power-saving" | "high-performance" | "default"
+    pub graphics: BTreeMap<String, String>,
+    pub text_size_pct: u16,
+    pub density_preset: String,
+    /// "off" | "approximate" (precise location is never stored)
+    pub night_location: String,
+}
+
+impl Default for DisplayState {
+    fn default() -> Self {
+        DisplayState {
+            settings: DisplaySettings::default(),
+            graphics: BTreeMap::new(),
+            text_size_pct: 100,
+            density_preset: "default".into(),
+            night_location: "off".into(),
+        }
+    }
+}
+
+impl DisplayState {
+    pub fn to_text(&self) -> String {
+        let mut s = self.settings.to_config_string();
+        s.push_str(&format!(
+            "surface.text_size_pct={}\nsurface.density_preset={}\nsurface.night_location={}\n",
+            self.text_size_pct, self.density_preset, self.night_location
+        ));
+        for (app, pref) in &self.graphics {
+            s.push_str(&format!("surface.graphics.{app}={pref}\n"));
+        }
+        s
+    }
+
+    pub fn parse_checked(text: &str) -> Result<DisplayState, String> {
+        let mut state = DisplayState::default();
+        let mut model_lines = String::new();
+        // Strictness the model parser lacks: unknown keys and
+        // duplicates refuse instead of being ignored.
+        let known_prefix = |k: &str| {
+            k.starts_with("monitor.")
+                || matches!(
+                    k,
+                    "arrangement"
+                        | "sleep_after_minutes"
+                        | "lock_on_sleep"
+                        | "night_light.enabled"
+                        | "night_light.temperature_k"
+                        | "night_light.schedule"
+                        | "night_light.start_minute"
+                        | "night_light.end_minute"
+                )
+        };
+        for (k, v) in kv18(text, "display")? {
+            if let Some(rest) = k.strip_prefix("surface.") {
+                match rest {
+                    "text_size_pct" => {
+                        let n: u16 = num18("display", &k, &v)?;
+                        if !crate::settings::TEXT_SCALES.contains(&n) {
+                            return Err(format!(
+                                "display state refused: text size {n}% is not a density-system preset {:?}",
+                                crate::settings::TEXT_SCALES
+                            ));
+                        }
+                        state.text_size_pct = n;
+                    }
+                    "density_preset" => {
+                        if !crate::settings::DENSITY_PRESETS.contains(&v.as_str()) {
+                            return Err(format!(
+                                "display state refused: unknown density preset {v:?}"
+                            ));
+                        }
+                        state.density_preset = v.clone();
+                    }
+                    "night_location" => {
+                        if !matches!(v.as_str(), "off" | "approximate") {
+                            return Err(format!(
+                                "display state refused: night location {v:?} (precise location is never stored)"
+                            ));
+                        }
+                        state.night_location = v.clone();
+                    }
+                    _ if rest.starts_with("graphics.") => {
+                        let app = &rest["graphics.".len()..];
+                        validate_app_id(app).map_err(|e| format!("display state refused: {e}"))?;
+                        if !matches!(v.as_str(), "power-saving" | "high-performance" | "default") {
+                            return Err(format!(
+                                "display state refused: unknown graphics preference {v:?}"
+                            ));
+                        }
+                        state.graphics.insert(app.to_string(), v.clone());
+                    }
+                    _ => return Err(format!("display state refused: unknown key {k:?}")),
+                }
+            } else if known_prefix(&k) {
+                model_lines.push_str(&format!("{k}={v}\n"));
+            } else {
+                return Err(format!("display state refused: unknown key {k:?}"));
+            }
+        }
+        if state.graphics.len() > 256 {
+            return Err("display state refused: graphics list exceeds its bound".into());
+        }
+        state.settings = DisplaySettings::from_config_str(&model_lines)
+            .map_err(|e| format!("display state refused: {e}"))?;
+        validate_display_state(&state)?;
+        Ok(state)
+    }
+}
+
+/// Model validation plus the gap rule the model does not
+/// check: in extend mode every enabled display must touch the
+/// arrangement (no floating islands with unreachable gaps).
+fn validate_display_state(state: &DisplayState) -> Result<(), String> {
+    let s = &state.settings;
+    if s.monitors.is_empty() {
+        // Honest empty state: no displays registered yet.
+        let nl = s.night_light;
+        if !(NightLight::MIN_K..=NightLight::MAX_K).contains(&nl.temperature_k) {
+            return Err(format!(
+                "display state refused: night light temperature {}K out of range",
+                nl.temperature_k
+            ));
+        }
+        if s.sleep_after_minutes > 24 * 60 {
+            return Err(format!(
+                "display state refused: invalid sleep timeout {} minutes",
+                s.sleep_after_minutes
+            ));
+        }
+        return Ok(());
+    }
+    s.validate(&[])
+        .map_err(|e| format!("display state refused: {e}"))?;
+    if s.arrangement == ArrangementMode::Extend {
+        let enabled: Vec<&MonitorSettings> = s.monitors.iter().filter(|m| m.enabled).collect();
+        if enabled.len() > 1 {
+            let touches = |a: &MonitorSettings, b: &MonitorSettings| {
+                let (ax, ay, aw, ah) = a.logical_rect();
+                let (bx, by, bw, bh) = b.logical_rect();
+                let x_touch = ax + aw as i32 == bx || bx + bw as i32 == ax;
+                let y_touch = ay + ah as i32 == by || by + bh as i32 == ay;
+                let y_overlap = ay < by + bh as i32 && by < ay + ah as i32;
+                let x_overlap = ax < bx + bw as i32 && bx < ax + aw as i32;
+                (x_touch && y_overlap) || (y_touch && x_overlap)
+            };
+            let mut reached: Vec<usize> = vec![0];
+            loop {
+                let mut grew = false;
+                for i in 0..enabled.len() {
+                    if !reached.contains(&i)
+                        && reached.iter().any(|&j| touches(enabled[i], enabled[j]))
+                    {
+                        reached.push(i);
+                        grew = true;
+                    }
+                }
+                if !grew {
+                    break;
+                }
+            }
+            if reached.len() != enabled.len() {
+                let floating = enabled
+                    .iter()
+                    .enumerate()
+                    .find(|(i, _)| !reached.contains(i))
+                    .map(|(_, m)| m.id.0.clone())
+                    .unwrap_or_default();
+                return Err(format!(
+                    "display state refused: display {floating} is separated by a gap from the arrangement"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DisplayAction {
+    RegisterMonitor {
+        id: String,
+        width: u32,
+        height: u32,
+        refresh_hz: u32,
+        hdr_supported: bool,
+    },
+    RemoveMonitor {
+        id: String,
+    },
+    SetMode {
+        id: String,
+        width: u32,
+        height: u32,
+        refresh_hz: u32,
+    },
+    SetScale {
+        id: String,
+        percent: u16,
+    },
+    SetOrientation {
+        id: String,
+        orientation: Orientation,
+    },
+    SetPosition {
+        id: String,
+        x: i32,
+        y: i32,
+    },
+    SetPrimary {
+        id: String,
+    },
+    SetEnabled {
+        id: String,
+        on: bool,
+    },
+    SetArrangement {
+        mode: ArrangementMode,
+    },
+    SetNightLight {
+        on: bool,
+        temperature_k: u16,
+    },
+    SetNightSchedule {
+        schedule: NightLightSchedule,
+    },
+    SetNightLocation {
+        mode: String,
+    },
+    SetHdr {
+        id: String,
+        mode: HdrMode,
+    },
+    SetColorProfile {
+        id: String,
+        space: ColorSpace,
+        icc_profile: Option<String>,
+    },
+    SetGraphics {
+        app_id: String,
+        preference: String,
+    },
+    SetTextSize {
+        percent: u16,
+    },
+    SetDensityPreset {
+        preset: String,
+    },
+    SetSleep {
+        minutes: u16,
+        lock_on_sleep: bool,
+    },
+}
+
+pub struct DisplaySurface {
+    roots: Option<BackendRoots>,
+    pub state: DisplayState,
+    pub load_error: Option<String>,
+}
+
+impl DisplaySurface {
+    pub fn load() -> DisplaySurface {
+        DisplaySurface::with_roots(default_roots())
+    }
+    pub fn with_roots(roots: BackendRoots) -> DisplaySurface {
+        let (state, load_error) = match load_module_state(
+            &roots,
+            "display",
+            DisplayState::parse_checked,
+            DisplayState::default,
+        ) {
+            Ok(s) => (s, None),
+            Err(e) => (DisplayState::default(), Some(e)),
+        };
+        DisplaySurface {
+            roots: Some(roots),
+            state,
+            load_error,
+        }
+    }
+    pub fn in_memory() -> DisplaySurface {
+        DisplaySurface {
+            roots: None,
+            state: DisplayState::default(),
+            load_error: None,
+        }
+    }
+    pub fn reload(&mut self) {
+        if let Some(roots) = self.roots.clone() {
+            *self = DisplaySurface::with_roots(roots);
+        }
+    }
+    pub fn attached(&self) -> bool {
+        self.roots.is_some()
+    }
+    pub fn state_rows(&self) -> Vec<String> {
+        let st = &self.state;
+        let s = &st.settings;
+        let nl = s.night_light;
+        let schedule = match nl.schedule {
+            NightLightSchedule::Manual => "manual".to_string(),
+            NightLightSchedule::SunsetToSunrise => "sunset-to-sunrise".to_string(),
+            NightLightSchedule::Custom { start, end } => format!("custom:{start}-{end}"),
+        };
+        let mut out = vec![
+            format!("attached:{}", self.attached()),
+            format!("monitors:{}", s.monitors.len()),
+            format!("arrangement:{}", s.arrangement.name()),
+            format!(
+                "primary:{}",
+                s.primary().map(|m| m.id.0.as_str()).unwrap_or("none")
+            ),
+            format!("night_light_enabled:{}", nl.enabled),
+            format!("night_light_temperature_k:{}", nl.temperature_k),
+            format!(
+                "night_light_strength_pct:{}",
+                (nl.strength() * 100.0).round() as u32
+            ),
+            format!("night_light_schedule:{schedule}"),
+            format!("night_location:{}", st.night_location),
+            format!("text_size_pct:{}", st.text_size_pct),
+            format!("density_preset:{}", st.density_preset),
+            format!("sleep_after_minutes:{}", s.sleep_after_minutes),
+            format!("lock_on_sleep:{}", s.lock_on_sleep),
+            format!("graphics_prefs:{}", st.graphics.len()),
+        ];
+        if let Some(e) = &self.load_error {
+            out.push(format!("load_error:{e}"));
+        }
+        for m in &s.monitors {
+            out.push(format!(
+                "monitor:{}:{}:{}Hz:{}%:{}:{},{}:{}:{}",
+                m.id.0,
+                m.mode.resolution,
+                m.mode.refresh.hz() as u32,
+                m.scale.percent,
+                m.orientation.name(),
+                m.position_x,
+                m.position_y,
+                if m.primary { "main" } else { "secondary" },
+                if m.enabled { "on" } else { "off" },
+            ));
+            out.push(format!(
+                "monitor_color:{}:{}:{}",
+                m.id.0,
+                m.color.space.name(),
+                m.color.icc_profile.as_deref().unwrap_or("none")
+            ));
+            out.push(format!(
+                "monitor_hdr:{}:{}:{}",
+                m.id.0,
+                m.hdr.mode.name(),
+                m.hdr.panel_supports_hdr
+            ));
+        }
+        for (app, pref) in &st.graphics {
+            out.push(format!("graphics:{app}:{pref}"));
+        }
+        for warning in s.warnings() {
+            out.push(format!("warning:{warning}"));
+        }
+        out.push(
+            "backend:stored preference; compositor/display host leg applies arrangement, modes and night light, nothing is reconfigured here"
+                .into(),
+        );
+        out
+    }
+    /// Preview-only arrangement plan with the host leg named.
+    pub fn plan_rows(&self, what: &str) -> Vec<String> {
+        let s = &self.state.settings;
+        let mut out = vec![format!("plan:{what}")];
+        match what {
+            "arrangement" => {
+                if s.monitors.is_empty() {
+                    out.push(
+                        "plan_refused:no displays registered; register a display or wait for the compositor inventory leg"
+                            .into(),
+                    );
+                }
+                for m in &s.monitors {
+                    let (x, y, w, h) = m.logical_rect();
+                    out.push(format!(
+                        "plan_monitor:{}:{x},{y} {w}x{h} {}",
+                        m.id.0,
+                        if m.primary { "main" } else { "" }
+                    ));
+                }
+                out.push(format!("plan_mode:{}", s.arrangement.label()));
+                out.push(
+                    "execution:preview only; applying duplicate/extend/second-only needs the compositor host leg"
+                        .into(),
+                );
+            }
+            "hdr" => {
+                for m in &s.monitors {
+                    out.push(format!(
+                        "plan_hdr:{}:{}:panel-supports={}",
+                        m.id.0,
+                        m.hdr.mode.name(),
+                        m.hdr.panel_supports_hdr
+                    ));
+                }
+                if s.monitors.is_empty() {
+                    out.push("plan_refused:no displays registered".into());
+                }
+                out.push("execution:preview only; HDR needs the compositor/EDID host leg".into());
+            }
+            other => out.push(format!(
+                "plan_refused:unknown display plan {other:?}; use arrangement or hdr"
+            )),
+        }
+        out
+    }
+    pub fn apply(&mut self, action: DisplayAction, allow_loosen: bool) -> SurfaceOutcome {
+        if let Some(e) = &self.load_error {
+            return SurfaceOutcome::refused(format!("display write refused: {e}"));
+        }
+        let mut next = self.state.clone();
+        fn monitor_mut<'a>(
+            next: &'a mut DisplayState,
+            id: &str,
+        ) -> Result<&'a mut MonitorSettings, SurfaceOutcome> {
+            next.settings
+                .monitors
+                .iter_mut()
+                .find(|m| m.id.0 == id)
+                .ok_or_else(|| {
+                    SurfaceOutcome::refused(format!(
+                        "display refused: unknown display {id:?} (register it first)"
+                    ))
+                })
+        }
+        let result: Result<String, SurfaceOutcome> = (|| match &action {
+            DisplayAction::RegisterMonitor {
+                id,
+                width,
+                height,
+                refresh_hz,
+                hdr_supported,
+            } => {
+                if !allow_loosen {
+                    return Err(refuse_loosen("display", "monitor register"));
+                }
+                let resolution = Resolution::new(*width, *height);
+                if !resolution.is_valid() {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "resolution {resolution} refused: bound is 320x200..=16384x16384"
+                    )));
+                }
+                let refresh = RefreshRate::from_hz(*refresh_hz);
+                if !refresh.is_valid() {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "refresh {refresh_hz}Hz refused: bound is 10..=1000Hz"
+                    )));
+                }
+                let monitor_id = MonitorId::new(id);
+                if monitor_id.0.is_empty() || monitor_id.0 != *id {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "display id {id:?} refused: must be a plain connector token"
+                    )));
+                }
+                if next.settings.monitors.iter().any(|m| m.id == monitor_id) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "display {id:?} refused: already registered"
+                    )));
+                }
+                if next.settings.monitors.len() >= 8 {
+                    return Err(SurfaceOutcome::refused(
+                        "display refused: arrangement bound is 8 displays",
+                    ));
+                }
+                let mut mon =
+                    MonitorSettings::new(monitor_id, DisplayMode::new(resolution, refresh));
+                mon.hdr.panel_supports_hdr = *hdr_supported;
+                mon.primary = next.settings.monitors.is_empty();
+                // Place to the right of the current arrangement
+                // so the gap rule holds by construction.
+                mon.position_x = next
+                    .settings
+                    .monitors
+                    .iter()
+                    .filter(|m| m.enabled)
+                    .map(|m| m.position_x + m.logical_size().0 as i32)
+                    .max()
+                    .unwrap_or(0);
+                next.settings.monitors.push(mon);
+                Ok(format!(
+                    "display registered (caller-supplied): {id} {resolution} {refresh_hz}Hz"
+                ))
+            }
+            DisplayAction::RemoveMonitor { id } => {
+                if !allow_loosen {
+                    return Err(refuse_loosen("display", "monitor remove"));
+                }
+                let before = next.settings.monitors.len();
+                next.settings.monitors.retain(|m| m.id.0 != *id);
+                if next.settings.monitors.len() == before {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "display {id:?} refused: not registered"
+                    )));
+                }
+                if !next.settings.monitors.is_empty()
+                    && !next.settings.monitors.iter().any(|m| m.primary)
+                {
+                    next.settings.monitors[0].primary = true;
+                    next.settings.monitors[0].enabled = true;
+                }
+                Ok(format!("display record removed stored: {id}"))
+            }
+            DisplayAction::SetMode {
+                id,
+                width,
+                height,
+                refresh_hz,
+            } => {
+                let resolution = Resolution::new(*width, *height);
+                if !resolution.is_valid() {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "resolution {resolution} refused: bound is 320x200..=16384x16384"
+                    )));
+                }
+                let refresh = RefreshRate::from_hz(*refresh_hz);
+                if !refresh.is_valid() {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "refresh {refresh_hz}Hz refused: bound is 10..=1000Hz"
+                    )));
+                }
+                let mon = monitor_mut(&mut next, id)?;
+                mon.mode = DisplayMode::new(resolution, refresh);
+                Ok(format!(
+                    "display mode stored: {id} {resolution} {refresh_hz}Hz"
+                ))
+            }
+            DisplayAction::SetScale { id, percent } => {
+                if !Scale::new(*percent).is_valid() {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "scale {percent}% refused: not a supported scale (never clamped)"
+                    )));
+                }
+                let mon = monitor_mut(&mut next, id)?;
+                mon.scale = Scale::new(*percent);
+                Ok(format!("display scale stored: {id} {percent}%"))
+            }
+            DisplayAction::SetOrientation { id, orientation } => {
+                let mon = monitor_mut(&mut next, id)?;
+                mon.orientation = *orientation;
+                Ok(format!(
+                    "display orientation stored: {id} {}",
+                    orientation.name()
+                ))
+            }
+            DisplayAction::SetPosition { id, x, y } => {
+                if !(-16384..=16384).contains(x) || !(-16384..=16384).contains(y) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "position {x},{y} refused: bound is -16384..=16384"
+                    )));
+                }
+                let mon = monitor_mut(&mut next, id)?;
+                mon.position_x = *x;
+                mon.position_y = *y;
+                Ok(format!("display position stored: {id} {x},{y}"))
+            }
+            DisplayAction::SetPrimary { id } => {
+                if !next.settings.monitors.iter().any(|m| m.id.0 == *id) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "display {id:?} refused: not registered"
+                    )));
+                }
+                for m in &mut next.settings.monitors {
+                    m.primary = m.id.0 == *id;
+                    if m.primary {
+                        m.enabled = true;
+                    }
+                }
+                Ok(format!("main display stored: {id}"))
+            }
+            DisplayAction::SetEnabled { id, on } => {
+                let mon = monitor_mut(&mut next, id)?;
+                mon.enabled = *on;
+                Ok(format!("display enabled stored: {id} {on}"))
+            }
+            DisplayAction::SetArrangement { mode } => {
+                next.settings.arrangement = *mode;
+                Ok(format!("multiple displays stored: {}", mode.label()))
+            }
+            DisplayAction::SetNightLight { on, temperature_k } => {
+                if !(NightLight::MIN_K..=NightLight::MAX_K).contains(temperature_k) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "night light {temperature_k}K refused: bound is {}..={}K (never clamped)",
+                        NightLight::MIN_K,
+                        NightLight::MAX_K
+                    )));
+                }
+                next.settings.night_light.enabled = *on;
+                next.settings.night_light.temperature_k = *temperature_k;
+                Ok(format!("night light stored: on={on} {temperature_k}K"))
+            }
+            DisplayAction::SetNightSchedule { schedule } => {
+                if let NightLightSchedule::Custom { start, end } = schedule {
+                    if *start > 1439 || *end > 1439 {
+                        return Err(SurfaceOutcome::refused(format!(
+                            "night light schedule {start}-{end} refused: minutes must be 0..=1439"
+                        )));
+                    }
+                }
+                next.settings.night_light.schedule = *schedule;
+                Ok("night light schedule stored".into())
+            }
+            DisplayAction::SetNightLocation { mode } => {
+                if !matches!(mode.as_str(), "off" | "approximate") {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "night location {mode:?} refused: use off or approximate (precise location is never stored)"
+                    )));
+                }
+                next.night_location = mode.clone();
+                Ok(format!("night light location mode stored: {mode}"))
+            }
+            DisplayAction::SetHdr { id, mode } => {
+                let mon = monitor_mut(&mut next, id)?;
+                if *mode != HdrMode::Off && !mon.hdr.panel_supports_hdr {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "HDR refused: {id} does not report HDR panel support"
+                    )));
+                }
+                mon.hdr.mode = *mode;
+                Ok(format!(
+                    "HDR stored: {id} {} (plan until the compositor leg)",
+                    mode.name()
+                ))
+            }
+            DisplayAction::SetColorProfile {
+                id,
+                space,
+                icc_profile,
+            } => {
+                if let Some(icc) = icc_profile {
+                    if !valid_token(icc, 128) || icc.contains("..") {
+                        return Err(SurfaceOutcome::refused(format!(
+                            "colour profile {icc:?} refused: must be a plain profile name, not a path"
+                        )));
+                    }
+                }
+                if *space == ColorSpace::CustomIcc && icc_profile.is_none() {
+                    return Err(SurfaceOutcome::refused(
+                        "colour profile refused: custom ICC needs a profile name",
+                    ));
+                }
+                let mon = monitor_mut(&mut next, id)?;
+                mon.color.space = *space;
+                mon.color.icc_profile = icc_profile.clone();
+                Ok(format!("colour profile stored: {id} {}", space.name()))
+            }
+            DisplayAction::SetGraphics { app_id, preference } => {
+                validate_app_id(app_id)
+                    .map_err(|e| SurfaceOutcome::refused(format!("graphics refused: {e}")))?;
+                if !matches!(
+                    preference.as_str(),
+                    "power-saving" | "high-performance" | "default"
+                ) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "graphics preference {preference:?} refused: use power-saving, high-performance or default"
+                    )));
+                }
+                if preference == "default" {
+                    next.graphics.remove(app_id);
+                } else {
+                    next.graphics.insert(app_id.clone(), preference.clone());
+                }
+                Ok(format!("graphics preference stored: {app_id} {preference}"))
+            }
+            DisplayAction::SetTextSize { percent } => {
+                if !crate::settings::TEXT_SCALES.contains(percent) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "text size {percent}% refused: density-system presets are {:?} (never clamped)",
+                        crate::settings::TEXT_SCALES
+                    )));
+                }
+                next.text_size_pct = *percent;
+                Ok(format!("text size stored: {percent}%"))
+            }
+            DisplayAction::SetDensityPreset { preset } => {
+                if !crate::settings::DENSITY_PRESETS.contains(&preset.as_str()) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "density preset {preset:?} refused: use {}",
+                        crate::settings::DENSITY_PRESETS.join(", ")
+                    )));
+                }
+                next.density_preset = preset.clone();
+                Ok(format!("density preset stored: {preset}"))
+            }
+            DisplayAction::SetSleep {
+                minutes,
+                lock_on_sleep,
+            } => {
+                if *minutes > 24 * 60 {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "display sleep {minutes} min refused: bound is 0..=1440"
+                    )));
+                }
+                if (!*lock_on_sleep && next.settings.lock_on_sleep
+                    || (*minutes > next.settings.sleep_after_minutes
+                        && next.settings.sleep_after_minutes != 0)
+                    || (*minutes == 0 && next.settings.sleep_after_minutes != 0))
+                    && !allow_loosen
+                {
+                    return Err(refuse_loosen("display", "sleep/lock weaken"));
+                }
+                next.settings.sleep_after_minutes = *minutes;
+                next.settings.lock_on_sleep = *lock_on_sleep;
+                Ok(format!(
+                    "display sleep stored: {minutes} min, lock on sleep {lock_on_sleep}"
+                ))
+            }
+        })();
+        let message = match result {
+            Ok(m) => m,
+            Err(out) => return out,
+        };
+        if let Err(e) = validate_display_state(&next) {
+            return SurfaceOutcome::refused(e);
+        }
+        let text = next.to_text();
+        if let Err(e) = DisplayState::parse_checked(&text) {
+            return SurfaceOutcome::refused(format!("display write refused: {e}"));
+        }
+        commit18(
+            &self.roots,
+            "display",
+            text,
+            next,
+            &mut self.state,
+            message,
+            "compositor/display host leg owed (nothing was reconfigured)",
+        )
+    }
+}
+
+// ---- Accounts & sign-in ----
+
+/// The one shared accounts/sign-in state: the AccountsSettings
+/// model (sign-in prefs, sync prefs, family list, email
+/// placeholders, agent policy) plus your-info preferences,
+/// require-sign-in policy, dynamic lock, guest toggle,
+/// sign-in method presence flags (flags only, never credential
+/// material) and work/school connection state. Live account
+/// inventory is read-only from the system snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountsState {
+    pub settings: AccountsSettings,
+    pub display_name: String,
+    /// "initials" or a plain picture file name (plan only).
+    pub picture: String,
+    /// "always" | "if-away" | "never"
+    pub require_signin: String,
+    pub dynamic_lock: bool,
+    pub dynamic_lock_delay_secs: u32,
+    pub guest_enabled: bool,
+    /// method key -> present flag (password/pin/picture/
+    /// security-key/fingerprint/face). Presence only.
+    pub presence: BTreeMap<String, bool>,
+    /// (label, domain, state) with state disconnected|pending;
+    /// "connected" is refused until a real provider leg exists.
+    pub work_school: Vec<(String, String, String)>,
+}
+
+impl Default for AccountsState {
+    fn default() -> Self {
+        AccountsState {
+            settings: AccountsSettings::default(),
+            display_name: String::new(),
+            picture: "initials".into(),
+            require_signin: "always".into(),
+            dynamic_lock: false,
+            dynamic_lock_delay_secs: 60,
+            guest_enabled: false,
+            presence: BTreeMap::new(),
+            work_school: Vec::new(),
+        }
+    }
+}
+
+pub const SIGNIN_PRESENCE_KEYS: [&str; 6] = [
+    "password",
+    "pin",
+    "picture",
+    "security-key",
+    "fingerprint",
+    "face",
+];
+
+impl AccountsState {
+    pub fn to_text(&self) -> String {
+        let mut s = self.settings.to_text();
+        s.push_str(&format!(
+            "surface.display_name={}\nsurface.picture={}\nsurface.require_signin={}\n\
+             surface.dynamic_lock={}\nsurface.dynamic_lock_delay_secs={}\n\
+             surface.guest_enabled={}\n",
+            esc18(&self.display_name),
+            esc18(&self.picture),
+            self.require_signin,
+            self.dynamic_lock,
+            self.dynamic_lock_delay_secs,
+            self.guest_enabled,
+        ));
+        for (method, present) in &self.presence {
+            s.push_str(&format!("surface.presence.{method}={present}\n"));
+        }
+        for (i, (label, domain, state)) in self.work_school.iter().enumerate() {
+            s.push_str(&format!(
+                "surface.work_school.{i}={}|{}|{}\n",
+                esc18(label),
+                esc18(domain),
+                state
+            ));
+        }
+        s
+    }
+
+    pub fn parse_checked(text: &str) -> Result<AccountsState, String> {
+        // Credential-shaped keys refuse outright here (the model
+        // parser drops them; the guarded backend must not
+        // silently ingest a file that carries secrets).
+        for (k, _) in kv18(text, "accounts")? {
+            let lower = k.to_ascii_lowercase();
+            if ["password", "token", "secret", "credential", "pin_value"]
+                .iter()
+                .any(|bad| lower.contains(bad) && !lower.starts_with("surface.presence."))
+            {
+                return Err(format!(
+                    "accounts state refused: credential-shaped key {k:?} is never stored"
+                ));
+            }
+        }
+        let mut state = AccountsState::default();
+        let mut model_lines = String::new();
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("surface.") {
+                let Some((k, v)) = rest.split_once('=') else {
+                    return Err(format!(
+                        "accounts state refused: malformed line {trimmed:?}"
+                    ));
+                };
+                let (k, v) = (k.trim(), v.trim());
+                match k {
+                    "display_name" => {
+                        state.display_name = if v.is_empty() {
+                            String::new()
+                        } else {
+                            clean18("accounts", "display name", &unesc18(v)?, 64)?
+                        };
+                    }
+                    "picture" => {
+                        let picture = unesc18(v)?;
+                        if picture != "initials" && !valid_token(&picture, 128) {
+                            return Err(format!(
+                                "accounts state refused: picture {picture:?} must be initials or a plain file name"
+                            ));
+                        }
+                        state.picture = picture;
+                    }
+                    "require_signin" => {
+                        if !matches!(v, "always" | "if-away" | "never") {
+                            return Err(format!("accounts state refused: require_signin {v:?}"));
+                        }
+                        state.require_signin = v.to_string();
+                    }
+                    "dynamic_lock" => state.dynamic_lock = bool18("accounts", k, v)?,
+                    "dynamic_lock_delay_secs" => {
+                        let n: u32 = num18("accounts", k, v)?;
+                        if !(5..=3600).contains(&n) {
+                            return Err(format!(
+                                "accounts state refused: dynamic lock delay {n}s outside 5..=3600"
+                            ));
+                        }
+                        state.dynamic_lock_delay_secs = n;
+                    }
+                    "guest_enabled" => state.guest_enabled = bool18("accounts", k, v)?,
+                    _ if k.starts_with("presence.") => {
+                        let method = &k["presence.".len()..];
+                        if !SIGNIN_PRESENCE_KEYS.contains(&method) {
+                            return Err(format!(
+                                "accounts state refused: unknown sign-in method {method:?}"
+                            ));
+                        }
+                        state
+                            .presence
+                            .insert(method.to_string(), bool18("accounts", k, v)?);
+                    }
+                    _ if k.starts_with("work_school.") => {
+                        let f: Vec<&str> = v.split('|').collect();
+                        if f.len() != 3 || !matches!(f[2], "disconnected" | "pending") {
+                            return Err(format!(
+                                "accounts state refused: bad work/school row {v:?} (connected needs a provider leg)"
+                            ));
+                        }
+                        state.work_school.push((
+                            clean18("accounts", "work/school label", &unesc18(f[0])?, 64)?,
+                            clean18("accounts", "work/school domain", &unesc18(f[1])?, 128)?,
+                            f[2].to_string(),
+                        ));
+                    }
+                    _ => return Err(format!("accounts state refused: unknown key surface.{k}")),
+                }
+            } else {
+                model_lines.push_str(line);
+                model_lines.push('\n');
+            }
+        }
+        if state.work_school.len() > 8 {
+            return Err("accounts state refused: work/school list exceeds its bound".into());
+        }
+        // Strict model keys: the model parser ignores unknown
+        // keys and clamps; refuse both here.
+        let default_text = AccountsSettings::default().to_text();
+        let known: BTreeSet<&str> = default_text
+            .lines()
+            .filter_map(|l| l.split_once('=').map(|(k, _)| k.trim()))
+            .collect();
+        for (k, v) in kv18(&model_lines, "accounts")? {
+            if !known.contains(k.as_str()) {
+                return Err(format!("accounts state refused: unknown key {k:?}"));
+            }
+            if k == "signin.pin_length_pref" {
+                let n: u32 = num18("accounts", &k, &v)?;
+                if !(4..=8).contains(&n) {
+                    return Err(format!(
+                        "accounts state refused: PIN length preference {n} outside 4..=8"
+                    ));
+                }
+            }
+        }
+        state.settings = AccountsSettings::parse(&model_lines);
+        let errors: Vec<String> = state
+            .settings
+            .validate()
+            .into_iter()
+            .filter(|i| i.severity == crate::settings_accounts::Severity::Error)
+            .map(|i| format!("{}: {}", i.field, i.message))
+            .collect();
+        if !errors.is_empty() {
+            return Err(format!("accounts state refused: {}", errors.join("; ")));
+        }
+        Ok(state)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AccountsAction {
+    SetDisplayName {
+        name: String,
+    },
+    SetPicture {
+        picture: String,
+    },
+    SetRequireSignin {
+        policy: String,
+    },
+    SetDynamicLock {
+        on: bool,
+        delay_secs: u32,
+    },
+    SetGuest {
+        on: bool,
+    },
+    SetAutoLogin {
+        on: bool,
+    },
+    SetRequireOnWake {
+        on: bool,
+    },
+    SetPinLengthPref {
+        digits: u8,
+    },
+    SetSyncPref {
+        which: String,
+        on: bool,
+    },
+    SetPresence {
+        method: String,
+        present: bool,
+    },
+    AddWorkSchool {
+        label: String,
+        domain: String,
+    },
+    RemoveWorkSchool {
+        label: String,
+    },
+    AddEmail {
+        label: String,
+        address: String,
+        provider: EmailProvider,
+    },
+    RemoveEmail {
+        address: String,
+    },
+    SetFamilyMember {
+        username: String,
+        on: bool,
+    },
+}
+
+pub struct AccountsSurface {
+    roots: Option<BackendRoots>,
+    pub state: AccountsState,
+    pub load_error: Option<String>,
+}
+
+impl AccountsSurface {
+    pub fn load() -> AccountsSurface {
+        AccountsSurface::with_roots(default_roots())
+    }
+    pub fn with_roots(roots: BackendRoots) -> AccountsSurface {
+        let (state, load_error) = match load_module_state(
+            &roots,
+            "accounts",
+            AccountsState::parse_checked,
+            AccountsState::default,
+        ) {
+            Ok(s) => (s, None),
+            Err(e) => (AccountsState::default(), Some(e)),
+        };
+        AccountsSurface {
+            roots: Some(roots),
+            state,
+            load_error,
+        }
+    }
+    pub fn in_memory() -> AccountsSurface {
+        AccountsSurface {
+            roots: None,
+            state: AccountsState::default(),
+            load_error: None,
+        }
+    }
+    pub fn reload(&mut self) {
+        if let Some(roots) = self.roots.clone() {
+            *self = AccountsSurface::with_roots(roots);
+        }
+    }
+    pub fn attached(&self) -> bool {
+        self.roots.is_some()
+    }
+    pub fn state_rows(&self) -> Vec<String> {
+        self.state_rows_with_snapshot(&AccountsSnapshot::load(&self.state.settings.family))
+    }
+    pub fn state_rows_with_snapshot(&self, snapshot: &AccountsSnapshot) -> Vec<String> {
+        let st = &self.state;
+        let s = &st.settings;
+        let mut out = vec![
+            format!("attached:{}", self.attached()),
+            format!(
+                "current_user:{}",
+                snapshot
+                    .current
+                    .as_ref()
+                    .map(|u| format!("{}:{}", u.username, u.account_type.label()))
+                    .unwrap_or_else(|| "unknown".into())
+            ),
+            format!("other_users:{}", snapshot.others.len()),
+            format!("family_members:{}", s.family.len()),
+            format!(
+                "display_name:{}",
+                if st.display_name.is_empty() {
+                    "system".to_string()
+                } else {
+                    st.display_name.clone()
+                }
+            ),
+            format!("picture:{}", st.picture),
+            format!("require_signin:{}", st.require_signin),
+            format!("auto_login:{}", s.sign_in.auto_login),
+            format!(
+                "require_signin_on_wake:{}",
+                s.sign_in.require_signin_on_wake
+            ),
+            format!("pin_length_pref:{}", s.sign_in.pin_length_pref),
+            format!("dynamic_lock:{}", st.dynamic_lock),
+            format!("dynamic_lock_delay_secs:{}", st.dynamic_lock_delay_secs),
+            format!("guest_enabled:{}", st.guest_enabled),
+            format!("sync_enabled:{}", s.sync.enabled),
+            format!("sync_theme:{}", s.sync.sync_theme),
+            format!("sync_wallpaper:{}", s.sync.sync_wallpaper),
+            format!("sync_settings:{}", s.sync.sync_settings),
+            format!("email_accounts:{}", s.email_accounts.len()),
+            format!("work_school_accounts:{}", st.work_school.len()),
+        ];
+        if let Some(e) = &self.load_error {
+            out.push(format!("load_error:{e}"));
+        }
+        for method in SignInMethod::ALL {
+            let key = match method {
+                SignInMethod::Password => "password",
+                SignInMethod::Pin => "pin",
+                SignInMethod::Fingerprint => "fingerprint",
+                SignInMethod::Face => "face",
+            };
+            out.push(format!(
+                "signin_method:{}:{}:{}",
+                key,
+                st.presence.get(key).copied().unwrap_or(false),
+                method.label()
+            ));
+        }
+        for key in ["picture", "security-key"] {
+            out.push(format!(
+                "signin_method:{}:{}",
+                key,
+                st.presence.get(key).copied().unwrap_or(false)
+            ));
+        }
+        for other in &snapshot.others {
+            out.push(format!(
+                "other_user:{}:{}:{}",
+                other.username,
+                other.account_type.label(),
+                other.family_member
+            ));
+        }
+        for account in &s.email_accounts {
+            out.push(format!(
+                "email:{}:{}:{}",
+                account.label,
+                account.address,
+                account.provider.label()
+            ));
+        }
+        for (label, domain, state) in &st.work_school {
+            out.push(format!("work_school:{label}:{domain}:{state}"));
+        }
+        out.push(
+            "backend:stored preference plus read-only account inventory; accountsservice/logind host leg applies sign-in policy, no credential is stored or handled here"
+                .into(),
+        );
+        out
+    }
+    /// Preview-only account plans (add/remove/role/picture).
+    pub fn plan_rows(&self, what: &str, arg: &str) -> Vec<String> {
+        let mut out = vec![format!("plan:{what}")];
+        match what {
+            "add-user" | "remove-user" | "change-role" => {
+                out.push(format!(
+                    "plan_refused:{what} for {arg:?} needs the accountsservice/logind host leg with admin authorization; no account was changed"
+                ));
+            }
+            "picture" => {
+                out.push(format!(
+                    "plan_picture:{} (stored plan only; applying it needs the accountsservice leg)",
+                    self.state.picture
+                ));
+                out.push("execution:preview only".into());
+            }
+            "family" => {
+                out.push(format!(
+                    "plan_family:{} member(s) listed here; limits and bedtime live in the Family surface",
+                    self.state.settings.family.len()
+                ));
+                out.push("execution:preview only; open the family card to manage limits".into());
+            }
+            other => out.push(format!(
+                "plan_refused:unknown accounts plan {other:?}; use add-user, remove-user, change-role, picture or family"
+            )),
+        }
+        out
+    }
+    pub fn apply(&mut self, action: AccountsAction, allow_loosen: bool) -> SurfaceOutcome {
+        if let Some(e) = &self.load_error {
+            return SurfaceOutcome::refused(format!("accounts write refused: {e}"));
+        }
+        let mut next = self.state.clone();
+        let result: Result<String, SurfaceOutcome> = (|| match &action {
+            AccountsAction::SetDisplayName { name } => {
+                next.display_name = if name.trim().is_empty() {
+                    String::new()
+                } else {
+                    clean18("accounts", "display name", name, 64)
+                        .map_err(SurfaceOutcome::refused)?
+                };
+                Ok(format!(
+                    "display name stored: {}",
+                    if next.display_name.is_empty() {
+                        "system".into()
+                    } else {
+                        next.display_name.clone()
+                    }
+                ))
+            }
+            AccountsAction::SetPicture { picture } => {
+                if picture != "initials" && !valid_token(picture, 128) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "picture {picture:?} refused: must be initials or a plain file name (plan only)"
+                    )));
+                }
+                next.picture = picture.clone();
+                Ok(format!("account picture plan stored: {picture}"))
+            }
+            AccountsAction::SetRequireSignin { policy } => {
+                let rank = |p: &str| match p {
+                    "always" => 2,
+                    "if-away" => 1,
+                    _ => 0,
+                };
+                if !matches!(policy.as_str(), "always" | "if-away" | "never") {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "require sign-in {policy:?} refused: use always, if-away or never"
+                    )));
+                }
+                if rank(policy) < rank(&next.require_signin) && !allow_loosen {
+                    return Err(refuse_loosen("accounts", "require sign-in weaken"));
+                }
+                next.require_signin = policy.clone();
+                Ok(format!("require sign-in stored: {policy}"))
+            }
+            AccountsAction::SetDynamicLock { on, delay_secs } => {
+                if !(5..=3600).contains(delay_secs) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "dynamic lock delay {delay_secs}s refused: bound is 5..=3600 (never clamped)"
+                    )));
+                }
+                if (!*on && next.dynamic_lock
+                    || *delay_secs > next.dynamic_lock_delay_secs && next.dynamic_lock)
+                    && !allow_loosen
+                {
+                    return Err(refuse_loosen("accounts", "dynamic lock weaken"));
+                }
+                next.dynamic_lock = *on;
+                next.dynamic_lock_delay_secs = *delay_secs;
+                Ok(format!("dynamic lock stored: on={on} delay={delay_secs}s"))
+            }
+            AccountsAction::SetGuest { on } => {
+                if *on && !allow_loosen {
+                    return Err(refuse_loosen("accounts", "guest account enable"));
+                }
+                next.guest_enabled = *on;
+                Ok(format!("guest account stored: {on}"))
+            }
+            AccountsAction::SetAutoLogin { on } => {
+                if *on && !allow_loosen {
+                    return Err(refuse_loosen("accounts", "automatic login enable"));
+                }
+                next.settings.sign_in.auto_login = *on;
+                Ok(format!("automatic login stored: {on} (stored only)"))
+            }
+            AccountsAction::SetRequireOnWake { on } => {
+                if !*on && !allow_loosen {
+                    return Err(refuse_loosen("accounts", "sign-in on wake off"));
+                }
+                next.settings.sign_in.require_signin_on_wake = *on;
+                Ok(format!("require sign-in on wake stored: {on}"))
+            }
+            AccountsAction::SetPinLengthPref { digits } => {
+                if !(4..=8).contains(digits) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "PIN length preference {digits} refused: bound is 4..=8 (no PIN exists or is stored)"
+                    )));
+                }
+                if *digits < next.settings.sign_in.pin_length_pref && !allow_loosen {
+                    return Err(refuse_loosen("accounts", "PIN length preference shorten"));
+                }
+                next.settings.sign_in.pin_length_pref = *digits;
+                Ok(format!("PIN length preference stored: {digits}"))
+            }
+            AccountsAction::SetSyncPref { which, on } => {
+                if which == "enabled" && *on {
+                    return Err(SurfaceOutcome::refused(
+                        "sync refused: there is no Crabby account or sync service yet, so nothing leaves this machine",
+                    ));
+                }
+                if *on && !allow_loosen {
+                    return Err(refuse_loosen("accounts", "sync preference on"));
+                }
+                match which.as_str() {
+                    "enabled" => next.settings.sync.enabled = false,
+                    "theme" => next.settings.sync.sync_theme = *on,
+                    "wallpaper" => next.settings.sync.sync_wallpaper = *on,
+                    "settings" => next.settings.sync.sync_settings = *on,
+                    _ => {
+                        return Err(SurfaceOutcome::refused(format!(
+                            "sync preference {which:?} refused: use theme, wallpaper or settings"
+                        )))
+                    }
+                }
+                Ok(format!(
+                    "sync preference stored: {which} {on} (inert until a sync service exists)"
+                ))
+            }
+            AccountsAction::SetPresence { method, present } => {
+                if !SIGNIN_PRESENCE_KEYS.contains(&method.as_str()) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "sign-in method {method:?} refused: use {}",
+                        SIGNIN_PRESENCE_KEYS.join(", ")
+                    )));
+                }
+                if *present && !allow_loosen {
+                    return Err(SurfaceOutcome::refused(
+                        "accounts presence refused: an agent cannot claim a sign-in method exists; the confirmed user records it in Settings",
+                    ));
+                }
+                next.presence.insert(method.clone(), *present);
+                Ok(format!(
+                    "sign-in presence flag stored: {method} {present} (flag only; no credential material)"
+                ))
+            }
+            AccountsAction::AddWorkSchool { label, domain } => {
+                if !allow_loosen {
+                    return Err(refuse_loosen("accounts", "work/school account add"));
+                }
+                let label = clean18("accounts", "work/school label", label, 64)
+                    .map_err(SurfaceOutcome::refused)?;
+                let domain = clean18("accounts", "work/school domain", domain, 128)
+                    .map_err(SurfaceOutcome::refused)?;
+                if next.work_school.iter().any(|(l, _, _)| *l == label) {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "work/school account {label:?} refused: already listed"
+                    )));
+                }
+                if next.work_school.len() >= 8 {
+                    return Err(SurfaceOutcome::refused(
+                        "work/school account refused: list bound is 8",
+                    ));
+                }
+                next.work_school
+                    .push((label.clone(), domain, "pending".into()));
+                Ok(format!(
+                    "work/school account stored: {label} pending (connecting needs the provider leg; no credential was collected)"
+                ))
+            }
+            AccountsAction::RemoveWorkSchool { label } => {
+                let before = next.work_school.len();
+                next.work_school.retain(|(l, _, _)| l != label);
+                if next.work_school.len() == before {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "work/school account {label:?} refused: not listed"
+                    )));
+                }
+                Ok(format!("work/school account removed stored: {label}"))
+            }
+            AccountsAction::AddEmail {
+                label,
+                address,
+                provider,
+            } => {
+                if !allow_loosen {
+                    return Err(refuse_loosen("accounts", "email account add"));
+                }
+                let account = EmailAccount::new(label, address, *provider)
+                    .map_err(|e| SurfaceOutcome::refused(format!("email account refused: {e}")))?;
+                next.settings
+                    .add_email_account(account)
+                    .map_err(|e| SurfaceOutcome::refused(format!("email account refused: {e}")))?;
+                Ok(format!(
+                    "email account placeholder stored: {address} (not connected; no credential was collected)"
+                ))
+            }
+            AccountsAction::RemoveEmail { address } => {
+                let before = next.settings.email_accounts.len();
+                next.settings
+                    .email_accounts
+                    .retain(|a| !a.address.eq_ignore_ascii_case(address));
+                if next.settings.email_accounts.len() == before {
+                    return Err(SurfaceOutcome::refused(format!(
+                        "email account {address:?} refused: not listed"
+                    )));
+                }
+                Ok(format!(
+                    "email account placeholder removed stored: {address}"
+                ))
+            }
+            AccountsAction::SetFamilyMember { username, on } => {
+                crate::settings_accounts::validate_username(username)
+                    .map_err(|e| SurfaceOutcome::refused(format!("family member refused: {e}")))?;
+                if *on {
+                    next.settings.family.insert(username.clone());
+                } else {
+                    next.settings.family.remove(username);
+                }
+                Ok(format!(
+                    "family list stored: {username} {on} (limits live in the Family surface)"
+                ))
+            }
+        })();
+        let message = match result {
+            Ok(m) => m,
+            Err(out) => return out,
+        };
+        let text = next.to_text();
+        if let Err(e) = AccountsState::parse_checked(&text) {
+            return SurfaceOutcome::refused(format!("accounts write refused: {e}"));
+        }
+        commit18(
+            &self.roots,
+            "accounts",
+            text,
+            next,
+            &mut self.state,
+            message,
+            "accountsservice/logind host leg owed (no account or credential was changed)",
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8608,6 +11916,374 @@ mod tests {
         assert_eq!(
             corrupt
                 .apply(SoundAction::SetMuted { on: true }, true)
+                .status,
+            SurfaceStatus::Refused
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn shell_next18_update_apps_display_accounts_surfaces() {
+        let dir = std::env::temp_dir().join(format!("crabby-next18-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let roots = crate::settings_applet_backends::BackendRoots {
+            state_dir: dir.join("applets"),
+            config_home: dir.join("config"),
+        };
+        std::fs::create_dir_all(&roots.state_dir).unwrap();
+        std::fs::create_dir_all(&roots.config_home).unwrap();
+        let now = 1_800_000_000i64;
+
+        // Update: pause protection is tighten-only for agents,
+        // scheduling a restart is user-only, check is honest.
+        let mut update = UpdateSurface::with_roots(roots.clone());
+        assert!(update
+            .apply(
+                UpdateAction::Pause {
+                    days: 7,
+                    now_unix: now
+                },
+                false
+            )
+            .is_applied());
+        assert_eq!(
+            update.apply(UpdateAction::Resume, false).status,
+            SurfaceStatus::Refused,
+            "agent may not shorten pause protection"
+        );
+        assert_eq!(
+            update
+                .apply(
+                    UpdateAction::Pause {
+                        days: 1,
+                        now_unix: now
+                    },
+                    false
+                )
+                .status,
+            SurfaceStatus::Refused
+        );
+        assert_eq!(
+            update
+                .apply(
+                    UpdateAction::ScheduleRestart {
+                        at_unix: now + 3600,
+                        now_unix: now
+                    },
+                    false
+                )
+                .status,
+            SurfaceStatus::Refused,
+            "agent may not force a restart"
+        );
+        assert!(update
+            .apply(
+                UpdateAction::ScheduleRestart {
+                    at_unix: now + 3600,
+                    now_unix: now
+                },
+                true
+            )
+            .is_applied());
+        assert_eq!(
+            update
+                .apply(UpdateAction::SetCheckInterval { hours: 999 }, true)
+                .status,
+            SurfaceStatus::Refused,
+            "bounds refuse, never clamp"
+        );
+        let check = update.apply(UpdateAction::CheckNow { now_unix: now }, false);
+        assert_eq!(check.status, SurfaceStatus::Unavailable);
+        assert!(check.message.contains("not claimed up to date"));
+        assert!(update
+            .plan_rows("reset-keep-files", "")
+            .iter()
+            .any(|r| r.starts_with("plan_refused:")));
+        assert!(update
+            .plan_rows("restore-points", "")
+            .iter()
+            .any(|r| r.contains("no restore points are known")));
+        let reloaded = UpdateSurface::with_roots(roots.clone());
+        assert_eq!(reloaded.state.pause_until, Some(now + 7 * 86_400));
+        assert_eq!(reloaded.state.history.len(), 1);
+
+        // Apps: capability-checked defaults, agent cannot grant.
+        let mut apps = AppsSurface::with_roots(roots.clone());
+        let mut browser = InstalledApp::new("org.example.browser", "Example Browser", "browser %U");
+        browser.protocols = vec!["https".into(), "http".into()];
+        browser.extensions = vec!["html".into()];
+        browser.size_bytes = 10_000_000;
+        assert!(apps
+            .apply(
+                AppsAction::RegisterApp {
+                    app: Box::new(browser)
+                },
+                true
+            )
+            .is_applied());
+        assert_eq!(
+            apps.apply(
+                AppsAction::SetSlot {
+                    slot: "browser".into(),
+                    app_id: "org.example.browser".into()
+                },
+                false
+            )
+            .status,
+            SurfaceStatus::Refused,
+            "agent cannot grant a new default"
+        );
+        assert!(apps
+            .apply(
+                AppsAction::SetSlot {
+                    slot: "browser".into(),
+                    app_id: "org.example.browser".into()
+                },
+                true
+            )
+            .is_applied());
+        assert_eq!(
+            apps.apply(
+                AppsAction::SetDefault {
+                    kind: "ext".into(),
+                    key: "pdf".into(),
+                    app_id: "org.example.browser".into()
+                },
+                true
+            )
+            .status,
+            SurfaceStatus::Refused,
+            "incapable default refused"
+        );
+        let mut startup = StartupEntry {
+            id: "org.example.browser".into(),
+            name: "Browser".into(),
+            command: "browser".into(),
+            enabled: true,
+            delay_secs: 0,
+            impact: StartupImpact::High,
+            source: StartupSource::CrabbyShell,
+        };
+        startup.enabled = true;
+        assert!(apps
+            .apply(
+                AppsAction::AddStartup {
+                    entry: Box::new(startup)
+                },
+                true
+            )
+            .is_applied());
+        assert!(apps
+            .apply(
+                AppsAction::SetStartupEnabled {
+                    id: "org.example.browser".into(),
+                    on: false
+                },
+                false
+            )
+            .is_applied());
+        assert_eq!(
+            apps.apply(
+                AppsAction::SetStartupEnabled {
+                    id: "org.example.browser".into(),
+                    on: true
+                },
+                false
+            )
+            .status,
+            SurfaceStatus::Refused,
+            "agent may not enable startup entries"
+        );
+        assert!(apps
+            .plan_rows("uninstall", "org.example.browser")
+            .iter()
+            .any(|r| r.contains("preview only")));
+        assert_eq!(
+            AppsSurface::with_roots(roots.clone()).state.inventory.len(),
+            1
+        );
+
+        // Display: arrangement validation (overlap/gap/main).
+        let mut display = DisplaySurface::with_roots(roots.clone());
+        for (id, w) in [("eDP-1", 1920), ("HDMI-A-1", 1920)] {
+            assert!(display
+                .apply(
+                    DisplayAction::RegisterMonitor {
+                        id: id.into(),
+                        width: w,
+                        height: 1080,
+                        refresh_hz: 60,
+                        hdr_supported: id == "HDMI-A-1",
+                    },
+                    true
+                )
+                .is_applied());
+        }
+        assert_eq!(
+            display
+                .apply(
+                    DisplayAction::SetPosition {
+                        id: "HDMI-A-1".into(),
+                        x: 100,
+                        y: 0
+                    },
+                    true
+                )
+                .status,
+            SurfaceStatus::Refused,
+            "overlap refused"
+        );
+        assert_eq!(
+            display
+                .apply(
+                    DisplayAction::SetPosition {
+                        id: "HDMI-A-1".into(),
+                        x: 5000,
+                        y: 0
+                    },
+                    true
+                )
+                .status,
+            SurfaceStatus::Refused,
+            "gap refused"
+        );
+        assert!(display
+            .apply(
+                DisplayAction::SetPrimary {
+                    id: "HDMI-A-1".into()
+                },
+                true
+            )
+            .is_applied());
+        assert_eq!(
+            display
+                .apply(
+                    DisplayAction::SetHdr {
+                        id: "eDP-1".into(),
+                        mode: HdrMode::Auto
+                    },
+                    true
+                )
+                .status,
+            SurfaceStatus::Refused,
+            "HDR without panel support refused"
+        );
+        assert!(display
+            .apply(
+                DisplayAction::SetNightLight {
+                    on: true,
+                    temperature_k: 3200
+                },
+                false
+            )
+            .is_applied());
+        assert_eq!(
+            display
+                .apply(DisplayAction::SetTextSize { percent: 999 }, true)
+                .status,
+            SurfaceStatus::Refused
+        );
+        assert_eq!(
+            DisplaySurface::with_roots(roots.clone())
+                .state
+                .settings
+                .monitors
+                .len(),
+            2
+        );
+
+        // Accounts: tighten-only sign-in, no credential material.
+        let mut accounts = AccountsSurface::with_roots(roots.clone());
+        assert!(accounts
+            .apply(
+                AccountsAction::SetDynamicLock {
+                    on: true,
+                    delay_secs: 60
+                },
+                false
+            )
+            .is_applied());
+        assert_eq!(
+            accounts
+                .apply(
+                    AccountsAction::SetDynamicLock {
+                        on: false,
+                        delay_secs: 60
+                    },
+                    false
+                )
+                .status,
+            SurfaceStatus::Refused,
+            "agent may not weaken dynamic lock"
+        );
+        assert_eq!(
+            accounts
+                .apply(
+                    AccountsAction::SetRequireSignin {
+                        policy: "never".into()
+                    },
+                    false
+                )
+                .status,
+            SurfaceStatus::Refused
+        );
+        assert_eq!(
+            accounts
+                .apply(AccountsAction::SetGuest { on: true }, false)
+                .status,
+            SurfaceStatus::Refused
+        );
+        assert_eq!(
+            accounts
+                .apply(
+                    AccountsAction::SetPresence {
+                        method: "pin".into(),
+                        present: true
+                    },
+                    false
+                )
+                .status,
+            SurfaceStatus::Refused,
+            "agent cannot claim a sign-in method exists"
+        );
+        assert_eq!(
+            accounts
+                .apply(
+                    AccountsAction::SetSyncPref {
+                        which: "enabled".into(),
+                        on: true
+                    },
+                    true
+                )
+                .status,
+            SurfaceStatus::Refused,
+            "sync master switch honestly unavailable"
+        );
+        assert!(AccountsState::parse_checked("signin.password=hunter2\n").is_err());
+        assert!(accounts
+            .apply(
+                AccountsAction::SetPresence {
+                    method: "security-key".into(),
+                    present: true
+                },
+                true
+            )
+            .is_applied());
+        let rows = AccountsSurface::with_roots(roots.clone())
+            .state_rows_with_snapshot(&AccountsSnapshot::default());
+        assert!(rows.iter().any(|r| r == "signin_method:security-key:true"));
+        assert!(rows.iter().all(|r| !r.contains("hunter2")));
+
+        // Corrupt state refuses writes and is preserved.
+        std::fs::write(
+            crate::settings_applet_backends::state_file(&roots, "display"),
+            "surface.text_size_pct=999\n",
+        )
+        .unwrap();
+        let mut corrupt = DisplaySurface::with_roots(roots.clone());
+        assert!(corrupt.load_error.is_some());
+        assert_eq!(
+            corrupt
+                .apply(DisplayAction::SetTextSize { percent: 115 }, true)
                 .status,
             SurfaceStatus::Refused
         );

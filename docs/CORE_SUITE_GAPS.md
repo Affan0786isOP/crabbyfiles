@@ -2060,3 +2060,35 @@ power-profiles-daemon/logind profile/timeout/button apply,
 notification daemon delivery/focus enforcement,
 BlueZ/CUPS/SANE pairing/printing/scanning), live
 enforcement and real-host proof in TESTING_BACKLOG.
+
+## Closed 2026-12-19 (Shell update/apps/display/accounts, chief/shell-next18)
+
+Fresh model-only audit: `settings_system_update` (3,602
+lines), `settings_apps` (3,340), `settings_display` (3,199)
+and `settings_accounts` (2,548) were the largest remaining
+shell models with no shared entry point (only `pub mod` in
+lib.rs, plus the display Platform helper; no CLI/agent path,
+decision logic unconsumed). No substitutions were needed.
+`UpdateSurface`/`AppsSurface`/`DisplaySurface`/
+`AccountsSurface` in shell_surfaces are the single shared
+entry points for the Settings "update-recovery"/
+"apps-defaults"/"display-graphics"/"accounts-signin" cards,
+CLI `surfaces update|apps|display|accounts ...`, and eight
+agent verbs (catalog 751 to 759; all four state verbs
+sensitive, all apply verbs host-confirmation-only, agent
+writes tighten-only: pause protection and sign-in
+requirements only strengthen, defaults/aliases cannot be
+granted, startup entries cannot be enabled, no credential/
+unlock/reset-execute verb). State persists through guarded
+backend state files (SURFACE_BACKEND_MODULES, canonicalized,
+atomic 0600, symlink/corrupt refused, bounds refuse,
+credential-shaped accounts keys refuse); check, recovery,
+uninstall/modify and arrangement execution are labelled
+preview plans with honest refusals where no backend
+inventory exists; sign-in methods are presence flags only.
+Search corpus + Personalization rows deep-link to the
+cards; chrome i18n en/fr/es/de/ar. Remaining: host backend
+legs (package-manager/update backend, snapshot backend,
+default-apps registry/xdg-mime, compositor display apply,
+accountsservice/logind), live enforcement and real-host
+proof in TESTING_BACKLOG.

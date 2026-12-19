@@ -7,6 +7,76 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Shell update/apps/display/accounts surfaces (2026-12-19)
+- **Update & recovery is a shared surface**: the 3,602-line
+  `settings_system_update` model had no shared entry point.
+  `UpdateSurface` drives channel, auto check/download, check
+  interval, active hours, restart policy, metered updates,
+  bounded pause windows, restart scheduling with pending-
+  restart state, delivery-optimization preferences and the
+  optional/driver list over the guarded backend state file
+  (canonicalized, atomic 0600, corrupt state refuses, bounds
+  refuse), with check history recorded honestly (a check
+  records the attempt and reports unavailable, never "up to
+  date") and recovery as preview plans only (reset keep/
+  remove files, reset settings, advanced startup, restore
+  points list/create, go-back; gates reported, nothing
+  installs, reboots or resets). Settings "update-recovery"
+  card, CLI `surfaces update ...`, agent
+  `shell.update_state` (sensitive) / `update_apply`
+  (host-confirmation-only; an agent cannot shorten pause
+  protection or force a restart).
+- **Apps & default apps is a shared surface**:
+  `AppsSurface` drives the installed-apps inventory model
+  (size, install date, source; caller-registered records
+  labelled as such), capability-checked per-extension/
+  protocol/MIME defaults with conflict detection (orphans,
+  slot-vs-default disagreement, alias shadowing),
+  browser/mail/music/video/photo/maps slots,
+  reset-to-recommended preview plan, startup apps with
+  impact ratings and delays, execution aliases and per-app
+  offline storage, behind the Settings "apps-defaults" card,
+  CLI `surfaces apps ...`, and agent `shell.apps_state`
+  (sensitive) / `apps_apply` (tighten-only; granting a
+  default or alias is user-only). Uninstall/modify are
+  preview plans; nothing is installed or removed.
+- **Display & graphics is a shared surface**:
+  `DisplaySurface` drives the per-monitor arrangement model
+  (position, resolution, refresh, scale, orientation, main
+  display; overlap, gap and missing-main arrangements
+  refused with reasons), duplicate/extend/second-only modes
+  as a stored plan with the compositor host leg named,
+  night-light schedule, strength and location mode
+  (approximate only; precise location is never stored), HDR
+  per display (refused without panel support), colour
+  profile assignment, per-app graphics preference
+  (power-saving/high-performance) and text-size/density
+  presets using the existing density system's presets and
+  bounds, behind the Settings "display-graphics" card, CLI
+  `surfaces display ...`, and agent `shell.display_state`
+  (sensitive) / `display_apply` (tighten-only,
+  host-confirmation-only; nothing is reconfigured).
+- **Accounts & sign-in is a shared surface**:
+  `AccountsSurface` shows the read-only local account list
+  and roles, your-info name/picture plan, sign-in options as
+  presence flags only (password/PIN/picture/security key/
+  fingerprint/face; no credential material ever, credential-
+  shaped state keys refuse), require-sign-in policy, dynamic
+  lock, guest toggle, family list linked to the Family
+  surface, sync preference toggles (master switch honestly
+  unavailable, no sync service) and work/school connection
+  state (pending only until a provider leg exists), behind
+  the Settings "accounts-signin" card, CLI
+  `surfaces accounts ...`, and agent `shell.accounts_state`
+  (sensitive) / `accounts_apply` (tighten-only,
+  host-confirmation-only; no credential/unlock verb).
+- Search/Personalization rows deep-link to the four cards;
+  chrome strings localized en/fr/es/de/ar. Catalog pin
+  751 to 759. Host backend legs (package manager/update
+  backend and snapshot backend, default-apps registry/
+  xdg-mime, compositor display apply, accountsservice/
+  logind) remain owed and are named in every outcome.
+
 ### Shell sound/power/focus/devices surfaces (2026-12-19)
 - **Sound & microphone is a shared surface**: the 6,800-line
   `settings_sound` model had registry rows over defaults but no

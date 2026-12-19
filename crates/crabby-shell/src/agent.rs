@@ -43,14 +43,16 @@ use crate::session_restore::{
     SessionRestorePlan, SessionRestorePolicy,
 };
 use crate::shell_surfaces::{
-    DesktopAction, DesktopSurface, DevicesAction, DevicesSurface, DigestAction, FamilyAction,
+    AccountsAction, AccountsSurface, AppsAction, AppsSurface, DesktopAction, DesktopSurface,
+    DevicesAction, DevicesSurface, DigestAction, DisplayAction, DisplaySurface, FamilyAction,
     FamilySurface, FocusAction, FocusSurface, IdleAction2, IdleSurface, LayoutAction,
     LayoutSurface, LockAction, LockSurface, NotificationAction2, NotificationSurface, PlanRequest,
     PlansSurface, PolicyAction, PolicyAuditAction, PolicyAuditSurface, PolicySurface, PowerAction,
     PowerSurface, ProgressAction, ProgressSurface, QuickAction, QuickSurface, SearchAction,
     SearchSurface, SessionAction, SessionSurface, SoundAction, SoundSurface, StartAction,
     StartSurface, StatusInputs, SurfaceOutcome, SwitcherAction, SwitcherSurface, TaskbarPinAction,
-    TaskbarSurface, TraySurface, TraySurfaceAction, WindowAction, WindowSurface,
+    TaskbarSurface, TraySurface, TraySurfaceAction, UpdateAction, UpdateSurface, WindowAction,
+    WindowSurface,
 };
 use crate::start_menu_model::{GridCell, RecentKind, StartLayout};
 use crate::switcher::{SwitcherGrouping, SwitcherOrder, SwitcherScope};
@@ -312,6 +314,15 @@ pub struct AgentApi {
     pub power: PowerSurface,
     pub focus: FocusSurface,
     pub devices: DevicesSurface,
+    /// Update-recovery / apps-defaults / display-graphics /
+    /// accounts-signin (shell-next18 shared surfaces). Agent
+    /// writes are tighten-only; state is sensitive at the bus;
+    /// nothing installs, restarts, resets, uninstalls,
+    /// reconfigures a display or touches a credential.
+    pub update: UpdateSurface,
+    pub apps_surface: AppsSurface,
+    pub display: DisplaySurface,
+    pub accounts: AccountsSurface,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
     audit_dropped: usize,
@@ -355,6 +366,10 @@ impl AgentApi {
             power: PowerSurface::in_memory(),
             focus: FocusSurface::in_memory(),
             devices: DevicesSurface::in_memory(),
+            update: UpdateSurface::in_memory(),
+            apps_surface: AppsSurface::in_memory(),
+            display: DisplaySurface::in_memory(),
+            accounts: AccountsSurface::in_memory(),
             permissions,
             audit: Vec::new(),
             audit_dropped: 0,
@@ -388,6 +403,10 @@ impl AgentApi {
         self.power = PowerSurface::load();
         self.focus = FocusSurface::load();
         self.devices = DevicesSurface::load();
+        self.update = UpdateSurface::load();
+        self.apps_surface = AppsSurface::load();
+        self.display = DisplaySurface::load();
+        self.accounts = AccountsSurface::load();
     }
 
     /// True when surfaces are attached to persisted stores
@@ -812,6 +831,41 @@ impl AgentApi {
             "Apply a devices action: Bluetooth/discoverable/scan timeout, autoplay, default printer/scanner/camera/pen, pen/camera prefs, pair/test-page/scan plan preview (tighten-only for agents; confirmation-gated; nothing pairs, connects, prints or scans)",
         ));
         v.last_mut().unwrap().name = "devices_apply";
+        // Shell-next18 surfaces: update/recovery, apps/defaults,
+        // display/graphics, accounts/sign-in (stored prefs +
+        // preview plans; host backend legs owed).
+        v.push(read(
+            "Update and recovery state: channel, auto check/download, active hours, pause and pending-restart scheduling, delivery optimization, optional/driver list, check history, restore points (sensitive read; nothing is checked or installed)",
+        ));
+        v.last_mut().unwrap().name = "update_state";
+        v.push(control(
+            "Apply an update action: channel, auto check/download, interval, active hours, restart policy, pause/resume, delivery, optional selection (tighten-only for agents; confirmation-gated; cannot shorten pause or force restart; check records an honest unavailable attempt)",
+        ));
+        v.last_mut().unwrap().name = "update_apply";
+        v.push(read(
+            "Apps and default apps state: installed-apps inventory records with size/source, default handlers and slots, startup entries with impact, execution aliases, offline storage, conflicts (sensitive read)",
+        ));
+        v.last_mut().unwrap().name = "apps_state";
+        v.push(control(
+            "Apply an apps action: defaults/slots, startup enable/delay, aliases, offline storage, optional features (tighten-only for agents; confirmation-gated; granting defaults/aliases is user-only; uninstall/modify are preview plans)",
+        ));
+        v.last_mut().unwrap().name = "apps_apply";
+        v.push(read(
+            "Display and graphics state: monitor arrangement with mode/refresh/scale/orientation/main display, night light schedule/strength/location mode, HDR and colour profile per display, per-app graphics preference, text size/density (sensitive read)",
+        ));
+        v.last_mut().unwrap().name = "display_state";
+        v.push(control(
+            "Apply a display action: arrangement, mode/scale/orientation/position/main, night light, HDR, colour profile, graphics preference, text size/density, sleep/lock (tighten-only for agents; confirmation-gated; compositor leg owed)",
+        ));
+        v.last_mut().unwrap().name = "display_apply";
+        v.push(read(
+            "Accounts and sign-in state: current/other users and roles, your-info plan, sign-in method presence flags, require-sign-in and dynamic lock, guest, sync prefs, email and work/school placeholders (sensitive read; no credential material)",
+        ));
+        v.last_mut().unwrap().name = "accounts_state";
+        v.push(control(
+            "Apply an accounts action: display name/picture plan, require-sign-in, dynamic lock, guest, auto-login, PIN length preference, sync prefs, presence flags, work/school and email placeholders, family list (tighten-only for agents; confirmation-gated; no credential or unlock action exists)",
+        ));
+        v.last_mut().unwrap().name = "accounts_apply";
         v
     }
 
@@ -2947,6 +3001,515 @@ impl AgentApi {
         Ok(out)
     }
 
+    // ----- shell-next18 surfaces -----
+
+    pub fn update_state(&mut self, now: i64) -> Result<Vec<String>, String> {
+        self.read_gate("update state")?;
+        self.update.reload();
+        Ok(self.update.state_rows_at(now))
+    }
+
+    pub fn update_apply(
+        &mut self,
+        action: UpdateAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("update_apply", confirmed, now)?;
+        self.update.reload();
+        // Agent path cannot shorten pause protection or force
+        // a restart.
+        let out = self.update.apply(action, false);
+        self.log(
+            now,
+            "update_apply",
+            out.message.clone(),
+            out.is_applied(),
+            "update prefs can be changed again from Settings or this verb (pause shortening and restart scheduling are user-only; nothing was installed or restarted)",
+        );
+        Ok(out)
+    }
+
+    pub fn apps_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("apps state")?;
+        self.apps_surface.reload();
+        Ok(self.apps_surface.state_rows())
+    }
+
+    pub fn apps_apply(
+        &mut self,
+        action: AppsAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("apps_apply", confirmed, now)?;
+        self.apps_surface.reload();
+        let out = self.apps_surface.apply(action, false);
+        self.log(
+            now,
+            "apps_apply",
+            out.message.clone(),
+            out.is_applied(),
+            "apps prefs can be changed again from Settings or this verb (granting defaults/aliases is user-only; nothing was installed or uninstalled)",
+        );
+        Ok(out)
+    }
+
+    pub fn display_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("display state")?;
+        self.display.reload();
+        Ok(self.display.state_rows())
+    }
+
+    pub fn display_apply(
+        &mut self,
+        action: DisplayAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("display_apply", confirmed, now)?;
+        self.display.reload();
+        let out = self.display.apply(action, false);
+        self.log(
+            now,
+            "display_apply",
+            out.message.clone(),
+            out.is_applied(),
+            "display prefs can be changed again from Settings or this verb (nothing was reconfigured)",
+        );
+        Ok(out)
+    }
+
+    pub fn accounts_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("accounts state")?;
+        self.accounts.reload();
+        Ok(self.accounts.state_rows())
+    }
+
+    pub fn accounts_apply(
+        &mut self,
+        action: AccountsAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("accounts_apply", confirmed, now)?;
+        self.accounts.reload();
+        // Agent path is tighten-only; no credential/unlock op
+        // exists in the grammar at all.
+        let out = self.accounts.apply(action, false);
+        self.log(
+            now,
+            "accounts_apply",
+            out.message.clone(),
+            out.is_applied(),
+            "accounts prefs can be changed again from Settings or this verb (weakening sign-in is user-only; no credential was handled)",
+        );
+        Ok(out)
+    }
+
+    /// Shared op parsing for GUI/CLI/agent (one grammar).
+    pub fn parse_update_action(
+        op: &str,
+        name: &str,
+        value: &str,
+        number: u64,
+        on: bool,
+        now_unix: i64,
+    ) -> Result<UpdateAction, String> {
+        use crate::settings_system_update::{RestartPolicy, UpdateChannel};
+        Ok(match op {
+            "channel" => UpdateAction::SetChannel {
+                channel: UpdateChannel::from_key(value)
+                    .ok_or_else(|| format!("channel must be stable, beta or dev, not {value:?}"))?,
+            },
+            "auto_check" => UpdateAction::SetAutoCheck { on },
+            "auto_download" => UpdateAction::SetAutoDownload { on },
+            "check_interval" => UpdateAction::SetCheckInterval {
+                hours: u32::try_from(number).map_err(|_| "hours too large".to_string())?,
+            },
+            // number = start hour, value = end hour.
+            "active_hours" => UpdateAction::SetActiveHours {
+                start: u8::try_from(number).map_err(|_| "hour too large".to_string())?,
+                end: value
+                    .parse()
+                    .map_err(|_| "active hours end must be an hour".to_string())?,
+            },
+            "restart_policy" => UpdateAction::SetRestartPolicy {
+                policy: RestartPolicy::from_key(value).ok_or_else(|| {
+                    format!("restart policy must be manual, schedule or notify_only, not {value:?}")
+                })?,
+            },
+            "allow_metered" => UpdateAction::SetAllowMetered { on },
+            "pause" => UpdateAction::Pause {
+                days: u32::try_from(number).map_err(|_| "days too large".to_string())?,
+                now_unix,
+            },
+            "resume" => UpdateAction::Resume,
+            "schedule_restart" => UpdateAction::ScheduleRestart {
+                at_unix: i64::try_from(number).map_err(|_| "time too large".to_string())?,
+                now_unix,
+            },
+            "cancel_restart" => UpdateAction::CancelRestart,
+            "check_now" => UpdateAction::CheckNow { now_unix },
+            // on = enabled, value = lan on/off, number = kbps cap.
+            "delivery" => UpdateAction::SetDelivery {
+                enabled: on,
+                allow_lan: match value {
+                    "lan" => true,
+                    "no-lan" | "" => false,
+                    other => {
+                        return Err(format!(
+                            "delivery LAN flag must be lan or no-lan, not {other:?}"
+                        ))
+                    }
+                },
+                upload_kbps: u32::try_from(number).map_err(|_| "kbps too large".to_string())?,
+            },
+            // name = id, value = "driver:Title" / "optional:Title".
+            "register_optional" => {
+                let (kind, title) = value
+                    .split_once(':')
+                    .ok_or_else(|| "optional value must be driver:Title".to_string())?;
+                UpdateAction::RegisterOptional {
+                    id: name.to_string(),
+                    kind: kind.to_string(),
+                    title: title.to_string(),
+                }
+            }
+            "optional_selected" => UpdateAction::SetOptionalSelected {
+                id: name.to_string(),
+                on,
+            },
+            other => return Err(format!("unknown update action {other:?}")),
+        })
+    }
+
+    pub fn parse_apps_action(
+        op: &str,
+        name: &str,
+        value: &str,
+        number: u64,
+        on: bool,
+    ) -> Result<AppsAction, String> {
+        use crate::settings_apps::{InstalledApp, StartupEntry, StartupImpact, StartupSource};
+        let csv = |s: &str| -> Vec<String> {
+            if s.is_empty() || s == "-" {
+                Vec::new()
+            } else {
+                s.split(',').map(|x| x.trim().to_string()).collect()
+            }
+        };
+        Ok(match op {
+            // name = id, value = Name|exec|exts|protocols|mimes
+            // (comma lists, "-" for none).
+            "register_app" => {
+                let f: Vec<&str> = value.split('|').collect();
+                if f.len() != 5 {
+                    return Err("register_app value must be Name|exec|exts|protocols|mimes".into());
+                }
+                let mut app = InstalledApp::new(name, f[0], f[1]);
+                app.extensions = csv(f[2]);
+                app.protocols = csv(f[3]);
+                app.mime_types = csv(f[4]);
+                AppsAction::RegisterApp { app: Box::new(app) }
+            }
+            // name = kind (ext/protocol/mime), value = key:app
+            "set_default" => {
+                let (key, app_id) = value
+                    .split_once(':')
+                    .ok_or_else(|| "set_default value must be key:app-id".to_string())?;
+                AppsAction::SetDefault {
+                    kind: name.to_string(),
+                    key: key.to_string(),
+                    app_id: app_id.to_string(),
+                }
+            }
+            "clear_default" => AppsAction::ClearDefault {
+                kind: name.to_string(),
+                key: value.to_string(),
+            },
+            "set_slot" => AppsAction::SetSlot {
+                slot: name.to_string(),
+                app_id: value.to_string(),
+            },
+            "clear_slot" => AppsAction::ClearSlot {
+                slot: name.to_string(),
+            },
+            "reset_defaults" => AppsAction::ResetDefaults,
+            "startup_enabled" => AppsAction::SetStartupEnabled {
+                id: name.to_string(),
+                on,
+            },
+            "startup_delay" => AppsAction::SetStartupDelay {
+                id: name.to_string(),
+                delay_secs: u32::try_from(number).map_err(|_| "delay too large".to_string())?,
+            },
+            // name = id, value = Name|command|low|medium|high
+            "startup_add" => {
+                let f: Vec<&str> = value.split('|').collect();
+                if f.len() != 3 {
+                    return Err("startup_add value must be Name|command|impact".into());
+                }
+                AppsAction::AddStartup {
+                    entry: Box::new(StartupEntry {
+                        id: name.to_string(),
+                        name: f[0].to_string(),
+                        command: f[1].to_string(),
+                        enabled: on,
+                        delay_secs: u32::try_from(number)
+                            .map_err(|_| "delay too large".to_string())?,
+                        impact: match f[2] {
+                            "low" => StartupImpact::Low,
+                            "medium" => StartupImpact::Medium,
+                            "high" => StartupImpact::High,
+                            other => {
+                                return Err(format!(
+                                    "startup impact must be low, medium or high, not {other:?}"
+                                ))
+                            }
+                        },
+                        source: StartupSource::CrabbyShell,
+                    }),
+                }
+            }
+            "set_alias" => AppsAction::SetAlias {
+                alias: name.to_string(),
+                app_id: value.to_string(),
+            },
+            "remove_alias" => AppsAction::RemoveAlias {
+                alias: name.to_string(),
+            },
+            "offline_bytes" => AppsAction::SetOfflineBytes {
+                app_id: name.to_string(),
+                bytes: number,
+            },
+            "feature_installed" => AppsAction::SetFeatureInstalled {
+                id: name.to_string(),
+                on,
+            },
+            other => return Err(format!("unknown apps action {other:?}")),
+        })
+    }
+
+    pub fn parse_display_action(
+        op: &str,
+        name: &str,
+        value: &str,
+        number: u64,
+        on: bool,
+    ) -> Result<DisplayAction, String> {
+        use crate::settings_display::{
+            ArrangementMode, ColorSpace, HdrMode, NightLightSchedule, Orientation, Resolution,
+        };
+        let mode = |value: &str| -> Result<(u32, u32, u32), String> {
+            // "1920x1080@60"
+            let (res, hz) = value
+                .split_once('@')
+                .ok_or_else(|| "mode must look like 1920x1080@60".to_string())?;
+            let res = Resolution::parse(res)
+                .ok_or_else(|| "mode must look like 1920x1080@60".to_string())?;
+            let hz: u32 = hz.parse().map_err(|_| "refresh must be Hz".to_string())?;
+            Ok((res.width, res.height, hz))
+        };
+        Ok(match op {
+            "register_monitor" => {
+                let (width, height, refresh_hz) = mode(value)?;
+                DisplayAction::RegisterMonitor {
+                    id: name.to_string(),
+                    width,
+                    height,
+                    refresh_hz,
+                    hdr_supported: on,
+                }
+            }
+            "remove_monitor" => DisplayAction::RemoveMonitor {
+                id: name.to_string(),
+            },
+            "mode" => {
+                let (width, height, refresh_hz) = mode(value)?;
+                DisplayAction::SetMode {
+                    id: name.to_string(),
+                    width,
+                    height,
+                    refresh_hz,
+                }
+            }
+            "scale" => DisplayAction::SetScale {
+                id: name.to_string(),
+                percent: u16::try_from(number).map_err(|_| "percent too large".to_string())?,
+            },
+            "orientation" => DisplayAction::SetOrientation {
+                id: name.to_string(),
+                orientation: Orientation::from_name(value).ok_or_else(|| {
+                    format!("orientation must be landscape, portrait, landscape-flipped or portrait-flipped, not {value:?}")
+                })?,
+            },
+            // value = "x,y"
+            "position" => {
+                let (x, y) = value
+                    .split_once(',')
+                    .ok_or_else(|| "position must look like x,y".to_string())?;
+                DisplayAction::SetPosition {
+                    id: name.to_string(),
+                    x: x.trim().parse().map_err(|_| "position x must be a number".to_string())?,
+                    y: y.trim().parse().map_err(|_| "position y must be a number".to_string())?,
+                }
+            }
+            "primary" => DisplayAction::SetPrimary {
+                id: name.to_string(),
+            },
+            "enabled" => DisplayAction::SetEnabled {
+                id: name.to_string(),
+                on,
+            },
+            "arrangement" => DisplayAction::SetArrangement {
+                mode: ArrangementMode::from_name(value).ok_or_else(|| {
+                    format!(
+                        "arrangement must be extend, mirror or primary-only, not {value:?}"
+                    )
+                })?,
+            },
+            "night_light" => DisplayAction::SetNightLight {
+                on,
+                temperature_k: u16::try_from(number)
+                    .map_err(|_| "temperature too large".to_string())?,
+            },
+            "night_schedule" => DisplayAction::SetNightSchedule {
+                schedule: match value {
+                    "manual" => NightLightSchedule::Manual,
+                    "sunset" => NightLightSchedule::SunsetToSunrise,
+                    _ => {
+                        let rest = value.strip_prefix("custom:").ok_or_else(|| {
+                            "night schedule must be manual, sunset or custom:START-END minutes"
+                                .to_string()
+                        })?;
+                        let (start, end) = rest
+                            .split_once('-')
+                            .ok_or_else(|| "custom schedule must be START-END".to_string())?;
+                        NightLightSchedule::Custom {
+                            start: start
+                                .parse()
+                                .map_err(|_| "schedule start must be minutes".to_string())?,
+                            end: end
+                                .parse()
+                                .map_err(|_| "schedule end must be minutes".to_string())?,
+                        }
+                    }
+                },
+            },
+            "night_location" => DisplayAction::SetNightLocation {
+                mode: value.to_string(),
+            },
+            "hdr" => DisplayAction::SetHdr {
+                id: name.to_string(),
+                mode: HdrMode::from_name(value).ok_or_else(|| {
+                    format!("HDR mode must be off, auto or always, not {value:?}")
+                })?,
+            },
+            // value = space or custom-icc:profile-name
+            "color_profile" => {
+                let (space, icc) = match value.split_once(':') {
+                    Some((space, icc)) => (space, Some(icc.to_string())),
+                    None => (value, None),
+                };
+                DisplayAction::SetColorProfile {
+                    id: name.to_string(),
+                    space: ColorSpace::from_name(space).ok_or_else(|| {
+                        format!("colour space must be srgb, display-p3, adobe-rgb, bt2020 or custom-icc, not {space:?}")
+                    })?,
+                    icc_profile: icc,
+                }
+            }
+            "graphics" => DisplayAction::SetGraphics {
+                app_id: name.to_string(),
+                preference: value.to_string(),
+            },
+            "text_size" => DisplayAction::SetTextSize {
+                percent: u16::try_from(number).map_err(|_| "percent too large".to_string())?,
+            },
+            "density" => DisplayAction::SetDensityPreset {
+                preset: value.to_string(),
+            },
+            // number = minutes, on = lock on sleep
+            "sleep" => DisplayAction::SetSleep {
+                minutes: u16::try_from(number).map_err(|_| "minutes too large".to_string())?,
+                lock_on_sleep: on,
+            },
+            other => return Err(format!("unknown display action {other:?}")),
+        })
+    }
+
+    pub fn parse_accounts_action(
+        op: &str,
+        name: &str,
+        value: &str,
+        number: u64,
+        on: bool,
+    ) -> Result<AccountsAction, String> {
+        use crate::settings_accounts::EmailProvider;
+        Ok(match op {
+            "display_name" => AccountsAction::SetDisplayName {
+                name: value.to_string(),
+            },
+            "picture" => AccountsAction::SetPicture {
+                picture: value.to_string(),
+            },
+            "require_signin" => AccountsAction::SetRequireSignin {
+                policy: value.to_string(),
+            },
+            "dynamic_lock" => AccountsAction::SetDynamicLock {
+                on,
+                delay_secs: u32::try_from(number).map_err(|_| "delay too large".to_string())?,
+            },
+            "guest" => AccountsAction::SetGuest { on },
+            "auto_login" => AccountsAction::SetAutoLogin { on },
+            "require_on_wake" => AccountsAction::SetRequireOnWake { on },
+            "pin_length" => AccountsAction::SetPinLengthPref {
+                digits: u8::try_from(number).map_err(|_| "digits too large".to_string())?,
+            },
+            "sync" => AccountsAction::SetSyncPref {
+                which: name.to_string(),
+                on,
+            },
+            "presence" => AccountsAction::SetPresence {
+                method: name.to_string(),
+                present: on,
+            },
+            "work_school_add" => AccountsAction::AddWorkSchool {
+                label: name.to_string(),
+                domain: value.to_string(),
+            },
+            "work_school_remove" => AccountsAction::RemoveWorkSchool {
+                label: name.to_string(),
+            },
+            // name = label, value = address|provider
+            "email_add" => {
+                let (address, provider) = value
+                    .split_once('|')
+                    .ok_or_else(|| "email_add value must be address|provider".to_string())?;
+                AccountsAction::AddEmail {
+                    label: name.to_string(),
+                    address: address.to_string(),
+                    provider: EmailProvider::from_name(provider).ok_or_else(|| {
+                        format!("provider must be imap, gmail, outlook or other, not {provider:?}")
+                    })?,
+                }
+            }
+            "email_remove" => AccountsAction::RemoveEmail {
+                address: value.to_string(),
+            },
+            "family_member" => AccountsAction::SetFamilyMember {
+                username: name.to_string(),
+                on,
+            },
+            other => {
+                return Err(format!(
+                    "unknown accounts action {other:?} (no credential or unlock action exists)"
+                ))
+            }
+        })
+    }
+
     /// Shared op parsing for GUI/CLI/agent (one grammar).
     pub fn parse_sound_action(
         op: &str,
@@ -4501,6 +5064,125 @@ mod tests {
                 || n.contains("credential")
                 || n.contains("pairing_secret")),
             "no credential/unlock/pairing-secret verb may exist"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn update_apps_display_accounts_verbs_gate_and_tighten() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-agent18-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let perms = AgentPermissions {
+            can_control: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = demo(perms);
+        let roots = crate::settings_applet_backends::BackendRoots {
+            state_dir: dir.join("applets"),
+            config_home: dir.join("config"),
+        };
+        api.update = UpdateSurface::with_roots(roots.clone());
+        api.apps_surface = AppsSurface::with_roots(roots.clone());
+        api.display = DisplaySurface::with_roots(roots.clone());
+        api.accounts = AccountsSurface::with_roots(roots);
+        assert!(api
+            .update_state(1000)
+            .unwrap()
+            .iter()
+            .any(|r| r.starts_with("channel:")));
+        assert!(api
+            .apps_state()
+            .unwrap()
+            .iter()
+            .any(|r| r.starts_with("installed_apps:")));
+        assert!(api
+            .display_state()
+            .unwrap()
+            .iter()
+            .any(|r| r.starts_with("arrangement:")));
+        assert!(api
+            .accounts_state()
+            .unwrap()
+            .iter()
+            .any(|r| r.starts_with("require_signin:")));
+        // Unconfirmed write refuses.
+        assert!(api
+            .update_apply(
+                AgentApi::parse_update_action("pause", "", "", 7, false, 1000).unwrap(),
+                false,
+                1000,
+            )
+            .is_err());
+        // Tightening applies; loosening refuses per surface.
+        let out = api
+            .update_apply(
+                AgentApi::parse_update_action("pause", "", "", 7, false, 1000).unwrap(),
+                true,
+                1001,
+            )
+            .unwrap();
+        assert!(out.is_applied(), "{}", out.message);
+        let out = api
+            .update_apply(
+                AgentApi::parse_update_action("resume", "", "", 0, false, 1002).unwrap(),
+                true,
+                1002,
+            )
+            .unwrap();
+        assert_eq!(out.status, crate::shell_surfaces::SurfaceStatus::Refused);
+        let out = api
+            .apps_apply(
+                AgentApi::parse_apps_action("set_slot", "browser", "org.example.browser", 0, false)
+                    .unwrap(),
+                true,
+                1003,
+            )
+            .unwrap();
+        assert_eq!(out.status, crate::shell_surfaces::SurfaceStatus::Refused);
+        let out = api
+            .display_apply(
+                AgentApi::parse_display_action("sleep", "", "", 0, false).unwrap(),
+                true,
+                1004,
+            )
+            .unwrap();
+        assert_eq!(out.status, crate::shell_surfaces::SurfaceStatus::Refused);
+        let out = api
+            .accounts_apply(
+                AgentApi::parse_accounts_action("require_signin", "", "never", 0, false).unwrap(),
+                true,
+                1005,
+            )
+            .unwrap();
+        assert_eq!(out.status, crate::shell_surfaces::SurfaceStatus::Refused);
+        // No credential grammar exists.
+        assert!(AgentApi::parse_accounts_action("set_password", "", "x", 0, false).is_err());
+        assert!(AgentApi::parse_update_action("reset_execute", "", "", 0, false, 1006).is_err());
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for verb in [
+            "update_state",
+            "update_apply",
+            "apps_state",
+            "apps_apply",
+            "display_state",
+            "display_apply",
+            "accounts_state",
+            "accounts_apply",
+        ] {
+            assert!(names.contains(&verb), "missing action {verb}");
+        }
+        assert!(
+            !names.iter().any(|n| n.contains("unlock")
+                || n.contains("credential")
+                || n.contains("reset_execute")),
+            "no credential/unlock/reset-execute verb may exist"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

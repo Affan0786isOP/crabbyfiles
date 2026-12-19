@@ -75,7 +75,18 @@ pub fn has_backend(module: &str) -> bool {
 /// agent verbs) writes this state. `has_backend` therefore stays
 /// applet-only so registry override sync never merges row keys
 /// into these models.
-pub const SURFACE_BACKEND_MODULES: &[&str] = &["sound", "power", "notifications", "devices"];
+pub const SURFACE_BACKEND_MODULES: &[&str] = &[
+    "sound",
+    "power",
+    "notifications",
+    "devices",
+    // Shell-next18: update/recovery, apps/defaults,
+    // display/graphics, accounts/sign-in.
+    "update",
+    "apps",
+    "display",
+    "accounts",
+];
 
 pub fn has_surface_backend(module: &str) -> bool {
     SURFACE_BACKEND_MODULES.contains(&module)
@@ -315,6 +326,10 @@ fn default_text(module: &str) -> Option<String> {
             settings_notifications::NotificationsSettings::default().to_config_text()
         }
         "devices" => settings_devices::DevicesConfig::default().to_text(),
+        "update" => crate::shell_surfaces::UpdateState::default().to_text(),
+        "apps" => crate::shell_surfaces::AppsState::default().to_text(),
+        "display" => crate::shell_surfaces::DisplayState::default().to_text(),
+        "accounts" => crate::shell_surfaces::AccountsState::default().to_text(),
         _ => return None,
     })
 }
@@ -422,6 +437,24 @@ fn canonical_text(module: &str, text: &str) -> Result<(String, usize), String> {
             }
             (s.to_text(), 0)
         }
+        // Shell-next18 surfaces: strict shared-state parsers;
+        // bounds and credential-shaped keys refuse.
+        "update" => (
+            crate::shell_surfaces::UpdateState::parse_checked(text)?.to_text(),
+            0,
+        ),
+        "apps" => (
+            crate::shell_surfaces::AppsState::parse_checked(text)?.to_text(),
+            0,
+        ),
+        "display" => (
+            crate::shell_surfaces::DisplayState::parse_checked(text)?.to_text(),
+            0,
+        ),
+        "accounts" => (
+            crate::shell_surfaces::AccountsState::parse_checked(text)?.to_text(),
+            0,
+        ),
         _ => return Err(format!("{module} has no applet backend")),
     })
 }
@@ -912,6 +945,10 @@ mod tests {
         assert!(canonical_text("power", "not a line\n").is_err());
         assert!(canonical_text("notifications", "global.enabled=maybe\n").is_err());
         assert!(canonical_text("devices", "devices.bluetooth_scan_timeout_secs=9999\n").is_err());
+        assert!(canonical_text("update", "update.check_interval_hours=999\n").is_err());
+        assert!(canonical_text("apps", "slot.browser=ghost.app\n").is_err());
+        assert!(canonical_text("display", "surface.text_size_pct=999\n").is_err());
+        assert!(canonical_text("accounts", "signin.password=hunter2\n").is_err());
     }
 
     #[test]
