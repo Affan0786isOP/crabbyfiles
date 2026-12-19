@@ -2522,6 +2522,85 @@ app, the testing still owed before the app can be called done.
       i18n, high-DPI; Windows/macOS/Linux real-host
       equivalents for every leg above. Previews and stored
       prefs here claim none of it.
+## Shell extension-host/host-leg-executor/state-repair/consistency-audit/perf-budget/guest-session (2026-12-19, chief/shell-next27)
+- [x] Offline scoped tests + CLI smoke + screenshots
+      (2026-12-19): shell lib filtered (shell_panels 35,
+      agent:: 16, core:: 36, settings_applet_backends 9)
+      96 passed (7 new panel tests: extension host-off/
+      signed-only enable, network/filesystem/credential
+      defaults and credential capability always refused,
+      cap bound, clear refused, and agent enable/grant/
+      trust/signature/auto-update/sandbox tighten-only
+      with redacted labels and no execute/grant op in the
+      grammar; host-leg registry/probe-plan data, core-leg
+      remove and clear refused, and agent fake-health/
+      probe/weaken-fallback/journal/confirm tighten-only;
+      state-repair corrupt/migration counts, add, clear
+      refused, and agent fake-status/quarantine/reset/
+      auto-repair/backup/confirm tighten-only; consistency
+      findings count, auto-fix always refused, seam bounds,
+      and agent fake-severity/seams/scope tighten-only;
+      perf-budget over-count, labelled estimates, estimate
+      bounds, and agent fake-status/estimate, budget-raise
+      and animation-raise tighten-only; guest off-by-
+      default, enable-guest flow, guest isolation and
+      primary-remove/clear refused, and agent guest-enable/
+      isolation/wipe/network/shared tighten-only; 0600
+      persistence and corrupt refusal for all six state
+      files plus hand-edited sandbox-loosening, unsigned-
+      enabled and auto-fix refusals); shell bin 36 passed;
+      crabby-agent shell_apps 11 and catalog_pin 1 passed
+      (catalog pin measured 845 = 833 + 12 from the pin
+      test's own left/right output, then updated). CLI
+      smoke in an isolated HOME for all six panels incl.
+      state, six preview plans (probe plan shows exact
+      command/D-Bus data), sandbox/auto-fix/out-of-bounds/
+      guest-off refusals, unconfirmed refusal (exit 1),
+      execute/probe/delete op refusals (exit 2), adds,
+      move, remove, core-leg remove refusal; state files
+      0600. 18 screenshots (extension-host-depth/
+      host-leg-executor-depth/state-repair-depth/
+      consistency-audit-depth/perf-budget-depth/
+      guest-session-depth x Light/Dark/Glass, seeded
+      state) read visually (opaque Glass, no overlap/
+      truncation/tofu, seeded state and host-leg notes
+      visible; long extension/sandbox/privacy rows were
+      shortened and the perf trio re-rendered after first
+      read); gallery header == refs == disk == 2379 (2364
+      headings, 15 pre-existing grouped entries untouched,
+      refs/disk sets verified identical, no duplicate
+      refs; settings TOC count incremented 321 to 339,
+      pre-existing TOC/section count drift untouched).
+      Pre-existing warnings/failures documented, not
+      chased: dead-code warnings in settings.rs/
+      settings_control_applets.rs, crabby-calendar and
+      crabby-browser warnings, the shell-next23
+      unreachable-pattern warning for virtual desktops in
+      main.rs, and one pre-existing crabby-agent
+      calculator test failure
+      (programmer_64bit_value_is_exact_decimal_string,
+      expected-value typo in base, untouched by this
+      bundle; apps:: filter 18 passed, 1 failed).
+- [ ] Real-host proof: extension runtime with sandbox
+      enforcement, signature verification, capability
+      grants and install/enable/remove against real
+      third-party packages; executor legs probing and
+      applying against a real compositor, logind/session
+      and power, CUPS, indexer, IME, kiosk enforcement,
+      accessibility bus and layout state, with journal
+      outcomes; state repair quarantining/migrating/
+      resetting real corrupt state files with backups;
+      consistency audit run against the real surface/
+      verb/i18n/gallery inventory; measured performance
+      (memory/CPU/startup/frame) on real hardware against
+      the budgets; guest sessions in a real display
+      manager with isolation, wipe-on-sign-out,
+      shared-device rules and account switching; GUI
+      pointer/keyboard interaction with the six cards;
+      screen-reader pass; native-speaker i18n review
+      (en/es/fr/de/ar chrome); high-DPI rendering;
+      Windows/macOS/Linux real-host runs. No live
+      enforcement is claimed until then.
 ## Shell session-power/window-rules/input-method/layout-backup/kiosk/diagnostics/accessibility-shortcuts (2026-12-19, chief/shell-next26)
 - [x] Offline scoped tests + CLI smoke + screenshots
       (2026-12-19): shell lib filtered (shell_panels,

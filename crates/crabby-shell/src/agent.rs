@@ -403,6 +403,16 @@ pub struct AgentApi {
     pub kiosk_assigned_access: PanelSurface,
     pub shell_diagnostics_depth: PanelSurface,
     pub accessibility_shortcuts_depth: PanelSurface,
+    /// Shell-next27 panels: extension host, host-leg executor,
+    /// state repair, consistency audit, perf budgets, guest
+    /// sessions. Tighten-only; no extension/probe/repair/
+    /// reset/delete/credential/unlock verb.
+    pub shell_extension_host: PanelSurface,
+    pub host_leg_executor: PanelSurface,
+    pub shell_state_repair: PanelSurface,
+    pub shell_consistency_audit: PanelSurface,
+    pub shell_perf_budget: PanelSurface,
+    pub guest_session_depth: PanelSurface,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
     audit_dropped: usize,
@@ -496,6 +506,12 @@ impl AgentApi {
             kiosk_assigned_access: PanelSurface::in_memory(PanelKind::Kiosk),
             shell_diagnostics_depth: PanelSurface::in_memory(PanelKind::Diagnostics),
             accessibility_shortcuts_depth: PanelSurface::in_memory(PanelKind::A11yShortcuts),
+            shell_extension_host: PanelSurface::in_memory(PanelKind::Extensions),
+            host_leg_executor: PanelSurface::in_memory(PanelKind::HostLegs),
+            shell_state_repair: PanelSurface::in_memory(PanelKind::StateRepair),
+            shell_consistency_audit: PanelSurface::in_memory(PanelKind::Consistency),
+            shell_perf_budget: PanelSurface::in_memory(PanelKind::PerfBudget),
+            guest_session_depth: PanelSurface::in_memory(PanelKind::GuestSession),
             permissions,
             audit: Vec::new(),
             audit_dropped: 0,
@@ -570,6 +586,12 @@ impl AgentApi {
         self.kiosk_assigned_access = PanelSurface::load(PanelKind::Kiosk);
         self.shell_diagnostics_depth = PanelSurface::load(PanelKind::Diagnostics);
         self.accessibility_shortcuts_depth = PanelSurface::load(PanelKind::A11yShortcuts);
+        self.shell_extension_host = PanelSurface::load(PanelKind::Extensions);
+        self.host_leg_executor = PanelSurface::load(PanelKind::HostLegs);
+        self.shell_state_repair = PanelSurface::load(PanelKind::StateRepair);
+        self.shell_consistency_audit = PanelSurface::load(PanelKind::Consistency);
+        self.shell_perf_budget = PanelSurface::load(PanelKind::PerfBudget);
+        self.guest_session_depth = PanelSurface::load(PanelKind::GuestSession);
     }
 
     /// True when surfaces are attached to persisted stores
@@ -1151,6 +1173,12 @@ impl AgentApi {
             ("kiosk", "Kiosk/assigned-access state: enabled/mode, allowed-app counts, lockdown toggles and exit plan (sensitive read; app labels redacted, enforcement modelled only)", "Apply a kiosk action: tighten lockdown or deny an app (tighten-only for agents; confirmation-gated; cannot enable/disable kiosk, weaken lockdown, allow apps or enable kiosk exit)"),
             ("shelldiag", "Shell diagnostics state: component health estimates, state-file findings counts, counter and redacted-export prefs (sensitive read; paths/contents never returned)", "Apply a diagnostics action: set a tightening preference (tighten-only for agents; confirmation-gated; cannot enable counters, unredact exports or fake component health)"),
             ("a11yshortcuts", "Accessibility shortcuts state: magnifier/narrator/contrast/sticky bindings, conflict counts and contrast prefs (sensitive read)", "Apply an accessibility-shortcut action: disable a shortcut or set a tightening preference (tighten-only for agents; confirmation-gated; cannot enable/rebind shortcuts, enable high contrast or disable conflict checks)"),
+            ("extensions", "Extension host state: manifest inventory, trust states, declared vs granted capabilities, sandbox defaults (sensitive read; labels redacted, third-party code never executed)", "Apply an extension-host action: disable an extension, clear declared capabilities or remove an extension (tighten-only for agents; confirmation-gated; cannot enable the host or extensions, grant capabilities or change trust; no extension-execute op exists)"),
+            ("hostlegs", "Host-leg executor state: leg registry health/fallback/probe kinds and journal prefs (sensitive read; labels redacted, probes are plan data)", "Apply a host-leg action: strengthen a leg fallback or tighten journal/timeout prefs (tighten-only for agents; confirmation-gated; cannot fake leg health, weaken fallbacks or execute probes)"),
+            ("staterepair", "Shell state repair state: state-file schema/status/planned-action counts and quarantine/backup prefs (sensitive read; labels redacted, paths/contents never returned)", "Apply a state-repair action: plan a scan or tighten backup/confirm prefs (tighten-only for agents; confirmation-gated; cannot fake integrity, choose quarantine/migrate/reset or execute repairs)"),
+            ("consistency", "Cross-surface consistency audit state: seam completeness and finding severity counts (sensitive read; labels redacted, report-only)", "Apply a consistency-audit action: tighten audit scope prefs (tighten-only for agents; confirmation-gated; cannot fake severity/seams or auto-fix findings)"),
+            ("perfbudget", "Shell performance budget state: per-surface memory/CPU/startup estimates and budget thresholds (sensitive read; labels redacted, estimates labelled, no telemetry)", "Apply a performance-budget action: lower budgets/thresholds or reduce animation (tighten-only for agents; confirmation-gated; cannot fake estimates or status)"),
+            ("guestsession", "Guest/multi-user session state: account kinds, isolation and guest prefs (sensitive read; labels redacted, no credential handled)", "Apply a guest-session action: disable a guest account or tighten isolation/wipe prefs (tighten-only for agents; confirmation-gated; cannot enable guest sessions, weaken isolation or switch users)"),
             ("greeter", "Lock greeter state: user counts/roles, sign-in option presence flags, lock notification/media/widget exposure prefs (sensitive read; user labels redacted, no credential handled)", "Apply a lock greeter action: set a preference (tighten-only for agents; confirmation-gated; cannot expose lock content or enable sign-in options/power menu; no unlock/credential/power op exists)"),
         ] {
             v.push(read(desc));
@@ -1177,7 +1205,13 @@ impl AgentApi {
                 "layoutbackup" => "layoutbackup_state",
                 "kiosk" => "kiosk_state",
                 "shelldiag" => "shelldiag_state",
-                _ => "a11yshortcuts_state",
+                "a11yshortcuts" => "a11yshortcuts_state",
+                "extensions" => "extensions_state",
+                "hostlegs" => "hostlegs_state",
+                "staterepair" => "staterepair_state",
+                "consistency" => "consistency_state",
+                "perfbudget" => "perfbudget_state",
+                _ => "guestsession_state",
             };
             v.push(control(apply_desc));
             v.last_mut().unwrap().name = match name {
@@ -1203,7 +1237,13 @@ impl AgentApi {
                 "layoutbackup" => "layoutbackup_apply",
                 "kiosk" => "kiosk_apply",
                 "shelldiag" => "shelldiag_apply",
-                _ => "a11yshortcuts_apply",
+                "a11yshortcuts" => "a11yshortcuts_apply",
+                "extensions" => "extensions_apply",
+                "hostlegs" => "hostlegs_apply",
+                "staterepair" => "staterepair_apply",
+                "consistency" => "consistency_apply",
+                "perfbudget" => "perfbudget_apply",
+                _ => "guestsession_apply",
             };
         }
         v
@@ -4581,6 +4621,114 @@ impl AgentApi {
         Ok(out)
     }
 
+    pub fn extensions_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("Extension host depth state")?;
+        self.shell_extension_host.reload();
+        Ok(self.shell_extension_host.agent_rows())
+    }
+    pub fn extensions_apply(
+        &mut self,
+        action: PanelAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("extensions_apply", confirmed, now)?;
+        self.shell_extension_host.reload();
+        let out = self.shell_extension_host.apply(action, false);
+        self.log(now, "extensions_apply", out.message.clone(), out.is_applied(), "prefs can be tightened again from the shell panel or this verb (loosening is user-only; execution is a host-leg plan)");
+        Ok(out)
+    }
+
+    pub fn hostlegs_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("Host-leg executor depth state")?;
+        self.host_leg_executor.reload();
+        Ok(self.host_leg_executor.agent_rows())
+    }
+    pub fn hostlegs_apply(
+        &mut self,
+        action: PanelAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("hostlegs_apply", confirmed, now)?;
+        self.host_leg_executor.reload();
+        let out = self.host_leg_executor.apply(action, false);
+        self.log(now, "hostlegs_apply", out.message.clone(), out.is_applied(), "prefs can be tightened again from the shell panel or this verb (loosening is user-only; execution is a host-leg plan)");
+        Ok(out)
+    }
+
+    pub fn staterepair_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("State repair depth state")?;
+        self.shell_state_repair.reload();
+        Ok(self.shell_state_repair.agent_rows())
+    }
+    pub fn staterepair_apply(
+        &mut self,
+        action: PanelAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("staterepair_apply", confirmed, now)?;
+        self.shell_state_repair.reload();
+        let out = self.shell_state_repair.apply(action, false);
+        self.log(now, "staterepair_apply", out.message.clone(), out.is_applied(), "prefs can be tightened again from the shell panel or this verb (loosening is user-only; execution is a host-leg plan)");
+        Ok(out)
+    }
+
+    pub fn consistency_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("Consistency audit depth state")?;
+        self.shell_consistency_audit.reload();
+        Ok(self.shell_consistency_audit.agent_rows())
+    }
+    pub fn consistency_apply(
+        &mut self,
+        action: PanelAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("consistency_apply", confirmed, now)?;
+        self.shell_consistency_audit.reload();
+        let out = self.shell_consistency_audit.apply(action, false);
+        self.log(now, "consistency_apply", out.message.clone(), out.is_applied(), "prefs can be tightened again from the shell panel or this verb (loosening is user-only; execution is a host-leg plan)");
+        Ok(out)
+    }
+
+    pub fn perfbudget_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("Performance budgets depth state")?;
+        self.shell_perf_budget.reload();
+        Ok(self.shell_perf_budget.agent_rows())
+    }
+    pub fn perfbudget_apply(
+        &mut self,
+        action: PanelAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("perfbudget_apply", confirmed, now)?;
+        self.shell_perf_budget.reload();
+        let out = self.shell_perf_budget.apply(action, false);
+        self.log(now, "perfbudget_apply", out.message.clone(), out.is_applied(), "prefs can be tightened again from the shell panel or this verb (loosening is user-only; execution is a host-leg plan)");
+        Ok(out)
+    }
+
+    pub fn guestsession_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("Guest and multi-user depth state")?;
+        self.guest_session_depth.reload();
+        Ok(self.guest_session_depth.agent_rows())
+    }
+    pub fn guestsession_apply(
+        &mut self,
+        action: PanelAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("guestsession_apply", confirmed, now)?;
+        self.guest_session_depth.reload();
+        let out = self.guest_session_depth.apply(action, false);
+        self.log(now, "guestsession_apply", out.message.clone(), out.is_applied(), "prefs can be tightened again from the shell panel or this verb (loosening is user-only; execution is a host-leg plan)");
+        Ok(out)
+    }
+
     /// Shared panel op parsing for GUI/CLI/agent (one
     /// grammar). No capture, paste, insert, share-send,
     /// credential, PIN or unlock op exists.
@@ -7227,6 +7375,18 @@ mod tests {
             "shelldiag_apply",
             "a11yshortcuts_state",
             "a11yshortcuts_apply",
+            "extensions_state",
+            "extensions_apply",
+            "hostlegs_state",
+            "hostlegs_apply",
+            "staterepair_state",
+            "staterepair_apply",
+            "consistency_state",
+            "consistency_apply",
+            "perfbudget_state",
+            "perfbudget_apply",
+            "guestsession_state",
+            "guestsession_apply",
         ] {
             assert!(names.contains(&verb), "missing action {verb}");
         }

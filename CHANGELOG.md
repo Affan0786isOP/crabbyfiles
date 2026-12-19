@@ -7,6 +7,66 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Shell extension-host/host-leg-executor/state-repair/consistency-audit/perf-budget/guest-session panels (2026-12-19)
+- **Six whole shell panels end-to-end**, the layer below
+  the panels, from an audit of base a4c8436b: no extension/
+  plugin host existed (first-party applet backends only),
+  host-leg execution was scattered per-surface plans with
+  no leg registry, state repair was a diagnostics report
+  row, and there was no consistency audit, resource-budget
+  or guest/multi-user model; all six candidates built, no
+  substitution. One shared model each (`shell_panels`)
+  across the shell cards "extension-host-depth" /
+  "host-leg-executor-depth" / "state-repair-depth" /
+  "consistency-audit-depth" / "perf-budget-depth" /
+  "guest-session-depth" (search deep links, chrome i18n
+  en/es/fr/de/ar), CLI `surfaces
+  extensions|hostlegs|staterepair|consistency|perfbudget|
+  guestsession state|plan|set|add|remove|move|reset`, and
+  twelve agent verbs (catalog 833 to 845, measured from
+  the pin test; state sensitive, host-confirmation-only,
+  tighten-only). Extension host: manifest model
+  (id/version/declared capabilities), deny-by-default
+  sandbox (no network/filesystem/credential access by
+  default, credentials never declarable), install/enable/
+  disable/remove plans, signed/unsigned/revoked/unknown
+  trust states, inventory; nothing executes third-party
+  code and agents cannot grant capabilities or enable
+  extensions. Host-leg executor: per-leg registry
+  (compositor, session/power, CUPS, indexer, IME, kiosk,
+  accessibility, layout, diagnostics) with health states,
+  exact probe commands/D-Bus names as plan data (never
+  executed from the panel), per-leg fallback and an
+  append-only redacted journal model. State repair:
+  integrity scan model across panel state files,
+  rename-aside quarantine plan (never deletes), schema
+  migration registry, per-surface reset-to-default with
+  confirm, backup-before-repair. Consistency audit:
+  card/CLI/agent/i18n/screenshot seam completeness,
+  orphan state files, duplicate-verb detection, i18n key
+  parity and gallery coverage findings with severity,
+  report-only, auto-fix always refused. Performance
+  budgets: per-surface memory/CPU/startup estimates,
+  startup and frame budgets, warning thresholds, all
+  labelled estimates with no fake measurements. Guest/
+  multi-user: guest session model (off by default),
+  per-user state isolation, shared-device rules, account
+  switching linked to session/power, no credential
+  handling. Guarded applet-backend state files
+  (canonicalized, atomic 0600, symlink/corrupt refused,
+  strict parsers, bounds refuse, never clamp). No
+  credential, unlock, power-execute, extension-execute,
+  probe-execute, repair-execute, reset-execute or delete
+  verb or CLI op exists (asserted in tests); agents
+  cannot fake leg health, state integrity, audit
+  findings or budget status, and labels are redacted in
+  agent rows. Remaining shell backlog: panel and
+  design-surface backlog empty; only the real host legs
+  themselves (extension runtime/sandbox enforcement,
+  executor probes, repair/migration execution, measured
+  performance, guest session enforcement) and real-host
+  proof remain. No live enforcement is claimed.
+
 ### Shell session-power/window-rules/input-method/layout-backup/kiosk/diagnostics/accessibility-shortcuts panels (2026-12-19)
 - **Seven whole shell panels end-to-end** from a full shell
   audit of base 5a4781dc: session/power existed only as the

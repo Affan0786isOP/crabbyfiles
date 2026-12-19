@@ -679,6 +679,16 @@ struct Shell {
     kiosk_assigned_access: PanelSurface,
     shell_diagnostics_depth: PanelSurface,
     accessibility_shortcuts_depth: PanelSurface,
+    /// Shell-next27 panels (Settings search extension-host-depth /
+    /// host-leg-executor-depth / state-repair-depth /
+    /// consistency-audit-depth / perf-budget-depth /
+    /// guest-session-depth).
+    shell_extension_host: PanelSurface,
+    host_leg_executor: PanelSurface,
+    shell_state_repair: PanelSurface,
+    shell_consistency_audit: PanelSurface,
+    shell_perf_budget: PanelSurface,
+    guest_session_depth: PanelSurface,
     widgets_lines: Vec<String>,
     clipboard_lines: Vec<String>,
     emoji_lines: Vec<String>,
@@ -702,6 +712,12 @@ struct Shell {
     kiosk_lines: Vec<String>,
     shelldiag_lines: Vec<String>,
     a11yshortcuts_lines: Vec<String>,
+    extensions_lines: Vec<String>,
+    hostlegs_lines: Vec<String>,
+    staterepair_lines: Vec<String>,
+    consistency_lines: Vec<String>,
+    perfbudget_lines: Vec<String>,
+    guestsession_lines: Vec<String>,
     /// Selected layout row in the Settings layouts card.
     layout_sel: usize,
     /// Layout rename text entry: (old name, draft).
@@ -1012,6 +1028,12 @@ impl Shell {
             kiosk_assigned_access: PanelSurface::load(PanelKind::Kiosk),
             shell_diagnostics_depth: PanelSurface::load(PanelKind::Diagnostics),
             accessibility_shortcuts_depth: PanelSurface::load(PanelKind::A11yShortcuts),
+            shell_extension_host: PanelSurface::load(PanelKind::Extensions),
+            host_leg_executor: PanelSurface::load(PanelKind::HostLegs),
+            shell_state_repair: PanelSurface::load(PanelKind::StateRepair),
+            shell_consistency_audit: PanelSurface::load(PanelKind::Consistency),
+            shell_perf_budget: PanelSurface::load(PanelKind::PerfBudget),
+            guest_session_depth: PanelSurface::load(PanelKind::GuestSession),
             widgets_lines: Vec::new(),
             clipboard_lines: Vec::new(),
             emoji_lines: Vec::new(),
@@ -1035,6 +1057,12 @@ impl Shell {
             kiosk_lines: Vec::new(),
             shelldiag_lines: Vec::new(),
             a11yshortcuts_lines: Vec::new(),
+            extensions_lines: Vec::new(),
+            hostlegs_lines: Vec::new(),
+            staterepair_lines: Vec::new(),
+            consistency_lines: Vec::new(),
+            perfbudget_lines: Vec::new(),
+            guestsession_lines: Vec::new(),
             layout_sel: 0,
             layout_rename: None,
             last_surface_poll: Instant::now(),
@@ -2820,6 +2848,18 @@ impl Shell {
         self.shelldiag_lines = self.shell_diagnostics_depth.state_rows();
         self.accessibility_shortcuts_depth.reload();
         self.a11yshortcuts_lines = self.accessibility_shortcuts_depth.state_rows();
+        self.shell_extension_host.reload();
+        self.extensions_lines = self.shell_extension_host.state_rows();
+        self.host_leg_executor.reload();
+        self.hostlegs_lines = self.host_leg_executor.state_rows();
+        self.shell_state_repair.reload();
+        self.staterepair_lines = self.shell_state_repair.state_rows();
+        self.shell_consistency_audit.reload();
+        self.consistency_lines = self.shell_consistency_audit.state_rows();
+        self.shell_perf_budget.reload();
+        self.perfbudget_lines = self.shell_perf_budget.state_rows();
+        self.guest_session_depth.reload();
+        self.guestsession_lines = self.guest_session_depth.state_rows();
     }
     /// Poll the cross-process seams on the existing tick:
     /// progress reports, snooze wake-ups, tray attention badge.
@@ -10786,6 +10826,36 @@ fn shell_settings_rows(shell: &Shell) -> Vec<settings::Row> {
             format!("Accessibility shortcuts: {} shortcut(s), contrast {}, conflict check {}; search accessibility-shortcuts-depth for magnifier and narrator bindings", shell.accessibility_shortcuts_depth.state.items.len(), shell.accessibility_shortcuts_depth.state.pref("high_contrast"), shell.accessibility_shortcuts_depth.state.pref("conflict_check")),
         ),
         (
+            "shell.extension-host-depth.open",
+            shell.locale.t("shell_extension_host").to_string(),
+            format!("Extension host: {} manifest(s), host {}, signature {}; search extension-host-depth for sandbox and trust", shell.shell_extension_host.state.items.len(), shell.shell_extension_host.state.pref("enabled"), shell.shell_extension_host.state.pref("require_signature")),
+        ),
+        (
+            "shell.host-leg-executor-depth.open",
+            shell.locale.t("host_leg_executor").to_string(),
+            format!("Host-leg executor: {} leg(s), probes {}, journal {}; search host-leg-executor-depth for probe plans and fallbacks", shell.host_leg_executor.state.items.len(), shell.host_leg_executor.state.pref("probe_mode"), shell.host_leg_executor.state.pref("journal_enabled")),
+        ),
+        (
+            "shell.state-repair-depth.open",
+            shell.locale.t("shell_state_repair").to_string(),
+            format!("State repair: {} state file(s), quarantine {}, backup {}; search state-repair-depth for integrity, migration and reset plans", shell.shell_state_repair.state.items.len(), shell.shell_state_repair.state.pref("quarantine_mode"), shell.shell_state_repair.state.pref("backup_before_repair")),
+        ),
+        (
+            "shell.consistency-audit-depth.open",
+            shell.locale.t("shell_consistency_audit").to_string(),
+            format!("Consistency audit: {} surface(s), severity floor {}, auto-fix {}; search consistency-audit-depth for seams, orphans and parity", shell.shell_consistency_audit.state.items.len(), shell.shell_consistency_audit.state.pref("severity_floor"), shell.shell_consistency_audit.state.pref("auto_fix")),
+        ),
+        (
+            "shell.perf-budget-depth.open",
+            shell.locale.t("shell_perf_budget").to_string(),
+            format!("Performance budgets: {} surface(s), memory {}MB, startup {}ms; search perf-budget-depth for estimates and warnings", shell.shell_perf_budget.state.items.len(), shell.shell_perf_budget.state.pref("memory_budget_mb"), shell.shell_perf_budget.state.pref("startup_budget_ms")),
+        ),
+        (
+            "shell.guest-session-depth.open",
+            shell.locale.t("guest_session_depth").to_string(),
+            format!("Guest and multi-user: guest sessions {}, isolation {}, wipe {}; search guest-session-depth for shared-device and switching plans", shell.guest_session_depth.state.pref("guest_sessions"), shell.guest_session_depth.state.pref("isolate_state"), shell.guest_session_depth.state.pref("wipe_on_signout")),
+        ),
+        (
             "shell.privacy-security.open",
             shell.locale.t("privacy_security").to_string(),
             format!(
@@ -11533,6 +11603,24 @@ fn surface_card_term(shell: &Shell) -> Option<&'static str> {
         | "accessibility shortcuts"
         | "magnifier shortcut"
         | "narrator shortcut" => Some("accessibility-shortcuts-depth"),
+        "extension-host-depth" | "extension host" | "shell extensions" | "plugin host" => {
+            Some("extension-host-depth")
+        }
+        "host-leg-executor-depth" | "host legs" | "executor legs" | "probe plans" => {
+            Some("host-leg-executor-depth")
+        }
+        "state-repair-depth" | "state repair" | "quarantine state" | "schema migration" => {
+            Some("state-repair-depth")
+        }
+        "consistency-audit-depth" | "consistency audit" | "orphan state" | "i18n parity" => {
+            Some("consistency-audit-depth")
+        }
+        "perf-budget-depth" | "performance budgets" | "resource budget" | "frame budget" => {
+            Some("perf-budget-depth")
+        }
+        "guest-session-depth" | "guest session" | "multi-user" | "shared device" => {
+            Some("guest-session-depth")
+        }
 
         _ => None,
     }
@@ -13616,6 +13704,84 @@ fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<
             ],
             "Bindings checked against Input; input leg binds live.",
             "Accessibility shortcuts state loads on the next surface poll.",
+        ),
+        "extension-host-depth" => group_card21(
+            &shell.extensions_lines,
+            &["extensions:", "extension:", "sandbox:", "privacy:"],
+            shell.locale.t("shell_extension_host").into(),
+            vec![
+                "Inventory plan".into(),
+                "Sandbox plan".into(),
+                "Trust plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Manifests only; no third-party code runs or is granted access.",
+            "Extension host state loads on the next surface poll.",
+        ),
+        "host-leg-executor-depth" => group_card21(
+            &shell.hostlegs_lines,
+            &["legs:", "leg:", "journal:", "privacy:"],
+            shell.locale.t("host_leg_executor").into(),
+            vec![
+                "Registry plan".into(),
+                "Probe plan".into(),
+                "Journal plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Probe plans are data; executor legs run them with confirmation.",
+            "Host-leg executor state loads on the next surface poll.",
+        ),
+        "state-repair-depth" => group_card21(
+            &shell.staterepair_lines,
+            &["state_files:", "statefile:", "repair:", "privacy:"],
+            shell.locale.t("shell_state_repair").into(),
+            vec![
+                "Scan plan".into(),
+                "Quarantine plan".into(),
+                "Migration plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Rename-aside quarantine, never deletes; backup before repair.",
+            "State repair state loads on the next surface poll.",
+        ),
+        "consistency-audit-depth" => group_card21(
+            &shell.consistency_lines,
+            &["surfaces:", "surface:", "findings:", "privacy:"],
+            shell.locale.t("shell_consistency_audit").into(),
+            vec![
+                "Inventory plan".into(),
+                "Seams plan".into(),
+                "Gallery plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Report-only findings with severity; nothing is auto-fixed.",
+            "Consistency audit state loads on the next surface poll.",
+        ),
+        "perf-budget-depth" => group_card21(
+            &shell.perfbudget_lines,
+            &["budgets:", "budget:", "warnings:", "privacy:"],
+            shell.locale.t("shell_perf_budget").into(),
+            vec![
+                "Budget plan".into(),
+                "Startup plan".into(),
+                "Warnings plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Labelled estimates only; no telemetry or live measurement.",
+            "Performance budget state loads on the next surface poll.",
+        ),
+        "guest-session-depth" => group_card21(
+            &shell.guestsession_lines,
+            &["accounts:", "account:", "isolation:", "privacy:"],
+            shell.locale.t("guest_session_depth").into(),
+            vec![
+                "Guest plan".into(),
+                "Isolation plan".into(),
+                "Switching plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Guest state isolated and wiped on sign-out; plans only.",
+            "Guest session state loads on the next surface poll.",
         ),
         _ => {
             let lines: Vec<String> = if shell.audit_lines.is_empty() {
@@ -17079,6 +17245,99 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                         .plan_rows("contrast-plan", "");
                                     shell.status = "High contrast: preview only".into();
                                 }
+                                ("extension-host-depth", 0) => {
+                                    shell.extensions_lines =
+                                        shell.shell_extension_host.plan_rows("inventory-plan", "");
+                                    shell.status = "Extension inventory: manifest only".into();
+                                }
+                                ("extension-host-depth", 1) => {
+                                    shell.extensions_lines =
+                                        shell.shell_extension_host.plan_rows("sandbox-plan", "");
+                                    shell.status = "Extension sandbox: deny by default".into();
+                                }
+                                ("extension-host-depth", 2) => {
+                                    shell.extensions_lines =
+                                        shell.shell_extension_host.plan_rows("trust-plan", "");
+                                    shell.status = "Extension trust: preview only".into();
+                                }
+                                ("host-leg-executor-depth", 0) => {
+                                    shell.hostlegs_lines =
+                                        shell.host_leg_executor.plan_rows("registry-plan", "");
+                                    shell.status = "Host legs: registry preview".into();
+                                }
+                                ("host-leg-executor-depth", 1) => {
+                                    shell.hostlegs_lines =
+                                        shell.host_leg_executor.plan_rows("probe-plan", "");
+                                    shell.status =
+                                        "Probe plans: data only, nothing executed".into();
+                                }
+                                ("host-leg-executor-depth", 2) => {
+                                    shell.hostlegs_lines =
+                                        shell.host_leg_executor.plan_rows("journal-plan", "");
+                                    shell.status = "Executor journal: preview only".into();
+                                }
+                                ("state-repair-depth", 0) => {
+                                    shell.staterepair_lines =
+                                        shell.shell_state_repair.plan_rows("scan-plan", "");
+                                    shell.status = "State scan: report only".into();
+                                }
+                                ("state-repair-depth", 1) => {
+                                    shell.staterepair_lines =
+                                        shell.shell_state_repair.plan_rows("quarantine-plan", "");
+                                    shell.status =
+                                        "Quarantine: rename-aside plan, never deletes".into();
+                                }
+                                ("state-repair-depth", 2) => {
+                                    shell.staterepair_lines =
+                                        shell.shell_state_repair.plan_rows("migration-plan", "");
+                                    shell.status = "Schema migration: preview only".into();
+                                }
+                                ("consistency-audit-depth", 0) => {
+                                    shell.consistency_lines = shell
+                                        .shell_consistency_audit
+                                        .plan_rows("inventory-plan", "");
+                                    shell.status = "Consistency inventory: report only".into();
+                                }
+                                ("consistency-audit-depth", 1) => {
+                                    shell.consistency_lines =
+                                        shell.shell_consistency_audit.plan_rows("seams-plan", "");
+                                    shell.status = "Seam completeness: report only".into();
+                                }
+                                ("consistency-audit-depth", 2) => {
+                                    shell.consistency_lines =
+                                        shell.shell_consistency_audit.plan_rows("gallery-plan", "");
+                                    shell.status = "Gallery coverage: report only".into();
+                                }
+                                ("perf-budget-depth", 0) => {
+                                    shell.perfbudget_lines =
+                                        shell.shell_perf_budget.plan_rows("budget-plan", "");
+                                    shell.status = "Performance budgets: estimates only".into();
+                                }
+                                ("perf-budget-depth", 1) => {
+                                    shell.perfbudget_lines =
+                                        shell.shell_perf_budget.plan_rows("startup-plan", "");
+                                    shell.status = "Startup budget: estimate only".into();
+                                }
+                                ("perf-budget-depth", 2) => {
+                                    shell.perfbudget_lines =
+                                        shell.shell_perf_budget.plan_rows("warnings-plan", "");
+                                    shell.status = "Budget warnings: preview only".into();
+                                }
+                                ("guest-session-depth", 0) => {
+                                    shell.guestsession_lines =
+                                        shell.guest_session_depth.plan_rows("guest-plan", "");
+                                    shell.status = "Guest session: preview only".into();
+                                }
+                                ("guest-session-depth", 1) => {
+                                    shell.guestsession_lines =
+                                        shell.guest_session_depth.plan_rows("isolation-plan", "");
+                                    shell.status = "Guest isolation: preview only".into();
+                                }
+                                ("guest-session-depth", 2) => {
+                                    shell.guestsession_lines =
+                                        shell.guest_session_depth.plan_rows("switching-plan", "");
+                                    shell.status = "Account switching: preview only".into();
+                                }
                                 ("widgets-board", _)
                                 | ("clipboard-history", _)
                                 | ("emoji-picker", _)
@@ -17101,7 +17360,13 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                 | ("layout-backup-depth", _)
                                 | ("kiosk-depth", _)
                                 | ("shell-diagnostics-depth", _)
-                                | ("accessibility-shortcuts-depth", _) => {
+                                | ("accessibility-shortcuts-depth", _)
+                                | ("extension-host-depth", _)
+                                | ("host-leg-executor-depth", _)
+                                | ("state-repair-depth", _)
+                                | ("consistency-audit-depth", _)
+                                | ("perf-budget-depth", _)
+                                | ("guest-session-depth", _) => {
                                     shell.refresh_surface_caches();
                                     shell.status = "Panel refreshed".into();
                                 }
@@ -17202,6 +17467,12 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                             "kiosk-depth",
                             "shell-diagnostics-depth",
                             "accessibility-shortcuts-depth",
+                            "extension-host-depth",
+                            "host-leg-executor-depth",
+                            "state-repair-depth",
+                            "consistency-audit-depth",
+                            "perf-budget-depth",
+                            "guest-session-depth",
                         ]
                         .iter()
                         .find(|term| row.id == format!("shell.{term}.open"))
@@ -20043,7 +20314,21 @@ fn surfaces_cli(args: &[String]) -> i32 {
         sessionpower|windowrules|inputmethod|layoutbackup|kiosk|shelldiag|a11yshortcuts remove <id> --confirm | \
         sessionpower|windowrules|inputmethod|layoutbackup|kiosk|shelldiag|a11yshortcuts move <id> <delta> --confirm | \
         sessionpower|windowrules clear --confirm | layoutbackup clear confirm-clear --confirm | \
-        sessionpower|windowrules|inputmethod|layoutbackup|kiosk|shelldiag|a11yshortcuts reset --confirm";
+        sessionpower|windowrules|inputmethod|layoutbackup|kiosk|shelldiag|a11yshortcuts reset --confirm | \
+        extensions plan <inventory-plan|manifest-plan|sandbox-plan|install-plan|enable-plan|trust-plan> | \
+        hostlegs plan <registry-plan|probe-plan|health-plan|fallback-plan|journal-plan|executor-plan> | \
+        staterepair plan <scan-plan|quarantine-plan|migration-plan|reset-plan|backup-plan|integrity-plan> | \
+        consistency plan <inventory-plan|seams-plan|orphans-plan|verbs-plan|i18n-plan|gallery-plan> | \
+        perfbudget plan <budget-plan|startup-plan|frame-plan|warnings-plan|surfaces-plan|honesty-plan> | \
+        guestsession plan <guest-plan|isolation-plan|shared-plan|switching-plan|wipe-plan|privacy-plan> | \
+        extensions|hostlegs|staterepair|consistency|perfbudget|guestsession state | \
+        extensions|hostlegs|staterepair|consistency|perfbudget|guestsession set <key> <value> --confirm | \
+        extensions add <label>:<x.y.z> --confirm | hostlegs add <label>:<probe-kind> --confirm | \
+        staterepair add <label>:<schema> --confirm | consistency add <label>:<finding-kind> --confirm | \
+        perfbudget add <label> --confirm | guestsession add <label>:<kind> --confirm | \
+        extensions|hostlegs|staterepair|consistency|perfbudget|guestsession remove <id> --confirm | \
+        extensions|hostlegs|staterepair|consistency|perfbudget|guestsession move <id> <delta> --confirm | \
+        extensions|hostlegs|staterepair|consistency|perfbudget|guestsession reset --confirm";
     let confirm = args.iter().any(|a| a == "--confirm");
     let args: Vec<&str> = args
         .iter()
@@ -22391,7 +22676,8 @@ fn surfaces_cli(args: &[String]) -> i32 {
         | "share" | "greeter" | "printqueue" | "flyout" | "desktopmenu" | "oobe"
         | "startrecs" | "trayoverflow" | "notifgroups" | "searchproviders"
         | "sessionpower" | "windowrules" | "inputmethod" | "layoutbackup" | "kiosk"
-        | "shelldiag" | "a11yshortcuts"), "state"] => {
+        | "shelldiag" | "a11yshortcuts" | "extensions" | "hostlegs" | "staterepair"
+        | "consistency" | "perfbudget" | "guestsession"), "state"] => {
             let kind = match *panel {
                 "widgets" => PanelKind::Widgets,
                 "clipboard" => PanelKind::Clipboard,
@@ -22415,7 +22701,13 @@ fn surfaces_cli(args: &[String]) -> i32 {
                 "layoutbackup" => PanelKind::LayoutBackup,
                 "kiosk" => PanelKind::Kiosk,
                 "shelldiag" => PanelKind::Diagnostics,
-                _ => PanelKind::A11yShortcuts,
+                "a11yshortcuts" => PanelKind::A11yShortcuts,
+                "extensions" => PanelKind::Extensions,
+                "hostlegs" => PanelKind::HostLegs,
+                "staterepair" => PanelKind::StateRepair,
+                "consistency" => PanelKind::Consistency,
+                "perfbudget" => PanelKind::PerfBudget,
+                _ => PanelKind::GuestSession,
             };
             for row in PanelSurface::load(kind).state_rows() {
                 println!("{row}");
@@ -22426,7 +22718,8 @@ fn surfaces_cli(args: &[String]) -> i32 {
         | "share" | "greeter" | "printqueue" | "flyout" | "desktopmenu" | "oobe"
         | "startrecs" | "trayoverflow" | "notifgroups" | "searchproviders"
         | "sessionpower" | "windowrules" | "inputmethod" | "layoutbackup" | "kiosk"
-        | "shelldiag" | "a11yshortcuts"), "plan", what, rest @ ..] => {
+        | "shelldiag" | "a11yshortcuts" | "extensions" | "hostlegs" | "staterepair"
+        | "consistency" | "perfbudget" | "guestsession"), "plan", what, rest @ ..] => {
             let kind = match *panel {
                 "widgets" => PanelKind::Widgets,
                 "clipboard" => PanelKind::Clipboard,
@@ -22450,7 +22743,13 @@ fn surfaces_cli(args: &[String]) -> i32 {
                 "layoutbackup" => PanelKind::LayoutBackup,
                 "kiosk" => PanelKind::Kiosk,
                 "shelldiag" => PanelKind::Diagnostics,
-                _ => PanelKind::A11yShortcuts,
+                "a11yshortcuts" => PanelKind::A11yShortcuts,
+                "extensions" => PanelKind::Extensions,
+                "hostlegs" => PanelKind::HostLegs,
+                "staterepair" => PanelKind::StateRepair,
+                "consistency" => PanelKind::Consistency,
+                "perfbudget" => PanelKind::PerfBudget,
+                _ => PanelKind::GuestSession,
             };
             let arg = rest.join(" ");
             let rows = PanelSurface::load(kind).plan_rows(what, &arg);
@@ -22468,7 +22767,8 @@ fn surfaces_cli(args: &[String]) -> i32 {
         | "share" | "greeter" | "printqueue" | "flyout" | "desktopmenu" | "oobe"
         | "startrecs" | "trayoverflow" | "notifgroups" | "searchproviders"
         | "sessionpower" | "windowrules" | "inputmethod" | "layoutbackup" | "kiosk"
-        | "shelldiag" | "a11yshortcuts"), op, rest @ ..] => {
+        | "shelldiag" | "a11yshortcuts" | "extensions" | "hostlegs" | "staterepair"
+        | "consistency" | "perfbudget" | "guestsession"), op, rest @ ..] => {
             if let Some(code) = need_confirm(panel) {
                 return code;
             }
@@ -22518,7 +22818,13 @@ fn surfaces_cli(args: &[String]) -> i32 {
                 "layoutbackup" => PanelKind::LayoutBackup,
                 "kiosk" => PanelKind::Kiosk,
                 "shelldiag" => PanelKind::Diagnostics,
-                _ => PanelKind::A11yShortcuts,
+                "a11yshortcuts" => PanelKind::A11yShortcuts,
+                "extensions" => PanelKind::Extensions,
+                "hostlegs" => PanelKind::HostLegs,
+                "staterepair" => PanelKind::StateRepair,
+                "consistency" => PanelKind::Consistency,
+                "perfbudget" => PanelKind::PerfBudget,
+                _ => PanelKind::GuestSession,
             };
             outcome_code(&PanelSurface::load(kind).apply(action, true))
         }
@@ -24031,10 +24337,13 @@ mod layout_tests {
         // taskbar-overflow-depth/notification-grouping-depth/search-provider-depth
         // + session-power-depth/window-rules-depth/input-method-depth/
         // layout-backup-depth/kiosk-depth/shell-diagnostics-depth/
-        // accessibility-shortcuts-depth + clear history.
+        // accessibility-shortcuts-depth + extension-host-depth/
+        // host-leg-executor-depth/state-repair-depth/
+        // consistency-audit-depth/perf-budget-depth/
+        // guest-session-depth + clear history.
         assert_eq!(
             rows.len(),
-            ShellAction::all().len() + 60 + shell.profiles.len()
+            ShellAction::all().len() + 66 + shell.profiles.len()
         );
         assert!(rows.iter().all(|r| r.id.starts_with("shell.")));
         assert!(rows.iter().any(|r| r.id == "shell.profiles.__header"));

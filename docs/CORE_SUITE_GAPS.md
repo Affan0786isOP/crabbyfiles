@@ -2093,6 +2093,84 @@ default-apps registry/xdg-mime, compositor display apply,
 accountsservice/logind), live enforcement and real-host
 proof in TESTING_BACKLOG.
 
+## Closed 2026-12-19 (Shell extension-host/host-leg-executor/state-repair/consistency-audit/perf-budget/guest-session, chief/shell-next27)
+
+Executor/host-leg audit against base a4c8436b (panel
+backlog empty after shell-next26; the remaining named
+work was host-leg depth, the extension/plugin host
+product decision and real-host proof — this bundle builds
+the design/model layer for all of it, no substitution,
+existing surfaces not rebuilt):
+
+| Area / module(s) | Seam before shell-next27 | Disposition |
+|---|---|---|
+| Shell extension/plugin host | absent: applet backends are first-party guarded modules, no manifest, capability sandbox, trust states or inventory | **extension-host-depth panel built** (design surface; host off by default, nothing executes third-party code) |
+| Host-leg executor framework (`idle_actuators` executor seam, per-panel host-leg notes) | scattered plans: no leg registry, health states, probe catalogue, fallback policy or executor journal | **host-leg-executor-depth panel built** (probes are exact command/D-Bus plan data, never executed from panel/CLI/agent) |
+| Shell state repair/recovery (guarded applet backends, diagnostics state-file report) | corrupt state refused but no integrity inventory, quarantine, schema registry, reset or backup-before-repair model | **state-repair-depth panel built** (rename-aside quarantine plan, never deletes) |
+| Cross-surface consistency (seam conventions per bundle, gallery recounts) | manual per bundle: no seam-completeness, orphan-state, duplicate-verb, i18n-parity or gallery-coverage findings model | **consistency-audit-depth panel built** (report-only, auto-fix always refused) |
+| Shell performance/resource budgets (diagnostics counters as estimates) | no per-surface memory/CPU/startup budget, frame budget or warning thresholds | **perf-budget-depth panel built** (labelled estimates, no fake measurements, no telemetry) |
+| Multi-user / guest session (greeter users, session/power switching, family) | user labels and switching plans only: no guest model, per-user isolation, shared-device rules or wipe policy | **guest-session-depth panel built** (guest off by default, isolation cannot be weakened by agents, no credentials) |
+
+The six panels extend `shell_panels` as the single shared
+entry points for the shell cards "extension-host-depth" /
+"host-leg-executor-depth" / "state-repair-depth" /
+"consistency-audit-depth" / "perf-budget-depth" /
+"guest-session-depth" (search deep links, chrome i18n
+en/es/fr/de/ar), CLI `surfaces
+extensions|hostlegs|staterepair|consistency|perfbudget|
+guestsession state|plan|set|add|remove|move|reset` and
+twelve agent verbs (catalog 833 to 845, measured from the
+pin test; state sensitive, apply host-confirmation-only,
+tighten-only). Extension host: manifest inventory with
+declared-vs-granted capabilities (granted none by
+default; network/filesystem/credential defaults refuse
+to loosen, credentials are never declarable), signed/
+unsigned/revoked/unknown trust (revoked/unknown or
+network/filesystem-declaring extensions cannot be
+enabled; enabling needs the host on, a signature while
+required, and the user), install/enable/disable/remove
+plans; agents can only disable, clear declared
+capabilities or remove. Host legs: compositor, session/
+power, CUPS, indexer, IME, kiosk, accessibility, layout
+and diagnostics legs with modelled health, degrade/
+block/ask fallback (agents can only strengthen), exact
+probe data (`lpstat -r`, `org.freedesktop.login1.Manager`
+and peers) and a redacted append-only journal model;
+agents cannot fake health or execute probes. State
+repair: schema version and status per state file,
+quarantine/migrate/reset/backup plans with backup-first
+and confirm; agents can only plan a scan. Consistency:
+five-seam completeness (card/CLI/agent/i18n/screenshot),
+orphan-state, duplicate-verb, i18n-parity and
+gallery-coverage findings with severity; agents cannot
+fake severity or seams. Perf budgets: memory/CPU/
+startup estimates per surface against memory, startup
+and frame budgets with warning thresholds; agents can
+only lower budgets/thresholds or reduce animation.
+Guest/multi-user: guest sessions off by default, guest
+state always isolated and wiped on sign-out in the plan,
+shared-device rules, switching linked to session/power;
+agents cannot enable guest sessions or weaken isolation.
+Guarded applet-backend state files (`shell_extension_host`,
+`host_leg_executor`, `shell_state_repair`,
+`shell_consistency_audit`, `shell_perf_budget`,
+`guest_session_depth` join SURFACE_BACKEND_MODULES;
+canonicalized, atomic 0600, symlink/corrupt refused,
+strict parsers, bounds refuse with friendly wording,
+never clamp). Agent rows redact extension/leg/state-file/
+surface/account labels. Remaining shell backlog after
+this bundle: the panel and design-surface backlog is
+empty. What remains is only the real host legs
+themselves — an extension runtime with sandbox
+enforcement and signature verification, executor probe/
+apply execution per leg, repair/quarantine/migration
+execution against real state files, measured (not
+estimated) performance, guest-session enforcement in the
+display manager, the earlier compositor/session/CUPS/
+indexer/IME/kiosk/accessibility/layout legs — and
+real-host proof in TESTING_BACKLOG. No live enforcement
+is claimed.
+
 ## Closed 2026-12-19 (Shell session-power/window-rules/input-method/layout-backup/kiosk/diagnostics/accessibility-shortcuts, chief/shell-next26)
 
 Full shell audit against base 5a4781dc (every shell module

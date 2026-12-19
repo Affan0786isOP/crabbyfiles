@@ -216,6 +216,12 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "kiosk_state"
                 | "shelldiag_state"
                 | "a11yshortcuts_state"
+                | "extensions_state"
+                | "hostlegs_state"
+                | "staterepair_state"
+                | "consistency_state"
+                | "perfbudget_state"
+                | "guestsession_state"
         ) | (
             "notifications",
             // list/search carry titles/bodies; list_schedules
@@ -296,6 +302,12 @@ fn is_host_confirmation_only(app: &str, name: &str) -> bool {
                         | "kiosk_apply"
                         | "shelldiag_apply"
                         | "a11yshortcuts_apply"
+                        | "extensions_apply"
+                        | "hostlegs_apply"
+                        | "staterepair_apply"
+                        | "consistency_apply"
+                        | "perfbudget_apply"
+                        | "guestsession_apply"
             )
             | ("launcher", "launch")
             | ("wm", "close")
@@ -1644,7 +1656,13 @@ impl SemanticApp for ShellApp {
                     | "layoutbackup_state"
                     | "kiosk_state"
                     | "shelldiag_state"
-                    | "a11yshortcuts_state" => (false, schema(&[])),
+                    | "a11yshortcuts_state"
+                    | "extensions_state"
+                    | "hostlegs_state"
+                    | "staterepair_state"
+                    | "consistency_state"
+                    | "perfbudget_state"
+                    | "guestsession_state" => (false, schema(&[])),
                     "sound_apply"
                     | "power_apply"
                     | "focus_apply"
@@ -1689,7 +1707,13 @@ impl SemanticApp for ShellApp {
                     | "layoutbackup_apply"
                     | "kiosk_apply"
                     | "shelldiag_apply"
-                    | "a11yshortcuts_apply" => (
+                    | "a11yshortcuts_apply"
+                    | "extensions_apply"
+                    | "hostlegs_apply"
+                    | "staterepair_apply"
+                    | "consistency_apply"
+                    | "perfbudget_apply"
+                    | "guestsession_apply" => (
                         true,
                         schema(&[
                             ("op", "string", true),
@@ -4488,6 +4512,138 @@ impl SemanticApp for ShellApp {
                     ]),
                     "enabling or rebinding shortcuts is user-only; no shortcut changed live",
                 )
+            }
+            "extensions_state" => {
+                let rows = self.api.extensions_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "extensions_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .extensions_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling the host or extensions, granting capabilities or changing trust is user-only; no third-party code ran")
+            }
+            "hostlegs_state" => {
+                let rows = self.api.hostlegs_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "hostlegs_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .hostlegs_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "faking leg health, weakening fallbacks or executing probes is user/host-leg only; no probe ran")
+            }
+            "staterepair_state" => {
+                let rows = self.api.staterepair_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "staterepair_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .staterepair_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "choosing quarantine, migration or reset is user-only; no file was repaired, renamed or deleted")
+            }
+            "consistency_state" => {
+                let rows = self.api.consistency_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "consistency_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .consistency_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        ("status", Json::s(out.status.as_str())),
+                        ("message", Json::s(out.message)),
+                    ]),
+                    "faking findings or auto-fixing is not possible here; the audit is report-only",
+                )
+            }
+            "perfbudget_state" => {
+                let rows = self.api.perfbudget_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "perfbudget_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .perfbudget_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "faking estimates or status is user-only; figures are labelled estimates, no telemetry")
+            }
+            "guestsession_state" => {
+                let rows = self.api.guestsession_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "guestsession_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .guestsession_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling guest sessions or weakening isolation is user-only; no session was started or switched")
             }
             other => Err(unknown("shell", other)),
         }

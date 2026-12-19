@@ -140,6 +140,13 @@ pub const SURFACE_BACKEND_MODULES: &[&str] = &[
     "kiosk_assigned_access",
     "shell_diagnostics_depth",
     "accessibility_shortcuts_depth",
+    // Shell-next27 panels.
+    "shell_extension_host",
+    "host_leg_executor",
+    "shell_state_repair",
+    "shell_consistency_audit",
+    "shell_perf_budget",
+    "guest_session_depth",
 ];
 
 pub fn has_surface_backend(module: &str) -> bool {
@@ -496,6 +503,30 @@ fn default_text(module: &str) -> Option<String> {
             crate::shell_panels::PanelKind::A11yShortcuts,
         )
         .to_text_for(crate::shell_panels::PanelKind::A11yShortcuts),
+        "shell_extension_host" => {
+            crate::shell_panels::PanelState::default_for(crate::shell_panels::PanelKind::Extensions)
+                .to_text_for(crate::shell_panels::PanelKind::Extensions)
+        }
+        "host_leg_executor" => {
+            crate::shell_panels::PanelState::default_for(crate::shell_panels::PanelKind::HostLegs)
+                .to_text_for(crate::shell_panels::PanelKind::HostLegs)
+        }
+        "shell_state_repair" => crate::shell_panels::PanelState::default_for(
+            crate::shell_panels::PanelKind::StateRepair,
+        )
+        .to_text_for(crate::shell_panels::PanelKind::StateRepair),
+        "shell_consistency_audit" => crate::shell_panels::PanelState::default_for(
+            crate::shell_panels::PanelKind::Consistency,
+        )
+        .to_text_for(crate::shell_panels::PanelKind::Consistency),
+        "shell_perf_budget" => {
+            crate::shell_panels::PanelState::default_for(crate::shell_panels::PanelKind::PerfBudget)
+                .to_text_for(crate::shell_panels::PanelKind::PerfBudget)
+        }
+        "guest_session_depth" => crate::shell_panels::PanelState::default_for(
+            crate::shell_panels::PanelKind::GuestSession,
+        )
+        .to_text_for(crate::shell_panels::PanelKind::GuestSession),
         _ => return None,
     })
 }
@@ -868,6 +899,54 @@ fn canonical_text(module: &str, text: &str) -> Result<(String, usize), String> {
                 text,
             )?
             .to_text_for(crate::shell_panels::PanelKind::A11yShortcuts),
+            0,
+        ),
+        "shell_extension_host" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::Extensions,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::Extensions),
+            0,
+        ),
+        "host_leg_executor" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::HostLegs,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::HostLegs),
+            0,
+        ),
+        "shell_state_repair" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::StateRepair,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::StateRepair),
+            0,
+        ),
+        "shell_consistency_audit" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::Consistency,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::Consistency),
+            0,
+        ),
+        "shell_perf_budget" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::PerfBudget,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::PerfBudget),
+            0,
+        ),
+        "guest_session_depth" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::GuestSession,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::GuestSession),
             0,
         ),
         _ => return Err(format!("{module} has no applet backend")),

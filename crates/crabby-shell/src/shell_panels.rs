@@ -5,7 +5,14 @@
 //! progress/pins, quick settings, Alt-Tab switcher, desktop
 //! icons, lock policy, window/workspace and search-privacy
 //! surfaces already exist in `shell_surfaces` and are not
-//! rebuilt here; standalone crabby-widgets / crabby-clipboard
+//! rebuilt here; shell-next27 adds the layer below the
+//! panels: extension/plugin host design surface, host-leg
+//! executor registry, state repair/recovery, cross-surface
+//! consistency audit, performance/resource budgets and
+//! multi-user/guest session depth (models and plans only;
+//! third-party code is never executed, probes/repairs/resets
+//! are never run from a panel, estimates are labelled).
+//! Standalone crabby-widgets / crabby-clipboard
 //! apps exist but the shell panels had no GUI/CLI/agent seam.
 //!
 //! One shared model per panel: the shell card, the
@@ -63,6 +70,12 @@ pub enum PanelKind {
     Kiosk,
     Diagnostics,
     A11yShortcuts,
+    Extensions,
+    HostLegs,
+    StateRepair,
+    Consistency,
+    PerfBudget,
+    GuestSession,
 }
 
 impl PanelKind {
@@ -91,6 +104,12 @@ impl PanelKind {
             PanelKind::Kiosk => "kiosk",
             PanelKind::Diagnostics => "shelldiag",
             PanelKind::A11yShortcuts => "a11yshortcuts",
+            PanelKind::Extensions => "extensions",
+            PanelKind::HostLegs => "hostlegs",
+            PanelKind::StateRepair => "staterepair",
+            PanelKind::Consistency => "consistency",
+            PanelKind::PerfBudget => "perfbudget",
+            PanelKind::GuestSession => "guestsession",
         }
     }
     /// Guarded applet-backend state file stem.
@@ -119,6 +138,12 @@ impl PanelKind {
             PanelKind::Kiosk => "kiosk_assigned_access",
             PanelKind::Diagnostics => "shell_diagnostics_depth",
             PanelKind::A11yShortcuts => "accessibility_shortcuts_depth",
+            PanelKind::Extensions => "shell_extension_host",
+            PanelKind::HostLegs => "host_leg_executor",
+            PanelKind::StateRepair => "shell_state_repair",
+            PanelKind::Consistency => "shell_consistency_audit",
+            PanelKind::PerfBudget => "shell_perf_budget",
+            PanelKind::GuestSession => "guest_session_depth",
         }
     }
     pub fn owed(self) -> &'static str {
@@ -192,6 +217,24 @@ impl PanelKind {
             PanelKind::A11yShortcuts => {
                 "input/accessibility host leg owed (shortcut model stored; no shortcut, contrast, magnifier or narrator changed live)"
             }
+            PanelKind::Extensions => {
+                "extension host leg owed (manifest/sandbox model stored; no third-party code was installed, enabled or executed, no capability was granted)"
+            }
+            PanelKind::HostLegs => {
+                "host executor legs owed (leg registry and probe plans stored as data; no probe, command or D-Bus call was executed from the panel)"
+            }
+            PanelKind::StateRepair => {
+                "state repair host leg owed (integrity/migration model stored; no file was quarantined, migrated, reset, backed up or deleted)"
+            }
+            PanelKind::Consistency => {
+                "consistency audit is report-only (findings model stored; nothing was auto-fixed, renamed or deleted)"
+            }
+            PanelKind::PerfBudget => {
+                "performance measurement host leg owed (budget model stored; figures are labelled estimates, nothing was sampled or measured live)"
+            }
+            PanelKind::GuestSession => {
+                "display-manager/session host leg owed (guest/multi-user model stored; no session was started, switched, wiped or signed in, no credential was handled)"
+            }
         }
     }
     fn item_key(self) -> &'static str {
@@ -219,6 +262,12 @@ impl PanelKind {
             PanelKind::Kiosk => "app",
             PanelKind::Diagnostics => "component",
             PanelKind::A11yShortcuts => "shortcut",
+            PanelKind::Extensions => "extension",
+            PanelKind::HostLegs => "leg",
+            PanelKind::StateRepair => "statefile",
+            PanelKind::Consistency => "surface",
+            PanelKind::PerfBudget => "budget",
+            PanelKind::GuestSession => "account",
         }
     }
 }
@@ -1574,6 +1623,321 @@ const A11YSHORTCUTS_PREFS: &[PrefSpec] = &[
     },
 ];
 
+const EXTENSIONS_PREFS: &[PrefSpec] = &[
+    PrefSpec {
+        key: "enabled",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "require_signature",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "sandbox_mode",
+        kind: PrefKind::Choice(&["deny-all", "capability"]),
+        default: "deny-all",
+    },
+    PrefSpec {
+        key: "network_default",
+        kind: PrefKind::Choice(&["deny"]),
+        default: "deny",
+    },
+    PrefSpec {
+        key: "filesystem_default",
+        kind: PrefKind::Choice(&["deny"]),
+        default: "deny",
+    },
+    PrefSpec {
+        key: "credential_access",
+        kind: PrefKind::Choice(&["deny"]),
+        default: "deny",
+    },
+    PrefSpec {
+        key: "auto_update",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "update_channel",
+        kind: PrefKind::Choice(&["stable", "beta"]),
+        default: "stable",
+    },
+    PrefSpec {
+        key: "max_extensions",
+        kind: PrefKind::Num(1, 64),
+        default: "16",
+    },
+    PrefSpec {
+        key: "install_requires_confirm",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+];
+const HOSTLEGS_PREFS: &[PrefSpec] = &[
+    PrefSpec {
+        key: "enabled",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "probe_mode",
+        kind: PrefKind::Choice(&["plan-only", "manual"]),
+        default: "plan-only",
+    },
+    PrefSpec {
+        key: "journal_enabled",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "journal_retention_days",
+        kind: PrefKind::Num(1, 90),
+        default: "14",
+    },
+    PrefSpec {
+        key: "fallback_mode",
+        kind: PrefKind::Choice(&["degrade", "block", "ask"]),
+        default: "degrade",
+    },
+    PrefSpec {
+        key: "timeout_secs",
+        kind: PrefKind::Num(1, 120),
+        default: "15",
+    },
+    PrefSpec {
+        key: "confirm_before_execute",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "redact_journal",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+];
+const STATEREPAIR_PREFS: &[PrefSpec] = &[
+    PrefSpec {
+        key: "enabled",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "scan_on_start",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "quarantine_mode",
+        kind: PrefKind::Choice(&["rename-aside", "report-only"]),
+        default: "rename-aside",
+    },
+    PrefSpec {
+        key: "backup_before_repair",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "confirm_reset",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "auto_repair",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "schema_registry",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "retention_backups",
+        kind: PrefKind::Num(1, 30),
+        default: "5",
+    },
+];
+const CONSISTENCY_PREFS: &[PrefSpec] = &[
+    PrefSpec {
+        key: "enabled",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "auto_fix",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "severity_floor",
+        kind: PrefKind::Choice(&["info", "warning", "error"]),
+        default: "info",
+    },
+    PrefSpec {
+        key: "include_gallery",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "include_i18n",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "include_agent",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "orphan_scan",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "max_findings",
+        kind: PrefKind::Num(1, 500),
+        default: "100",
+    },
+];
+const PERFBUDGET_PREFS: &[PrefSpec] = &[
+    PrefSpec {
+        key: "enabled",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "estimate_labels",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "memory_budget_mb",
+        kind: PrefKind::Num(64, 4096),
+        default: "512",
+    },
+    PrefSpec {
+        key: "startup_budget_ms",
+        kind: PrefKind::Num(100, 10000),
+        default: "1500",
+    },
+    PrefSpec {
+        key: "frame_budget_ms",
+        kind: PrefKind::Num(4, 100),
+        default: "16",
+    },
+    PrefSpec {
+        key: "cpu_warn_pct",
+        kind: PrefKind::Num(1, 100),
+        default: "70",
+    },
+    PrefSpec {
+        key: "memory_warn_pct",
+        kind: PrefKind::Num(1, 100),
+        default: "80",
+    },
+    PrefSpec {
+        key: "animation_mode",
+        kind: PrefKind::Choice(&["full", "reduced", "off"]),
+        default: "full",
+    },
+    PrefSpec {
+        key: "warn_on_exceed",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+];
+const GUESTSESSION_PREFS: &[PrefSpec] = &[
+    PrefSpec {
+        key: "enabled",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "guest_sessions",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "isolate_state",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "wipe_on_signout",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "shared_device",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "allow_switching",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "guest_network",
+        kind: PrefKind::Choice(&["deny", "allow"]),
+        default: "deny",
+    },
+    PrefSpec {
+        key: "guest_storage_mb",
+        kind: PrefKind::Num(0, 8192),
+        default: "512",
+    },
+    PrefSpec {
+        key: "session_timeout_minutes",
+        kind: PrefKind::Num(0, 480),
+        default: "60",
+    },
+    PrefSpec {
+        key: "link_session_power",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+];
+
+/// Host-leg probe plans as data: (leg id, exact command or
+/// D-Bus name the executor leg would use). These strings are
+/// never executed, sent or spawned from the panel, CLI or
+/// agent seam; they exist so the plan is auditable.
+pub const HOST_LEG_PROBES: &[(&str, &str)] = &[
+    (
+        "compositor",
+        "WAYLAND_DISPLAY presence check in the compositor leg",
+    ),
+    ("session", "org.freedesktop.login1.Manager (system bus)"),
+    ("cups", "lpstat -r"),
+    (
+        "indexer",
+        "org.freedesktop.Tracker3.Miner.Files (session bus)",
+    ),
+    ("ime", "org.freedesktop.IBus (session bus)"),
+    ("kiosk", "org.freedesktop.login1.Session (system bus)"),
+    ("accessibility", "org.a11y.Bus (session bus)"),
+    (
+        "layout",
+        "guarded state-file presence check in the layout leg (paths never shown to agents)",
+    ),
+    ("diagnostics", "crabby-shell surfaces shelldiag state"),
+];
+/// Capability tokens an extension manifest may declare.
+/// Declaring is requesting: the sandbox grants none of them
+/// by default, and `credentials` is refused outright.
+pub const EXTENSION_CAPABILITIES: &[&str] = &[
+    "none",
+    "panel",
+    "actions",
+    "tray",
+    "search",
+    "network",
+    "filesystem",
+];
+
 fn prefs(kind: PanelKind) -> &'static [PrefSpec] {
     match kind {
         PanelKind::Widgets => WIDGET_PREFS,
@@ -1599,6 +1963,12 @@ fn prefs(kind: PanelKind) -> &'static [PrefSpec] {
         PanelKind::Kiosk => KIOSK_PREFS,
         PanelKind::Diagnostics => DIAGNOSTICS_PREFS,
         PanelKind::A11yShortcuts => A11YSHORTCUTS_PREFS,
+        PanelKind::Extensions => EXTENSIONS_PREFS,
+        PanelKind::HostLegs => HOSTLEGS_PREFS,
+        PanelKind::StateRepair => STATEREPAIR_PREFS,
+        PanelKind::Consistency => CONSISTENCY_PREFS,
+        PanelKind::PerfBudget => PERFBUDGET_PREFS,
+        PanelKind::GuestSession => GUESTSESSION_PREFS,
     }
 }
 
@@ -1853,6 +2223,54 @@ impl PanelState {
                 "osk:On-screen keyboard:super-ctrl-o:true:accessibility".into(),
                 "input-contrast:Input contrast:alt-shift-print:true:input".into(),
             ],
+            PanelKind::Extensions => vec![
+                "ext-clock:Clock widget pack:1.2.0:disabled:signed:panel".into(),
+                "ext-weather:Weather tiles:0.9.1:disabled:unsigned:panel+network".into(),
+                "ext-notes:Notes actions:2.0.0:disabled:signed:actions".into(),
+                "ext-legacy:Legacy tray bridge:0.3.0:quarantined:revoked:tray".into(),
+            ],
+            PanelKind::HostLegs => vec![
+                "compositor:Compositor:unknown:degrade:env".into(),
+                "session:Session and power:unknown:ask:dbus".into(),
+                "cups:Print (CUPS):degraded:degrade:command".into(),
+                "indexer:Search indexer:unknown:degrade:dbus".into(),
+                "ime:Input method:unknown:degrade:dbus".into(),
+                "kiosk:Kiosk enforcement:unknown:block:session".into(),
+                "accessibility:Accessibility:unknown:degrade:dbus".into(),
+                "layout:Layout apply:unknown:degrade:file".into(),
+                "diagnostics:Diagnostics probes:unknown:degrade:command".into(),
+            ],
+            PanelKind::StateRepair => vec![
+                "session_power_depth:Session power state:1:ok:none".into(),
+                "widgets_board:Widgets board state:1:ok:none".into(),
+                "clipboard_panel:Clipboard panel state:1:corrupt:quarantine".into(),
+                "search_provider_depth:Search providers state:2:migration-available:migrate".into(),
+                "shell_diagnostics_depth:Diagnostics state:1:unknown:scan".into(),
+                "kiosk_assigned_access:Kiosk state:1:ok:none".into(),
+            ],
+            PanelKind::Consistency => vec![
+                "sessionpower:Session power:5:ok:none".into(),
+                "extensions:Extension host:5:ok:none".into(),
+                "legacy-widgets:Legacy widgets:3:warning:missing-seam".into(),
+                "orphan-cache:Orphan state file:1:warning:orphan-state".into(),
+                "dup-verb:Duplicate verb check:4:error:duplicate-verb".into(),
+                "i18n-ar:Arabic chrome parity:4:info:i18n-parity".into(),
+                "gallery:Gallery coverage:5:ok:none".into(),
+            ],
+            PanelKind::PerfBudget => vec![
+                "start:Start menu:64:4:320:within".into(),
+                "taskbar:Taskbar:48:3:210:within".into(),
+                "widgets:Widgets board:180:12:640:over".into(),
+                "search:Search overlay:96:8:410:within".into(),
+                "notifications:Notifications:32:2:150:within".into(),
+                "session:Session services:40:2:260:within".into(),
+            ],
+            PanelKind::GuestSession => vec![
+                "primary:Primary user:admin:isolated:active".into(),
+                "guest:Guest:guest:isolated:disabled".into(),
+                "family:Family member:standard:isolated:available".into(),
+                "shared:Shared kiosk user:shared:shared:disabled".into(),
+            ],
             PanelKind::Oobe => vec![
                 "language:Language:current:no".into(),
                 "keyboard:Keyboard:pending:yes".into(),
@@ -1947,6 +2365,20 @@ fn validate_pref(kind: PanelKind, key: &str, value: &str) -> Result<String, Stri
     if key == "telemetry" && value == "true" {
         return Err(format!(
             "{name} telemetry refused: the widgets board never collects telemetry"
+        ));
+    }
+    if matches!(
+        key,
+        "network_default" | "filesystem_default" | "credential_access"
+    ) && value != "deny"
+    {
+        return Err(format!(
+            "{name} {key} refused: extension sandbox defaults are deny-by-default; network, filesystem and credential access are never granted by default"
+        ));
+    }
+    if key == "auto_fix" && value == "true" {
+        return Err(format!(
+            "{name} auto_fix refused: the consistency audit is report-only and never auto-fixes"
         ));
     }
     let Some(spec) = prefs(kind).iter().find(|p| p.key == key) else {
@@ -2434,6 +2866,137 @@ fn validate_item(kind: PanelKind, item: &str) -> Result<String, String> {
             }
             Ok(item.to_string())
         }
+        PanelKind::Extensions => {
+            // id:label:version:state:trust:declared-caps (manifest only)
+            let p: Vec<&str> = item.split(':').collect();
+            let version_ok = p.len() == 6
+                && p[2].split('.').count() == 3
+                && p[2]
+                    .split('.')
+                    .all(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+            let caps_ok = p.len() == 6
+                && !p[5].is_empty()
+                && p[5].split('+').all(|c| EXTENSION_CAPABILITIES.contains(&c))
+                && (p[5] == "none" || !p[5].split('+').any(|c| c == "none"));
+            if p.len() != 6
+                || p[0].is_empty()
+                || p[1].is_empty()
+                || p[1].chars().count() > 48
+                || p[1].contains('/')
+                || !version_ok
+                || !matches!(p[3], "disabled" | "enabled" | "quarantined")
+                || !matches!(p[4], "signed" | "unsigned" | "revoked" | "unknown")
+                || !caps_ok
+                || (p[3] == "enabled" && matches!(p[4], "revoked" | "unknown"))
+                || (p[3] == "enabled"
+                    && p[5]
+                        .split('+')
+                        .any(|c| matches!(c, "network" | "filesystem")))
+            {
+                return Err(format!("{name} extension refused: malformed manifest record (id, label, x.y.z version, state, trust, declared capabilities; credential access is never declarable, revoked/unknown or network/filesystem-declaring extensions cannot be enabled)"));
+            }
+            Ok(item.to_string())
+        }
+        PanelKind::HostLegs => {
+            // id:label:health:fallback:probe-kind
+            let p: Vec<&str> = item.split(':').collect();
+            if p.len() != 5
+                || p[0].is_empty()
+                || p[1].is_empty()
+                || p[1].chars().count() > 48
+                || !matches!(p[2], "ok" | "degraded" | "down" | "unknown")
+                || !matches!(p[3], "degrade" | "block" | "ask")
+                || !matches!(p[4], "dbus" | "command" | "env" | "file" | "session")
+            {
+                return Err(format!(
+                    "{name} leg refused: malformed host-leg record (health is modelled, probes are plan data)"
+                ));
+            }
+            Ok(item.to_string())
+        }
+        PanelKind::StateRepair => {
+            // id:label:schema:status:planned-action (paths never stored)
+            let p: Vec<&str> = item.split(':').collect();
+            if p.len() != 5
+                || p[0].is_empty()
+                || p[0].contains('/')
+                || p[1].is_empty()
+                || p[1].chars().count() > 48
+                || p[1].contains('/')
+                || p[2]
+                    .parse::<u32>()
+                    .map(|n| n == 0 || n > 99)
+                    .unwrap_or(true)
+                || !matches!(
+                    p[3],
+                    "ok" | "corrupt" | "unknown" | "migration-available" | "orphan"
+                )
+                || !matches!(
+                    p[4],
+                    "none" | "scan" | "quarantine" | "migrate" | "reset" | "backup"
+                )
+            {
+                return Err(format!("{name} statefile refused: malformed state-file record (schema 1..=99 refusing not clamping; paths and contents are never stored)"));
+            }
+            Ok(item.to_string())
+        }
+        PanelKind::Consistency => {
+            // id:label:seams-present(0..=5):severity:finding-kind
+            let p: Vec<&str> = item.split(':').collect();
+            if p.len() != 5
+                || p[0].is_empty()
+                || p[1].is_empty()
+                || p[1].chars().count() > 48
+                || p[2].parse::<u32>().map(|n| n > 5).unwrap_or(true)
+                || !matches!(p[3], "ok" | "info" | "warning" | "error")
+                || !matches!(
+                    p[4],
+                    "none"
+                        | "missing-seam"
+                        | "orphan-state"
+                        | "duplicate-verb"
+                        | "i18n-parity"
+                        | "gallery-gap"
+                )
+                || (p[3] == "ok") != (p[4] == "none")
+            {
+                return Err(format!("{name} surface refused: malformed consistency record (seams 0..=5 refusing not clamping; findings are report-only)"));
+            }
+            Ok(item.to_string())
+        }
+        PanelKind::PerfBudget => {
+            // id:label:memory-mb-est:cpu-pct-est:startup-ms-est:status
+            let p: Vec<&str> = item.split(':').collect();
+            if p.len() != 6
+                || p[0].is_empty()
+                || p[1].is_empty()
+                || p[1].chars().count() > 48
+                || p[2].parse::<u32>().map(|n| n > 4096).unwrap_or(true)
+                || p[3].parse::<u32>().map(|n| n > 100).unwrap_or(true)
+                || p[4].parse::<u32>().map(|n| n > 10000).unwrap_or(true)
+                || !matches!(p[5], "within" | "over" | "unknown")
+            {
+                return Err(format!("{name} budget refused: malformed budget record (labelled estimates only, bounds refuse not clamp)"));
+            }
+            Ok(item.to_string())
+        }
+        PanelKind::GuestSession => {
+            // id:label:kind:isolation:state (labels only, no credentials)
+            let p: Vec<&str> = item.split(':').collect();
+            if p.len() != 5
+                || p[0].is_empty()
+                || p[1].is_empty()
+                || p[1].chars().count() > 48
+                || p[1].contains('/')
+                || !matches!(p[2], "admin" | "standard" | "guest" | "shared")
+                || !matches!(p[3], "isolated" | "shared")
+                || !matches!(p[4], "active" | "available" | "disabled")
+                || (p[2] == "guest" && p[3] != "isolated")
+            {
+                return Err(format!("{name} account refused: malformed account record (labels only, never credentials; guest state is always isolated)"));
+            }
+            Ok(item.to_string())
+        }
         PanelKind::Oobe => {
             // id:label:state:skippable
             let parts: Vec<&str> = item.split(':').collect();
@@ -2490,6 +3053,16 @@ fn parse_state(kind: PanelKind, text: &str) -> Result<PanelState, String> {
     }
     if !seen_header {
         return Err(format!("{name} state refused: missing panel header"));
+    }
+    if kind == PanelKind::Extensions
+        && state.pref("require_signature") == "true"
+        && state.items.iter().any(|i| {
+            i.split(':').nth(3) == Some("enabled") && i.split(':').nth(4) != Some("signed")
+        })
+    {
+        return Err(format!(
+            "{name} state refused: an enabled extension is not signed while require_signature is on"
+        ));
     }
     // Duplicate board widgets / entry ids are corrupt state.
     let mut ids: Vec<&str> = Vec::new();
@@ -3232,6 +3805,205 @@ impl PanelSurface {
                     s.pref("sticky_keys")
                 ));
                 out.push("conflicts:checked against Input; duplicates flagged".into());
+            }
+            PanelKind::Extensions => {
+                let enabled = s
+                    .items
+                    .iter()
+                    .filter(|i| i.split(':').nth(3) == Some("enabled"))
+                    .count();
+                out.push(format!(
+                    "extensions:{} enabled:{} host:{} signature_required:{}",
+                    s.items.len(),
+                    enabled,
+                    s.pref("enabled"),
+                    s.pref("require_signature")
+                ));
+                for item in &s.items {
+                    let p: Vec<&str> = item.split(':').collect();
+                    let label = if redacted { "<redacted>" } else { p[1] };
+                    out.push(format!(
+                        "extension:{}:{}:v{}:{}:{}:declared {}",
+                        p[0], label, p[2], p[3], p[4], p[5]
+                    ));
+                }
+                out.push(format!(
+                    "sandbox:{}; network {}, filesystem {}, credentials {}; granted none",
+                    s.pref("sandbox_mode"),
+                    s.pref("network_default"),
+                    s.pref("filesystem_default"),
+                    s.pref("credential_access")
+                ));
+                out.push(
+                    "privacy:labels redacted for agents; no code installed, enabled or executed"
+                        .into(),
+                );
+            }
+            PanelKind::HostLegs => {
+                let degraded = s
+                    .items
+                    .iter()
+                    .filter(|i| matches!(i.split(':').nth(2), Some("degraded" | "down")))
+                    .count();
+                out.push(format!(
+                    "legs:{} degraded_or_down:{} probe_mode:{} journal:{}",
+                    s.items.len(),
+                    degraded,
+                    s.pref("probe_mode"),
+                    s.pref("journal_enabled")
+                ));
+                for item in &s.items {
+                    let p: Vec<&str> = item.split(':').collect();
+                    let label = if redacted { "<redacted>" } else { p[1] };
+                    out.push(format!(
+                        "leg:{}:{}:health {}:fallback {}:probe {}",
+                        p[0], label, p[2], p[3], p[4]
+                    ));
+                }
+                out.push(format!(
+                    "journal:append-only, retention {} day(s), redacted {}; modelled outcomes",
+                    s.pref("journal_retention_days"),
+                    s.pref("redact_journal")
+                ));
+                out.push(
+                    "privacy:probes are plan data, never executed here; health cannot be faked"
+                        .into(),
+                );
+            }
+            PanelKind::StateRepair => {
+                let corrupt = s
+                    .items
+                    .iter()
+                    .filter(|i| i.split(':').nth(3) == Some("corrupt"))
+                    .count();
+                let migrations = s
+                    .items
+                    .iter()
+                    .filter(|i| i.split(':').nth(3) == Some("migration-available"))
+                    .count();
+                out.push(format!(
+                    "state_files:{} corrupt:{} migrations:{} scan_on_start:{}",
+                    s.items.len(),
+                    corrupt,
+                    migrations,
+                    s.pref("scan_on_start")
+                ));
+                for item in &s.items {
+                    let p: Vec<&str> = item.split(':').collect();
+                    let label = if redacted { "<redacted>" } else { p[1] };
+                    out.push(format!(
+                        "statefile:{}:{}:schema v{}:{}:planned {}",
+                        p[0], label, p[2], p[3], p[4]
+                    ));
+                }
+                out.push(format!(
+                    "repair:quarantine {} (never deletes), backup {}, confirm reset {}",
+                    s.pref("quarantine_mode"),
+                    s.pref("backup_before_repair"),
+                    s.pref("confirm_reset")
+                ));
+                out.push(
+                    "privacy:paths/contents never stored; repair is a user-confirmed plan".into(),
+                );
+            }
+            PanelKind::Consistency => {
+                let findings = s
+                    .items
+                    .iter()
+                    .filter(|i| i.split(':').nth(3) != Some("ok"))
+                    .count();
+                out.push(format!(
+                    "surfaces:{} findings:{} severity_floor:{} auto_fix:{}",
+                    s.items.len(),
+                    findings,
+                    s.pref("severity_floor"),
+                    s.pref("auto_fix")
+                ));
+                for item in &s.items {
+                    let p: Vec<&str> = item.split(':').collect();
+                    let label = if redacted { "<redacted>" } else { p[1] };
+                    out.push(format!(
+                        "surface:{}:{}:seams {}/5:{}:{}",
+                        p[0], label, p[2], p[3], p[4]
+                    ));
+                }
+                out.push(format!(
+                    "findings:seams, orphans, duplicate verbs, i18n, gallery; gallery {}, i18n {}",
+                    s.pref("include_gallery"),
+                    s.pref("include_i18n")
+                ));
+                out.push(
+                    "privacy:report-only findings; nothing auto-fixed, renamed or deleted".into(),
+                );
+            }
+            PanelKind::PerfBudget => {
+                let total_mb: u32 = s
+                    .items
+                    .iter()
+                    .filter_map(|i| i.split(':').nth(2)?.parse::<u32>().ok())
+                    .sum();
+                let over = s
+                    .items
+                    .iter()
+                    .filter(|i| i.split(':').nth(5) == Some("over"))
+                    .count();
+                out.push(format!(
+                    "budgets:{} over:{} memory_estimate:{}MB of {}MB budget",
+                    s.items.len(),
+                    over,
+                    total_mb,
+                    s.pref("memory_budget_mb")
+                ));
+                for item in &s.items {
+                    let p: Vec<&str> = item.split(':').collect();
+                    let label = if redacted { "<redacted>" } else { p[1] };
+                    out.push(format!(
+                        "budget:{}:{}:{}MB est:{}% cpu est:{}ms startup est:{}",
+                        p[0], label, p[2], p[3], p[4], p[5]
+                    ));
+                }
+                out.push(format!(
+                    "warnings:startup {}ms, frame {}ms, warn {}% cpu / {}% mem, anim {}",
+                    s.pref("startup_budget_ms"),
+                    s.pref("frame_budget_ms"),
+                    s.pref("cpu_warn_pct"),
+                    s.pref("memory_warn_pct"),
+                    s.pref("animation_mode")
+                ));
+                out.push(
+                    "privacy:labelled estimates, not measurements; no telemetry collected".into(),
+                );
+            }
+            PanelKind::GuestSession => {
+                let guests = s
+                    .items
+                    .iter()
+                    .filter(|i| i.split(':').nth(2) == Some("guest"))
+                    .count();
+                out.push(format!(
+                    "accounts:{} guest:{} guest_sessions:{} isolate:{}",
+                    s.items.len(),
+                    guests,
+                    s.pref("guest_sessions"),
+                    s.pref("isolate_state")
+                ));
+                for item in &s.items {
+                    let p: Vec<&str> = item.split(':').collect();
+                    let label = if redacted { "<redacted>" } else { p[1] };
+                    out.push(format!(
+                        "account:{}:{}:{}:{}:{}",
+                        p[0], label, p[2], p[3], p[4]
+                    ));
+                }
+                out.push(format!(
+                    "isolation:isolated {}, wipe {}, guest net {}, {}MB, {} min",
+                    s.pref("isolate_state"),
+                    s.pref("wipe_on_signout"),
+                    s.pref("guest_network"),
+                    s.pref("guest_storage_mb"),
+                    s.pref("session_timeout_minutes")
+                ));
+                out.push("privacy:labels redacted for agents; no credential handled here".into());
             }
             PanelKind::Oobe => {
                 let done = s
@@ -4092,6 +4864,158 @@ impl PanelSurface {
                 ));
                 preview(&mut out, "keyboard behaviour was not changed live");
             }
+            (PanelKind::Extensions, "inventory-plan") => {
+                out.push(format!("plan_inventory:{} extension manifest(s) inventoried; host {}, install requires confirm {}, cap {} extension(s)", s.items.len(), s.pref("enabled"), s.pref("install_requires_confirm"), s.pref("max_extensions")));
+                preview(&mut out, "no extension was installed, removed or executed");
+            }
+            (PanelKind::Extensions, "manifest-plan") => {
+                out.push("plan_manifest:manifest is id, version, declared capabilities and trust state; declaring a capability requests it, the sandbox grants none by default".into());
+                preview(&mut out, "no manifest was fetched or trusted");
+            }
+            (PanelKind::Extensions, "sandbox-plan") => {
+                out.push(format!("plan_sandbox:{} sandbox; network {}, filesystem {}, credentials {} by default; capability grants are a user panel decision in the host leg", s.pref("sandbox_mode"), s.pref("network_default"), s.pref("filesystem_default"), s.pref("credential_access")));
+                preview(&mut out, "no capability was granted and no code ran");
+            }
+            (PanelKind::Extensions, "install-plan") => {
+                out.push(format!("plan_install:install, enable, disable and remove are user-confirmed host-leg plans; signature required {}, auto update {} on the {} channel", s.pref("require_signature"), s.pref("auto_update"), s.pref("update_channel")));
+                preview(&mut out, "nothing was downloaded, installed or enabled");
+            }
+            (PanelKind::Extensions, "enable-plan") => {
+                out.push("plan_enable:only a signed extension declaring no network/filesystem capability can be enabled in this model, and only by the user with the host on".into());
+                preview(&mut out, "no extension was enabled");
+            }
+            (PanelKind::Extensions, "trust-plan") => {
+                out.push("plan_trust:trust states are signed, unsigned, revoked and unknown; revoked or unknown extensions stay quarantined and cannot be enabled".into());
+                preview(&mut out, "no signature was verified live");
+            }
+            (PanelKind::HostLegs, "registry-plan") => {
+                out.push(format!("plan_registry:{} host leg(s) registered (compositor, session/power, CUPS, indexer, IME, kiosk, accessibility, layout, diagnostics); fallback mode {}", s.items.len(), s.pref("fallback_mode")));
+                preview(&mut out, "no leg was started or contacted");
+            }
+            (PanelKind::HostLegs, "probe-plan") => {
+                let probes = HOST_LEG_PROBES
+                    .iter()
+                    .map(|(id, probe)| format!("{id} -> {probe}"))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                out.push(format!(
+                    "plan_probe:probe mode {}; exact probe data: {probes}",
+                    s.pref("probe_mode")
+                ));
+                preview(&mut out, "no probe, command or D-Bus call was executed");
+            }
+            (PanelKind::HostLegs, "health-plan") => {
+                out.push("plan_health:leg health is unknown until the executor leg probes it; modelled health is never presented as measured".into());
+                preview(&mut out, "no health was sampled live");
+            }
+            (PanelKind::HostLegs, "fallback-plan") => {
+                out.push(format!("plan_fallback:per-leg fallback degrade, block or ask; shell-wide default {}; a down leg degrades its surface honestly instead of faking success", s.pref("fallback_mode")));
+                preview(&mut out, "no fallback was triggered live");
+            }
+            (PanelKind::HostLegs, "journal-plan") => {
+                out.push(format!("plan_journal:executor journal enabled {}, retention {} day(s), redacted {}; entries record leg, outcome and refusal reason, never contents or credentials", s.pref("journal_enabled"), s.pref("journal_retention_days"), s.pref("redact_journal")));
+                preview(&mut out, "no journal entry was written live");
+            }
+            (PanelKind::HostLegs, "executor-plan") => {
+                out.push(format!("plan_executor:executor timeout {}s, confirm before execute {}; execution is a host-leg action with confirmation, never a panel, CLI or agent action", s.pref("timeout_secs"), s.pref("confirm_before_execute")));
+                preview(&mut out, "nothing was executed");
+            }
+            (PanelKind::StateRepair, "scan-plan") => {
+                out.push(format!("plan_scan:integrity scan across {} modelled state file(s), scan on start {}; guarded files refuse symlink/corrupt content and contents are never shown", s.items.len(), s.pref("scan_on_start")));
+                preview(&mut out, "no state file was read or repaired");
+            }
+            (PanelKind::StateRepair, "quarantine-plan") => {
+                out.push(format!("plan_quarantine:corrupt files are quarantined via {} (rename-aside with a timestamp suffix, never deleted) after a backup, with user confirmation", s.pref("quarantine_mode")));
+                preview(&mut out, "no file was renamed, quarantined or deleted");
+            }
+            (PanelKind::StateRepair, "migration-plan") => {
+                out.push(format!("plan_migration:schema registry {} records a version per state file; migrations are planned per file with a diff preview before the host leg applies them", s.pref("schema_registry")));
+                preview(&mut out, "no schema was migrated");
+            }
+            (PanelKind::StateRepair, "reset-plan") => {
+                out.push(format!("plan_reset:reset-to-default is per surface with confirm {}; a backup is taken first and other surfaces are untouched", s.pref("confirm_reset")));
+                preview(&mut out, "no surface was reset");
+            }
+            (PanelKind::StateRepair, "backup-plan") => {
+                out.push(format!("plan_backup:backup before repair {}, keep {} backup(s); backups are local, atomic and 0600 like the state files they protect", s.pref("backup_before_repair"), s.pref("retention_backups")));
+                preview(&mut out, "no backup was written");
+            }
+            (PanelKind::StateRepair, "integrity-plan") => {
+                out.push(format!("plan_integrity:auto repair {}; findings stay visible until the user confirms a quarantine, migration or reset plan", s.pref("auto_repair")));
+                preview(&mut out, "nothing was repaired automatically");
+            }
+            (PanelKind::Consistency, "inventory-plan") => {
+                out.push(format!("plan_inventory:{} surface(s) inventoried with card, CLI, agent, i18n and screenshot seam completeness per surface", s.items.len()));
+                preview(&mut out, "no surface was changed");
+            }
+            (PanelKind::Consistency, "seams-plan") => {
+                out.push("plan_seams:a complete surface has all five seams (card, CLI, agent verbs, chrome i18n, screenshots); missing seams are findings with severity".into());
+                preview(&mut out, "no seam was added or removed");
+            }
+            (PanelKind::Consistency, "orphans-plan") => {
+                out.push(format!("plan_orphans:orphan scan {} flags state files with no owning surface; orphans are reported, never deleted by the audit", s.pref("orphan_scan")));
+                preview(&mut out, "no state file was touched");
+            }
+            (PanelKind::Consistency, "verbs-plan") => {
+                out.push(format!("plan_verbs:duplicate agent verb detection across the catalog; agent seam included {}; duplicates are error findings for a human to resolve", s.pref("include_agent")));
+                preview(&mut out, "no verb was renamed or removed");
+            }
+            (PanelKind::Consistency, "i18n-plan") => {
+                out.push(format!("plan_i18n:chrome i18n key parity across en, es, fr, de and ar where the surrounding surface carries ar; i18n included {}", s.pref("include_i18n")));
+                preview(&mut out, "no translation was edited");
+            }
+            (PanelKind::Consistency, "gallery-plan") => {
+                out.push(format!("plan_gallery:gallery coverage compares header, references and disk counts exactly; gallery included {}; grouped entries are noted, never silently recounted", s.pref("include_gallery")));
+                preview(&mut out, "no screenshot was added or removed");
+            }
+            (PanelKind::PerfBudget, "budget-plan") => {
+                out.push(format!("plan_budget:memory budget {}MB across {} surface(s); per-surface figures are labelled estimates, not measurements", s.pref("memory_budget_mb"), s.items.len()));
+                preview(&mut out, "nothing was sampled or measured");
+            }
+            (PanelKind::PerfBudget, "startup-plan") => {
+                out.push(format!("plan_startup:startup-time budget {}ms shell-wide; per-surface startup estimates show where the budget would go", s.pref("startup_budget_ms")));
+                preview(&mut out, "no startup was timed live");
+            }
+            (PanelKind::PerfBudget, "frame-plan") => {
+                out.push(format!("plan_frame:animation frame budget {}ms with animation {}; reduced or off animation is the tightening direction", s.pref("frame_budget_ms"), s.pref("animation_mode")));
+                preview(&mut out, "no frame was rendered or timed");
+            }
+            (PanelKind::PerfBudget, "warnings-plan") => {
+                out.push(format!("plan_warnings:warn on exceed {}, thresholds {}% cpu and {}% memory of budget; warnings are advisory, never kill or throttle a surface", s.pref("warn_on_exceed"), s.pref("cpu_warn_pct"), s.pref("memory_warn_pct")));
+                preview(&mut out, "no warning was raised live");
+            }
+            (PanelKind::PerfBudget, "surfaces-plan") => {
+                out.push("plan_surfaces:per-surface memory, CPU and startup budgets rank the heavy surfaces first so optimisation targets estimates honestly".into());
+                preview(&mut out, "no surface was profiled");
+            }
+            (PanelKind::PerfBudget, "honesty-plan") => {
+                out.push(format!("plan_honesty:estimate labels {}; budgets are planning figures until the measurement host leg exists, and no telemetry leaves the device", s.pref("estimate_labels")));
+                preview(&mut out, "nothing was collected or sent");
+            }
+            (PanelKind::GuestSession, "guest-plan") => {
+                out.push(format!("plan_guest:guest sessions {}, guest network {}, storage {}MB, timeout {} min; starting a guest session is a display-manager leg action", s.pref("guest_sessions"), s.pref("guest_network"), s.pref("guest_storage_mb"), s.pref("session_timeout_minutes")));
+                preview(&mut out, "no guest session was started");
+            }
+            (PanelKind::GuestSession, "isolation-plan") => {
+                out.push(format!("plan_isolation:per-user shell state isolation {}; each account keeps its own panels, layout and history, guest state is always isolated", s.pref("isolate_state")));
+                preview(&mut out, "no state was copied between users");
+            }
+            (PanelKind::GuestSession, "shared-plan") => {
+                out.push(format!("plan_shared:shared-device rules {}; shared accounts see shared surfaces only and never another user's isolated state", s.pref("shared_device")));
+                preview(&mut out, "no shared session was opened");
+            }
+            (PanelKind::GuestSession, "switching-plan") => {
+                out.push(format!("plan_switching:account switching allowed {}, linked to session/power {}; switching is a session-leg plan with confirmations there", s.pref("allow_switching"), s.pref("link_session_power")));
+                preview(&mut out, "no account was switched");
+            }
+            (PanelKind::GuestSession, "wipe-plan") => {
+                out.push(format!("plan_wipe:wipe guest state on sign-out {}; wiping is a session-leg plan, the panel never deletes another user's state", s.pref("wipe_on_signout")));
+                preview(&mut out, "nothing was wiped or deleted");
+            }
+            (PanelKind::GuestSession, "privacy-plan") => {
+                out.push("plan_privacy:no credential is handled here; account labels are redacted for agents and guest isolation cannot be weakened by an agent".into());
+                preview(&mut out, "no credential was read or stored");
+            }
             (PanelKind::Oobe, "steps-plan") => {
                 out.push(format!("plan_steps:language, keyboard, network, account, privacy, apps, finish; current {}; completed {}", s.pref("current_step"), s.pref("completed")));
                 preview(
@@ -4157,6 +5081,7 @@ impl PanelSurface {
                             | PanelKind::SessionPower
                             | PanelKind::WindowRules
                             | PanelKind::A11yShortcuts
+                            | PanelKind::Extensions
                     )
                 {
                     return Err(refuse_loosen(name, "removing panel entries"));
@@ -4202,10 +5127,16 @@ impl PanelSurface {
                         | PanelKind::Kiosk
                         | PanelKind::Diagnostics
                         | PanelKind::A11yShortcuts
+                        | PanelKind::Extensions
+                        | PanelKind::HostLegs
+                        | PanelKind::StateRepair
+                        | PanelKind::Consistency
+                        | PanelKind::PerfBudget
+                        | PanelKind::GuestSession
                 ) {
                     return Err(format!(
                         "{name} clear refused: at least one {} must remain; remove entries one at a time or reset",
-                        match kind { PanelKind::TaskView => "desktop", PanelKind::Greeter => "user", PanelKind::Flyout => "device", PanelKind::SearchProviders => "provider (disable providers instead)", PanelKind::InputMethod => "input method (disable methods instead)", PanelKind::Kiosk => "kiosk app (kiosk cannot be cleared)", PanelKind::Diagnostics => "component (diagnostics cannot be cleared)", PanelKind::A11yShortcuts => "shortcut (disable shortcuts instead)", _ => "step" }
+                        match kind { PanelKind::TaskView => "desktop", PanelKind::Greeter => "user", PanelKind::Flyout => "device", PanelKind::SearchProviders => "provider (disable providers instead)", PanelKind::InputMethod => "input method (disable methods instead)", PanelKind::Kiosk => "kiosk app (kiosk cannot be cleared)", PanelKind::Diagnostics => "component (diagnostics cannot be cleared)", PanelKind::A11yShortcuts => "shortcut (disable shortcuts instead)", PanelKind::Extensions => "extension (inventory cannot be cleared)", PanelKind::HostLegs => "host leg (registry cannot be cleared)", PanelKind::StateRepair => "state file (repair inventory cannot be cleared)", PanelKind::Consistency => "surface (audit inventory cannot be cleared)", PanelKind::PerfBudget => "budget (budgets cannot be cleared)", PanelKind::GuestSession => "account (accounts cannot be cleared)", _ => "step" }
                     ));
                 }
                 let n = match kind {
@@ -4802,6 +5733,199 @@ fn apply_set(
                     "{name} shortcut {target} {scope} stored: {value} (plan only)"
                 ));
             }
+            (PanelKind::Extensions, "enabled")
+            | (PanelKind::Extensions, "trust")
+            | (PanelKind::Extensions, "caps") => {
+                if !allow_loosen
+                    && ((scope == "enabled" && value == "true")
+                        || scope == "trust"
+                        || (scope == "caps" && value != "none"))
+                {
+                    return Err(refuse_loosen(
+                        name,
+                        "enabling an extension, changing trust or granting capabilities",
+                    ));
+                }
+                let host_on = state.pref("enabled") == "true";
+                let signature_required = state.pref("require_signature") == "true";
+                let item = state
+                    .items
+                    .iter_mut()
+                    .find(|i| i.split(':').next() == Some(target))
+                    .ok_or_else(|| format!("{name} {scope} refused: no extension {target:?}"))?;
+                let mut p: Vec<String> = item.split(':').map(str::to_string).collect();
+                match scope {
+                    "enabled" => {
+                        if !matches!(value, "true" | "false") {
+                            return Err(format!("{name} enabled refused: expected true or false"));
+                        }
+                        if value == "true" {
+                            if !host_on {
+                                return Err(format!(
+                                    "{name} enabled refused: the extension host is off; the user enables the host first"
+                                ));
+                            }
+                            if signature_required && p[4] != "signed" {
+                                return Err(format!(
+                                    "{name} enabled refused: signature required and this extension is {}",
+                                    p[4]
+                                ));
+                            }
+                        }
+                        p[3] = if value == "true" {
+                            "enabled".into()
+                        } else {
+                            "disabled".into()
+                        };
+                    }
+                    "trust" => p[4] = value.to_string(),
+                    _ => p[5] = value.to_string(),
+                }
+                *item = validate_item(kind, &p.join(":"))?;
+                return Ok(format!(
+                    "{name} extension {target} {scope} stored: {value} (manifest only, nothing executed)"
+                ));
+            }
+            (PanelKind::HostLegs, "health")
+            | (PanelKind::HostLegs, "fallback")
+            | (PanelKind::HostLegs, "probe") => {
+                if !allow_loosen && matches!(scope, "health" | "probe") {
+                    return Err(refuse_loosen(
+                        name,
+                        "setting leg health or probe kind (agents cannot fake health or execute probes)",
+                    ));
+                }
+                let rank = |v: &str| match v {
+                    "block" => 2,
+                    "ask" => 1,
+                    _ => 0,
+                };
+                let item = state
+                    .items
+                    .iter_mut()
+                    .find(|i| i.split(':').next() == Some(target))
+                    .ok_or_else(|| format!("{name} {scope} refused: no host leg {target:?}"))?;
+                if !allow_loosen && scope == "fallback" {
+                    let old = item.split(':').nth(3).unwrap_or("degrade");
+                    if rank(value) < rank(old) {
+                        return Err(refuse_loosen(name, "weakening a leg fallback"));
+                    }
+                }
+                let idx = match scope {
+                    "health" => 2,
+                    "fallback" => 3,
+                    _ => 4,
+                };
+                let mut p: Vec<String> = item.split(':').map(str::to_string).collect();
+                p[idx] = value.to_string();
+                *item = validate_item(kind, &p.join(":"))?;
+                return Ok(format!(
+                    "{name} leg {target} {scope} stored: {value} (plan data only)"
+                ));
+            }
+            (PanelKind::StateRepair, "status") | (PanelKind::StateRepair, "action") => {
+                if !allow_loosen && (scope == "status" || value != "scan") {
+                    return Err(refuse_loosen(
+                        name,
+                        "setting state-file status or choosing a repair (agents cannot fake integrity or execute repairs/resets)",
+                    ));
+                }
+                let idx = if scope == "status" { 3 } else { 4 };
+                let item = state
+                    .items
+                    .iter_mut()
+                    .find(|i| i.split(':').next() == Some(target))
+                    .ok_or_else(|| format!("{name} {scope} refused: no state file {target:?}"))?;
+                let mut p: Vec<String> = item.split(':').map(str::to_string).collect();
+                p[idx] = value.to_string();
+                *item = validate_item(kind, &p.join(":"))?;
+                return Ok(format!(
+                    "{name} statefile {target} {scope} stored: {value} (plan only)"
+                ));
+            }
+            (PanelKind::Consistency, "severity") | (PanelKind::Consistency, "seams") => {
+                if !allow_loosen {
+                    return Err(refuse_loosen(
+                        name,
+                        "setting finding severity or seam count (agents cannot fake a clean audit)",
+                    ));
+                }
+                let idx = if scope == "severity" { 3 } else { 2 };
+                let item = state
+                    .items
+                    .iter_mut()
+                    .find(|i| i.split(':').next() == Some(target))
+                    .ok_or_else(|| format!("{name} {scope} refused: no surface {target:?}"))?;
+                let mut p: Vec<String> = item.split(':').map(str::to_string).collect();
+                p[idx] = value.to_string();
+                *item = validate_item(kind, &p.join(":"))?;
+                return Ok(format!(
+                    "{name} surface {target} {scope} stored: {value} (report only)"
+                ));
+            }
+            (PanelKind::PerfBudget, "memory")
+            | (PanelKind::PerfBudget, "cpu")
+            | (PanelKind::PerfBudget, "startup")
+            | (PanelKind::PerfBudget, "status") => {
+                if !allow_loosen {
+                    return Err(refuse_loosen(
+                        name,
+                        "setting budget estimates or status (agents cannot fake measurements)",
+                    ));
+                }
+                let idx = match scope {
+                    "memory" => 2,
+                    "cpu" => 3,
+                    "startup" => 4,
+                    _ => 5,
+                };
+                let item = state
+                    .items
+                    .iter_mut()
+                    .find(|i| i.split(':').next() == Some(target))
+                    .ok_or_else(|| format!("{name} {scope} refused: no budget {target:?}"))?;
+                let mut p: Vec<String> = item.split(':').map(str::to_string).collect();
+                p[idx] = value.to_string();
+                *item = validate_item(kind, &p.join(":"))?;
+                return Ok(format!(
+                    "{name} budget {target} {scope} stored: {value} (estimate)"
+                ));
+            }
+            (PanelKind::GuestSession, "state") | (PanelKind::GuestSession, "isolation") => {
+                let guest_on = state.pref("guest_sessions") == "true";
+                let item = state
+                    .items
+                    .iter_mut()
+                    .find(|i| i.split(':').next() == Some(target))
+                    .ok_or_else(|| format!("{name} {scope} refused: no account {target:?}"))?;
+                if !allow_loosen {
+                    let is_guest = item.split(':').nth(2) == Some("guest");
+                    if (scope == "state" && value != "disabled" && is_guest)
+                        || (scope == "isolation" && value == "shared")
+                    {
+                        return Err(refuse_loosen(
+                            name,
+                            "enabling a guest session or weakening isolation",
+                        ));
+                    }
+                }
+                if scope == "state"
+                    && value != "disabled"
+                    && item.split(':').nth(2) == Some("guest")
+                    && !guest_on
+                {
+                    return Err(format!(
+                        "{name} state refused: guest sessions are off; the user enables them first"
+                    ));
+                }
+                let idx = if scope == "state" { 4 } else { 3 };
+                let mut p: Vec<String> = item.split(':').map(str::to_string).collect();
+                p[idx] = value.to_string();
+                *item = validate_item(kind, &p.join(":"))?;
+                return Ok(format!(
+                    "{name} account {target} {scope} stored: {value} (plan only)"
+                ));
+            }
             (PanelKind::Oobe, "state") => {
                 if target == "privacy" && value == "skipped" {
                     return Err(format!(
@@ -4938,6 +6062,11 @@ fn apply_set(
                     | "high_contrast"
                     | "sticky_keys"
                     | "show_hints"
+                    | "auto_update"
+                    | "auto_repair"
+                    | "guest_sessions"
+                    | "shared_device"
+                    | "allow_switching"
             );
         let weakening = canonical == "false"
             && old == "true"
@@ -4969,6 +6098,23 @@ fn apply_set(
                     | "conflict_check"
                     | "export_redacted"
                     | "estimate_labels"
+                    | "require_signature"
+                    | "install_requires_confirm"
+                    | "journal_enabled"
+                    | "confirm_before_execute"
+                    | "redact_journal"
+                    | "backup_before_repair"
+                    | "confirm_reset"
+                    | "scan_on_start"
+                    | "schema_registry"
+                    | "include_gallery"
+                    | "include_i18n"
+                    | "include_agent"
+                    | "orphan_scan"
+                    | "warn_on_exceed"
+                    | "isolate_state"
+                    | "wipe_on_signout"
+                    | "link_session_power"
             );
         let growing = matches!(
             key,
@@ -4997,6 +6143,18 @@ fn apply_set(
                 | "magnifier_level"
                 | "narrator_rate"
                 | "idle_reset_minutes"
+                | "max_extensions"
+                | "journal_retention_days"
+                | "timeout_secs"
+                | "retention_backups"
+                | "max_findings"
+                | "memory_budget_mb"
+                | "startup_budget_ms"
+                | "frame_budget_ms"
+                | "cpu_warn_pct"
+                | "memory_warn_pct"
+                | "guest_storage_mb"
+                | "session_timeout_minutes"
         ) && canonical.parse::<i64>().unwrap_or(0) > old.parse::<i64>().unwrap_or(0);
         let exposing = (key == "location_mode" && canonical != "none")
             || (key == "city" && !canonical.is_empty())
@@ -5049,6 +6207,13 @@ fn apply_set(
                     | "exit_gesture"
                     | "contrast_theme"
                     | "export_format"
+                    | "sandbox_mode"
+                    | "update_channel"
+                    | "probe_mode"
+                    | "fallback_mode"
+                    | "quarantine_mode"
+                    | "severity_floor"
+                    | "guest_network"
             ) && canonical != old)
             || (key == "safe_search" && safe_search_rank(&canonical) > safe_search_rank(&old));
         if enabling || weakening || growing || exposing {
@@ -5151,6 +6316,61 @@ fn apply_set(
     {
         return Err(format!(
             "{name} counters_enabled refused: estimate labels must stay on"
+        ));
+    }
+    if kind == PanelKind::Extensions && key == "max_extensions" {
+        let cap: usize = canonical.parse().unwrap_or(0);
+        if cap < state.items.len() {
+            return Err(format!(
+                "{name} max_extensions={cap} is out of bounds ({} extension(s) inventoried); refusing, not clamping",
+                state.items.len()
+            ));
+        }
+    }
+    if kind == PanelKind::PerfBudget && key == "animation_mode" && !allow_loosen {
+        let rank = |v: &str| match v {
+            "full" => 2,
+            "reduced" => 1,
+            _ => 0,
+        };
+        if rank(&canonical) > rank(state.pref("animation_mode")) {
+            return Err(refuse_loosen(name, "raising the animation mode"));
+        }
+    }
+    if kind == PanelKind::GuestSession
+        && key == "guest_sessions"
+        && canonical == "true"
+        && state.pref("isolate_state") != "true"
+    {
+        return Err(format!(
+            "{name} guest_sessions refused: guest state isolation must stay on"
+        ));
+    }
+    if kind == PanelKind::GuestSession
+        && key == "isolate_state"
+        && canonical == "false"
+        && state.pref("guest_sessions") == "true"
+    {
+        return Err(format!(
+            "{name} isolate_state refused: disable guest sessions before weakening isolation"
+        ));
+    }
+    if kind == PanelKind::StateRepair
+        && key == "auto_repair"
+        && canonical == "true"
+        && (state.pref("backup_before_repair") != "true" || state.pref("confirm_reset") != "true")
+    {
+        return Err(format!(
+            "{name} auto_repair refused: backup-before-repair and confirm-reset must stay on"
+        ));
+    }
+    if kind == PanelKind::HostLegs
+        && key == "probe_mode"
+        && canonical == "manual"
+        && state.pref("confirm_before_execute") != "true"
+    {
+        return Err(format!(
+            "{name} probe_mode refused: manual probes need confirm-before-execute"
         ));
     }
     state.set_pref(key, canonical.clone());
@@ -5830,6 +7050,179 @@ fn apply_add(kind: PanelKind, state: &mut PanelState, value: &str) -> Result<Str
                 "{name} shortcut a11y{next_id} added stored (disabled)"
             ))
         }
+        PanelKind::Extensions => {
+            let parts: Vec<&str> = value.split(':').collect();
+            if parts.len() != 2 || state.items.len() >= 64 {
+                return Err(format!(
+                    "{name} add refused: use <label>:<x.y.z version> (64 manifests max; added disabled, unsigned, no capabilities)"
+                ));
+            }
+            let cap: usize = state.pref("max_extensions").parse().unwrap_or(16);
+            if state.items.len() >= cap {
+                return Err(format!(
+                    "{name} add refused: extension cap {cap} reached; refusing, not evicting"
+                ));
+            }
+            let next_id = state
+                .items
+                .iter()
+                .filter_map(|i| {
+                    i.split(':')
+                        .next()?
+                        .strip_prefix("ext")?
+                        .parse::<u64>()
+                        .ok()
+                })
+                .max()
+                .unwrap_or(0)
+                + 1;
+            let record = format!(
+                "ext{next_id}:{}:{}:disabled:unsigned:none",
+                parts[0], parts[1]
+            );
+            validate_item(kind, &record)?;
+            state.items.push(record);
+            Ok(format!(
+                "{name} extension ext{next_id} added stored (disabled, unsigned, manifest only)"
+            ))
+        }
+        PanelKind::HostLegs => {
+            let parts: Vec<&str> = value.split(':').collect();
+            if parts.len() != 2 || state.items.len() >= 32 {
+                return Err(format!(
+                    "{name} add refused: use <label>:<dbus|command|env|file|session> (32 legs max)"
+                ));
+            }
+            let next_id = state
+                .items
+                .iter()
+                .filter_map(|i| {
+                    i.split(':')
+                        .next()?
+                        .strip_prefix("leg")?
+                        .parse::<u64>()
+                        .ok()
+                })
+                .max()
+                .unwrap_or(0)
+                + 1;
+            let record = format!("leg{next_id}:{}:unknown:degrade:{}", parts[0], parts[1]);
+            validate_item(kind, &record)?;
+            state.items.push(record);
+            Ok(format!(
+                "{name} leg leg{next_id} added stored (health unknown, plan data only)"
+            ))
+        }
+        PanelKind::StateRepair => {
+            let parts: Vec<&str> = value.split(':').collect();
+            if parts.len() != 2 || state.items.len() >= 128 {
+                return Err(format!(
+                    "{name} add refused: use <label>:<schema version> (128 state files max; paths never stored)"
+                ));
+            }
+            let next_id = state
+                .items
+                .iter()
+                .filter_map(|i| {
+                    i.split(':')
+                        .next()?
+                        .strip_prefix("state")?
+                        .parse::<u64>()
+                        .ok()
+                })
+                .max()
+                .unwrap_or(0)
+                + 1;
+            let record = format!("state{next_id}:{}:{}:unknown:scan", parts[0], parts[1]);
+            validate_item(kind, &record)?;
+            state.items.push(record);
+            Ok(format!(
+                "{name} statefile state{next_id} added stored (unknown, scan planned)"
+            ))
+        }
+        PanelKind::Consistency => {
+            let parts: Vec<&str> = value.split(':').collect();
+            if parts.len() != 2 || state.items.len() >= 128 {
+                return Err(format!(
+                    "{name} add refused: use <label>:<missing-seam|orphan-state|duplicate-verb|i18n-parity|gallery-gap> (128 surfaces max)"
+                ));
+            }
+            let next_id = state
+                .items
+                .iter()
+                .filter_map(|i| {
+                    i.split(':')
+                        .next()?
+                        .strip_prefix("surface")?
+                        .parse::<u64>()
+                        .ok()
+                })
+                .max()
+                .unwrap_or(0)
+                + 1;
+            let record = format!("surface{next_id}:{}:0:warning:{}", parts[0], parts[1]);
+            validate_item(kind, &record)?;
+            state.items.push(record);
+            Ok(format!(
+                "{name} surface surface{next_id} added stored (finding, report only)"
+            ))
+        }
+        PanelKind::PerfBudget => {
+            if value.is_empty() || value.contains(':') || state.items.len() >= 64 {
+                return Err(format!(
+                    "{name} add refused: use a surface label without ':' (64 budgets max)"
+                ));
+            }
+            let next_id = state
+                .items
+                .iter()
+                .filter_map(|i| {
+                    i.split(':')
+                        .next()?
+                        .strip_prefix("budget")?
+                        .parse::<u64>()
+                        .ok()
+                })
+                .max()
+                .unwrap_or(0)
+                + 1;
+            let record = format!("budget{next_id}:{value}:0:0:0:unknown");
+            validate_item(kind, &record)?;
+            state.items.push(record);
+            Ok(format!(
+                "{name} budget budget{next_id} added stored (estimate unknown)"
+            ))
+        }
+        PanelKind::GuestSession => {
+            let parts: Vec<&str> = value.split(':').collect();
+            if parts.len() != 2 || state.items.len() >= 32 {
+                return Err(format!(
+                    "{name} add refused: use <label>:<admin|standard|guest|shared> (32 accounts max; added isolated and disabled)"
+                ));
+            }
+            let next_id = state
+                .items
+                .iter()
+                .filter_map(|i| {
+                    i.split(':')
+                        .next()?
+                        .strip_prefix("account")?
+                        .parse::<u64>()
+                        .ok()
+                })
+                .max()
+                .unwrap_or(0)
+                + 1;
+            let record = format!(
+                "account{next_id}:{}:{}:isolated:disabled",
+                parts[0], parts[1]
+            );
+            validate_item(kind, &record)?;
+            state.items.push(record);
+            Ok(format!(
+                "{name} account account{next_id} added stored (isolated, disabled, plan only)"
+            ))
+        }
         PanelKind::Oobe => {
             // label (optional extra step, skippable)
             if value.is_empty() || value.contains(':') || value.chars().count() > 40 {
@@ -5865,6 +7258,16 @@ fn apply_add(kind: PanelKind, state: &mut PanelState, value: &str) -> Result<Str
 
 fn apply_remove(kind: PanelKind, state: &mut PanelState, value: &str) -> Result<String, String> {
     let name = kind.name();
+    if kind == PanelKind::HostLegs && matches!(value, "compositor" | "session") {
+        return Err(format!(
+            "{name} remove refused: the {value} leg cannot be removed from the registry"
+        ));
+    }
+    if kind == PanelKind::GuestSession && value == "primary" {
+        return Err(format!(
+            "{name} remove refused: the primary account cannot be removed"
+        ));
+    }
     if kind == PanelKind::SessionPower && value == "lock" {
         return Err(format!(
             "{name} remove refused: the lock action cannot be removed"
@@ -6062,7 +7465,7 @@ pub fn parse_panel_action(
         }),
         "reset" => Ok(PanelAction::Reset),
         other => Err(format!(
-            "unknown panel op {other:?}: use set|add|remove|move|clear|reset (no capture, paste, insert, share-send, unlock, credential, PIN, print-execute, cancel-execute, launch, open-file, search-execute, power, sign-out, switch-user, kiosk-exit or layout-import-execute op exists)"
+            "unknown panel op {other:?}: use set|add|remove|move|clear|reset (no capture, paste, insert, share-send, unlock, credential, PIN, print-execute, cancel-execute, launch, open-file, search-execute, power, sign-out, switch-user, kiosk-exit, layout-import-execute, extension-execute, probe-execute, repair-execute, reset-execute or delete op exists)"
         )),
     }
 }
@@ -7506,6 +8909,405 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn shell_next27_extension_host_depth() {
+        let mut s = PanelSurface::in_memory(PanelKind::Extensions);
+        assert_eq!(s.state.pref("enabled"), "false");
+        assert_eq!(s.state.pref("network_default"), "deny");
+        // Enabling needs host on + signed + no network/filesystem caps.
+        assert!(!s.apply(set("enabled:ext-notes", "true"), true).is_applied());
+        assert!(s.apply(set("enabled", "true"), true).is_applied());
+        assert!(s.apply(set("enabled:ext-notes", "true"), true).is_applied());
+        assert!(!s
+            .apply(set("enabled:ext-weather", "true"), true)
+            .is_applied());
+        assert!(!s
+            .apply(set("enabled:ext-legacy", "true"), true)
+            .is_applied());
+        assert!(!s.apply(set("network_default", "allow"), true).is_applied());
+        assert!(!s
+            .apply(set("credential_access", "allow"), true)
+            .is_applied());
+        assert!(!s
+            .apply(set("caps:ext-clock", "credentials"), true)
+            .is_applied());
+        assert!(!s.apply(set("max_extensions", "2"), true).is_applied());
+        assert!(s
+            .apply(
+                PanelAction::Add {
+                    value: "Calendar pack:1.0.0".into()
+                },
+                true
+            )
+            .is_applied());
+        assert!(!s
+            .apply(PanelAction::Clear { value: "".into() }, true)
+            .is_applied());
+        let mut a = PanelSurface::in_memory(PanelKind::Extensions);
+        assert!(!a.apply(set("enabled", "true"), false).is_applied());
+        assert!(!a
+            .apply(set("enabled:ext-notes", "true"), false)
+            .is_applied());
+        assert!(!a
+            .apply(set("caps:ext-clock", "network"), false)
+            .is_applied());
+        assert!(a.apply(set("caps:ext-weather", "none"), false).is_applied());
+        assert!(!a
+            .apply(set("trust:ext-weather", "signed"), false)
+            .is_applied());
+        assert!(!a
+            .apply(set("require_signature", "false"), false)
+            .is_applied());
+        assert!(!a.apply(set("auto_update", "true"), false).is_applied());
+        assert!(!a
+            .apply(set("sandbox_mode", "capability"), false)
+            .is_applied());
+        assert!(a.agent_rows().iter().all(|r| !r.contains("Weather")));
+        for plan in [
+            "inventory-plan",
+            "manifest-plan",
+            "sandbox-plan",
+            "install-plan",
+            "enable-plan",
+            "trust-plan",
+        ] {
+            assert!(
+                s.plan_rows(plan, "")
+                    .iter()
+                    .any(|r| r.contains("preview only")),
+                "{plan}"
+            );
+        }
+        assert!(parse_panel_action("execute-extension", "", "", 0).is_err());
+        assert!(parse_panel_action("grant", "", "", 0).is_err());
+    }
+    #[test]
+    fn shell_next27_host_leg_executor_depth() {
+        let mut s = PanelSurface::in_memory(PanelKind::HostLegs);
+        assert_eq!(s.state.items.len(), 9);
+        assert!(s
+            .plan_rows("probe-plan", "")
+            .iter()
+            .any(|r| r.contains("lpstat -r") && r.contains("org.freedesktop.login1")));
+        assert!(s.apply(set("health:cups", "ok"), true).is_applied());
+        assert!(s.apply(set("fallback:cups", "block"), true).is_applied());
+        assert!(!s
+            .apply(
+                PanelAction::Remove {
+                    value: "compositor".into()
+                },
+                true
+            )
+            .is_applied());
+        assert!(!s
+            .apply(PanelAction::Clear { value: "".into() }, true)
+            .is_applied());
+        assert!(s
+            .apply(
+                PanelAction::Add {
+                    value: "Bluetooth leg:dbus".into()
+                },
+                true
+            )
+            .is_applied());
+        let mut a = PanelSurface::in_memory(PanelKind::HostLegs);
+        assert!(!a.apply(set("health:cups", "ok"), false).is_applied());
+        assert!(!a.apply(set("probe:cups", "dbus"), false).is_applied());
+        assert!(!a
+            .apply(set("fallback:kiosk", "degrade"), false)
+            .is_applied());
+        assert!(a.apply(set("fallback:cups", "ask"), false).is_applied());
+        assert!(!a.apply(set("journal_enabled", "false"), false).is_applied());
+        assert!(!a
+            .apply(set("confirm_before_execute", "false"), false)
+            .is_applied());
+        assert!(!a.apply(set("probe_mode", "manual"), false).is_applied());
+        assert!(!a.apply(set("timeout_secs", "999"), false).is_applied());
+        for plan in [
+            "registry-plan",
+            "probe-plan",
+            "health-plan",
+            "fallback-plan",
+            "journal-plan",
+            "executor-plan",
+        ] {
+            assert!(
+                s.plan_rows(plan, "")
+                    .iter()
+                    .any(|r| r.contains("preview only")),
+                "{plan}"
+            );
+        }
+        assert!(parse_panel_action("probe", "", "", 0).is_err());
+        assert!(parse_panel_action("execute", "", "", 0).is_err());
+    }
+    #[test]
+    fn shell_next27_state_repair_depth() {
+        let mut s = PanelSurface::in_memory(PanelKind::StateRepair);
+        assert!(s.state_rows().iter().any(|r| r.contains("corrupt:1")));
+        assert!(s
+            .apply(set("action:clipboard_panel", "backup"), true)
+            .is_applied());
+        assert!(s
+            .apply(
+                PanelAction::Add {
+                    value: "Tray overflow state:1".into()
+                },
+                true
+            )
+            .is_applied());
+        assert!(!s
+            .apply(PanelAction::Clear { value: "".into() }, true)
+            .is_applied());
+        let mut a = PanelSurface::in_memory(PanelKind::StateRepair);
+        assert!(!a
+            .apply(set("status:clipboard_panel", "ok"), false)
+            .is_applied());
+        assert!(!a
+            .apply(set("action:clipboard_panel", "quarantine"), false)
+            .is_applied());
+        assert!(!a
+            .apply(set("action:clipboard_panel", "reset"), false)
+            .is_applied());
+        assert!(a
+            .apply(set("action:clipboard_panel", "scan"), false)
+            .is_applied());
+        assert!(!a.apply(set("auto_repair", "true"), false).is_applied());
+        assert!(!a
+            .apply(set("backup_before_repair", "false"), false)
+            .is_applied());
+        assert!(!a.apply(set("confirm_reset", "false"), false).is_applied());
+        assert!(a
+            .agent_rows()
+            .iter()
+            .all(|r| !r.contains("Clipboard panel")));
+        for plan in [
+            "scan-plan",
+            "quarantine-plan",
+            "migration-plan",
+            "reset-plan",
+            "backup-plan",
+            "integrity-plan",
+        ] {
+            assert!(
+                s.plan_rows(plan, "")
+                    .iter()
+                    .any(|r| r.contains("preview only")),
+                "{plan}"
+            );
+        }
+        assert!(parse_panel_action("repair", "", "", 0).is_err());
+        assert!(parse_panel_action("delete", "", "", 0).is_err());
+    }
+    #[test]
+    fn shell_next27_consistency_audit_depth() {
+        let mut s = PanelSurface::in_memory(PanelKind::Consistency);
+        assert!(s.state_rows().iter().any(|r| r.contains("findings:4")));
+        assert!(!s.apply(set("auto_fix", "true"), true).is_applied());
+        assert!(s.apply(set("seams:legacy-widgets", "5"), true).is_applied());
+        assert!(!s.apply(set("seams:legacy-widgets", "9"), true).is_applied());
+        assert!(s
+            .apply(
+                PanelAction::Add {
+                    value: "New surface:missing-seam".into()
+                },
+                true
+            )
+            .is_applied());
+        assert!(!s
+            .apply(PanelAction::Clear { value: "".into() }, true)
+            .is_applied());
+        let mut a = PanelSurface::in_memory(PanelKind::Consistency);
+        assert!(!a.apply(set("severity:dup-verb", "ok"), false).is_applied());
+        assert!(!a
+            .apply(set("seams:legacy-widgets", "5"), false)
+            .is_applied());
+        assert!(!a.apply(set("include_gallery", "false"), false).is_applied());
+        assert!(!a.apply(set("orphan_scan", "false"), false).is_applied());
+        assert!(!a.apply(set("severity_floor", "error"), false).is_applied());
+        for plan in [
+            "inventory-plan",
+            "seams-plan",
+            "orphans-plan",
+            "verbs-plan",
+            "i18n-plan",
+            "gallery-plan",
+        ] {
+            assert!(
+                s.plan_rows(plan, "")
+                    .iter()
+                    .any(|r| r.contains("preview only")),
+                "{plan}"
+            );
+        }
+    }
+    #[test]
+    fn shell_next27_perf_budget_depth() {
+        let mut s = PanelSurface::in_memory(PanelKind::PerfBudget);
+        assert!(s.state_rows().iter().any(|r| r.contains("over:1")));
+        assert!(s
+            .state_rows()
+            .iter()
+            .any(|r| r.contains("labelled estimates")));
+        assert!(s.apply(set("memory:widgets", "120"), true).is_applied());
+        assert!(!s.apply(set("cpu:widgets", "101"), true).is_applied());
+        assert!(s
+            .apply(
+                PanelAction::Add {
+                    value: "Tray overflow".into()
+                },
+                true
+            )
+            .is_applied());
+        assert!(!s
+            .apply(PanelAction::Clear { value: "".into() }, true)
+            .is_applied());
+        let mut a = PanelSurface::in_memory(PanelKind::PerfBudget);
+        assert!(!a.apply(set("status:widgets", "within"), false).is_applied());
+        assert!(!a.apply(set("memory:widgets", "10"), false).is_applied());
+        assert!(!a.apply(set("memory_budget_mb", "4096"), false).is_applied());
+        assert!(a.apply(set("memory_budget_mb", "256"), false).is_applied());
+        assert!(!a.apply(set("estimate_labels", "false"), false).is_applied());
+        assert!(a
+            .apply(set("animation_mode", "reduced"), false)
+            .is_applied());
+        assert!(!a.apply(set("animation_mode", "full"), false).is_applied());
+        for plan in [
+            "budget-plan",
+            "startup-plan",
+            "frame-plan",
+            "warnings-plan",
+            "surfaces-plan",
+            "honesty-plan",
+        ] {
+            assert!(
+                s.plan_rows(plan, "")
+                    .iter()
+                    .any(|r| r.contains("preview only")),
+                "{plan}"
+            );
+        }
+    }
+    #[test]
+    fn shell_next27_guest_session_depth() {
+        let mut s = PanelSurface::in_memory(PanelKind::GuestSession);
+        assert_eq!(s.state.pref("guest_sessions"), "false");
+        assert!(!s.apply(set("state:guest", "available"), true).is_applied());
+        assert!(s.apply(set("guest_sessions", "true"), true).is_applied());
+        assert!(s.apply(set("state:guest", "available"), true).is_applied());
+        assert!(!s.apply(set("isolation:guest", "shared"), true).is_applied());
+        assert!(!s.apply(set("isolate_state", "false"), true).is_applied());
+        assert!(!s
+            .apply(
+                PanelAction::Remove {
+                    value: "primary".into()
+                },
+                true
+            )
+            .is_applied());
+        assert!(!s
+            .apply(PanelAction::Clear { value: "".into() }, true)
+            .is_applied());
+        let mut a = PanelSurface::in_memory(PanelKind::GuestSession);
+        assert!(!a.apply(set("guest_sessions", "true"), false).is_applied());
+        assert!(!a.apply(set("state:guest", "available"), false).is_applied());
+        assert!(!a
+            .apply(set("isolation:family", "shared"), false)
+            .is_applied());
+        assert!(!a.apply(set("isolate_state", "false"), false).is_applied());
+        assert!(!a.apply(set("wipe_on_signout", "false"), false).is_applied());
+        assert!(!a.apply(set("guest_network", "allow"), false).is_applied());
+        assert!(!a.apply(set("shared_device", "true"), false).is_applied());
+        assert!(a.agent_rows().iter().all(|r| !r.contains("Family")));
+        for plan in [
+            "guest-plan",
+            "isolation-plan",
+            "shared-plan",
+            "switching-plan",
+            "wipe-plan",
+            "privacy-plan",
+        ] {
+            assert!(
+                s.plan_rows(plan, "")
+                    .iter()
+                    .any(|r| r.contains("preview only")),
+                "{plan}"
+            );
+        }
+        assert!(parse_panel_action("switch-user", "", "", 0).is_err());
+        assert!(parse_panel_action("unlock", "", "", 0).is_err());
+    }
+    #[test]
+    fn shell_next27_panel_persistence_guards() {
+        let dir = std::env::temp_dir().join(format!("crabby-panels27-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let roots = BackendRoots {
+            state_dir: dir.join("applets"),
+            config_home: dir.clone(),
+        };
+        for (kind, module) in [
+            (PanelKind::Extensions, "shell_extension_host"),
+            (PanelKind::HostLegs, "host_leg_executor"),
+            (PanelKind::StateRepair, "shell_state_repair"),
+            (PanelKind::Consistency, "shell_consistency_audit"),
+            (PanelKind::PerfBudget, "shell_perf_budget"),
+            (PanelKind::GuestSession, "guest_session_depth"),
+        ] {
+            let mut surf = PanelSurface::with_roots(kind, roots.clone());
+            assert!(
+                surf.apply(PanelAction::Reset, true).is_applied(),
+                "{module}"
+            );
+            let path = state_file(&roots, module);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                    0o600,
+                    "{module}"
+                );
+            }
+            assert!(
+                PanelSurface::with_roots(kind, roots.clone())
+                    .load_error
+                    .is_none(),
+                "{module}"
+            );
+            std::fs::write(&path, format!("panel={}\nbogus=1\n", kind.name())).unwrap();
+            let mut corrupt = PanelSurface::with_roots(kind, roots.clone());
+            assert!(corrupt.load_error.is_some(), "{module}");
+            assert!(
+                !corrupt.apply(PanelAction::Reset, true).is_applied(),
+                "{module}"
+            );
+        }
+        // Hand-edited sandbox loosening and auto-fix refuse.
+        let epath = state_file(&roots, "shell_extension_host");
+        std::fs::write(&epath, "panel=extensions\nnetwork_default=allow\n").unwrap();
+        assert!(
+            PanelSurface::with_roots(PanelKind::Extensions, roots.clone())
+                .load_error
+                .is_some()
+        );
+        std::fs::write(
+            &epath,
+            "panel=extensions\nextension=ext1:Evil:1.0.0:enabled:unsigned:panel\n",
+        )
+        .unwrap();
+        assert!(
+            PanelSurface::with_roots(PanelKind::Extensions, roots.clone())
+                .load_error
+                .is_some()
+        );
+        let cpath = state_file(&roots, "shell_consistency_audit");
+        std::fs::write(&cpath, "panel=consistency\nauto_fix=true\n").unwrap();
+        assert!(PanelSurface::with_roots(PanelKind::Consistency, roots)
+            .load_error
+            .is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn shell_next26_panel_persistence_guards() {
         let dir = std::env::temp_dir().join(format!("crabby-panels26-{}", std::process::id()));
