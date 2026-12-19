@@ -42,6 +42,7 @@ use crate::a11y::{a11y_summary, audit_accessibility, A11yReport};
 use crate::annotations::{
     annotation_summary, scan_annotations, AnnotationOptions, AnnotationReport,
 };
+use crate::brackets::{diagnose as diagnose_brackets, BracketDiagnosis, DiagnoseOptions};
 use crate::breadcrumbs::{breadcrumb_trail, Crumb};
 use crate::colors::{color_summary, scan_colors, ColorScan, ColorScanOptions};
 use crate::column::ColumnSelection;
@@ -61,9 +62,11 @@ use crate::macros::{expand_macro, MacroLibrary, PlaybackPlan};
 use crate::merge3::{merge3, MergeOptions, MergeOutcome};
 use crate::multi_plan::{plan_template, EditPlan, TemplateOptions};
 use crate::patch::{apply_patch, parse_patch, ApplyOptions};
+use crate::phonetic::{rank_suggestions, Suggestion};
 use crate::prose::{lint_style, StyleOptions, StyleReport};
 use crate::quickfix::{parse_output as parse_quickfix_output, ParseReport as QuickfixParseReport};
 use crate::references::{find_references, rename_preview, ReferenceReport, RenamePreview};
+use crate::rope::{Rope, RopeStats};
 use crate::save::write_atomic;
 use crate::sorting::SortMode;
 use crate::spell::{check_text, Dictionary, SpellReport};
@@ -946,6 +949,27 @@ impl AgentApi {
             info(
                 "a11y_audit_tab",
                 "Accessibility audit for a tab: alt text, vague link text, empty headings, reading-order blocks (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "rope_stats_tab",
+                "Rope-core statistics for a tab: chunks, lines, fragmentation (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "bracket_diagnosis_tab",
+                "Bracket diagnosis for a tab: unmatched/mismatched/unclosed issues with positions (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "phonetic_suggestions_tab",
+                "Phonetic/keyboard-aware correction suggestions for a word against a tab's vocabulary (body grant; audited counts only)",
                 p.can_read_body,
                 false,
                 body_reason.clone(),
@@ -2886,6 +2910,91 @@ impl AgentApi {
         Ok(report)
     }
 
+    /// Rope-core statistics of a tab (Leap-12). Body grant
+    /// required (chunking derives from the text); audit counts
+    /// only.
+    pub fn rope_stats_tab(&mut self, tab: usize, now: i64) -> Result<RopeStats, String> {
+        self.body_gate("rope_stats_tab", tab, now)?;
+        self.doc_or_err("rope_stats_tab", tab, now)?;
+        // Surface refusal (e.g. text over the rope byte cap)
+        // instead of reporting zeroed stats as success.
+        let stats = match Rope::from_str(&self.editor.tabs[tab].text) {
+            Ok(r) => r.stats(),
+            Err(e) => {
+                self.log(
+                    now,
+                    "rope_stats_tab",
+                    format!("rope stats refused for tab {tab}: {e}"),
+                    false,
+                    "no state changed",
+                );
+                return Err(e);
+            }
+        };
+        self.log(
+            now,
+            "rope_stats_tab",
+            format!("rope-statsed tab {tab}: {}", stats.summary()),
+            true,
+            "no state changed",
+        );
+        Ok(stats)
+    }
+
+    /// Bracket diagnosis of a tab (Leap-12). Body grant
+    /// required (issue messages quote positions in the text);
+    /// audit counts only.
+    pub fn bracket_diagnosis_tab(
+        &mut self,
+        tab: usize,
+        now: i64,
+    ) -> Result<BracketDiagnosis, String> {
+        self.body_gate("bracket_diagnosis_tab", tab, now)?;
+        self.doc_or_err("bracket_diagnosis_tab", tab, now)?;
+        let diag = diagnose_brackets(&self.editor.tabs[tab].text, &DiagnoseOptions::default());
+        self.log(
+            now,
+            "bracket_diagnosis_tab",
+            format!("bracket-diagnosed tab {tab}: {}", diag.summary()),
+            true,
+            "no state changed",
+        );
+        Ok(diag)
+    }
+
+    /// Phonetic/keyboard-aware suggestions for `word` drawn
+    /// from a tab's own vocabulary (Leap-12). Body grant
+    /// required (suggestions are document words); the audit
+    /// carries counts only, never the query or suggestions.
+    pub fn phonetic_suggestions_tab(
+        &mut self,
+        tab: usize,
+        word: &str,
+        now: i64,
+    ) -> Result<Vec<Suggestion>, String> {
+        self.body_gate("phonetic_suggestions_tab", tab, now)?;
+        self.doc_or_err("phonetic_suggestions_tab", tab, now)?;
+        let text = &self.editor.tabs[tab].text;
+        let mut vocab: Vec<&str> = Vec::new();
+        for w in text.split(|c: char| !c.is_ascii_alphabetic()) {
+            if w.len() >= 2 && vocab.len() < 20_000 && !vocab.contains(&w) {
+                vocab.push(w);
+            }
+        }
+        let suggestions = rank_suggestions(word, vocab.iter().copied(), 10);
+        self.log(
+            now,
+            "phonetic_suggestions_tab",
+            format!(
+                "phonetic suggestions on tab {tab}: {} suggestion(s)",
+                suggestions.len()
+            ),
+            true,
+            "no state changed",
+        );
+        Ok(suggestions)
+    }
+
     /// Rename a file-backed tab's file within its own
     /// directory. `new_name` must be a plain basename (no path
     /// separators, no `.`/`..`, no Windows-illegal characters),
@@ -3997,7 +4106,20 @@ mod leap9_agent_tests {
         }
         // 46 catalog entries before Leap-9, +3 = 49, +4 in
         // Leap-10 = 53, +4 in Leap-11 = 57.
-        assert_eq!(names.len(), 57);
+        assert_eq!(names.len(), 60);
+    }
+
+    #[test]
+    fn rope_stats_oversized_tab_errors_not_zero_stats() {
+        let now = 1_700_003_100;
+        let text = "x".repeat(crate::rope::MAX_ROPE_BYTES + 1);
+        let perms = AgentPermissions {
+            can_read_body: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(editor_with(&text), perms);
+        assert!(api.rope_stats_tab(0, now).is_err());
+        assert!(api.audit().iter().any(|e| !e.ok));
     }
 }
 
@@ -4064,7 +4186,7 @@ mod leap10_agent_tests {
         ] {
             assert!(names.contains(&name), "{name}");
         }
-        assert_eq!(names.len(), 57);
+        assert_eq!(names.len(), 60);
     }
 }
 
@@ -4118,6 +4240,53 @@ mod leap11_agent_tests {
         ] {
             assert!(names.contains(&name), "{name}");
         }
-        assert_eq!(names.len(), 57);
+        assert_eq!(names.len(), 60);
+    }
+}
+
+#[cfg(test)]
+mod leap12_agent_tests {
+    use super::*;
+
+    fn editor_with(text: &str) -> Editor {
+        let mut e = Editor::new();
+        e.tabs[0] = Document::from_path(PathBuf::from("/tmp/code.rs"), text.to_string());
+        e
+    }
+
+    #[test]
+    fn leap12_verbs_gated_and_audited_without_text() {
+        let now = 1_700_003_000;
+        let text = "fn secretword() { let phone = (1; }\n";
+        let mut api = AgentApi::new(editor_with(text), AgentPermissions::default());
+        assert!(api.rope_stats_tab(0, now).is_err());
+        assert!(api.bracket_diagnosis_tab(0, now).is_err());
+        assert!(api.phonetic_suggestions_tab(0, "fone", now).is_err());
+
+        let perms = AgentPermissions {
+            can_read_body: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(editor_with(text), perms);
+        let stats = api.rope_stats_tab(0, now).unwrap();
+        assert_eq!(stats.bytes, text.len());
+        let diag = api.bracket_diagnosis_tab(0, now).unwrap();
+        assert!(!diag.is_balanced());
+        let suggestions = api.phonetic_suggestions_tab(0, "fone", now).unwrap();
+        assert!(suggestions.iter().any(|s| s.word == "phone"));
+        assert!(api.rope_stats_tab(99, now).is_err());
+        assert!(api
+            .audit()
+            .iter()
+            .all(|e| !e.detail.contains("secretword") && !e.detail.contains("fone")));
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for name in [
+            "rope_stats_tab",
+            "bracket_diagnosis_tab",
+            "phonetic_suggestions_tab",
+        ] {
+            assert!(names.contains(&name), "{name}");
+        }
+        assert_eq!(names.len(), 60);
     }
 }
