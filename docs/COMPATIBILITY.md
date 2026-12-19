@@ -45,6 +45,7 @@ gaming import <settings.txt> [--program <exe>] |
   status |
   serve --state-dir DIR [--swtpm PATH] [--timeout-secs N]
   [--execute] |
+  vm vfio <registry.txt> <name> plan|status|prepare|restore |
   learn show|consent|record-failure|record-success|recommend|
   forget|exclude|include|prune <store>`.
 `run`/`vm-run`/`open` are dry-run by default; only `--execute`
@@ -1186,6 +1187,37 @@ refuse to launch, and `assoc decide` stays decision-only.
   tests including an executed serve against a fake
   `swtpm` fixture; no live swtpm/QEMU run or guest TPM
   is proven yet — that proof is still owed.
+  Passthrough has the same managed bridge: `vm vfio
+  <registry.txt> <name> plan|status|prepare|restore
+  [--sysfs-root DIR] [--state FILE] [--romfile ADDR=FILE]...
+  [--execute]` resolves the registered spec's
+  `vfio-device`/`vfio-primary` lines (a spec with none is
+  refused with the re-register `--vfio-device` remedy for
+  every action) instead of making the operator retype the
+  addresses for raw `vfio`. `plan` prints the saved devices
+  and primary, the equivalent raw `vfio plan` command line,
+  and the raw plan itself (QEMU fragments, prepare/restore
+  steps, warnings, or every refusal), noting prepare must
+  run before `vm-run`; it creates nothing. `status` prints
+  per-device readiness from a sysfs snapshot (group, bound
+  driver, `ready`/`host-driver`/`unbound`/`missing`/
+  `boot-vga`, plus a `ready=<n>/<total>` summary) and exits
+  0 only when every device is bound to `vfio-pci`.
+  `prepare`/`restore` mirror raw execution and state
+  handling exactly — `--state FILE` required, dry-run by
+  default, original drivers recorded before prepare touches
+  sysfs, rollback attempted on prepare failure, state
+  removed after a clean restore — with two managed guards:
+  a `--romfile` (plan/prepare only) must name a spec device,
+  and restore refuses a state record naming any device
+  outside the spec, so it can never rebind a foreign
+  device. Arguments are validated strictly (exit 2) before
+  the registry is read. Evidence is fixture sysfs trees
+  plus a fake `modprobe` in the CLI tests (executed
+  prepare/restore writes land in the fixture only); no host
+  driver has been unbound through this bridge and no live
+  passthrough VM is verified — that proof is still owed on
+  real IOMMU hardware.
 - Failure learning is counts, not a model, and only as good as
   the recorded history. Signatures are stored locally only, in a
   caller-supplied store file; nothing records until consent is
