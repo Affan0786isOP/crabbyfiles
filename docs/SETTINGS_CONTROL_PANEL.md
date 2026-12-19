@@ -49,15 +49,17 @@ disagree with this section.
   0 NotImplemented; 24 admin + Credential Manager are
   confirmation-gated and danger-styled).
 - **59 core pages** (`settings_core::CORE_PAGES`) in 11 bundles:
-  1 Live, 44 Mixed, 8 Stored, 5 Sibling (Device Manager,
+  1 Live, 49 Mixed, 3 Stored, 5 Sibling (Device Manager,
   Services, Security center, Firewall, Recovery — clicking one
   asks for confirmation, then launches the sibling program),
   1 Locked. Audit invariant: a Stored page whose module has a
   host or applet backend fails `audit_catalog()` and must be
   reclassified.
-- **8 host-executor modules** (confirmed writes apply to the
+- **17 host-executor modules** (confirmed writes apply to the
   host): input, accessibility, time_language, multitasking,
-  privacy_security, search, storage, apps.
+  privacy_security, search, storage, apps, accounts, devices,
+  display, gaming, notifications, personalization, power, sound,
+  system_update.
 - **16 applet file backends** (advanced, scheduler, optimize,
   troubleshooting, storage_spaces, policy, config_editor,
   color, fonts, charmap, remote, power_plans, phone_modem,

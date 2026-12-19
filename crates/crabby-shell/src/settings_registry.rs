@@ -9,10 +9,13 @@
 //!
 //! Honesty: extension rows are stored preferences until a backend
 //! applies them — their descriptions say so, every write is
-//! confirmation-gated. The eight host-executor surfaces (input,
-//! accessibility, time & language, multitasking, privacy, search,
-//! storage, apps) apply to the host on every confirmed write and
-//! via their "Apply to host now" button, reporting the executor's
+//! confirmation-gated. The seventeen host-executor surfaces (the
+//! round-1 input, accessibility, time & language, multitasking,
+//! privacy, search, storage and apps pages, plus the round-2
+//! accounts, devices, display, gaming, notifications,
+//! personalization, power, sound and system-update pages) apply
+//! to the host on every confirmed write and via their "Apply to
+//! host now" button, reporting the executor's
 //! Applied/Partial/Refused outcome per leg. Backend button/write
 //! rows are the
 //! exception: confirming runs the allowlisted backend executor
@@ -1724,11 +1727,19 @@ fn apply_dispatched_write(
 // button at the top of each page — reconstructs the surface model
 // from the persisted overrides (plus core Settings values where
 // the core page owns the same preference) and runs the executor.
-// The status line carries the executor's own Applied / Partial /
-// Refused / Unavailable outcome with per-leg reasons; a stored
-// override is never reported as applied when the host leg failed.
+// The nine round-2 non-applet pages (accounts, devices, display,
+// gaming, notifications, personalization, power, sound,
+// system_update) joined them through
+// `settings_applet_backends::non_applet_host_outcome`, which
+// reconstructs each page model the same way and fails closed on
+// corrupt overrides. The status line carries the executor's own
+// Applied / Partial / Refused / Unavailable outcome with per-leg
+// reasons; a stored override is never reported as applied when
+// the host leg failed.
 
-/// Modules whose confirmed writes apply to the host.
+/// Modules whose confirmed writes apply to the host: the eight
+/// round-1 surfaces plus the nine round-2 non-applet pages
+/// (`settings_applet_backends::NON_APPLET_HOST_EXECUTOR_MODULES`).
 pub const HOST_MODULES: &[&str] = &[
     "input",
     "accessibility",
@@ -1738,6 +1749,15 @@ pub const HOST_MODULES: &[&str] = &[
     "search",
     "storage",
     "apps",
+    "accounts",
+    "devices",
+    "display",
+    "gaming",
+    "notifications",
+    "personalization",
+    "power",
+    "sound",
+    "system_update",
 ];
 
 pub fn is_host_module(module: &str) -> bool {
@@ -1763,6 +1783,15 @@ fn is_host_button_id(id: &str) -> bool {
             | "ext.apps.host.apply_defaults"
             | "ext.apps.host.apply_startup"
             | "ext.apps.uninstall.run"
+            | "ext.accounts.host.apply"
+            | "ext.devices.host.apply"
+            | "ext.display.host.apply"
+            | "ext.gaming.host.apply"
+            | "ext.notifications.host.apply"
+            | "ext.personalization.host.apply"
+            | "ext.power.host.apply"
+            | "ext.sound.host.apply"
+            | "ext.system_update.host.apply"
     )
 }
 
@@ -2237,7 +2266,11 @@ pub fn host_apply_outcome(
         ),
         "storage" => settings_storage::apply_storage_with(runner, os, &build_storage(cfg)),
         "apps" => settings_apps::apply_default_apps_with(runner, os, &build_default_apps(cfg)),
-        _ => return None,
+        // Round-2 non-applet pages: reconstruction (with its
+        // fail-closed corrupt-override refusal) lives in the
+        // applet-backends dispatch; `None` there means the
+        // module has no host executor at all.
+        _ => return settings_applet_backends::non_applet_host_outcome(module, cfg, runner, os),
     })
 }
 
@@ -2255,6 +2288,21 @@ fn host_write_suffix(module: &str) -> Option<String> {
         crate::settings_personalization::OsKind::current(),
     )?;
     Some(format!(" (host: {})", outcome.message))
+}
+
+/// Host suffix for a row whose own backend leg already ran
+/// (backend-write rows on host pages — gaming game mode, sound
+/// mono/EQ/mic, power profiles): the confirmation promised the
+/// whole page applies, so the page executor runs too and its
+/// outcome rides after the row's own leg. Empty for non-host
+/// modules and for apps, whose writes never apply defaults.
+fn host_suffix_after_backend(row_id: &str) -> String {
+    match applet_module_of(row_id) {
+        Some(module) if module != "apps" && is_host_module(module) => {
+            host_write_suffix(module).unwrap_or_default()
+        }
+        _ => String::new(),
+    }
 }
 
 /// Execute a confirmed host button (apply / cleanup / uninstall).
@@ -2360,6 +2408,30 @@ fn host_apply_row(module: &str, cfg: &Config) -> Row {
             "host.apply",
             chrome(Chrome::ApplyToHost, lang).to_string(),
             "Applies camera, microphone, location, activity and lock policy to the host now. Every leg is reported; refused legs stay stored only."
+                .to_string(),
+        ),
+        "accounts" => (
+            "host.apply",
+            chrome(Chrome::ApplyToHost, lang).to_string(),
+            "Applies this page's sign-in-on-wake policy to the host now. Auto-login, PIN, sync and email legs have no unprivileged writer and refuse by name; no credentials are changed."
+                .to_string(),
+        ),
+        "devices" => (
+            "host.apply",
+            chrome(Chrome::ApplyToHost, lang).to_string(),
+            "Applies Bluetooth, autoplay and default-printer preferences to the host now. Per-device actions keep their own buttons; legs with no stock command refuse by name."
+                .to_string(),
+        ),
+        "display" => (
+            "host.apply",
+            chrome(Chrome::ApplyToHost, lang).to_string(),
+            "Applies fractional scaling, display sleep and lock-on-sleep to the host now. Monitor topology is not stored in overrides, so orientation/arrangement legs are absent; HDR/VRR legs refuse by name."
+                .to_string(),
+        ),
+        "system_update" => (
+            "host.apply",
+            chrome(Chrome::ApplyToHost, lang).to_string(),
+            "Applies update and clipboard-history preferences to the host now; it does not check for, download or install updates. Channel, restart-scheduling and remote legs refuse by name."
                 .to_string(),
         ),
         _ => (
@@ -3167,10 +3239,12 @@ pub fn apply_write(
             ),
             Err(e) => format!(" (stored; bluetoothctl unavailable: {e})"),
         };
-        return Ok(format!("{} stored as {value}{suffix}", row.label));
+        let host = host_suffix_after_backend(&row.id);
+        return Ok(format!("{} stored as {value}{suffix}{host}", row.label));
     }
     if let Some(suffix) = backend_write_suffix(row, &value) {
-        return Ok(format!("{} stored as {value}{suffix}", row.label));
+        let host = host_suffix_after_backend(&row.id);
+        return Ok(format!("{} stored as {value}{suffix}{host}", row.label));
     }
     if let Some(module) = applet_module_of(&row.id) {
         if is_host_module(module) {
@@ -3193,6 +3267,33 @@ pub fn apply_write(
     ))
 }
 
+/// Re-run a host page's executor after its overrides were
+/// cleared, against the post-clear document. `Ok(note)` when
+/// at least one leg applied (partial outcomes keep their
+/// refused legs in the note); `Err` when no leg applied, so
+/// callers report cleared-but-not-applied instead of claiming
+/// the host reverted. `None` for modules with no page
+/// executor to re-run (non-host pages, and apps).
+fn cleared_host_resync(
+    module: &str,
+    cfg: &Config,
+    runner: &dyn crate::settings_backends::CommandRunner,
+    os: crate::settings_personalization::OsKind,
+) -> Option<Result<String, String>> {
+    if module == "apps" || !is_host_module(module) {
+        return None;
+    }
+    let out = host_apply_outcome(module, cfg, runner, os)?;
+    Some(if out.any_applied() {
+        Ok(format!("{module}: host: {}", out.message))
+    } else {
+        Err(format!(
+            "{module}: host resync after clear did not apply: {}",
+            out.message
+        ))
+    })
+}
+
 /// Clear one extension override, returning the row to its model
 /// default. False when no override existed.
 ///
@@ -3201,8 +3302,13 @@ pub fn apply_write(
 /// consumers re-synced, round-2 host executor re-run where one
 /// exists): without it the backend file and consumer files
 /// keep serving the cleared value and the row overlay shows
-/// it as current. A resync failure is an error naming that
-/// the override itself was cleared, never a silent success.
+/// it as current. For host-executor pages the page executor
+/// re-runs against the post-clear document, so the host stops
+/// serving the cleared value too (apps excepted: its picker /
+/// agent-toggle overrides never applied host defaults). A
+/// resync failure — including a host outcome where no leg
+/// applied — is an error naming that the override itself was
+/// cleared, never a silent success.
 pub fn clear_override(row_id: &str) -> Result<bool, String> {
     if !is_ext_id(row_id) {
         return Err(format!("{row_id} is not an extension row"));
@@ -3232,20 +3338,57 @@ pub fn clear_override(row_id: &str) -> Result<bool, String> {
                 &runner,
                 crate::settings_personalization::OsKind::current(),
             );
+        } else {
+            let runner = crate::settings_backends::SystemRunner {
+                timeout: std::time::Duration::from_secs(20),
+            };
+            if let Some(resync) = cleared_host_resync(
+                module,
+                &cfg,
+                &runner,
+                crate::settings_personalization::OsKind::current(),
+            ) {
+                resync.map_err(|e| format!("{row_id} override cleared, but {e}"))?;
+            }
         }
     }
     Ok(true)
 }
 
-/// Resync applet backends after a bulk clear (reset-all):
-/// `cleared_ext_keys` are the `ext.<module>.<native>` override
-/// keys that were removed. Each affected backend module has
-/// exactly those keys reverted to defaults, its external
-/// consumers re-synced, and its round-2 host executor re-run
-/// where one exists. Returns one honest note per affected
-/// module, failures included by name.
+/// Resync applet backends and host pages after a bulk clear
+/// (reset-all): `cleared_ext_keys` are the
+/// `ext.<module>.<native>` override keys that were removed.
+/// Each affected applet-backend module has exactly those keys
+/// reverted to defaults, its external consumers re-synced, and
+/// its round-2 host executor re-run where one exists. Each
+/// affected host-executor page (apps excepted, as in
+/// [`clear_override`]) re-runs its page executor against the
+/// post-clear document. Returns one honest note per affected
+/// module, failures and cleared-but-not-applied host outcomes
+/// included by name.
 pub fn resync_cleared_applets(cleared_ext_keys: &[String]) -> Vec<String> {
-    let roots = settings_applet_backends::default_roots();
+    let runner = crate::settings_backends::SystemRunner {
+        timeout: std::time::Duration::from_secs(20),
+    };
+    resync_cleared_with(
+        cleared_ext_keys,
+        &settings::load_config_file(),
+        &settings_applet_backends::default_roots(),
+        &runner,
+        crate::settings_personalization::OsKind::current(),
+    )
+}
+
+/// [`resync_cleared_applets`] with the post-clear document,
+/// backend roots, runner and OS injected (tests stay off the
+/// real config home and host tools).
+fn resync_cleared_with(
+    cleared_ext_keys: &[String],
+    cfg: &Config,
+    roots: &settings_applet_backends::BackendRoots,
+    runner: &dyn crate::settings_backends::CommandRunner,
+    os: crate::settings_personalization::OsKind,
+) -> Vec<String> {
     let mut by_module: Vec<(&str, Vec<String>)> = Vec::new();
     for key in cleared_ext_keys {
         let Some(rest) = key.strip_prefix("ext.") else {
@@ -3254,7 +3397,9 @@ pub fn resync_cleared_applets(cleared_ext_keys: &[String]) -> Vec<String> {
         let Some((module, native)) = rest.split_once('.') else {
             continue;
         };
-        if !settings_applet_backends::has_backend(module) {
+        if !settings_applet_backends::has_backend(module)
+            && !(module != "apps" && is_host_module(module))
+        {
             continue;
         }
         match by_module.iter_mut().find(|(m, _)| *m == module) {
@@ -3262,25 +3407,26 @@ pub fn resync_cleared_applets(cleared_ext_keys: &[String]) -> Vec<String> {
             None => by_module.push((module, vec![native.to_string()])),
         }
     }
-    let runner = crate::settings_backends::SystemRunner {
-        timeout: std::time::Duration::from_secs(20),
-    };
     let mut notes = Vec::new();
     for (module, keys) in by_module {
-        match settings_applet_backends::clear_module_keys(&roots, module, &keys) {
-            Ok(report) => {
-                let mut note = format!("{module}: {}", report.suffix());
-                if let Some(out) = settings_applet_backends::applet_host_outcome(
-                    &roots,
-                    module,
-                    &runner,
-                    crate::settings_personalization::OsKind::current(),
-                ) {
-                    note.push_str(&format!("; host: {}", out.message));
+        if settings_applet_backends::has_backend(module) {
+            match settings_applet_backends::clear_module_keys(roots, module, &keys) {
+                Ok(report) => {
+                    let mut note = format!("{module}: {}", report.suffix());
+                    if let Some(out) =
+                        settings_applet_backends::applet_host_outcome(roots, module, runner, os)
+                    {
+                        note.push_str(&format!("; host: {}", out.message));
+                    }
+                    notes.push(note);
                 }
-                notes.push(note);
+                Err(e) => notes.push(format!("{module}: backend resync failed: {e}")),
             }
-            Err(e) => notes.push(format!("{module}: backend resync failed: {e}")),
+        } else if let Some(resync) = cleared_host_resync(module, cfg, runner, os) {
+            notes.push(match resync {
+                Ok(note) => note,
+                Err(e) => format!("{e}; cleared values are stored-only until the host applies"),
+            });
         }
     }
     notes
@@ -3633,9 +3779,11 @@ mod tests {
             assert!(conf.body.contains("bluetooth.enabled"), "{}", conf.body);
             assert_eq!(conf.confirm_label, "Apply");
         }
-        // Non-dispatched rows keep the stored-only honesty copy.
+        // Non-dispatched rows on non-host pages keep the
+        // stored-only honesty copy. (Gaming is a host page
+        // now, so it no longer serves as the example.)
         let stored = Row {
-            id: "ext.gaming.mode".into(),
+            id: "ext.network.mode".into(),
             label: "Mode".into(),
             desc: String::new(),
             kind: RowKind::Toggle {
@@ -3869,6 +4017,179 @@ mod tests {
             );
             assert!(!out.applied(), "{module} must not claim applied");
         }
+    }
+
+    #[test]
+    fn non_applet_host_modules_are_wired_into_registry() {
+        // The nine round-2 pages are host modules here, not
+        // just in the applet-backends dispatch: header text,
+        // apply button and write confirmation all say the page
+        // applies to the host.
+        for module in settings_applet_backends::NON_APPLET_HOST_EXECUTOR_MODULES {
+            assert!(is_host_module(module), "{module} must be a host module");
+            let page = page_for_module(module).unwrap();
+            assert!(
+                header(page).desc.contains("apply to the host"),
+                "{module} header: {}",
+                header(page).desc
+            );
+            let rows = module_rows_with(page, &Config::new());
+            let apply = rows
+                .first()
+                .unwrap_or_else(|| panic!("{module} renders no rows"));
+            assert_eq!(apply.id, host_apply_row_id(module), "{module} apply row");
+            assert!(is_host_button_id(&apply.id), "{module}");
+            let conf = confirmation_for(apply, Action::Press);
+            assert!(conf.body.contains("host"), "{module}: {}", conf.body);
+            assert_eq!(conf.confirm_label, "Apply", "{module}");
+            assert!(!conf.danger, "{module} apply must not be danger-gated");
+            // A plain stored row (not core-dispatched, not a
+            // row-backend write) confirms as a whole-page host
+            // apply, matching what apply_write now runs.
+            let plain = rows.iter().find(|r| {
+                core_dispatch_target(&r.id).is_none()
+                    && !is_backend_write(&r.id)
+                    && !is_host_button_id(&r.id)
+                    && matches!(
+                        r.kind,
+                        RowKind::Toggle { locked: false, .. }
+                            | RowKind::Choice { .. }
+                            | RowKind::Stepper { .. }
+                    )
+            });
+            if let Some(row) = plain {
+                let action = match row.kind {
+                    RowKind::Toggle { .. } => Action::Toggle,
+                    RowKind::Choice { .. } => Action::Choice(0),
+                    _ => Action::Step(1),
+                };
+                let conf = confirmation_for(row, action);
+                assert!(
+                    conf.body.contains("applies the whole page to the host"),
+                    "{module} {}: {}",
+                    row.id,
+                    conf.body
+                );
+            }
+        }
+        // No host module is left without an executor, and no
+        // executor module is left unwired.
+        assert_eq!(HOST_MODULES.len(), 17);
+        for module in HOST_MODULES {
+            assert!(page_for_module(module).is_some(), "{module} page");
+        }
+    }
+
+    #[test]
+    fn host_apply_outcome_dispatches_non_applet_pages_fail_closed() {
+        use crate::settings_backends::{HostStatus, MockRunner};
+        use crate::settings_personalization::OsKind;
+        // Accounts reconstruction reaches the executor through
+        // the registry entry point.
+        let mut cfg = Config::new();
+        cfg.set(
+            "ext.accounts.accounts.signin.require_on_wake",
+            ConfigValue::String("off".into()),
+        );
+        let mock = MockRunner::new();
+        let out = host_apply_outcome("accounts", &cfg, &mock, OsKind::Linux).unwrap();
+        assert!(
+            mock.calls()
+                .iter()
+                .any(|argv| argv.join(" ").contains("lock-enabled false")),
+            "accounts leg attempted: {:?} {}",
+            mock.calls(),
+            out.message
+        );
+        // Corrupt override: refused by name, no host command
+        // runs — the fail-closed leg survives the wiring.
+        let mut cfg = Config::new();
+        cfg.set(
+            "ext.gaming.gaming.game_mode.enabled",
+            ConfigValue::String("banana".into()),
+        );
+        let mock = MockRunner::new();
+        let out = host_apply_outcome("gaming", &cfg, &mock, OsKind::Linux).unwrap();
+        assert_eq!(out.status, HostStatus::Refused, "{}", out.message);
+        assert!(!out.any_applied());
+        assert!(mock.calls().is_empty(), "{:?}", mock.calls());
+        assert!(out.message.contains("banana"), "{}", out.message);
+    }
+
+    #[test]
+    fn cleared_host_pages_resync_and_report_refusals() {
+        use crate::settings_backends::{CommandOutput, MockRunner};
+        use crate::settings_personalization::OsKind;
+        // Partial success: accounts lock leg applies (stubbed
+        // gsettings set + read-back), refused legs stay named.
+        let mut cfg = Config::new();
+        cfg.set("accounts.require_password_on_wake", ConfigValue::Bool(true));
+        let mock = MockRunner::new()
+            .on(
+                &[
+                    "gsettings",
+                    "set",
+                    "org.gnome.desktop.screensaver",
+                    "lock-enabled",
+                    "true",
+                ],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &[
+                    "gsettings",
+                    "get",
+                    "org.gnome.desktop.screensaver",
+                    "lock-enabled",
+                ],
+                CommandOutput::ok("true\n"),
+            );
+        let note = cleared_host_resync("accounts", &cfg, &mock, OsKind::Linux)
+            .expect("accounts resyncs")
+            .expect("one leg applied");
+        assert!(note.contains("accounts: host:"), "{note}");
+        // No leg applied (unknown OS): error, never a claimed
+        // revert.
+        let err = cleared_host_resync("sound", &Config::new(), &MockRunner::new(), OsKind::Other)
+            .expect("sound resyncs")
+            .expect_err("nothing applied on Other OS");
+        assert!(err.contains("did not apply"), "{err}");
+        // Apps and non-host pages have no page executor to
+        // re-run after a clear.
+        assert!(cleared_host_resync("apps", &cfg, &MockRunner::new(), OsKind::Linux).is_none());
+        assert!(cleared_host_resync("network", &cfg, &MockRunner::new(), OsKind::Linux).is_none());
+    }
+
+    #[test]
+    fn resync_cleared_includes_host_pages_once() {
+        use crate::settings_backends::MockRunner;
+        use crate::settings_personalization::OsKind;
+        let roots = settings_applet_backends::BackendRoots {
+            state_dir: std::env::temp_dir().join("crabby-registry-resync-test-state"),
+            config_home: std::env::temp_dir().join("crabby-registry-resync-test-config"),
+        };
+        let cleared = vec![
+            "ext.gaming.gaming.game_mode.enabled".to_string(),
+            "ext.gaming.gaming.captures.enabled".to_string(),
+            "ext.apps.agent.enabled".to_string(),
+            "ext.network.network.wifi_enabled".to_string(),
+            "personalization.theme".to_string(),
+        ];
+        // Gaming defaults on Linux attempt nothing (game mode
+        // off refuses by name): one note, honestly
+        // cleared-but-not-applied; apps/network/core keys plan
+        // no resync.
+        let notes = resync_cleared_with(
+            &cleared,
+            &Config::new(),
+            &roots,
+            &MockRunner::new(),
+            OsKind::Linux,
+        );
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].starts_with("gaming:"), "{notes:?}");
+        assert!(notes[0].contains("did not apply"), "{notes:?}");
+        assert!(notes[0].contains("stored-only"), "{notes:?}");
     }
 
     #[test]

@@ -11095,9 +11095,10 @@ fn settings_cli(args: &[String]) -> i32 {
                     return 1;
                 }
             };
-            // Capture cleared keys first: applet backends
-            // resync exactly those keys after the clear, so
-            // backend/consumer files stop serving stale values.
+            // Capture cleared keys first: applet backends and
+            // host pages resync exactly those keys after the
+            // clear, so backend/consumer files and the host
+            // stop serving stale values.
             let cleared = settings_bundle::ext_override_keys(&cfg);
             let ext = settings_bundle::reset_ext_overrides(&mut cfg);
             match settings::write_config_document(&cfg)
@@ -11111,7 +11112,7 @@ fn settings_cli(args: &[String]) -> i32 {
                     );
                     println!("all settings reset ({ext} extension override(s) cleared)");
                     for note in settings_registry::resync_cleared_applets(&cleared) {
-                        println!("applet resync: {note}");
+                        println!("resync: {note}");
                     }
                     0
                 }

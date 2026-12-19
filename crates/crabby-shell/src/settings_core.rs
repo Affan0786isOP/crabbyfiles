@@ -155,7 +155,8 @@ pub enum BackendStatus {
     /// effect) today.
     Live,
     /// Live core rows plus extension rows; extension writes that
-    /// duplicate a core setting dispatch to the core backend, the
+    /// duplicate a core setting dispatch to the core backend,
+    /// host-executor pages apply to the host on confirm, and the
     /// rest are stored preferences and say so.
     Mixed,
     /// Extension model only: writes persist as stored preferences;
@@ -409,7 +410,7 @@ pub const CORE_PAGES: &[CorePage] = &[
         "AutoPlay & USB",
         C::Bluetooth,
         Some("devices"),
-        Stored,
+        Mixed,
         "autoplay usb camera removable drive eject",
     ),
     sibling_page(
@@ -500,7 +501,7 @@ pub const CORE_PAGES: &[CorePage] = &[
         "Lock screen",
         C::Personalization,
         Some("personalization"),
-        Stored,
+        Mixed,
         "lock screen background clock notifications blur",
     ),
     page(
@@ -509,7 +510,7 @@ pub const CORE_PAGES: &[CorePage] = &[
         "Fonts & cursor",
         C::Personalization,
         Some("personalization"),
-        Stored,
+        Mixed,
         "font cursor text scale ui scale weight",
     ),
     page(
@@ -609,7 +610,7 @@ pub const CORE_PAGES: &[CorePage] = &[
         "Sync & agent access",
         C::Users,
         Some("accounts"),
-        Stored,
+        Mixed,
         "sync email family agent access permissions",
     ),
     page(
@@ -765,7 +766,7 @@ pub const CORE_PAGES: &[CorePage] = &[
         "Advanced update options",
         C::Update,
         Some("system_update"),
-        Stored,
+        Mixed,
         "optional updates delivery optimization active hours",
     ),
     page(

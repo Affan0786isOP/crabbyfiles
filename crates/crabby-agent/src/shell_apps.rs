@@ -233,6 +233,51 @@ fn mutated(result: Json, note: &str) -> Result<CallOutcome, BusError> {
     Ok(CallOutcome::mutated(result, None, Some(note.to_string())))
 }
 
+/// Result of a confirmed `settings.import`: changed/refused
+/// counts plus the applet-backend resync outcomes. A module
+/// whose resync refused (`ok == false`) is named in
+/// `stored_but_not_applied` — its imported values are in the
+/// settings document but the applet backend never took them,
+/// and the result must not read as a fully applied import.
+/// Notes come from `resync_imported_applets`, whose plan
+/// excludes sensitive keys and URL-credential values, so no
+/// secret value can ride along here.
+fn settings_import_result(
+    changed: usize,
+    refused: usize,
+    resync: &[crabby_shell::settings_bundle::ImportResyncOutcome],
+) -> Json {
+    let stored_but_not_applied: Vec<Json> = resync
+        .iter()
+        .filter(|o| !o.ok)
+        .map(|o| Json::s(&o.module))
+        .collect();
+    Json::obj(vec![
+        ("changed", Json::Num(changed as f64)),
+        ("refused", Json::Num(refused as f64)),
+        (
+            "applet_resync",
+            Json::Arr(
+                resync
+                    .iter()
+                    .map(|o| {
+                        Json::obj(vec![
+                            ("module", Json::s(&o.module)),
+                            ("ok", Json::Bool(o.ok)),
+                            ("note", Json::s(&o.note)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        (
+            "applet_resync_failed",
+            Json::Num(stored_but_not_applied.len() as f64),
+        ),
+        ("stored_but_not_applied", Json::Arr(stored_but_not_applied)),
+    ])
+}
+
 /// Mutation with a real bus undo token.
 fn undoable(result: Json, description: String, payload: Json) -> Result<CallOutcome, BusError> {
     Ok(CallOutcome::mutated(
@@ -2829,8 +2874,8 @@ impl SemanticApp for SettingsApp {
             desc("settings", "search", "Ranked multi-token search over core + extension settings (keywords, accent-folded); returns deep-links", false, false, schema(&[("query", "string", true)])),
             desc("settings", "history", "Recent local settings changes (sensitive values redacted at write time)", false, false, schema(&[("limit", "integer", false)])),
             desc("settings", "export", "Export the settings document as text; sensitive values are redacted, never returned", false, false, schema(&[])),
-            desc("settings", "plan_import", "Preview a settings import (changed/unchanged/refused keys) without writing", false, false, schema(&[("text", "string", true)])),
-            desc("settings", "import", "Apply a validated settings import as a merge; sensitive keys refused; refuses while Privacy > Agent access is off or agent.access policy is disabled; host confirmation required", true, true, schema(&[("text", "string", true)])),
+            desc("settings", "plan_import", "Preview a settings import (changed/unchanged/refused keys, applet backends that would resync) without writing", false, false, schema(&[("text", "string", true)])),
+            desc("settings", "import", "Apply a validated settings import as a merge and resync touched applet backends (refused resyncs reported as stored-but-not-applied); sensitive keys refused; refuses while Privacy > Agent access is off or agent.access policy is disabled; host confirmation required", true, true, schema(&[("text", "string", true)])),
         ]
     }
 
@@ -3026,6 +3071,20 @@ impl SemanticApp for SettingsApp {
                 let preview =
                     crabby_shell::settings_bundle::import_preview(&current, arg_str(args, "text")?)
                         .map_err(err)?;
+                // Name the applet backends a confirmed import
+                // would resync (module names only; the merge is
+                // pure and nothing is written here).
+                let (merged, _) =
+                    crabby_shell::settings_bundle::import_apply(&current, arg_str(args, "text")?)
+                        .map_err(err)?;
+                let resync_modules: Vec<Json> =
+                    crabby_shell::settings_bundle::import_applet_resync_plan(
+                        &merged,
+                        &preview.changed,
+                    )
+                    .iter()
+                    .map(|p| Json::s(&p.module))
+                    .collect();
                 read(Json::obj(vec![
                     (
                         "changed",
@@ -3036,6 +3095,7 @@ impl SemanticApp for SettingsApp {
                         "refused",
                         Json::Arr(preview.refused.iter().map(Json::s).collect()),
                     ),
+                    ("applet_resync_modules", Json::Arr(resync_modules)),
                 ]))
             }
             "import" => {
@@ -3059,6 +3119,18 @@ impl SemanticApp for SettingsApp {
                         .map_err(err)?;
                 crabby_shell::settings::write_config_document(&merged)
                     .map_err(|e| err(format!("save settings: {e}")))?;
+                // Resync applet backends the import touched, or
+                // their state/consumer files keep serving
+                // pre-import values. A refused resync does not
+                // undo the stored import; it is reported in the
+                // result as stored-but-not-applied. The write
+                // gate above (agent access + policy) already
+                // authorized this mutation, and the resync plan
+                // excludes sensitive keys/values.
+                let resync = crabby_shell::settings_bundle::resync_imported_applets(
+                    &merged,
+                    &preview.changed,
+                );
                 // Reload the model from the merged document so
                 // a following persist() cannot clobber the
                 // just-imported core keys with stale in-memory
@@ -3072,10 +3144,7 @@ impl SemanticApp for SettingsApp {
                     &format!("{} keys (agent)", preview.changed.len()),
                 );
                 mutated(
-                    Json::obj(vec![
-                        ("changed", Json::Num(preview.changed.len() as f64)),
-                        ("refused", Json::Num(preview.refused.len() as f64)),
-                    ]),
+                    settings_import_result(preview.changed.len(), preview.refused.len(), &resync),
                     "no undo for import; re-import the previous export",
                 )
             }
@@ -8650,6 +8719,55 @@ mod tests {
             let err = app.call(action, &args, false, 1).err().unwrap();
             assert_eq!(err.code(), "permission_denied", "{action}: {err}");
         }
+    }
+
+    #[test]
+    fn settings_import_result_surfaces_stored_but_not_applied() {
+        use crabby_shell::settings_bundle::ImportResyncOutcome;
+        let resync = vec![
+            ImportResyncOutcome {
+                module: "fonts".into(),
+                ok: true,
+                note: "fonts: backend state applied".into(),
+            },
+            ImportResyncOutcome {
+                module: "speech".into(),
+                ok: false,
+                note: "speech: backend resync failed: corrupt state; imported values are \
+                       stored in settings but not applied to the applet backend"
+                    .into(),
+            },
+        ];
+        let text = settings_import_result(3, 1, &resync).to_string_compact();
+        assert!(text.contains("\"changed\":3"), "{text}");
+        assert!(text.contains("\"refused\":1"), "{text}");
+        assert!(text.contains("\"applet_resync_failed\":1"), "{text}");
+        assert!(
+            text.contains("\"stored_but_not_applied\":[\"speech\"]"),
+            "{text}"
+        );
+        assert!(text.contains("\"module\":\"fonts\""), "{text}");
+        assert!(text.contains("\"ok\":false"), "{text}");
+        assert!(text.contains("not applied to the applet backend"), "{text}");
+        // No resync needed: empty lists, zero failures — never
+        // a fabricated module.
+        let text = settings_import_result(1, 0, &[]).to_string_compact();
+        assert!(text.contains("\"applet_resync\":[]"), "{text}");
+        assert!(text.contains("\"applet_resync_failed\":0"), "{text}");
+        assert!(text.contains("\"stored_but_not_applied\":[]"), "{text}");
+        // Descriptor copy matches the resync behavior.
+        let app = settings_app(true);
+        let import = app
+            .descriptors()
+            .into_iter()
+            .find(|d| d.name == "import")
+            .unwrap();
+        assert!(
+            import.description.contains("stored-but-not-applied"),
+            "{}",
+            import.description
+        );
+        assert!(import.description.contains("sensitive keys refused"));
     }
 
     #[test]

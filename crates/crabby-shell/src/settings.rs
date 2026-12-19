@@ -7229,19 +7229,26 @@ mod tests {
             ext_backend_write_reason("ext.devices.bluetooth.discoverable"),
             Some("dispatched" | "backend-write")
         ));
-        assert!(matches!(
+        // Sound/gaming are host-executor pages now: every row
+        // on them is a host-surface write, backend-write rows
+        // included.
+        assert_eq!(
             ext_backend_write_reason("ext.sound.sound.mono_audio"),
-            Some("dispatched" | "backend-write")
-        ));
+            Some("host-surface")
+        );
         assert_eq!(
             ext_backend_write_reason("ext.gaming.gaming.game_mode.enabled"),
-            Some("backend-write")
+            Some("host-surface")
         );
         assert_eq!(
             ext_backend_write_reason("ext.policy.policy.agent_access"),
             Some("applet-backend")
         );
-        assert_eq!(ext_backend_write_reason("ext.gaming.game.mode"), None);
+        assert_eq!(
+            ext_backend_write_reason("ext.gaming.game.mode"),
+            Some("host-surface")
+        );
+        assert_eq!(ext_backend_write_reason("ext.network.network.mode"), None);
 
         let mut api = AgentApi::new(
             Settings::default(),

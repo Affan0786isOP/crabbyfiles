@@ -1,15 +1,17 @@
 # Settings backends (Linux + Windows/macOS apply layer)
 
 Current counts (2026-12-19, regenerated from code): 36 registry
-extension modules render under 16 core categories; 8 host-executor
+extension modules render under 16 core categories; 17 host-executor
 modules apply confirmed writes to the host (input, accessibility,
 time_language, multitasking, privacy_security, search, storage,
-apps); 16 Control Panel applet modules have guarded file backends
+apps, accounts, devices, display, gaming, notifications,
+personalization, power, sound, system_update); 16 Control Panel
+applet modules have guarded file backends
 (advanced, scheduler, optimize, troubleshooting, storage_spaces,
 policy, config_editor, color, fonts, charmap, remote, power_plans,
 phone_modem, family, explorer_options, speech) and graphics_diag
 is report-only ("not probed" rows, never zero counts). The 59 core
-pages classify as 1 Live / 44 Mixed / 8 Stored / 5 Sibling /
+pages classify as 1 Live / 49 Mixed / 3 Stored / 5 Sibling /
 1 Locked; `audit_catalog()` fails any Stored page whose module has
 a host or applet backend. `crabby-shell settings applet-plan
 <module>` reports read-only plan/status from backend state with
