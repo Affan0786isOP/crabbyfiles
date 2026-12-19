@@ -1161,9 +1161,26 @@ app, the testing still owed before the app can be called done.
       2139); installer 235 lib + 17 bin tests, offline.
       Fixture evidence only; identity re-probe wiring and
       real-execution item below stay owed
+- [x] Canonical install-journal placement (2026-12-18,
+      glint): `journal_placement` discovery explicit >
+      `CRABBY_INSTALL_JOURNAL` > canonical
+      `/var/lib/crabby-installer/install-journal.txt`
+      (`CRABBY_INSTALL_STATE_DIR` relocation, absolute
+      only, empty selected values refuse with no fallback),
+      guarded 0700 parent preparation (symlinked
+      components refused, victim intact), live-tmpfs
+      persistence warning; helper `--journal-state-dir`
+      sandbox journaling/resume (conflicts `--journal`,
+      strict rc2) and wizard canonical probing by default
+      on GUI launch (missing = no notice, renders never
+      probe); installer 245 lib + 19 bin tests, offline.
+      Fixture evidence only; real-execution item below
+      stays owed
 - [ ] Helper writes the recovery journal during real
-      execution + real recovery resume proof: journal
-      placement (target vs live medium) settled, resume
+      execution + real recovery resume proof: canonical
+      placement above proven to persist across reboot/
+      power loss on real live media (tmpfs state dir
+      without persistence does not), resume
       after interruption proven on QEMU (gate 3) and real
       hardware (gate 5), incl. power loss mid-destructive-
       job classifying as manual intervention and a swapped

@@ -7,6 +7,27 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Canonical install-journal placement (2026-12-18)
+- **The recovery journal has a canonical home**:
+  `journal_placement` discovery is explicit flag, then
+  `CRABBY_INSTALL_JOURNAL`, then
+  `/var/lib/crabby-installer/install-journal.txt`
+  (relocatable via `CRABBY_INSTALL_STATE_DIR`, absolute
+  only; empty selected values refuse rather than fall
+  back and hide a recorded install). The wizard probes
+  the canonical journal by default on GUI launch
+  (missing shows no notice; screenshot renders never
+  probe it), and the helper journals there in sandbox
+  form via `--journal-state-dir PATH` (conflicts with
+  `--journal`, `--resume` allowed, strict rc2),
+  preparing the parent directory guarded (0700
+  creation, symlinked components refused). Honest
+  limit: on a live session the state directory may be
+  tmpfs, so the journal may not survive reboot/power
+  loss without live persistence — reported, not
+  claimed; real-execution journaling and QEMU/hardware
+  recovery proof stay owed.
+
 ### Session input-device activity (2026-12-18)
 - **Opt-in, metadata-only input activity for
   `crabby-shell session-services`**: new
