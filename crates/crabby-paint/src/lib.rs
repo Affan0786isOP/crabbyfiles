@@ -240,6 +240,17 @@
 //! Gaussian-process (kriging) interpolation, all in
 //! `leap21`. Library/agent-API only; GUI wiring is owed.
 //!
+//!
+//! Leap-22 depth: QR-code encoding (byte mode, versions
+//! 1-4, Reed-Solomon, mask penalty scoring), dark-channel
+//! dehazing with colour-constancy illuminant estimation,
+//! and Kubelka-Munk pigment mixing with a mixture solver,
+//! all in `leap22`; thin-plate-spline and moving-least-
+//! squares scattered-data warps, alpha shapes, rotating
+//! calipers, minimum enclosing circle, and volumetric ray
+//! casting (compositing/MIP/isosurface, slices), all in
+//! `leap22_geo`. Library/agent-API only; GUI wiring is owed.
+//!
 //! Leap-17 depth: scale-space keypoints with SIFT-like
 //! descriptors, mutual matching and affine RANSAC
 //! verification, HOG descriptors, integral images with
@@ -275,6 +286,8 @@ pub mod leap18;
 pub mod leap19;
 pub mod leap20;
 pub mod leap21;
+pub mod leap22;
+pub mod leap22_geo;
 pub mod lut3d;
 pub mod morphology;
 pub mod optical_flow;
@@ -690,4 +703,25 @@ pub use leap21::{
     MAX_GRAPH_NODES, MAX_LEAP21_PIXELS, MAX_LEAP21_WORK, MAX_PHYSICS_STEPS, MAX_RAY_DEPTH,
     MAX_RAY_LIGHTS, MAX_RAY_PRIMITIVES, MAX_RAY_SAMPLES, MAX_TERRAIN_CELLS, MAX_THERMAL_PASSES,
     MAX_WFC_CELLS, MAX_WFC_NODES, MAX_WFC_TILES,
+};
+
+pub use leap22::{
+    apply_haze, box_filter_field, builtin_pigments, correct_illuminant, dark_channel, dehaze,
+    estimate_atmospheric_light, estimate_illuminant, glaze_reflectance, illuminant_angular_error,
+    ks_ratio_from_reflectance, mix_pigments, mix_pigments_argb, mixing_chart,
+    pigment_from_reflectance, pigment_ramp, qr_data_capacity, qr_encode, qr_encode_masked,
+    qr_format_bits, qr_penalty, qr_render, qr_report, qr_version_for, reed_solomon_ec,
+    reflectance_from_ks, solve_mixture, transmission_map, ConstancyMethod, DehazeReport,
+    DehazeSpec, MixtureSolution, Pigment, QrCode, QrLevel, QrReport, MAX_DARK_RADIUS,
+    MAX_LEAP22_PIXELS, MAX_LEAP22_WORK, MAX_MIX_ITERATIONS, MAX_PIGMENTS, MAX_QR_BYTES,
+    MAX_QR_VERSION,
+};
+
+pub use leap22_geo::{
+    alpha_shape, calipers_report, convex_hull22, gradient_magnitude_volume, min_enclosing_circle,
+    mls_deform_point, phantom_volume, polygon_area22, raycast_volume, volume_slice,
+    warp_canvas_mls, warp_canvas_tps, AlphaShape, CalipersReport, Circle22, MlsKind, ScalarVolume,
+    SliceAxis, TpsWarp, TransferFunction, TransferStop, VolumeCamera, VolumeMode,
+    MAX_CONTROL_POINTS, MAX_LEAP22_GEO_PIXELS, MAX_LEAP22_GEO_WORK, MAX_RAY_STEPS22,
+    MAX_SHAPE_POINTS, MAX_TRANSFER_STOPS, MAX_VOLUME_DIM, MAX_VOLUME_VOXELS22,
 };
