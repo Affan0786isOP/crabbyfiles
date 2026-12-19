@@ -1091,6 +1091,129 @@ impl AgentApi {
         result
     }
 
+    /// Option price (Leap-8): `kind` is "call" or "put";
+    /// Black-Scholes with annual decimal rate/volatility.
+    /// Audit records kind only, never the inputs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn option_price(
+        &mut self,
+        kind: &str,
+        spot: f64,
+        strike: f64,
+        rate: f64,
+        vol: f64,
+        years: f64,
+        now: i64,
+    ) -> Result<crate::leap8::OptionQuote, String> {
+        self.read_gate("option_price", now)?;
+        let parsed = match kind {
+            "call" => Some(crate::leap8::OptionKind::Call),
+            "put" => Some(crate::leap8::OptionKind::Put),
+            _ => None,
+        };
+        let result = parsed
+            .and_then(|k| crate::leap8::black_scholes(k, spot, strike, rate, vol, years))
+            .ok_or_else(|| {
+                "option_price needs kind call|put, spot/strike > 0, vol >= 0, years >= 0"
+                    .to_string()
+            });
+        self.log(
+            now,
+            "option_price",
+            format!("{kind} option"),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Next prime strictly above `n` (Leap-8, exact for the
+    /// full u64 range); `None` past the largest u64 prime.
+    pub fn next_prime(&mut self, n: u64, now: i64) -> Result<Option<u64>, String> {
+        self.read_gate("next_prime", now)?;
+        let result = crate::leap8::next_prime(n);
+        self.log(
+            now,
+            "next_prime",
+            "next prime".into(),
+            true,
+            "no state changed",
+        );
+        Ok(result)
+    }
+
+    /// Boolean expression classification (Leap-8): returns
+    /// `(variables, satisfying_assignments, total_rows)`.
+    /// Audit records lengths/counts only, never the text.
+    pub fn boolean_table(
+        &mut self,
+        expr: &str,
+        now: i64,
+    ) -> Result<(Vec<char>, usize, usize), String> {
+        self.read_gate("boolean_table", now)?;
+        let result = crate::leap8::boolean_truth_table(expr)
+            .map(|(vars, results)| {
+                let satisfying = results.iter().filter(|&&r| r).count();
+                (vars, satisfying, results.len())
+            })
+            .ok_or_else(|| {
+                "boolean_table needs a valid expression with at most 10 variables".to_string()
+            });
+        self.log(
+            now,
+            "boolean_table",
+            format!("expr len {}", expr.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Convex hull area (Leap-8) for `x,y;x,y;...` points.
+    /// Audit records the point count only.
+    pub fn hull_area(&mut self, points: &str, now: i64) -> Result<f64, String> {
+        self.read_gate("hull_area", now)?;
+        let result = (|| {
+            if points.len() > 64 * 1024 {
+                return Err("input too long".to_string());
+            }
+            let mut pts = Vec::new();
+            for part in points.split(';') {
+                let mut it = part.split(',');
+                let x: f64 = it
+                    .next()
+                    .and_then(|v| v.trim().parse().ok())
+                    .ok_or_else(|| "points must be x,y;x,y;...".to_string())?;
+                let y: f64 = it
+                    .next()
+                    .and_then(|v| v.trim().parse().ok())
+                    .ok_or_else(|| "points must be x,y;x,y;...".to_string())?;
+                if it.next().is_some() {
+                    return Err("points must be x,y;x,y;...".to_string());
+                }
+                pts.push(
+                    crate::leap8::Point::new(x, y)
+                        .ok_or_else(|| "points must be finite".to_string())?,
+                );
+            }
+            let hull =
+                crate::leap8::convex_hull(&pts).ok_or_else(|| "too many points".to_string())?;
+            if hull.len() < 3 {
+                return Ok(0.0);
+            }
+            crate::leap8::polygon_area_abs(&hull)
+                .ok_or_else(|| "hull area out of range".to_string())
+        })();
+        self.log(
+            now,
+            "hull_area",
+            format!("points text len {}", points.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
     /// Read-only health summary: counts, caps and policy flags
     /// only — never expression/history content — so a readonly
     /// caller can tell the facade is alive and bounded without
@@ -1435,6 +1558,50 @@ impl AgentApi {
             ActionInfo::new(
                 "date_add",
                 "Add days or business days to an ISO date",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "option_price",
+                "Black-Scholes option price and Greeks",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "next_prime",
+                "Next prime above an exact integer",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "boolean_table",
+                "Boolean expression truth-table summary",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "hull_area",
+                "Convex hull area of x,y;x,y points",
                 self.permissions.can_read,
                 false,
                 if self.permissions.can_read {
@@ -2058,5 +2225,40 @@ mod tests {
             .iter()
             .filter(|a| ["bond", "cubic"].contains(&a.name))
             .all(|a| !a.allowed));
+    }
+
+    #[test]
+    fn leap8_agent_verbs_read_gated_and_audited() {
+        let mut api = AgentApi::new(Calculator::new(), AgentPermissions::read_only());
+        let quote = api
+            .option_price("call", 100.0, 100.0, 0.05, 0.2, 1.0, 1)
+            .unwrap();
+        assert!((quote.price - 10.4506).abs() < 1e-3);
+        assert!(api
+            .option_price("straddle", 100.0, 100.0, 0.05, 0.2, 1.0, 2)
+            .is_err());
+        assert_eq!(api.next_prime(100, 3).unwrap(), Some(101));
+        let (vars, satisfying, rows) = api.boolean_table("a -> b", 4).unwrap();
+        assert_eq!(vars, vec!['a', 'b']);
+        assert_eq!((satisfying, rows), (3, 4));
+        assert!(api.boolean_table("a &", 5).is_err());
+        let area = api.hull_area("0,0;4,0;4,4;0,4;2,2", 6).unwrap();
+        assert!((area - 16.0).abs() < 1e-12);
+        assert!(api.hull_area("0,0;oops", 7).is_err());
+        assert_eq!(api.audit().len(), 7);
+        let actions = api.actions();
+        for name in ["option_price", "next_prime", "boolean_table", "hull_area"] {
+            assert!(
+                actions.iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        let mut denied = AgentApi::new(Calculator::new(), AgentPermissions::denied());
+        assert!(denied
+            .option_price("call", 100.0, 100.0, 0.05, 0.2, 1.0, 1)
+            .is_err());
+        assert!(denied.next_prime(100, 2).is_err());
+        assert!(denied.boolean_table("a", 3).is_err());
+        assert!(denied.hull_area("0,0;1,0;0,1", 4).is_err());
     }
 }
