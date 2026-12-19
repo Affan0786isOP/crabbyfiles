@@ -97,7 +97,18 @@
 //! every Leap-15/16/17/18 subsystem before any scanning,
 //! with no withheld count reported; Leap-18 history scans
 //! additionally charge sensitivity-scan and parse work
-//! against byte budgets.
+//! against byte budgets, and Leap-19 depth: regex pattern
+//! inventory/safety lint (pattern text never reported),
+//! package-manifest auditing (Cargo/npm/pip/Go; script
+//! bodies and external targets never stored, secret-shaped
+//! keys refuse the input), a word n-gram sequence model
+//! with continuations, Markdown code-fence inventory with
+//! a language census (code content never reported), and
+//! keyboard-shortcut chord inventory/canonicalisation.
+//! Sensitive entries are excluded from every Leap-19
+//! subsystem before any scanning, with no withheld count
+//! reported and sensitivity/parse work charged against
+//! byte budgets before scanning.
 //!
 //! Pure Rust, no new dependencies. The GUI binary (`main.rs`)
 //! captures/copies through the platform clipboard and renders
@@ -139,6 +150,7 @@ pub mod leap15;
 pub mod leap16;
 pub mod leap17;
 pub mod leap18;
+pub mod leap19;
 pub mod lineage;
 pub mod markdown;
 pub mod metrics;
@@ -471,4 +483,20 @@ pub use leap18::{
     MAX_JSON_PATHS, MAX_LEAP18_ENTRIES, MAX_LEAP18_EXAMINED, MAX_LEAP18_LINES, MAX_LEAP18_LISTED,
     MAX_LEAP18_PARSE_BYTES, MAX_LEAP18_SCAN_BYTES, MAX_LEAP18_SENSITIVITY_SCAN_BYTES,
     MAX_PATCH_FILES, MAX_PATHS,
+};
+
+pub use leap19::{
+    canonicalize_shortcut_text, fence_census_history, fence_report_entry, fence_report_text,
+    fence_summary_lines, manifest_census_history, manifest_report_entry, manifest_report_text,
+    manifest_summary_lines, ngram_census_history, ngram_continuations_text, ngram_report_entry,
+    ngram_report_text, ngram_summary_lines, regex_census_history, regex_report_entry,
+    regex_report_text, regex_summary_lines, shortcut_census_history, shortcut_report_entry,
+    shortcut_report_text, shortcut_summary_lines, ChordInfo, Continuation, FenceBlock, FenceCensus,
+    FenceHit, FenceKind, FenceReport, LanguageCount, ManifestCensus, ManifestDependency,
+    ManifestFindingKind, ManifestHit, ManifestKind, ManifestReport, NgramCensus, NgramCount,
+    NgramReport, PinKind, RegexCensus, RegexFindingKind, RegexHit, RegexReport, RegexVerdict,
+    ShortcutCensus, ShortcutFindingKind, ShortcutHit, ShortcutReport, TermCount, MAX_FENCE_BLOCKS,
+    MAX_LEAP19_ENTRIES, MAX_LEAP19_EXAMINED, MAX_LEAP19_LISTED, MAX_LEAP19_PARSE_BYTES,
+    MAX_LEAP19_SCAN_BYTES, MAX_LEAP19_SENSITIVITY_SCAN_BYTES, MAX_MANIFEST_DEPS,
+    MAX_NGRAM_DISTINCT, MAX_NGRAM_TOKENS, MAX_REGEX_CHARS, MAX_REGEX_DEPTH, MAX_SHORTCUT_CHORDS,
 };
