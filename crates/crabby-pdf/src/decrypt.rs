@@ -1663,6 +1663,11 @@ pub fn decrypt_pdf(data: &[u8], password: &[u8]) -> Result<Option<DecryptedPdf>>
     let Some(encrypt_value) = structure.trailer_value(b"Encrypt").cloned() else {
         return Ok(None);
     };
+    // `/Encrypt null` is how some producers spell "not
+    // encrypted"; it is not a corrupt encryption dictionary.
+    if matches!(encrypt_value, Value::Null) {
+        return Ok(None);
+    }
     let (encrypt_dict, encrypt_num) = match &encrypt_value {
         Value::Dict(d) => (d.clone(), None),
         Value::Ref(num, _) => {

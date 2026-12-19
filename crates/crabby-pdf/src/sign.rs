@@ -71,8 +71,8 @@ use std::fmt;
 
 use crate::annotations::PageRect;
 use crate::bake::{
-    existing_annots, fmt_num, page_height, parse_objects, parse_ref, pdf_string, strip_annots,
-    trailer_carry_forward, trailer_value,
+    existing_annots, fmt_num, page_height, parse_objects, parse_ref, pdf_string, prev_xref,
+    strip_annots, trailer_carry_forward, trailer_value,
 };
 use crate::scan::scan;
 
@@ -574,16 +574,8 @@ pub fn sign_pdf(data: &[u8], req: &SignRequest) -> Result<Vec<u8>> {
     if trailer_value(data, "Encrypt").is_some() {
         return err("encrypted PDF: refusing to sign");
     }
-    let text = String::from_utf8_lossy(data);
-    let prev_xref: u64 = text
-        .rfind("startxref")
-        .and_then(|at| {
-            text[at + "startxref".len()..]
-                .split_whitespace()
-                .next()
-                .and_then(|n| n.parse().ok())
-        })
-        .ok_or_else(|| SignError("no startxref found".into()))?;
+    let prev_xref: u64 =
+        prev_xref(data).ok_or_else(|| SignError("no usable startxref found".into()))?;
     let root = trailer_value(data, "Root")
         .and_then(|v| parse_ref(&v))
         .ok_or_else(|| SignError("no /Root in trailer".into()))?;
@@ -1003,7 +995,11 @@ const MAX_BYTERANGE_TOKENS: usize = 4096;
 /// prefix/suffix scan per token is quadratic.
 const SIGNATURE_OBJECT_WINDOW: usize = 4 * 1024 * 1024;
 
-fn find_signatures(data: &[u8]) -> Vec<([usize; 4], (usize, usize))> {
+/// `(signatures, truncated)`: `truncated` when a cap stopped
+/// the scan while more `/ByteRange` tokens remained, so the
+/// caller reports the unverified remainder instead of
+/// presenting a capped prefix as every signature.
+fn find_signatures(data: &[u8]) -> (Vec<([usize; 4], (usize, usize))>, bool) {
     let mut found = Vec::new();
     let mut search_from = 0;
     let mut tokens = 0usize;
@@ -1070,7 +1066,9 @@ fn find_signatures(data: &[u8]) -> Vec<([usize; 4], (usize, usize))> {
             (hex_start, hex_start + gt),
         ));
     }
-    found
+    let truncated = (found.len() >= MAX_SIGNATURES || tokens >= MAX_BYTERANGE_TOKENS)
+        && find_subslice(&data[search_from..], b"/ByteRange").is_some();
+    (found, truncated)
 }
 
 /// Decode a PDF hex string strictly: hex digits and
@@ -1109,8 +1107,24 @@ pub fn verify_pdf_signatures(data: &[u8]) -> Result<Vec<SignatureReport>> {
         return err("not a PDF file");
     }
     let mut reports = Vec::new();
-    for (byte_range, (hex_start, hex_end)) in find_signatures(data) {
+    let (signatures, truncated) = find_signatures(data);
+    for (byte_range, (hex_start, hex_end)) in signatures {
         reports.push(verify_one(data, byte_range, hex_start, hex_end));
+    }
+    if truncated {
+        reports.push(SignatureReport {
+            byte_range: [0; 4],
+            covers_whole_file: false,
+            signer_name: None,
+            signing_time_unix: None,
+            digest_matches: false,
+            signature_valid: false,
+            certificate_self_signed: false,
+            unsupported: Some(format!(
+                "more than {MAX_SIGNATURES} signatures (or {MAX_BYTERANGE_TOKENS} \
+                 /ByteRange tokens): the remainder was not verified"
+            )),
+        });
     }
     Ok(reports)
 }
@@ -1577,7 +1591,7 @@ mod tests {
 
         // Flip a hex digit inside the CMS value.
         let mut tampered = signed.clone();
-        let (_, (hex_start, _)) = find_signatures(&tampered)[0];
+        let (_, (hex_start, _)) = find_signatures(&tampered).0[0];
         let digit = &mut tampered[hex_start + 400];
         *digit = if *digit == b'0' { b'1' } else { b'0' };
         let report = &verify_pdf_signatures(&tampered).unwrap()[0];
@@ -1708,7 +1722,7 @@ mod tests {
     #[test]
     fn dump_signed_sample_for_external_tools() {
         let signed = sign_pdf(&sample_pdf(), &request()).unwrap();
-        let (byte_range, (hex_start, hex_end)) = find_signatures(&signed)[0];
+        let (byte_range, (hex_start, hex_end)) = find_signatures(&signed).0[0];
         let cms = decode_hex(&signed[hex_start..hex_end]).unwrap();
         let (_, cms_len) = read_tlv(&cms).unwrap();
         let mut content = signed[byte_range[0]..byte_range[0] + byte_range[1]].to_vec();
@@ -1730,7 +1744,7 @@ mod tests {
     /// leaves it). ByteRange is unchanged because Contents is
     /// exactly the excluded gap.
     fn replace_contents(signed: &[u8], cms: &[u8]) -> Vec<u8> {
-        let (_, (hex_start, hex_end)) = find_signatures(signed)[0];
+        let (_, (hex_start, hex_end)) = find_signatures(signed).0[0];
         let mut hex: String = cms.iter().map(|b| format!("{b:02x}")).collect();
         assert!(hex.len() <= hex_end - hex_start);
         hex.push_str(&"0".repeat(hex_end - hex_start - hex.len()));
@@ -1740,7 +1754,7 @@ mod tests {
     }
 
     fn signed_cms(signed: &[u8]) -> Vec<u8> {
-        let (_, (hex_start, hex_end)) = find_signatures(signed)[0];
+        let (_, (hex_start, hex_end)) = find_signatures(signed).0[0];
         let cms = decode_hex(&signed[hex_start..hex_end]).unwrap();
         let (_, len) = read_tlv(&cms).unwrap();
         cms[..len].to_vec()
@@ -1794,7 +1808,7 @@ mod tests {
     #[test]
     fn hostile_truncation_sweep_never_valid() {
         let signed = sign_pdf(&sample_pdf(), &request()).unwrap();
-        let (_, (hex_start, hex_end)) = find_signatures(&signed)[0];
+        let (_, (hex_start, hex_end)) = find_signatures(&signed).0[0];
         let mut lengths: Vec<usize> = (0..signed.len()).step_by(61).collect();
         lengths.extend([
             5,
@@ -1890,7 +1904,7 @@ mod tests {
     #[test]
     fn hostile_contents_encoding_is_refused() {
         let signed = sign_pdf(&sample_pdf(), &request()).unwrap();
-        let (_, (hex_start, hex_end)) = find_signatures(&signed)[0];
+        let (_, (hex_start, hex_end)) = find_signatures(&signed).0[0];
         let cms_len = signed_cms(&signed).len();
         // Non-zero garbage after the DER (in the zero padding):
         // unauthenticated bytes inside Contents.
@@ -1957,7 +1971,7 @@ mod tests {
         // is ~20 years after the certificate was issued
         // (validity ~10 years): not a valid report.
         let signed = sign_pdf(&sample_pdf(), &request()).unwrap();
-        let (byte_range, _) = find_signatures(&signed)[0];
+        let (byte_range, _) = find_signatures(&signed).0[0];
         let mut hasher = foundation::crypto::Sha512::new();
         hasher.update(&signed[byte_range[0]..byte_range[0] + byte_range[1]]);
         hasher.update(&signed[byte_range[2]..byte_range[2] + byte_range[3]]);
@@ -1987,5 +2001,33 @@ mod tests {
         assert_eq!(reports.len(), 1);
         assert!(!reports[0].digest_matches);
         assert!(reports[0].unsupported.is_some());
+    }
+
+    #[test]
+    fn signature_cap_truncation_is_reported() {
+        // 65 planted signature dicts: the 65th must surface as
+        // an unverified report, not vanish past the cap.
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        for i in 0..65 {
+            pdf.extend_from_slice(
+                format!(
+                    "{} 0 obj\n<< /Type /Sig /ByteRange [0 1 2 3] /Contents <00> >>\nendobj\n",
+                    i + 1
+                )
+                .as_bytes(),
+            );
+        }
+        pdf.extend_from_slice(b"%%EOF\n");
+        let reports = verify_pdf_signatures(&pdf).unwrap();
+        assert_eq!(reports.len(), 65, "{reports:?}");
+        assert!(
+            reports
+                .last()
+                .and_then(|r| r.unsupported.as_deref())
+                .is_some_and(|u| u.contains("not verified")),
+            "{:?}",
+            reports.last()
+        );
+        assert!(reports.iter().all(|r| !r.valid()));
     }
 }
