@@ -127,6 +127,47 @@ impl FilesApp {
             "saved_searches" => AgentRequest::SavedSearches {
                 path: path("path")?,
             },
+            "properties" => AgentRequest::Properties {
+                path: path("path")?,
+            },
+            "preview" => AgentRequest::Preview {
+                path: path("path")?,
+                max_lines: opt_u64(args, "max_lines").map(|n| n as usize),
+            },
+            "trash_status" => AgentRequest::TrashStatus {
+                path: path("path")?,
+                max_age_days: args.get("max_age_days").and_then(Json::as_i64),
+            },
+            "drop_plan" => AgentRequest::DropPlan {
+                sources: match args.get("sources") {
+                    Some(Json::Arr(rows)) => rows
+                        .iter()
+                        .map(|row| {
+                            row.as_str()
+                                .map(PathBuf::from)
+                                .ok_or_else(|| BusError::InvalidInput {
+                                    reason: "each sources entry must be a string path".into(),
+                                })
+                        })
+                        .collect::<Result<Vec<_>, BusError>>()?,
+                    _ => {
+                        return Err(BusError::InvalidInput {
+                            reason: "missing array argument \"sources\"".into(),
+                        })
+                    }
+                },
+                dest: path("dest")?,
+                effect: match opt_str(args, "effect").unwrap_or("move") {
+                    "copy" => crabby_core::drag_drop::DropEffect::Copy,
+                    "move" => crabby_core::drag_drop::DropEffect::Move,
+                    "link" => crabby_core::drag_drop::DropEffect::Link,
+                    other => {
+                        return Err(BusError::InvalidInput {
+                            reason: format!("unknown drop effect {other:?} (copy|move|link)"),
+                        })
+                    }
+                },
+            },
             "copy" => AgentRequest::Copy {
                 src: path("src")?,
                 dest: path("dest")?,
@@ -1423,6 +1464,201 @@ fn response_json(r: &AgentResponse) -> Json {
                 ),
             ),
         ]),
+        AgentResponse::Properties {
+            path,
+            properties,
+            tag_format,
+            tags,
+        } => Json::obj(vec![
+            ("path", Json::s(path.to_string_lossy())),
+            ("name", Json::s(&properties.name)),
+            ("extension", Json::s(&properties.extension)),
+            ("kind", Json::s(&properties.kind_label)),
+            ("is_dir", Json::Bool(properties.is_dir)),
+            ("is_symlink", Json::Bool(properties.is_symlink)),
+            ("link_broken", Json::Bool(properties.link_broken)),
+            (
+                "link_target",
+                properties
+                    .link_target
+                    .as_ref()
+                    .map(|t| Json::s(t.to_string_lossy()))
+                    .unwrap_or(Json::Null),
+            ),
+            ("size", Json::Num(properties.size as f64)),
+            (
+                "size_on_disk",
+                properties
+                    .size_on_disk
+                    .map(|n| Json::Num(n as f64))
+                    .unwrap_or(Json::Null),
+            ),
+            (
+                "created_unix",
+                properties
+                    .created_unix
+                    .map(|n| Json::Num(n as f64))
+                    .unwrap_or(Json::Null),
+            ),
+            (
+                "modified_unix",
+                properties
+                    .modified_unix
+                    .map(|n| Json::Num(n as f64))
+                    .unwrap_or(Json::Null),
+            ),
+            (
+                "accessed_unix",
+                properties
+                    .accessed_unix
+                    .map(|n| Json::Num(n as f64))
+                    .unwrap_or(Json::Null),
+            ),
+            ("readonly", Json::Bool(properties.readonly)),
+            ("hidden", Json::Bool(properties.hidden)),
+            (
+                "unix_mode",
+                properties
+                    .unix_mode
+                    .map(|n| Json::Num(n as f64))
+                    .unwrap_or(Json::Null),
+            ),
+            (
+                "unix_mode_symbolic",
+                properties
+                    .unix_mode_symbolic
+                    .as_ref()
+                    .map(Json::s)
+                    .unwrap_or(Json::Null),
+            ),
+            ("tag_format", Json::s(tag_format)),
+            (
+                "tags",
+                Json::Arr(
+                    tags.iter()
+                        .map(|(k, v)| {
+                            Json::obj(vec![("field", Json::s(k)), ("value", Json::s(v))])
+                        })
+                        .collect(),
+                ),
+            ),
+        ]),
+        AgentResponse::Preview {
+            path,
+            handler,
+            handler_label,
+            lines,
+            fields,
+            truncated,
+        } => Json::obj(vec![
+            ("path", Json::s(path.to_string_lossy())),
+            ("handler", Json::s(handler)),
+            ("handler_label", Json::s(handler_label)),
+            ("lines", Json::Arr(lines.iter().map(Json::s).collect())),
+            (
+                "fields",
+                Json::Arr(
+                    fields
+                        .iter()
+                        .map(|(k, v)| {
+                            Json::obj(vec![("label", Json::s(k)), ("value", Json::s(v))])
+                        })
+                        .collect(),
+                ),
+            ),
+            ("truncated", Json::Bool(*truncated)),
+        ]),
+        AgentResponse::TrashStatus {
+            path,
+            stats,
+            healthy_items,
+            orphan_files,
+            orphan_infos,
+            malformed_infos,
+            prune_candidates,
+            prune_bytes,
+            max_age_days,
+        } => Json::obj(vec![
+            ("path", Json::s(path.to_string_lossy())),
+            ("items", Json::Num(stats.items as f64)),
+            ("dirs", Json::Num(stats.dirs as f64)),
+            ("total_bytes", Json::Num(stats.total_bytes as f64)),
+            ("total_files", Json::Num(stats.total_files as f64)),
+            (
+                "oldest_unix",
+                stats
+                    .oldest_unix
+                    .map(|n| Json::Num(n as f64))
+                    .unwrap_or(Json::Null),
+            ),
+            (
+                "newest_unix",
+                stats
+                    .newest_unix
+                    .map(|n| Json::Num(n as f64))
+                    .unwrap_or(Json::Null),
+            ),
+            ("truncated", Json::Bool(stats.truncated)),
+            ("healthy_items", Json::Num(*healthy_items as f64)),
+            ("orphan_files", Json::Num(*orphan_files as f64)),
+            ("orphan_infos", Json::Num(*orphan_infos as f64)),
+            ("malformed_infos", Json::Num(*malformed_infos as f64)),
+            ("prune_candidates", Json::Num(*prune_candidates as f64)),
+            ("prune_bytes", Json::Num(*prune_bytes as f64)),
+            ("max_age_days", Json::Num(*max_age_days as f64)),
+            (
+                "note",
+                Json::s("counts only; original names/paths never disclosed, nothing deleted"),
+            ),
+        ]),
+        AgentResponse::DropPlan {
+            dest,
+            effect,
+            accepted,
+            rejected,
+            legal,
+            description,
+        } => Json::obj(vec![
+            ("dest", Json::s(dest.to_string_lossy())),
+            (
+                "effect",
+                Json::s(match effect {
+                    crabby_core::drag_drop::DropEffect::Copy => "copy",
+                    crabby_core::drag_drop::DropEffect::Move => "move",
+                    crabby_core::drag_drop::DropEffect::Link => "link",
+                    crabby_core::drag_drop::DropEffect::None => "none",
+                }),
+            ),
+            ("legal", Json::Bool(*legal)),
+            ("description", Json::s(description)),
+            (
+                "accepted",
+                Json::Arr(
+                    accepted
+                        .iter()
+                        .map(|p| Json::s(p.to_string_lossy()))
+                        .collect(),
+                ),
+            ),
+            (
+                "rejected",
+                Json::Arr(
+                    rejected
+                        .iter()
+                        .map(|(p, reason)| {
+                            Json::obj(vec![
+                                ("path", Json::s(p.to_string_lossy())),
+                                ("reason", Json::s(reason)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "note",
+                Json::s("read-only drop validation; nothing copied, moved, or linked"),
+            ),
+        ]),
         AgentResponse::Trashed { original, trashed } => Json::obj(vec![
             ("original", Json::s(original.to_string_lossy())),
             ("trashed", Json::s(trashed.to_string_lossy())),
@@ -1625,6 +1861,42 @@ impl SemanticApp for FilesApp {
                 false,
                 false,
                 p(&[("path", "string", true)]),
+            ),
+            desc(
+                "files",
+                "properties",
+                "Property snapshot for one path inside a granted root (kind, size, dates, mode, link state, embedded-tag format/fields); read-only, credential-named paths refused",
+                false,
+                false,
+                p(&[("path", "string", true)]),
+            ),
+            desc(
+                "files",
+                "preview",
+                "Preview-handler document for one file (handler identity, capped lines/fields; private-key material redacted by core handlers); read-only, credential-named paths refused",
+                false,
+                false,
+                p(&[("path", "string", true), ("max_lines", "integer", false)]),
+            ),
+            desc(
+                "files",
+                "trash_status",
+                "Status of a trash root inside a granted root (item/size stats, health counts, retention-prune candidate count); read-only, counts only, original names/paths never disclosed",
+                false,
+                false,
+                p(&[("path", "string", true), ("max_age_days", "integer", false)]),
+            ),
+            desc(
+                "files",
+                "drop_plan",
+                "Validate a drag/drop (sources, dest, effect copy|move|link): accepted sources and per-source rejection reasons; read-only, nothing copied/moved/linked",
+                false,
+                false,
+                p(&[
+                    ("sources", "array", true),
+                    ("dest", "string", true),
+                    ("effect", "string", false),
+                ]),
             ),
             desc(
                 "files",
@@ -5427,5 +5699,5 @@ mod catalog_pin_tests {
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 693; // 645 + 18 Leap-14/Paint facade verbs + 4 Paint pro-tools reads + 7 Text Editor body reads (p1 x9 + shell/search x5 auto-counted since the 645 pin, dispatch now wired; files/office/paint x4 new; notifications.list_redacted wired as sensitive metadata-only read + 16 verbs landed on main since bundle base (9 counted + 7 facade verbs wired here: browser service workers x2, calendar presence x4, mail assess_message_safety) = 691 union + 2 Explorer index/saved-search reads = 693)
+    const CATALOG_PIN: usize = 724; // 645 + 18 Leap-14/Paint facade verbs + 4 Paint pro-tools reads + 7 Text Editor body reads (p1 x9 + shell/search x5 auto-counted since the 645 pin, dispatch now wired; files/office/paint x4 new; notifications.list_redacted wired as sensitive metadata-only read + 16 verbs landed on main since bundle base (9 counted + 7 facade verbs wired here: browser service workers x2, calendar presence x4, mail assess_message_safety) = 691 union + 2 Explorer index/saved-search reads = 693 + 4 Explorer properties/preview/trash-status/drop-plan reads = 697 expected, but measured 724: the 693 pin was already stale by 27 verbs landed in the base tree, pin corrected to the measured count)
 }

@@ -3610,7 +3610,101 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
                 scroll: 0,
                 confirm: None,
                 note: String::new(),
+                query: crate::TextField::new(
+                    ::ui::WidgetId(61),
+                    &crate::i18n::t("trashui.search_ph"),
+                ),
+                search_focus: false,
+                sort: crabby_core::TrashSort::DeletedNewest,
+                prune_plan: None,
             });
+        }
+        "properties-metadata" => {
+            // Metadata tab over a seeded PNG with text chunks
+            // (core tag editor format), fields loaded for real.
+            let dir =
+                std::env::temp_dir().join(format!("crabby-render-meta-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::create_dir_all(&dir);
+            // Minimal PNG: signature + IHDR + tEXt Title/Author + IEND.
+            fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+                let mut out = Vec::new();
+                out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                out.extend_from_slice(kind);
+                out.extend_from_slice(data);
+                let mut crc_data = kind.to_vec();
+                crc_data.extend_from_slice(data);
+                out.extend_from_slice(&crabby_core::crc32(&crc_data).to_be_bytes());
+                out
+            }
+            let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+            png.extend(chunk(b"IHDR", &[0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0]));
+            png.extend(chunk(b"tEXt", b"Title\0Harbour at dusk"));
+            png.extend(chunk(b"tEXt", b"Author\0Ada Lovelace"));
+            png.extend(chunk(b"tEXt", b"Comment\0Shot on the pier"));
+            png.extend(chunk(b"IEND", &[]));
+            let photo = dir.join("harbour.png");
+            let _ = std::fs::write(&photo, &png);
+            app.navigate(dir);
+            app.wait_for_load(Duration::from_secs(5));
+            app.open_properties(vec![photo], 4);
+            app.tab().status.clear();
+        }
+        "clipboard-inspector" => {
+            let dir =
+                std::env::temp_dir().join(format!("crabby-render-clip-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(dir.join("report.pdf"), b"%PDF demo");
+            let _ = std::fs::write(dir.join("notes.txt"), b"notes");
+            app.navigate(dir.clone());
+            app.wait_for_load(Duration::from_secs(5));
+            app.last_clipboard = Some((
+                vec![
+                    dir.join("report.pdf"),
+                    dir.join("notes.txt"),
+                    dir.join("gone.txt"),
+                ],
+                crabby_core::ClipboardEffect::Move,
+            ));
+            app.open_clipboard_inspector();
+            app.tab().status.clear();
+        }
+        "keyboard-drag" => {
+            let dir =
+                std::env::temp_dir().join(format!("crabby-render-kbdrag-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::create_dir_all(dir.join("Documents"));
+            let _ = std::fs::create_dir_all(dir.join("Pictures"));
+            let _ = std::fs::write(dir.join("report.pdf"), b"%PDF demo");
+            let _ = std::fs::write(dir.join("budget.xlsx"), b"sheet");
+            app.navigate(dir.clone());
+            app.wait_for_load(Duration::from_secs(5));
+            app.tab().selected = [dir.join("report.pdf"), dir.join("budget.xlsx")]
+                .into_iter()
+                .collect();
+            app.open_keyboard_drag();
+            app.tab().status.clear();
+        }
+        "transfer-queue" => {
+            // Queue with a real copy job (preflight line) plus
+            // the empty-state chrome; job may finish during
+            // render, either state shows the depth surface.
+            let dir =
+                std::env::temp_dir().join(format!("crabby-render-queue-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let dest = dir.join("Archive");
+            let _ = std::fs::create_dir_all(&dest);
+            let _ = std::fs::write(dir.join("report.pdf"), vec![7u8; 4096]);
+            let _ = std::fs::write(dest.join("report.pdf"), vec![7u8; 4096]);
+            app.navigate(dir.clone());
+            app.wait_for_load(Duration::from_secs(5));
+            app.submit_op(crabby_core::OpJob::new(
+                crabby_core::JobKind::Copy,
+                vec![dir.join("report.pdf")],
+                dest,
+            ));
+            app.tab().status.clear();
         }
         "index-cache" => {
             // Index/cache manager over the seeded index (the

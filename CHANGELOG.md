@@ -7,6 +7,45 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Explorer depth: properties/preview/queue/trash/drag-clipboard/a11y (2026-12-19)
+- **Properties Metadata tab** (fifth tab): embedded-tag editing
+  (Title/Artist/Album/Year/Track/Genre/Composer/Comment) over
+  the core ID3v2/FLAC/PNG/JPEG model, batch edits with counted
+  failures, only user-edited fields apply (edited-empty removes,
+  untouched blank never mass-removes), preserve-modified-time
+  toggle, confirmation-gated Remove personal info, and
+  Copy properties as text. Tab/Ctrl+1..5/Enter/Esc keyboard.
+- **Preview handlers**: pane and quick look name the handler
+  that claimed the file (magic-first), shown line count, and
+  truncation; Copy Preview Text command; accessibility value
+  carries the capped preview text.
+- **Transfer queue depth**: copy/move preflight line from the
+  transfer planner (bytes, conflicts that will prompt,
+  identical skips, capped-scan honesty), openable empty from
+  the palette, full keyboard (select/pause/cancel/retry
+  finished copy-move/clear finished), retry buttons.
+- **Trash depth**: filter field (`/` focuses), sort cycle
+  (newest/oldest/name/size/original path), aggregate stats,
+  restore into the current folder, health check, orphan purge
+  and 30-day retention prune (reviewed plan bound to its core
+  fingerprint), all destructive actions confirmation-gated.
+- **Clipboard inspector + keyboard drag** (command palette):
+  session clipboard effect/count/size/missing, offered wire
+  formats for the platform, paste here / copy paths / copy
+  file URIs / two-step clear; keyboard/AT drag destination
+  picker over the same drop planner as pointer drag
+  (Move/Copy/Link, rejected count before drop).
+- **Accessibility/keyboard audit**: modal text no longer leaks
+  into type-ahead behind saved-search/trash/clipboard/
+  keyboard-drag/index/open-with/volumes dialogs; a11y tree +
+  actions for trash, transfer queue, clipboard inspector,
+  keyboard drag, properties tabs/tag fields/buttons, and
+  preview copy.
+- **Agent verbs** `files.properties`, `files.preview`,
+  `files.trash_status`, `files.drop_plan` (read-only,
+  granted-root only, credential-named refused, trash counts
+  only); bus catalog measured 724 (693 pin was stale by 27 pre-existing verbs; +4 new here).
+
 ### Explorer index/cache + saved-search managers (2026-12-18)
 - **Search index & thumbnail cache dialog** (command palette):
   index state, roots, exclusions, index file/size, entry/file/

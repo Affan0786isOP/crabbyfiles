@@ -1106,6 +1106,115 @@ impl App {
             self.saved_action(id);
             return true;
         }
+        if let Some(id) = action_id.strip_prefix("clip:") {
+            if self.clip_dlg.is_none() {
+                return false;
+            }
+            self.clip_action(id, window);
+            return true;
+        }
+        if let Some(id) = action_id.strip_prefix("kbdrag:") {
+            if self.kb_drag.is_none() {
+                return false;
+            }
+            if let Some(index) = id
+                .strip_prefix("dest:")
+                .and_then(|n| n.parse::<usize>().ok())
+            {
+                if let Some(dlg) = &mut self.kb_drag {
+                    if index < dlg.dests.len() {
+                        dlg.selected = index;
+                    }
+                }
+                return true;
+            }
+            self.kb_drag_action(id);
+            return true;
+        }
+        if let Some(id) = action_id.strip_prefix("trash:") {
+            if self.trash_dlg.is_none() {
+                return false;
+            }
+            if let Some(index) = id
+                .strip_prefix("row:")
+                .and_then(|n| n.parse::<usize>().ok())
+            {
+                if let Some(dlg) = &mut self.trash_dlg {
+                    if index < dlg.entries.len() {
+                        dlg.selected = index;
+                    }
+                }
+                return true;
+            }
+            self.trash_action(id);
+            return true;
+        }
+        if let Some(id) = action_id.strip_prefix("ops:") {
+            if !self.ops.visible() {
+                return false;
+            }
+            if let Some(index) = id
+                .strip_prefix("row:")
+                .and_then(|n| n.parse::<usize>().ok())
+            {
+                if index < self.ops.job_count() {
+                    self.ops.select_job(index);
+                }
+                return true;
+            }
+            self.ops_action(id);
+            return true;
+        }
+        if let Some(id) = action_id.strip_prefix("prop:") {
+            if self.properties.is_none() {
+                return false;
+            }
+            match id {
+                "apply" => {
+                    // Same path as Enter/Apply button.
+                    self.properties_key(Key::Enter, Modifiers::NONE);
+                }
+                "close" => {
+                    self.properties_key(Key::Escape, Modifiers::NONE);
+                }
+                "copy" => self.copy_properties_text(window),
+                "strip" => self.strip_properties_metadata(),
+                "preserve" => {
+                    if let Some(dlg) = &mut self.properties {
+                        dlg.tag_preserve_modified = !dlg.tag_preserve_modified;
+                    }
+                }
+                _ => {
+                    if let Some(tab) = id
+                        .strip_prefix("tab:")
+                        .and_then(|n| n.parse::<usize>().ok())
+                    {
+                        if let Some(dlg) = &mut self.properties {
+                            if tab < crate::properties::PROP_TABS.len() {
+                                dlg.tab = tab;
+                            }
+                        }
+                    } else if let Some(field) = id
+                        .strip_prefix("tag:")
+                        .and_then(|n| n.parse::<usize>().ok())
+                    {
+                        if let Some(dlg) = &mut self.properties {
+                            if field < 8 {
+                                dlg.tab = 4;
+                                dlg.tag_focus = field;
+                            }
+                        }
+                    } else {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+        if action_id == "preview:copy" {
+            self.copy_preview_text(window);
+            return true;
+        }
         if let Some(id) = action_id.strip_prefix("palette:") {
             if self.palette.is_none() {
                 return false;
@@ -1595,16 +1704,32 @@ impl App {
             && w > 920.0
             && !matches!(self.view, ViewMode::Columns | ViewMode::Gallery)
         {
-            children.push(b.node(
-                Role::Group,
-                i18n::t("a11y.preview"),
-                Rect::new(
-                    w - features::PREVIEW_W,
-                    side_top,
-                    features::PREVIEW_W,
-                    h - side_top - STATUS_H,
-                ),
-            ));
+            let preview_rect = Rect::new(
+                w - features::PREVIEW_W,
+                side_top,
+                features::PREVIEW_W,
+                h - side_top - STATUS_H,
+            );
+            let mut preview_node = b
+                .node(Role::Group, i18n::t("a11y.preview"), preview_rect)
+                .children(vec![b
+                    .node(
+                        Role::Button,
+                        i18n::t("cmd.copy_preview"),
+                        Rect::new(
+                            preview_rect.left() + 18.0,
+                            preview_rect.bottom() - 64.0,
+                            170.0,
+                            32.0,
+                        ),
+                    )
+                    .action_id("preview:copy")]);
+            if let Some(text) = self.preview_text() {
+                // Cap the AT value; handler line first.
+                let capped: String = text.chars().take(2000).collect();
+                preview_node = preview_node.value(capped);
+            }
+            children.push(preview_node);
         }
         if let Some(dlg) = &self.settings_dlg {
             children.push(
@@ -1672,8 +1797,99 @@ impl App {
             );
         }
         if let Some(dlg) = &self.properties {
-            children.push(
+            let r = crate::properties::prop_rect(w, h);
+            let mut prop_children: Vec<A11yNode> = Vec::new();
+            for (i, label) in crate::properties::PROP_TABS.iter().enumerate() {
+                prop_children.push(
+                    b.node(
+                        Role::Tab,
+                        i18n::t(label),
+                        crate::properties::prop_tab_rect(r, i),
+                    )
+                    .action_id(format!("prop:tab:{i}"))
+                    .state(A11yState {
+                        selected: dlg.tab == i,
+                        focused: dlg.tab == i,
+                        ..Default::default()
+                    }),
+                );
+            }
+            if dlg.tab == 4 {
+                for (i, field) in crate::properties::PROP_TAG_FIELDS.iter().enumerate() {
+                    let value = dlg
+                        .tag_fields
+                        .get(i)
+                        .map(|f| f.text().to_string())
+                        .unwrap_or_default();
+                    prop_children.push(
+                        b.node(
+                            Role::TextField,
+                            crate::properties::prop_tag_label(*field),
+                            crate::properties::prop_tag_rect(r, i),
+                        )
+                        .value(value)
+                        .action_id(format!("prop:tag:{i}"))
+                        .state(A11yState {
+                            focused: dlg.tag_focus == i,
+                            ..Default::default()
+                        }),
+                    );
+                }
+                prop_children.push(
+                    b.node(
+                        Role::CheckBox,
+                        i18n::t("prop.meta_preserve"),
+                        crate::properties::prop_meta_preserve_rect(r),
+                    )
+                    .action_id("prop:preserve")
+                    .state(A11yState {
+                        checked: dlg.tag_preserve_modified,
+                        ..Default::default()
+                    }),
+                );
+                prop_children.push(
+                    b.node(
+                        Role::Button,
+                        i18n::t("prop.meta_copy"),
+                        crate::properties::prop_meta_copy_rect(r),
+                    )
+                    .action_id("prop:copy"),
+                );
+                prop_children.push(
+                    b.node(
+                        Role::Button,
+                        i18n::t("prop.meta_strip"),
+                        crate::properties::prop_meta_strip_rect(r),
+                    )
+                    .action_id("prop:strip")
+                    .state(A11yState {
+                        checked: dlg.tag_strip_confirm,
+                        ..Default::default()
+                    }),
+                );
+            }
+            prop_children.push(
                 b.node(
+                    Role::Button,
+                    i18n::t("common.apply"),
+                    crate::properties::prop_apply_rect(r),
+                )
+                .action_id("prop:apply")
+                .state(A11yState {
+                    disabled: !dlg.dirty(),
+                    ..Default::default()
+                }),
+            );
+            prop_children.push(
+                b.node(
+                    Role::Button,
+                    i18n::t("common.close"),
+                    crate::properties::prop_close_rect(r),
+                )
+                .action_id("prop:close"),
+            );
+            let mut node = b
+                .node(
                     Role::Dialog,
                     i18n::tf(
                         "a11y.properties_tab",
@@ -1682,13 +1898,17 @@ impl App {
                             ("name", &dlg.orig_name),
                         ],
                     ),
-                    Rect::new((w - 660.0) / 2.0, (h - 584.0) / 2.0, 660.0, 584.0),
+                    r,
                 )
                 .state(A11yState {
                     focused: true,
                     ..Default::default()
-                }),
-            );
+                })
+                .children(prop_children);
+            if !dlg.status.is_empty() {
+                node = node.value(dlg.status.clone());
+            }
+            children.push(node);
         }
         if let Some(paths) = &self.confirm_delete {
             let (bw, bh) = (460.0f32.min(w - 32.0), 210.0);
@@ -1948,6 +2168,215 @@ impl App {
                         ..Default::default()
                     })
                     .children(saved_children),
+            );
+        }
+
+        // Trash browser: filter field + rows + action buttons.
+        if let Some(dlg) = &self.trash_dlg {
+            let r = Self::trash_rect(dlg, w, h);
+            let mut trash_children: Vec<A11yNode> = vec![b
+                .node(
+                    Role::TextField,
+                    i18n::t("trashui.search_ph"),
+                    Self::trash_search_rect(r),
+                )
+                .value(dlg.query.text().to_string())
+                .action_id("trash:search")
+                .state(A11yState {
+                    focused: dlg.search_focus,
+                    ..Default::default()
+                })];
+            for visible in 0..6 {
+                let row = dlg.scroll + visible;
+                let Some(entry) = dlg.entries.get(row) else {
+                    break;
+                };
+                trash_children.push(
+                    b.node(
+                        Role::ListItem,
+                        entry.item.original_name(),
+                        Self::trash_row_rect(r, visible),
+                    )
+                    .value(format!(
+                        "{} \u{00b7} {}",
+                        entry.item.original_path.display(),
+                        i18n::fmt_size(entry.size.bytes)
+                    ))
+                    .action_id(format!("trash:row:{row}"))
+                    .state(A11yState {
+                        selected: row == dlg.selected,
+                        focused: row == dlg.selected && !dlg.search_focus,
+                        ..Default::default()
+                    }),
+                );
+            }
+            for (i, id) in crate::trash_ui::TRASH_BUTTONS.iter().enumerate() {
+                trash_children.push(
+                    b.node(
+                        Role::Button,
+                        self.trash_button_label(id),
+                        Self::trash_button_rect(r, i),
+                    )
+                    .action_id(format!("trash:{id}")),
+                );
+            }
+            trash_children.push(
+                b.node(
+                    Role::Button,
+                    i18n::t("trashui.health"),
+                    Rect::new(r.left() + 24.0, r.bottom() - 40.0, 160.0, 28.0),
+                )
+                .action_id("trash:health"),
+            );
+            let mut node = b
+                .node(Role::Dialog, i18n::t("a11y.trash"), r)
+                .state(A11yState {
+                    focused: true,
+                    ..Default::default()
+                })
+                .children(trash_children);
+            if !dlg.note.is_empty() {
+                node = node.value(dlg.note.clone());
+            }
+            children.push(node);
+        }
+        // Transfer queue: job rows + footer actions.
+        if self.ops.visible() {
+            let r = self.ops_dialog_rect(w, h);
+            let mut ops_children: Vec<A11yNode> = Vec::new();
+            for (i, (desc, value, selected)) in self.ops_job_rows().into_iter().enumerate() {
+                ops_children.push(
+                    b.node(
+                        Role::ListItem,
+                        desc,
+                        Rect::new(
+                            r.left() + 14.0,
+                            r.top() + 78.0 + i as f32 * 92.0,
+                            r.width() - 28.0,
+                            88.0,
+                        ),
+                    )
+                    .value(value)
+                    .action_id(format!("ops:row:{i}"))
+                    .state(A11yState {
+                        selected,
+                        focused: selected,
+                        ..Default::default()
+                    }),
+                );
+            }
+            let (retry, clear, close) = Self::ops_footer_rects(r);
+            for (id, label, rect) in [
+                ("pause", i18n::t("common.pause"), retry),
+                ("retry", i18n::t("ops.retry"), retry),
+                ("clear", i18n::t("ops.clear_finished"), clear),
+                ("close", i18n::t("common.close"), close),
+            ] {
+                // Pause shares the retry rect slot in the tree only
+                // as an action; geometry duplicates are avoided by
+                // giving pause the selected row's button area.
+                let rect = if id == "pause" {
+                    Rect::new(r.right() - 220.0, r.top() + 84.0, 92.0, 32.0)
+                } else {
+                    rect
+                };
+                ops_children.push(
+                    b.node(Role::Button, label, rect)
+                        .action_id(format!("ops:{id}")),
+                );
+            }
+            ops_children.push(
+                b.node(
+                    Role::Button,
+                    i18n::t("common.cancel"),
+                    Rect::new(r.right() - 120.0, r.top() + 84.0, 92.0, 32.0),
+                )
+                .action_id("ops:cancel"),
+            );
+            children.push(
+                b.node(Role::Dialog, i18n::t("a11y.ops"), r)
+                    .state(A11yState {
+                        focused: true,
+                        ..Default::default()
+                    })
+                    .children(ops_children),
+            );
+        }
+        // Clipboard inspector.
+        if self.clip_dlg.is_some() {
+            let r = Self::clip_rect(w, h);
+            let buttons: Vec<_> = crate::depth_ui::CLIP_BUTTONS
+                .iter()
+                .enumerate()
+                .map(|(i, id)| {
+                    b.node(
+                        Role::Button,
+                        Self::clip_button_label(id),
+                        Self::clip_button_rect(r, i),
+                    )
+                    .action_id(format!("clip:{id}"))
+                })
+                .collect();
+            let mut node = b
+                .node(Role::Dialog, i18n::t("a11y.clipboard"), r)
+                .state(A11yState {
+                    focused: true,
+                    ..Default::default()
+                })
+                .children(buttons);
+            if let Some((paths, effect)) = &self.last_clipboard {
+                node = node.value(format!(
+                    "{effect:?} \u{00b7} {}",
+                    paths
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            children.push(node);
+        }
+        // Keyboard drag: destination rows + effect/drop/close.
+        if let Some(dlg) = &self.kb_drag {
+            let r = Self::kb_drag_rect(w, h);
+            let mut drag_children: Vec<A11yNode> = Vec::new();
+            for visible in 0..7 {
+                let row = dlg.scroll + visible;
+                let Some(dest) = dlg.dests.get(row) else {
+                    break;
+                };
+                drag_children.push(
+                    b.node(
+                        Role::ListItem,
+                        dest.display().to_string(),
+                        Self::kb_drag_row_rect(r, visible),
+                    )
+                    .action_id(format!("kbdrag:dest:{row}"))
+                    .state(A11yState {
+                        selected: row == dlg.selected,
+                        focused: row == dlg.selected,
+                        ..Default::default()
+                    }),
+                );
+            }
+            for (i, id) in crate::depth_ui::KBDRAG_BUTTONS.iter().enumerate() {
+                drag_children.push(
+                    b.node(
+                        Role::Button,
+                        self.kb_drag_button_label(id),
+                        Self::kb_drag_button_rect(r, i),
+                    )
+                    .action_id(format!("kbdrag:{id}")),
+                );
+            }
+            children.push(
+                b.node(Role::Dialog, i18n::t("a11y.keyboard_drag"), r)
+                    .value(self.kb_drag_effect_label())
+                    .state(A11yState {
+                        focused: true,
+                        ..Default::default()
+                    })
+                    .children(drag_children),
             );
         }
         // Command palette: dialog + query field + matched commands

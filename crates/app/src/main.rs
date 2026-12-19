@@ -126,6 +126,7 @@ use ui::{
 mod a11y;
 mod archive_ui;
 mod crash;
+mod depth_ui;
 mod explorer_depth;
 mod features;
 mod folder_tools;
@@ -155,6 +156,7 @@ mod volumes_ui;
 mod watch_ui;
 use a11y::FocusTarget;
 use archive_ui::ArchiveState;
+use depth_ui::{ClipDlg, KbDragDlg};
 use explorer_depth::CrumbOverflow;
 use features::{BatchDlg, GlobalSearch, IndexMsg, NearbyDlg, Palette, PreviewData};
 use folder_tools::{CompareDlg, OrganizeDlg};
@@ -852,6 +854,11 @@ struct App {
     index_cancel: Option<std::sync::Arc<AtomicBool>>,
     index_dlg: Option<IndexDlg>,
     saved_dlg: Option<SavedSearchDlg>,
+    /// Clipboard inspector + keyboard-drag dialogs (depth_ui),
+    /// and the session's last file clipboard they inspect.
+    clip_dlg: Option<ClipDlg>,
+    kb_drag: Option<KbDragDlg>,
+    last_clipboard: Option<(Vec<PathBuf>, crabby_core::ClipboardEffect)>,
     global: Option<GlobalSearch>,
     dup_view: Option<Vec<crabby_core::DuplicateGroup>>,
     /// Cleanup plan preview for `dup_view` (Leap-9): keep rule,
@@ -1059,6 +1066,9 @@ impl App {
             index_cancel: None,
             index_dlg: None,
             saved_dlg: None,
+            clip_dlg: None,
+            kb_drag: None,
+            last_clipboard: None,
             global: None,
             dup_view: None,
             dup_rule: crabby_core::KeepRule::default(),
@@ -1944,6 +1954,7 @@ impl App {
             .collect();
         window.set_primary_text(plain.join("\n"));
         window.set_clipboard_files(&offer.paths, cut);
+        self.last_clipboard = Some((offer.paths.clone(), offer.effect));
         self.tab().status = i18n::tf(
             if cut {
                 "main.cut_items"
@@ -1973,6 +1984,7 @@ impl App {
         let Some(clip) = crabby_core::parse_clipboard_text(text) else {
             return;
         };
+        self.last_clipboard = Some((clip.paths.clone(), clip.effect));
         let sources: Vec<PathBuf> = clip
             .paths
             .into_iter()

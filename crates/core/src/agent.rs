@@ -433,6 +433,36 @@ pub enum AgentRequest {
     /// library sidecar file inside a granted root. Names,
     /// queries, and root counts; root paths stay undisclosed.
     SavedSearches { path: PathBuf },
+    /// Read-only property snapshot for one path inside the
+    /// grant (Explorer Properties dialog model): kind, size,
+    /// dates, mode, link state, embedded-tag format/fields.
+    /// Credential-named paths are refused like reads.
+    Properties { path: PathBuf },
+    /// Read-only preview-handler document for one file:
+    /// handler identity, capped lines/fields. The core
+    /// handlers redact private-key material before lines
+    /// exist; credential-named paths are refused outright.
+    Preview {
+        path: PathBuf,
+        max_lines: Option<usize>,
+    },
+    /// Read-only status of a trash root directory inside the
+    /// grant: item/size stats, structural health counts, and
+    /// how many items a retention prune would take. Counts
+    /// only: original names/paths are never disclosed.
+    TrashStatus {
+        path: PathBuf,
+        max_age_days: Option<i64>,
+    },
+    /// Read-only drop validation (keyboard-drag / drag-drop
+    /// planner): which sources may drop into `dest` under
+    /// `effect`, and why the rest were rejected. Nothing is
+    /// copied, moved, or linked.
+    DropPlan {
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+        effect: crate::drag_drop::DropEffect,
+    },
     /// Move to the agent trash. Needs the trash grant. Undoable.
     Trash { path: PathBuf },
     /// Undo the most recent mutation by this agent.
@@ -465,6 +495,10 @@ impl AgentRequest {
             AgentRequest::TransferPlan { .. } => "transfer_plan",
             AgentRequest::IndexStatus { .. } => "index_status",
             AgentRequest::SavedSearches { .. } => "saved_searches",
+            AgentRequest::Properties { .. } => "properties",
+            AgentRequest::Preview { .. } => "preview",
+            AgentRequest::TrashStatus { .. } => "trash_status",
+            AgentRequest::DropPlan { .. } => "drop_plan",
             AgentRequest::Trash { .. } => "trash",
             AgentRequest::Undo => "undo",
             AgentRequest::Redo => "redo",
@@ -489,6 +523,10 @@ impl AgentRequest {
                 | AgentRequest::TransferPlan { .. }
                 | AgentRequest::IndexStatus { .. }
                 | AgentRequest::SavedSearches { .. }
+                | AgentRequest::Properties { .. }
+                | AgentRequest::Preview { .. }
+                | AgentRequest::TrashStatus { .. }
+                | AgentRequest::DropPlan { .. }
                 | AgentRequest::BatchRenamePlan { .. }
         )
     }
@@ -509,7 +547,15 @@ impl AgentRequest {
             | AgentRequest::OrganizePlan { path, .. }
             | AgentRequest::IndexStatus { path }
             | AgentRequest::SavedSearches { path }
+            | AgentRequest::Properties { path }
+            | AgentRequest::Preview { path, .. }
+            | AgentRequest::TrashStatus { path, .. }
             | AgentRequest::Trash { path } => vec![path.clone()],
+            AgentRequest::DropPlan { sources, dest, .. } => {
+                let mut paths = sources.clone();
+                paths.push(dest.clone());
+                paths
+            }
             AgentRequest::TransferPlan { path, dest, .. } => {
                 vec![path.clone(), dest.clone()]
             }
@@ -795,6 +841,45 @@ pub enum AgentResponse {
         path: PathBuf,
         collections: Vec<AgentSavedSearch>,
     },
+    /// Outcome of `Properties` (read-only snapshot; the
+    /// embedded-tag fields are the file's own metadata).
+    Properties {
+        path: PathBuf,
+        properties: crate::properties::FileProperties,
+        /// Embedded tag format label, empty when unsupported.
+        tag_format: String,
+        tags: Vec<(String, String)>,
+    },
+    /// Outcome of `Preview` (read-only, capped lines).
+    Preview {
+        path: PathBuf,
+        handler: String,
+        handler_label: String,
+        lines: Vec<String>,
+        fields: Vec<(String, String)>,
+        truncated: bool,
+    },
+    /// Outcome of `TrashStatus` (counts only).
+    TrashStatus {
+        path: PathBuf,
+        stats: crate::trash_service::TrashStats,
+        healthy_items: usize,
+        orphan_files: usize,
+        orphan_infos: usize,
+        malformed_infos: usize,
+        prune_candidates: usize,
+        prune_bytes: u64,
+        max_age_days: i64,
+    },
+    /// Outcome of `DropPlan` (read-only validation).
+    DropPlan {
+        dest: PathBuf,
+        effect: crate::drag_drop::DropEffect,
+        accepted: Vec<PathBuf>,
+        rejected: Vec<(PathBuf, String)>,
+        legal: bool,
+        description: String,
+    },
     Trashed {
         original: PathBuf,
         trashed: PathBuf,
@@ -967,6 +1052,22 @@ enum Validated {
     SavedSearches {
         path: PathBuf,
     },
+    Properties {
+        path: PathBuf,
+    },
+    Preview {
+        path: PathBuf,
+        max_lines: usize,
+    },
+    TrashStatus {
+        path: PathBuf,
+        max_age_days: i64,
+    },
+    DropPlan {
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+        effect: crate::drag_drop::DropEffect,
+    },
     Trash {
         path: PathBuf,
     },
@@ -1099,6 +1200,41 @@ impl Validated {
             Validated::SavedSearches { path } => (
                 format!("List saved searches in {} (read-only)", path.display()),
                 vec![path.clone()],
+            ),
+            Validated::Properties { path } => (
+                format!("Report properties of {} (read-only)", path.display()),
+                vec![path.clone()],
+            ),
+            Validated::Preview { path, max_lines } => (
+                format!(
+                    "Preview up to {max_lines} lines of {} (read-only)",
+                    path.display()
+                ),
+                vec![path.clone()],
+            ),
+            Validated::TrashStatus { path, max_age_days } => (
+                format!(
+                    "Report trash status of {} (prune horizon {max_age_days} days, counts only, read-only)",
+                    path.display()
+                ),
+                vec![path.clone()],
+            ),
+            Validated::DropPlan {
+                sources,
+                dest,
+                effect,
+            } => (
+                format!(
+                    "Validate {} drop of {} item(s) into {} (read-only)",
+                    effect.label(),
+                    sources.len(),
+                    dest.display()
+                ),
+                {
+                    let mut paths = sources.clone();
+                    paths.push(dest.clone());
+                    paths
+                },
             ),
             Validated::Trash { path } => (
                 format!("Move {} to trash", path.display()),
@@ -2482,6 +2618,88 @@ impl Agent {
                 }
                 Ok(Validated::SavedSearches { path })
             }
+            AgentRequest::Properties { path } => {
+                let path = self.resolve_existing(path, Access::ReadOnly)?;
+                self.check_not_sensitive(&path)?;
+                Ok(Validated::Properties { path })
+            }
+            AgentRequest::Preview { path, max_lines } => {
+                let path = self.resolve_existing(path, Access::ReadOnly)?;
+                self.check_not_sensitive(&path)?;
+                if !path.is_file() {
+                    return Err(AgentError::InvalidInput {
+                        reason: format!("not a regular file: {}", path.display()),
+                    });
+                }
+                if *max_lines == Some(0) {
+                    return Err(AgentError::InvalidInput {
+                        reason: "max_lines must be at least 1".to_string(),
+                    });
+                }
+                Ok(Validated::Preview {
+                    path,
+                    max_lines: max_lines.unwrap_or(40).min(200),
+                })
+            }
+            AgentRequest::TrashStatus { path, max_age_days } => {
+                let path = self.resolve_existing(path, Access::ReadOnly)?;
+                self.check_not_sensitive(&path)?;
+                if !path.is_dir() {
+                    return Err(AgentError::InvalidInput {
+                        reason: format!("trash root is not a directory: {}", path.display()),
+                    });
+                }
+                let max_age_days = max_age_days.unwrap_or(30);
+                if !(0..=36_500).contains(&max_age_days) {
+                    return Err(AgentError::InvalidInput {
+                        reason: format!("max_age_days out of range: {max_age_days}"),
+                    });
+                }
+                Ok(Validated::TrashStatus { path, max_age_days })
+            }
+            AgentRequest::DropPlan {
+                sources,
+                dest,
+                effect,
+            } => {
+                if sources.is_empty() {
+                    return Err(AgentError::InvalidInput {
+                        reason: "drop plan needs at least one source".to_string(),
+                    });
+                }
+                if sources.len() > self.policy.max_entries {
+                    return Err(AgentError::LimitExceeded {
+                        reason: format!(
+                            "drop plan of {} sources exceeds cap {}",
+                            sources.len(),
+                            self.policy.max_entries
+                        ),
+                    });
+                }
+                if *effect == crate::drag_drop::DropEffect::None {
+                    return Err(AgentError::InvalidInput {
+                        reason: "drop effect must be copy, move, or link".to_string(),
+                    });
+                }
+                let mut resolved = Vec::with_capacity(sources.len());
+                for source in sources {
+                    let source = self.resolve_existing(source, Access::ReadOnly)?;
+                    self.check_not_sensitive(&source)?;
+                    resolved.push(source);
+                }
+                let dest = self.resolve_existing(dest, Access::ReadOnly)?;
+                self.check_not_sensitive(&dest)?;
+                if !dest.is_dir() {
+                    return Err(AgentError::InvalidInput {
+                        reason: format!("drop destination is not a directory: {}", dest.display()),
+                    });
+                }
+                Ok(Validated::DropPlan {
+                    sources: resolved,
+                    dest,
+                    effect: *effect,
+                })
+            }
             AgentRequest::Trash { path } => {
                 if !self.policy.allow_trash {
                     return Err(AgentError::PermissionDenied {
@@ -2661,6 +2879,101 @@ impl Agent {
                             query: c.query.clone(),
                             root_count: c.roots.len(),
                         })
+                        .collect(),
+                })
+            }
+            Validated::Properties { path } => {
+                let properties = crate::properties::properties_for(&path).map_err(|e| {
+                    AgentError::InvalidInput {
+                        reason: e.to_string(),
+                    }
+                })?;
+                let (tag_format, tags) = if properties.is_dir {
+                    (String::new(), Vec::new())
+                } else {
+                    match crate::properties::read_tags(&path) {
+                        Ok(tags) => (
+                            tags.format.label().to_string(),
+                            tags.fields
+                                .iter()
+                                .map(|(f, v)| (f.label().to_string(), v.clone()))
+                                .collect(),
+                        ),
+                        Err(_) => (String::new(), Vec::new()),
+                    }
+                };
+                Ok(AgentResponse::Properties {
+                    path,
+                    properties,
+                    tag_format,
+                    tags,
+                })
+            }
+            Validated::Preview { path, max_lines } => {
+                let doc =
+                    crate::preview::preview_document_file(&path, max_lines).ok_or_else(|| {
+                        AgentError::InvalidInput {
+                            reason: format!("no preview handler for {}", path.display()),
+                        }
+                    })?;
+                // Bound line length as well as count.
+                let lines = doc
+                    .lines
+                    .into_iter()
+                    .take(max_lines)
+                    .map(|line| line.chars().take(500).collect())
+                    .collect();
+                Ok(AgentResponse::Preview {
+                    path,
+                    handler: doc.handler.id().to_string(),
+                    handler_label: doc.handler.label().to_string(),
+                    lines,
+                    fields: doc
+                        .fields
+                        .into_iter()
+                        .take(32)
+                        .map(|(k, v)| (k, v.chars().take(500).collect()))
+                        .collect(),
+                    truncated: doc.truncated,
+                })
+            }
+            Validated::TrashStatus { path, max_age_days } => {
+                let trash = crate::trash::Trash::at(&path);
+                let stats = trash.stats()?;
+                let health = trash.health()?;
+                let policy = crate::trash_service::RetentionPolicy {
+                    max_age_days: Some(max_age_days),
+                    ..Default::default()
+                };
+                let plan = trash.plan_prune(&policy, crate::entry::now_unix())?;
+                Ok(AgentResponse::TrashStatus {
+                    path,
+                    stats,
+                    healthy_items: health.healthy_items,
+                    orphan_files: health.orphan_files.len(),
+                    orphan_infos: health.orphan_infos.len(),
+                    malformed_infos: health.malformed_infos.len(),
+                    prune_candidates: plan.candidates.len(),
+                    prune_bytes: plan.bytes_to_reclaim,
+                    max_age_days,
+                })
+            }
+            Validated::DropPlan {
+                sources,
+                dest,
+                effect,
+            } => {
+                let plan = crate::drag_drop::plan_drop_with_effect(&sources, &dest, effect);
+                Ok(AgentResponse::DropPlan {
+                    dest,
+                    effect: plan.effect,
+                    legal: plan.is_legal(),
+                    description: plan.describe(),
+                    accepted: plan.sources,
+                    rejected: plan
+                        .rejected
+                        .into_iter()
+                        .map(|(p, r)| (p, r.describe().to_string()))
                         .collect(),
                 })
             }
@@ -6191,5 +6504,108 @@ mod tests {
             path: PathBuf::from("x"),
         }
         .is_mutation());
+    }
+
+    #[test]
+    fn properties_preview_trash_status_drop_plan_are_read_only() {
+        let f = fixture("agent-depth");
+        let note = f.root.join("note.txt");
+        fs::write(&note, "hello preview\nsecond\n").unwrap();
+        fs::create_dir(f.root.join("dest")).unwrap();
+        let trash_root = f.root.join("Trash");
+        let victim = f.root.join("victim.txt");
+        fs::write(&victim, "bye").unwrap();
+        crate::trash::Trash::at(&trash_root).trash(&victim).unwrap();
+        let mut agent = Agent::new("a", AgentPolicy::read_only(&f.root), &f.trash).unwrap();
+        for request in [
+            AgentRequest::Properties { path: note.clone() },
+            AgentRequest::Preview {
+                path: note.clone(),
+                max_lines: Some(1),
+            },
+            AgentRequest::TrashStatus {
+                path: trash_root.clone(),
+                max_age_days: None,
+            },
+            AgentRequest::DropPlan {
+                sources: vec![note.clone()],
+                dest: f.root.join("dest"),
+                effect: crate::drag_drop::DropEffect::Copy,
+            },
+        ] {
+            assert!(!request.is_mutation(), "{}", request.kind());
+            let plan = agent.plan(&request).unwrap();
+            assert!(!plan.mutates && !plan.requires_confirmation);
+        }
+        match agent
+            .execute(AgentRequest::Properties { path: note.clone() })
+            .unwrap()
+        {
+            AgentResponse::Properties { properties, .. } => {
+                assert_eq!(properties.name, "note.txt");
+                assert!(!properties.is_dir);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match agent
+            .execute(AgentRequest::Preview {
+                path: note.clone(),
+                max_lines: Some(1),
+            })
+            .unwrap()
+        {
+            AgentResponse::Preview { handler, lines, .. } => {
+                assert_eq!(handler, "text");
+                assert_eq!(lines.len(), 1);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match agent
+            .execute(AgentRequest::TrashStatus {
+                path: trash_root,
+                max_age_days: None,
+            })
+            .unwrap()
+        {
+            AgentResponse::TrashStatus {
+                stats,
+                healthy_items,
+                ..
+            } => {
+                assert_eq!(stats.items, 1);
+                assert_eq!(healthy_items, 1);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match agent
+            .execute(AgentRequest::DropPlan {
+                sources: vec![note.clone()],
+                dest: f.root.clone(),
+                effect: crate::drag_drop::DropEffect::Move,
+            })
+            .unwrap()
+        {
+            AgentResponse::DropPlan {
+                legal, rejected, ..
+            } => {
+                assert!(!legal);
+                assert_eq!(rejected.len(), 1);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // Credential-named and outside paths refuse.
+        fs::write(f.root.join(".env"), "SECRET=1").unwrap();
+        assert!(agent
+            .execute(AgentRequest::Preview {
+                path: f.root.join(".env"),
+                max_lines: None,
+            })
+            .is_err());
+        assert!(agent
+            .execute(AgentRequest::Properties {
+                path: f.outside.join("x.txt"),
+            })
+            .is_err());
+        assert!(note.exists(), "read-only verbs changed nothing");
     }
 }

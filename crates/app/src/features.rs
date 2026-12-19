@@ -23,6 +23,14 @@ pub(crate) struct PreviewData {
     pub image: Option<Image>,
     pub lines: Vec<String>,
     pub fields: Vec<(String, String)>,
+    /// Which core preview handler claimed the file (None for
+    /// folders, whose listing is built here). Shown in the pane
+    /// and quick look so a masquerading extension is visible:
+    /// dispatch is magic-first, so the handler can disagree
+    /// with the name.
+    pub handler: Option<crabby_core::preview::PreviewHandlerKind>,
+    /// Handler had more lines than shown.
+    pub truncated: bool,
 }
 
 pub(crate) struct Palette {
@@ -156,6 +164,10 @@ pub(crate) const COMMANDS: &[(&str, &str, &str)] = &[
     ("save-search", "cmd.save_search", "Ctrl+S"),
     ("collections", "cmd.collections", ""),
     ("index-cache", "cmd.index_cache", ""),
+    ("clipboard-inspector", "cmd.clipboard_inspector", ""),
+    ("keyboard-drag", "cmd.keyboard_drag", ""),
+    ("transfer-queue", "cmd.transfer_queue", ""),
+    ("copy-preview", "cmd.copy_preview", ""),
     ("compress-zip", "cmd.compress_zip", ""),
     ("compress-targz", "cmd.compress_targz", ""),
     ("compress-7z", "cmd.compress_7z", ""),
@@ -308,6 +320,8 @@ impl App {
             vec![(i18n::t("preview.type"), i18n::kind_label(entry.kind))];
         let mut lines = Vec::new();
         let mut image = None;
+        let mut handler = None;
+        let mut truncated = false;
         if entry.is_dir {
             let (files, folders) = crabby_core::entry::folder_counts(&entry.path);
             fields.push((
@@ -362,6 +376,8 @@ impl App {
             // video/PDF metadata fields, magic-first and size-capped.
             // The decoded image above still wins the visual slot.
             if let Some(doc) = preview_document_file(&entry.path, 40) {
+                handler = Some(doc.handler);
+                truncated = doc.truncated;
                 fields.push((i18n::t("preview.format"), doc.handler.label().into()));
                 if image.is_none() {
                     lines = doc.lines;
@@ -387,6 +403,8 @@ impl App {
             image,
             lines,
             fields,
+            handler,
+            truncated,
         }
     }
     /// Request a preview for the single selected entry if not already
@@ -415,6 +433,49 @@ impl App {
             None => {
                 *self.preview_cache.borrow_mut() = None;
                 *self.preview_pending.borrow_mut() = None;
+            }
+        }
+    }
+
+    /// Plain-text rendering of the current preview (handler,
+    /// lines, fields) for copy / accessibility value. Private
+    /// material never reaches here: the core handlers redact it
+    /// before lines/fields exist.
+    pub(crate) fn preview_text(&self) -> Option<String> {
+        let cache = self.preview_cache.borrow();
+        let prev = cache.as_ref()?;
+        let mut out = String::new();
+        if let Some(handler) = prev.handler {
+            out.push_str(&i18n::tf(
+                "preview.handler",
+                &[("handler", handler.label())],
+            ));
+            out.push('\n');
+        }
+        for line in &prev.lines {
+            out.push_str(line);
+            out.push('\n');
+        }
+        if prev.truncated {
+            out.push_str(&i18n::t("preview.truncated"));
+            out.push('\n');
+        }
+        for (label, value) in &prev.fields {
+            out.push_str(&format!("{label}: {value}\n"));
+        }
+        Some(out)
+    }
+
+    pub(crate) fn copy_preview_text(&mut self, window: &mut dyn Window) {
+        self.ensure_preview();
+        match self.preview_text() {
+            Some(text) if !text.trim().is_empty() => {
+                window.set_primary_text(text.clone());
+                window.set_clipboard_text(text);
+                self.tab().status = i18n::t("preview.copied");
+            }
+            _ => {
+                self.tab().status = i18n::t("preview.nothing_selected");
             }
         }
     }
@@ -567,9 +628,29 @@ impl App {
             text.draw(p, &v, x + 104.0, y + 14.0, 12.5, t.text);
             y += 24.0;
         }
+        if let Some(handler) = prev.handler {
+            let mut line = i18n::tf("preview.handler", &[("handler", handler.label())]);
+            line.push_str(" · ");
+            line.push_str(&i18n::tf(
+                "preview.lines",
+                &[("count", &i18n::fmt_int(prev.lines.len() as i64))],
+            ));
+            if prev.truncated {
+                line.push_str(" · ");
+                line.push_str(&i18n::t("preview.truncated"));
+            }
+            text.draw(
+                p,
+                &text.fit(&line, 11.5, PREVIEW_W - 36.0),
+                x + 18.0,
+                bottom - 34.0,
+                11.5,
+                t.text_muted,
+            );
+        }
         text.draw(
             p,
-            &i18n::t("preview.space_quicklook"),
+            &text.fit(&i18n::t("preview.hint"), 11.5, PREVIEW_W - 36.0),
             x + 18.0,
             bottom - 16.0,
             11.5,
@@ -651,6 +732,26 @@ impl App {
                 t.text,
             );
             y += 23.0;
+        }
+        if let Some(handler) = prev.handler {
+            let mut line = i18n::tf("preview.handler", &[("handler", handler.label())]);
+            line.push_str(" \u{00b7} ");
+            line.push_str(&i18n::tf(
+                "preview.lines",
+                &[("count", &i18n::fmt_int(prev.lines.len() as i64))],
+            ));
+            if prev.truncated {
+                line.push_str(" \u{00b7} ");
+                line.push_str(&i18n::t("preview.truncated"));
+            }
+            text.draw(
+                p,
+                &text.fit(&line, 11.5, bw - 56.0),
+                r.left() + 28.0,
+                r.bottom() - 40.0,
+                11.5,
+                t.text_muted,
+            );
         }
         text.draw(
             p,
@@ -1559,6 +1660,10 @@ impl App {
             }
             "collections" => self.open_saved_search_manager(),
             "index-cache" => self.open_index_dialog(),
+            "clipboard-inspector" => self.open_clipboard_inspector(),
+            "keyboard-drag" => self.open_keyboard_drag(),
+            "transfer-queue" => self.open_transfer_queue(),
+            "copy-preview" => self.copy_preview_text(window),
             "settings" => self.open_settings(0),
             "check-updates" => self.check_for_updates(true),
             "reload-plugins" => {
@@ -4340,6 +4445,8 @@ impl App {
         self.draw_volumes(p, text, w, h);
         self.draw_saved_search_manager(p, text, w, h);
         self.draw_index_dialog(p, text, w, h);
+        self.draw_clipboard_inspector(p, text, w, h);
+        self.draw_keyboard_drag(p, text, w, h);
         self.draw_properties(p, text, w, h);
         self.draw_ops(p, text, w, h);
         self.draw_wizard(p, text, w, h);
@@ -4456,6 +4563,14 @@ impl App {
         }
         if self.index_dlg.is_some() {
             self.index_key(key, mods);
+            return Some(false);
+        }
+        if self.clip_dlg.is_some() {
+            self.clip_key(key, window);
+            return Some(false);
+        }
+        if self.kb_drag.is_some() {
+            self.kb_drag_key(key, mods);
             return Some(false);
         }
         if self.tag_dlg.is_some() {
@@ -4782,6 +4897,18 @@ impl App {
         if self.confirm_delete.is_some() {
             return true;
         }
+        if self.saved_dlg.is_some() {
+            return self.saved_text(s);
+        }
+        if self.trash_dlg.is_some() {
+            return self.trash_text(s);
+        }
+        if self.clip_dlg.is_some() || self.kb_drag.is_some() || self.index_dlg.is_some() {
+            return true;
+        }
+        if self.open_with_dlg.is_some() || self.volumes_dlg.is_some() {
+            return true;
+        }
         if self.tag_dlg.is_some() {
             return self.tag_dialog_text(s);
         }
@@ -4903,6 +5030,12 @@ impl App {
         }
         if self.index_dlg.is_some() {
             return self.index_click(x, y, w, h);
+        }
+        if self.clip_dlg.is_some() {
+            return self.clip_click(x, y, w, h, window);
+        }
+        if self.kb_drag.is_some() {
+            return self.kb_drag_click(x, y, w, h);
         }
         if self.tag_dlg.is_some() {
             return self.tag_dialog_click(x, y, w, h);

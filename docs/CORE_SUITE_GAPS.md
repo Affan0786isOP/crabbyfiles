@@ -1892,3 +1892,23 @@ copy-path. Agent `files.index_status` /
 Network delete/rename/mkdir/upload hints no longer claim a
 completed server change is discarded. Remaining Explorer debt
 is real-hardware / real-server proof only (TESTING_BACKLOG).
+
+## Closed 2026-12-19 (Explorer depth bundle, chief lane next9)
+
+Properties gained a Metadata tab wiring the core embedded-tag
+model (edit/batch/remove/strip/copy-as-text, edited-fields-only
+semantics); preview pane/quick look surface handler identity,
+line count and truncation with copy-text; the transfer queue
+shows planner preflight, opens empty, and is fully keyboard
+driven with finished copy/move retry; trash gained filter,
+sort, stats, restore-here, health/orphan purge, and
+fingerprint-bound retention prune; clipboard state became
+inspectable (effect/paths/existence/formats, paste/copy/clear)
+and drag-and-drop gained a keyboard/AT destination picker over
+the same drop planner; the a11y/keyboard audit fixed modal
+text leaking into type-ahead and added tree nodes/actions for
+trash/queue/clipboard/keyboard-drag/properties/preview. Agent
+`files.properties` / `files.preview` / `files.trash_status` /
+`files.drop_plan` landed read-only (catalog measured 724; 693 pin stale by 27 pre-existing, +4 new).
+Remaining Explorer debt is real-hardware / real-OS proof only
+(TESTING_BACKLOG).

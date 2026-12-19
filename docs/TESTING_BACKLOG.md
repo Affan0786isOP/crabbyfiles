@@ -104,6 +104,15 @@ app, the testing still owed before the app can be called done.
 ### Explorer (chief)
 
 - [ ] Standard end gate for the completed app
+- [ ] Explorer depth (next9): real Windows/macOS clipboard and
+      drag interop with Explorer/Finder (inspector formats,
+      keyboard-drag drop), real Recycle Bin / Finder Trash
+      behavior vs the freedesktop trash browser, screen-reader
+      pass (NVDA/VoiceOver/Orca) over properties Metadata tab,
+      trash, transfer queue, clipboard inspector and keyboard
+      drag, tag edits opened in real media players/photo apps,
+      transfer-queue retry against a real failing volume
+      (VM/headless + unit evidence only so far)
 - [ ] Index/cache + saved-search managers (next8): real-profile
       cancel/rebuild timing on Roshan's large tree, screen-reader
       pass over both dialogs, `.search-ms`/`.savedSearch` exports

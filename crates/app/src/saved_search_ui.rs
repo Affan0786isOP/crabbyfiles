@@ -470,6 +470,19 @@ impl App {
         );
     }
 
+    /// Typed text goes to the rename/query edit field; without
+    /// this route it leaked into type-ahead select behind the
+    /// modal (keyboard-completeness audit, Explorer next9).
+    pub(crate) fn saved_text(&mut self, s: &str) -> bool {
+        if let Some(dlg) = &mut self.saved_dlg {
+            if let Some((_, field)) = &mut dlg.edit {
+                field.insert(s);
+            }
+            return true;
+        }
+        false
+    }
+
     pub(crate) fn saved_click(&mut self, x: f32, y: f32, w: f32, h: f32) -> bool {
         if self.saved_dlg.is_none() {
             return false;
