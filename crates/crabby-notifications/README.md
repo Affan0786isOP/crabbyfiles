@@ -28,8 +28,11 @@ Inbox, history, permissions and focus settings persist to the
 shared store (atomic write-temp-then-rename): `--store PATH`,
 `$CRABBY_NOTIFICATIONS_STORE`, or the default
 `~/.local/share/crabby/notifications.crabby`. The GUI,
-`--serve-dbus` and `--post` all use that one file (GUI reloads
-on change; last writer wins, no lock yet). `--demo` seeds
+`--serve-dbus` and `--post` all use that one file. Long-lived
+holders (GUI, `--serve-dbus`) fingerprint the file and
+three-way merge external writes in before saving, preserving
+unsaved local edits; a corrupt/unreadable newer store fails
+closed (no save) instead of being overwritten. `--demo` seeds
 clearly labelled sample notifications and never touches a store.
 
 ## Posting from apps
@@ -68,7 +71,13 @@ parents refused; load is no-follow/non-blocking regular-file
 only, first focus record wins, unknown source/urgency rows
 are dropped rather than relabelled/escalated); `--post` additionally
 retries on top of a concurrent writer instead of clobbering
-it (optimistic fingerprint check, 3 attempts). Queues are
+it (optimistic fingerprint check, 3 attempts), and the GUI /
+`--serve-dbus` merge external writes three-way (deletion
+wins, permission/focus conflicts resolve restrictively, id
+collisions keep both rows) instead of load-once/save-blindly.
+D-Bus `Notify`/`CloseNotification` require the
+bus-authenticated unique sender, and only the creating
+connection may replace or close its notification. Queues are
 capped everywhere: inbox 200, history 500, permissions 512,
 schedules 16, banner queue 64, audit ring 1000, D-Bus event
 log 256 / pending signals 1024. Audit and D-Bus event logs are
@@ -143,10 +152,17 @@ library facade, not a network endpoint.
   shows this in-product.
 - Banners are drawn by this window, not the OS. Action
   buttons record the invocation; app callbacks are not wired.
-- The shared store still has no lock file: `--post` merges
-  optimistically and the GUI reloads on change, but a writer
-  racing the final rename can still lose an update
-  (last-writer-wins in that narrow window).
+- The shared store still has no lock file: writers merge /
+  retry optimistically, but a writer racing the final
+  fingerprint-check-to-rename window (milliseconds) can
+  still lose an update.
+- D-Bus app identity (`app_name`/`desktop-entry`) is still
+  self-asserted for *new* notifications: the bus authenticates
+  the connection (and ownership of its notifications is
+  enforced), but the freedesktop spec has no app
+  authentication, so a same-user process can claim another
+  app's name. Verifying the claim against the sender's
+  PID/executable is owed.
 - No sound engine yet, so there are no per-app sound settings.
 - Quiet-hours/schedule clock uses a fixed local UTC offset
   (env / system `date`, `--offset-min` override); there is no

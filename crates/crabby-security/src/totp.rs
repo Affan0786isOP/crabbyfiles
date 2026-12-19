@@ -13,9 +13,28 @@
 //!
 //! Verification uses constant-time comparison, a configurable
 //! ±window for clock drift, and a replay guard: a counter that
-//! has already been accepted is never accepted again.
+//! has already been accepted is never accepted again. The
+//! in-memory guard alone does **not** survive a restart, so
+//! verifiers must use [`TotpAccount::verify_persistent`] with a
+//! replay-state file initialized at enrollment
+//! ([`TotpAccount::initialize_replay_state`]): the accepted
+//! counter is persisted atomically (private temp file, fsync,
+//! rename, parent fsync) *before* acceptance is reported, the
+//! state is MAC-bound to the account and secret, and a missing,
+//! corrupt, symlinked, oversized or foreign state file fails
+//! closed instead of resetting replay protection.
+//!
+//! Honest limits of the replay state: it stops replay across
+//! restarts and detects corruption/tampering by anyone who does
+//! not know the TOTP secret, but an attacker who can snapshot
+//! and roll back the whole state file (or the whole disk) can
+//! restore an older counter — there is no hardware monotonic
+//! counter behind it — and deleting the file denies service
+//! (by design) until re-enrollment. A stale `.lock` directory
+//! left by a crashed verifier also denies service until an
+//! operator confirms no verifier is running and removes it.
 
-use foundation::crypto::{hmac_sha1, hmac_sha256, sha512};
+use foundation::crypto::{hmac_sha1, hmac_sha256, sha256, sha512};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TotpAlgorithm {
@@ -48,6 +67,10 @@ pub enum TotpError {
     InvalidUri(String),
     UnsupportedAlgorithm(String),
     Validation(String),
+    /// Replay-state file missing/corrupt/foreign/unwritable.
+    /// Verification fails closed on this; it is never treated
+    /// as "no code accepted yet".
+    ReplayState(String),
 }
 
 impl std::fmt::Display for TotpError {
@@ -57,6 +80,7 @@ impl std::fmt::Display for TotpError {
             TotpError::InvalidUri(m) => write!(f, "invalid otpauth URI: {m}"),
             TotpError::UnsupportedAlgorithm(m) => write!(f, "unsupported TOTP algorithm: {m}"),
             TotpError::Validation(m) => write!(f, "invalid TOTP parameters: {m}"),
+            TotpError::ReplayState(m) => write!(f, "TOTP replay state: {m}"),
         }
     }
 }
@@ -596,7 +620,10 @@ impl TotpAccount {
     /// Verify a user-entered code with ±`window` steps of clock
     /// drift tolerance. Constant-time comparison; a counter that
     /// was already accepted yields [`VerifyOutcome::Replay`] and
-    /// is never accepted twice.
+    /// is never accepted twice **by this in-memory account**.
+    /// Across restarts this guard resets — verifiers must use
+    /// [`Self::verify_persistent`] (or persist
+    /// [`Self::last_accepted_counter`] themselves).
     pub fn verify(&mut self, code: &str, unix_secs: u64, window: u64) -> VerifyOutcome {
         if code.len() > 64 {
             return VerifyOutcome::Rejected;
@@ -644,6 +671,263 @@ impl TotpAccount {
                 }
             }
         }
+    }
+
+    /// Highest counter accepted so far, if any. Persist this
+    /// (or use [`Self::verify_persistent`]) or replay protection
+    /// resets on restart.
+    pub fn last_accepted_counter(&self) -> Option<u64> {
+        self.last_accepted_counter
+    }
+
+    /// Restore a previously persisted accepted counter. The
+    /// guard only ever moves forward: restoring a lower counter
+    /// (or `None` over a known counter) is refused, so a stale
+    /// backup cannot silently re-enable replay.
+    pub fn restore_last_accepted_counter(&mut self, counter: Option<u64>) -> TotpResult<()> {
+        match (self.last_accepted_counter, counter) {
+            (Some(current), Some(restored)) if restored < current => Err(TotpError::ReplayState(
+                "refusing to move the replay guard backwards".into(),
+            )),
+            (Some(_), None) => Err(TotpError::ReplayState(
+                "refusing to clear the replay guard".into(),
+            )),
+            (_, restored) => {
+                if restored.is_some() {
+                    self.last_accepted_counter = restored;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Create the replay-state file for this account at
+    /// enrollment time. Refuses to overwrite anything already
+    /// at `path` (file, symlink, FIFO, …): re-initializing over
+    /// existing state would reset replay protection. The file
+    /// records the current guard (usually "none accepted") and
+    /// is MAC-bound to this account + secret; it contains
+    /// neither the secret nor any code.
+    pub fn initialize_replay_state(&self, path: &std::path::Path) -> TotpResult<()> {
+        let _lock = ReplayLock::acquire(path)?;
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => {
+                return Err(TotpError::ReplayState(
+                    "replay state already exists; refusing to reset it".into(),
+                ))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(TotpError::ReplayState(format!("cannot stat state: {e}"))),
+        }
+        // Stage beside the target, then hard-link into place:
+        // link(2) fails if the destination appeared meanwhile,
+        // so initialization can never replace existing state
+        // (rename would). The staged temp is private (0600).
+        let tmp = crate::stage_private_temp(path, &self.encode_replay_state())
+            .map_err(TotpError::ReplayState)?;
+        let linked = std::fs::hard_link(&tmp, path);
+        let _ = std::fs::remove_file(&tmp);
+        linked.map_err(|e| TotpError::ReplayState(format!("cannot create replay state: {e}")))?;
+        crate::sync_parent_dir(path).map_err(TotpError::ReplayState)
+    }
+
+    /// Verify a code with replay protection that survives
+    /// restarts. `path` must be the state file created by
+    /// [`Self::initialize_replay_state`] at enrollment.
+    ///
+    /// Fail-closed contract: a missing, corrupt, tampered,
+    /// symlinked/FIFO, oversized, group/other-writable or
+    /// foreign-account state file is an `Err`, never a reset.
+    /// On acceptance the new counter is persisted atomically
+    /// *before* `Accepted` is returned; if persisting fails,
+    /// the result is `Err` (the in-memory guard still advances,
+    /// so this process will not accept the code twice).
+    /// Concurrent verifiers serialize on a lock directory; a
+    /// verifier that cannot get the lock fails closed.
+    pub fn verify_persistent(
+        &mut self,
+        path: &std::path::Path,
+        code: &str,
+        unix_secs: u64,
+        window: u64,
+    ) -> TotpResult<VerifyOutcome> {
+        let _lock = ReplayLock::acquire(path)?;
+        let bytes = crate::read_bounded(path, MAX_REPLAY_STATE_LEN as u64)
+            .map_err(TotpError::ReplayState)?
+            .ok_or_else(|| {
+                TotpError::ReplayState(
+                    "replay state is missing; refusing to verify without it \
+                     (initialize it at enrollment, or re-enroll)"
+                        .into(),
+                )
+            })?;
+        let persisted = self.decode_replay_state(&bytes)?;
+        // Merge, never rewind: another process (or an earlier
+        // run) may have accepted a later counter than this
+        // in-memory account knows about.
+        self.restore_last_accepted_counter(persisted)?;
+        let outcome = self.verify(code, unix_secs, window);
+        if let VerifyOutcome::Accepted { .. } = outcome {
+            crate::write_atomic_private(path, &self.encode_replay_state())
+                .map_err(TotpError::ReplayState)?;
+        }
+        Ok(outcome)
+    }
+
+    /// Binding digest over the public account parameters (not
+    /// the secret): a state file copied from another account,
+    /// or left over after digits/period/algorithm changed, does
+    /// not validate for this account.
+    fn replay_binding(&self) -> [u8; 32] {
+        let mut material = Vec::new();
+        for part in [
+            self.issuer.as_bytes(),
+            self.account.as_bytes(),
+            self.algorithm.otpauth_name().as_bytes(),
+        ] {
+            material.extend_from_slice(part);
+            material.push(0);
+        }
+        material.extend_from_slice(&self.digits.to_be_bytes());
+        material.extend_from_slice(&self.period_secs.to_be_bytes());
+        sha256(&material)
+    }
+
+    fn encode_replay_state(&self) -> Vec<u8> {
+        let counter = match self.last_accepted_counter {
+            Some(c) => c.to_string(),
+            None => "none".to_string(),
+        };
+        let body = format!(
+            "CRABBY-TOTP-REPLAY-v1\nbinding={}\nlast-accepted={counter}\n",
+            hex_encode(&self.replay_binding())
+        );
+        // Keyed by the TOTP secret: a local writer who does not
+        // know the secret cannot forge a rolled-back counter,
+        // and corruption is detected instead of parsed loosely.
+        let mut mac_input = b"crabby-totp-replay-v1\0".to_vec();
+        mac_input.extend_from_slice(body.as_bytes());
+        let mac = hmac_sha256(&self.secret, &mac_input);
+        format!("{body}mac={}\n", hex_encode(&mac)).into_bytes()
+    }
+
+    fn decode_replay_state(&self, bytes: &[u8]) -> TotpResult<Option<u64>> {
+        let corrupt = |what: &str| {
+            TotpError::ReplayState(format!(
+                "replay state is corrupt or foreign ({what}); refusing to verify"
+            ))
+        };
+        let text = std::str::from_utf8(bytes).map_err(|_| corrupt("not UTF-8"))?;
+        let mut lines = text.split('\n');
+        if lines.next() != Some("CRABBY-TOTP-REPLAY-v1") {
+            return Err(corrupt("bad header"));
+        }
+        let binding_hex = lines
+            .next()
+            .and_then(|l| l.strip_prefix("binding="))
+            .ok_or_else(|| corrupt("missing binding"))?;
+        let counter_text = lines
+            .next()
+            .and_then(|l| l.strip_prefix("last-accepted="))
+            .ok_or_else(|| corrupt("missing counter"))?;
+        let mac_hex = lines
+            .next()
+            .and_then(|l| l.strip_prefix("mac="))
+            .ok_or_else(|| corrupt("missing MAC"))?;
+        // Exactly one trailing newline, nothing after it.
+        if lines.next() != Some("") || lines.next().is_some() {
+            return Err(corrupt("trailing data"));
+        }
+        let binding = hex_decode_32(binding_hex).ok_or_else(|| corrupt("bad binding"))?;
+        if !constant_time_eq(&binding, &self.replay_binding()) {
+            return Err(corrupt("account binding mismatch"));
+        }
+        let counter = if counter_text == "none" {
+            None
+        } else {
+            // Canonical decimal only: "+1", "01", " 1" and
+            // overflowing values are corruption, not counters.
+            match parse_canonical_u64(counter_text) {
+                Some(c) => Some(c),
+                None => return Err(corrupt("bad counter")),
+            }
+        };
+        let mac = hex_decode_32(mac_hex).ok_or_else(|| corrupt("bad MAC"))?;
+        let body =
+            format!("CRABBY-TOTP-REPLAY-v1\nbinding={binding_hex}\nlast-accepted={counter_text}\n");
+        let mut mac_input = b"crabby-totp-replay-v1\0".to_vec();
+        mac_input.extend_from_slice(body.as_bytes());
+        if !constant_time_eq(&mac, &hmac_sha256(&self.secret, &mac_input)) {
+            return Err(corrupt("MAC mismatch"));
+        }
+        Ok(counter)
+    }
+}
+
+/// Hard cap on the replay-state file; the real file is ~200
+/// bytes. Anything larger is refused before parsing.
+pub const MAX_REPLAY_STATE_LEN: usize = 512;
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hex_decode_32(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64
+        || !text
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// Cross-process verifier lock: an atomically created
+/// `<state>.lock` directory. Two verifiers racing the same
+/// code must not both read the old counter and both accept;
+/// the loser waits briefly, then fails closed. A lock left by
+/// a crashed verifier blocks verification (fail closed) until
+/// an operator removes it — deliberately not auto-expired,
+/// because expiring a live verifier's lock reopens the race.
+struct ReplayLock {
+    dir: std::path::PathBuf,
+}
+
+impl ReplayLock {
+    fn acquire(state_path: &std::path::Path) -> TotpResult<Self> {
+        crate::ensure_parent_dir(state_path).map_err(TotpError::ReplayState)?;
+        let mut lock_os = state_path.as_os_str().to_os_string();
+        lock_os.push(".lock");
+        let dir = std::path::PathBuf::from(lock_os);
+        for _ in 0..100 {
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return Ok(Self { dir }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => {
+                    return Err(TotpError::ReplayState(format!(
+                        "cannot lock replay state: {e}"
+                    )))
+                }
+            }
+        }
+        Err(TotpError::ReplayState(
+            "replay state is locked by another verifier (or a stale lock remains); \
+             refusing to verify"
+                .into(),
+        ))
+    }
+}
+
+impl Drop for ReplayLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir(&self.dir);
     }
 }
 
@@ -914,5 +1198,224 @@ mod tests {
         );
         // Debug output never contains the secret.
         assert!(!format!("{account:?}").contains("1234567890"));
+    }
+    fn replay_test_dir(name: &str) -> std::path::PathBuf {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-totp-replay-{name}-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn replay_account() -> TotpAccount {
+        TotpAccount::new(
+            "Example Bank",
+            "roshan",
+            SECRET_SHA256.to_vec(),
+            TotpAlgorithm::Sha256,
+            8,
+            30,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn replay_state_survives_restart_and_blocks_replay() {
+        let dir = replay_test_dir("restart");
+        let path = dir.join("replay.state");
+        let mut account = replay_account();
+        account.initialize_replay_state(&path).unwrap();
+        // State file carries neither the secret nor the code.
+        let state = std::fs::read_to_string(&path).unwrap();
+        assert!(!state.contains("1234567890") && !state.contains("46119246"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "replay state must be owner-only");
+        }
+        assert_eq!(
+            account.verify_persistent(&path, "46119246", 59, 1).unwrap(),
+            VerifyOutcome::Accepted { counter: 1 }
+        );
+        // Simulated restart: a fresh account (guard reset in
+        // memory) must still reject the same code as replay.
+        let mut restarted = replay_account();
+        assert_eq!(restarted.last_accepted_counter(), None);
+        assert_eq!(
+            restarted
+                .verify_persistent(&path, "46119246", 61, 1)
+                .unwrap(),
+            VerifyOutcome::Replay { counter: 1 }
+        );
+        assert_eq!(restarted.last_accepted_counter(), Some(1));
+        // A wrong code neither advances nor resets the guard.
+        assert_eq!(
+            restarted
+                .verify_persistent(&path, "00000000", 61, 1)
+                .unwrap(),
+            VerifyOutcome::Rejected
+        );
+        // The next period's code still verifies after restart,
+        // and then the older code is replay forever.
+        let next = restarted.code_at(90).unwrap();
+        assert_eq!(
+            restarted.verify_persistent(&path, &next, 90, 1).unwrap(),
+            VerifyOutcome::Accepted { counter: 3 }
+        );
+        let mut again = replay_account();
+        assert_eq!(
+            again.verify_persistent(&path, "46119246", 90, 10).unwrap(),
+            VerifyOutcome::Replay { counter: 1 }
+        );
+        // Re-initializing over existing state is refused.
+        assert!(matches!(
+            again.initialize_replay_state(&path),
+            Err(TotpError::ReplayState(_))
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replay_state_missing_corrupt_or_foreign_fails_closed() {
+        let dir = replay_test_dir("corrupt");
+        let path = dir.join("replay.state");
+        let mut account = replay_account();
+        // Missing state: never silently treated as fresh.
+        assert!(matches!(
+            account.verify_persistent(&path, "46119246", 59, 1),
+            Err(TotpError::ReplayState(_))
+        ));
+        account.initialize_replay_state(&path).unwrap();
+        assert_eq!(
+            account.verify_persistent(&path, "46119246", 59, 1).unwrap(),
+            VerifyOutcome::Accepted { counter: 1 }
+        );
+        let good = std::fs::read(&path).unwrap();
+        // Tampered counter (rollback attempt), truncation,
+        // trailing junk, non-canonical counter, oversized file:
+        // all fail closed and leave the file untouched.
+        let text = String::from_utf8(good.clone()).unwrap();
+        for bad in [
+            text.replace("last-accepted=1", "last-accepted=none")
+                .into_bytes(),
+            text.replace("last-accepted=1", "last-accepted=01")
+                .into_bytes(),
+            text.replace("last-accepted=1", "last-accepted=+1")
+                .into_bytes(),
+            good[..good.len() / 2].to_vec(),
+            format!("{text}extra=1\n").into_bytes(),
+            vec![b'x'; MAX_REPLAY_STATE_LEN + 1],
+            Vec::new(),
+        ] {
+            std::fs::write(&path, &bad).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            let mut fresh = replay_account();
+            assert!(
+                matches!(
+                    fresh.verify_persistent(&path, "46119246", 59, 1),
+                    Err(TotpError::ReplayState(_))
+                ),
+                "state {:?} must fail closed",
+                String::from_utf8_lossy(&bad[..bad.len().min(60)])
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), bad, "file must be untouched");
+        }
+        // Foreign account (different binding) and same account
+        // with a different secret (MAC mismatch) both refused.
+        std::fs::write(&path, &good).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let mut other = TotpAccount::new(
+            "Other Bank",
+            "roshan",
+            SECRET_SHA256.to_vec(),
+            TotpAlgorithm::Sha256,
+            8,
+            30,
+        )
+        .unwrap();
+        assert!(other.verify_persistent(&path, "46119246", 59, 1).is_err());
+        let mut wrong_secret = TotpAccount::new(
+            "Example Bank",
+            "roshan",
+            SECRET_SHA512.to_vec(),
+            TotpAlgorithm::Sha256,
+            8,
+            30,
+        )
+        .unwrap();
+        assert!(wrong_secret
+            .verify_persistent(&path, "46119246", 59, 1)
+            .is_err());
+        // Deleted state after acceptance: fail closed, not reset.
+        std::fs::remove_file(&path).unwrap();
+        let mut fresh = replay_account();
+        assert!(fresh.verify_persistent(&path, "46119246", 59, 1).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replay_state_symlink_fifo_and_lock_refused() {
+        let dir = replay_test_dir("links");
+        let path = dir.join("replay.state");
+        let mut account = replay_account();
+        account.initialize_replay_state(&path).unwrap();
+        let good = std::fs::read(&path).unwrap();
+        // Symlink at the state path is never followed.
+        let target = dir.join("target.state");
+        std::fs::write(&target, &good).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(account.verify_persistent(&path, "46119246", 59, 1).is_err());
+        assert!(account.initialize_replay_state(&path).is_err());
+        // FIFO must not hang the verifier.
+        std::fs::remove_file(&path).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(account.verify_persistent(&path, "46119246", 59, 1).is_err());
+        std::fs::remove_file(&path).unwrap();
+        // A held (or stale) lock fails closed; removing it
+        // restores verification.
+        std::fs::write(&path, &good).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        std::fs::create_dir(dir.join("replay.state.lock")).unwrap();
+        assert!(account.verify_persistent(&path, "46119246", 59, 1).is_err());
+        std::fs::remove_dir(dir.join("replay.state.lock")).unwrap();
+        assert_eq!(
+            account.verify_persistent(&path, "46119246", 59, 1).unwrap(),
+            VerifyOutcome::Accepted { counter: 1 }
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_last_accepted_counter_only_moves_forward() {
+        let mut account = replay_account();
+        account.restore_last_accepted_counter(Some(5)).unwrap();
+        assert_eq!(account.last_accepted_counter(), Some(5));
+        assert!(account.restore_last_accepted_counter(Some(4)).is_err());
+        assert!(account.restore_last_accepted_counter(None).is_err());
+        account.restore_last_accepted_counter(Some(5)).unwrap();
+        account.restore_last_accepted_counter(Some(6)).unwrap();
+        assert_eq!(account.last_accepted_counter(), Some(6));
     }
 }

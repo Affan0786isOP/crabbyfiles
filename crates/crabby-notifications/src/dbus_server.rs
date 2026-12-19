@@ -27,6 +27,20 @@
 //!   `crabby-notifications --serve-dbus` runs this server headless
 //!   so the wire path is exercised end to end. Merging the GUI
 //!   center and the server center is the next slice.
+//! - Sender identity: `Notify`/`CloseNotification` require the
+//!   bus-authenticated unique sender name (`:1.N`, set by the
+//!   bus daemon in the header, not claimable in the body).
+//!   The creating connection owns its notification: only it
+//!   may `replaces_id` or `CloseNotification` that id, so one
+//!   bus client cannot close or hijack another's notification
+//!   by guessing ids or copying its `app_name`. Honest limit:
+//!   `app_name`/`desktop-entry` remain self-asserted display
+//!   and permission identity (the freedesktop spec has no app
+//!   authentication), so a same-user process can still post a
+//!   *new* notification claiming another app's name; verifying
+//!   the claim against the sender's PID/executable is owed.
+//!   Notifications loaded from the shared store have no owner
+//!   connection, so bus clients cannot close/replace them.
 
 use crate::model::{sanitize_text, Center, CloseReason};
 
@@ -42,7 +56,7 @@ use crate::platform_bridge::{
     SERVER_NAME, SERVER_VENDOR, SERVER_VERSION, SPEC_VERSION,
 };
 use platform::dbus::{Message, MessageType, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub const INTROSPECTION_XML: &str = r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN"
  "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
@@ -127,6 +141,34 @@ fn invalid_args(message: impl Into<String>) -> Reply {
     }
 }
 
+fn access_denied(message: impl Into<String>) -> Reply {
+    Reply::Error {
+        name: "org.freedesktop.DBus.Error.AccessDenied",
+        message: message.into(),
+    }
+}
+
+/// A bus-assigned unique connection name (`:1.42`). The bus
+/// daemon sets the sender header itself; a well-known name or
+/// free-form string there is a forgery attempt (or a direct
+/// in-process caller that never went through a bus).
+pub fn is_unique_sender_name(name: &str) -> bool {
+    if name.len() > 64 {
+        return false;
+    }
+    let Some(rest) = name.strip_prefix(':') else {
+        return false;
+    };
+    let mut parts = rest.split('.');
+    let (Some(major), Some(minor), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    !major.is_empty()
+        && !minor.is_empty()
+        && major.bytes().all(|b| b.is_ascii_digit())
+        && minor.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn as_str(v: &Value) -> Option<&str> {
     match v {
         Value::String(s) => Some(s),
@@ -147,10 +189,28 @@ fn hint<'a>(hints: &'a [Value], key: &str) -> Option<&'a Value> {
         })
 }
 
+/// Who created a live notification, bound to the item's
+/// identity at creation/last owner replace. The identity
+/// check matters after a shared-store merge reassigns a
+/// colliding local id: the old id may then name a different
+/// (disk) notification, which the original sender must not
+/// suddenly own.
+struct OwnerRecord {
+    sender: String,
+    app_id: String,
+    title: String,
+    created_unix: i64,
+}
+
 pub struct NotificationServer {
     pub center: Center,
     pending_signals: Vec<OutgoingSignal>,
     resident_ids: HashSet<u64>,
+    /// Live notification id -> bus-authenticated unique sender
+    /// name of the connection that created it. Session-scoped:
+    /// unique names are meaningless across server restarts, so
+    /// this is deliberately not persisted.
+    owners: HashMap<u64, OwnerRecord>,
     /// Human log lines (Notify/close/action) for the headless
     /// `--serve-dbus` CLI; drained by the caller.
     pub event_log: Vec<String>,
@@ -162,6 +222,7 @@ impl Default for NotificationServer {
             center: Center::default(),
             pending_signals: Vec::new(),
             resident_ids: HashSet::new(),
+            owners: HashMap::new(),
             event_log: Vec::new(),
         }
     }
@@ -199,10 +260,35 @@ impl NotificationServer {
 
     fn queue_closed(&mut self, id: u64, reason: &CloseReason) {
         self.resident_ids.remove(&id);
+        self.owners.remove(&id);
         self.push_signal(OutgoingSignal {
             member: "NotificationClosed",
-            args: vec![Value::UInt32(id as u32), Value::UInt32(reason.dbus_code())],
+            args: vec![
+                Value::UInt32(u32::try_from(id).unwrap_or(0)),
+                Value::UInt32(reason.dbus_code()),
+            ],
         });
+    }
+
+    /// Drop owner/resident bookkeeping for ids no longer live
+    /// (external store merge, clear-all, cap eviction), so the
+    /// maps stay bounded by the live inbox.
+    pub fn retain_live(&mut self) {
+        let live: HashSet<u64> = self.center.items().iter().map(|n| n.id).collect();
+        self.resident_ids.retain(|id| live.contains(id));
+        self.owners.retain(|id, _| live.contains(id));
+    }
+
+    fn sender_owns(&self, id: u64, sender: &str) -> bool {
+        match (self.owners.get(&id), self.center.get(id)) {
+            (Some(owner), Some(item)) => {
+                owner.sender == sender
+                    && owner.app_id == item.app_id
+                    && owner.title == item.title
+                    && owner.created_unix == item.created_unix
+            }
+            _ => false,
+        }
     }
 
     /// User clicked an action in the UI. Emits `ActionInvoked`
@@ -226,7 +312,7 @@ impl NotificationServer {
             self.push_signal(OutgoingSignal {
                 member: "ActionInvoked",
                 args: vec![
-                    Value::UInt32(id as u32),
+                    Value::UInt32(u32::try_from(id).unwrap_or(0)),
                     Value::String(action_id.to_string()),
                 ],
             });
@@ -242,7 +328,7 @@ impl NotificationServer {
         self.push_signal(OutgoingSignal {
             member: "ActionInvoked",
             args: vec![
-                Value::UInt32(id as u32),
+                Value::UInt32(u32::try_from(id).unwrap_or(0)),
                 Value::String(action_id.to_string()),
             ],
         });
@@ -274,7 +360,7 @@ impl NotificationServer {
         ids.len()
     }
 
-    fn notify(&mut self, args: &[Value], now_unix: i64) -> Reply {
+    fn notify(&mut self, sender: &str, args: &[Value], now_unix: i64) -> Reply {
         if args.len() != 8 {
             return invalid_args(format!("Notify takes 8 arguments, got {}", args.len()));
         }
@@ -374,10 +460,31 @@ impl NotificationServer {
         }
         let transient = matches!(hint(hints, "transient"), Some(Value::Bool(true)));
         let resident = matches!(hint(hints, "resident"), Some(Value::Bool(true)));
+        // Only the creating connection may replace its live
+        // notification. A replaces_id naming another sender's
+        // (or an ownerless store-loaded) notification is
+        // ignored and the post lands as a fresh item, so
+        // copying an app_name cannot hijack its notification.
+        if let Some(rid) = new.replaces_id {
+            if !self.sender_owns(rid, sender) {
+                new.replaces_id = None;
+            }
+        }
         match self.center.post(new, now_unix) {
             Ok(outcome) => {
                 let id = outcome.id.unwrap_or(0);
                 if id != 0 {
+                    if let Some(item) = self.center.get(id) {
+                        self.owners.insert(
+                            id,
+                            OwnerRecord {
+                                sender: sender.to_string(),
+                                app_id: item.app_id.clone(),
+                                title: item.title.clone(),
+                                created_unix: item.created_unix,
+                            },
+                        );
+                    }
                     if resident {
                         self.resident_ids.insert(id);
                     } else {
@@ -402,12 +509,11 @@ impl NotificationServer {
                 } else {
                     self.push_log("notify suppressed".to_string());
                 }
-                // Resident ids for items closed by other paths
-                // (clear-all, cap eviction) must not accumulate.
-                let live: std::collections::HashSet<u64> =
-                    self.center.items().iter().map(|n| n.id).collect();
-                self.resident_ids.retain(|rid| live.contains(rid));
-                Reply::Return(vec![Value::UInt32(id as u32)])
+                // Owner/resident ids for items closed by other
+                // paths (clear-all, cap eviction) must not
+                // accumulate.
+                self.retain_live();
+                Reply::Return(vec![Value::UInt32(u32::try_from(id).unwrap_or(0))])
             }
             Err(e) => invalid_args(e),
         }
@@ -434,17 +540,48 @@ impl NotificationServer {
                 message: "method call has no interface".into(),
             };
         };
+        // A call addressed to a different well-known name is
+        // not ours to answer, however it reached us. (A unique
+        // `:1.N` destination is checked exactly by the
+        // transport, which knows our own unique name.)
+        if let Some(dest) = msg.fields.destination.as_deref() {
+            if dest != DBUS_INTERFACE && !is_unique_sender_name(dest) {
+                return Reply::Error {
+                    name: "org.freedesktop.DBus.Error.UnknownObject",
+                    message: format!(
+                        "no object for destination {}",
+                        sanitize_text(dest, 128, false)
+                    ),
+                };
+            }
+        }
         let member = msg.fields.member.as_deref().unwrap_or("");
+        // Mutating methods require the bus-authenticated unique
+        // sender. Identity claimed in the body (app_name,
+        // desktop-entry) never substitutes for it.
+        let sender = msg.fields.sender.as_deref().unwrap_or("");
+        if interface == DBUS_INTERFACE
+            && matches!(member, "Notify" | "CloseNotification")
+            && !is_unique_sender_name(sender)
+        {
+            return access_denied(
+                "Notify/CloseNotification require a bus-authenticated unique sender",
+            );
+        }
         let args = match msg.body_values() {
             Ok(values) => values,
             Err(e) => return invalid_args(format!("undecodable body: {e}")),
         };
         match (interface, member) {
-            (DBUS_INTERFACE, "Notify") => self.notify(&args, now_unix),
+            (DBUS_INTERFACE, "Notify") => self.notify(sender, &args, now_unix),
             (DBUS_INTERFACE, "CloseNotification") => match args.as_slice() {
                 [Value::UInt32(id)] => {
                     let id = u64::from(*id);
-                    if self.center.close_by_call(id, now_unix) {
+                    // Only the creating connection may close
+                    // its notification. Anyone else's close is
+                    // a silent no-op (same reply as an unknown
+                    // id, so existence is not leaked).
+                    if self.sender_owns(id, sender) && self.center.close_by_call(id, now_unix) {
                         self.queue_closed(id, &CloseReason::ClosedByCall);
                         self.push_log(format!("notification {id} closed by app"));
                     }
@@ -549,35 +686,45 @@ pub mod transport {
             .map_err(|e| format!("session bus read failed: {e}"))?;
         let mut handled = false;
         if let Some(msg) = msg {
-            handled = true;
-            let reply = server.handle_message(&msg, now_unix);
-            // FLAG_NO_REPLY_EXPECTED = 1.
-            if msg.flags & 1 == 0 {
-                let outgoing = match reply {
-                    Reply::Return(values) => Some(
-                        Message::method_return(
-                            conn.next_serial(),
-                            msg.serial,
-                            msg.fields.sender.as_deref(),
-                            &values,
-                        )
-                        .map_err(|e| e.to_string())?,
-                    ),
-                    Reply::Error { name, message } => Some(
-                        Message::error(
-                            conn.next_serial(),
-                            msg.serial,
-                            msg.fields.sender.as_deref(),
-                            name,
-                            &message,
-                        )
-                        .map_err(|e| e.to_string())?,
-                    ),
-                    Reply::None => None,
-                };
-                if let Some(outgoing) = outgoing {
-                    conn.send(&outgoing)
-                        .map_err(|e| format!("reply send failed: {e}"))?;
+            // Exact destination check: a call addressed to a
+            // different unique connection is not ours, even
+            // though dispatch accepts unique-name destinations
+            // in principle.
+            let for_us = match msg.fields.destination.as_deref() {
+                None => true,
+                Some(dest) => dest == DBUS_INTERFACE || dest == conn.unique_name(),
+            };
+            if for_us {
+                handled = true;
+                let reply = server.handle_message(&msg, now_unix);
+                // FLAG_NO_REPLY_EXPECTED = 1.
+                if msg.flags & 1 == 0 {
+                    let outgoing = match reply {
+                        Reply::Return(values) => Some(
+                            Message::method_return(
+                                conn.next_serial(),
+                                msg.serial,
+                                msg.fields.sender.as_deref(),
+                                &values,
+                            )
+                            .map_err(|e| e.to_string())?,
+                        ),
+                        Reply::Error { name, message } => Some(
+                            Message::error(
+                                conn.next_serial(),
+                                msg.serial,
+                                msg.fields.sender.as_deref(),
+                                name,
+                                &message,
+                            )
+                            .map_err(|e| e.to_string())?,
+                        ),
+                        Reply::None => None,
+                    };
+                    if let Some(outgoing) = outgoing {
+                        conn.send(&outgoing)
+                            .map_err(|e| format!("reply send failed: {e}"))?;
+                    }
                 }
             }
         }
@@ -600,7 +747,11 @@ mod tests {
     use super::*;
 
     fn call(member: &str, args: Vec<Value>) -> Message {
-        Message::method_call(
+        call_from(":1.42", member, args)
+    }
+
+    fn call_from(sender: &str, member: &str, args: Vec<Value>) -> Message {
+        let mut msg = Message::method_call(
             7,
             Some(DBUS_INTERFACE),
             DBUS_OBJECT_PATH,
@@ -608,7 +759,10 @@ mod tests {
             member,
             &args,
         )
-        .unwrap()
+        .unwrap();
+        // As the bus daemon would stamp it.
+        msg.fields.sender = Some(sender.to_string());
+        msg
     }
 
     fn notify_args(actions: Vec<&str>, hints: Vec<(Value, Value)>) -> Vec<Value> {
@@ -859,7 +1013,7 @@ mod tests {
             }
             other => panic!("unexpected reply {other:?}"),
         }
-        let introspect = Message::method_call(
+        let mut introspect = Message::method_call(
             1,
             Some(DBUS_INTERFACE),
             DBUS_OBJECT_PATH,
@@ -868,6 +1022,7 @@ mod tests {
             &[],
         )
         .unwrap();
+        introspect.fields.sender = Some(":1.42".into());
         match server.handle_message(&introspect, 0) {
             Reply::Return(values) => {
                 let xml = as_str(&values[0]).unwrap();
@@ -902,6 +1057,105 @@ mod tests {
         .unwrap();
         assert!(matches!(
             server.handle_message(&wrong_path, 0),
+            Reply::Error {
+                name: "org.freedesktop.DBus.Error.UnknownObject",
+                ..
+            }
+        ));
+    }
+    #[test]
+    fn depth_sender_must_be_bus_authenticated_and_owns_its_notification() {
+        let mut server = NotificationServer::default();
+        // No sender header (never went through a bus): refused,
+        // however convincing the claimed app_name is.
+        let mut forged = call("Notify", notify_args(vec![], vec![]));
+        forged.fields.sender = None;
+        assert!(matches!(
+            server.handle_message(&forged, 1000),
+            Reply::Error {
+                name: "org.freedesktop.DBus.Error.AccessDenied",
+                ..
+            }
+        ));
+        // A well-known name in the sender header is a forgery:
+        // the daemon only ever stamps unique `:1.N` names.
+        assert!(matches!(
+            server.handle_message(
+                &call_from("org.mozilla.firefox", "Notify", notify_args(vec![], vec![])),
+                1000
+            ),
+            Reply::Error {
+                name: "org.freedesktop.DBus.Error.AccessDenied",
+                ..
+            }
+        ));
+        assert!(server.center.items().is_empty());
+        assert!(is_unique_sender_name(":1.42"));
+        assert!(!is_unique_sender_name(":1"));
+        assert!(!is_unique_sender_name(":1.42.7"));
+        assert!(!is_unique_sender_name("org.example.App"));
+        assert!(!is_unique_sender_name(":a.b"));
+
+        // Owner posts; a different connection copying the same
+        // app_name can neither replace nor close it.
+        let reply = server.handle_message(&call("Notify", notify_args(vec![], vec![])), 1000);
+        assert_eq!(reply, Reply::Return(vec![Value::UInt32(1)]));
+        let mut hijack = notify_args(vec![], vec![]);
+        hijack[1] = Value::UInt32(1); // replaces_id
+        hijack[3] = Value::String("Hijacked".into());
+        let reply = server.handle_message(&call_from(":1.99", "Notify", hijack), 1001);
+        assert_eq!(
+            reply,
+            Reply::Return(vec![Value::UInt32(2)]),
+            "foreign replaces_id lands as a fresh item"
+        );
+        assert_eq!(server.center.get(1).unwrap().title, "Download complete");
+        let reply = server.handle_message(
+            &call_from(":1.99", "CloseNotification", vec![Value::UInt32(1)]),
+            1002,
+        );
+        assert_eq!(reply, Reply::Return(vec![]), "silent no-op");
+        assert!(server.center.get(1).is_some(), "foreign close refused");
+        assert!(server.drain_signals().is_empty());
+        // The owner can still replace and close its own.
+        let mut update = notify_args(vec![], vec![]);
+        update[1] = Value::UInt32(1);
+        update[3] = Value::String("Updated by owner".into());
+        assert_eq!(
+            server.handle_message(&call("Notify", update), 1003),
+            Reply::Return(vec![Value::UInt32(1)])
+        );
+        assert_eq!(server.center.get(1).unwrap().title, "Updated by owner");
+        server.handle_message(&call("CloseNotification", vec![Value::UInt32(1)]), 1004);
+        assert!(server.center.get(1).is_none());
+        assert_eq!(server.drain_signals().len(), 1);
+
+        // After a store merge reassigns a colliding local id,
+        // the old id names the disk notification: the original
+        // sender must not own that different item.
+        let mut server2 = NotificationServer::default();
+        server2.handle_message(&call("Notify", notify_args(vec![], vec![])), 2000);
+        let mut disk = Center::default();
+        disk.post(
+            crate::model::NewNotification::new("cal", "Cal", "Disk item", "b"),
+            2000,
+        )
+        .unwrap();
+        server2.center = crate::persist::merge_centers(&Center::default(), &server2.center, &disk);
+        server2.retain_live();
+        assert_eq!(server2.center.get(1).unwrap().title, "Disk item");
+        server2.handle_message(&call("CloseNotification", vec![Value::UInt32(1)]), 2001);
+        assert!(
+            server2.center.get(1).is_some(),
+            "ownership does not transfer across an id-collision merge"
+        );
+
+        // A call addressed to another well-known name is not
+        // answered as if it were ours.
+        let mut misaddressed = call("Notify", notify_args(vec![], vec![]));
+        misaddressed.fields.destination = Some("org.example.Other".into());
+        assert!(matches!(
+            server.handle_message(&misaddressed, 1005),
             Reply::Error {
                 name: "org.freedesktop.DBus.Error.UnknownObject",
                 ..
