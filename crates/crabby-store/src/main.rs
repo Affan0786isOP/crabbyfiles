@@ -391,6 +391,18 @@ struct App {
     update_scheduling_blocked: Option<String>,
     update_scheduling_demo: bool,
     update_scheduling_plan_armed: bool,
+    /// Leap-46 download_history dialog: recorded local model only.
+    download_history_dialog: bool,
+    download_history_book: DownloadHistoryBook,
+    download_history_blocked: Option<String>,
+    download_history_demo: bool,
+    download_history_plan_armed: bool,
+    /// Leap-46 developer_verification dialog: recorded local model only.
+    developer_verification_dialog: bool,
+    developer_verification_book: DeveloperVerificationBook,
+    developer_verification_blocked: Option<String>,
+    developer_verification_demo: bool,
+    developer_verification_plan_armed: bool,
     /// Rollback consent collected in the channel dialog, bound to
     /// one exact (app, from, to) candidate. Both flags start
     /// false, reset on close/cancel/channel switch, and are
@@ -719,6 +731,15 @@ impl App {
                 Ok(b) => (b.unwrap_or_default(), None),
                 Err(e) => (UpdateSchedulingBook::default(), Some(e)),
             };
+        let (download_history_book, download_history_blocked) = match load_download_history(&home) {
+            Ok(b) => (b.unwrap_or_default(), None),
+            Err(e) => (DownloadHistoryBook::default(), Some(e)),
+        };
+        let (developer_verification_book, developer_verification_blocked) =
+            match load_developer_verification(&home) {
+                Ok(b) => (b.unwrap_or_default(), None),
+                Err(e) => (DeveloperVerificationBook::default(), Some(e)),
+            };
         let remote_config = remote_config_from_env().ok().flatten();
         let status = match (&state_note, &remote_config) {
             (Some(note), _) if state_blocked => note.clone(),
@@ -886,6 +907,16 @@ impl App {
             update_scheduling_blocked,
             update_scheduling_demo: false,
             update_scheduling_plan_armed: false,
+            download_history_dialog: false,
+            download_history_book,
+            download_history_blocked,
+            download_history_demo: false,
+            download_history_plan_armed: false,
+            developer_verification_dialog: false,
+            developer_verification_book,
+            developer_verification_blocked,
+            developer_verification_demo: false,
+            developer_verification_plan_armed: false,
             artifact_path: String::new(),
             artifact_note: String::new(),
             artifact_pending: None,
@@ -2152,6 +2183,82 @@ impl App {
             );
             return;
         }
+        if self.download_history_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "dl-hist-dialog",
+                HitMeta::button(self.t("dl_hist_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "dl-hist-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("dl_hist_title"),
+                    self.download_history_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "dl-hist-record",
+                HitMeta::button(self.t("dl_hist_record")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "dl-hist-plan",
+                HitMeta::button(self.t("dl_hist_plan")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "dl-hist-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
+        if self.developer_verification_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "dev-verif-dialog",
+                HitMeta::button(self.t("dev_verif_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "dev-verif-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("dev_verif_title"),
+                    self.developer_verification_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "dev-verif-record",
+                HitMeta::button(self.t("dev_verif_record")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "dev-verif-plan",
+                HitMeta::button(self.t("dev_verif_plan")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "dev-verif-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
         if self.family_approvals_dialog {
             let d = lines_dialog_rect(w, h);
             self.hits.push_semantic(
@@ -2724,6 +2831,20 @@ impl App {
                             HitMeta::button(self.t("upd_sched_open")),
                         );
                     }
+                    if let Some(btn) = lay.detail_download_history {
+                        self.hits.push_semantic(
+                            btn,
+                            "dl-hist-open",
+                            HitMeta::button(self.t("dl_hist_open")),
+                        );
+                    }
+                    if let Some(btn) = lay.detail_developer_verification {
+                        self.hits.push_semantic(
+                            btn,
+                            "dev-verif-open",
+                            HitMeta::button(self.t("dev_verif_open")),
+                        );
+                    }
                     if let Some(btn) = lay.detail_artifact {
                         self.hits.push_semantic(
                             btn,
@@ -3223,6 +3344,22 @@ impl App {
             }
             "upd-sched-record" => self.update_scheduling_record_gui(),
             "upd-sched-plan" => self.update_scheduling_plan_gui(),
+            "dl-hist-open" => self.open_download_history_dialog(),
+            "dl-hist-close" => {
+                self.download_history_dialog = false;
+                self.download_history_plan_armed = false;
+                self.pending_focus = Some("dl-hist-open".into());
+            }
+            "dl-hist-record" => self.download_history_record_gui(),
+            "dl-hist-plan" => self.download_history_plan_gui(),
+            "dev-verif-open" => self.open_developer_verification_dialog(),
+            "dev-verif-close" => {
+                self.developer_verification_dialog = false;
+                self.developer_verification_plan_armed = false;
+                self.pending_focus = Some("dev-verif-open".into());
+            }
+            "dev-verif-record" => self.developer_verification_record_gui(),
+            "dev-verif-plan" => self.developer_verification_plan_gui(),
             "queue-pause-resume" => self.queue_pause_resume_gui(),
             "batch-open" => self.open_batch_dialog(),
             "batch-close" => {
@@ -3362,6 +3499,10 @@ impl App {
                     self.activate("region-close");
                 } else if self.update_scheduling_dialog {
                     self.activate("upd-sched-close");
+                } else if self.download_history_dialog {
+                    self.activate("dl-hist-close");
+                } else if self.developer_verification_dialog {
+                    self.activate("dev-verif-close");
                 } else if self.family_approvals_dialog {
                     self.activate("family-approvals-close");
                 } else if self.subscriptions_dialog {
@@ -6382,6 +6523,148 @@ impl App {
         self.status = "Demo update-scheduling preview (in-memory only): recording is disabled and nothing persists, downloads or installs".into();
     }
 
+    fn open_download_history_dialog(&mut self) {
+        self.download_history_dialog = true;
+        self.download_history_plan_armed = false;
+        self.status = self.t("dl_hist_status").to_string();
+        self.pending_focus = Some("dl-hist-record".into());
+    }
+
+    fn download_history_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("dl_hist_note").to_string()];
+        if let Some(blocked) = &self.download_history_blocked {
+            lines.push(format!(
+                "Download history file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.download_history_book.lines(8));
+        lines
+    }
+
+    /// Record the next step. Demo refuses; local model only.
+    fn download_history_record_gui(&mut self) {
+        if self.download_history_demo {
+            self.status = "Demo download-history preview (in-memory only): recording is disabled and nothing persists, is downloaded or deleted".into();
+            return;
+        }
+        if let Some(blocked) = &self.download_history_blocked {
+            self.status = format!("Download history file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let spec = format!("{}|1.0.0|21020|64|completed|yes", self.selected);
+        let result = self
+            .download_history_book
+            .apply_record(&spec)
+            .and_then(|lines| {
+                save_download_history(&self.home, &self.download_history_book).map(|_| lines)
+            });
+        match result {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Download history refused: {e}"),
+        }
+    }
+
+    /// Two-step audit. Demo refuses.
+    fn download_history_plan_gui(&mut self) {
+        if self.download_history_demo {
+            self.status = "Demo download-history preview (in-memory only): recording is disabled and nothing persists, is downloaded or deleted".into();
+            return;
+        }
+        if !self.download_history_plan_armed {
+            self.download_history_plan_armed = true;
+            self.status = "Review the recorded download history, then confirm to show the history audit. Local model only; nothing is downloaded or deleted.".into();
+            return;
+        }
+        self.download_history_plan_armed = false;
+        let findings = self.download_history_book.findings();
+        self.status = findings
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.download_history_book.summary());
+    }
+
+    fn seed_download_history_demo(&mut self) {
+        self.persisted = false;
+        self.download_history_demo = true;
+        self.download_history_book = DownloadHistoryBook::demo();
+        self.selected = "com.example.starforge".into();
+        self.view = View::Detail;
+        self.open_download_history_dialog();
+        self.status = "Demo download-history preview (in-memory only): recording is disabled and nothing persists, is downloaded or deleted".into();
+    }
+
+    fn open_developer_verification_dialog(&mut self) {
+        self.developer_verification_dialog = true;
+        self.developer_verification_plan_armed = false;
+        self.status = self.t("dev_verif_status").to_string();
+        self.pending_focus = Some("dev-verif-record".into());
+    }
+
+    fn developer_verification_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("dev_verif_note").to_string()];
+        if let Some(blocked) = &self.developer_verification_blocked {
+            lines.push(format!(
+                "Developer verification file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.developer_verification_book.lines(8));
+        lines
+    }
+
+    /// Record the next step. Demo refuses; local model only.
+    fn developer_verification_record_gui(&mut self) {
+        if self.developer_verification_demo {
+            self.status = "Demo developer-verification preview (in-memory only): recording is disabled and nothing persists or is submitted".into();
+            return;
+        }
+        if let Some(blocked) = &self.developer_verification_blocked {
+            self.status =
+                format!("Developer verification file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let spec = "privacy|privacy-page-label|submitted|0|trust-safety".to_string();
+        let result = self
+            .developer_verification_book
+            .apply_record(&spec)
+            .and_then(|lines| {
+                save_developer_verification(&self.home, &self.developer_verification_book)
+                    .map(|_| lines)
+            });
+        match result {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Developer verification refused: {e}"),
+        }
+    }
+
+    /// Two-step audit. Demo refuses.
+    fn developer_verification_plan_gui(&mut self) {
+        if self.developer_verification_demo {
+            self.status = "Demo developer-verification preview (in-memory only): recording is disabled and nothing persists or is submitted".into();
+            return;
+        }
+        if !self.developer_verification_plan_armed {
+            self.developer_verification_plan_armed = true;
+            self.status = "Review the recorded verification checklist, then confirm to show the verification audit. Local model only; nothing is submitted.".into();
+            return;
+        }
+        self.developer_verification_plan_armed = false;
+        let findings = self.developer_verification_book.findings();
+        self.status = findings
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.developer_verification_book.summary());
+    }
+
+    fn seed_developer_verification_demo(&mut self) {
+        self.persisted = false;
+        self.developer_verification_demo = true;
+        self.developer_verification_book = DeveloperVerificationBook::demo();
+        self.selected = "com.example.starforge".into();
+        self.view = View::Detail;
+        self.open_developer_verification_dialog();
+        self.status = "Demo developer-verification preview (in-memory only): recording is disabled and nothing persists or is submitted".into();
+    }
+
     fn open_family_approvals_dialog(&mut self) {
         self.family_approvals_dialog = true;
         self.family_approvals_plan_armed = false;
@@ -8476,6 +8759,8 @@ struct Layout {
     detail_subscriptions: Option<Rect>,
     detail_family_approvals: Option<Rect>,
     detail_update_scheduling: Option<Rect>,
+    detail_download_history: Option<Rect>,
+    detail_developer_verification: Option<Rect>,
     check_updates: Option<Rect>,
     updates_btn: Option<Rect>,
     channel_btn: Option<Rect>,
@@ -8547,6 +8832,8 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
     let mut detail_subscriptions = None;
     let mut detail_family_approvals = None;
     let mut detail_update_scheduling = None;
+    let mut detail_download_history = None;
+    let mut detail_developer_verification = None;
     let mut check_updates = None;
     let mut updates_btn = None;
     let mut channel_btn = None;
@@ -8598,6 +8885,10 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         detail_family_approvals = Some(Rect::new(cx + 464.0, top_h() + 434.0, 160.0, 38.0));
         // Leap-45 fills the free seventh-row slots.
         detail_update_scheduling = Some(Rect::new(cx + 296.0, top_h() + 434.0, 160.0, 38.0));
+        // Leap-46 fills the free seventh-row slot and adds
+        // an eighth row; the About body shifts down 46px.
+        detail_download_history = Some(Rect::new(cx + 632.0, top_h() + 434.0, 160.0, 38.0));
+        detail_developer_verification = Some(Rect::new(cx + 128.0, top_h() + 480.0, 160.0, 38.0));
     } else if app.view == View::Home {
         let cols = 3usize;
         let gap = 14.0;
@@ -8695,6 +8986,8 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         detail_subscriptions,
         detail_family_approvals,
         detail_update_scheduling,
+        detail_download_history,
+        detail_developer_verification,
         check_updates,
         updates_btn,
         channel_btn,
@@ -9043,6 +9336,12 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     if app.update_scheduling_dialog {
         draw_update_scheduling_dialog(app, text, &mut p, w, h);
+    }
+    if app.download_history_dialog {
+        draw_download_history_dialog(app, text, &mut p, w, h);
+    }
+    if app.developer_verification_dialog {
+        draw_developer_verification_dialog(app, text, &mut p, w, h);
     }
     // One registry for pointer/keyboard/AT: sync, ring, publish.
     app.sync_a11y(w, h);
@@ -9837,6 +10136,45 @@ fn draw_update_scheduling_dialog(app: &App, text: &Text, p: &mut Painter, w: f32
         [
             (app.t("upd_sched_record"), false),
             (app.t("upd_sched_plan"), app.update_scheduling_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_download_history_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "dl_hist_title",
+        "dl_hist_note",
+        &app.download_history_lines(),
+        [
+            (app.t("dl_hist_record"), false),
+            (app.t("dl_hist_plan"), app.download_history_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_developer_verification_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "dev_verif_title",
+        "dev_verif_note",
+        &app.developer_verification_lines(),
+        [
+            (app.t("dev_verif_record"), false),
+            (
+                app.t("dev_verif_plan"),
+                app.developer_verification_plan_armed,
+            ),
             (app.t("host_close"), false),
         ],
     );
@@ -10905,6 +11243,12 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
     if let Some(btn) = lay.detail_update_scheduling {
         draw_button(p, text, app, btn, app.t("upd_sched_open"), false);
     }
+    if let Some(btn) = lay.detail_download_history {
+        draw_button(p, text, app, btn, app.t("dl_hist_open"), false);
+    }
+    if let Some(btn) = lay.detail_developer_verification {
+        draw_button(p, text, app, btn, app.t("dev_verif_open"), false);
+    }
     if let InstallState::Downloading { progress, .. } = &state {
         let elapsed = app.download_secs.get(&entry.id).copied().unwrap_or(0.0);
         draw_progress(
@@ -10926,7 +11270,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
     // body: about + facts + release notes. The five detail
     // button rows run 126px past the header card, so the
     // body starts below them instead of under the buttons.
-    let mut y = header.origin.y + header.size.height + 218.0;
+    let mut y = header.origin.y + header.size.height + 264.0;
     text.draw(p, app.t("about"), cx, y, 16.0, theme.text);
     y += 22.0;
     for line in text.wrap(&entry.description, 13.5, cw - 280.0, 4) {
@@ -11129,7 +11473,7 @@ production store server or signing key exists yet)
 
 Usage:
   crabby-store [--theme light|dark|glass] [--locale en|es|fr|de]
-  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|host|artifact|updates-plan|library-detail|batch|wishlist|reviews|queue|storage|gift|sharing|bundles|price|media|compat|editorial|parental|preorder|addons|notes-diff|grants|responses|facets|bundle-depth|region-pricing|subscriptions|update-scheduling|family-approvals]
+  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|host|artifact|updates-plan|library-detail|batch|wishlist|reviews|queue|storage|gift|sharing|bundles|price|media|compat|editorial|parental|preorder|addons|notes-diff|grants|responses|facets|bundle-depth|region-pricing|subscriptions|update-scheduling|family-approvals|download-history|developer-verification]
   crabby-store --once
   crabby-store --check-updates [--installed <app-id>=<version> ...]
   crabby-store --export-state --out <file> [--home <dir>]
@@ -11413,6 +11757,16 @@ Usage:
                price-cents or decide/expire/cancel
                step; local model only, no PIN or
                payment, nothing charged)
+  crabby-store --download-history [--home <dir>]
+               [--dl-hist-record <spec>]
+               (Leap-46 recorded download history;
+               spec app|version|day|size-mb|result|verified
+               or step; local model only)
+  crabby-store --developer-verification [--home <dir>]
+               [--dev-verif-record <spec>]
+               (Leap-46 recorded developer verification;
+               spec check|evidence-label|state|expiry-day|reviewer-role
+               or step; local model only)
   crabby-store --history [--home <dir>] [--app-id <id>]
                (local activity journal: recorded installs,
                updates, rollbacks, uninstalls and policy
@@ -13660,6 +14014,48 @@ fn run_cli(args: &[String]) -> Option<i32> {
             }
             return Ok(());
         }
+        if has("--download-history") || has("--dl-hist-record") {
+            // Leap-46: recorded download_history model; local model only.
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut book = load_download_history(&home)?.unwrap_or_default();
+            if let Some(spec) = arg_value(args, "--dl-hist-record") {
+                for line in book.apply_record(spec)? {
+                    println!("{line}");
+                }
+                save_download_history(&home, &book)?;
+                println!(
+                    "recorded download_history at {}",
+                    download_history_path(&home).display()
+                );
+            }
+            for line in book.lines(128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+        if has("--developer-verification") || has("--dev-verif-record") {
+            // Leap-46: recorded developer_verification model; local model only.
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut book = load_developer_verification(&home)?.unwrap_or_default();
+            if let Some(spec) = arg_value(args, "--dev-verif-record") {
+                for line in book.apply_record(spec)? {
+                    println!("{line}");
+                }
+                save_developer_verification(&home, &book)?;
+                println!(
+                    "recorded developer_verification at {}",
+                    developer_verification_path(&home).display()
+                );
+            }
+            for line in book.lines(128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
         if has("--history") {
             // Local activity journal from the persisted state
             // (real mutations only; preview never journals).
@@ -14285,6 +14681,10 @@ fn run_cli(args: &[String]) -> Option<i32> {
         "--upd-sched-record",
         "--family-approvals",
         "--family-record",
+        "--download-history",
+        "--dl-hist-record",
+        "--developer-verification",
+        "--dev-verif-record",
         "--export-state",
         "--import-state",
         "--plan-updates",
@@ -14386,6 +14786,8 @@ fn main() {
                     Some("subscriptions") => View::Detail,
                     Some("family-approvals") => View::Detail,
                     Some("update-scheduling") => View::Detail,
+                    Some("download-history") => View::Detail,
+                    Some("developer-verification") => View::Detail,
                     other => {
                         eprintln!("crabby-store: unknown view {other:?}");
                         std::process::exit(2);
@@ -14649,6 +15051,16 @@ fn main() {
         // Labeled demo fixture with the family_approvals dialog up;
         // recording refuses, nothing persists.
         app.seed_family_approvals_demo();
+    }
+    if args.iter().any(|a| a == "download-history") {
+        // Labeled demo fixture with the download_history dialog up;
+        // recording refuses, nothing persists.
+        app.seed_download_history_demo();
+    }
+    if args.iter().any(|a| a == "developer-verification") {
+        // Labeled demo fixture with the developer_verification
+        // dialog up; recording refuses, nothing persists.
+        app.seed_developer_verification_demo();
     }
     if args.iter().any(|a| a == "queue") {
         // Labeled demo fixture with the download-queue
@@ -16622,6 +17034,83 @@ mod gui_wiring_tests {
         app.compat_record_gui();
         assert!(app.status.contains("unknown"), "{}", app.status);
         assert!(!compat_path(&dir).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap46_download_history_and_developer_dialogs_demo_refuse() {
+        let (mut app, dir) = a11y_app("leap46-store");
+        app.seed_download_history_demo();
+        assert!(app.download_history_dialog);
+        assert_eq!(app.download_history_book.entries.len(), 4);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"dl-hist-dialog"), "{ids:?}");
+        assert!(ids.contains(&"dl-hist-plan"), "{ids:?}");
+        app.activate("dl-hist-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!download_history_path(&dir).exists());
+        app.activate("dl-hist-close");
+        assert!(!app.download_history_dialog);
+        app.download_history_demo = false;
+        app.download_history_book = DownloadHistoryBook::demo();
+        app.download_history_plan_gui();
+        assert!(app.download_history_plan_armed);
+        app.download_history_plan_gui();
+        assert!(app.status.contains("recent-failure:"), "{}", app.status);
+        app.seed_developer_verification_demo();
+        assert!(app.developer_verification_dialog);
+        assert_eq!(app.developer_verification_book.entries.len(), 5);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"dev-verif-dialog"), "{ids:?}");
+        app.activate("dev-verif-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!developer_verification_path(&dir).exists());
+        app.activate("dev-verif-close");
+        assert!(!app.developer_verification_dialog);
+        app.developer_verification_demo = false;
+        app.developer_verification_book = DeveloperVerificationBook::demo();
+        app.developer_verification_plan_gui();
+        app.developer_verification_plan_gui();
+        assert!(app.status.contains("unrecorded:"), "{}", app.status);
+        // Detail buttons (incl. eighth row) do not overlap
+        // each other at 1180/760.
+        app.selected = "com.crabbyfiles.files".into();
+        app.view = View::Detail;
+        for width in [1180.0f32, 760.0] {
+            app.sync_a11y(width, 760.0);
+            let rects: Vec<(&str, Rect)> = app
+                .hits
+                .entries()
+                .filter(|(_, id, _)| {
+                    matches!(
+                        *id,
+                        "subs-open"
+                            | "upd-sched-open"
+                            | "family-approvals-open"
+                            | "dl-hist-open"
+                            | "dev-verif-open"
+                    )
+                })
+                .map(|(rect, id, _)| (id, rect))
+                .collect();
+            assert_eq!(rects.len(), 5, "width {width}: {rects:?}");
+            for (i, (id_a, a)) in rects.iter().enumerate() {
+                for (id_b, b) in &rects[i + 1..] {
+                    let overlap = a.x() < b.right()
+                        && b.x() < a.right()
+                        && a.y() < b.bottom()
+                        && b.y() < a.bottom();
+                    assert!(!overlap, "{id_a} overlaps {id_b} at {width}px");
+                }
+            }
+            if width == 1180.0 {
+                for (_, r) in &rects {
+                    assert!(r.right() <= width, "escapes 1180px: {r:?}");
+                }
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -2340,6 +2340,92 @@ app, the testing still owed before the app can be called done.
       flow for the 16 new verbs (catalog/descriptor/dispatch
       unit-covered; no live agent session run)
 
+## Backup + Office + Store Leap-46 master-document/custom-shows/sparklines/notification-rules/download-history/developer-verification (2026-12-19, chief/bos-next31)
+
+- [x] Fresh audit first: 24 candidates checked
+      against base 52be348a (table in
+      docs/CORE_SUITE_GAPS.md); 11 already whole-wired
+      and not rebuilt, 7 partial-base rows left as
+      unaudited depth (sheets solver, writer text
+      boxes/shapes, equation editor, array formulas,
+      TOC manager, backup catalog search, ratings
+      histogram), 6 genuinely absent and built.
+- [x] Scoped offline tests (cargo --offline -j2,
+      RUSTFLAGS debuginfo=0, isolated HOME):
+      crabby-office 350 lib + 3 bins (was 339+3),
+      crabby-backup 326 lib + 31 bins (was 323+30),
+      crabby-store 274 lib + 45 bins (was 268+44),
+      all passing. New tests exactly once: 3 model
+      tests per surface (18) + Office panel test +
+      Office ribbon hit non-overlap test (1280px and
+      760px, new Master doc/Sparklines/Custom shows
+      buttons present at 1280px) + Store dialog test
+      (detail buttons incl. eighth row pairwise
+      disjoint at 1180px and 760px, inside at
+      1180px) + Backup health section test (all 14
+      health buttons pairwise disjoint at 1280px
+      and 760px, inside dialog at 1280px; at 760px
+      the pre-existing x+540 column already escapes
+      the 600px dialog, unchanged) = 22. Catalog pin
+      measured 922 (910 base 52be348a + 12), pin
+      test passing. p1_registry: 13 passed, 1 failed
+      (every_facade_action_registered_exactly_once):
+      right-only unwired facade verbs from other
+      lanes (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_* x3,
+      media.export/import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan);
+      all Leap-46 backup/store verbs present on both
+      sides, office verbs in the main catalog. Not
+      chased (other lanes).
+- [x] Re-run disclosures: format-string field-access
+      compile errors in the six new modules fixed to
+      positional args, then check green; Backup
+      health test first asserted inside-dialog at
+      760px and failed on the pre-existing x+540
+      column, assertion scoped to 1280px (overlap
+      still asserted at both widths); Store dialog
+      test first expected the unverified finding
+      first, corrected to the actual first finding
+      (recent-failure). No other assertions weakened.
+- [x] CLI smoke with isolated HOME: office
+      --master-document record+confirm+sidecar
+      (0600), --custom-shows duplicate-slide refusal
+      exit 2, --sparklines plan; backup
+      --notification-rules record (0600) and
+      critical-disable refusal exit 2; store
+      --download-history record (0600),
+      --developer-verification secret-shaped
+      evidence refusal exit 1 then record (0600).
+- [x] Screenshots: 18 new (6 surfaces x
+      Light/Dark/Glass), visually read (full-size
+      trio + contact sheet of all 18); Glass opaque,
+      no overlap/tofu, Backup notification section
+      and Record rule button visible, Store dialogs
+      clean. Gallery recount: header == refs ==
+      disk == 2424 (2406 + 18), no duplicate refs,
+      refs/disk sets equal; ### headings 2421, the
+      3-heading gap is pre-existing at base
+      52be348a, unchanged by this leap.
+- [ ] Owed proof: OOXML/ODF interop for master
+      document/custom shows/sparklines (no
+      subdocument read/merged, nothing played, no
+      cell read/drawn); real data sources instead of
+      demo seeds; rendering/printing of expanded
+      master, custom-show playback and in-cell
+      sparkline drawing; backup daemon dispatch/
+      enforcement of notification rules to real
+      desktop/email/webhook channels and real
+      backup targets/restores; production Store
+      server/signing/checkout for download history
+      derivation and developer verification;
+      live-host bus grants for the 12 new verbs;
+      Windows/macOS/high-DPI/screen-reader proof;
+      native-speaker review of new es/fr/de strings.
+      Fresh BOS candidate audit owed (backlog empty
+      of audited candidates after Leap-46; seven
+      partial-base rows need substitution audits).
+
 ## Backup + Office + Store Leap-45 dv-manager/data-connections/presenter-view/restore-compare/update-scheduling/family-approvals (2026-12-19, chief/bos-next30)
 
 - [x] Scoped offline tests (cargo --offline -j2,

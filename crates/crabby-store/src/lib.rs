@@ -212,6 +212,16 @@ pub use price_history::{
     load_price_history, money as price_money, price_history_path, save_price_history, AlertState,
     PriceHistory, PriceObservation, SaleAlert,
 };
+pub mod download_history;
+pub use download_history::{
+    download_history_path, load_download_history, save_download_history, DownloadHistoryBook,
+    DownloadRecord,
+};
+pub mod developer_verification;
+pub use developer_verification::{
+    developer_verification_path, load_developer_verification, save_developer_verification,
+    DeveloperVerificationBook, VerificationCheck,
+};
 pub mod family_approvals;
 pub mod sharing;
 pub mod subscriptions;

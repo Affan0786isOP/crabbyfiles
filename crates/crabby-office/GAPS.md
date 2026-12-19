@@ -904,3 +904,11 @@ estimate (GUI panels, CLI, agent verbs, 0600
 sidecars). Real workbook/deck interop remains open:
 no cell is read or changed, nothing is fetched or
 contacted, and nothing is played.
+
+Leap-46 closed: writer master document, slides
+custom shows and sheets sparklines manager as
+recorded editor models (fresh audit: all three were
+absent) with GUI panels, CLI, agent verbs and 0600
+sidecars. Real OOXML/ODF interop remains open: no
+subdocument is read/merged/expanded, nothing is
+played, and no cell is read or sparkline drawn.

@@ -233,6 +233,21 @@ struct Args {
     dv_manager_header: Option<String>,
     dv_manager_entries: Option<String>,
     add_dv_manager: Option<String>,
+    /// `--master-document` (Leap-46) recorded model.
+    master_document: Option<String>,
+    master_document_header: Option<String>,
+    master_document_entries: Option<String>,
+    add_master_document: Option<String>,
+    /// `--custom-shows` (Leap-46) recorded model.
+    custom_shows: Option<String>,
+    custom_shows_header: Option<String>,
+    custom_shows_entries: Option<String>,
+    add_custom_shows: Option<String>,
+    /// `--sparklines` (Leap-46) recorded model.
+    sparklines: Option<String>,
+    sparklines_header: Option<String>,
+    sparklines_entries: Option<String>,
+    add_sparklines: Option<String>,
     confirm: bool,
     revised: Option<String>,
     author: Option<String>,
@@ -374,6 +389,18 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
         dv_manager_header: None,
         dv_manager_entries: None,
         add_dv_manager: None,
+        master_document: None,
+        master_document_header: None,
+        master_document_entries: None,
+        add_master_document: None,
+        custom_shows: None,
+        custom_shows_header: None,
+        custom_shows_entries: None,
+        add_custom_shows: None,
+        sparklines: None,
+        sparklines_header: None,
+        sparklines_entries: None,
+        add_sparklines: None,
         confirm: false,
         revised: None,
         author: None,
@@ -599,6 +626,36 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
             "--add-presenter-slide" => {
                 a.add_presenter_view = Some(value("--add-presenter-slide", inline, &mut it)?)
             }
+            "--master-document" => {
+                a.master_document = Some(value("--master-document", inline, &mut it)?)
+            }
+            "--master-document-header" => {
+                a.master_document_header = Some(value("--master-document-header", inline, &mut it)?)
+            }
+            "--subdocuments" => {
+                a.master_document_entries = Some(value("--subdocuments", inline, &mut it)?)
+            }
+            "--add-subdocument" => {
+                a.add_master_document = Some(value("--add-subdocument", inline, &mut it)?)
+            }
+            "--custom-shows" => a.custom_shows = Some(value("--custom-shows", inline, &mut it)?),
+            "--custom-shows-header" => {
+                a.custom_shows_header = Some(value("--custom-shows-header", inline, &mut it)?)
+            }
+            "--shows" => a.custom_shows_entries = Some(value("--shows", inline, &mut it)?),
+            "--add-custom-show" => {
+                a.add_custom_shows = Some(value("--add-custom-show", inline, &mut it)?)
+            }
+            "--sparklines" => a.sparklines = Some(value("--sparklines", inline, &mut it)?),
+            "--sparklines-header" => {
+                a.sparklines_header = Some(value("--sparklines-header", inline, &mut it)?)
+            }
+            "--sparkline-entries" => {
+                a.sparklines_entries = Some(value("--sparkline-entries", inline, &mut it)?)
+            }
+            "--add-sparkline" => {
+                a.add_sparklines = Some(value("--add-sparkline", inline, &mut it)?)
+            }
             "--confirm" => a.confirm = true,
             "--open-prompt" => {
                 a.open_prompt = Some(inline.unwrap_or_default());
@@ -657,10 +714,13 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
         && a.presenter_view.is_none()
         && a.data_connections.is_none()
         && a.dv_manager.is_none()
+        && a.master_document.is_none()
+        && a.custom_shows.is_none()
+        && a.sparklines.is_none()
         && a.save_sidecar.is_some()
     {
         return Err(
-            "--save-sidecar needs --tracked-changes, --whatif, --inspector, --external-links, --bibliography, --pdf-options, --figures-index, --autocorrect, --readability, --subtotals, --defined-names, --consolidation, --handouts, --slide-master, --print-titles, --theme-variants, --cf-manager, --cross-refs, --slide-animation, --slide-transitions, --writer-sections, --footnote-manager, --doc-properties, --dv-manager, --data-connections or --presenter-view"
+            "--save-sidecar needs --tracked-changes, --whatif, --inspector, --external-links, --bibliography, --pdf-options, --figures-index, --autocorrect, --readability, --subtotals, --defined-names, --consolidation, --handouts, --slide-master, --print-titles, --theme-variants, --cf-manager, --cross-refs, --slide-animation, --slide-transitions, --writer-sections, --footnote-manager, --doc-properties, --dv-manager, --data-connections, --presenter-view, --master-document, --custom-shows or --sparklines"
                 .into(),
         );
     }
@@ -890,6 +950,46 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
     if a.presenter_view.is_some() && a.presenter_view_entries.is_none() {
         return Err("--presenter-view needs --presenter-slides slide|notes-words|next|timer-sec|rehearsal-sec|state;...".into());
     }
+    if a.master_document.is_none()
+        && (a.master_document_header.is_some()
+            || a.master_document_entries.is_some()
+            || a.add_master_document.is_some())
+    {
+        return Err("--master-document-header/--subdocuments/--add-subdocument need --master-document <title>".into());
+    }
+    if a.master_document.is_some() && a.master_document_entries.is_none() {
+        return Err(
+            "--master-document needs --subdocuments name|source|order|pages|words|state;...".into(),
+        );
+    }
+    if a.custom_shows.is_none()
+        && (a.custom_shows_header.is_some()
+            || a.custom_shows_entries.is_some()
+            || a.add_custom_shows.is_some())
+    {
+        return Err(
+            "--custom-shows-header/--shows/--add-custom-show need --custom-shows <deck>".into(),
+        );
+    }
+    if a.custom_shows.is_some() && a.custom_shows_entries.is_none() {
+        return Err(
+            "--custom-shows needs --shows name|slides(dot-separated)|loop yes/no|advance|state;..."
+                .into(),
+        );
+    }
+    if a.sparklines.is_none()
+        && (a.sparklines_header.is_some()
+            || a.sparklines_entries.is_some()
+            || a.add_sparklines.is_some())
+    {
+        return Err(
+            "--sparklines-header/--sparkline-entries/--add-sparkline need --sparklines <sheet>"
+                .into(),
+        );
+    }
+    if a.sparklines.is_some() && a.sparklines_entries.is_none() {
+        return Err("--sparklines needs --sparkline-entries cell|kind|range|values(dot-separated)|markers yes/no|state;...".into());
+    }
     if a.bibliography.is_none() && (a.sources.is_some() || a.style.is_some() || a.cite.is_some()) {
         return Err("--sources/--style/--cite need --bibliography <document>".into());
     }
@@ -949,9 +1049,12 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
         && a.add_dv_manager.is_none()
         && a.add_data_connections.is_none()
         && a.add_presenter_view.is_none()
+        && a.add_master_document.is_none()
+        && a.add_custom_shows.is_none()
+        && a.add_sparklines.is_none()
     {
         return Err(
-            "--confirm needs --remove, --break, --update, --cite, --pdf-options, --insert, --add-entry, --record-snapshot, --add-outline, --add-name, --delete-name, --add-source-row, --add-slide, --add-layout, --add-print-setup, --add-variant, --add-cf-rule, --add-xref, --add-animation, --add-transition, --add-section, --add-note, --add-property, --add-dv-rule, --add-connection or --add-presenter-slide"
+            "--confirm needs --remove, --break, --update, --cite, --pdf-options, --insert, --add-entry, --record-snapshot, --add-outline, --add-name, --delete-name, --add-source-row, --add-slide, --add-layout, --add-print-setup, --add-variant, --add-cf-rule, --add-xref, --add-animation, --add-transition, --add-section, --add-note, --add-property, --add-dv-rule, --add-connection, --add-presenter-slide, --add-subdocument, --add-custom-show or --add-sparkline"
                 .into(),
         );
     }
@@ -1342,6 +1445,33 @@ Usage: crabby-office [--app writer|sheets|slides]
                   records with --confirm.
                   --save-sidecar <dir> records the
                   model (0600). Nothing is played
+  --master-document <title>
+                  Recorded model (Leap-46):
+                  --subdocuments name|source|order|pages|words|state;...
+                  with --master-document-header <target pages> lists
+                  audit findings and plan;
+                  --add-subdocument <spec|state:/order:> only
+                  records with --confirm.
+                  --save-sidecar <dir> records the
+                  model (0600). Nothing is read, merged or expanded
+  --custom-shows <deck>
+                  Recorded model (Leap-46):
+                  --shows name|slides(dot-separated)|loop yes/no|advance|state;...
+                  with --custom-shows-header <slide count> lists
+                  audit findings and plan;
+                  --add-custom-show <spec|state:/add-slide:/drop-slide:> only
+                  records with --confirm.
+                  --save-sidecar <dir> records the
+                  model (0600). Nothing is played
+  --sparklines <sheet>
+                  Recorded model (Leap-46):
+                  --sparkline-entries cell|kind|range|values(dot-separated)|markers yes/no|state;...
+                  with --sparklines-header <expected points> lists
+                  audit findings and plan;
+                  --add-sparkline <spec|state:/values:> only
+                  records with --confirm.
+                  --save-sidecar <dir> records the
+                  model (0600). No cell is read or drawn
   --help          This text
   --version       Print version and exit
 
@@ -2834,6 +2964,134 @@ fn run_presenter_view(args: &Args) -> i32 {
     }
 }
 
+/// Leap-46: headless `--master-document` over the shared recorded
+/// model. Exit 0, 2 refused. Recording only with --confirm.
+fn run_master_document(args: &Args) -> i32 {
+    let Some(owner) = &args.master_document else {
+        return 2;
+    };
+    let result = (|| -> Result<Vec<String>, String> {
+        let mut book = crabby_office::master_document::MasterDocumentBook::parse_spec(
+            owner,
+            args.master_document_header.as_deref().unwrap_or_default(),
+            args.master_document_entries.as_deref().unwrap_or_default(),
+        )?;
+        let mut lines = book.lines(200);
+        if let Some(spec) = &args.add_master_document {
+            if args.confirm {
+                lines.extend(book.apply_record(spec)?);
+            } else {
+                lines.push(format!("Subdocument plan: {spec} for {owner:?}"));
+                lines.push("plan only: re-run with --confirm to record".into());
+            }
+        }
+        if let Some(dir) = &args.save_sidecar {
+            let path = crabby_office::master_document::save_master_document(
+                std::path::Path::new(dir),
+                &book,
+            )?;
+            lines.push(format!("recorded master-document at {}", path.display()));
+        }
+        Ok(lines)
+    })();
+    match result {
+        Ok(lines) => {
+            for line in lines {
+                println!("{}", term_safe(&line));
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("crabby-office: master-document refused: {e}");
+            2
+        }
+    }
+}
+
+/// Leap-46: headless `--custom-shows` over the shared recorded
+/// model. Exit 0, 2 refused. Recording only with --confirm.
+fn run_custom_shows(args: &Args) -> i32 {
+    let Some(owner) = &args.custom_shows else {
+        return 2;
+    };
+    let result = (|| -> Result<Vec<String>, String> {
+        let mut book = crabby_office::custom_shows::CustomShowsBook::parse_spec(
+            owner,
+            args.custom_shows_header.as_deref().unwrap_or_default(),
+            args.custom_shows_entries.as_deref().unwrap_or_default(),
+        )?;
+        let mut lines = book.lines(200);
+        if let Some(spec) = &args.add_custom_shows {
+            if args.confirm {
+                lines.extend(book.apply_record(spec)?);
+            } else {
+                lines.push(format!("Custom show plan: {spec} for {owner:?}"));
+                lines.push("plan only: re-run with --confirm to record".into());
+            }
+        }
+        if let Some(dir) = &args.save_sidecar {
+            let path =
+                crabby_office::custom_shows::save_custom_shows(std::path::Path::new(dir), &book)?;
+            lines.push(format!("recorded custom-shows at {}", path.display()));
+        }
+        Ok(lines)
+    })();
+    match result {
+        Ok(lines) => {
+            for line in lines {
+                println!("{}", term_safe(&line));
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("crabby-office: custom-shows refused: {e}");
+            2
+        }
+    }
+}
+
+/// Leap-46: headless `--sparklines` over the shared recorded
+/// model. Exit 0, 2 refused. Recording only with --confirm.
+fn run_sparklines(args: &Args) -> i32 {
+    let Some(owner) = &args.sparklines else {
+        return 2;
+    };
+    let result = (|| -> Result<Vec<String>, String> {
+        let mut book = crabby_office::sparklines::SparklinesBook::parse_spec(
+            owner,
+            args.sparklines_header.as_deref().unwrap_or_default(),
+            args.sparklines_entries.as_deref().unwrap_or_default(),
+        )?;
+        let mut lines = book.lines(200);
+        if let Some(spec) = &args.add_sparklines {
+            if args.confirm {
+                lines.extend(book.apply_record(spec)?);
+            } else {
+                lines.push(format!("Sparkline plan: {spec} for {owner:?}"));
+                lines.push("plan only: re-run with --confirm to record".into());
+            }
+        }
+        if let Some(dir) = &args.save_sidecar {
+            let path =
+                crabby_office::sparklines::save_sparklines(std::path::Path::new(dir), &book)?;
+            lines.push(format!("recorded sparklines at {}", path.display()));
+        }
+        Ok(lines)
+    })();
+    match result {
+        Ok(lines) => {
+            for line in lines {
+                println!("{}", term_safe(&line));
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("crabby-office: sparklines refused: {e}");
+            2
+        }
+    }
+}
+
 /// Leap-44: headless `--writer-sections` over the shared
 /// recorded model. Exit 0, 2 refused. Recording only
 /// with --confirm.
@@ -3069,6 +3327,15 @@ fn main() {
     }
     if args.presenter_view.is_some() {
         std::process::exit(run_presenter_view(&args));
+    }
+    if args.master_document.is_some() {
+        std::process::exit(run_master_document(&args));
+    }
+    if args.custom_shows.is_some() {
+        std::process::exit(run_custom_shows(&args));
+    }
+    if args.sparklines.is_some() {
+        std::process::exit(run_sparklines(&args));
     }
     if args.doc_properties.is_some() {
         std::process::exit(run_doc_properties(&args));
@@ -3587,6 +3854,24 @@ fn main() {
         // labelled demo model.
         app.mode = AppMode::Slides;
         app.begin_presenter_view();
+    }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("master-document") {
+        // Screenshot QA (Leap-46): master_document panel over the
+        // labelled demo model.
+        app.mode = AppMode::Writer;
+        app.begin_master_document();
+    }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("custom-shows") {
+        // Screenshot QA (Leap-46): custom_shows panel over the
+        // labelled demo model.
+        app.mode = AppMode::Slides;
+        app.begin_custom_shows();
+    }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("sparklines") {
+        // Screenshot QA (Leap-46): sparklines panel over the
+        // labelled demo model.
+        app.mode = AppMode::Sheets;
+        app.begin_sparklines();
     }
     if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("unsaved") {
         app.type_text(" (edited)");

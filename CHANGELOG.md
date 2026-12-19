@@ -7,6 +7,86 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Backup + Office + Store Leap-46 (2026-12-19)
+- Fresh substitution audit first (candidate table in
+  `docs/CORE_SUITE_GAPS.md`): of 24 audited candidates,
+  18 already had whole wired surfaces (scenarios,
+  mail merge, handouts, bandwidth windows, integrity
+  repair, retention, job templates, wishlists,
+  pre-orders, sandbox grants, reviews, ...) and were
+  not rebuilt; six were genuinely absent and built.
+- **Writer master document**: recorded subdocuments
+  (name/source/order/pages/words/state) with
+  duplicate-order, order-gap, locked, no-words,
+  self-reference and over-target audit and an
+  expand-order page plan, behind the Writer Insert
+  "Master doc" panel, `--master-document` CLI and
+  `office.writer_master_document{,_record}`. Locked
+  subdocuments must unlock to included before they
+  can be excluded. Nothing is read, merged or
+  expanded.
+- **Slides custom shows**: recorded named slide
+  subsets (slides/loop/advance/state) with
+  beyond-deck, draft, single-slide, timed-no-loop
+  and uncovered-slide audit and a sequence plan,
+  behind the Slides Design "Custom shows" panel,
+  `--custom-shows` CLI and
+  `office.slides_custom_shows{,_record}`. Nothing
+  is played.
+- **Sheets sparklines manager**: recorded in-cell
+  definitions (cell/kind/range/supplied
+  values/markers/state) with computed min/max/
+  first/last/trend, flat, single-point, stale,
+  point-count and winloss-zero audit and a render
+  plan, behind the Sheets Insert "Sparklines"
+  panel, `--sparklines` CLI and
+  `office.sheets_sparklines{,_record}`. No cell is
+  read and nothing is drawn.
+- **Backup notification rules**: recorded per-job
+  rules (event/severity/channel label/quiet
+  window/throttle/enabled) with no-failure-alert,
+  disabled, long-quiet, unthrottled-success and
+  duplicate-route audit and a dispatch plan, in
+  the health dialog (fourth row),
+  `--notification-rules` CLI and
+  `backup.notification_rules_plan` +
+  `backup.notification_rules_record`. Critical
+  rules refuse quiet windows and one-step disable;
+  channels are labels only and nothing is sent.
+- **Store download history**: recorded finished
+  downloads (app/version/day/size/result/verified)
+  with unverified, recent-failure, past-retention
+  and large audit, totals and a prune plan, behind
+  the detail "Download history" dialog,
+  `--download-history` CLI and
+  `store.download_history_list` +
+  `store.download_history_record`. Completed
+  downloads cannot become failed/cancelled; nothing
+  is downloaded or deleted.
+- **Store developer verification plan**: recorded
+  checklist (identity/tax/payout/signing/support/
+  privacy; evidence label/state/expiry/reviewer
+  role) with legal transitions, unrecorded,
+  missing, rejected, lapsed and expiring-soon
+  audit and a submit-readiness plan, behind the
+  detail "Developer verification" dialog (new
+  eighth button row, About body shifted down),
+  `--developer-verification` CLI and
+  `store.developer_verification_list` +
+  `store.developer_verification_record`. Evidence
+  is a label only; nothing is submitted.
+- All six: strict atomic 0600 sidecars, bounds,
+  duplicates and illegal transitions refuse (never
+  clamp), secret-shaped values refused, demo
+  previews refuse recording and persist nothing,
+  en/es/fr/de i18n, Light/Dark/Glass screenshots.
+  Agent catalog +12 verbs, pin measured 922 (was
+  910). Remaining BOS candidates from this audit:
+  the 18 already-wired candidates stay wired; no
+  audited candidate remains unbuilt, so the BOS
+  backlog is empty again and a fresh audit is owed
+  before naming more (see `docs/CORE_SUITE_GAPS.md`).
+
 ### Backup + Office + Store Leap-45 (2026-12-19)
 - **Sheets data-validation manager depth**: recorded
   rules in priority order (range/kind/operand, input

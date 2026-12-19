@@ -638,6 +638,10 @@ struct App {
     /// dialog: two-step compare record; demo refuses.
     restore_compare_pending: bool,
     restore_compare_note: String,
+    /// Notification rules (Leap-46) in the health
+    /// dialog: two-step rule record; demo refuses.
+    notification_rules_pending: bool,
+    notification_rules_note: String,
     service_kind_idx: usize,
     service_interval_idx: usize,
     /// Stated zone for the local due lines (Leap-32).
@@ -783,6 +787,8 @@ impl App {
             job_health_note: String::new(),
             restore_compare_pending: false,
             restore_compare_note: String::new(),
+            notification_rules_pending: false,
+            notification_rules_note: String::new(),
             service_kind_idx: 0,
             service_interval_idx: 1,
             service_zone_idx: 0,
@@ -1952,6 +1958,11 @@ impl App {
                 HitMeta::button(tr(&self.locale, "health.restore_compare_record", &[])),
             );
             self.hits.push_semantic(
+                health_notification_rules_rect(d),
+                "health-notification-rules-record",
+                HitMeta::button(tr(&self.locale, "health.notification_rules_record", &[])),
+            );
+            self.hits.push_semantic(
                 health_close_rect(d),
                 "health-close",
                 HitMeta::button(tr(&self.locale, "a11y.close_health", &[])).shortcut("Esc"),
@@ -2368,6 +2379,7 @@ impl App {
                 self.priority_pending = false;
                 self.job_health_pending = false;
                 self.restore_compare_pending = false;
+                self.notification_rules_pending = false;
                 self.pending_focus = Some("health-open".into());
             }
             "health-target-check" => self.target_check_action(),
@@ -2382,6 +2394,7 @@ impl App {
             "health-priority-record" => self.priority_record_action(),
             "health-job-health-record" => self.job_health_record_action(),
             "health-restore-compare-record" => self.restore_compare_record_action(),
+            "health-notification-rules-record" => self.notification_rules_record_action(),
             "bundle-open" => self.open_bundle(),
             "bundle-close" => {
                 self.bundle_dialog = false;
@@ -5288,6 +5301,88 @@ impl App {
         }
     }
 
+    /// Leap-46 notification-rules lines for the health dialog.
+    fn notification_rules_lines(&self) -> Vec<String> {
+        let mut lines = vec![tr(&self.locale, "health.notification_rules_title", &[])];
+        if !self.real {
+            let book = NotificationRulesBook::demo();
+            lines.push(format!(
+                "{} {}",
+                tr(&self.locale, "health.notification_rules_demo", &[]),
+                book.summary()
+            ));
+            if let Some(finding) = book
+                .findings()
+                .into_iter()
+                .find(|l| l.starts_with("unthrottled-success:"))
+            {
+                lines.push(finding);
+            }
+        } else {
+            let job = self.selected_job();
+            match load_notification_rules(&job.job_dir()) {
+                Ok(Some(book)) => lines.push(book.summary()),
+                Ok(None) => lines.push(format!(
+                    "No notification rules recorded for job {} yet; recording stores rule labels only and sends nothing.",
+                    job.id
+                )),
+                Err(e) => lines.push(format!(
+                    "Notification-rules file refused ({e}); not overwriting it."
+                )),
+            }
+        }
+        if !self.notification_rules_note.is_empty() {
+            lines.push(self.notification_rules_note.clone());
+        }
+        lines
+    }
+
+    /// Leap-46: two-step health record for the selected
+    /// job. Demo refuses; nothing is sent.
+    fn notification_rules_record_action(&mut self) {
+        if !self.real {
+            self.notification_rules_note =
+                "Demo notification-rules preview (in-memory only): recording is disabled and nothing persists or is sent."
+                    .into();
+            self.status = self.notification_rules_note.clone();
+            return;
+        }
+        let job = self.selected_job();
+        let mut book = match load_notification_rules(&job.job_dir()) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                self.notification_rules_note =
+                    format!("Notification-rules file refused ({e}); not overwriting it.");
+                self.status = self.notification_rules_note.clone();
+                return;
+            }
+        };
+        let spec = "Failure desktop|failure|critical|desktop|0|0|0|yes";
+        if !self.notification_rules_pending {
+            self.notification_rules_pending = true;
+            self.notification_rules_note = format!(
+                "Review: record the failure-desktop notification rule for job {:?} (recorded rules only). Then confirm.",
+                job.name
+            );
+            self.status = self.notification_rules_note.clone();
+            return;
+        }
+        self.notification_rules_pending = false;
+        match book
+            .apply_record(spec)
+            .and_then(|lines| save_notification_rules(&job.job_dir(), &book).map(|_| lines))
+        {
+            Ok(lines) => {
+                self.notification_rules_note = lines.first().cloned().unwrap_or_default();
+                self.status = self.notification_rules_note.clone();
+            }
+            Err(e) => {
+                self.notification_rules_note = format!("Notification rules refused: {e}");
+                self.status = self.notification_rules_note.clone();
+            }
+        }
+    }
+
     fn orch_run_action(&mut self) {
         if !self.real {
             self.orch_note =
@@ -5704,6 +5799,7 @@ impl App {
             lines.extend(self.priority_lines());
             lines.extend(self.job_health_lines());
             lines.extend(self.restore_compare_lines());
+            lines.extend(self.notification_rules_lines());
             return lines;
         }
         let mut lines = vec![tr(
@@ -5795,6 +5891,7 @@ impl App {
         lines.extend(self.priority_lines());
         lines.extend(self.job_health_lines());
         lines.extend(self.restore_compare_lines());
+        lines.extend(self.notification_rules_lines());
         lines
     }
 
@@ -6077,6 +6174,11 @@ fn health_restore_compare_rect(d: Rect) -> Rect {
     // Leap-45 adds a fourth button row; the rows above
     // shift up 48px and the dialog grows by the same.
     Rect::new(d.x() + 24.0, d.bottom() - 56.0, 160.0, 36.0)
+}
+fn health_notification_rules_rect(d: Rect) -> Rect {
+    // Leap-46 fills the free fourth-row slot beside
+    // restore-compare; Close stays at the right edge.
+    Rect::new(d.x() + 196.0, d.bottom() - 56.0, 160.0, 36.0)
 }
 fn timeline_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
     let lines = app.timeline_lines().len().min(12);
@@ -8365,6 +8467,18 @@ fn draw_health_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         app,
         text,
         p,
+        health_notification_rules_rect(d),
+        &text.fit(
+            &tr(&app.locale, "health.notification_rules_record", &[]),
+            13.5,
+            health_notification_rules_rect(d).width() - 12.0,
+        ),
+        false,
+    );
+    button(
+        app,
+        text,
+        p,
         health_close_rect(d),
         &tr(&app.locale, "action.close", &[]),
         false,
@@ -8815,6 +8929,7 @@ enum RenderState {
     JobPriority,
     JobHealth,
     RestoreCompare,
+    NotificationRules,
 }
 
 fn parse_render_state(v: &str) -> Option<RenderState> {
@@ -8853,6 +8968,7 @@ fn parse_render_state(v: &str) -> Option<RenderState> {
         "job-priority" => Some(RenderState::JobPriority),
         "job-health" => Some(RenderState::JobHealth),
         "restore-compare" => Some(RenderState::RestoreCompare),
+        "notification-rules" => Some(RenderState::NotificationRules),
         _ => None,
     }
 }
@@ -9114,7 +9230,8 @@ fn apply_render_state(app: &mut App, state: RenderState) {
         | RenderState::RestoreTags
         | RenderState::JobPriority
         | RenderState::JobHealth
-        | RenderState::RestoreCompare => {
+        | RenderState::RestoreCompare
+        | RenderState::NotificationRules => {
             // Health dialog: demo fixture alternate-location
             // + dependency sections (labelled) or the
             // recorded books.
@@ -9137,6 +9254,7 @@ fn apply_render_state(app: &mut App, state: RenderState) {
                     | RenderState::JobPriority
                     | RenderState::JobHealth
                     | RenderState::RestoreCompare
+                    | RenderState::NotificationRules
             ) {
                 // Leap-40 sections sit below the fold;
                 // scroll to them (clamped in draw).
@@ -11024,6 +11142,43 @@ fn main() {
         return;
     }
 
+    if let Some(dir) = &args.notification_rules {
+        // Leap-46: recorded notification rules list /
+        // add (recorded rules only; nothing is sent).
+        let dir = std::path::Path::new(dir);
+        let mut book = match load_notification_rules(dir) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        };
+        if let Some(spec) = &args.notification_add {
+            match book.apply_record(spec) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            match save_notification_rules(dir, &book) {
+                Ok(path) => println!("recorded notification rules at {}", path.display()),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        for line in book.lines(50) {
+            println!("{line}");
+        }
+        return;
+    }
+
     if let Some(dir) = &args.backup_set {
         // Leap-38: recorded backup sets list / add /
         // portable JSON export / strict import with a
@@ -12764,6 +12919,68 @@ mod gui_wiring_tests {
         assert_eq!(
             parse_render_state("media-rotation"),
             Some(RenderState::MediaRotation)
+        );
+    }
+
+    #[test]
+    fn leap46_notification_rules_section_demo_refuses() {
+        let mut app = App::with_jobs_path(ThemeKind::Glass, None);
+        drawn(&mut app);
+        app.activate("health-open");
+        assert!(app.health_dialog);
+        let lines = app.health_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("Notification rules")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("unthrottled-success:")),
+            "{lines:?}"
+        );
+        drawn(&mut app);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"health-notification-rules-record"), "{ids:?}");
+        for (w, h) in [(1280.0, 760.0), (760.0, 760.0)] {
+            let d = health_dialog_rect(&app, w, h);
+            let rects = [
+                health_target_rect(d),
+                health_template_rect(d),
+                health_set_rect(d),
+                health_tags_rect(d),
+                health_remap_rect(d),
+                health_deps_rect(d),
+                health_audit_rect(d),
+                health_priority_rect(d),
+                health_hooks_rect(d),
+                health_media_rect(d),
+                health_job_health_rect(d),
+                health_restore_compare_rect(d),
+                health_notification_rules_rect(d),
+                health_close_rect(d),
+            ];
+            for (i, a) in rects.iter().enumerate() {
+                if w == 1280.0 {
+                    assert!(
+                        a.x() >= d.x() && a.right() <= d.right() && a.bottom() <= d.bottom(),
+                        "health button escapes dialog at {w}px: {a:?} in {d:?}"
+                    );
+                }
+                for b in &rects[i + 1..] {
+                    let overlap = a.x() < b.right()
+                        && b.x() < a.right()
+                        && a.y() < b.bottom()
+                        && b.y() < a.bottom();
+                    assert!(!overlap, "health buttons overlap at {w}px: {a:?} {b:?}");
+                }
+            }
+        }
+        app.activate("health-notification-rules-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+        assert!(!app.health_dialog);
+        assert_eq!(
+            parse_render_state("notification-rules"),
+            Some(RenderState::NotificationRules)
         );
     }
 

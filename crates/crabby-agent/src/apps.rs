@@ -5090,6 +5090,42 @@ impl SemanticApp for OfficeApp {
                 "Record/rehearse one exact presenter slide or set its timer/state in a deck model (confirmation names deck + slide); duplicates refuse, nothing played (sensitive: deck content)",
                 schema(&[("deck", "string", true), ("header", "string", true), ("slides", "string", true), ("slide", "string", true)]),
             ),
+            desc_sensitive(
+                "office",
+                "writer_master_document",
+                "Writer master document: recorded subdocuments in expand order (name|source|order|pages|words|state) with structure audit and page plan; nothing read, merged or expanded (sensitive: document content, explicit grant)",
+                schema(&[("title", "string", true), ("header", "string", true), ("subdocuments", "string", true)]),
+            ),
+            desc_sensitive_mutating(
+                "office",
+                "writer_master_document_record",
+                "Record/set one exact subdocument state or order in a master model (confirmation names title + subdocument); duplicates and locked-exclude refuse, nothing merged (sensitive: document content)",
+                schema(&[("title", "string", true), ("header", "string", true), ("subdocuments", "string", true), ("subdocument", "string", true)]),
+            ),
+            desc_sensitive(
+                "office",
+                "slides_custom_shows",
+                "Slides custom shows: recorded named slide subsets (name|slides|loop|advance|state) with sequence audit and show plan; nothing played (sensitive: deck content, explicit grant)",
+                schema(&[("deck", "string", true), ("header", "string", true), ("shows", "string", true)]),
+            ),
+            desc_sensitive_mutating(
+                "office",
+                "slides_custom_shows_record",
+                "Record/add/drop one exact custom-show slide or set its state in a deck model (confirmation names deck + show); duplicates refuse, nothing played (sensitive: deck content)",
+                schema(&[("deck", "string", true), ("header", "string", true), ("shows", "string", true), ("show", "string", true)]),
+            ),
+            desc_sensitive(
+                "office",
+                "sheets_sparklines",
+                "Sheets sparklines manager: recorded in-cell definitions (cell|kind|range|values|markers|state) with min/max/trend audit and render plan over supplied values; no cell read or drawn (sensitive: sheet content, explicit grant)",
+                schema(&[("sheet", "string", true), ("header", "string", true), ("sparklines", "string", true)]),
+            ),
+            desc_sensitive_mutating(
+                "office",
+                "sheets_sparklines_record",
+                "Record/set one exact sparkline values or state in a sheet model (confirmation names sheet + sparkline); duplicates and bad values refuse, no cell changed (sensitive: sheet content)",
+                schema(&[("sheet", "string", true), ("header", "string", true), ("sparklines", "string", true), ("sparkline", "string", true)]),
+            ),
             desc(
                 "office",
                 "slides_set_notes",
@@ -5518,6 +5554,39 @@ impl SemanticApp for OfficeApp {
                 header: arg_str(args, "header")?.to_string(),
                 slides: arg_str(args, "slides")?.to_string(),
                 slide: arg_str(args, "slide")?.to_string(),
+            },
+            "writer_master_document" => A::MasterDocumentList {
+                title: arg_str(args, "title")?.to_string(),
+                header: arg_str(args, "header")?.to_string(),
+                subdocuments: arg_str(args, "subdocuments")?.to_string(),
+            },
+            "writer_master_document_record" => A::MasterDocumentRecord {
+                title: arg_str(args, "title")?.to_string(),
+                header: arg_str(args, "header")?.to_string(),
+                subdocuments: arg_str(args, "subdocuments")?.to_string(),
+                subdocument: arg_str(args, "subdocument")?.to_string(),
+            },
+            "slides_custom_shows" => A::CustomShowsList {
+                deck: arg_str(args, "deck")?.to_string(),
+                header: arg_str(args, "header")?.to_string(),
+                shows: arg_str(args, "shows")?.to_string(),
+            },
+            "slides_custom_shows_record" => A::CustomShowsRecord {
+                deck: arg_str(args, "deck")?.to_string(),
+                header: arg_str(args, "header")?.to_string(),
+                shows: arg_str(args, "shows")?.to_string(),
+                show: arg_str(args, "show")?.to_string(),
+            },
+            "sheets_sparklines" => A::SparklinesList {
+                sheet: arg_str(args, "sheet")?.to_string(),
+                header: arg_str(args, "header")?.to_string(),
+                sparklines: arg_str(args, "sparklines")?.to_string(),
+            },
+            "sheets_sparklines_record" => A::SparklinesRecord {
+                sheet: arg_str(args, "sheet")?.to_string(),
+                header: arg_str(args, "header")?.to_string(),
+                sparklines: arg_str(args, "sparklines")?.to_string(),
+                sparkline: arg_str(args, "sparkline")?.to_string(),
             },
             "slides_set_notes" => A::SlideSetNotes {
                 slide: idx("slide")?,
@@ -6604,11 +6673,27 @@ mod catalog_pin_tests {
             "store.update_scheduling_record",
             "store.family_approvals_list",
             "store.family_approvals_record",
+            // Leap-46 BOS: office master document x2 +
+            // custom shows x2 + sparklines x2, backup
+            // notification rules x2, store download
+            // history x2 + developer verification x2.
+            "office.writer_master_document",
+            "office.writer_master_document_record",
+            "office.slides_custom_shows",
+            "office.slides_custom_shows_record",
+            "office.sheets_sparklines",
+            "office.sheets_sparklines_record",
+            "backup.notification_rules_plan",
+            "backup.notification_rules_record",
+            "store.download_history_list",
+            "store.download_history_record",
+            "store.developer_verification_list",
+            "store.developer_verification_record",
         ] {
             assert!(ids.contains(&verb), "missing {verb}");
         }
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 910; // Leap-45: 898 measured on chief/bos-next29 base 176dc1f5 + 12 BOS verbs (office dv manager x2 + data connections x2 + presenter view x2, backup restore compare x2, store update scheduling x2 + family approvals x2); Leap-44: 886 measured on chief/bos-next28 base 6109d746 + 12 BOS verbs (office slide transitions x2 + writer sections x2 + footnote manager x2 + doc properties x2, backup job health x2, store subscriptions x2); Leap-43: 874 measured on chief/bos-next27 base de88e68a + 12 BOS verbs (office theme variants x2 + cf manager x2 + cross-refs x2 + slide animation x2, store bundle depth x2 + region pricing x2); Leap-42: 862 measured on chief/bos-next26 base b221ecd7 + 12 BOS verbs (office slide master x2 + print titles x2, backup restore tags x2 + job priority x2, store developer responses x2 + search facets x2); Leap-41: 850 measured on chief/bos-next25 base e39bd8e9 + 12 BOS verbs (office defined names x2 + consolidation x2 + handouts x2, backup encryption audit x2, store update-notes diff x2 + sandbox grants x2); Leap-40: 838 measured on chief/bos-next24 base 624cb95d + 12 BOS verbs (office readability x2 + subtotals x2, backup job hooks x2 + media rotation x2, store preorder x2 + addons x2); Leap-39: 826 measured on chief/bos-next23 base dae2d618 + 12 BOS verbs (office figures/index x2 + autocorrect x2, backup restore remap x2 + job deps x2, store editorial x2 + parental x2); Leap-38: 818 measured on chief/bos-next22 base a25d7295 + 8 BOS verbs (office bibliography x2 + pdf options x2, backup set export/import x2, store compat x2); Leap-37: 810 measured on chief/bos-next21 base 81234f4a + 8 BOS verbs (office inspector x2 + external links x2, backup job templates x2, store app detail x2); Leap-36: 802 measured on chief/bos-next20 base 21318f53 + 8 BOS verbs (backup zone tick x2 + target health x2, office what-if x2, store price history x2); Leap-35: 794 measured on chief/bos-next19 base 69178b98 + 8 BOS verbs (office tracked changes x2, backup transfer window x2, store sharing x2 + bundles x2); Leap-34: 787 measured on chief/bos-next18 base b91299b5 + 7 BOS verbs (office mail merge x1, backup recovery kit x2, store storage x2 + gift x2); Leap-33: 778 measured on chief/bos-next17 base 87698291 + 9 BOS verbs (office chart x1, backup verification schedule/history x3, store reviews x3 + download queue x2); Leap-32: 767 measured on chief/bos-next16 base 4b77e9c1 + 11 BOS verbs (office x1, backup x2, store batch x6 + wishlist x2); Leap-31: 755 measured on chief/bos-next15 base dadfb984 + 12 BOS verbs (office x6, backup x4, store x2); Leap-30: 750 measured on chief/bos-next14 base 4ad80849 + 5 BOS verbs (office x3, backup x1, store x1); Leap-29: 746 measured on chief/bos-next13 base 0098a29d + 4 backup shared-store verbs; prior: 730 measured on chief/bos-next12 base f8d30463 (stale 691 pin corrected) + 16 Leap-28 BOS verbs (office x8, backup x5, store x3) + // 645 + 18 Leap-14/Paint facade verbs + 4 Paint pro-tools reads + 7 Text Editor body reads (p1 x9 + shell/search x5 auto-counted since the 645 pin, dispatch now wired; files/office/paint x4 new; notifications.list_redacted wired as sensitive metadata-only read + 16 verbs landed on main since bundle base (9 counted + 7 facade verbs wired here: browser service workers x2, calendar presence x4, mail assess_message_safety) = 691 union)
+    const CATALOG_PIN: usize = 922; // Leap-46: 910 measured on chief/bos-next30 base 52be348a + 12 BOS verbs (office master document x2 + custom shows x2 + sparklines x2, backup notification rules x2, store download history x2 + developer verification x2); Leap-45: 898 measured on chief/bos-next29 base 176dc1f5 + 12 BOS verbs (office dv manager x2 + data connections x2 + presenter view x2, backup restore compare x2, store update scheduling x2 + family approvals x2); Leap-44: 886 measured on chief/bos-next28 base 6109d746 + 12 BOS verbs (office slide transitions x2 + writer sections x2 + footnote manager x2 + doc properties x2, backup job health x2, store subscriptions x2); Leap-43: 874 measured on chief/bos-next27 base de88e68a + 12 BOS verbs (office theme variants x2 + cf manager x2 + cross-refs x2 + slide animation x2, store bundle depth x2 + region pricing x2); Leap-42: 862 measured on chief/bos-next26 base b221ecd7 + 12 BOS verbs (office slide master x2 + print titles x2, backup restore tags x2 + job priority x2, store developer responses x2 + search facets x2); Leap-41: 850 measured on chief/bos-next25 base e39bd8e9 + 12 BOS verbs (office defined names x2 + consolidation x2 + handouts x2, backup encryption audit x2, store update-notes diff x2 + sandbox grants x2); Leap-40: 838 measured on chief/bos-next24 base 624cb95d + 12 BOS verbs (office readability x2 + subtotals x2, backup job hooks x2 + media rotation x2, store preorder x2 + addons x2); Leap-39: 826 measured on chief/bos-next23 base dae2d618 + 12 BOS verbs (office figures/index x2 + autocorrect x2, backup restore remap x2 + job deps x2, store editorial x2 + parental x2); Leap-38: 818 measured on chief/bos-next22 base a25d7295 + 8 BOS verbs (office bibliography x2 + pdf options x2, backup set export/import x2, store compat x2); Leap-37: 810 measured on chief/bos-next21 base 81234f4a + 8 BOS verbs (office inspector x2 + external links x2, backup job templates x2, store app detail x2); Leap-36: 802 measured on chief/bos-next20 base 21318f53 + 8 BOS verbs (backup zone tick x2 + target health x2, office what-if x2, store price history x2); Leap-35: 794 measured on chief/bos-next19 base 69178b98 + 8 BOS verbs (office tracked changes x2, backup transfer window x2, store sharing x2 + bundles x2); Leap-34: 787 measured on chief/bos-next18 base b91299b5 + 7 BOS verbs (office mail merge x1, backup recovery kit x2, store storage x2 + gift x2); Leap-33: 778 measured on chief/bos-next17 base 87698291 + 9 BOS verbs (office chart x1, backup verification schedule/history x3, store reviews x3 + download queue x2); Leap-32: 767 measured on chief/bos-next16 base 4b77e9c1 + 11 BOS verbs (office x1, backup x2, store batch x6 + wishlist x2); Leap-31: 755 measured on chief/bos-next15 base dadfb984 + 12 BOS verbs (office x6, backup x4, store x2); Leap-30: 750 measured on chief/bos-next14 base 4ad80849 + 5 BOS verbs (office x3, backup x1, store x1); Leap-29: 746 measured on chief/bos-next13 base 0098a29d + 4 backup shared-store verbs; prior: 730 measured on chief/bos-next12 base f8d30463 (stale 691 pin corrected) + 16 Leap-28 BOS verbs (office x8, backup x5, store x3) + // 645 + 18 Leap-14/Paint facade verbs + 4 Paint pro-tools reads + 7 Text Editor body reads (p1 x9 + shell/search x5 auto-counted since the 645 pin, dispatch now wired; files/office/paint x4 new; notifications.list_redacted wired as sensitive metadata-only read + 16 verbs landed on main since bundle base (9 counted + 7 facade verbs wired here: browser service workers x2, calendar presence x4, mail assess_message_safety) = 691 union)
 }

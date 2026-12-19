@@ -2854,6 +2854,20 @@ impl AgentApi {
                 control_reason.clone(),
             ),
             mk(
+                "notification_rules_plan",
+                "Recorded notification rules (event, severity, channel label, quiet window, throttle) with coverage audit and dispatch plan for a job directory; recorded rules only, nothing is sent",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "notification_rules_record",
+                "Record one notification rule (name|event|severity|channel-label|quiet-start|quiet-end|throttle-min|enabled) or enable/disable/throttle step in the job directory; duplicates and critical-disable refuse, nothing is sent",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
                 "orchestration_plan",
                 "Wave plan for due jobs: dependencies, exclusive groups, budgets, deferrals; runs nothing",
                 self.permissions.can_read,
@@ -4088,6 +4102,51 @@ impl AgentApi {
             format!("recorded restore comparison for job {job_id}"),
             true,
             "recorded facts only; no snapshot read, restored or deleted",
+        );
+        Ok(lines)
+    }
+
+    /// Notification rules (Leap-46). Read-only.
+    pub fn notification_rules_plan(
+        &mut self,
+        job_id: &str,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.read_gate("notification_rules_plan", now)?;
+        let job = self.job(job_id)?.clone();
+        let book = crate::load_notification_rules(&job.job_dir())?.unwrap_or_default();
+        let lines = book.lines(50);
+        self.log(
+            now,
+            "notification_rules_plan",
+            format!("read notification rules for job {job_id}"),
+            true,
+            "recorded rules only; nothing is sent",
+        );
+        Ok(lines)
+    }
+
+    /// Record one notification rule / step (Leap-46;
+    /// control + confirmation).
+    pub fn notification_rules_record(
+        &mut self,
+        job_id: &str,
+        entry_spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("notification_rules_record", confirmed, now)?;
+        let job = self.job(job_id)?.clone();
+        let mut book = crate::load_notification_rules(&job.job_dir())?.unwrap_or_default();
+        let lines = book.apply_record(entry_spec)?;
+        crate::save_notification_rules(&job.job_dir(), &book)
+            .map_err(|e| format!("could not save notification rules: {e}"))?;
+        self.log(
+            now,
+            "notification_rules_record",
+            format!("recorded notification rules for job {job_id}"),
+            true,
+            "recorded rules only; nothing is sent",
         );
         Ok(lines)
     }

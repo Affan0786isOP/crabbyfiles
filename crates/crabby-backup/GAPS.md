@@ -457,3 +457,10 @@ CLI, agent verbs, 0600 sidecar). Counts are recorded
 facts; no snapshot is read, restored or deleted, and
 deriving the counts automatically from real manifests
 in the GUI remains open.
+
+Leap-46 closed: notification rules as a recorded
+per-job rule model (health-dialog section, CLI,
+agent verbs, 0600 sidecar). Channels are labels
+only; daemon dispatch/enforcement and real
+desktop/email/webhook delivery remain open and
+nothing is sent.

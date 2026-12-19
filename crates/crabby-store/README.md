@@ -779,3 +779,12 @@ approver roles and expiry), detail dialogs, CLI and
 agent verbs, 0600 sidecars. Local models only:
 nothing is downloaded, installed or charged, and no
 PIN or payment is taken.
+
+Leap-46: download history and developer
+verification plan recorded models (finished
+downloads with totals/prune plan; verification
+checklist with legal transitions and submit plan),
+detail dialogs, CLI and agent verbs, 0600
+sidecars. Local models only: nothing is
+downloaded, deleted or submitted, and no store
+server verifies anyone.

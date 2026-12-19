@@ -16,6 +16,7 @@ use crate::cf_manager::CfManagerBook;
 use crate::chart::{analyse_chart, series_from_sheet, ChartReport, ChartSpec};
 use crate::consolidation::ConsolidationBook;
 use crate::cross_refs::CrossRefsBook;
+use crate::custom_shows::CustomShowsBook;
 use crate::data_connections::DataConnectionsBook;
 use crate::defined_names::DefinedNamesBook;
 use crate::doc_properties::DocPropertiesBook;
@@ -30,6 +31,7 @@ use crate::import::{import_path, ImportedOffice};
 use crate::inspector::{DocumentInspector, InspectorCategory};
 use crate::lint::{lint_deck, lint_sheets, lint_writer, LintPolicy, LintReport, LintSeverity};
 use crate::mail_merge::{plan_merge, preview_record, FieldMapping, MailMergePlan, MergeSource};
+use crate::master_document::MasterDocumentBook;
 use crate::pdf_options::PdfOptions;
 use crate::pivot::{parse_pivot_spec, pivot_from_sheet, sheet_headers, write_pivot_to_sheet};
 use crate::presenter_view::PresenterViewBook;
@@ -43,6 +45,7 @@ use crate::slide_animation::SlideAnimationBook;
 use crate::slide_master::SlideMasterBook;
 use crate::slide_transitions::SlideTransitionsBook;
 use crate::slides::{Deck, Layout, Shape, ShapeKind, TextAlign, CANVAS_H, CANVAS_W};
+use crate::sparklines::SparklinesBook;
 use crate::subtotals::SubtotalsBook;
 use crate::theme_variants::ThemeVariantsBook;
 use crate::tracked_changes::TrackedChanges;
@@ -309,6 +312,15 @@ pub struct OfficeApp {
     /// Leap-45 dv_manager panel: recorded model + two-step record.
     pub dv_manager_panel: Option<DvManagerBook>,
     pub dv_manager_pending_record: bool,
+    /// Leap-46 master_document panel: recorded model + two-step record.
+    pub master_document_panel: Option<MasterDocumentBook>,
+    pub master_document_pending_record: bool,
+    /// Leap-46 custom_shows panel: recorded model + two-step record.
+    pub custom_shows_panel: Option<CustomShowsBook>,
+    pub custom_shows_pending_record: bool,
+    /// Leap-46 sparklines panel: recorded model + two-step record.
+    pub sparklines_panel: Option<SparklinesBook>,
+    pub sparklines_pending_record: bool,
 }
 
 /// State behind the mail-merge modal.
@@ -451,6 +463,12 @@ impl OfficeApp {
             data_connections_pending_record: false,
             dv_manager_panel: None,
             dv_manager_pending_record: false,
+            master_document_panel: None,
+            master_document_pending_record: false,
+            custom_shows_panel: None,
+            custom_shows_pending_record: false,
+            sparklines_panel: None,
+            sparklines_pending_record: false,
         }
     }
 
@@ -904,6 +922,12 @@ impl OfficeApp {
             self.data_connections_pending_record = false;
         } else if self.presenter_view_panel.take().is_some() {
             self.presenter_view_pending_record = false;
+        } else if self.master_document_panel.take().is_some() {
+            self.master_document_pending_record = false;
+        } else if self.custom_shows_panel.take().is_some() {
+            self.custom_shows_pending_record = false;
+        } else if self.sparklines_panel.take().is_some() {
+            self.sparklines_pending_record = false;
         } else if self.doc_properties_panel.take().is_some() {
             self.doc_properties_pending_record = false;
             self.status =
@@ -3108,6 +3132,156 @@ impl OfficeApp {
         }
     }
 
+    /// Leap-46 master_document panel over the shared model.
+    pub fn begin_master_document(&mut self) {
+        if self.mode != AppMode::Writer {
+            self.status = self.locale.t("master_document.none").into();
+            return;
+        }
+        self.master_document_panel = Some(MasterDocumentBook::demo());
+        self.master_document_pending_record = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("master_document.title"),
+            if self.demo {
+                "(demo subdocuments)"
+            } else {
+                "(demo subdocuments; CLI/agent for real data)"
+            }
+        );
+    }
+
+    pub fn master_document_lines(&self) -> Vec<String> {
+        match &self.master_document_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step record. Demo refuses and persists nothing.
+    pub fn apply_master_document_record(&mut self) {
+        if self.demo {
+            self.status = "Demo master-document preview (in-memory only): recording is disabled and nothing persists, is read, merged or expanded".into();
+            return;
+        }
+        let Some(book) = &mut self.master_document_panel else {
+            return;
+        };
+        if !self.master_document_pending_record {
+            self.master_document_pending_record = true;
+            self.status = format!(
+                "Review: record the Index subdocument in {}. Then confirm.",
+                book.summary()
+            );
+            return;
+        }
+        self.master_document_pending_record = false;
+        match book.apply_record("Index|index.crabdoc|5|3|1400|included") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Master document refused: {e}"),
+        }
+    }
+
+    /// Leap-46 custom_shows panel over the shared model.
+    pub fn begin_custom_shows(&mut self) {
+        if self.mode != AppMode::Slides {
+            self.status = self.locale.t("custom_shows.none").into();
+            return;
+        }
+        self.custom_shows_panel = Some(CustomShowsBook::demo());
+        self.custom_shows_pending_record = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("custom_shows.title"),
+            if self.demo {
+                "(demo custom shows)"
+            } else {
+                "(demo custom shows; CLI/agent for real data)"
+            }
+        );
+    }
+
+    pub fn custom_shows_lines(&self) -> Vec<String> {
+        match &self.custom_shows_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step record. Demo refuses and persists nothing.
+    pub fn apply_custom_shows_record(&mut self) {
+        if self.demo {
+            self.status = "Demo custom-shows preview (in-memory only): recording is disabled and nothing persists or plays".into();
+            return;
+        }
+        let Some(book) = &mut self.custom_shows_panel else {
+            return;
+        };
+        if !self.custom_shows_pending_record {
+            self.custom_shows_pending_record = true;
+            self.status = format!(
+                "Review: record the Exec short custom show in {}. Then confirm.",
+                book.summary()
+            );
+            return;
+        }
+        self.custom_shows_pending_record = false;
+        match book.apply_record("Exec short|1.8|no|manual|ready") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Custom shows refused: {e}"),
+        }
+    }
+
+    /// Leap-46 sparklines panel over the shared model.
+    pub fn begin_sparklines(&mut self) {
+        if self.mode != AppMode::Sheets {
+            self.status = self.locale.t("sparklines.none").into();
+            return;
+        }
+        self.sparklines_panel = Some(SparklinesBook::demo());
+        self.sparklines_pending_record = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("sparklines.title"),
+            if self.demo {
+                "(demo sparklines)"
+            } else {
+                "(demo sparklines; CLI/agent for real data)"
+            }
+        );
+    }
+
+    pub fn sparklines_lines(&self) -> Vec<String> {
+        match &self.sparklines_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step record. Demo refuses and persists nothing.
+    pub fn apply_sparklines_record(&mut self) {
+        if self.demo {
+            self.status = "Demo sparklines preview (in-memory only): recording is disabled and nothing persists, is read or drawn".into();
+            return;
+        }
+        let Some(book) = &mut self.sparklines_panel else {
+            return;
+        };
+        if !self.sparklines_pending_record {
+            self.sparklines_pending_record = true;
+            self.status = format!(
+                "Review: record the B8 sparkline in {}. Then confirm.",
+                book.summary()
+            );
+            return;
+        }
+        self.sparklines_pending_record = false;
+        match book.apply_record("B8|line|B9:G9|2.4.3.6.5.7|yes|active") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Sparklines refused: {e}"),
+        }
+    }
+
     /// Leap-44 writer_sections panel over the shared model.
     pub fn begin_writer_sections(&mut self) {
         if self.mode != AppMode::Writer {
@@ -4183,6 +4357,24 @@ impl OfficeApp {
         {
             return;
         }
+        if self.master_document_panel.is_some()
+            && !matches!(
+                id,
+                "act:master-document-close" | "act:master-document-record"
+            )
+        {
+            return;
+        }
+        if self.custom_shows_panel.is_some()
+            && !matches!(id, "act:custom-shows-close" | "act:custom-shows-record")
+        {
+            return;
+        }
+        if self.sparklines_panel.is_some()
+            && !matches!(id, "act:sparklines-close" | "act:sparklines-record")
+        {
+            return;
+        }
         if self.rules_panel.is_some()
             && !id.starts_with("rule-row:")
             && !matches!(id, "act:rules-close" | "act:rules-delete")
@@ -4779,6 +4971,15 @@ impl OfficeApp {
             (AppMode::Sheets, "dv-manager") => self.begin_dv_manager(),
             (_, "dv-manager-close") => self.escape(),
             (_, "dv-manager-record") => self.apply_dv_manager_record(),
+            (AppMode::Writer, "master-document") => self.begin_master_document(),
+            (_, "master-document-close") => self.escape(),
+            (_, "master-document-record") => self.apply_master_document_record(),
+            (AppMode::Slides, "custom-shows") => self.begin_custom_shows(),
+            (_, "custom-shows-close") => self.escape(),
+            (_, "custom-shows-record") => self.apply_custom_shows_record(),
+            (AppMode::Sheets, "sparklines") => self.begin_sparklines(),
+            (_, "sparklines-close") => self.escape(),
+            (_, "sparklines-record") => self.apply_sparklines_record(),
             (AppMode::Sheets, "what-if") => self.begin_what_if(),
             (_, "whatif-close") => self.escape(),
             (_, "whatif-cycle") => self.cycle_what_if(),
@@ -5023,6 +5224,9 @@ impl OfficeApp {
             || self.presenter_view_panel.is_some()
             || self.data_connections_panel.is_some()
             || self.dv_manager_panel.is_some()
+            || self.master_document_panel.is_some()
+            || self.custom_shows_panel.is_some()
+            || self.sparklines_panel.is_some()
         {
             return;
         }
@@ -5140,6 +5344,9 @@ impl OfficeApp {
             || self.presenter_view_panel.is_some()
             || self.data_connections_panel.is_some()
             || self.dv_manager_panel.is_some()
+            || self.master_document_panel.is_some()
+            || self.custom_shows_panel.is_some()
+            || self.sparklines_panel.is_some()
         {
             return;
         }
@@ -5589,6 +5796,7 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                     b("act:writer-sections", "Sections", "contents"),
                     b("act:footnote-manager", "Notes", "contents"),
                     b("act:doc-properties", "Props", "contents"),
+                    b("act:master-document", "Master doc", "contents"),
                 ],
             },
             RibbonGroup {
@@ -5676,6 +5884,7 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                     b("act:cf-manager", "CF mgr", "conditional"),
                     b("act:dv-manager", "DV mgr", "validate"),
                     b("act:data-connections", "Data conn", "merge"),
+                    b("act:sparklines", "Sparklines", "chart"),
                 ],
             },
             RibbonGroup {
@@ -5786,6 +5995,7 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                     b("act:slide-animation", "Animate", "timing"),
                     b("act:slide-transitions", "Transition", "timing"),
                     b("act:presenter-view", "Presenter", "play"),
+                    b("act:custom-shows", "Custom shows", "play"),
                 ],
             },
             RibbonGroup {
@@ -11017,6 +11227,105 @@ fn draw_presenter_view_overlay(
     );
 }
 
+fn draw_master_document_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.master_document_panel.is_none() {
+        return;
+    }
+    let lines = app.master_document_lines();
+    let record = app.locale.t("master_document.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "master_document.title",
+        "master_document.note",
+        &lines,
+        "master-document-summary",
+        &[
+            ("act:master-document-record", &record),
+            ("act:master-document-close", "Close"),
+        ],
+    );
+}
+
+fn draw_custom_shows_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.custom_shows_panel.is_none() {
+        return;
+    }
+    let lines = app.custom_shows_lines();
+    let record = app.locale.t("custom_shows.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "custom_shows.title",
+        "custom_shows.note",
+        &lines,
+        "custom-shows-summary",
+        &[
+            ("act:custom-shows-record", &record),
+            ("act:custom-shows-close", "Close"),
+        ],
+    );
+}
+
+fn draw_sparklines_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.sparklines_panel.is_none() {
+        return;
+    }
+    let lines = app.sparklines_lines();
+    let record = app.locale.t("sparklines.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "sparklines.title",
+        "sparklines.note",
+        &lines,
+        "sparklines-summary",
+        &[
+            ("act:sparklines-record", &record),
+            ("act:sparklines-close", "Close"),
+        ],
+    );
+}
+
 fn draw_writer_sections_overlay(
     app: &mut OfficeApp,
     text: &Text,
@@ -11340,6 +11649,9 @@ pub fn draw(app: &mut OfficeApp, text: &Text, fb: &mut Framebuffer, w: f32, h: f
     draw_presenter_view_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_data_connections_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_dv_manager_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_master_document_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_custom_shows_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_sparklines_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_print_overlay(app, text, &mut p, w, h, &pal, glass);
     let status = app.status.clone();
     chrome::draw_statusbar(text, &mut p, w, h, &status, &right, app.kind, &pal);
@@ -11702,6 +12014,102 @@ mod tests {
             slides.presenter_view_panel.as_ref().unwrap().entries.len(),
             4
         );
+    }
+
+    #[test]
+    fn leap46_master_custom_sparkline_panels_demo_refuse_real_apply() {
+        for (mode, action, needle) in [
+            (
+                AppMode::Writer,
+                "act:master-document",
+                "order-gap: included order(s) 3",
+            ),
+            (
+                AppMode::Slides,
+                "act:custom-shows",
+                "beyond-deck: show \"Appendix tour\"",
+            ),
+            (AppMode::Sheets, "act:sparklines", "flat: sparkline B4"),
+        ] {
+            let mut app = OfficeApp::new(ThemeKind::Light, mode, true);
+            app.activate(action);
+            let lines = match action {
+                "act:master-document" => app.master_document_lines(),
+                "act:custom-shows" => app.custom_shows_lines(),
+                _ => app.sparklines_lines(),
+            };
+            assert!(lines.join("\n").contains(needle), "{action}: {lines:?}");
+            app.activate(&format!("{action}-record"));
+            assert!(
+                app.status.contains("in-memory only"),
+                "{action}: {}",
+                app.status
+            );
+            app.activate(&format!("{action}-close"));
+        }
+        let mut writer = OfficeApp::new(ThemeKind::Light, AppMode::Writer, false);
+        writer.begin_master_document();
+        writer.apply_master_document_record();
+        assert!(writer.master_document_pending_record);
+        writer.apply_master_document_record();
+        assert_eq!(
+            writer.master_document_panel.as_ref().unwrap().entries.len(),
+            5
+        );
+        let mut slides = OfficeApp::new(ThemeKind::Light, AppMode::Slides, false);
+        slides.begin_custom_shows();
+        slides.apply_custom_shows_record();
+        slides.apply_custom_shows_record();
+        assert_eq!(slides.custom_shows_panel.as_ref().unwrap().entries.len(), 4);
+        let mut sheets = OfficeApp::new(ThemeKind::Light, AppMode::Sheets, false);
+        sheets.begin_sparklines();
+        sheets.apply_sparklines_record();
+        sheets.apply_sparklines_record();
+        assert_eq!(sheets.sparklines_panel.as_ref().unwrap().entries.len(), 4);
+    }
+
+    #[test]
+    fn leap46_ribbon_hits_do_not_overlap_at_1280_and_760() {
+        for (mode, tab, want) in [
+            (AppMode::Writer, 2usize, "act:master-document"),
+            (AppMode::Sheets, 2, "act:sparklines"),
+            (AppMode::Slides, 3, "act:custom-shows"),
+        ] {
+            for width in [1280.0f32, 760.0] {
+                let mut app = OfficeApp::new(ThemeKind::Light, mode, true);
+                app.ribbon_tab = tab;
+                let text = Text::load();
+                let mut fb = Framebuffer::new(width as u32, 820);
+                draw(&mut app, &text, &mut fb, width, 820.0, 1.0);
+                let rects: Vec<(&str, Rect)> = app
+                    .hits
+                    .entries()
+                    .filter(|(_, id, _)| id.starts_with("act:"))
+                    .map(|(rect, id, _)| (id, rect))
+                    .collect();
+                assert!(!rects.is_empty(), "{mode:?} tab {tab} width {width}");
+                for (i, (id_a, a)) in rects.iter().enumerate() {
+                    assert!(
+                        a.x() >= 0.0 && a.right() <= width && a.width() > 0.0,
+                        "{id_a} escapes {width}px window: {a:?}"
+                    );
+                    for (id_b, b) in &rects[i + 1..] {
+                        let overlap = a.x() < b.right()
+                            && b.x() < a.right()
+                            && a.y() < b.bottom()
+                            && b.y() < a.bottom();
+                        assert!(
+                            !overlap,
+                            "{id_a} overlaps {id_b} at {width}px in {mode:?} tab {tab}"
+                        );
+                    }
+                }
+                if width == 1280.0 {
+                    let ids: Vec<&str> = rects.iter().map(|(id, _)| *id).collect();
+                    assert!(ids.contains(&want), "{ids:?}");
+                }
+            }
+        }
     }
 
     #[test]

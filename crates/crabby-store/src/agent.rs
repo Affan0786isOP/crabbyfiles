@@ -1635,6 +1635,96 @@ impl AgentApi {
         Ok(lines)
     }
 
+    /// download_history (Leap-46). Read-only.
+    pub fn download_history_list(&mut self, now: i64) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, _) = self.library_state("download_history_list", now)?;
+        let book = crate::download_history::load_download_history(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        self.log(
+            now,
+            "download_history_list",
+            book.summary(),
+            true,
+            "read-only; recorded model only",
+        );
+        Ok(book.lines(50))
+    }
+
+    /// Record one download_history entry/step (Leap-46; control +
+    /// confirmation). Local record only.
+    pub fn download_history_record(
+        &mut self,
+        spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("download_history_record", confirmed, now)?;
+        let (home, _) = self.library_state("download_history_record", now)?;
+        let mut book = crate::download_history::load_download_history(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = book.apply_record(spec)?;
+        crate::download_history::save_download_history(&home, &book)
+            .map_err(|e| format!("could not save download_history book: {e}"))?;
+        self.log(
+            now,
+            "download_history_record",
+            book.summary(),
+            true,
+            "recorded model only",
+        );
+        Ok(lines)
+    }
+
+    /// developer_verification (Leap-46). Read-only.
+    pub fn developer_verification_list(&mut self, now: i64) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, _) = self.library_state("developer_verification_list", now)?;
+        let book = crate::developer_verification::load_developer_verification(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        self.log(
+            now,
+            "developer_verification_list",
+            book.summary(),
+            true,
+            "read-only; recorded model only",
+        );
+        Ok(book.lines(50))
+    }
+
+    /// Record one developer_verification entry/step (Leap-46; control +
+    /// confirmation). Local record only.
+    pub fn developer_verification_record(
+        &mut self,
+        spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("developer_verification_record", confirmed, now)?;
+        let (home, _) = self.library_state("developer_verification_record", now)?;
+        let mut book = crate::developer_verification::load_developer_verification(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = book.apply_record(spec)?;
+        crate::developer_verification::save_developer_verification(&home, &book)
+            .map_err(|e| format!("could not save developer_verification book: {e}"))?;
+        self.log(
+            now,
+            "developer_verification_record",
+            book.summary(),
+            true,
+            "recorded model only",
+        );
+        Ok(lines)
+    }
+
     /// family_approvals (Leap-45). Read-only.
     pub fn family_approvals_list(&mut self, now: i64) -> Result<Vec<String>, String> {
         if !self.permissions.can_read {
@@ -3591,6 +3681,42 @@ impl AgentApi {
             mk(
                 "update_scheduling_record",
                 "Record one update schedule (app|window|metered|battery-pct|mode|next-day) or reschedule/mode/window step locally; duplicates and past reschedules refuse, nothing is downloaded (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "download_history_list",
+                "Recorded finished downloads with result, size and verification plus totals, integrity audit and prune plan; local model only, nothing downloaded or deleted (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "download_history_record",
+                "Record one download (app|version|day|size-mb|result|verified) or result/verify step locally; duplicates and illegal transitions refuse, nothing is downloaded or deleted (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "developer_verification_list",
+                "Recorded developer verification checklist with evidence labels, states, expiry and reviewer roles plus expiry audit and submit plan; local model only, nothing submitted (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "developer_verification_record",
+                "Record one verification check (check|evidence-label|state|expiry-day|reviewer-role) or state step locally; duplicates and illegal transitions refuse, nothing is submitted (needs store home)",
                 self.permissions.can_control && self.store_home.is_some(),
                 self.permissions.require_confirmation,
                 disk_reason.clone(),

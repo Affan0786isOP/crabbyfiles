@@ -644,6 +644,45 @@ pub enum OfficeAction {
         slides: String,
         slide: String,
     },
+    /// Leap-46 master_document (read): recorded model, audit and plan.
+    MasterDocumentList {
+        title: String,
+        header: String,
+        subdocuments: String,
+    },
+    /// Leap-46 master_document (write): record/step.
+    MasterDocumentRecord {
+        title: String,
+        header: String,
+        subdocuments: String,
+        subdocument: String,
+    },
+    /// Leap-46 custom_shows (read): recorded model, audit and plan.
+    CustomShowsList {
+        deck: String,
+        header: String,
+        shows: String,
+    },
+    /// Leap-46 custom_shows (write): record/step.
+    CustomShowsRecord {
+        deck: String,
+        header: String,
+        shows: String,
+        show: String,
+    },
+    /// Leap-46 sparklines (read): recorded model, audit and plan.
+    SparklinesList {
+        sheet: String,
+        header: String,
+        sparklines: String,
+    },
+    /// Leap-46 sparklines (write): record/step.
+    SparklinesRecord {
+        sheet: String,
+        header: String,
+        sparklines: String,
+        sparkline: String,
+    },
 }
 
 impl OfficeAction {
@@ -690,6 +729,9 @@ impl OfficeAction {
                 | Self::DvManagerRecord { .. }
                 | Self::DataConnectionsRecord { .. }
                 | Self::PresenterViewRecord { .. }
+                | Self::MasterDocumentRecord { .. }
+                | Self::CustomShowsRecord { .. }
+                | Self::SparklinesRecord { .. }
         )
     }
 
@@ -782,6 +824,12 @@ impl OfficeAction {
             Self::DataConnectionsRecord { .. } => "sheets.data_connections_record",
             Self::PresenterViewList { .. } => "slides.presenter_view",
             Self::PresenterViewRecord { .. } => "slides.presenter_view_record",
+            Self::MasterDocumentList { .. } => "writer.master_document",
+            Self::MasterDocumentRecord { .. } => "writer.master_document_record",
+            Self::CustomShowsList { .. } => "slides.custom_shows",
+            Self::CustomShowsRecord { .. } => "slides.custom_shows_record",
+            Self::SparklinesList { .. } => "sheets.sparklines",
+            Self::SparklinesRecord { .. } => "sheets.sparklines_record",
         }
     }
 }
@@ -2028,6 +2076,92 @@ impl OfficeAgent {
                 let mut book =
                     crate::presenter_view::PresenterViewBook::parse_spec(deck, header, slides)?;
                 let lines = book.apply_record(slide)?;
+                Ok(lines.join("\n"))
+            }
+            OfficeAction::MasterDocumentList {
+                title,
+                header,
+                subdocuments,
+            } => {
+                bounded(title)?;
+                bounded(header)?;
+                bounded(subdocuments)?;
+                let book = crate::master_document::MasterDocumentBook::parse_spec(
+                    title,
+                    header,
+                    subdocuments,
+                )?;
+                Ok(book.lines(50).join("\n"))
+            }
+            OfficeAction::MasterDocumentRecord {
+                title,
+                header,
+                subdocuments,
+                subdocument,
+            } => {
+                bounded(title)?;
+                bounded(header)?;
+                bounded(subdocuments)?;
+                bounded(subdocument)?;
+                let mut book = crate::master_document::MasterDocumentBook::parse_spec(
+                    title,
+                    header,
+                    subdocuments,
+                )?;
+                let lines = book.apply_record(subdocument)?;
+                Ok(lines.join("\n"))
+            }
+            OfficeAction::CustomShowsList {
+                deck,
+                header,
+                shows,
+            } => {
+                bounded(deck)?;
+                bounded(header)?;
+                bounded(shows)?;
+                let book = crate::custom_shows::CustomShowsBook::parse_spec(deck, header, shows)?;
+                Ok(book.lines(50).join("\n"))
+            }
+            OfficeAction::CustomShowsRecord {
+                deck,
+                header,
+                shows,
+                show,
+            } => {
+                bounded(deck)?;
+                bounded(header)?;
+                bounded(shows)?;
+                bounded(show)?;
+                let mut book =
+                    crate::custom_shows::CustomShowsBook::parse_spec(deck, header, shows)?;
+                let lines = book.apply_record(show)?;
+                Ok(lines.join("\n"))
+            }
+            OfficeAction::SparklinesList {
+                sheet,
+                header,
+                sparklines,
+            } => {
+                bounded(sheet)?;
+                bounded(header)?;
+                bounded(sparklines)?;
+                let book =
+                    crate::sparklines::SparklinesBook::parse_spec(sheet, header, sparklines)?;
+                Ok(book.lines(50).join("\n"))
+            }
+            OfficeAction::SparklinesRecord {
+                sheet,
+                header,
+                sparklines,
+                sparkline,
+            } => {
+                bounded(sheet)?;
+                bounded(header)?;
+                bounded(sparklines)?;
+                bounded(sparkline)?;
+                let mut book =
+                    crate::sparklines::SparklinesBook::parse_spec(sheet, header, sparklines)?;
+                let lines = book.apply_record(sparkline)?;
                 Ok(lines.join("\n"))
             }
             OfficeAction::MailMergePreview {

@@ -455,6 +455,9 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // Leap-45: compare plan names restore
                 // points, tags and pins.
                 | "restore_compare_plan"
+                // Leap-46: notification plan names rules,
+                // channels and quiet windows.
+                | "notification_rules_plan"
                 | "plan_shared_store" | "plan_shared_gc"
         ) | (
             "store",
@@ -504,6 +507,9 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // Leap-45: scheduling names apps/windows;
                 // approvals name family profiles/apps.
                 | "update_scheduling_list" | "family_approvals_list"
+                // Leap-46: history names apps/downloads;
+                // verification names developer checks.
+                | "download_history_list" | "developer_verification_list"
         ) | ("media", "search" | "player_info" | "queue" | "bookmark")
     )
 }
@@ -10578,6 +10584,17 @@ impl SemanticApp for BackupApp {
                     "restore_compare_record",
                     &[("job_id", "string", true), ("entry", "string", true)],
                 ),
+                // Leap-46 notification rules (recorded
+                // rules only; nothing is sent).
+                verb(
+                    "notification_rules_plan",
+                    false,
+                    &[("job_id", "string", true)],
+                ),
+                destructive(
+                    "notification_rules_record",
+                    &[("job_id", "string", true), ("entry", "string", true)],
+                ),
                 verb(
                     "orchestration_plan",
                     false,
@@ -11019,6 +11036,11 @@ impl SemanticApp for BackupApp {
             ),
             "restore_compare_record" => format!(
                 "Record restore point/step {:?} in backup job {}'s directory (duplicates refuse; recorded facts only, no snapshot read, restored or deleted)",
+                arg_str(args, "entry").unwrap_or("?"),
+                arg_str(args, "job_id").unwrap_or("?")
+            ),
+            "notification_rules_record" => format!(
+                "Record notification rule/step {:?} in backup job {}'s directory (duplicates and critical-disable refuse; recorded rules only, nothing is sent)",
                 arg_str(args, "entry").unwrap_or("?"),
                 arg_str(args, "job_id").unwrap_or("?")
             ),
@@ -13013,6 +13035,33 @@ impl SemanticApp for BackupApp {
                     "recorded facts only; no snapshot read, restored or deleted",
                 )
             }
+            "notification_rules_plan" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let lines = self
+                    .api
+                    .notification_rules_plan(&job_id, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("job_id", Json::s(&job_id)),
+                    ("lines", strs_json(&lines)),
+                    ("note", Json::s("recorded rules only; nothing is sent")),
+                ]))
+            }
+            "notification_rules_record" => {
+                let job_id = arg_str(args, "job_id")?.to_string();
+                let entry = arg_str(args, "entry")?.to_string();
+                let lines = self
+                    .api
+                    .notification_rules_record(&job_id, &entry, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("job_id", Json::s(&job_id)),
+                        ("lines", strs_json(&lines)),
+                    ]),
+                    "recorded rules only; nothing is sent",
+                )
+            }
             "orchestration_plan" => {
                 let mut policy = crabby_backup::orchestration::OrchestrationPolicy::default();
                 policy.now_unix = now.max(0) as u64;
@@ -14286,6 +14335,12 @@ impl SemanticApp for StoreApp {
                 destructive("update_scheduling_record", &[("spec", "string", true)]),
                 verb("family_approvals_list", false, &[]),
                 destructive("family_approvals_record", &[("spec", "string", true)]),
+                // Leap-46 download history + developer
+                // verification (local records only).
+                verb("download_history_list", false, &[]),
+                destructive("download_history_record", &[("spec", "string", true)]),
+                verb("developer_verification_list", false, &[]),
+                destructive("developer_verification_record", &[("spec", "string", true)]),
                 // Leap-32 batch bus registration: the six
                 // facade batch verbs. Artifacts are
                 // app_id=/absolute/path file references,
@@ -14526,6 +14581,14 @@ impl SemanticApp for StoreApp {
             ),
             "family_approvals_record" => format!(
                 "Record family approval request/step {:?} in the local store home (wrong-role and illegal transitions refuse; recorded model only, no PIN or payment, nothing is charged)",
+                arg_str(args, "spec").unwrap_or("?")
+            ),
+            "download_history_record" => format!(
+                "Record download/step {:?} in the local store home (duplicates and illegal transitions refuse; recorded model only, nothing is downloaded or deleted)",
+                arg_str(args, "spec").unwrap_or("?")
+            ),
+            "developer_verification_record" => format!(
+                "Record verification check/step {:?} in the local store home (duplicates and illegal transitions refuse; recorded model only, nothing is submitted)",
                 arg_str(args, "spec").unwrap_or("?")
             ),
             "install_batch" | "install_batch_on_disk" => {
@@ -16338,6 +16401,51 @@ impl SemanticApp for StoreApp {
                 ok_mutated(
                     Json::obj(vec![("lines", strs_json(&lines))]),
                     "local model only; no PIN or payment, nothing charged",
+                )
+            }
+            "download_history_list" => {
+                let lines = self.api.download_history_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("local model only; nothing downloaded or deleted"),
+                    ),
+                ]))
+            }
+            "download_history_record" => {
+                let spec = arg_str(args, "spec")?.to_string();
+                let lines = self
+                    .api
+                    .download_history_record(&spec, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("lines", strs_json(&lines))]),
+                    "local model only; nothing downloaded or deleted",
+                )
+            }
+            "developer_verification_list" => {
+                let lines = self
+                    .api
+                    .developer_verification_list(now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("local model only; nothing submitted or verified by a server"),
+                    ),
+                ]))
+            }
+            "developer_verification_record" => {
+                let spec = arg_str(args, "spec")?.to_string();
+                let lines = self
+                    .api
+                    .developer_verification_record(&spec, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("lines", strs_json(&lines))]),
+                    "local model only; nothing submitted or verified by a server",
                 )
             }
             "reclaim_library" => {

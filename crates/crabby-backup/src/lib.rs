@@ -267,6 +267,7 @@ pub mod job_health;
 pub mod job_priority;
 pub mod job_templates;
 pub mod media_rotation;
+pub mod notification_rules;
 pub mod recovery_kit;
 pub mod restore_compare;
 pub mod restore_remap;
@@ -302,6 +303,10 @@ pub use job_templates::{
 pub use media_rotation::{
     load_media_rotation, media_rotation_path, save_media_rotation, MediaItem, MediaKind,
     MediaRotationBook, MediaState,
+};
+pub use notification_rules::{
+    load_notification_rules, notification_rules_path, save_notification_rules, NotificationRule,
+    NotificationRulesBook,
 };
 pub use planning::{
     assess_job, assess_jobs, gfs_prune_candidates, last_success_from_history, plan_gfs_retention,
@@ -5687,6 +5692,13 @@ pub struct Args {
     /// snapshot is read, restored or deleted.
     pub restore_compare: Option<String>,
     pub compare_add: Option<String>,
+    /// `--notification-rules <dir>` (Leap-46): recorded
+    /// notification rules; with
+    /// `--notification-add <spec>` record one rule or
+    /// enable/disable/throttle step. Recorded rules only:
+    /// nothing is sent.
+    pub notification_rules: Option<String>,
+    pub notification_add: Option<String>,
     /// `--verify-schedule <job-id>`: print the job's
     /// verification schedule + integrity history (Leap-33);
     /// with `--verify-set <schedule>` set it first.
@@ -6398,7 +6410,9 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
             | "--health-add"
             | "--health-as-of"
             | "--restore-compare"
-            | "--compare-add" => {
+            | "--compare-add"
+            | "--notification-rules"
+            | "--notification-add" => {
                 let flag = arg.clone();
                 let v = it
                     .next()
@@ -6461,6 +6475,8 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                     "--health-as-of" => a.health_as_of = Some(v),
                     "--restore-compare" => a.restore_compare = Some(v),
                     "--compare-add" => a.compare_add = Some(v),
+                    "--notification-rules" => a.notification_rules = Some(v),
+                    "--notification-add" => a.notification_add = Some(v),
                     "--window-bytes" => {
                         a.window_bytes = Some(v.parse().map_err(|_| {
                             BackupError::Invalid(format!(
@@ -6761,6 +6777,9 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
     if a.restore_compare.is_none() && a.compare_add.is_some() {
         return invalid("--compare-add needs --restore-compare <dir>");
     }
+    if a.notification_rules.is_none() && a.notification_add.is_some() {
+        return invalid("--notification-add needs --notification-rules <dir>");
+    }
     if let Some(day) = &a.health_as_of {
         day.parse::<u64>().map_err(|_| {
             BackupError::Invalid(format!("--health-as-of wants a day number, got {day:?}"))
@@ -6871,7 +6890,7 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    restore-empty|verified|restored|
                    restore-conflict|jobs-error|editor-new|
                    editor-edit|editor-error|backup-progress|
-                   bundle|rotate|timeline|verify-schedule|recovery-kit|transfer-window|zone-tick|target-health|job-templates|backup-sets|restore-remap|job-deps|job-hooks|media-rotation|encryption-audit|restore-tags|job-priority|job-health|restore-compare picks the state)
+                   bundle|rotate|timeline|verify-schedule|recovery-kit|transfer-window|zone-tick|target-health|job-templates|backup-sets|restore-remap|job-deps|job-hooks|media-rotation|encryption-audit|restore-tags|job-priority|job-health|restore-compare|notification-rules picks the state)
   --once           Print the demo job list to stdout and exit
   --locale <tag>   UI locale, strict: en, es, fr or de catalogs
                    (fr-FR / de_DE.UTF-8 forms accepted; anything
@@ -7085,6 +7104,15 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    records one step. Recorded facts
                    only: no snapshot is read,
                    restored or deleted
+  --notification-rules <dir> [--notification-add <spec>]
+                   Recorded notification rules
+                   (Leap-46). Spec: name|event|
+                   severity|channel-label|
+                   quiet-start|quiet-end|
+                   throttle-min|enabled or
+                   enable:/disable:/throttle:
+                   steps. Recorded rules only:
+                   nothing is sent
   --verify-schedule <job-id> [--jobs <path>]
                    [--verify-set <daily|weekly|monthly|off|
                    every:<days>d[:tier][@HH:MM+<mins>m]>]
