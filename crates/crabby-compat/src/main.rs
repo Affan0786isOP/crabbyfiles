@@ -75,13 +75,16 @@ use crabby_compat::vm::{
 use crabby_compat::vm_vfio::{all_ready, render_status, request_from_spec, status_for_spec};
 use crabby_compat::vm_shared::{
     all_ready, daemon_argvs, folder_statuses, render_plan, render_status,
+use crabby_compat::vm_disk::{
+    probe_vm_disk, render_vm_disk_plan, render_vm_disk_status, resolve_registered_image,
+    resolve_registered_snapshot, VmDiskState,
 };
 use crabby_compat::vmimage::{
     execute_image_plan, inspect_image, load_image_registry_file, parse_image_size,
     parse_qemu_snapshot_list, plan_clone_image, plan_create_image, plan_resize_image,
     plan_snapshot_create, plan_snapshot_delete, plan_snapshot_revert, reconcile_internal_snapshots,
-    register_image_path, save_image_registry_file, validate_backing_chain, ImageFormat, ImagePlan,
-    Snapshot, SnapshotKind,
+    register_image_path, save_image_registry_file, valid_snapshot_name, validate_backing_chain,
+    ImageFormat, ImagePlan, Snapshot, SnapshotKind,
 };
 use crabby_compat::vmstore::{load_vm_registry_file, save_vm_registry_file};
 use crabby_compat::{
@@ -396,7 +399,7 @@ fn apply_profile_store_flag(
 
 fn usage() -> ExitCode {
     eprintln!(
-"usage:\n  crabby-compat detect\n  crabby-compat plan <program.exe> [--wine | --proton] [--prefix DIR]\n  crabby-compat open <program.exe> [--execute] [--prefix DIR] [--timeout-secs N]  [--profile-store FILE]  (association target; dry run unless --execute, Launch decision only)\n  crabby-compat prefix inspect <dir>\n  crabby-compat prefix plan-create <base> <name> [--proton] [--win32]  (dry-run plan only)\n  crabby-compat prefix plan-delete <dir>  (dry-run plan only; nothing is deleted)\n  crabby-compat prefix delete <dir> [--confirm NAME] [--registry FILE]  (plan only without --confirm NAME, where NAME is the directory's own name; --registry removes the matching entry after deletion)\n  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image create <path> <size e.g. 20G> [--format qcow2 | raw] [--execute]  (dry run unless --execute; never overwrites)\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat vm-plan [name] [--guest windows | linux] [--share-virtiofs tag=/abs/path[:ro]] [--firmware-code FILE --firmware-vars FILE [--secure-boot]] [--tpm-socket PATH --tpm-state-dir DIR [--swtpm PATH]] [--timeout-secs N] [--tpm-socket PATH] [--qmp-socket /abs/path.sock] [--guest-agent-socket PATH] [--spice-socket /abs/path.sock] [--looking-glass WxH:/abs/shm-path] [--vfio-device ADDR] [--vfio-primary ADDR]  (dry run unless --execute; TPM execute spawns guarded swtpm first)\n  crabby-compat guest-agent check <capture.bin>  (decode + session-validate a captured frame stream; no socket, nothing spawned)\n  crabby-compat gaming import <settings.txt> [--program <exe>] [--store FILE] [--execute]  (dry-run print; nothing written)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat qmp plan <capabilities | --socket PATH] [--display qxl | virtio-gpu] [--ticket PW] [--no-vdagent] [--no-clipboard] [--compression MODE] [--ticket PW | --ticket-file FILE]  (dry-run plan only; nothing is spawned)\n  crabby-compat looking-glass plan [--width N] [--height N] [--refresh N] [--shm PATH] [--spice-port N | --no-spice] [--timeout-secs N] [--execute]  (managed Looking Glass bridge via the saved spec shm/resolution; plan/status read-only and take no flags, client dry run unless --execute and --execute needs --client-dir)\n  crabby-compat vm-plan --registry <registry.txt> <name>  (plan a saved spec; dry run)\n  crabby-compat vm-run --registry <registry.txt> <name> [--execute] [--tpm-state-dir DIR [--swtpm PATH]] [--timeout-secs N]  (run a saved spec as-is; dry run unless --execute)\n  crabby-compat assoc status --config-dir DIR  (read-only; creates nothing)\n  crabby-compat assoc install --config-dir DIR [--exec PATH] [--execute]  (dry run unless --execute; exec defaults to this binary)\n  crabby-compat assoc uninstall --config-dir DIR [--execute]  (dry run unless --execute; removes only Crabby's entry/defaults)\n  crabby-compat looking-glass write-config --client-dir DIR --tmpfiles-dir DIR --user NAME [--shm PATH] [--spice-port N | query-status | stop | cont | powerdown | quit | snapshot-save | snapshot-load | snapshot-delete> [tag] [vmstate]  (dry-run encode; no socket)\n  crabby-compat qmp plan set-password spice | vnc --password-file FILE [--keep-connected]  (ticket read from file, printed redacted; dry run)\n  crabby-compat qmp check <transcript.txt>  (validate > sent / < received QMP lines; nothing sent)\n  crabby-compat guest-agent serve <socket-path> [--timeout-secs N] [--max-messages N] [--max-sessions N] [--accept-timeout-secs N] [--file-inbox DIR] [--send-file PATH]... [--file-max-mib N] [--focus-window ID]... [--close-window ID]... [--status-file PATH]  (bind a 0600 Unix socket, serve up to --max-sessions guest-agent sessions, default 1, waiting up to --accept-timeout-secs, default --timeout-secs, for each connection; guest end is the crabby-guest-agent binary; --file-inbox receives guest files, each --send-file is offered to the guest until stored; each --focus-window/--close-window queues one window-control request, decimal non-zero ID, same action+ID twice refused, 64 total, sent once only when window control was negotiated and the window is known open)\n  crabby-compat guest-agent status <status-file> [--require-stamp] [--max-age-secs N]  (strictly parse a serve --status-file snapshot; counts/state only, last-reported not proof of life; --require-stamp refuses unstamped legacy snapshots, --max-age-secs N makes a live snapshot older than N canonical-decimal seconds stale)\n  crabby-compat guest-agent channel-plan [--guest windows | off  (explicit opt-in/out; creates the store)\n  crabby-compat learn record-failure <store.txt> <program> <runtime-id> <exit-code | none> [--stderr-file FILE]  (writes only when consent allows)\n  crabby-compat learn record-success <store.txt> <program> <runtime-id>  (writes only when consent allows)\n  crabby-compat learn recommend <store.txt> <program>  (rank detected runtimes from recorded history; read-only)\n  crabby-compat learn forget <store.txt> <program> | --all\n  crabby-compat learn exclude | include <store.txt> <program>\n  crabby-compat learn prune <store.txt> --older-than-days N\n  crabby-compat looking-glass prepare [--width N] [--height N] [--shm PATH] [--execute]  (create the exact-size 0660 shm file; dry run unless --execute, existing path refused)\n  crabby-compat prefix create <base> <name> [--proton] [--win32] [--execute] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat prefix registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat prefix registry add <registry.txt> <dir> [--name NAME] [--runtime ID]  (inspect + register; creates nothing)\n  crabby-compat prefix registry remove <registry.txt> <id>  (unregister only; directory untouched)\n  crabby-compat prefix registry orphans <registry.txt>  (registered prefixes gone or no longer prefixes)\n  crabby-compat prefix lifecycle list <ledger.txt>  (read-only; never creates the file)\n  crabby-compat prefix lifecycle register <ledger.txt> <id>  (record a planned prefix; creates nothing)\n  crabby-compat prefix lifecycle remove <ledger.txt> <id>  (forget the record only; directory untouched)\n  crabby-compat prefix lifecycle reconcile <ledger.txt> <registry.txt>  (read-only drift report vs disk)\n  crabby-compat prefix lifecycle adopt <ledger.txt> <registry.txt> [id]  (explicitly record observed state after drift)\n  crabby-compat prefix drive list <prefix-dir>  (read-only dosdevices mappings)\n  crabby-compat prefix drive add <prefix-dir> <letter> <abs-target-dir> [--execute]  (dry run unless --execute; existing entry never replaced)\n  crabby-compat prefix drive remove <prefix-dir> <letter> [--execute]  (dry run unless --execute; unlinks only the symlink, target untouched)\n  crabby-compat image registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat image registry add <registry.txt> <disk> [--name NAME] [--guest windows | host-only | off] [--share tag=/abs/path[:ro]] [--share-virtiofs tag=/abs/path[:ro]] [--no-seamless] [--no-clipboard] [--no-drag] [--no-kvm] [--firmware-code FILE --firmware-vars FILE [--secure-boot]] [--tpm-socket PATH] [--qmp-socket /abs/path.sock] [--guest-agent-socket PATH] [--spice-socket /abs/path.sock] [--looking-glass WxH:/abs/shm-path] [--vfio-device ADDR] [--vfio-primary ADDR]  (validates + registers; creates nothing)\n  crabby-compat vm registry remove <registry.txt> <name>  (unregister only; disk untouched)\n  crabby-compat vm registry show <registry.txt> <name>  (read-only spec + validation)\n  crabby-compat vm control <registry.txt> <name> status | pause | resume | snapshot-delete [tag] [--execute] [--timeout-secs N]  (managed QMP lifecycle via the saved spec socket; dry run unless --execute)\n  crabby-compat vm guest <registry.txt> <name> plan | status [--status-file PATH [--require-stamp] [--max-age-secs N]] | serve [--execute] [guest-agent serve flags...]  (managed guest-agent channel via the saved spec socket + clipboard policy; plan/status read-only, status --status-file adds last-reported serve counts, serve dry run unless --execute)\n  crabby-compat vm status <registry.txt> <name>  (read-only aggregate probe of every seam the saved spec configures: disk, firmware, QMP/guest-agent/SPICE/TPM sockets, looking-glass shm; metadata only, nothing connected to; exit 0 only when every configured seam is present)\n  crabby-compat vm-plan --registry <registry.txt> <name>  (plan a saved spec; dry run)\n  crabby-compat vm-run --registry <registry.txt> <name> [--execute] [--tpm-state-dir DIR [--swtpm PATH]] [--timeout-secs N]  (run a saved spec as-is; dry run unless --execute)\n  crabby-compat assoc status --config-dir DIR  (read-only; creates nothing)\n  crabby-compat assoc install --config-dir DIR [--exec PATH] [--execute]  (dry run unless --execute; exec defaults to this binary)\n  crabby-compat assoc uninstall --config-dir DIR [--execute]  (dry run unless --execute; removes only Crabby's entry/defaults)\n  crabby-compat looking-glass write-config --client-dir DIR --tmpfiles-dir DIR --user NAME [--shm PATH] [--spice-port N | spicy] [--client-bin PATH] [--timeout-secs N] [--execute]  (managed SPICE display via the saved spec socket; plan/status read-only, client dry run unless --execute, --execute/--timeout-secs client-only)\n  crabby-compat vm-plan --registry <registry.txt> <name>  (plan a saved spec; dry run)\n  crabby-compat vm-run --registry <registry.txt> <name> [--execute] [--tpm-state-dir DIR [--swtpm PATH]] [--timeout-secs N]  (run a saved spec as-is; dry run unless --execute)\n  crabby-compat assoc status --config-dir DIR  (read-only; creates nothing)\n  crabby-compat assoc install --config-dir DIR [--exec PATH] [--execute]  (dry run unless --execute; exec defaults to this binary)\n  crabby-compat assoc uninstall --config-dir DIR [--execute]  (dry run unless --execute; removes only Crabby's entry/defaults)\n  crabby-compat looking-glass write-config --client-dir DIR --tmpfiles-dir DIR --user NAME [--shm PATH] [--spice-port N | client [--client-dir DIR] [--client PATH] [--spice-port N | prepare | restore [--sysfs-root DIR] [--state FILE] [--romfile ADDR=FILE]... [--execute]  (managed VFIO passthrough via the saved spec devices; plan/status read-only, prepare/restore need --state and dry run unless --execute)\n  crabby-compat vm-plan --registry <registry.txt> <name>  (plan a saved spec; dry run)\n  crabby-compat vm-run --registry <registry.txt> <name> [--execute] [--tpm-state-dir DIR [--swtpm PATH]] [--timeout-secs N]  (run a saved spec as-is; dry run unless --execute)\n  crabby-compat assoc status --config-dir DIR  (read-only; creates nothing)\n  crabby-compat assoc install --config-dir DIR [--exec PATH] [--execute]  (dry run unless --execute; exec defaults to this binary)\n  crabby-compat assoc uninstall --config-dir DIR [--execute]  (dry run unless --execute; removes only Crabby's entry/defaults)\n  crabby-compat looking-glass write-config --client-dir DIR --tmpfiles-dir DIR --user NAME [--shm PATH] [--spice-port N
+"usage:\n  crabby-compat detect\n  crabby-compat plan <program.exe> [--wine | --proton] [--prefix DIR]\n  crabby-compat open <program.exe> [--execute] [--prefix DIR] [--timeout-secs N]  [--profile-store FILE]  (association target; dry run unless --execute, Launch decision only)\n  crabby-compat prefix inspect <dir>\n  crabby-compat prefix plan-create <base> <name> [--proton] [--win32]  (dry-run plan only)\n  crabby-compat prefix plan-delete <dir>  (dry-run plan only; nothing is deleted)\n  crabby-compat prefix delete <dir> [--confirm NAME] [--registry FILE]  (plan only without --confirm NAME, where NAME is the directory's own name; --registry removes the matching entry after deletion)\n  crabby-compat probe-plan [runtime-id-substring]  (argv plan only; not executed)\n  crabby-compat assoc decide <file>\n  crabby-compat image inspect <disk.qcow2>\n  crabby-compat image create <path> <size e.g. 20G> [--format qcow2 | raw] [--execute]  (dry run unless --execute; never overwrites)\n  crabby-compat media inspect <install.iso>  (read-only ISO9660 check; nothing downloaded/mounted)\n  crabby-compat image reconcile <registry.txt> <image-id> <snapshot-list.txt> [--write]  (dry run unless --write)\n  crabby-compat profile templates\n  crabby-compat vm-plan [name] [--guest windows | linux] [--share-virtiofs tag=/abs/path[:ro]] [--firmware-code FILE --firmware-vars FILE [--secure-boot]] [--tpm-socket PATH --tpm-state-dir DIR [--swtpm PATH]] [--timeout-secs N] [--tpm-socket PATH] [--qmp-socket /abs/path.sock] [--guest-agent-socket PATH] [--spice-socket /abs/path.sock] [--looking-glass WxH:/abs/shm-path] [--vfio-device ADDR] [--vfio-primary ADDR]  (dry run unless --execute; TPM execute spawns guarded swtpm first)\n  crabby-compat guest-agent check <capture.bin>  (decode + session-validate a captured frame stream; no socket, nothing spawned)\n  crabby-compat gaming import <settings.txt> [--program <exe>] [--store FILE] [--execute]  (dry-run print; nothing written)\n  crabby-compat image snapshot-create <registry.txt> <image-id> <name> --state stopped [--execute]\n  crabby-compat image snapshot-revert <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image snapshot-delete <registry.txt> <snapshot-id> --state stopped [--execute]\n  crabby-compat image clone <registry.txt> <image-id> <dest.qcow2> --state stopped [--execute]\n  crabby-compat image resize <registry.txt> <image-id> <gib> --state stopped [--execute]  (grow-only; dry run unless --execute)\n  crabby-compat qmp plan <capabilities | --socket PATH] [--display qxl | virtio-gpu] [--ticket PW] [--no-vdagent] [--no-clipboard] [--compression MODE] [--ticket PW | --ticket-file FILE]  (dry-run plan only; nothing is spawned)\n  crabby-compat looking-glass plan [--width N] [--height N] [--refresh N] [--shm PATH] [--spice-port N | --no-spice] [--timeout-secs N] [--execute]  (managed Looking Glass bridge via the saved spec shm/resolution; plan/status read-only and take no flags, client dry run unless --execute and --execute needs --client-dir)\n  crabby-compat vm-plan --registry <registry.txt> <name>  (plan a saved spec; dry run)\n  crabby-compat vm-run --registry <registry.txt> <name> [--execute] [--tpm-state-dir DIR [--swtpm PATH]] [--timeout-secs N]  (run a saved spec as-is; dry run unless --execute)\n  crabby-compat assoc status --config-dir DIR  (read-only; creates nothing)\n  crabby-compat assoc install --config-dir DIR [--exec PATH] [--execute]  (dry run unless --execute; exec defaults to this binary)\n  crabby-compat assoc uninstall --config-dir DIR [--execute]  (dry run unless --execute; removes only Crabby's entry/defaults)\n  crabby-compat looking-glass write-config --client-dir DIR --tmpfiles-dir DIR --user NAME [--shm PATH] [--spice-port N | query-status | stop | cont | powerdown | quit | snapshot-save | snapshot-load | snapshot-delete> [tag] [vmstate]  (dry-run encode; no socket)\n  crabby-compat qmp plan set-password spice | vnc --password-file FILE [--keep-connected]  (ticket read from file, printed redacted; dry run)\n  crabby-compat qmp check <transcript.txt>  (validate > sent / < received QMP lines; nothing sent)\n  crabby-compat guest-agent serve <socket-path> [--timeout-secs N] [--max-messages N] [--max-sessions N] [--accept-timeout-secs N] [--file-inbox DIR] [--send-file PATH]... [--file-max-mib N] [--focus-window ID]... [--close-window ID]... [--status-file PATH]  (bind a 0600 Unix socket, serve up to --max-sessions guest-agent sessions, default 1, waiting up to --accept-timeout-secs, default --timeout-secs, for each connection; guest end is the crabby-guest-agent binary; --file-inbox receives guest files, each --send-file is offered to the guest until stored; each --focus-window/--close-window queues one window-control request, decimal non-zero ID, same action+ID twice refused, 64 total, sent once only when window control was negotiated and the window is known open)\n  crabby-compat guest-agent status <status-file> [--require-stamp] [--max-age-secs N]  (strictly parse a serve --status-file snapshot; counts/state only, last-reported not proof of life; --require-stamp refuses unstamped legacy snapshots, --max-age-secs N makes a live snapshot older than N canonical-decimal seconds stale)\n  crabby-compat guest-agent channel-plan [--guest windows | off  (explicit opt-in/out; creates the store)\n  crabby-compat learn record-failure <store.txt> <program> <runtime-id> <exit-code | none> [--stderr-file FILE]  (writes only when consent allows)\n  crabby-compat learn record-success <store.txt> <program> <runtime-id>  (writes only when consent allows)\n  crabby-compat learn recommend <store.txt> <program>  (rank detected runtimes from recorded history; read-only)\n  crabby-compat learn forget <store.txt> <program> | --all\n  crabby-compat learn exclude | include <store.txt> <program>\n  crabby-compat learn prune <store.txt> --older-than-days N\n  crabby-compat looking-glass prepare [--width N] [--height N] [--shm PATH] [--execute]  (create the exact-size 0660 shm file; dry run unless --execute, existing path refused)\n  crabby-compat prefix create <base> <name> [--proton] [--win32] [--execute] [--timeout-secs N]  (dry run unless --execute)\n  crabby-compat prefix registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat prefix registry add <registry.txt> <dir> [--name NAME] [--runtime ID]  (inspect + register; creates nothing)\n  crabby-compat prefix registry remove <registry.txt> <id>  (unregister only; directory untouched)\n  crabby-compat prefix registry orphans <registry.txt>  (registered prefixes gone or no longer prefixes)\n  crabby-compat prefix lifecycle list <ledger.txt>  (read-only; never creates the file)\n  crabby-compat prefix lifecycle register <ledger.txt> <id>  (record a planned prefix; creates nothing)\n  crabby-compat prefix lifecycle remove <ledger.txt> <id>  (forget the record only; directory untouched)\n  crabby-compat prefix lifecycle reconcile <ledger.txt> <registry.txt>  (read-only drift report vs disk)\n  crabby-compat prefix lifecycle adopt <ledger.txt> <registry.txt> [id]  (explicitly record observed state after drift)\n  crabby-compat prefix drive list <prefix-dir>  (read-only dosdevices mappings)\n  crabby-compat prefix drive add <prefix-dir> <letter> <abs-target-dir> [--execute]  (dry run unless --execute; existing entry never replaced)\n  crabby-compat prefix drive remove <prefix-dir> <letter> [--execute]  (dry run unless --execute; unlinks only the symlink, target untouched)\n  crabby-compat image registry list <registry.txt>  (read-only; never creates the file)\n  crabby-compat image registry add <registry.txt> <disk> [--name NAME] [--guest windows | host-only | off] [--share tag=/abs/path[:ro]] [--share-virtiofs tag=/abs/path[:ro]] [--no-seamless] [--no-clipboard] [--no-drag] [--no-kvm] [--firmware-code FILE --firmware-vars FILE [--secure-boot]] [--tpm-socket PATH] [--qmp-socket /abs/path.sock] [--guest-agent-socket PATH] [--spice-socket /abs/path.sock] [--looking-glass WxH:/abs/shm-path] [--vfio-device ADDR] [--vfio-primary ADDR]  (validates + registers; creates nothing)\n  crabby-compat vm registry remove <registry.txt> <name>  (unregister only; disk untouched)\n  crabby-compat vm registry show <registry.txt> <name>  (read-only spec + validation)\n  crabby-compat vm control <registry.txt> <name> status | pause | resume | snapshot-delete [tag] [--execute] [--timeout-secs N]  (managed QMP lifecycle via the saved spec socket; dry run unless --execute)\n  crabby-compat vm guest <registry.txt> <name> plan | status [--status-file PATH [--require-stamp] [--max-age-secs N]] | serve [--execute] [guest-agent serve flags...]  (managed guest-agent channel via the saved spec socket + clipboard policy; plan/status read-only, status --status-file adds last-reported serve counts, serve dry run unless --execute)\n  crabby-compat vm status <registry.txt> <name>  (read-only aggregate probe of every seam the saved spec configures: disk, firmware, QMP/guest-agent/SPICE/TPM sockets, looking-glass shm; metadata only, nothing connected to; exit 0 only when every configured seam is present)\n  crabby-compat vm-plan --registry <registry.txt> <name>  (plan a saved spec; dry run)\n  crabby-compat vm-run --registry <registry.txt> <name> [--execute] [--tpm-state-dir DIR [--swtpm PATH]] [--timeout-secs N]  (run a saved spec as-is; dry run unless --execute)\n  crabby-compat assoc status --config-dir DIR  (read-only; creates nothing)\n  crabby-compat assoc install --config-dir DIR [--exec PATH] [--execute]  (dry run unless --execute; exec defaults to this binary)\n  crabby-compat assoc uninstall --config-dir DIR [--execute]  (dry run unless --execute; removes only Crabby's entry/defaults)\n  crabby-compat looking-glass write-config --client-dir DIR --tmpfiles-dir DIR --user NAME [--shm PATH] [--spice-port N | spicy] [--client-bin PATH] [--timeout-secs N] [--execute]  (managed SPICE display via the saved spec socket; plan/status read-only, client dry run unless --execute, --execute/--timeout-secs client-only)\n  crabby-compat vm-plan --registry <registry.txt> <name>  (plan a saved spec; dry run)\n  crabby-compat vm-run --registry <registry.txt> <name> [--execute] [--tpm-state-dir DIR [--swtpm PATH]] [--timeout-secs N]  (run a saved spec as-is; dry run unless --execute)\n  crabby-compat assoc status --config-dir DIR  (read-only; creates nothing)\n  crabby-compat assoc install --config-dir DIR [--exec PATH] [--execute]  (dry run unless --execute; exec defaults to this binary)\n  crabby-compat assoc uninstall --config-dir DIR [--execute]  (dry run unless --execute; removes only Crabby's entry/defaults)\n  crabby-compat looking-glass write-config --client-dir DIR --tmpfiles-dir DIR --user NAME [--shm PATH] [--spice-port N | client [--client-dir DIR] [--client PATH] [--spice-port N | prepare | restore [--sysfs-root DIR] [--state FILE] [--romfile ADDR=FILE]... [--execute]  (managed VFIO passthrough via the saved spec devices; plan/status read-only, prepare/restore need --state and dry run unless --execute)\n  crabby-compat vm-plan --registry <registry.txt> <name>  (plan a saved spec; dry run)\n  crabby-compat vm-run --registry <registry.txt> <name> [--execute] [--tpm-state-dir DIR [--swtpm PATH]] [--timeout-secs N]  (run a saved spec as-is; dry run unless --execute)\n  crabby-compat assoc status --config-dir DIR  (read-only; creates nothing)\n  crabby-compat assoc install --config-dir DIR [--exec PATH] [--execute]  (dry run unless --execute; exec defaults to this binary)\n  crabby-compat assoc uninstall --config-dir DIR [--execute]  (dry run unless --execute; removes only Crabby's entry/defaults)\n  crabby-compat looking-glass write-config --client-dir DIR --tmpfiles-dir DIR --user NAME [--shm PATH] [--spice-port N | inspect | snapshot-create <snap> | snapshot-revert <snap> | clone <dest.qcow2> | resize <gib> [--image-registry FILE --state stopped [--execute]]  (managed disk bridge via the saved spec disk path; plan/status/inspect read-only, mutating actions require an exact-path image registry entry, dry run unless --execute)\n  crabby-compat vm-plan --registry <registry.txt> <name>  (plan a saved spec; dry run)\n  crabby-compat vm-run --registry <registry.txt> <name> [--execute] [--tpm-state-dir DIR [--swtpm PATH]] [--timeout-secs N]  (run a saved spec as-is; dry run unless --execute)\n  crabby-compat assoc status --config-dir DIR  (read-only; creates nothing)\n  crabby-compat assoc install --config-dir DIR [--exec PATH] [--execute]  (dry run unless --execute; exec defaults to this binary)\n  crabby-compat assoc uninstall --config-dir DIR [--execute]  (dry run unless --execute; removes only Crabby's entry/defaults)\n  crabby-compat looking-glass write-config --client-dir DIR --tmpfiles-dir DIR --user NAME [--shm PATH] [--spice-port N
     ExitCode::from(2)
 }
 fn print_outcome(outcome: &crabby_compat::exec::ExecOutcome) {
@@ -2802,6 +2805,42 @@ fn vm_tpm_cli(args: &[String], roots: &ProbeRoots) -> ExitCode {
     // starting with `--` are all usage errors.
     let mut state_dir: Option<PathBuf> = None;
     let mut swtpm: Option<PathBuf> = None;
+/// Print a core-rendered report, guaranteeing exactly the
+/// renderer's text plus a terminating newline.
+fn print_rendered(text: &str) {
+    print!("{text}");
+    if !text.ends_with('\n') {
+        println!();
+
+/// `vm disk <registry.txt> <name> plan|status|inspect|
+/// snapshot-create <snap>|snapshot-revert <snap>|
+/// snapshot-delete <snap>|clone <dest.qcow2>|resize <gib>
+/// [--image-registry FILE --state stopped [--execute]]` —
+/// managed disk bridge for a registered VM: resolve the
+/// saved spec's disk path instead of making the operator
+/// retype it (and its image-registry id) for raw
+/// `image snapshot-*|clone|resize`. `plan`/`status`/
+/// `inspect` are read-only probes of that path. Mutating
+/// actions require `--image-registry FILE` holding an
+/// entry for the exact spec disk path (snapshots are
+/// resolved by name within that image) plus the operator's
+/// `--state stopped` assertion — the stopped state is
+/// asserted, never probed — and are dry-run unless
+/// `--execute`, delegating to the same vmimage plans,
+/// guarded executor, and registry write-back as the raw
+/// image CLI. All argument validation is strict (exit 2)
+/// and happens before either registry is read.
+fn vm_disk_cli(args: &[String], roots: &ProbeRoots) -> ExitCode {
+    let read_only = matches!(action.as_str(), "plan" | "status" | "inspect");
+    let mutating = matches!(
+        action.as_str(),
+        "snapshot-create" | "snapshot-revert" | "snapshot-delete" | "clone" | "resize"
+    if !read_only && !mutating {
+    // Strict flag/positional parse before any registry read
+    // (same rule as vm control / vm guest).
+    let mut positional: Vec<&str> = Vec::new();
+    let mut image_registry: Option<&str> = None;
+    let mut state: Option<&str> = None;
     while i < rest.len() {
         match rest[i].as_str() {
             "--execute" => {
@@ -2955,6 +2994,61 @@ fn vm_shared_cli(args: &[String]) -> ExitCode {
                     flag if flag.starts_with("--") => {
                         eprintln!("unknown flag {flag}");
     }
+                    eprintln!("--execute given twice");
+                    return usage();
+                }
+            }
+            "--image-registry" => {
+                if image_registry.is_some() {
+                    eprintln!("--image-registry given twice");
+                match rest
+                    .get(i + 1)
+                    .filter(|v| !v.is_empty() && !v.starts_with("--"))
+                {
+                    Some(v) => image_registry = Some(v.as_str()),
+                    None => return usage(),
+                i += 1;
+                if state.is_some() {
+                    eprintln!("--state given twice");
+                    Some(v) => state = Some(v.as_str()),
+                return usage();
+            other => positional.push(other),
+        }
+        i += 1;
+    // Flag/action matrix: the mutating flags belong only to
+    // mutating actions, and there --image-registry plus an
+    // exact `--state stopped` assertion are required.
+    if read_only && (image_registry.is_some() || state.is_some() || execute) {
+        eprintln!(
+            "--image-registry/--state/--execute apply only to \
+             snapshot-create|snapshot-revert|snapshot-delete|clone|resize"
+        );
+        return usage();
+    if mutating && image_registry.is_none() {
+        eprintln!("{action} requires --image-registry FILE");
+    if mutating && state != Some("stopped") {
+        eprintln!("{action} requires --state stopped (the stopped state is operator-asserted)");
+    let operand: Option<&str> = match (read_only, positional.as_slice()) {
+        (true, []) => None,
+        (false, [one]) if !one.is_empty() => Some(one),
+        _ => return usage(),
+    };
+    // Operand shape is validated here too, before any
+    // registry read: snapshot names use the vmimage rule,
+    // resize takes a canonical positive GiB count.
+    let mut resize_gib: Option<u32> = None;
+    match action.as_str() {
+        "snapshot-create" | "snapshot-revert" | "snapshot-delete" => {
+            if !valid_snapshot_name(operand.unwrap_or_default()) {
+                eprintln!("invalid snapshot name {:?}", operand.unwrap_or_default());
+        "resize" => {
+            let raw = operand.unwrap_or_default();
+            let parsed = raw.parse::<u32>().ok().filter(|gib| *gib > 0);
+            match parsed {
+                Some(gib) if gib.to_string() == raw => resize_gib = Some(gib),
+                _ => {
+                    eprintln!("resize <gib> must be a canonical positive integer");
+
     let file = PathBuf::from(registry_file);
     let (registry, skipped, _) = match load_vm_registry_file(&file) {
         Ok(v) => v,
@@ -3532,6 +3626,143 @@ fn vm_shared_cli(args: &[String]) -> ExitCode {
             std::thread::sleep(hold);
             supervisor.stop();
             println!("virtiofsd stopped; sockets removed");
+
+    if read_only {
+        let report = probe_vm_disk(spec);
+        let ready = matches!(report.state, VmDiskState::Ready);
+        match action.as_str() {
+            "plan" => {
+                print_rendered(&render_vm_disk_plan(spec, &report));
+            "status" => {
+                print_rendered(&render_vm_disk_status(&report));
+                if ready {
+            _ => {
+                // inspect: status plus the inspection detail
+                // behind the verdict.
+                if let Some(got) = &report.inspection {
+                    println!("path: {}", got.path.display());
+                        "format: {}{}",
+                        got.format.label(),
+                        if got.format_verified {
+                            " (verified by header)"
+                        } else {
+                            " (by extension only)"
+                    println!("size on disk: {} bytes", got.size_on_disk_bytes);
+                    if let Some(h) = &got.qcow2 {
+                        println!("qcow2 version: {}", h.version);
+                            "virtual size: {} GiB",
+                            h.virtual_size_bytes / (1024 * 1024 * 1024)
+                        println!("internal snapshots: {}", h.internal_snapshots);
+                        if let Some(backing) = &h.backing_file {
+                            println!("backing file: {backing}");
+                    for w in &got.warnings {
+        let image_registry_file = image_registry.expect("required above");
+        let (mut images, skipped, existed) =
+            match load_image_registry_file(std::path::Path::new(image_registry_file)) {
+                Ok(v) => v,
+                    eprintln!("cannot read registry {image_registry_file}: {e}");
+        if !existed {
+            eprintln!("cannot read registry {image_registry_file}: does not exist");
+        if skipped > 0 {
+            println!("warning: {skipped} registry line(s) skipped as invalid");
+        // Exact-path resolution first: an unregistered disk
+        // (or unknown snapshot name) is refused with the
+        // core remedy before qemu-img is even probed.
+        let image = match resolve_registered_image(&images, spec) {
+            Ok(image) => image.clone(),
+        let snapshot = match action.as_str() {
+            "snapshot-revert" | "snapshot-delete" => {
+                match resolve_registered_snapshot(&images, &image.id, operand.unwrap_or_default()) {
+                    Ok(snapshot) => Some(snapshot.clone()),
+            _ => None,
+        let tools = probe_tools(&roots.path_dirs);
+        let Some(qemu_img) = tools.qemu_img.path.as_ref() else {
+            eprintln!("{}", tools.qemu_img.describe());
+        let qemu_img = qemu_img.to_string_lossy().into_owned();
+        // Registry write-back action, applied only after
+        // exit 0, exactly as the raw image CLI does.
+        enum WriteBack {
+            None,
+            AddSnapshot(Snapshot),
+            RemoveSnapshot(String),
+        let mut write_back = WriteBack::None;
+        let plan: Result<ImagePlan, Vec<String>> = match action.as_str() {
+            "snapshot-create" => {
+                let snap_name = operand.unwrap_or_default();
+                let snap = Snapshot {
+                    id: format!("qemu-{}-{snap_name}", image.id),
+                    image_id: image.id.clone(),
+                    name: snap_name.to_string(),
+                    parent: None,
+                    kind: SnapshotKind::Internal,
+                    overlay_path: None,
+                    created_unix: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0),
+                    description: "created via crabby-compat vm disk snapshot-create".into(),
+                let plan = plan_snapshot_create(&image, &snap, VmState::Stopped, &qemu_img);
+                if plan.is_ok() {
+                    write_back = WriteBack::AddSnapshot(snap);
+                plan
+            "snapshot-revert" => plan_snapshot_revert(
+                &images,
+                &snapshot.expect("resolved above").id,
+                VmState::Stopped,
+                &qemu_img,
+            ),
+            "snapshot-delete" => {
+                let snapshot_id = snapshot.expect("resolved above").id;
+                let plan = plan_snapshot_delete(&images, &snapshot_id, VmState::Stopped, &qemu_img);
+                    write_back = WriteBack::RemoveSnapshot(snapshot_id);
+            "clone" => plan_clone_image(
+                &image,
+                &PathBuf::from(operand.unwrap_or_default()),
+            "resize" => plan_resize_image(
+                resize_gib.expect("validated above"),
+            _ => return usage(),
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(errors) => {
+                for e in &errors {
+        for step in &plan.steps {
+            println!("step: {step}");
+        for w in &plan.warnings {
+            println!("warning: {w}");
+        let mode = if execute {
+            ExecMode::Execute
+        } else {
+            ExecMode::DryRun
+        match execute_image_plan(&plan, mode) {
+            Ok(outcome) => {
+                print_outcome(&outcome);
+                let code = outcome_exit_code(&outcome);
+                if execute && code == ExitCode::SUCCESS {
+                    let changed = match write_back {
+                        WriteBack::None => false,
+                        WriteBack::AddSnapshot(snap) => match images.add_snapshot(snap) {
+                            Ok(()) => true,
+                            Err(e) => {
+                                eprintln!(
+                                    "warning: snapshot created but registry not updated: {e}"
+                                );
+                                false
+                        },
+                        WriteBack::RemoveSnapshot(id) => match images.remove_snapshot(&id) {
+                            Ok(_) => true,
+                                    "warning: snapshot deleted but registry not updated: {e}"
+                    };
+                    if changed {
+                        match save_image_registry_file(
+                            std::path::Path::new(image_registry_file),
+                            &images,
+                        ) {
+                            Ok(()) => println!("registry updated: {image_registry_file}"),
+                            Err(e) => eprintln!("warning: cannot write registry: {e}"),
+                } else if !execute {
+                    println!("dry run: nothing executed (pass --execute to run qemu-img)");
+                code
+                eprintln!("{e}");
 }
 
 fn vm_registry_cli(args: &[String]) -> ExitCode {
@@ -4187,6 +4418,7 @@ fn main() -> ExitCode {
         Some("vm") if args.get(1).map(String::as_str) == Some("vfio") => {
             vm_vfio_cli(&args, &roots.path_dirs)
         Some("vm") if args.get(1).map(String::as_str) == Some("shared") => vm_shared_cli(&args),
+        Some("vm") if args.get(1).map(String::as_str) == Some("disk") => vm_disk_cli(&args, &roots),
         Some("vm-plan") => {
             let Some((
                 guest,
