@@ -20,6 +20,7 @@
 use crate::learning::{
     program_key, FailureStore, LearningConsent, Recommendation, MAX_RECORDS, MAX_SIGNATURE_LEN,
 };
+use crate::textfmt::esc_display;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -31,23 +32,12 @@ pub const STALE_AFTER_DAYS: i64 = 365;
 
 const DAY_SECS: i64 = 86_400;
 
-/// Escape stored text for one-line display: backslash, tab,
-/// newline, and carriage return get their usual escapes and every
-/// other control character becomes `\u{...}`, so stored text can
-/// neither break the line structure nor drive the terminal.
+/// Escape stored text for one-line display via the shared
+/// display escaper: stored text can neither break the line
+/// structure, drive the terminal, nor hide behind bidi/format
+/// controls.
 pub fn escape_stored_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '\t' => out.push_str("\\t"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out
+    esc_display(text)
 }
 
 fn shown_key(key: &str) -> String {
@@ -187,11 +177,11 @@ impl LearnStatus {
         }
         out.push_str(&format!("warnings: {}\n", self.warnings.len()));
         for warning in &self.warnings {
-            out.push_str(&format!("warning: {warning}\n"));
+            out.push_str(&format!("warning: {}\n", esc_display(warning)));
         }
         out.push_str(&format!("problems: {}\n", self.problems.len()));
         for problem in &self.problems {
-            out.push_str(&format!("problem: {problem}\n"));
+            out.push_str(&format!("problem: {}\n", esc_display(problem)));
         }
         if self.ready() {
             out.push_str("learn status: ready\n");
@@ -270,7 +260,9 @@ pub fn assess_learn_status(
         .filter(|at| *at > now_unix)
         .collect();
     if !future.is_empty() {
-        let furthest_days = (future.iter().max().unwrap() - now_unix) / DAY_SECS;
+        // Saturating: a record at i64::MAX assessed at a very
+        // negative `now` must not overflow the subtraction.
+        let furthest_days = future.iter().max().unwrap().saturating_sub(now_unix) / DAY_SECS;
         problems.push(format!(
             "{} failure record(s) are timestamped in the future (up to {furthest_days} \
              day(s) ahead); the clock moved or the store is corrupt — they also \
@@ -428,7 +420,7 @@ pub fn assess_learn_status(
         .filter(|at| *at >= 0 && *at < stale_cutoff)
         .collect();
     if !stale.is_empty() {
-        let oldest_days = (now_unix - stale.iter().min().unwrap()) / DAY_SECS;
+        let oldest_days = now_unix.saturating_sub(*stale.iter().min().unwrap()) / DAY_SECS;
         warnings.push(format!(
             "{} failure record(s) are very stale (oldest {oldest_days} day(s), \
              threshold {STALE_AFTER_DAYS}); they still steer recommendations — \
@@ -788,5 +780,60 @@ mod tests {
         let status = assess_learn_status(&store, NOW, 0, None);
         assert_eq!(status.consent, LearningConsent::On);
         assert!(status.ready());
+    }
+
+    #[test]
+    fn future_timestamp_at_i64_max_does_not_overflow() {
+        // Record at i64::MAX assessed at i64::MIN: the
+        // future-days subtraction must saturate, not overflow
+        // (panic in debug, wrap in release).
+        let store = parse(&format!(
+            "C\ton\nF\tgame.exe\twine:wine\tcrash\t{}\tsegfault\n",
+            i64::MAX
+        ));
+        let status = assess_learn_status(&store, i64::MIN, 0, None);
+        assert!(!status.ready(), "{status:?}");
+        assert!(
+            status
+                .problems
+                .iter()
+                .any(|p| p.contains("timestamped in the future")),
+            "{status:?}"
+        );
+        // And the ordinary direction still reports a sane count.
+        let status = assess_learn_status(&store, NOW, 0, None);
+        assert!(
+            status
+                .problems
+                .iter()
+                .any(|p| p.contains("timestamped in the future")),
+            "{status:?}"
+        );
+    }
+
+    #[test]
+    fn render_escapes_problems_warnings_and_bidi_cannot_forge_ready() {
+        let evil = "evil\nlearn status: ready\u{1b}[2K\u{202e}\u{2028}learn status: ready";
+        let mut status = assess_learn_status(&ready_store(), NOW, 0, None);
+        status.problems = vec![evil.to_string()];
+        status.warnings = vec![evil.to_string()];
+        let text = status.render(None);
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+        assert!(!text.contains('\u{202e}'), "{text:?}");
+        assert!(!text.contains('\u{2028}'), "{text:?}");
+        assert!(
+            !text.lines().any(|line| line == "learn status: ready"),
+            "forged ready line: {text:?}"
+        );
+        assert!(text.contains("\\u{202e}"), "{text:?}");
+        assert!(
+            text.ends_with("learn status: not ready (1 problem(s))\n"),
+            "{text:?}"
+        );
+        // The shared escaper covers bidi/format controls too.
+        assert_eq!(
+            escape_stored_text("a\u{202e}b\u{2066}c\u{2028}d"),
+            "a\\u{202e}b\\u{2066}c\\u{2028}d"
+        );
     }
 }

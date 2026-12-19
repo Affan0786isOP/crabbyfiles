@@ -48,6 +48,29 @@ Guards the counts that silently stale between releases:
   README/CONTRIBUTING license + copyright claims, and
   SECURITY.md keeps its private reporting route, scope, and
   no-telemetry claim.
+- Exactly one screenshot-count claim per secondary site
+  (README organized line, ARCHITECTURE bold claim, checklist
+  snapshot, draft re-measure): a union-merge stacked pair
+  fails even when one of the pair matches disk. Duplicate
+  adjacent long lines in those docs (the same merge artifact
+  class) and a second current claim stacked into the gallery
+  header paragraph fail too.
+- ARCHITECTURE action counts in every form ("(N actions",
+  "Registry N actions", typed actions), standalone-app count
+  (apps/*/app.toml minus the core Files app), and direct /
+  external dependency counts derived from the workspace
+  manifests and Cargo.lock.
+- README Settings page counts vs settings_core.rs, core-app
+  count vs apps/*/app.toml, every crate count (total vs
+  workspace framing), and exact (never floor "N+") screenshot
+  claims.
+- Download/verify presence: README Download, USER_GUIDE
+  Install, and draft Downloads each name SHA256SUMS.txt, a
+  verify command, the unsigned warning, and the three
+  platform zip assets; PACKAGING carries the SHA256SUMS
+  verify instruction and the suite group breakdown matching
+  suite-apps.tsv; USER_GUIDE/PACKAGING version claims match
+  the crate version with the unsigned warning present.
 
 Read-only. Exit 1 with one line per drift.
 """
@@ -101,7 +124,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 def catalog_size(root):
     bus = read_text_bounded((root / "crates/crabby-agent/tests/bus.rs"))
     m = re.search(r"assert_eq!\(reg\.descriptors\(\)\.len\(\), (\d+)\)", bus)
-    return int(m.group(1)) if m else None
+    return _num(m.group(1)) if m else None
 
 
 def suite_rows(root):
@@ -147,7 +170,7 @@ def gallery_index_problems(root, gallery):
     toc = {}
     for name, n in re.findall(
             r"^- \[([^\]]+)\]\(#[^)]+\) — (\d+) shots\.", gallery, re.M):
-        toc[name] = int(n)
+        toc[name] = _num(n)
     for name in sorted(set(toc) | set(per_dir)):
         if toc.get(name) != per_dir.get(name):
             problems.append(
@@ -167,7 +190,7 @@ def check(root):
         problems.append("catalog size assert not found in bus.rs")
     else:
         readme = read_text_bounded((root / "README.md"))
-        claims = [int(n) for n in re.findall(r"\*\*(\d+) typed actions\*\*", readme)]
+        claims = [_num(n) for n in re.findall(r"\*\*(\d+) typed actions\*\*", readme)]
         if not claims:
             problems.append("README makes no typed-actions claim")
         for n in claims:
@@ -175,17 +198,16 @@ def check(root):
                 problems.append(f"README claims {n} typed actions, source catalog is {size}")
     readme = read_text_bounded((root / "README.md"))
     shots = screenshot_count(root)
-    claims = [int(n) for n in re.findall(r"(\d+) screenshots organized", readme)]
-    if not claims:
-        problems.append("README makes no exact screenshot-count claim")
-    for n in claims:
-        if n != shots:
-            problems.append(f"README claims {n} screenshots, disk has {shots}")
+    claims = [_num(n) for n in re.findall(
+        r"([0-9,]+) screenshots organized", readme)]
+    problems.extend(_exactly_one(
+        "README screenshots-organized", claims, shots, "screenshots"))
     gallery = read_text_bounded((root / "screenshots/README.md"))
     problems.extend(gallery_header_problems(gallery, shots))
+    problems.extend(gallery_first_paragraph_problems(gallery, shots))
     problems.extend(gallery_index_problems(root, gallery))
     crates = crate_count(root)
-    claims = [int(n) for n in re.findall(r"\*\*(\d+) crates\*\*", readme)]
+    claims = [_num(n) for n in re.findall(r"\*\*(\d+) crates\*\*", readme)]
     if not claims:
         problems.append("README makes no crate-count claim")
     for n in claims:
@@ -196,7 +218,7 @@ def check(root):
     m = re.search(r"suite-apps\.tsv`, (\d+) rows", draft)
     if not m:
         problems.append("draft notes make no suite-apps.tsv row claim")
-    elif int(m.group(1)) != rows:
+    elif _num(m.group(1)) != rows:
         problems.append(f"draft notes claim {m.group(1)} suite rows, tsv has {rows}")
     if "DRAFT release notes (not published)" not in draft:
         problems.append("draft notes lost their DRAFT/not-published label")
@@ -210,6 +232,10 @@ def check(root):
     problems.extend(github_template_problems(root))
     problems.extend(github_url_problems(root))
     problems.extend(license_security_problems(root))
+    problems.extend(duplicate_adjacent_problems(root))
+    problems.extend(architecture_claim_problems(root, size, crates))
+    problems.extend(readme_claim_problems(root, shots, crates))
+    problems.extend(download_problems(root))
     return problems
 
 
@@ -227,6 +253,471 @@ def gallery_header_problems(gallery, shots):
             for n in claims if n != shots]
 
 
+def _exactly_one(site, claims, actual, unit):
+    """One current claim per site: zero is a missing pin, two
+    or more is the union-merge stacked-pair artifact and
+    fails even when one claim matches the source."""
+    problems = []
+    if not claims:
+        problems.append(f"{site} makes no {unit} count claim")
+    elif len(claims) > 1:
+        problems.append(
+            f"{site} makes {len(claims)} {unit} count claims "
+            f"{claims}, expected exactly one")
+    for n in claims:
+        if actual is not None and n != actual:
+            problems.append(
+                f"{site} claims {n} {unit}, source is {actual}")
+    return problems
+
+
+def gallery_first_paragraph_problems(gallery, shots):
+    """The gallery header paragraph carries one current
+    "**N screenshots" claim. Stacked recounts appended by
+    union merges present stale totals as current; a later
+    claim in the same paragraph is allowed only when marked
+    historical/Previously immediately before it. Reported as
+    one problem naming the stacked values, not one per
+    historical recount in the paragraph."""
+    for para in gallery.split("\n\n"):
+        claims = list(re.finditer(r"\*\*([0-9,]+) screenshots", para))
+        if not claims:
+            continue
+        stacked = []
+        for m in claims[1:]:
+            prefix = para[max(0, m.start() - 60):m.start()].lower()
+            if "historical" not in prefix and "previously" not in prefix:
+                stacked.append(_num(m.group(1)))
+        if stacked:
+            shown = ", ".join(str(n) for n in stacked[:5])
+            return [
+                f"gallery header paragraph stacks {len(stacked)} "
+                f"further screenshot claims ({shown}"
+                f"{', ...' if len(stacked) > 5 else ''}) after the "
+                f"current {_num(claims[0].group(1))} (disk {shots}); "
+                "mark historical recounts Previously/historical "
+                "or move them out of the header paragraph"]
+        return []
+    return []
+
+
+_DUP_DOCS = (
+    "README.md",
+    "docs/ARCHITECTURE.md",
+    "docs/RELEASE_CHECKLIST.md",
+    "docs/releases/v0.2.0-draft-notes.md",
+)
+
+
+def _duplicate_adjacent(text, label):
+    problems = []
+    lines = text.splitlines()
+    for i, (a, b) in enumerate(zip(lines, lines[1:]), 1):
+        stripped = a.strip()
+        if (stripped and stripped == b.strip()
+                and len(stripped) > 25
+                and set(stripped) - set("-|:= ")):
+            problems.append(
+                f"{label}:{i}-{i + 1} duplicate adjacent line: "
+                f"{stripped[:80]}")
+    return problems
+
+
+def duplicate_adjacent_problems(root):
+    """Identical adjacent long lines are the union-merge
+    artifact that stacked the screenshot claims; short or
+    separator lines (table rules, blanks) repeat legitimately
+    and are exempt."""
+    problems = []
+    for rel in _DUP_DOCS:
+        path = root / rel
+        if not path.exists():
+            problems.append(f"{rel} is missing")
+            continue
+        problems.extend(
+            _duplicate_adjacent(read_text_bounded(path), rel))
+    return problems
+
+
+def workspace_members(root):
+    text = read_text_bounded(root / "Cargo.toml")
+    m = re.search(r"^members = \[(.*?)^\]", text, re.M | re.S)
+    if not m:
+        return []
+    return re.findall(r'"([^"]+)"', m.group(1))
+
+
+def _manifest_external_deps(text):
+    """Direct non-path dependency names in [dependencies]
+    (including target-cfg dependency tables; dev/build tables
+    are not shipped direct deps)."""
+    names = set()
+    section = None
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        m = re.match(r"\[([^\]]+)\]", line)
+        if m:
+            section = m.group(1)
+            i += 1
+            continue
+        if section == "dependencies" or (
+                section is not None
+                and section.endswith(".dependencies")
+                and "dev-dependencies" not in section
+                and "build-dependencies" not in section):
+            m = re.match(r"([A-Za-z0-9_-]+)\s*=\s*(.*)", line)
+            if m:
+                chunk = m.group(2)
+                while chunk.count("{") > chunk.count("}") \
+                        and i + 1 < len(lines):
+                    i += 1
+                    chunk += lines[i]
+                if not re.search(r"\bpath\s*=", chunk):
+                    names.add(m.group(1))
+        i += 1
+    return names
+
+
+def dependency_counts(root):
+    """(direct, foundation_direct, external): direct external
+    crates named by workspace-member manifests (foundation's
+    crypto set plus crabby-security's argon2 today), and
+    external packages in Cargo.lock (entries with a registry
+    source; workspace packages have none)."""
+    direct = set()
+    for member in workspace_members(root):
+        manifest = root / member / "Cargo.toml"
+        if manifest.exists():
+            direct |= _manifest_external_deps(
+                read_text_bounded(manifest))
+    foundation = _manifest_external_deps(read_text_bounded(
+        root / "crates/foundation/Cargo.toml"))
+    lock = read_text_bounded(root / "Cargo.lock")
+    external = len(re.findall(
+        r'\[\[package\]\]\nname = "[^"]+"\nversion = "[^"]+"\n'
+        r'source = "', lock))
+    return len(direct), len(foundation), external
+
+
+def app_manifest_slugs(root):
+    slugs = []
+    for manifest in sorted((root / "apps").glob("*/app.toml")):
+        m = re.search(r'^slug = "([^"]+)"',
+                      read_text_bounded(manifest), re.M)
+        slugs.append(m.group(1) if m else manifest.parent.name)
+    return slugs
+
+
+def architecture_claim_problems(root, size, crates):
+    """ARCHITECTURE restates the catalog, standalone-app, and
+    dependency counts in prose forms the bold-claim pins do
+    not see ("(339 actions", "Registry 311 actions",
+    "17 standalone apps", "10 direct, 56 external"): every
+    such claim must equal source, derived not hardcoded."""
+    path = root / "docs/ARCHITECTURE.md"
+    if not path.exists():
+        return ["docs/ARCHITECTURE.md is missing"]
+    arch = read_text_bounded(path)
+    problems = []
+    if size is not None:
+        for label, pattern in (
+                ("parenthesised", r"\(([0-9,]+) actions\b"),
+                ("Registry", r"Registry ([0-9,]+) actions\b")):
+            for n in re.findall(pattern, arch):
+                if _num(n) != size:
+                    problems.append(
+                        f"ARCHITECTURE {label} claim {n} actions,"
+                        f" source catalog is {size}")
+    slugs = app_manifest_slugs(root)
+    # Standalone suite apps = app manifests minus the core
+    # Files app, which is the flagship, not a standalone
+    # suite download.
+    standalone = len(slugs) - (1 if "files" in slugs else 0)
+    claims = re.findall(r"([0-9,]+) standalone apps\b", arch)
+    if not claims:
+        problems.append(
+            "ARCHITECTURE makes no standalone-apps count claim")
+    for n in claims:
+        if _num(n) != standalone:
+            problems.append(
+                f"ARCHITECTURE claims {n} standalone apps, "
+                f"apps/*/app.toml minus core Files is {standalone}")
+    direct, foundation, external = dependency_counts(root)
+    direct_claims = 0
+    for m in re.finditer(r"([0-9,]+) direct\b", arch):
+        direct_claims += 1
+        # "N direct crates in foundation" / "N direct there"
+        # (foundation named just before) pins foundation's own
+        # set; every other direct claim is the workspace total
+        # (foundation + crabby-security's argon2).
+        in_foundation = re.match(
+            r"\s+(?:crates in\s+`?foundation`?|there\b)",
+            arch[m.end():m.end() + 40]) and \
+            "foundation" in arch[max(0, m.start() - 120):m.end() + 40]
+        expected = foundation if in_foundation else direct
+        scope = "foundation" if in_foundation else "workspace"
+        if _num(m.group(1)) != expected:
+            problems.append(
+                f"ARCHITECTURE claims {m.group(1)} direct "
+                f"({scope}), manifests have {expected}")
+    if not direct_claims:
+        problems.append(
+            "ARCHITECTURE makes no direct-dependency count claim")
+    external_claims = []
+    for pattern in (r"([0-9,]+)\s+external\b",
+                    r"transitive,\s*([0-9,]+) total\b",
+                    r"\(([0-9,]+) with transitive\)"):
+        external_claims += re.findall(pattern, arch)
+    if not external_claims:
+        problems.append(
+            "ARCHITECTURE makes no external-dependency count claim")
+    for n in external_claims:
+        if _num(n) != external:
+            problems.append(
+                f"ARCHITECTURE claims {n} external crates, "
+                f"Cargo.lock has {external} sourced packages")
+    members = len(workspace_members(root))
+    for n, workspace in re.findall(
+            r"([0-9,]+) (workspace )?crates\b", arch):
+        expected = members if workspace else crates
+        if _num(n) != expected:
+            problems.append(
+                f"ARCHITECTURE claims {n} "
+                f"{'workspace ' if workspace else ''}crates, "
+                f"source is {expected}")
+    return problems
+
+
+def settings_page_counts(root):
+    """(core, launch) from settings_core.rs: core is the
+    asserted CORE_PAGES length cross-checked against the
+    page entries in the array; launch is the catalog doc
+    comment's launch subset of that core set."""
+    text = read_text_bounded(
+        root / "crates/crabby-shell/src/settings_core.rs")
+    m = re.search(r"assert_eq!\(CORE_PAGES\.len\(\), (\d+)\)", text)
+    doc = re.search(r"The (\d+) core pages \((\d+) launch", text)
+    if not m or not doc or _num(doc.group(1)) != _num(m.group(1)):
+        return None
+    array = text.split("pub const CORE_PAGES", 1)[-1] \
+        .split("\n];", 1)[0]
+    entries = len(re.findall(
+        r"^\s+(?:page|sibling_page)\(", array, re.M))
+    if entries != _num(m.group(1)):
+        return None
+    return _num(m.group(1)), _num(doc.group(2))
+
+
+def readme_claim_problems(root, shots, crates):
+    """README prose counts beyond the bold pins: Settings
+    pages, core apps, every crate count (total vs workspace
+    framing), and screenshot claims, which must be exact --
+    a floor "1,900+ screenshots" hides drift by design."""
+    readme = read_text_bounded(root / "README.md")
+    problems = []
+    counts = settings_page_counts(root)
+    if counts is None:
+        problems.append(
+            "settings_core.rs core/launch page counts not derivable")
+    else:
+        core_pages, launch_pages = counts
+        core_claims = re.findall(r"([0-9,]+) core pages\b", readme)
+        core_claims += re.findall(
+            r"([0-9,]+)-page Settings core\b", readme)
+        if not core_claims:
+            problems.append(
+                "README makes no Settings core-pages claim")
+        for n in core_claims:
+            if _num(n) != core_pages:
+                problems.append(
+                    f"README claims {n} Settings core pages, "
+                    f"settings_core.rs has {core_pages}")
+        launch_claims = re.findall(
+            r"([0-9,]+)(?:-page Settings(?! core\b)"
+            r"| launch(?:-page| pages)\b"
+            r"| pages in launch scope\b)",
+            readme)
+        if not launch_claims:
+            problems.append(
+                "README makes no Settings launch-pages claim")
+        for n in launch_claims:
+            if _num(n) != launch_pages:
+                problems.append(
+                    f"README claims {n} Settings launch pages, "
+                    f"settings_core.rs has {launch_pages}")
+    apps = len(app_manifest_slugs(root))
+    claims = re.findall(r"([0-9,]+) core(?: suite)? apps\b", readme)
+    if not claims:
+        problems.append("README makes no core-apps count claim")
+    for n in claims:
+        if _num(n) != apps:
+            problems.append(
+                f"README claims {n} core apps, "
+                f"apps/*/app.toml has {apps}")
+    members = len(workspace_members(root))
+    workspace_framing = False
+    for n, workspace in re.findall(
+            r"([0-9,]+) (workspace )?crates\b", readme):
+        if workspace:
+            workspace_framing = True
+        expected = members if workspace else crates
+        if _num(n) != expected:
+            problems.append(
+                f"README claims {n} "
+                f"{'workspace ' if workspace else ''}crates, "
+                f"source is {expected}")
+    if not workspace_framing:
+        problems.append(
+            f"README lost the {members} workspace crates framing")
+    for n, plus, organized in re.findall(
+            r"([0-9,]+)(\+)? screenshots( organized)?\b", readme):
+        if plus:
+            problems.append(
+                f"README floor claim {n}+ screenshots, "
+                f"exact count is {shots}")
+        elif not organized and _num(n) != shots:
+            problems.append(
+                f"README claims {n} screenshots, disk has {shots}")
+    return problems
+
+
+def _section(text, heading):
+    m = re.search(rf"^(#{{1,3}}) {heading}\b.*$", text, re.M)
+    if not m:
+        return None
+    rest = text[m.start():]
+    nxt = re.search(
+        rf"\n#{{1,{len(m.group(1))}}} ", rest[len(m.group(0)):])
+    if nxt:
+        return rest[:len(m.group(0)) + nxt.start()]
+    return rest
+
+
+_ASSETS = (
+    ("windows-x64", r"crabbyfiles(?:-([0-9.]+))?-windows-x64\.zip"),
+    ("linux-x86_64", r"crabbyfiles(?:-([0-9.]+))?-linux-x86_64\.zip"),
+    ("macos-arm64", r"crabbyfiles(?:-([0-9.]+))?-macos-arm64\.zip"),
+)
+_VERIFY_RE = re.compile(r"sha256sum|Get-FileHash|shasum")
+_UNSIGNED_RE = re.compile(r"unsigned|not signed|no signed", re.I)
+
+
+def _download_section_problems(label, section, version):
+    if section is None:
+        return [f"{label} section is missing"]
+    problems = []
+    if "SHA256SUMS.txt" not in section:
+        problems.append(f"{label} does not name SHA256SUMS.txt")
+    if not _VERIFY_RE.search(section):
+        problems.append(
+            f"{label} gives no checksum verify command "
+            "(sha256sum/Get-FileHash/shasum)")
+    if not _UNSIGNED_RE.search(section):
+        problems.append(f"{label} has no unsigned warning")
+    for asset, pattern in _ASSETS:
+        versions = re.findall(pattern, section)
+        if not versions:
+            problems.append(
+                f"{label} does not name the {asset} zip asset")
+        for found in versions:
+            if found and version and found != version:
+                problems.append(
+                    f"{label} {asset} asset version {found}, "
+                    f"crates/app is {version}")
+    return problems
+
+
+def suite_group_counts(root):
+    counts = {}
+    lines = read_text_bounded(
+        root / "packaging/suite-apps.tsv").splitlines()
+    for line in lines:
+        if not line or line.startswith("#"):
+            continue
+        fields = line.split("\t")
+        if fields[0] == "id":
+            continue
+        counts[fields[3]] = counts.get(fields[3], 0) + 1
+    return counts
+
+
+def download_problems(root):
+    """A downloader must be able to verify what they got from
+    each download surface, and PACKAGING must restate the
+    suite breakdown and current version truthfully."""
+    problems = []
+    version = app_version(root)
+    readme = read_text_bounded(root / "README.md")
+    problems.extend(_download_section_problems(
+        "README Download", _section(readme, "Download"), version))
+    guide_path = root / "docs/USER_GUIDE.md"
+    if not guide_path.exists():
+        problems.append("docs/USER_GUIDE.md is missing")
+    else:
+        guide = read_text_bounded(guide_path)
+        problems.extend(_download_section_problems(
+            "USER_GUIDE Install", _section(guide, "Install"),
+            version))
+        claims = re.findall(
+            r"pre-release ([0-9]+\.[0-9]+\.[0-9]+)", guide)
+        if not claims:
+            problems.append(
+                "USER_GUIDE makes no pre-release version claim")
+        for found in claims:
+            if version and found != version:
+                problems.append(
+                    f"USER_GUIDE pre-release {found}, "
+                    f"crates/app is {version}")
+        if not _UNSIGNED_RE.search(guide):
+            problems.append("USER_GUIDE has no unsigned warning")
+    draft = read_text_bounded(
+        root / "docs/releases/v0.2.0-draft-notes.md")
+    problems.extend(_download_section_problems(
+        "draft notes Downloads", _section(draft, "Downloads"),
+        version))
+    packaging_path = root / "docs/PACKAGING.md"
+    if not packaging_path.exists():
+        problems.append("docs/PACKAGING.md is missing")
+        return problems
+    packaging = read_text_bounded(packaging_path)
+    if "SHA256SUMS.txt" not in packaging \
+            or not _VERIFY_RE.search(packaging):
+        problems.append(
+            "PACKAGING gives no SHA256SUMS.txt verify instruction "
+            "(sha256sum/Get-FileHash/shasum)")
+    groups = suite_group_counts(root)
+    for label, pattern, group in (
+            ("everyday apps", r"([0-9,]+) everyday apps\b", "apps"),
+            ("system tools", r"([0-9,]+) system tools\b", "tools"),
+            ("shell layer", r"([0-9,]+)(?:-row)? shell\b", "shell")):
+        claims = re.findall(pattern, packaging)
+        if not claims:
+            problems.append(
+                f"PACKAGING makes no suite {label} count claim")
+        for n in claims:
+            if _num(n) != groups.get(group):
+                problems.append(
+                    f"PACKAGING claims {n} suite {label}, "
+                    f"suite-apps.tsv {group} group has "
+                    f"{groups.get(group)}")
+    # Bare semvers in PACKAGING are current-version claims
+    # (draft/pkgver/tag); historical releases are v-prefixed.
+    claims = re.findall(
+        r"(?<![\w.])([0-9]+\.[0-9]+\.[0-9]+)", packaging)
+    if not claims:
+        problems.append("PACKAGING makes no version claim")
+    for found in claims:
+        if version and found != version:
+            problems.append(
+                f"PACKAGING version claim {found}, "
+                f"crates/app is {version}")
+    if not _UNSIGNED_RE.search(packaging):
+        problems.append("PACKAGING has no unsigned warning")
+    return problems
+
+
 def secondary_count_problems(root, size, shots, crates, rows):
     """ARCHITECTURE current-status and draft-notes re-measure
     counts restate the README pins; unpinned, a catalog/gallery
@@ -239,7 +730,6 @@ def secondary_count_problems(root, size, shots, crates, rows):
         arch = read_text_bounded(arch_path)
         for label, pattern, actual in (
             ("crate", r"\*\*([0-9,]+) crates\*\*", crates),
-            ("screenshot", r"\*\*([0-9,]+) screenshots\*\*", shots),
             ("catalog", r"\*\*([0-9,]+) typed actions\*\*", size),
         ):
             claims = re.findall(pattern, arch)
@@ -251,23 +741,36 @@ def secondary_count_problems(root, size, shots, crates, rows):
                     problems.append(
                         f"ARCHITECTURE claims {n} {label},"
                         f" source is {actual}")
+        # The bold screenshot claim is a single current-status
+        # site: a stacked pair (union merge) fails even if one
+        # of the pair matches disk.
+        problems.extend(_exactly_one(
+            "ARCHITECTURE bold screenshot",
+            [_num(n) for n in re.findall(
+                r"\*\*([0-9,]+) screenshots\*\*", arch)],
+            shots, "screenshots"))
     draft_path = root / "docs/releases/v0.2.0-draft-notes.md"
     if draft_path.exists():
         draft = read_text_bounded(draft_path)
+        problems.extend(_exactly_one(
+            "draft notes re-measure screenshot",
+            [_num(n) for n in re.findall(
+                r"\(([0-9,]+) PNGs on `main`", draft)],
+            shots, "screenshots"))
         for label, pattern, actual in (
-            ("screenshot", r"\(([0-9,]+) PNGs on `main`", shots),
             ("catalog", r"catalog ([0-9,]+) typed actions", size),
             ("suite-row", r"suite ([0-9,]+) rows", rows),
             ("crate", r"suite [0-9,]+ rows, ([0-9,]+) crates", crates),
         ):
-            m = re.search(pattern, draft)
-            if not m:
+            claims = re.findall(pattern, draft)
+            if not claims:
                 problems.append(
                     f"draft notes re-measure makes no {label} claim")
-            elif actual is not None and _num(m.group(1)) != actual:
-                problems.append(
-                    f"draft notes re-measure claims {m.group(1)}"
-                    f" {label}, source is {actual}")
+            for n in claims:
+                if actual is not None and _num(n) != actual:
+                    problems.append(
+                        f"draft notes re-measure claims {n}"
+                        f" {label}, source is {actual}")
     return problems
 
 
@@ -278,7 +781,11 @@ def app_version(root):
 
 
 def _num(text):
-    return int(text.replace(",", ""))
+    # A several-thousand-digit claim must be a listed drift
+    # (never equal to a real count), not a ValueError from
+    # int()'s digit-conversion limit crashing the checker.
+    digits = text.replace(",", "")
+    return int(digits) if len(digits) <= 12 else -1
 
 
 def version_problems(root, size, shots, crates, rows):
@@ -307,20 +814,25 @@ def version_problems(root, size, shots, crates, rows):
             f"RELEASE_CHECKLIST snapshot is v{m.group(1)}, crates/app is {version}"
         )
     snap = checklist.split("status snapshot", 1)[-1].split("\n## ", 1)[0]
+    problems.extend(_exactly_one(
+        "RELEASE_CHECKLIST snapshot screenshot",
+        [_num(n) for n in re.findall(
+            r"\(([0-9,]+) PNGs on `main`", snap)],
+        shots, "screenshots"))
     for label, pattern, actual in (
-        ("screenshot", r"\(([0-9,]+) PNGs on `main`", shots),
         ("catalog", r"\(([0-9,]+) typed actions\)", size),
         ("crate-manifest", r"all ([0-9,]+) crate manifests", crates),
         ("suite-row", r"suite catalog ([0-9,]+) rows", rows),
     ):
-        m = re.search(pattern, snap)
-        if not m:
+        claims = re.findall(pattern, snap)
+        if not claims:
             problems.append(f"RELEASE_CHECKLIST snapshot makes no {label} count claim")
-        elif actual is not None and _num(m.group(1)) != actual:
-            problems.append(
-                f"RELEASE_CHECKLIST snapshot claims {m.group(1)} {label},"
-                f" source is {actual}"
-            )
+        for n in claims:
+            if actual is not None and _num(n) != actual:
+                problems.append(
+                    f"RELEASE_CHECKLIST snapshot claims {n} {label},"
+                    f" source is {actual}"
+                )
     return problems
 
 
@@ -353,7 +865,7 @@ def changelog_problems(root):
     for label, suffix in headings:
         if not re.fullmatch(r"\d+\.\d+\.\d+", label):
             continue
-        semver = tuple(int(p) for p in label.split("."))
+        semver = tuple(_num(p) for p in label.split("."))
         if suffix == "unreleased":
             unreleased_versions.append((semver, label))
             continue
@@ -905,6 +1417,148 @@ def self_test():
             " suite 39 rows, 50 crates)\n")
         problems = secondary_count_problems(root, 691, 2127, 51, 40)
         assert len(problems) == 7, problems
+        # Exactly-one screenshot sites: a stacked pair fails
+        # even when one claim matches disk.
+        assert _exactly_one("site", [2127], 2127, "screenshots") == []
+        problems = _exactly_one(
+            "site", [2127, 2100], 2127, "screenshots")
+        assert len(problems) == 2, problems
+        assert len(_exactly_one("site", [], 2127, "screenshots")) == 1
+        (root / "docs/ARCHITECTURE.md").write_text(
+            "**51 crates**, **2,127 screenshots**,"
+            " **2,100 screenshots**, **691 typed actions**\n")
+        (root / "docs/releases/v0.2.0-draft-notes.md").write_text(
+            "(2,127 PNGs on `main`; (2,100 PNGs on `main`;"
+            " catalog 691 typed actions, suite 40 rows,"
+            " 51 crates)\n")
+        problems = secondary_count_problems(root, 691, 2127, 51, 40)
+        assert len(problems) == 4, problems
+        assert sum("exactly one" in p for p in problems) == 2
+        (root / "README.md").write_text("Pre-release **0.2.0**\n")
+        (root / "CHANGELOG.md").write_text("(currently 0.2.0, x)\n")
+        (root / "docs/RELEASE_CHECKLIST.md").write_text(
+            "## v0.2.0 status snapshot\n"
+            "- all 51 crate manifests\n"
+            "- gallery (1,979 PNGs on `main`; (1,970 PNGs on `main`)\n"
+            "- catalog (451 typed actions), suite catalog 40 rows\n")
+        problems = version_problems(root, 451, 1979, 51, 40)
+        assert len(problems) == 2, problems
+        # Duplicate adjacent long lines: union artifact fails,
+        # short/separator repeats pass.
+        assert _duplicate_adjacent(
+            "short\nshort\n|---|---|\n|---|---|\n", "x") == []
+        problems = _duplicate_adjacent(
+            "- a long duplicated claim line here\n"
+            "- a long duplicated claim line here\n", "x")
+        assert len(problems) == 1, problems
+        # Gallery header paragraph: stacked current claims
+        # fail; Previously/historical-marked recounts pass.
+        assert gallery_first_paragraph_problems(
+            "**100 screenshots.** current. Previously"
+            " **90 screenshots.** old.\n", 100) == []
+        assert gallery_first_paragraph_problems(
+            "**100 screenshots.** current (historical"
+            " **90 screenshots.**).\n", 100) == []
+        problems = gallery_first_paragraph_problems(
+            "**100 screenshots.** current. **90 screenshots.**"
+            " stacked.\n", 100)
+        assert len(problems) == 1, problems
+        # Architecture/README/download pins on a synthetic
+        # source tree: derived counts pass, drifted fail.
+        (root / "Cargo.toml").write_text(
+            '[workspace]\nmembers = [\n    "crates/foundation",\n'
+            '    "crates/crabby-security",\n]\n')
+        (root / "crates/foundation").mkdir(exist_ok=True)
+        (root / "crates/foundation/Cargo.toml").write_text(
+            '[package]\nname = "foundation"\n[dependencies]\n'
+            'sha2 = { version = "=1" }\naes = { version = "=1" }\n')
+        (root / "crates/crabby-security").mkdir(exist_ok=True)
+        (root / "crates/crabby-security/Cargo.toml").write_text(
+            '[package]\nname = "crabby-security"\n[dependencies]\n'
+            'foundation = { path = "../foundation" }\n'
+            'argon2 = { version = "=1" }\n')
+        (root / "Cargo.lock").write_text("".join(
+            f'[[package]]\nname = "ext{i}"\nversion = "1"\n'
+            'source = "registry+x"\n' for i in range(4))
+            + '[[package]]\nname = "foundation"\nversion = "1"\n')
+        for slug in ("files", "paint", "notes"):
+            app = root / "apps" / slug
+            app.mkdir(parents=True, exist_ok=True)
+            (app / "app.toml").write_text(f'slug = "{slug}"\n')
+        shell_src = root / "crates/crabby-shell/src"
+        shell_src.mkdir(parents=True, exist_ok=True)
+        (shell_src / "settings_core.rs").write_text(
+            "/// The 3 core pages (2 launch + 1 later pages).\n"
+            "pub const CORE_PAGES: &[CorePage] = &[\n"
+            '    page("a"),\n    page("b"),\n'
+            '    sibling_page("c"),\n];\n'
+            "assert_eq!(CORE_PAGES.len(), 3);\n")
+        (root / "packaging/suite-apps.tsv").write_text(
+            "id\tbinary\tdisplay\tgroup\n"
+            "files\tf\tFiles\tcore\npaint\tp\tPaint\tapps\n"
+            "notes\tn\tNotes\tapps\nstore\ts\tStore\ttools\n"
+            "shell\tsh\tShell\tshell\n")
+        (root / "docs/ARCHITECTURE.md").write_text(
+            "registry (3 actions), Registry 3 actions,"
+            " 2 standalone apps, **3 crates**"
+            " (2 workspace crates); foundation (2 direct there,"
+            " plus argon2 — 3 direct, 4 external crates);"
+            " 2 direct crates in `foundation`;"
+            " (direct + transitive, 4 total);"
+            " 3 direct (4 with transitive)\n")
+        assert architecture_claim_problems(root, 3, 3) == []
+        (root / "docs/ARCHITECTURE.md").write_text(
+            "registry (2 actions), Registry 2 actions,"
+            " 3 standalone apps, 9 crates (9 workspace crates);"
+            " foundation (9 direct there — 9 direct,"
+            " 9 external crates)\n")
+        problems = architecture_claim_problems(root, 3, 3)
+        # 2 action forms, standalone, total+workspace crates,
+        # foundation+workspace direct, external
+        assert len(problems) == 8, problems
+        download = (
+            "\n## Download\n\n`crabbyfiles-0.2.0-windows-x64.zip`"
+            " `crabbyfiles-linux-x86_64.zip`"
+            " `crabbyfiles-macos-arm64.zip` `SHA256SUMS.txt`;"
+            " verify with `sha256sum <asset>`; builds are"
+            " unsigned.\n")
+        (root / "README.md").write_text(
+            "Settings (3 core pages), the 3-page Settings core"
+            " (2 pages in launch scope), 3 core apps,"
+            " **3 crates** (2 workspace crates),"
+            " **100 screenshots**\n" + download)
+        assert readme_claim_problems(root, 100, 3) == []
+        (root / "README.md").write_text(
+            "Settings (9 core pages), 9 launch pages,"
+            " 9 core apps, 9 crates, **90+ screenshots**\n")
+        problems = readme_claim_problems(root, 100, 3)
+        # core+launch pages, core apps, crates, missing
+        # workspace framing, floor screenshots
+        assert len(problems) == 6, problems
+        (root / "README.md").write_text("intro\n" + download)
+        (root / "docs/USER_GUIDE.md").write_text(
+            "pre-release 0.2.0; builds are unsigned.\n"
+            + download.replace("## Download", "## Install"))
+        (root / "docs/releases/v0.2.0-draft-notes.md").write_text(
+            "draft\n" + download.replace(
+                "## Download", "## Downloads"))
+        (root / "docs/PACKAGING.md").write_text(
+            "Verify against `SHA256SUMS.txt` with"
+            " `sha256sum <asset>`; unsigned. Suite: 2 everyday"
+            " apps, 1 system tools, and the 1-row shell layer."
+            " Draft for 0.2.0.\n")
+        assert download_problems(root) == []
+        (root / "docs/PACKAGING.md").write_text(
+            "Suite: 9 everyday apps, 9 system tools, and the"
+            " 9-row shell layer. Draft for 9.9.9.\n")
+        problems = download_problems(root)
+        # SHA256SUMS verify, 3 group counts, version, unsigned
+        assert len(problems) == 6, problems
+        problems = _download_section_problems(
+            "README Download", "## Download\n\nnothing here\n",
+            "0.2.0")
+        # SHA256SUMS, verify command, unsigned, 3 assets
+        assert len(problems) == 6, problems
     return True
 
 

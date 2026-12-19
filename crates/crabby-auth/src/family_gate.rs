@@ -5,13 +5,14 @@
 //! Format (fixed key order, tab-separated, trailing newline):
 //!
 //! ```text
-//! crabby-family-gate 2
+//! crabby-family-gate 3
 //! child\t<name>
 //! date\tYYYY-MM-DD
 //! hour\t<0-23>
-//! decision\tallowed|bedtime|screen-time-exhausted|category-blocked|no-profile
+//! decision\tallowed|bedtime|screen-time-exhausted|category-blocked|app-not-allowed|corrupt-state|no-profile
 //! remaining-mins\t<N|none>
 //! category\t<name|none>
+//! app\t<name|none>
 //! writer-pid\t<N>
 //! updated-epoch-secs\t<N>
 //! ```
@@ -21,6 +22,17 @@
 //! left by a dead session (see [`FamilyGate::freshness_at`]).
 //! Version 1 files (no stamp lines) still parse as legacy;
 //! their freshness is unknowable and judged by date/hour only.
+//! Version 3 adds the `app` line: the exact app identity the
+//! writer checked against the child's allowed-apps list, or
+//! `none` when no app identity was supplied (a session-level
+//! verdict only). `app-not-allowed` requires a named app;
+//! `corrupt-state` is the writer's fail-closed verdict for
+//! unreadable family state, distinct from bedtime. The seam
+//! is a per-app snapshot, not the allowlist itself (the list
+//! can be far larger than this file): a launch reader whose
+//! app differs from the checked `app` gets
+//! [`GateVerdict::UnknownApp`] and must refuse/warn rather
+//! than claim the allowlist was consulted for its app.
 //!
 //! The parser is strict on purpose: this file decides whether a
 //! child may sign in, so anything the writer did not exactly
@@ -44,9 +56,14 @@ use std::path::Path;
 pub const MAX_FAMILY_GATE_BYTES: usize = 4096;
 /// Child/category names are capped at 64 bytes, no control chars.
 pub const MAX_GATE_NAME_BYTES: usize = 64;
+/// App identities are capped at 96 bytes, matching the family
+/// model's allowed-apps entry cap, no control characters.
+/// The literal `none` is reserved for "no identity checked".
+pub const MAX_GATE_APP_BYTES: usize = 96;
 
 const HEADER_V1: &str = "crabby-family-gate 1";
 const HEADER_V2: &str = "crabby-family-gate 2";
+const HEADER_V3: &str = "crabby-family-gate 3";
 /// How far ahead of the reader clock a stamp may be before it
 /// is clock skew rather than a fresh verdict.
 pub const MAX_GATE_CLOCK_SKEW_SECS: u64 = 120;
@@ -65,6 +82,7 @@ const KEYS: [&str; 6] = [
     "category",
 ];
 const STAMP_KEYS: [&str; 2] = ["writer-pid", "updated-epoch-secs"];
+const APP_KEYS: [&str; 1] = ["app"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GateDecision {
@@ -72,6 +90,13 @@ pub enum GateDecision {
     Bedtime,
     ScreenTimeExhausted,
     CategoryBlocked,
+    /// The checked app is not on the child's non-empty
+    /// allowed-apps list. App-scoped: it refuses that launch,
+    /// not sign-in itself.
+    AppNotAllowed,
+    /// Family state exists but is corrupt/unreadable; the
+    /// writer failed closed. Blocks sign-in and launch.
+    CorruptState,
     NoProfile,
 }
 
@@ -83,6 +108,8 @@ impl GateDecision {
             GateDecision::Bedtime => "bedtime",
             GateDecision::ScreenTimeExhausted => "screen-time-exhausted",
             GateDecision::CategoryBlocked => "category-blocked",
+            GateDecision::AppNotAllowed => "app-not-allowed",
+            GateDecision::CorruptState => "corrupt-state",
             GateDecision::NoProfile => "no-profile",
         }
     }
@@ -93,20 +120,31 @@ impl GateDecision {
             "bedtime" => GateDecision::Bedtime,
             "screen-time-exhausted" => GateDecision::ScreenTimeExhausted,
             "category-blocked" => GateDecision::CategoryBlocked,
+            "app-not-allowed" => GateDecision::AppNotAllowed,
+            "corrupt-state" => GateDecision::CorruptState,
             "no-profile" => GateDecision::NoProfile,
             _ => return None,
         })
     }
 
-    /// True for decisions that refuse sign-in. `Allowed` and
-    /// `NoProfile` (no family profile for this child) do not.
+    /// True for decisions that refuse sign-in. `Allowed`,
+    /// `NoProfile` (no family profile for this child) and the
+    /// app-scoped `AppNotAllowed` do not: a child refused one
+    /// app may still sign in and use an allowed one.
     pub fn is_blocking(self) -> bool {
         matches!(
             self,
             GateDecision::Bedtime
                 | GateDecision::ScreenTimeExhausted
                 | GateDecision::CategoryBlocked
+                | GateDecision::CorruptState
         )
+    }
+
+    /// True for decisions that refuse launching the checked
+    /// app: every sign-in block, plus `AppNotAllowed`.
+    pub fn is_launch_blocking(self) -> bool {
+        self.is_blocking() || self == GateDecision::AppNotAllowed
     }
 }
 
@@ -123,8 +161,13 @@ pub struct FamilyGate {
     /// Screen-time minutes left. Only meaningful (and only
     /// present) for `Allowed`; `None` there means unlimited.
     pub remaining_mins: Option<u32>,
-    /// Blocked category name; present iff `CategoryBlocked`.
+    /// Checked category name, when one was supplied; always
+    /// present for `CategoryBlocked`.
     pub category: Option<String>,
+    /// Checked app identity (v3 only; `None` for v1/v2 and
+    /// for v3 session-level verdicts with no app supplied).
+    /// Always present for `AppNotAllowed`.
+    pub app: Option<String>,
     /// Publishing process (v2 only; `None` for legacy v1).
     pub writer_pid: Option<u32>,
     /// Publish time, epoch seconds (v2 only).
@@ -186,6 +229,16 @@ pub enum GateVerdict {
     /// The file is for a different child, or says this child
     /// has no family profile: family limits do not apply.
     NoProfile,
+    /// Fresh `app-not-allowed` verdict for the checked app.
+    /// Refuses that launch; never blocks sign-in by itself
+    /// (a login seam blocks only when the identity it is
+    /// about to launch is exactly the refused app).
+    AppNotAllowed,
+    /// Launch verdict only: the snapshot checked a different
+    /// app (or no app at all, including legacy v1/v2), so the
+    /// allowlist was never consulted for the requested app.
+    /// Fail closed for launch; never blocks sign-in.
+    UnknownApp,
 }
 
 impl GateVerdict {
@@ -197,6 +250,21 @@ impl GateVerdict {
         matches!(
             self,
             GateVerdict::Blocked(_) | GateVerdict::Stale { was_blocking: true }
+        )
+    }
+
+    /// Fail-closed rule for launching one app, for verdicts
+    /// from [`FamilyGate::evaluate_launch`]: a fresh block, an
+    /// exact app refusal, an unchecked identity
+    /// (`UnknownApp`), and a stale launch-blocking verdict
+    /// all refuse the launch.
+    pub fn blocks_launch(self) -> bool {
+        matches!(
+            self,
+            GateVerdict::Blocked(_)
+                | GateVerdict::AppNotAllowed
+                | GateVerdict::UnknownApp
+                | GateVerdict::Stale { was_blocking: true }
         )
     }
 
@@ -214,6 +282,17 @@ impl GateVerdict {
             GateVerdict::Blocked(GateDecision::CategoryBlocked) => {
                 Some("This category is blocked by family limits right now.")
             }
+            GateVerdict::Blocked(GateDecision::CorruptState) => Some(
+                "Family limits could not be read, so sign-in stays paused. \
+                 Ask a parent to review the limits.",
+            ),
+            GateVerdict::AppNotAllowed => {
+                Some("This app is not on the allowed-apps list for this account.")
+            }
+            GateVerdict::UnknownApp => Some(
+                "Family limits have not checked this app, so it cannot launch yet. \
+                 Ask a parent to review the allowed-apps list.",
+            ),
             GateVerdict::Stale { was_blocking: true } => Some(
                 "Family limits were in effect at the last check and have not been \
                  refreshed, so sign-in stays paused. Ask a parent to review the limits.",
@@ -239,6 +318,49 @@ impl FamilyGate {
             GateDecision::Allowed => GateVerdict::Allowed {
                 remaining_mins: self.remaining_mins,
             },
+            // App-scoped refusal: surfaced, but sign-in itself
+            // is not refused (see `blocks_login`).
+            GateDecision::AppNotAllowed => GateVerdict::AppNotAllowed,
+            decision => GateVerdict::Blocked(decision),
+        }
+    }
+
+    /// Consult the gate for launching exactly `app` for
+    /// `child` at local `date`/`hour`. Identity is exact-match,
+    /// mirroring the allowed-apps list. A fresh `allowed`
+    /// verdict passes only when the writer checked this same
+    /// app; a snapshot that checked another app (or none, as
+    /// in legacy v1/v2) is [`GateVerdict::UnknownApp`] and
+    /// fails closed via [`GateVerdict::blocks_launch`], never
+    /// a fabricated pass. An empty or reserved (`none`)
+    /// identity is likewise unknown. Session-level blocks
+    /// (bedtime, screen time, category, corrupt state) refuse
+    /// every app; other-child/no-profile never refuse.
+    pub fn evaluate_launch(&self, child: &str, date: &str, hour: u8, app: &str) -> GateVerdict {
+        if child != self.child || self.decision == GateDecision::NoProfile {
+            return GateVerdict::NoProfile;
+        }
+        let checked_this_app = self.app.as_deref() == Some(app) && !app.is_empty() && app != "none";
+        if date != self.date || hour != self.hour {
+            // Stale: fail closed when the old verdict refused
+            // this launch, or when it never checked this app
+            // and a launch block may have been in effect. A
+            // stale exact-app `allowed` does not block (the
+            // date/hour rule `evaluate` already applies).
+            let was_blocking = match self.decision {
+                GateDecision::Allowed => !checked_this_app && self.app.is_some(),
+                GateDecision::AppNotAllowed => checked_this_app,
+                decision => decision.is_launch_blocking(),
+            };
+            return GateVerdict::Stale { was_blocking };
+        }
+        match self.decision {
+            GateDecision::Allowed if checked_this_app => GateVerdict::Allowed {
+                remaining_mins: self.remaining_mins,
+            },
+            GateDecision::Allowed => GateVerdict::UnknownApp,
+            GateDecision::AppNotAllowed if checked_this_app => GateVerdict::AppNotAllowed,
+            GateDecision::AppNotAllowed => GateVerdict::UnknownApp,
             decision => GateVerdict::Blocked(decision),
         }
     }
@@ -310,6 +432,31 @@ impl FamilyGate {
         }
         verdict
     }
+
+    /// [`Self::evaluate_launch`] plus stamp freshness, with
+    /// the same fail-closed unrefreshed rule as
+    /// [`Self::evaluate_at`].
+    pub fn evaluate_launch_at(
+        &self,
+        child: &str,
+        date: &str,
+        hour: u8,
+        app: &str,
+        now_epoch_secs: i64,
+        max_age_secs: Option<u64>,
+    ) -> GateVerdict {
+        let verdict = self.evaluate_launch(child, date, hour, app);
+        if verdict == GateVerdict::NoProfile {
+            return verdict;
+        }
+        if self
+            .freshness_at(now_epoch_secs, max_age_secs)
+            .unrefreshed()
+        {
+            return GateVerdict::Stale { was_blocking: true };
+        }
+        verdict
+    }
 }
 
 fn pid_alive(pid: u32) -> bool {
@@ -328,10 +475,11 @@ fn pid_alive(pid: u32) -> bool {
 pub enum FamilyGateError {
     /// Larger than [`MAX_FAMILY_GATE_BYTES`].
     TooLarge,
-    /// First line is neither `crabby-family-gate 1` nor `2`.
+    /// First line is none of `crabby-family-gate 1`/`2`/`3`.
     BadHeader,
     /// Not exactly the header plus the key lines in order
-    /// (six for v1, eight for v2), or no trailing newline.
+    /// (six for v1, eight for v2, nine for v3), or no
+    /// trailing newline.
     BadStructure,
     /// Child name empty, over 64 bytes, or has control/format
     /// characters.
@@ -345,9 +493,14 @@ pub enum FamilyGateError {
     /// Remaining-mins is neither `none` nor canonical decimal,
     /// or a number appears on a non-`allowed` decision.
     BadRemainingMins,
-    /// Category is malformed, missing on `category-blocked`,
-    /// or present on any other decision.
+    /// Category is malformed, or missing on
+    /// `category-blocked`. A checked category may be recorded
+    /// on other decisions, like the checked app.
     BadCategory,
+    /// App identity is malformed (empty, over 96 bytes,
+    /// control/format characters), or missing (`none`) on
+    /// `app-not-allowed`.
+    BadApp,
     /// V2 writer-pid is not canonical decimal >= 1.
     BadWriterPid,
     /// V2 updated-epoch-secs is not canonical decimal.
@@ -358,7 +511,9 @@ impl std::fmt::Display for FamilyGateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let msg = match self {
             FamilyGateError::TooLarge => "family gate file is too large",
-            FamilyGateError::BadHeader => "family gate header is not 'crabby-family-gate 1' or '2'",
+            FamilyGateError::BadHeader => {
+                "family gate header is not 'crabby-family-gate 1', '2' or '3'"
+            }
             FamilyGateError::BadStructure => {
                 "family gate file is not the header plus its key lines in order"
             }
@@ -368,6 +523,7 @@ impl std::fmt::Display for FamilyGateError {
             FamilyGateError::BadDecision => "family gate decision token is unknown",
             FamilyGateError::BadRemainingMins => "family gate remaining-mins is invalid",
             FamilyGateError::BadCategory => "family gate category is invalid",
+            FamilyGateError::BadApp => "family gate app identity is invalid",
             FamilyGateError::BadWriterPid => "family gate writer-pid is invalid",
             FamilyGateError::BadUpdatedEpoch => "family gate updated-epoch-secs is invalid",
         };
@@ -381,6 +537,18 @@ fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_GATE_NAME_BYTES
         && !name
+            .chars()
+            .any(|c| c.is_control() || crate::is_format_spoof(c))
+}
+
+/// App identity as recorded in the seam: exact-match text up
+/// to [`MAX_GATE_APP_BYTES`], no control/format characters
+/// (tab/newline included, keeping the line format safe). The
+/// reserved `none` is handled by the caller, not here.
+fn valid_app(app: &str) -> bool {
+    !app.is_empty()
+        && app.len() <= MAX_GATE_APP_BYTES
+        && !app
             .chars()
             .any(|c| c.is_control() || crate::is_format_spoof(c))
 }
@@ -437,19 +605,30 @@ pub fn parse_family_gate(text: &str) -> Result<FamilyGate, FamilyGateError> {
         return Err(FamilyGateError::BadStructure);
     };
     let lines: Vec<&str> = body.split('\n').collect();
-    let stamped = match lines.first().copied() {
-        Some(HEADER_V1) => false,
-        Some(HEADER_V2) => true,
-        _ if lines.len() == KEYS.len() + 1 || lines.len() == KEYS.len() + STAMP_KEYS.len() + 1 => {
+    // (stamped, has app line) per version: v1 legacy, v2
+    // stamped, v3 stamped with the checked-app line.
+    let (stamped, has_app) = match lines.first().copied() {
+        Some(HEADER_V1) => (false, false),
+        Some(HEADER_V2) => (true, false),
+        Some(HEADER_V3) => (true, true),
+        _ if [
+            KEYS.len() + 1,
+            KEYS.len() + STAMP_KEYS.len() + 1,
+            KEYS.len() + APP_KEYS.len() + STAMP_KEYS.len() + 1,
+        ]
+        .contains(&lines.len()) =>
+        {
             return Err(FamilyGateError::BadHeader);
         }
         _ => return Err(FamilyGateError::BadStructure),
     };
-    let keys: Vec<&str> = if stamped {
-        KEYS.iter().chain(STAMP_KEYS.iter()).copied().collect()
-    } else {
-        KEYS.to_vec()
-    };
+    let mut keys: Vec<&str> = KEYS.to_vec();
+    if has_app {
+        keys.extend(APP_KEYS.iter().copied());
+    }
+    if stamped {
+        keys.extend(STAMP_KEYS.iter().copied());
+    }
     if lines.len() != keys.len() + 1 {
         return Err(FamilyGateError::BadStructure);
     }
@@ -466,11 +645,13 @@ pub fn parse_family_gate(text: &str) -> Result<FamilyGate, FamilyGateError> {
     let [child, date, hour, decision, remaining, category] = [
         values[0], values[1], values[2], values[3], values[4], values[5],
     ];
+    let stamp_at = if has_app { 7 } else { 6 };
     let (writer_pid, updated_epoch_secs) = if stamped {
-        let pid = parse_canonical_u32(values[6])
+        let pid = parse_canonical_u32(values[stamp_at])
             .filter(|pid| *pid >= 1)
             .ok_or(FamilyGateError::BadWriterPid)?;
-        let updated = parse_canonical_u64(values[7]).ok_or(FamilyGateError::BadUpdatedEpoch)?;
+        let updated =
+            parse_canonical_u64(values[stamp_at + 1]).ok_or(FamilyGateError::BadUpdatedEpoch)?;
         (Some(pid), Some(updated))
     } else {
         (None, None)
@@ -498,14 +679,41 @@ pub fn parse_family_gate(text: &str) -> Result<FamilyGate, FamilyGateError> {
         return Err(FamilyGateError::BadRemainingMins);
     }
 
-    let category = if decision == GateDecision::CategoryBlocked {
-        if category == "none" || !valid_name(category) {
+    // The checked category may be recorded on any decision
+    // (the writer renders the category it checked, as with
+    // the app); `category-blocked` must name one, and a real
+    // category named `none` is unrepresentable by design.
+    let category = if category == "none" {
+        if decision == GateDecision::CategoryBlocked {
             return Err(FamilyGateError::BadCategory);
         }
+        None
+    } else if valid_name(category) {
         Some(category.to_string())
     } else {
-        if category != "none" {
-            return Err(FamilyGateError::BadCategory);
+        return Err(FamilyGateError::BadCategory);
+    };
+
+    // App identity: v1/v2 carry none. In v3, `none` means no
+    // identity was checked; `app-not-allowed` must name the
+    // refused app, and any named app must be well-formed.
+    let app = if has_app {
+        let raw = values[6];
+        if raw == "none" {
+            if decision == GateDecision::AppNotAllowed {
+                return Err(FamilyGateError::BadApp);
+            }
+            None
+        } else if valid_app(raw) {
+            Some(raw.to_string())
+        } else {
+            return Err(FamilyGateError::BadApp);
+        }
+    } else {
+        if decision == GateDecision::AppNotAllowed {
+            // A refusal with no identity cannot be honoured
+            // exactly; refuse the file whole.
+            return Err(FamilyGateError::BadApp);
         }
         None
     };
@@ -517,6 +725,7 @@ pub fn parse_family_gate(text: &str) -> Result<FamilyGate, FamilyGateError> {
         decision,
         remaining_mins,
         category,
+        app,
         writer_pid,
         updated_epoch_secs,
     })
@@ -604,6 +813,7 @@ mod tests {
                 decision: GateDecision::Allowed,
                 remaining_mins: Some(45),
                 category: None,
+                app: None,
                 writer_pid: None,
                 updated_epoch_secs: None,
             }
@@ -686,7 +896,7 @@ mod tests {
         );
         // Header variants.
         for header in [
-            "crabby-family-gate 3",
+            "crabby-family-gate 4",
             "crabby-family-gate",
             "crabby-family-gate 1 ",
             "CRABBY-FAMILY-GATE 1",
@@ -742,7 +952,10 @@ mod tests {
             "none"
         ))
         .is_ok());
-        // Category: required (and not "none") iff category-blocked.
+        // Category: required (and not "none") on
+        // category-blocked; a checked category may be
+        // recorded on other decisions (the shell writer has
+        // always rendered it), but must be well-formed.
         assert_eq!(
             parse_family_gate(&valid("category-blocked", "none", "none")),
             Err(FamilyGateError::BadCategory)
@@ -756,10 +969,12 @@ mod tests {
             Err(FamilyGateError::BadCategory)
         );
         for decision in ["allowed", "bedtime", "screen-time-exhausted", "no-profile"] {
+            let g = parse_family_gate(&valid(decision, "none", "games")).unwrap();
+            assert_eq!(g.category.as_deref(), Some("games"), "{decision}");
             assert_eq!(
-                parse_family_gate(&valid(decision, "none", "games")),
+                parse_family_gate(&valid(decision, "none", &long)),
                 Err(FamilyGateError::BadCategory),
-                "{decision} must not carry a category"
+                "{decision} with malformed category"
             );
         }
     }
@@ -1046,6 +1261,141 @@ mod tests {
                 remaining_mins: Some(45)
             }
         );
+    }
+
+    fn v3_text(decision: &str, remaining: &str, category: &str, app: &str) -> String {
+        format!(
+            "crabby-family-gate 3\nchild\troshan\ndate\t2026-12-18\nhour\t21\n\
+             decision\t{decision}\nremaining-mins\t{remaining}\ncategory\t{category}\n\
+             app\t{app}\nwriter-pid\t4242\nupdated-epoch-secs\t1000000\n"
+        )
+    }
+
+    #[test]
+    fn v3_app_identity_parses_and_refuses_bad_app() {
+        let g = parse_family_gate(&v3_text("allowed", "45", "school", "Paint")).unwrap();
+        assert_eq!(g.app.as_deref(), Some("Paint"));
+        assert_eq!(g.category.as_deref(), Some("school"));
+        assert!(g.is_stamped());
+        // Session-level v3 verdict: no identity checked.
+        let g = parse_family_gate(&v3_text("allowed", "45", "none", "none")).unwrap();
+        assert_eq!(g.app, None);
+        // App names may contain spaces (exact-match identity).
+        let g =
+            parse_family_gate(&v3_text("app-not-allowed", "none", "none", "Reader: Kids")).unwrap();
+        assert_eq!(g.decision, GateDecision::AppNotAllowed);
+        assert_eq!(g.app.as_deref(), Some("Reader: Kids"));
+        // A refusal must name the refused app.
+        assert_eq!(
+            parse_family_gate(&v3_text("app-not-allowed", "none", "none", "none")),
+            Err(FamilyGateError::BadApp)
+        );
+        // Legacy files cannot carry an app refusal at all.
+        assert_eq!(
+            parse_family_gate(&valid("app-not-allowed", "none", "none")),
+            Err(FamilyGateError::BadApp)
+        );
+        // Malformed identities refuse whole.
+        for app in ["", &"x".repeat(MAX_GATE_APP_BYTES + 1), "a\tb", "a\u{7}b"] {
+            assert_eq!(
+                parse_family_gate(&v3_text("allowed", "45", "none", app)),
+                Err(FamilyGateError::BadApp),
+                "{app:?}"
+            );
+        }
+        let at_cap = "x".repeat(MAX_GATE_APP_BYTES);
+        assert!(parse_family_gate(&v3_text("allowed", "45", "none", &at_cap)).is_ok());
+        // Corrupt-state is its own token, blocking sign-in.
+        let g = parse_family_gate(&v3_text("corrupt-state", "none", "none", "Paint")).unwrap();
+        assert_eq!(g.decision, GateDecision::CorruptState);
+        assert!(g.decision.is_blocking() && g.decision.is_launch_blocking());
+        assert!(!GateDecision::AppNotAllowed.is_blocking());
+        assert!(GateDecision::AppNotAllowed.is_launch_blocking());
+        // Version/body mismatches are structure errors.
+        let v3 = v3_text("allowed", "45", "none", "Paint");
+        assert_eq!(
+            parse_family_gate(&v3.replacen("crabby-family-gate 3", "crabby-family-gate 2", 1)),
+            Err(FamilyGateError::BadStructure)
+        );
+        assert_eq!(
+            parse_family_gate(&v3.replace("app\tPaint\n", "")),
+            Err(FamilyGateError::BadStructure)
+        );
+    }
+
+    #[test]
+    fn launch_evaluation_threads_exact_app_identity() {
+        // Allowed app passes; a different app was never checked.
+        let allowed = parse_family_gate(&v3_text("allowed", "45", "none", "Paint")).unwrap();
+        assert_eq!(
+            allowed.evaluate_launch("roshan", "2026-12-18", 21, "Paint"),
+            GateVerdict::Allowed {
+                remaining_mins: Some(45)
+            }
+        );
+        for app in ["Browser", "paint", "", "none"] {
+            let v = allowed.evaluate_launch("roshan", "2026-12-18", 21, app);
+            assert_eq!(v, GateVerdict::UnknownApp, "{app:?}");
+            assert!(v.blocks_launch() && !v.blocks_login());
+            assert!(v.reason().is_some());
+        }
+        // Sign-in evaluation is unaffected by the app check.
+        assert!(!allowed.evaluate("roshan", "2026-12-18", 21).blocks_login());
+
+        // Disallowed app refused exactly; other apps unknown;
+        // sign-in itself not blocked by the app refusal.
+        let refused =
+            parse_family_gate(&v3_text("app-not-allowed", "none", "none", "Browser")).unwrap();
+        let v = refused.evaluate_launch("roshan", "2026-12-18", 21, "Browser");
+        assert_eq!(v, GateVerdict::AppNotAllowed);
+        assert!(v.blocks_launch() && !v.blocks_login());
+        assert!(v.reason().unwrap().contains("allowed-apps"));
+        assert_eq!(
+            refused.evaluate_launch("roshan", "2026-12-18", 21, "Paint"),
+            GateVerdict::UnknownApp
+        );
+        assert_eq!(
+            refused.evaluate("roshan", "2026-12-18", 21),
+            GateVerdict::AppNotAllowed
+        );
+        assert!(!refused.evaluate("roshan", "2026-12-18", 21).blocks_login());
+        // Stale exact refusal still fails closed for launch.
+        let stale = refused.evaluate_launch("roshan", "2026-12-18", 22, "Browser");
+        assert_eq!(stale, GateVerdict::Stale { was_blocking: true });
+        assert!(stale.blocks_launch());
+
+        // Legacy/no-identity allowed never proves an app pass.
+        let legacy = parse_family_gate(&valid("allowed", "45", "none")).unwrap();
+        assert_eq!(
+            legacy.evaluate_launch("roshan", "2026-12-18", 21, "Paint"),
+            GateVerdict::UnknownApp
+        );
+        // Session-level blocks refuse every app; corrupt fails
+        // closed for both sign-in and launch.
+        for (decision, expected) in [
+            ("bedtime", GateDecision::Bedtime),
+            ("corrupt-state", GateDecision::CorruptState),
+        ] {
+            let g = parse_family_gate(&v3_text(decision, "none", "none", "Paint")).unwrap();
+            for app in ["Paint", "Browser"] {
+                let v = g.evaluate_launch("roshan", "2026-12-18", 21, app);
+                assert_eq!(v, GateVerdict::Blocked(expected), "{decision} {app}");
+                assert!(v.blocks_launch() && v.blocks_login());
+            }
+        }
+        // Other child / no profile never refuse a launch.
+        assert_eq!(
+            refused.evaluate_launch("family", "2026-12-18", 21, "Browser"),
+            GateVerdict::NoProfile
+        );
+        // Freshness: unrefreshed exact-allowed fails closed.
+        let v =
+            allowed.evaluate_launch_at("roshan", "2026-12-18", 21, "Paint", 1_000_601, Some(600));
+        assert_eq!(v, GateVerdict::Stale { was_blocking: true });
+        assert!(v.blocks_launch());
+        let v =
+            allowed.evaluate_launch_at("roshan", "2026-12-18", 21, "Paint", 1_000_100, Some(600));
+        assert!(matches!(v, GateVerdict::Allowed { .. }));
     }
 
     // ----- load guards -----

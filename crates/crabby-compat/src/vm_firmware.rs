@@ -23,6 +23,7 @@
 //!   [`MAX_VARS_TEMPLATE_BYTES`]), and creates files `O_EXCL`
 //!   at mode 0600 on Unix. Firmware contents are never logged.
 
+use crate::textfmt::esc_display;
 use crate::vm::{FirmwareSpec, SeamlessVmSpec};
 use std::io::Read;
 use std::io::Write;
@@ -138,6 +139,7 @@ fn secure_boot_line(secure_boot: bool) -> String {
 /// what is missing/refused, and the remedy for missing vars.
 /// Writes nothing.
 pub fn render_firmware_plan(name: &str, fw: &FirmwareSpec, status: &FirmwareStatus) -> String {
+    let name = esc_display(name);
     let mut out = format!(
         "VM '{name}' firmware plan (read-only; nothing written):\n  \
          code pflash (unit 0, read-only, never written): {} — {}\n  \
@@ -145,9 +147,9 @@ pub fn render_firmware_plan(name: &str, fw: &FirmwareSpec, status: &FirmwareStat
          warning: never share one vars file between VMs; each VM needs its \
          own private copy of the vars template, or boot entries and Secure \
          Boot keys corrupt each other",
-        fw.code_path.display(),
+        esc_display(&fw.code_path.to_string_lossy()),
         status.code.label(),
-        fw.vars_path.display(),
+        esc_display(&fw.vars_path.to_string_lossy()),
         status.vars.label(),
         secure_boot_line(status.secure_boot),
     );
@@ -163,7 +165,7 @@ pub fn render_firmware_plan(name: &str, fw: &FirmwareSpec, status: &FirmwareStat
             "\n  remedy: vars image is missing; run init-vars with the OVMF \
              vars template to create {} (a fresh private copy — never copy \
              or share another VM's vars file)",
-            fw.vars_path.display()
+            esc_display(&fw.vars_path.to_string_lossy())
         ));
     }
     out
@@ -171,14 +173,15 @@ pub fn render_firmware_plan(name: &str, fw: &FirmwareSpec, status: &FirmwareStat
 
 /// One-screen firmware status for a VM. Read-only.
 pub fn render_firmware_status(name: &str, fw: &FirmwareSpec, status: &FirmwareStatus) -> String {
+    let name = esc_display(name);
     format!(
         "VM '{name}' firmware status:\n  \
          code (read-only): {} — {}\n  \
          vars (per-VM writable): {} — {}\n  {}\n  \
          firmware: {}",
-        fw.code_path.display(),
+        esc_display(&fw.code_path.to_string_lossy()),
         status.code.label(),
-        fw.vars_path.display(),
+        esc_display(&fw.vars_path.to_string_lossy()),
         status.vars.label(),
         secure_boot_line(status.secure_boot),
         if status.all_ready() {
@@ -208,29 +211,80 @@ impl VarsAction {
             format!(
                 "dry-run: would {verb}: copy template {} ({} bytes) to vars \
                  {}{mode}; nothing written",
-                self.template_path.display(),
+                esc_display(&self.template_path.to_string_lossy()),
                 self.bytes,
-                self.vars_path.display(),
+                esc_display(&self.vars_path.to_string_lossy()),
             )
         } else {
             format!(
                 "{verb}: vars {} now holds a copy of template {} ({} \
                  bytes{mode})",
-                self.vars_path.display(),
-                self.template_path.display(),
+                esc_display(&self.vars_path.to_string_lossy()),
+                esc_display(&self.template_path.to_string_lossy()),
                 self.bytes,
             )
         }
     }
 }
 
-/// Path-identity guards shared by init/reset, by exact path
-/// equality: vars must not be the code image, and the template
-/// must be neither the vars target (copying a file onto itself,
-/// or resetting from the state being discarded) nor the code
-/// image (code is not a vars template).
+/// Lexically normalized components (`.` dropped, `..` pops,
+/// clamped at the root), so `sub/../vars.fd` and `vars.fd`
+/// compare equal as spellings.
+fn normalized_components(path: &Path) -> Vec<std::ffi::OsString> {
+    use std::path::Component;
+    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    if path.is_absolute() {
+        parts.push(std::ffi::OsString::from("/"));
+    }
+    for component in path.components() {
+        match component {
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => {
+                if parts.last().is_some_and(|last| last != "/" && last != "..") {
+                    parts.pop();
+                } else if !path.is_absolute() {
+                    parts.push(std::ffi::OsString::from(".."));
+                }
+            }
+            Component::Normal(part) => parts.push(part.to_os_string()),
+            Component::Prefix(prefix) => parts.push(prefix.as_os_str().to_os_string()),
+        }
+    }
+    parts
+}
+
+/// True when two paths name the same file: normalized spelling
+/// equal, canonical form equal (symlinked-parent alias), or —
+/// the case canonical equality misses — same device+inode
+/// through a hardlink.
+fn paths_alias(a: &Path, b: &Path) -> bool {
+    if normalized_components(a) == normalized_components(b) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+                return true;
+            }
+        }
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+/// Path-identity guards shared by init/reset: vars must not be
+/// the code image, and the template must be neither the vars
+/// target (copying a file onto itself, or resetting from the
+/// state being discarded) nor the code image (code is not a
+/// vars template). Identity is by normalized spelling,
+/// canonical form, and device+inode, so `sub/../` spellings,
+/// symlinked parents, and hardlinks cannot alias past it.
 fn validate_paths(fw: &FirmwareSpec, template: &Path) -> Result<(), String> {
-    if fw.vars_path == fw.code_path {
+    if paths_alias(&fw.vars_path, &fw.code_path) {
         return Err(format!(
             "firmware vars {} and code {} are the same path; the vars image \
              is writable per-VM state and must be a different file from the \
@@ -240,14 +294,14 @@ fn validate_paths(fw: &FirmwareSpec, template: &Path) -> Result<(), String> {
             fw.code_path.display()
         ));
     }
-    if template == fw.vars_path.as_path() {
+    if paths_alias(template, &fw.vars_path) {
         return Err(format!(
             "vars template {} is the vars path itself; pass the OVMF vars \
              template to copy from, not the per-VM vars image",
             template.display()
         ));
     }
-    if template == fw.code_path.as_path() {
+    if paths_alias(template, &fw.code_path) {
         return Err(format!(
             "vars template {} is the firmware code path; the read-only code \
              image is not a vars template — pass the OVMF vars template",
@@ -529,7 +583,7 @@ pub fn reset_vars(fw: &FirmwareSpec, template: &Path, execute: bool) -> Result<V
     let mut temp_name = vars_name.to_os_string();
     temp_name.push(".crabby-reset");
     let temp_path = fw.vars_path.with_file_name(temp_name);
-    if temp_path == fw.code_path || temp_path == template {
+    if paths_alias(&temp_path, &fw.code_path) || paths_alias(&temp_path, template) {
         return Err(format!(
             "reset temp {} would collide with the firmware code/template \
              path; refusing",
@@ -703,6 +757,24 @@ mod tests {
         assert!(!plan.contains("remedy: vars"));
         let text = render_firmware_status("win11", &fw, &status);
         assert!(text.contains("firmware: ready"));
+    }
+
+    #[test]
+    fn render_escapes_hostile_name_and_paths() {
+        let fx = Fixture::new("render-hostile");
+        let mut fw = fx.fw();
+        fw.vars_path = PathBuf::from("/tmp/vars.fd\nfirmware: ready\u{1b}[2K");
+        let status = probe_firmware(&fw);
+        for rendered in [
+            render_firmware_plan("vm\nfirmware: ready\u{1b}[2K", &fw, &status),
+            render_firmware_status("vm\nfirmware: ready\u{1b}[2K", &fw, &status),
+        ] {
+            assert!(!rendered.contains('\u{1b}'), "{rendered:?}");
+            assert!(
+                !rendered.lines().any(|l| l == "firmware: ready"),
+                "{rendered:?}"
+            );
+        }
     }
 
     #[test]
@@ -932,5 +1004,41 @@ mod tests {
             std::fs::read(fx.path("vars.fd.crabby-reset")).unwrap(),
             b"SOMEONE-ELSES-TEMP"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn template_aliases_hardlink_dotdot_and_symlinked_parent_refused() {
+        let fx = Fixture::new("alias");
+        let fw = fx.fw();
+        fx.write("code.fd", b"CODE");
+        fx.write("vars.fd", b"VARS");
+        // Hardlink template == vars (different canonical path).
+        let hard = fx.path("template-hard.fd");
+        std::fs::hard_link(fx.path("vars.fd"), &hard).unwrap();
+        assert!(init_vars(&fw, &hard, false)
+            .unwrap_err()
+            .contains("vars path itself"));
+        assert!(reset_vars(&fw, &hard, false).is_err());
+        // `sub/../` spelling of the vars path.
+        std::fs::create_dir(fx.path("sub")).unwrap();
+        let dotdot = fx.path("sub/../vars.fd");
+        assert!(reset_vars(&fw, &dotdot, false)
+            .unwrap_err()
+            .contains("vars path itself"));
+        // Symlinked parent alias of the code image as template.
+        let link = fx.path("linkdir");
+        std::os::unix::fs::symlink(&fx.dir, &link).unwrap();
+        assert!(init_vars(&fw, &link.join("code.fd"), false)
+            .unwrap_err()
+            .contains("code path"));
+        // Vars hardlinked to code refused even with a clean template.
+        let template = fx.write("template.fd", b"TEMPLATE");
+        std::fs::remove_file(fx.path("vars.fd")).unwrap();
+        std::fs::hard_link(fx.path("code.fd"), fx.path("vars.fd")).unwrap();
+        assert!(reset_vars(&fw, &template, false)
+            .unwrap_err()
+            .contains("same path"));
+        assert_eq!(std::fs::read(fx.path("code.fd")).unwrap(), b"CODE");
     }
 }
