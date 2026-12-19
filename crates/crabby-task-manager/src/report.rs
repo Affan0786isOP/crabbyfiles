@@ -432,6 +432,8 @@ mod tests {
     fn inspection() -> ProcessInspection {
         ProcessInspection {
             pid: 10,
+            name: "app".into(),
+            start_ticks: 4242,
             available: true,
             exe: Some("/home/user/private/app".into()),
             cwd: Some("/home/user/private".into()),

@@ -80,10 +80,11 @@ pub use insights::{
 };
 
 pub use inspector::{
-    classify_fd_target, decode_signal_mask, format_cpu_list, inspect_process, parse_cgroup,
-    parse_cpu_list, parse_limits, parse_smaps_rollup, parse_status_fields, parse_thread_stat,
-    FdInfo, FdKind, LimitInfo, MemoryComposition, ProcessInspection, SignalMasks, StatusFields,
-    ThreadInfo, MAX_CGROUP_CHARS, MAX_FDS_LISTED, MAX_PATH_CHARS, MAX_THREADS_LISTED,
+    classify_fd_target, decode_signal_mask, format_cpu_list, inspect_process,
+    inspect_process_verified, parse_cgroup, parse_cpu_list, parse_limits, parse_smaps_rollup,
+    parse_status_fields, parse_thread_stat, FdInfo, FdKind, LimitInfo, MemoryComposition,
+    ProcessInspection, SignalMasks, StatusFields, ThreadInfo, MAX_CGROUP_CHARS, MAX_FDS_LISTED,
+    MAX_INSPECT_DIR_ITEMS, MAX_PATH_CHARS, MAX_THREADS_LISTED,
 };
 
 pub use bounded::{
@@ -1750,17 +1751,22 @@ impl EndTreeReport {
     }
 }
 
-/// Execute an end-tree plan through `kill` (the real
-/// [`kill_process`] in the app, a mock in tests — tests must
-/// never signal real processes). The plan is rebuilt from
-/// `rows` so the safety checks always run on the same
-/// snapshot the targets come from.
+/// Execute an end-tree plan through `kill`, which receives
+/// each target's full [`ProcessIdentity`] (the real
+/// [`kill_process_verified`] in the app, a mock in tests —
+/// tests must never signal real processes). Passing identity,
+/// not a bare pid, is the point: a descendant that exits and
+/// whose pid is reused between the snapshot and its turn in
+/// the walk must be refused by the verified path, never
+/// signalled as if it were the confirmed process. The plan
+/// is rebuilt from `rows` so the safety checks always run on
+/// the same snapshot the targets come from.
 pub fn end_process_tree_with(
     rows: &[ProcRow],
     root_pid: u32,
     self_pid: u32,
     signal: KillSignal,
-    kill: &mut dyn FnMut(u32, KillSignal) -> Result<String, String>,
+    kill: &mut dyn FnMut(&ProcessIdentity, KillSignal) -> Result<String, String>,
 ) -> Result<EndTreeReport, String> {
     let plan = end_tree_plan(rows, root_pid, self_pid)?;
     let mut report = EndTreeReport {
@@ -1770,8 +1776,9 @@ pub fn end_process_tree_with(
         ended: Vec::new(),
         failed: Vec::new(),
     };
-    for (pid, name) in &plan.targets {
-        match kill(*pid, signal) {
+    for ((pid, name), identity) in plan.targets.iter().zip(plan.identities.iter()) {
+        debug_assert_eq!(*pid, identity.pid);
+        match kill(identity, signal) {
             Ok(_) => report.ended.push(*pid),
             Err(e) => report.failed.push((*pid, name.clone(), e)),
         }
@@ -1789,18 +1796,12 @@ pub fn end_process_tree(
     // Verified per target: each descendant's identity is
     // re-checked immediately before its signal, so a pid
     // reused mid-walk is refused and reported, not killed.
-    let plan = end_tree_plan(rows, root_pid, std::process::id())?;
-    let by_pid: HashMap<u32, ProcessIdentity> =
-        plan.identities.iter().map(|i| (i.pid, i.clone())).collect();
     end_process_tree_with(
         rows,
         root_pid,
         std::process::id(),
         signal,
-        &mut |pid, sig| match by_pid.get(&pid) {
-            Some(identity) => kill_process_verified(identity, sig),
-            None => kill_process(pid, sig),
-        },
+        &mut |identity, sig| kill_process_verified(identity, sig),
     )
 }
 
@@ -4887,7 +4888,8 @@ mod tests {
         // the walk, report is honestly partial. No real process
         // is signalled.
         let mut calls: Vec<(u32, KillSignal)> = Vec::new();
-        let report = end_process_tree_with(&rows, 10, 99, KillSignal::Term, &mut |pid, sig| {
+        let report = end_process_tree_with(&rows, 10, 99, KillSignal::Term, &mut |identity, sig| {
+            let pid = identity.pid;
             calls.push((pid, sig));
             if pid == 11 {
                 Err("permission denied".into())
@@ -4912,8 +4914,8 @@ mod tests {
         assert!(summary.contains("partial: 3/4"), "{summary}");
         assert!(summary.contains("editor (pid 11)"), "{summary}");
         // All-success summary; leaf root is a 1-process tree.
-        let report = end_process_tree_with(&rows, 13, 99, KillSignal::Term, &mut |pid, _| {
-            Ok(format!("ok {pid}"))
+        let report = end_process_tree_with(&rows, 13, 99, KillSignal::Term, &mut |identity, _| {
+            Ok(format!("ok {}", identity.pid))
         })
         .unwrap();
         assert_eq!(report.ended, vec![13]);
