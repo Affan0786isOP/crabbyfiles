@@ -449,3 +449,38 @@ backup x9 / store x8 verbs, no mail/calendar verbs
 missing and no extras; the pin assert sits after set
 equality and is not reached until those lanes wire
 their verbs).
+
+## Update: query/retention/source/identities + picker/attachments/planner/travel/escalation (2026-12-19)
+
+Eighteen facade verbs joined the bus (Mail/Calendar
+Leap-33): `mail.smart_query_validate`,
+`mail.retention_policy_list`, `mail.retention_dry_run`,
+`mail.message_source_inspect`, `mail.print_preview_plan`,
+`mail.identity_list` (reads, audited, sensitive;
+assess/plan only, source output is the redacted copy,
+print is a plan and no agent verb writes files),
+`mail.retention_apply`, `mail.identity_upsert` (control,
+sensitive, always confirm via the destructive bus class;
+retention moves to Archive/Trash only with legal hold
+exempt, identities store no private keys), and
+`calendar.booking_picker_plan`,
+`calendar.event_attachment_list`,
+`calendar.event_search_filter`, `calendar.planner_move_plan`,
+`calendar.travel_dual_zone`,
+`calendar.reminder_escalation_list` (reads, audited,
+sensitive; assess/plan only, attachment scan state honest
+unknown), `calendar.invitee_create` (Owner refused, local
+record only), `calendar.event_attachment_add` (reference
+only, no file read/write), `calendar.planner_move_apply`
+(conflicts refuse unless forced),
+`calendar.reminder_escalation_apply` (control, sensitive,
+always confirm via the destructive bus class).
+P1 registry catalog pin 384 -> 402 (measured from the
+actual registry set in the `p1_registry` set-equality
+failure output: actual 402, expected 419; +8 Mail,
++10 Calendar; the 17 missing are other lanes' unwired
+backup x9 / store x8 verbs, no mail/calendar verbs
+missing and no extras; the pin assert sits after set
+equality and is not reached until those lanes wire
+their verbs).
+

@@ -409,6 +409,16 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "smart_folder_list"
                 | "smart_folder_assess"
                 | "account_diagnostics"
+                // Leap-33: retention subjects, source headers,
+                // print body, identity addresses/signatures.
+                | "smart_query_validate"
+                | "retention_policy_list"
+                | "retention_dry_run"
+                | "retention_apply"
+                | "message_source_inspect"
+                | "print_preview_plan"
+                | "identity_list"
+                | "identity_upsert"
         ) | (
             "calendar",
             "get_event"
@@ -516,6 +526,18 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "sharing_plan"
                 | "sharing_apply"
                 | "year_heatmap_assess"
+                // Leap-33: picker/invitee/attachment/search/
+                // planner/travel/escalation schedule metadata.
+                | "booking_picker_plan"
+                | "invitee_create"
+                | "event_attachment_list"
+                | "event_attachment_add"
+                | "event_search_filter"
+                | "planner_move_plan"
+                | "planner_move_apply"
+                | "travel_dual_zone"
+                | "reminder_escalation_list"
+                | "reminder_escalation_apply"
         ) | (
             "notes",
             "read_note"
@@ -3749,6 +3771,24 @@ impl SemanticApp for MailApp {
                     false,
                     &[("account_id", "string", false)],
                 ),
+                // Leap-33 query/retention/source/identities.
+                verb("smart_query_validate", false, &[("query", "string", true)]),
+                verb("retention_policy_list", false, &[]),
+                verb("retention_dry_run", false, &[]),
+                destructive("retention_apply", &[]),
+                verb("message_source_inspect", false, &[("id", "string", true)]),
+                verb("print_preview_plan", false, &[("id", "string", true)]),
+                verb("identity_list", false, &[]),
+                destructive(
+                    "identity_upsert",
+                    &[
+                        ("display_name", "string", true),
+                        ("email", "string", true),
+                        ("reply_to", "string", false),
+                        ("signature_text", "string", false),
+                        ("crypto_default", "string", false),
+                    ],
+                ),
                 verb(
                     "create_rsvp_draft",
                     true,
@@ -6716,6 +6756,141 @@ impl SemanticApp for MailApp {
                     ),
                 ]))
             }
+            "smart_query_validate" => {
+                let valid = self
+                    .api
+                    .smart_query_validate(arg_str(args, "query")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("valid", Json::Bool(valid)),
+                    ("note", Json::s("assess only; error names the bad operator")),
+                ]))
+            }
+            "retention_policy_list" => {
+                let book = self.api.retention_policy_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&book.summary())),
+                    ("policies", Json::Num(book.policies.len() as f64)),
+                    ("legal_holds", Json::Num(book.legal_holds.len() as f64)),
+                    (
+                        "note",
+                        Json::s("read only; policies never run without dry-run and confirmation"),
+                    ),
+                ]))
+            }
+            "retention_dry_run" => {
+                let run = self.api.retention_dry_run(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&run.summary())),
+                    ("affected", Json::Num(run.affected as f64)),
+                    ("exempt_legal_hold", Json::Num(run.exempt_legal_hold as f64)),
+                    (
+                        "rows",
+                        Json::Arr(
+                            run.rows
+                                .iter()
+                                .take(50)
+                                .map(|r| {
+                                    Json::obj(vec![
+                                        ("message_id", Json::s(&r.message_id)),
+                                        ("subject", Json::s(&r.subject)),
+                                        ("verdict", Json::s(r.verdict)),
+                                        ("reason", Json::s(&r.reason)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("note", Json::s("dry-run only; nothing moved")),
+                ]))
+            }
+            "retention_apply" => {
+                let (archived, trashed, skipped) =
+                    self.api.retention_apply(confirmed, now).map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("archived", Json::Num(archived as f64)),
+                        ("trashed", Json::Num(trashed as f64)),
+                        ("skipped", Json::Num(skipped as f64)),
+                        (
+                            "note",
+                            Json::s(
+                                "Archive/Trash only; legal hold exempt, never permanent delete",
+                            ),
+                        ),
+                    ]),
+                    "move messages back to undo",
+                )
+            }
+            "message_source_inspect" => {
+                let out = self
+                    .api
+                    .message_source_inspect(arg_str(args, "id")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&out.summary())),
+                    ("auth_summary", Json::s(&out.auth_summary)),
+                    ("auth_verdict", Json::s(out.auth_verdict)),
+                    ("redacted_copy", Json::s(&out.redacted_copy())),
+                    ("note", Json::s(out.note)),
+                ]))
+            }
+            "print_preview_plan" => {
+                let out = self
+                    .api
+                    .print_preview_plan(arg_str(args, "id")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&out.summary())),
+                    ("subject", Json::s(&out.subject)),
+                    ("html_bytes", Json::Num(out.to_html().len() as f64)),
+                    ("note", Json::s("plan only; escaped HTML, no file written")),
+                ]))
+            }
+            "identity_list" => {
+                let rows = self.api.identity_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("count", Json::Num(rows.len() as f64)),
+                    (
+                        "identities",
+                        Json::Arr(
+                            rows.iter()
+                                .map(|i| {
+                                    Json::obj(vec![
+                                        ("id", Json::s(&i.id)),
+                                        ("summary", Json::s(&i.summary())),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("note", Json::s("read only; no private keys are stored")),
+                ]))
+            }
+            "identity_upsert" => {
+                let id = self
+                    .api
+                    .identity_upsert(
+                        arg_str(args, "display_name")?,
+                        arg_str(args, "email")?,
+                        opt_str(args, "reply_to").unwrap_or_default(),
+                        opt_str(args, "signature_text").unwrap_or_default(),
+                        opt_str(args, "crypto_default").unwrap_or("none"),
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("id", Json::s(&id)),
+                        (
+                            "note",
+                            Json::s("identity saved; private keys stay in keychain/keyring"),
+                        ),
+                    ]),
+                    "remove the identity to undo",
+                )
+            }
             "carddav_status" => {
                 let config = self.api.carddav_status(now).map_err(classify)?;
                 ok_read(Json::obj(vec![
@@ -8108,6 +8283,77 @@ impl SemanticApp for CalendarApp {
                     "year_heatmap_assess",
                     false,
                     &[("year", "integer", false), ("category", "string", false)],
+                ),
+                // Leap-33 picker/invitee/attach/search/planner/travel/escalation.
+                verb(
+                    "booking_picker_plan",
+                    false,
+                    &[
+                        ("event_id", "string", true),
+                        ("resource_id", "string", true),
+                    ],
+                ),
+                destructive(
+                    "invitee_create",
+                    &[
+                        ("calendar_id", "string", false),
+                        ("address", "string", true),
+                        ("role", "string", false),
+                    ],
+                ),
+                verb(
+                    "event_attachment_list",
+                    false,
+                    &[("event_id", "string", true)],
+                ),
+                destructive(
+                    "event_attachment_add",
+                    &[
+                        ("event_id", "string", true),
+                        ("name", "string", true),
+                        ("reference", "string", true),
+                    ],
+                ),
+                verb(
+                    "event_search_filter",
+                    false,
+                    &[
+                        ("text", "string", false),
+                        ("attendee", "string", false),
+                        ("location", "string", false),
+                        ("category", "string", false),
+                    ],
+                ),
+                verb(
+                    "planner_move_plan",
+                    false,
+                    &[("event_id", "string", true), ("minutes", "integer", false)],
+                ),
+                destructive(
+                    "planner_move_apply",
+                    &[
+                        ("event_id", "string", true),
+                        ("minutes", "integer", false),
+                        ("force", "boolean", false),
+                    ],
+                ),
+                verb(
+                    "travel_dual_zone",
+                    false,
+                    &[
+                        ("event_id", "string", true),
+                        ("home_zone", "string", false),
+                        ("travel_zone", "string", false),
+                    ],
+                ),
+                verb("reminder_escalation_list", false, &[]),
+                destructive(
+                    "reminder_escalation_apply",
+                    &[
+                        ("event_id", "string", true),
+                        ("minutes_before", "integer", false),
+                        ("action", "string", false),
+                    ],
                 ),
                 // Leap-26 tasks / journal / presence mutations.
                 verb("list_tasks", false, &[("at_unix", "integer", false)]),
@@ -10606,6 +10852,202 @@ impl SemanticApp for CalendarApp {
                         Json::s("assess only; counts honour the category filter"),
                     ),
                 ]))
+            }
+            "booking_picker_plan" => {
+                let plan = self
+                    .api
+                    .booking_picker_plan(
+                        arg_str(args, "event_id")?,
+                        arg_str(args, "resource_id")?,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&plan.summary())),
+                    ("conflicts", Json::Num(plan.conflicts.len() as f64)),
+                    ("request_text", Json::s(&plan.request_text)),
+                    ("note", Json::s("plan only; nothing booked or sent")),
+                ]))
+            }
+            "invitee_create" => {
+                let out = self
+                    .api
+                    .invitee_create(
+                        opt_str(args, "calendar_id").unwrap_or_default(),
+                        arg_str(args, "address")?,
+                        opt_str(args, "role").unwrap_or("viewer"),
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("result", Json::s(&out)),
+                        (
+                            "note",
+                            Json::s("local record only; no invite sent, owner excluded"),
+                        ),
+                    ]),
+                    "revoke the invitee to undo",
+                )
+            }
+            "event_attachment_list" => {
+                let rows = self
+                    .api
+                    .event_attachment_list(arg_str(args, "event_id")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("count", Json::Num(rows.len() as f64)),
+                    (
+                        "attachments",
+                        Json::Arr(
+                            rows.iter()
+                                .map(|a| {
+                                    Json::obj(vec![
+                                        ("name", Json::s(&a.name)),
+                                        ("summary", Json::s(&a.summary())),
+                                        ("ics_attach", Json::s(&a.to_ics_attach())),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "note",
+                        Json::s("read only; scan state unknown until a scanner reports"),
+                    ),
+                ]))
+            }
+            "event_attachment_add" => {
+                let out = self
+                    .api
+                    .event_attachment_add(
+                        arg_str(args, "event_id")?,
+                        arg_str(args, "name")?,
+                        arg_str(args, "reference")?,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("result", Json::s(&out)),
+                        ("note", Json::s("reference only; no file read or written")),
+                    ]),
+                    "remove the attachment to undo",
+                )
+            }
+            "event_search_filter" => {
+                let rows = self
+                    .api
+                    .event_search_filter(
+                        opt_str(args, "text").unwrap_or_default(),
+                        opt_str(args, "attendee").unwrap_or_default(),
+                        opt_str(args, "location").unwrap_or_default(),
+                        opt_str(args, "category").unwrap_or_default(),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("count", Json::Num(rows.len() as f64)),
+                    ("hits", strs_json(&rows)),
+                    ("note", Json::s("read-only advanced search")),
+                ]))
+            }
+            "planner_move_plan" => {
+                let plan = self
+                    .api
+                    .planner_move_plan(
+                        arg_str(args, "event_id")?,
+                        opt_i64(args, "minutes").unwrap_or(15),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&plan.summary())),
+                    ("conflicts", strs_json(&plan.conflicts)),
+                    ("note", Json::s("plan only; nothing moved")),
+                ]))
+            }
+            "planner_move_apply" => {
+                let out = self
+                    .api
+                    .planner_move_apply(
+                        arg_str(args, "event_id")?,
+                        opt_i64(args, "minutes").unwrap_or(15),
+                        opt_bool(args, "force", false),
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("result", Json::s(&out)),
+                        ("note", Json::s("conflicts refuse unless forced")),
+                    ]),
+                    "move it back to undo",
+                )
+            }
+            "travel_dual_zone" => {
+                let out = self
+                    .api
+                    .travel_dual_zone(
+                        arg_str(args, "event_id")?,
+                        opt_str(args, "home_zone").unwrap_or_default(),
+                        opt_str(args, "travel_zone").unwrap_or_default(),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&out.summary())),
+                    ("home", Json::s(&out.home_label)),
+                    ("travel", Json::s(&out.travel_label)),
+                    ("note", Json::s(out.note)),
+                ]))
+            }
+            "reminder_escalation_list" => {
+                let rows = self.api.reminder_escalation_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("count", Json::Num(rows.len() as f64)),
+                    (
+                        "rows",
+                        Json::Arr(
+                            rows.iter()
+                                .take(50)
+                                .map(|r| {
+                                    Json::obj(vec![
+                                        ("event_id", Json::s(&r.event_id)),
+                                        ("summary", Json::s(&r.summary())),
+                                        ("state", Json::s(r.state.as_str())),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("note", Json::s("read-only escalation list")),
+                ]))
+            }
+            "reminder_escalation_apply" => {
+                let out = self
+                    .api
+                    .reminder_escalation_apply(
+                        arg_str(args, "event_id")?,
+                        opt_i64(args, "minutes_before").unwrap_or(15),
+                        opt_str(args, "action").unwrap_or("snooze"),
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("result", Json::s(&out)),
+                        (
+                            "note",
+                            Json::s("snooze raises escalation level; dismiss stays listed"),
+                        ),
+                    ]),
+                    "snooze or dismiss again to change state",
+                )
             }
             "presence_focus_audit" => {
                 let from = crabby_calendar::DateTime::from_epoch_seconds_utc(

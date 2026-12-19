@@ -13,7 +13,7 @@
 //! data, and composed mail is never shown as sent before the
 //! server accepts it. HTML-only mail shows as safe text.
 //!
-//!   crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de] [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto|certs|templates|reminders|contacts32|importexport|smart32|diagnostics]
+//!   crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de] [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto|certs|templates|reminders|contacts32|importexport|smart32|diagnostics|smartedit|retention|sourceprint|identities]
 //!   crabby-mail --render out.png   (headless screenshot, demo data)
 //!   crabby-mail --once             (text summary, then exit)
 
@@ -30,6 +30,7 @@ mod leap29_gui;
 mod leap30_gui;
 mod leap31_gui;
 mod leap32_gui;
+mod leap33_gui;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, Hits, SuiteA11y};
 use crabby_text::{AlphaBitmap, Font};
@@ -38,6 +39,7 @@ use leap29_gui::*;
 use leap30_gui::*;
 use leap31_gui::*;
 use leap32_gui::*;
+use leap33_gui::*;
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
 use ui::{LiveRegion, Role, Theme, ThemeKind};
@@ -1029,6 +1031,11 @@ struct App {
     leap31: Option<Leap31Dialog>,
     /// Leap-32 contacts/import/smart/diagnostics dialog.
     leap32: Option<Leap32Dialog>,
+    /// Leap-33 query/files/retention/source/identities dialog.
+    leap33: Option<Leap33Dialog>,
+    /// Text queued for the OS clipboard (drained by the
+    /// event loop, which owns the window).
+    pending_clipboard: Option<String>,
     /// Background CardDAV sync result: updated store +
     /// report (the password never comes back).
     carddav_rx: Option<
@@ -1180,6 +1187,8 @@ impl App {
             leap30: None,
             leap31: None,
             leap32: None,
+            leap33: None,
+            pending_clipboard: None,
             carddav_rx: None,
         }
     }
@@ -4669,12 +4678,12 @@ fn contacts_btn_rect(app: &App, l: &Layout) -> Rect {
         handoff.x(),
         handoff.bottom() + 5.0,
         (handoff.width() - 16.0) / 3.0,
-        34.0,
+        30.0,
     )
 }
 fn delivery_btn_rect(app: &App, l: &Layout) -> Rect {
     let contacts = contacts_btn_rect(app, l);
-    Rect::new(contacts.right() + 8.0, contacts.y(), contacts.width(), 40.0)
+    Rect::new(contacts.right() + 8.0, contacts.y(), contacts.width(), 30.0)
 }
 
 fn attachment_rects(app: &App, l: &Layout) -> Vec<Rect> {
@@ -5204,6 +5213,9 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     if app.leap32.is_some() {
         draw_leap32_dialog(app, text, &mut p, w, h);
     }
+    if app.leap33.is_some() {
+        draw_leap33_dialog(app, text, &mut p, w, h);
+    }
     // Keyboard focus ring from the shared a11y wiring (only
     // visible for keyboard modality / always-visible setting).
     app.a11y.draw_focus_ring(&mut p, &suite::palette(t.kind));
@@ -5701,7 +5713,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             p,
             &text.fit(app.t(key), 11.5, btn.width() - 10.0),
             btn.center().x,
-            btn.y() + 15.0,
+            btn.y() + 13.0,
             11.5,
             NAVY_TEXT,
         );
@@ -5709,7 +5721,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             p,
             &format!("{count}"),
             btn.center().x,
-            btn.y() + 29.0,
+            btn.y() + 25.0,
             10.5,
             NAVY_MUTED,
         );
@@ -5723,6 +5735,8 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     draw_leap31_doors(app, text, p, l);
     // Leap-32: Contacts32 + Import/Export + Smart + Diagnostics doors.
     draw_leap32_doors(app, text, p, l);
+    // Leap-33: Query + Retain + Source + Identity doors.
+    draw_leap33_doors(app, text, p, l);
 
     // Rules + queue summary pinned to the bottom of the
     // pane (one line since Leap-26 added the Contacts /
@@ -11299,6 +11313,34 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
         }
         return hits;
     }
+    if app.leap33.is_some() {
+        let card = Rect::new(
+            (w - 920.0f32.min(w - 48.0)) / 2.0,
+            (h - 660.0f32.min(h - 48.0)) / 2.0,
+            920.0f32.min(w - 48.0),
+            660.0f32.min(h - 48.0),
+        );
+        let count = match &app.leap33 {
+            Some(Leap33Dialog::SmartEdit(_)) => 6,
+            Some(Leap33Dialog::Retention(_)) => 5,
+            _ => 4,
+        };
+        let x = card.x() + 28.0;
+        let width = card.width() - 56.0;
+        let bw = (width - (count - 1) as f32 * 10.0) / count as f32;
+        for i in 0..count {
+            btn(
+                &mut hits,
+                Rect::new(x + i as f32 * (bw + 10.0), card.bottom() - 62.0, bw, 38.0),
+                format!("leap33-btn-{i}"),
+                format!(
+                    "Smart query / retention / source-print / identities action {}",
+                    i + 1
+                ),
+            );
+        }
+        return hits;
+    }
     if app.leap32.is_some() {
         let card = Rect::new(
             (w - 920.0f32.min(w - 48.0)) / 2.0,
@@ -11897,6 +11939,9 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     let pt = Point::new(x, y);
     let l = layout(w, h);
 
+    if click_leap33(app, pt, w, h) {
+        return;
+    }
     if click_leap32(app, pt, w, h) {
         return;
     }
@@ -12790,6 +12835,25 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             return;
         }
     }
+    {
+        let doors = leap33_door_rects(app, &l);
+        if doors[0].contains(pt) {
+            app.open_smartedit();
+            return;
+        }
+        if doors[1].contains(pt) {
+            app.open_retention();
+            return;
+        }
+        if doors[2].contains(pt) {
+            app.open_sourceprint();
+            return;
+        }
+        if doors[3].contains(pt) {
+            app.open_identities();
+            return;
+        }
+    }
     if click_threaded(app, pt, &l) {
         return;
     }
@@ -12919,7 +12983,13 @@ fn compose_edit(app: &mut App, edit: impl FnOnce(&mut ComposeDraft)) {
 }
 
 fn handle_text(app: &mut App, s: &str) {
-    if app.server_scripts.is_some() {
+    if matches!(app.leap33, Some(Leap33Dialog::SmartEdit(_))) {
+        let filtered: String = s.chars().filter(|c| !c.is_control()).collect();
+        if let Some(Leap33Dialog::SmartEdit(state)) = &mut app.leap33 {
+            state.field_mut().push_str(&filtered);
+            state.confirm = false;
+        }
+    } else if app.server_scripts.is_some() {
         let filtered: String = s
             .chars()
             .filter(|c| !c.is_control() || *c == '\n' || *c == '\t')
@@ -13021,7 +13091,12 @@ fn handle_text(app: &mut App, s: &str) {
 }
 
 fn handle_backspace(app: &mut App) {
-    if app.server_scripts.is_some() {
+    if matches!(app.leap33, Some(Leap33Dialog::SmartEdit(_))) {
+        if let Some(Leap33Dialog::SmartEdit(state)) = &mut app.leap33 {
+            state.field_mut().pop();
+            state.confirm = false;
+        }
+    } else if app.server_scripts.is_some() {
         if let Some(state) = &mut app.server_scripts {
             let mut editor = state.editor.clone();
             editor.pop();
@@ -13342,6 +13417,18 @@ fn main() {
         }
         if args.view == ViewChoice::Diagnostics {
             app.seed_demo_diagnostics();
+        }
+        if args.view == ViewChoice::SmartEdit {
+            app.seed_demo_smartedit();
+        }
+        if args.view == ViewChoice::Retention {
+            app.seed_demo_retention();
+        }
+        if args.view == ViewChoice::SourcePrint {
+            app.seed_demo_sourceprint();
+        }
+        if args.view == ViewChoice::Identities {
+            app.seed_demo_identities();
         }
         if args.view == ViewChoice::Threads {
             app.store.conversation_view.enabled = true;
@@ -13670,7 +13757,9 @@ fn main() {
                 modifiers,
             }) => match key {
                 Key::Escape => {
-                    if app.leap32.is_some() {
+                    if app.leap33.is_some() {
+                        app.leap33 = None;
+                    } else if app.leap32.is_some() {
                         app.leap32 = None;
                     } else if app.leap31.is_some() {
                         app.leap31 = None;
@@ -13717,7 +13806,9 @@ fn main() {
                 }
                 Key::Backspace => handle_backspace(&mut app),
                 Key::Tab => {
-                    if let Some(state) = &mut app.contacts {
+                    if let Some(Leap33Dialog::SmartEdit(state)) = &mut app.leap33 {
+                        state.field = (state.field + 1) % 3;
+                    } else if let Some(state) = &mut app.contacts {
                         state.field = (state.field + 1) % 10;
                     } else if let Some(state) = &mut app.rules {
                         state.field = (state.field + 1) % 3;
@@ -13855,6 +13946,9 @@ fn main() {
                 _ => dirty = false,
             },
             _ => {}
+        }
+        if let Some(text) = app.pending_clipboard.take() {
+            window.set_clipboard_text(text);
         }
         // Autosave after a short typing pause.
         let needs_autosave = app

@@ -32,10 +32,10 @@ pub(crate) fn leap32_door_rects(app: &App, l: &Layout) -> [Rect; 4] {
     let total_w = certs.width() * 3.0 + 16.0;
     let bw = (total_w - 18.0) / 4.0;
     [
-        Rect::new(certs.x(), y, bw, 20.0),
-        Rect::new(certs.x() + bw + 6.0, y, bw, 20.0),
-        Rect::new(certs.x() + 2.0 * (bw + 6.0), y, bw, 20.0),
-        Rect::new(certs.x() + 3.0 * (bw + 6.0), y, bw, 20.0),
+        Rect::new(certs.x(), y, bw, 17.0),
+        Rect::new(certs.x() + bw + 6.0, y, bw, 17.0),
+        Rect::new(certs.x() + 2.0 * (bw + 6.0), y, bw, 17.0),
+        Rect::new(certs.x() + 3.0 * (bw + 6.0), y, bw, 17.0),
     ]
 }
 
@@ -82,7 +82,7 @@ pub(crate) fn draw_leap32_doors(app: &App, text: &Text, p: &mut Painter, l: &Lay
             p,
             &text.fit(&label, 9.5, btn.width() - 4.0),
             btn.center().x,
-            btn.y() + 14.0,
+            btn.y() + 12.0,
             9.5,
             NAVY_TEXT,
         );

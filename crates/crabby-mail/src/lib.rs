@@ -182,6 +182,15 @@ pub use leap32::{
     ImportPlan, ImportRow, MergeChoice, MergeFieldPlan, MergePlan, SmartFolder, SmartFolderBook,
     MAX_DIAGNOSTIC_ERRORS, MAX_SMART_FOLDERS,
 };
+pub mod leap33;
+pub use leap33::{
+    bind_import_dry_run, diagnostics_copy_summary, export_manifest_path, html_escape,
+    inspect_message_source, plan_file_write, plan_mailbox_export_write, print_preview,
+    validate_smart_query, verify_import_binding, CryptoDefault, FileWritePlan, FolderPolicy,
+    FolderPolicyBook, HeaderLine, IdentityBook, ImportBinding, MailIdentity, PrintPreview,
+    RetentionDryRun, RetentionOutcome, RetentionRow, SourceInspection, LEGAL_HOLD_LABEL,
+    MAX_FOLDER_POLICIES, MAX_IDENTITIES, SMART_QUERY_OPERATORS,
+};
 pub mod managesieve_client;
 pub use managesieve_client::{
     check_script_local, classify_managesieve_response, extract_literal,
@@ -1985,6 +1994,10 @@ pub struct MailStore {
     /// Leap-32 smart-folder book (pinned/editable/JSON over
     /// operator queries; Leap-25 saved searches remain).
     pub smart_folders: SmartFolderBook,
+    /// Leap-33 per-folder retention policies + legal holds.
+    pub folder_policies: FolderPolicyBook,
+    /// Leap-33 identities/signatures (no private keys).
+    pub identities: IdentityBook,
     next_id: u64,
 }
 
@@ -6159,6 +6172,14 @@ impl MailStore {
                 Json::Str(self.smart_folders.export_json()),
             ),
             (
+                "folder_policies".into(),
+                Json::Str(self.folder_policies.export_json()),
+            ),
+            (
+                "identities".into(),
+                Json::Str(self.identities.export_json()),
+            ),
+            (
                 "sender_list".into(),
                 Json::Str(self.sender_list.serialize()),
             ),
@@ -6680,6 +6701,12 @@ impl MailStore {
         if let Some(text) = j.get("smart_folders").and_then(Json::as_str) {
             // Re-validated on load; invalid rows are dropped.
             store.smart_folders = SmartFolderBook::deserialize(text).0;
+        }
+        if let Some(text) = j.get("folder_policies").and_then(Json::as_str) {
+            store.folder_policies = FolderPolicyBook::deserialize(text).0;
+        }
+        if let Some(text) = j.get("identities").and_then(Json::as_str) {
+            store.identities = IdentityBook::deserialize(text).0;
         }
         if let Some(text) = j.get("sender_list").and_then(Json::as_str) {
             store.sender_list = SenderList::deserialize(text);
@@ -7293,6 +7320,14 @@ pub enum ViewChoice {
     Smart32,
     /// Account diagnostics (Leap-32).
     Diagnostics,
+    /// Smart-query editor + import/export apply (Leap-33).
+    SmartEdit,
+    /// Retention policies + legal hold (Leap-33).
+    Retention,
+    /// Source inspector + print preview (Leap-33).
+    SourcePrint,
+    /// Identities and signatures (Leap-33).
+    Identities,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -7389,9 +7424,13 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     "importexport" => ViewChoice::ImportExport,
                     "smart32" => ViewChoice::Smart32,
                     "diagnostics" => ViewChoice::Diagnostics,
+                    "smartedit" => ViewChoice::SmartEdit,
+                    "retention" => ViewChoice::Retention,
+                    "sourceprint" => ViewChoice::SourcePrint,
+                    "identities" => ViewChoice::Identities,
                     _ => {
                         return Err(format!(
-                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto|certs|templates|reminders|contacts32|importexport|smart32|diagnostics)"
+                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto|certs|templates|reminders|contacts32|importexport|smart32|diagnostics|smartedit|retention|sourceprint|identities)"
                     ))
                     }
                 };
@@ -7445,9 +7484,13 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     "importexport" => ViewChoice::ImportExport,
                     "smart32" => ViewChoice::Smart32,
                     "diagnostics" => ViewChoice::Diagnostics,
+                    "smartedit" => ViewChoice::SmartEdit,
+                    "retention" => ViewChoice::Retention,
+                    "sourceprint" => ViewChoice::SourcePrint,
+                    "identities" => ViewChoice::Identities,
                     _ => {
                         return Err(format!(
-                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto|certs|templates|reminders|contacts32|importexport|smart32|diagnostics)"
+                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto|certs|templates|reminders|contacts32|importexport|smart32|diagnostics|smartedit|retention|sourceprint|identities)"
                     ))
                     }
                 };
@@ -7462,7 +7505,7 @@ pub const HELP: &str = "\
 Crabby Mail - local-first mail on the Crabby UI engine (P1)
 
 Usage: crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de]
-                   [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto|certs|templates|reminders|contacts32|importexport|smart32|diagnostics]
+                   [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto|certs|templates|reminders|contacts32|importexport|smart32|diagnostics|smartedit|retention|sourceprint|identities]
                    [--render out.png] [--once] [--version]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;

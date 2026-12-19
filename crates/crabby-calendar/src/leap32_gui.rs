@@ -33,7 +33,7 @@ pub(crate) fn draw_leap32_doors(
 ) {
     let sb = l.sidebar;
     let (fg, _muted, faint) = sidebar_colors(app);
-    let row = Rect::new(sb.x() + 12.0, sb.bottom() - 262.0, sb.width() - 24.0, 34.0);
+    let row = Rect::new(sb.x() + 12.0, sb.bottom() - 262.0, sb.width() - 24.0, 18.0);
     let bw = (row.width() - 16.0) / 3.0;
     let labels = [
         leap32_str(app.locale.tag, "resources"),
@@ -47,24 +47,17 @@ pub(crate) fn draw_leap32_doors(
         app.focus.year as usize,
     ];
     for i in 0..3 {
-        let rect = Rect::new(row.x() + i as f32 * (bw + 8.0), row.y(), bw, 34.0);
+        let rect = Rect::new(row.x() + i as f32 * (bw + 8.0), row.y(), bw, 18.0);
         p.rounded_rect(rect, 9.0, Color::WHITE.with_alpha(20));
         p.border(rect, 9.0, 1.0, Color::WHITE.with_alpha(36));
+        let _ = faint;
         text.draw_center(
             p,
-            &text.fit(labels[i], 11.5, bw - 8.0),
+            &text.fit(&format!("{} {}", labels[i], counts[i]), 10.5, bw - 6.0),
             rect.center().x,
-            rect.y() + 14.0,
-            11.5,
-            fg,
-        );
-        text.draw_center(
-            p,
-            &counts[i].to_string(),
-            rect.center().x,
-            rect.y() + 27.0,
+            rect.y() + 13.0,
             10.5,
-            faint,
+            fg,
         );
         if !modal {
             app.hits

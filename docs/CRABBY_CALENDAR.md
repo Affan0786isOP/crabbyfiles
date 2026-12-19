@@ -452,3 +452,46 @@ owed (TESTING_BACKLOG Calendar section).
   (sensitive reads, assess/plan only) and
   `resource_book_apply`, `sharing_apply` (sensitive,
   always-confirm).
+
+## Leap-33: picker/invitee, attachments/search, planner/travel, escalation
+
+- **Booking picker + invitee creation**
+  (`src/leap33.rs` + `src/leap33_gui.rs`, `--dialog picker`):
+  choose event + resource, conflict count shown before the
+  confirming click (force only after conflicts are shown);
+  new-invitee creation validates calendar/address/role,
+  refuses Owner and duplicates, and is a local record only
+  (no invite sent, no server ACL).
+- **Event attachments + advanced search**
+  (`--dialog attach`): file references or inline small files
+  (32/event, 256 KiB inline each, 1 MiB inline total),
+  unsafe `javascript:`/`data:text/html` references refused,
+  RFC 5545 ATTACH URI and inline base64 forms, scan state
+  honest `unknown` unless a host scanner recorded
+  clean/flagged. Structured filters (text/attendee/location/
+  category/calendar/date range/only-busy/include-cancelled)
+  with saved filter sets; persisted in store meta JSON and
+  re-validated on load. GUI attach adds a reference; inline
+  attach is model/agent/JSON level.
+- **Week planner + travel** (`--dialog planner`): move/
+  resize plan model with conflict re-check, stale-plan
+  guard, sequence bump and recurring-series note; keyboard
+  alternative (Left/Right 15 min, Up/Down a day,
+  Shift+Left/Right resize). GUI target is the next event
+  from focus. Travel mode shows home + travel zone labels
+  via the embedded tz table; all-day and floating events
+  are never converted and unresolved zones are labelled;
+  departure/arrival leg model validates IATA airport codes.
+- **Reminder escalation** (`--dialog escalate`): every
+  reminder per event gets a pending/snoozed/dismissed/
+  overdue row; snooze raises the escalation level, dismiss
+  persists and stays listed. Persisted with attachments,
+  saved filters and travel mode as one re-validated
+  Leap-33 state record.
+- **Agent facade (Leap-33)**: `booking_picker_plan`,
+  `event_attachment_list`, `event_search_filter`,
+  `planner_move_plan`, `travel_dual_zone`,
+  `reminder_escalation_list` (sensitive reads, assess/plan
+  only) and `invitee_create`, `event_attachment_add`
+  (reference only, no file read/write), `planner_move_apply`,
+  `reminder_escalation_apply` (sensitive, always-confirm).

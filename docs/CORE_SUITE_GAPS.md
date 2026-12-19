@@ -8,6 +8,38 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Closed 2026-12-19 (Mail/Calendar Leap-33, chief)
+
+- Leap-32 GUI gaps closed: smart-query text editing
+  (validated, inline bad-operator error, save only valid),
+  import GUI apply bound to dry-run hash with quarantine/
+  dedupe, export + diagnostics overwrite-confirmed writes
+  with copy-summary, resource booking picker with conflict
+  check, sharing new-invitee creation (Owner excluded).
+  Mail: per-folder retention/archive policies + legal hold
+  (dry-run, confirmed Archive/Trash only, never permanent
+  delete/auto-run), source/header inspector (reconstructed
+  headers, raw block not retained, auth summary, redacted
+  copy), print preview + escaped HTML, identities/
+  signatures manager (reply-to + crypto defaults, JSON,
+  persisted re-validated, no private keys; GUI add is a
+  validated placeholder, field editing via JSON/agent).
+  Calendar: event attachments (reference/inline caps,
+  ATTACH export, scan unknown), advanced search + saved
+  filters, week planner move/resize plan + keyboard
+  alternative, travel dual-zone + departure/arrival model,
+  reminder escalation snooze/dismiss/overdue. Eighteen
+  agent verbs (Mail 8, Calendar 10; mutating always-
+  confirm, sensitive, no agent file writes; P1 pin
+  384 -> 402). Audit substitutions: retention planner,
+  Signature type, basic calendar search, VALARM repeats,
+  week drag, sharing/resources already existed; Leap-33
+  built policy book/legal hold, identity binding, structured
+  filters, escalation state, planner plan model, picker/
+  invitee creation over them. Still open: real provider
+  retention/printing/identity/attachment interop, real
+  scanner, real-desktop proof (TESTING_BACKLOG).
+
 ## Closed 2026-12-19 (Mail/Calendar Leap-32, chief)
 
 - Mail: contacts completion (`src/contacts.rs` BDAY/

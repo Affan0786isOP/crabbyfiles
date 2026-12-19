@@ -2414,3 +2414,23 @@ app, the testing still owed before the app can be called done.
       appearing in the other), per-volume .Trash-<uid> on a
       real removable mount, Windows/macOS bin listing proof
       on real hardware (parsers are fixture-proven only)
+
+- [ ] Mail/Calendar Leap-33 live proof: real mailbox
+      retention against providers (IMAP/JMAP folder moves,
+      legal-hold semantics, large-mailbox dry-run timing),
+      real printing (OS print dialog, pagination, HTML
+      export opened in browsers/mail clients), provider
+      identity/attachment interop (identity/signature
+      round-trip with Thunderbird/Apple Mail/Outlook,
+      ATTACH URI/inline handling in Google/Outlook/iCloud,
+      real virus scanner reporting clean/flagged instead of
+      unknown), smart-query/import/export/diagnostics file
+      flows against real mbox/.eml files, booking picker and
+      invitee creation against real resource/sharing servers,
+      planner drag on a real desktop, travel dual-zone
+      across DST boundaries, reminder escalation delivery,
+      and the smartedit/retention/sourceprint/identities/
+      picker/attach/planner/escalate surfaces on real
+      Windows/macOS incl. high-DPI, screen reader, es/fr/de
+      native review. VM proof: unit tests and
+      Light/Dark/Glass screenshots only.

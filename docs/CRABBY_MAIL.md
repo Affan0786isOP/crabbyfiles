@@ -627,3 +627,53 @@ JMAP: `crates/crabby-mail/src/jmap.rs` is a bounded RFC 8620/8621 client plannin
   `smart_folder_assess`, `account_diagnostics` (sensitive
   reads, assess/plan only) and `contact_merge_apply`,
   `mailbox_import_apply` (sensitive, always-confirm).
+
+## Leap-33: query editing, retention, source/print, identities
+
+- **Smart-query editing + mailbox files GUI**
+  (`src/leap33.rs` + `src/leap33_gui.rs`, `--view smartedit`):
+  editable query with live validation against the search
+  operators; the inline error names the bad operator and
+  Save is refused while invalid; built-ins refuse edit.
+  Import: path entry, dry-run report with quarantine rows
+  and dedupe counts, confirmed apply bound to the dry-run
+  file hash/byte length (a changed file refuses). Export
+  writes mbox + `.manifest.json`; diagnostics export copies
+  a redacted summary to the clipboard and writes a redacted
+  report file. Existing targets always need a second
+  confirming click; nothing overwrites silently.
+- **Retention/archive policies** (`FolderPolicyBook`,
+  persisted in the store, re-validated on load): per-folder
+  age/size rules, legal hold (book list or `legal-hold`
+  label), flagged/unread exemptions, drafts/outbox/trash/
+  future-dated never affected, dry-run rows with verdicts,
+  confirmed apply moves to Archive/Trash only and re-checks
+  legal hold; never permanent delete, never auto-run;
+  0-day/0-byte policies refused. JSON export/import
+  re-validated. `--view retention`.
+- **Source inspector + print** (`--view sourceprint`):
+  headers reconstructed from stored fields with an explicit
+  note that the raw RFC 5322 block is not retained;
+  SPF/DKIM/DMARC summary from recorded results; redacted
+  copy shortens addresses and strips Autocrypt key material
+  and goes to the real clipboard. Print preview lists
+  headers/body/attachments with a page estimate and exports
+  escaped standalone HTML (no scripts/remote refs) with
+  overwrite confirm; printing itself is the OS dialog.
+- **Identities/signatures** (`IdentityBook`, persisted
+  re-validated, `--view identities`): multiple identities
+  binding display name, email, reply-to, signature and
+  crypto default (none/S/MIME sign/encrypt/PGP sign/encrypt)
+  with readiness linked to the S/MIME cert store and PGP
+  default; signature preview via the existing Signature
+  type; private-key material in a signature is refused and
+  no private keys are stored. JSON export/import validated.
+  GUI add creates a validated placeholder identity and cycles
+  the crypto default; full field editing is via JSON import
+  or the agent upsert verb.
+- **Agent facade (Leap-33)**: `smart_query_validate`,
+  `retention_policy_list`, `retention_dry_run`,
+  `message_source_inspect`, `print_preview_plan`,
+  `identity_list` (sensitive reads, assess/plan only, no
+  file writes) and `retention_apply`, `identity_upsert`
+  (sensitive, always-confirm).

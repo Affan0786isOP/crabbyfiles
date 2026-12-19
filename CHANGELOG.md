@@ -7,6 +7,47 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Mail query/retention/source/identities; Calendar picker/attachments/planner/travel/escalation (2026-12-19)
+- **Leap-32 GUI gaps closed**: smart-folder query text
+  editing with live operator validation (inline error names
+  the bad operator, save only when valid); mailbox import
+  GUI apply bound to the dry-run file hash (changed file
+  refuses) with quarantine list and dedupe counts; export
+  GUI writes mbox + manifest and diagnostics export writes
+  a redacted report + copy-summary, both overwrite-confirm
+  and never silent; resource booking event picker with
+  conflict check before confirm and sharing new-invitee
+  creation (address + role, Owner excluded).
+- **Mail**: per-folder retention/archive policies (age/size
+  rules, legal-hold/flagged/unread exemptions, dry-run
+  report, confirmed apply to Archive/Trash only, never
+  permanent delete, never auto-run); message source/header
+  inspector (headers reconstructed from stored fields --
+  raw RFC 5322 block is not retained, stated in the UI --
+  authentication summary, redacted copy to clipboard);
+  print preview model with escaped standalone HTML export
+  (printing itself is the OS dialog); identity/signatures
+  manager (multiple identities, signature + reply-to +
+  S/MIME/PGP crypto defaults linked to readiness, preview,
+  validated JSON, persisted re-validated, no private keys;
+  GUI add creates a validated placeholder identity, full
+  field editing is via JSON/agent upsert).
+- **Calendar**: event attachments (file references + inline
+  small files with caps, ATTACH URI/inline export, scan
+  state honest unknown until a scanner reports); advanced
+  search filters (text/attendee/location/category/date
+  range) with saved filter sets; week planner move/resize
+  plan with conflict re-check and keyboard alternative
+  (arrows move, Shift+arrows resize; GUI target is the next
+  event from focus); timezone travel mode (home + travel
+  dual display, all-day/floating never converted,
+  departure/arrival leg model with airport codes);
+  reminder escalation (multiple reminders per event,
+  snooze raises level, dismiss/overdue states persisted).
+- Eighteen agent verbs (Mail 8, Calendar 10; mutating
+  always-confirm, rest assess/plan, all sensitive, agent
+  file writes none); P1 pin 384 -> 402.
+
 ### Mail contacts/import/smart/diagnostics; Calendar resources/sharing/year (2026-12-19)
 - **Contacts completion**: BDAY/ANNIVERSARY (incl. yearless
   `--MM-DD`), distinct CATEGORIES and PHOTO reference

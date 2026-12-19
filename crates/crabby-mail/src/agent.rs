@@ -3218,6 +3218,234 @@ impl AgentApi {
         Ok((diag, steps))
     }
 
+    /// Leap-33 validate smart-folder query text (error
+    /// names the bad operator). Assess only.
+    pub fn smart_query_validate(&mut self, query: &str, now: i64) -> Result<bool, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "smart_query_validate",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let result = crate::leap33::validate_smart_query(query);
+        self.log(
+            now,
+            "smart_query_validate",
+            match &result {
+                Ok(()) => format!("query {query:?} valid"),
+                Err(e) => e.clone(),
+            },
+            result.is_ok(),
+            "assess only; nothing saved",
+        );
+        result.map(|()| true)
+    }
+
+    /// Leap-33 list per-folder retention policies + legal
+    /// holds. Read only.
+    pub fn retention_policy_list(
+        &mut self,
+        now: i64,
+    ) -> Result<crate::leap33::FolderPolicyBook, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "retention_policy_list",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let out = self.store.folder_policies.clone();
+        self.log(
+            now,
+            "retention_policy_list",
+            out.summary(),
+            true,
+            "read-only list",
+        );
+        Ok(out)
+    }
+
+    /// Leap-33 retention dry-run (affected/exempt rows).
+    /// Plan only; nothing moved.
+    pub fn retention_dry_run(
+        &mut self,
+        now: i64,
+    ) -> Result<crate::leap33::RetentionDryRun, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "retention_dry_run",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let run = self.store.folder_policies.dry_run(&self.store, now);
+        self.log(
+            now,
+            "retention_dry_run",
+            run.summary(),
+            true,
+            "dry-run; nothing moved",
+        );
+        Ok(run)
+    }
+
+    /// Leap-33 confirmed retention apply (Archive/Trash
+    /// only, legal hold exempt, never permanent delete).
+    /// Always-confirm.
+    pub fn retention_apply(
+        &mut self,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(usize, usize, usize), String> {
+        self.gate("retention_apply", confirmed, now)?;
+        let book = self.store.folder_policies.clone();
+        let out = book.apply(&mut self.store, now, true)?;
+        self.log(
+            now,
+            "retention_apply",
+            format!("archived {}, trashed {}, skipped {}", out.0, out.1, out.2),
+            true,
+            "move messages back to undo; nothing permanently deleted",
+        );
+        Ok(out)
+    }
+
+    /// Leap-33 message source/header inspection with
+    /// authentication summary (redacted copy available).
+    /// Sensitive read.
+    pub fn message_source_inspect(
+        &mut self,
+        message_id: &str,
+        now: i64,
+    ) -> Result<crate::leap33::SourceInspection, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "message_source_inspect",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let msg = self
+            .store
+            .message(message_id)
+            .ok_or_else(|| format!("no message {message_id}"))?;
+        let out = crate::leap33::inspect_message_source(msg);
+        self.log(
+            now,
+            "message_source_inspect",
+            out.summary(),
+            true,
+            "read-only inspection",
+        );
+        Ok(out)
+    }
+
+    /// Leap-33 print-preview plan (headers/body/attachments,
+    /// escaped HTML length). Plan only; no file writes.
+    pub fn print_preview_plan(
+        &mut self,
+        message_id: &str,
+        now: i64,
+    ) -> Result<crate::leap33::PrintPreview, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "print_preview_plan",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let msg = self
+            .store
+            .message(message_id)
+            .ok_or_else(|| format!("no message {message_id}"))?;
+        let out = crate::leap33::print_preview(msg);
+        self.log(
+            now,
+            "print_preview_plan",
+            out.summary(),
+            true,
+            "plan only; nothing printed or written",
+        );
+        Ok(out)
+    }
+
+    /// Leap-33 list identities/signatures with crypto
+    /// readiness. Sensitive read; no private keys exist here.
+    pub fn identity_list(&mut self, now: i64) -> Result<Vec<crate::leap33::MailIdentity>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "identity_list",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let out = self.store.identities.identities.clone();
+        self.log(
+            now,
+            "identity_list",
+            self.store.identities.summary(),
+            true,
+            "read-only list",
+        );
+        Ok(out)
+    }
+
+    /// Leap-33 upsert an identity (validated JSON-shaped
+    /// fields). Always-confirm.
+    pub fn identity_upsert(
+        &mut self,
+        display_name: &str,
+        email: &str,
+        reply_to: &str,
+        signature_text: &str,
+        crypto_default: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.gate("identity_upsert", confirmed, now)?;
+        let id = self.store.identities.upsert(crate::leap33::MailIdentity {
+            id: String::new(),
+            display_name: display_name.into(),
+            email: email.into(),
+            reply_to: if reply_to.trim().is_empty() {
+                None
+            } else {
+                Some(reply_to.into())
+            },
+            signature_name: "Default".into(),
+            signature_text: signature_text.into(),
+            crypto_default: crate::leap33::CryptoDefault::parse(crypto_default),
+            is_default: false,
+        })?;
+        self.log(
+            now,
+            "identity_upsert",
+            format!("identity {id} saved"),
+            true,
+            "remove the identity to undo",
+        );
+        Ok(id)
+    }
+
     /// CardDAV configuration status (Leap-26). Status only:
     /// this facade holds no password and no transport, so
     /// live sync stays in the GUI Contacts dialog. The
@@ -3862,6 +4090,14 @@ impl AgentApi {
                 false,
                 read_reason.clone(),
             ),
+            info("smart_query_validate","Validate smart-folder operator query text; error names the bad operator; assess only",p.can_read,false,read_reason.clone()),
+            info("retention_policy_list","List per-folder retention/archive policies and legal holds; read only",p.can_read,false,read_reason.clone()),
+            info("retention_dry_run","Retention dry-run: affected/exempt messages with reasons; plan only, nothing moved",p.can_read,false,read_reason.clone()),
+            info("retention_apply","Apply retention policies (Archive/Trash only, legal hold exempt, never permanent delete); always-confirm",p.can_control,true,control_reason.clone()),
+            info("message_source_inspect","Inspect message headers and authentication results with redacted copy; sensitive read",p.can_read,false,read_reason.clone()),
+            info("print_preview_plan","Print-preview plan with escaped HTML model; plan only, no file writes",p.can_read,false,read_reason.clone()),
+            info("identity_list","List identities/signatures with reply-to and crypto readiness; sensitive read, no private keys",p.can_read,false,read_reason.clone()),
+            info("identity_upsert","Create or update an identity/signature with crypto default; always-confirm",p.can_control,true,control_reason.clone()),
             info(
                 "carddav_status",
                 "CardDAV configuration status (server, collection, last sync/error; no password held, no live sync in this facade)",
@@ -5730,6 +5966,81 @@ mod tests {
             "smart_folder_list",
             "smart_folder_assess",
             "account_diagnostics",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name),
+                "{name} advertised"
+            );
+        }
+    }
+    #[test]
+    fn leap33_verbs_gate_and_work() {
+        let now = 1_797_422_400;
+        let perms = AgentPermissions {
+            can_control: true,
+            ..AgentPermissions::default()
+        };
+        let (mut api, _account, inbox) = demo_api(perms);
+        assert!(api.smart_query_validate("is:unread", now).unwrap());
+        assert!(api.smart_query_validate("bogus:x", now).is_err());
+        api.store
+            .folder_policies
+            .upsert(crate::leap33::FolderPolicy {
+                folder_id: inbox.clone(),
+                enabled: true,
+                older_than_days: Some(1),
+                min_size_bytes: None,
+                outcome: crate::leap33::RetentionOutcome::Archive,
+                exempt_flagged: true,
+                exempt_unread: true,
+            })
+            .unwrap();
+        assert_eq!(api.retention_policy_list(now).unwrap().policies.len(), 1);
+        let _run = api.retention_dry_run(now).unwrap();
+        assert!(api.retention_apply(false, now).is_err());
+        assert!(api.retention_apply(true, now).is_ok());
+        let mid = api.store.messages[0].id.clone();
+        assert!(!api
+            .message_source_inspect(&mid, now)
+            .unwrap()
+            .headers
+            .is_empty());
+        assert!(api
+            .print_preview_plan(&mid, now)
+            .unwrap()
+            .to_html()
+            .contains("<html>"));
+        assert!(api
+            .identity_upsert(
+                "Demo",
+                "demo2@example.com",
+                "",
+                "Demo",
+                "smime-sign",
+                false,
+                now
+            )
+            .is_err());
+        api.identity_upsert(
+            "Demo",
+            "demo2@example.com",
+            "",
+            "Demo",
+            "smime-sign",
+            true,
+            now,
+        )
+        .unwrap();
+        assert_eq!(api.identity_list(now).unwrap().len(), 1);
+        for name in [
+            "smart_query_validate",
+            "retention_policy_list",
+            "retention_dry_run",
+            "retention_apply",
+            "message_source_inspect",
+            "print_preview_plan",
+            "identity_list",
+            "identity_upsert",
         ] {
             assert!(
                 api.actions().iter().any(|a| a.name == name),

@@ -222,6 +222,8 @@ pub struct StoreMeta {
     pub resources_json: String,
     /// Leap-32 sharing invitees/delegation as JSON; empty = none.
     pub sharing_json: String,
+    /// Leap-33 attachments/filters/travel/escalations JSON.
+    pub leap33_json: String,
 }
 
 impl Default for StoreMeta {
@@ -243,6 +245,7 @@ impl Default for StoreMeta {
             working_hours_json: String::new(),
             resources_json: String::new(),
             sharing_json: String::new(),
+            leap33_json: String::new(),
         }
     }
 }
@@ -362,6 +365,9 @@ pub fn serialize_store_with_meta(store: &CalendarStore, meta: &StoreMeta) -> Str
     }
     if !meta.sharing_json.is_empty() {
         out.push_str(&format!("meta-sharing\t{}\n", escape(&meta.sharing_json)));
+    }
+    if !meta.leap33_json.is_empty() {
+        out.push_str(&format!("meta-leap33\t{}\n", escape(&meta.leap33_json)));
     }
     if !meta.reminder_state.is_empty() {
         out.push_str(&format!(
@@ -765,6 +771,11 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                 let text = unescape(fields[1]).map_err(&at)?;
                 let (book, _) = crate::leap32::SharingBook::deserialize(&text);
                 meta.sharing_json = book.export_json();
+            }
+            "meta-leap33" if fields.len() == 2 => {
+                let text = unescape(fields[1]).map_err(&at)?;
+                let (state, _) = crate::leap33::Leap33State::deserialize(&text);
+                meta.leap33_json = state.export_json();
             }
             "meta-reminders" if fields.len() == 2 => {
                 meta.reminder_state = unescape(fields[1]).map_err(&at)?;
@@ -1832,6 +1843,7 @@ mod tests {
             working_hours_json: String::new(),
             resources_json: String::new(),
             sharing_json: String::new(),
+            leap33_json: String::new(),
         };
         let (back, back_meta) =
             deserialize_store_with_meta(&serialize_store_with_meta(&store, &meta)).unwrap();

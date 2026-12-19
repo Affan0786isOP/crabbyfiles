@@ -2681,3 +2681,76 @@ mod leap32_i18n_tests {
         assert_eq!(leap32_str("en", "missing_key"), "missing_key");
     }
 }
+
+/// Leap-33 strings (picker/invitee, attachments, filters,
+/// planner, travel, escalation). Same contract as leap32.
+pub fn leap33_str(tag: &str, key: &'static str) -> &'static str {
+    let row: (&str, &str, &str, &str) = match key {
+        "picker" => ("Book", "Reservar", "Réserver", "Buchen"),
+        "picker_title" => ("Book a resource for an event", "Reservar recurso para un evento", "Réserver une ressource", "Ressource für Ereignis buchen"),
+        "picker_hint" => ("Choose an event and a resource; conflicts are checked before you confirm. New invitees are local records; no invite is sent and owner cannot be granted.", "Elige evento y recurso; los conflictos se revisan antes de confirmar. Los invitados son registros locales; no se envía invitación ni se concede propietario.", "Choisissez événement et ressource ; conflits vérifiés avant confirmation. Invités locaux ; aucune invitation envoyée, propriétaire non accordé.", "Ereignis und Ressource wählen; Konflikte vor Bestätigung prüfen. Eingeladene sind lokale Einträge; keine Einladung, kein Besitzer."),
+        "attach" => ("Files", "Archivos", "Fichiers", "Dateien"),
+        "attach_title" => ("Event attachments and search", "Adjuntos y búsqueda de eventos", "Pièces jointes et recherche", "Anhänge und Ereignissuche"),
+        "attach_hint" => ("Attach file references or small inline files with caps; scan state stays unknown until a scanner reports. Advanced filters cover text, attendee, location, category and dates.", "Adjunta referencias o archivos pequeños con límites; el escaneo es desconocido hasta que un escáner informe. Filtros por texto, asistente, lugar, categoría y fechas.", "Références ou petits fichiers avec limites ; scan inconnu jusqu'au rapport. Filtres texte, participant, lieu, catégorie, dates.", "Referenzen oder kleine Dateien mit Limits; Scan unbekannt bis Bericht. Filter für Text, Teilnehmer, Ort, Kategorie, Daten."),
+        "planner" => ("Planner", "Planificador", "Planificateur", "Planer"),
+        "planner_title" => ("Week planner and travel", "Planificador semanal y viaje", "Planificateur et voyage", "Wochenplaner und Reise"),
+        "planner_hint" => ("Move or resize with conflict re-check, by drag plan or keyboard. Travel mode shows home and travel zones; all-day and floating times never shift.", "Mueve o redimensiona con revisión de conflictos, por arrastre o teclado. El modo viaje muestra zonas; todo el día y flotante no cambian.", "Déplacez avec revérification des conflits, par glisser ou clavier. Mode voyage : zones domicile et voyage ; journée entière inchangée.", "Verschieben mit Konfliktprüfung, per Drag-Plan oder Tastatur. Reisemodus zeigt Heimat- und Reisezone; Ganztag bleibt."),
+        "escalate" => ("Remind", "Recordar", "Rappels", "Erinnern"),
+        "escalate_title" => ("Reminder escalation", "Escalada de recordatorios", "Escalade des rappels", "Erinnerungs-Eskalation"),
+        "escalate_hint" => ("Every reminder per event with snooze, dismiss and overdue states. Snoozing raises the escalation level; dismissed reminders stay listed.", "Cada recordatorio con posponer, descartar y vencido. Posponer sube el nivel; los descartados siguen listados.", "Chaque rappel avec report, rejet et retard. Reporter augmente le niveau ; les rejetés restent listés.", "Jede Erinnerung mit Schlummern, Verwerfen und Überfällig. Schlummern erhöht die Stufe; Verworfene bleiben sichtbar."),
+        "picker_book" => ("Check and book", "Revisar y reservar", "Vérifier et réserver", "Prüfen und buchen"),
+        "invitee_add" => ("Add invitee", "Añadir invitado", "Ajouter un invité", "Einladen"),
+        "attach_add" => ("Attach file", "Adjuntar archivo", "Joindre un fichier", "Datei anhängen"),
+        "filter_save" => ("Save filter", "Guardar filtro", "Enregistrer le filtre", "Filter speichern"),
+        "planner_move" => ("Move later", "Mover después", "Déplacer plus tard", "Später verschieben"),
+        "travel_toggle" => ("Travel mode", "Modo viaje", "Mode voyage", "Reisemodus"),
+        "remind_snooze" => ("Snooze", "Posponer", "Reporter", "Schlummern"),
+        "remind_dismiss" => ("Dismiss", "Descartar", "Rejeter", "Verwerfen"),
+        "close" => ("Close", "Cerrar", "Fermer", "Schließen"),
+        _ => return key,
+    };
+    match tag {
+        "es" => row.1,
+        "fr" => row.2,
+        "de" => row.3,
+        _ => row.0,
+    }
+}
+
+#[cfg(test)]
+mod leap33_i18n_tests {
+    use super::leap33_str;
+
+    #[test]
+    fn leap33_strings_exist_in_every_locale() {
+        for key in [
+            "picker",
+            "picker_title",
+            "picker_hint",
+            "attach",
+            "attach_title",
+            "attach_hint",
+            "planner",
+            "planner_title",
+            "planner_hint",
+            "escalate",
+            "escalate_title",
+            "escalate_hint",
+            "picker_book",
+            "invitee_add",
+            "attach_add",
+            "filter_save",
+            "planner_move",
+            "travel_toggle",
+            "remind_snooze",
+            "remind_dismiss",
+            "close",
+        ] {
+            for tag in ["en", "es", "fr", "de"] {
+                let s = leap33_str(tag, key);
+                assert!(!s.is_empty() && s != key, "{tag} {key}");
+            }
+        }
+        assert_eq!(leap33_str("en", "missing_key"), "missing_key");
+    }
+}
