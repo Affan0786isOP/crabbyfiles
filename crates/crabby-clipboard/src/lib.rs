@@ -52,7 +52,13 @@
 //! typo-tolerant fuzzy search with suggestions,
 //! cross-device handoff planning (channels, frames,
 //! resume), and retention scheduling (per-kind TTLs,
-//! grace, quiet hours, pin review).
+//! grace, quiet hours, pin review), and Leap-13 depth:
+//! payload compression (LZ77 + length-limited Huffman
+//! container), cron expression parsing/projection with
+//! collision scans, braille/Morse/NATO transcription for
+//! accessibility and dictation, and structured-data
+//! conversion (JSON/YAML/TOML subsets) with JSONPath-lite
+//! queries.
 //!
 //! Pure Rust, no new dependencies. The GUI binary (`main.rs`)
 //! captures/copies through the platform clipboard and renders
@@ -71,7 +77,10 @@ pub mod capture;
 pub mod cards;
 pub mod codec;
 pub mod collections;
+pub mod compress;
 pub mod convert;
+pub mod cronlite;
+pub mod dataquery;
 pub mod dlp;
 pub mod exchange;
 pub mod fingerprint;
@@ -99,6 +108,7 @@ pub mod share;
 pub mod storage;
 pub mod structured;
 pub mod syncproto;
+pub mod transcribe;
 pub mod transform;
 pub mod vault;
 pub use crabby_suite_ui::png;
@@ -312,4 +322,24 @@ pub use schedule::{
     compare_schedules, defer_out_of_quiet, in_quiet_hours, next_prune_instants, schedule_entry,
     schedule_report, DayBucket, EntrySchedule, PolicyOutcome, RuleScope, ScheduleComparison,
     SchedulePolicy, ScheduleReport, Stage, TtlRule, MAX_PROJECTION_DAYS,
+};
+
+pub use compress::{
+    compress_bytes, compress_entry, compress_text, decompress_bytes, decompress_to_text,
+    history_compression_report, CompressMode, CompressReport, HistoryCompressionReport,
+    MAX_COMPRESS_INPUT_BYTES, MAX_DECOMPRESS_OUTPUT_BYTES,
+};
+pub use cronlite::{
+    cron_collisions, cron_report_for_entry, CronCollision, CronCollisionReport, CronExpr,
+    CronGapStats, CronReport, MAX_CRON_NEXT,
+};
+pub use dataquery::{
+    convert_data, convert_entry_data, detect_format, emit_data, parse_data, parse_json, parse_toml,
+    parse_yaml, query_data, query_entry_data, DataFormat, DataQueryHit, DataQueryOutcome,
+    DataValue, ParseOutcome, MAX_DATA_INPUT_BYTES, MAX_QUERY_RESULTS,
+};
+pub use transcribe::{
+    from_braille, from_morse, from_nato, morse_timing, spoken_form, to_braille, to_morse, to_nato,
+    transcribe_entry, transcribe_text, MorseTiming, TranscribeMode, Transcription,
+    MAX_TRANSCRIBE_BYTES,
 };
