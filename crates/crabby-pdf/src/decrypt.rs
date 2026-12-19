@@ -517,24 +517,36 @@ fn parse_indirect_end(
     offset: usize,
     length_of: &dyn Fn(u32) -> Option<usize>,
 ) -> Result<(u32, RawObject, usize)> {
+    parse_indirect_end_pos(data, offset, length_of).0
+}
+
+/// [`parse_indirect_end`] plus bytes consumed even on failure,
+/// so the plain scan can budget total failed-parse work.
+fn parse_indirect_end_pos(
+    data: &[u8],
+    offset: usize,
+    length_of: &dyn Fn(u32) -> Option<usize>,
+) -> (Result<(u32, RawObject, usize)>, usize) {
     let mut lex = Lexer::new(data, offset);
-    let num: u32 = lex
-        .keyword()
-        .and_then(|t| t.parse().ok())
-        .ok_or_else(|| corrupt("object header missing"))?;
-    let gen: u16 = lex
-        .keyword()
-        .and_then(|t| t.parse().ok())
-        .ok_or_else(|| corrupt("object generation missing"))?;
-    if lex.keyword().as_deref() != Some("obj") {
-        return Err(corrupt("object header missing 'obj'"));
-    }
-    let value = lex.value(0)?;
-    // Optional stream body.
-    lex.skip_ws();
-    let mut end_pos = lex.pos;
-    let stream =
-        if data[lex.pos..].starts_with(b"stream") && !data[lex.pos..].starts_with(b"streamline") {
+    let result = (|lex: &mut Lexer<'_>| -> Result<(u32, RawObject, usize)> {
+        let num: u32 = lex
+            .keyword()
+            .and_then(|t| t.parse().ok())
+            .ok_or_else(|| corrupt("object header missing"))?;
+        let gen: u16 = lex
+            .keyword()
+            .and_then(|t| t.parse().ok())
+            .ok_or_else(|| corrupt("object generation missing"))?;
+        if lex.keyword().as_deref() != Some("obj") {
+            return Err(corrupt("object header missing 'obj'"));
+        }
+        let value = lex.value(0)?;
+        // Optional stream body.
+        lex.skip_ws();
+        let mut end_pos = lex.pos;
+        let stream = if data[lex.pos..].starts_with(b"stream")
+            && !data[lex.pos..].starts_with(b"streamline")
+        {
             let mut start = lex.pos + "stream".len();
             if data[start..].starts_with(b"\r\n") {
                 start += 2;
@@ -569,7 +581,14 @@ fn parse_indirect_end(
         } else {
             None
         };
-    Ok((num, RawObject { gen, value, stream }, end_pos))
+        Ok((num, RawObject { gen, value, stream }, end_pos))
+    })(&mut lex);
+    let consumed = lex.pos.saturating_sub(offset);
+    let consumed = match &result {
+        Ok((_, _, end)) => consumed.max(end.saturating_sub(offset)),
+        Err(_) => consumed,
+    };
+    (result, consumed)
 }
 
 fn startxref_candidates(data: &[u8]) -> Vec<usize> {
@@ -816,10 +835,17 @@ fn read_xref_section(
             return Err(corrupt("xref stream has invalid /W"));
         }
         let entry_len: usize = w.iter().sum();
-        let size = dict_get(&dict, b"Size")
-            .and_then(Value::as_int)
-            .unwrap_or(0)
-            .max(0) as usize;
+        // /Size is required and must be a non-negative integer;
+        // a present-but-invalid /Index (non-array, empty, odd,
+        // non-integer entries) is corrupt, never a silent
+        // [0 /Size] default -- mirroring the scan layer.
+        let size = match dict_get(&dict, b"Size") {
+            Some(v) => v
+                .as_int()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| corrupt("xref stream /Size is not a non-negative integer"))?,
+            None => return Err(corrupt("xref stream missing /Size")),
+        };
         let index: Vec<(usize, usize)> = match dict_get(&dict, b"Index") {
             Some(Value::Array(items)) => {
                 let nums: Vec<usize> = items
@@ -827,12 +853,13 @@ fn read_xref_section(
                     .map(|v| v.as_int().and_then(|n| usize::try_from(n).ok()))
                     .collect::<Option<Vec<_>>>()
                     .ok_or_else(|| corrupt("xref stream has invalid /Index"))?;
-                if nums.len() % 2 != 0 {
+                if nums.is_empty() || nums.len() % 2 != 0 {
                     return Err(corrupt("xref stream has invalid /Index"));
                 }
                 nums.chunks_exact(2).map(|p| (p[0], p[1])).collect()
             }
-            _ => vec![(0, size)],
+            Some(_) => return Err(corrupt("xref stream has invalid /Index")),
+            None => vec![(0, size)],
         };
         let mut total: usize = 0;
         for (first, count) in &index {
@@ -880,15 +907,24 @@ fn read_xref_section(
                 let kind = field(e, w[0], 1);
                 let f2 = field(&e[w[0]..], w[1], 0);
                 let f3 = field(&e[w[0] + w[1]..], w[2], 0);
+                // Checked casts: field widths may be 8 bytes,
+                // and truncating a hostile stream/index/generation
+                // would wrap it onto a different object instead
+                // of refusing the entry (scan layer parity).
                 let entry = match kind {
                     0 => Entry::Free,
                     1 => Entry::Normal {
-                        offset: f2 as usize,
-                        gen: f3 as u16,
+                        offset: usize::try_from(f2)
+                            .map_err(|_| corrupt("xref stream offset is too large"))?,
+                        gen: u16::try_from(f3)
+                            .map_err(|_| corrupt("xref stream generation is too large"))?,
                     },
                     2 => Entry::Compressed {
-                        stm: f2 as u32,
-                        index: f3 as u32,
+                        stm: u32::try_from(f2).map_err(|_| {
+                            corrupt("xref stream object-stream number is too large")
+                        })?,
+                        index: u32::try_from(f3)
+                            .map_err(|_| corrupt("xref stream index is too large"))?,
                     },
                     other => {
                         return Err(corrupt(format!(
@@ -910,15 +946,32 @@ fn read_xref_section(
 fn plain_scan(data: &[u8]) -> (BTreeMap<u32, RawObject>, Vec<Vec<(Vec<u8>, Value)>>) {
     let mut objects = BTreeMap::new();
     let mut i = 0;
+    // Total bytes lexed across failed candidates. A file of
+    // unterminated `N 0 obj << /A [1 1 1 ...` headers makes
+    // every candidate lex to EOF before failing: retrying at
+    // each header is quadratic. Successful objects jump past
+    // their extent, so only failures charge the budget; past
+    // it the fallback stops (the xref path, when present, has
+    // already supplied the real objects).
+    let mut failure_budget = data.len().saturating_mul(4).saturating_add(1 << 20);
     while i < data.len() {
         if data[i].is_ascii_digit() && (i == 0 || matches!(data[i - 1], b'\n' | b'\r')) {
-            if let Ok((num, obj, end)) = parse_indirect_end(data, i, &|_| None) {
-                objects.insert(num, obj);
-                // Jump past this object: reparsing every digit
-                // line inside its stream is quadratic on a
-                // hostile file.
-                i = end.max(i + 1);
-                continue;
+            let (result, consumed) = parse_indirect_end_pos(data, i, &|_| None);
+            match result {
+                Ok((num, obj, end)) => {
+                    objects.insert(num, obj);
+                    // Jump past this object: reparsing every digit
+                    // line inside its stream is quadratic on a
+                    // hostile file.
+                    i = end.max(i + 1);
+                    continue;
+                }
+                Err(_) => {
+                    failure_budget = failure_budget.saturating_sub(consumed);
+                    if failure_budget == 0 {
+                        break;
+                    }
+                }
             }
         }
         i += 1;
@@ -998,6 +1051,20 @@ fn parse_structure(data: &[u8]) -> Structure {
 impl Structure {
     fn trailer_value(&self, key: &[u8]) -> Option<&Value> {
         self.trailers.iter().find_map(|t| dict_get(t, key))
+    }
+
+    /// The effective `/Encrypt` value: any non-null entry in
+    /// any trailer wins (newest trailer first, first non-null
+    /// within it), mirroring the scan/bake layers. Duplicate
+    /// keys are undefined by the spec, and a planted
+    /// `/Encrypt null` after the real dictionary must not mask
+    /// encryption here while the scan layer reports it.
+    fn encrypt_value(&self) -> Option<&Value> {
+        self.trailers.iter().find_map(|t| {
+            t.iter()
+                .find(|(k, v)| k == b"Encrypt" && !matches!(v, Value::Null))
+                .map(|(_, v)| v)
+        })
     }
 
     /// Resolve an indirect object (xref entry first, then the
@@ -1660,14 +1727,13 @@ pub(crate) fn aes_cbc_encrypt_raw(key: &[u8], iv: &[u8; 16], data: &[u8]) -> Vec
 /// callers can run this unconditionally on open.
 pub fn decrypt_pdf(data: &[u8], password: &[u8]) -> Result<Option<DecryptedPdf>> {
     let structure = parse_structure(data);
-    let Some(encrypt_value) = structure.trailer_value(b"Encrypt").cloned() else {
+    // `/Encrypt null` (alone) is how some producers spell
+    // "not encrypted"; `encrypt_value` already ignores null
+    // entries, including a planted duplicate masking a real
+    // encryption dictionary.
+    let Some(encrypt_value) = structure.encrypt_value().cloned() else {
         return Ok(None);
     };
-    // `/Encrypt null` is how some producers spell "not
-    // encrypted"; it is not a corrupt encryption dictionary.
-    if matches!(encrypt_value, Value::Null) {
-        return Ok(None);
-    }
     let (encrypt_dict, encrypt_num) = match &encrypt_value {
         Value::Dict(d) => (d.clone(), None),
         Value::Ref(num, _) => {
@@ -2589,6 +2655,50 @@ mod tests {
                 matches!(entries.get(&5), Some(Entry::Normal { .. })),
                 "{name}: this revision's table entry for 5 survives: {:?}",
                 entries.get(&5)
+            );
+        }
+    }
+
+    #[test]
+    fn xref_stream_wide_fields_do_not_wrap() {
+        // /W [1 8 8] type-2 entry whose object-stream number
+        // is 2^32 + 5: truncating to u32 would wrap it onto
+        // object stream 5 instead of refusing the entry.
+        let mut stream = vec![2u8];
+        stream.extend_from_slice(&(u32::MAX as u64 + 6).to_be_bytes());
+        stream.extend_from_slice(&0u64.to_be_bytes());
+        let mut pdf = b"%PDF-1.5\n".to_vec();
+        let xref_at = pdf.len();
+        pdf.extend_from_slice(
+            format!(
+                "9 0 obj\n<< /Type /XRef /Size 1 /Root 1 0 R /W [1 8 8] \
+                 /Length {} >>\nstream\n",
+                stream.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&stream);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        let mut entries = BTreeMap::new();
+        let err = read_xref_section(&pdf, xref_at, &mut entries).unwrap_err();
+        assert!(err.to_string().contains("too large"), "{err}");
+        // Present-but-invalid /Index and missing /Size refuse
+        // instead of defaulting.
+        for dict in [
+            "<< /Type /XRef /Size 1 /W [1 1 1] /Index [] /Length 3 >>",
+            "<< /Type /XRef /Size 1 /W [1 1 1] /Index 5 /Length 3 >>",
+            "<< /Type /XRef /W [1 1 1] /Length 3 >>",
+            "<< /Type /XRef /Size -1 /W [1 1 1] /Length 3 >>",
+        ] {
+            let mut pdf = b"%PDF-1.5\n".to_vec();
+            let xref_at = pdf.len();
+            pdf.extend_from_slice(format!("9 0 obj\n{dict}\nstream\n").as_bytes());
+            pdf.extend_from_slice(&[1, 0, 0]);
+            pdf.extend_from_slice(b"\nendstream\nendobj\n");
+            let mut entries = BTreeMap::new();
+            assert!(
+                read_xref_section(&pdf, xref_at, &mut entries).is_err(),
+                "{dict}"
             );
         }
     }

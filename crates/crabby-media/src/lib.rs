@@ -118,6 +118,8 @@ pub(crate) mod cea608;
 pub(crate) mod cea708;
 pub mod celt;
 pub mod celt_synth;
+#[cfg(test)]
+mod corpus_tests;
 pub mod decoder;
 pub mod demo;
 pub mod dsp;

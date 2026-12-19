@@ -498,9 +498,9 @@ fn dict_span(text: &str, start: usize) -> Option<(usize, usize)> {
 /// `/SigFlags 3`. `dict` is the dict text including `<< >>`.
 fn merge_acroform_dict(dict: &str, widget: u32) -> Result<String> {
     let mut out = dict.to_string();
-    match out.find("/Fields") {
-        Some(at) => {
-            let after = out[at + "/Fields".len()..].trim_start();
+    match crate::scan::find_key_span(&out, "/Fields") {
+        Some((_, end)) => {
+            let after = out[end..].trim_start();
             if !after.starts_with('[') {
                 return err("existing /AcroForm /Fields is not a direct array; refusing to merge");
             }
@@ -532,11 +532,11 @@ fn merge_acroform_dict(dict: &str, widget: u32) -> Result<String> {
             out.insert_str(at, &format!(" /Fields [{widget} 0 R] "));
         }
     }
-    match out.find("/SigFlags") {
-        Some(at) => {
-            let rest = &out[at + "/SigFlags".len()..];
+    match crate::scan::find_key_span(&out, "/SigFlags") {
+        Some((_, end)) => {
+            let rest = &out[end..];
             let skipped = rest.len() - rest.trim_start().len();
-            let num_start = at + "/SigFlags".len() + skipped;
+            let num_start = end + skipped;
             let num_len = out[num_start..]
                 .chars()
                 .take_while(|c| c.is_ascii_digit())
@@ -601,7 +601,7 @@ pub fn sign_pdf(data: &[u8], req: &SignRequest) -> Result<Vec<u8>> {
         .clone();
 
     // Duplicate field names would make the new field ambiguous.
-    let has_acroform = catalog.contains("/AcroForm");
+    let has_acroform = crate::scan::has_name_token(&catalog, "AcroForm");
     match crate::forms::parse_form(data) {
         Ok(form) => {
             if form.fields.iter().any(|f| f.name == req.field_name) {
@@ -716,11 +716,11 @@ pub fn sign_pdf(data: &[u8], req: &SignRequest) -> Result<Vec<u8>> {
         ),
         None => return err("page dictionary is not a << >> dict"),
     };
-    write_obj(&mut out, page_obj, new_page.as_bytes());
+    write_obj(&mut out, page_obj, &crate::scan::latin1_bytes(&new_page));
 
     // Catalog / AcroForm.
-    if let Some(at) = catalog.find("/AcroForm") {
-        let after = catalog[at + "/AcroForm".len()..].trim_start();
+    if let Some((_, end)) = crate::scan::find_key_span(&catalog, "/AcroForm") {
+        let after = catalog[end..].trim_start();
         if after.starts_with("<<") {
             let dict_start = catalog.len() - after.len();
             let (_, dict_end) = dict_span(&catalog, dict_start)
@@ -732,14 +732,14 @@ pub fn sign_pdf(data: &[u8], req: &SignRequest) -> Result<Vec<u8>> {
                 merged,
                 &catalog[dict_end..]
             );
-            write_obj(&mut out, root, new_catalog.as_bytes());
+            write_obj(&mut out, root, &crate::scan::latin1_bytes(&new_catalog));
         } else if let Some(acro_obj) = parse_ref(after) {
             let acro_dict = objects
                 .get(&acro_obj)
                 .ok_or_else(|| SignError("AcroForm object not found".into()))?
                 .clone();
             let merged = merge_acroform_dict(&acro_dict, widget_obj)?;
-            write_obj(&mut out, acro_obj, merged.as_bytes());
+            write_obj(&mut out, acro_obj, &crate::scan::latin1_bytes(&merged));
         } else {
             return err("existing /AcroForm is neither a dict nor a reference; refusing to merge");
         }
@@ -752,7 +752,7 @@ pub fn sign_pdf(data: &[u8], req: &SignRequest) -> Result<Vec<u8>> {
             ),
             None => return err("catalog is not a << >> dict"),
         };
-        write_obj(&mut out, root, new_catalog.as_bytes());
+        write_obj(&mut out, root, &crate::scan::latin1_bytes(&new_catalog));
     }
 
     // Xref section + trailer chaining to the previous revision.
@@ -999,20 +999,59 @@ const SIGNATURE_OBJECT_WINDOW: usize = 4 * 1024 * 1024;
 /// the scan while more `/ByteRange` tokens remained, so the
 /// caller reports the unverified remainder instead of
 /// presenting a capped prefix as every signature.
+/// Next `/name` name token at/after `from`, any `#xx`
+/// spelling (`/Byte#52ange` is `/ByteRange`): (start, end).
+/// A raw substring search reads an escaped signature
+/// dictionary as an unsigned document. Comparison is
+/// allocation-free unless the token actually contains `#`.
+fn find_name_token(data: &[u8], from: usize, name: &str) -> Option<(usize, usize)> {
+    let mut i = from;
+    while i < data.len() {
+        if data[i] != b'/' {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        let name_start = i;
+        while i < data.len()
+            && !data[i].is_ascii_whitespace()
+            && !matches!(
+                data[i],
+                b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+            )
+        {
+            i += 1;
+        }
+        let token = &data[name_start..i];
+        if token == name.as_bytes()
+            || (token.contains(&b'#')
+                && crate::scan::unescape_name(&String::from_utf8_lossy(token)) == name)
+        {
+            return Some((start, i));
+        }
+    }
+    None
+}
+
 fn find_signatures(data: &[u8]) -> (Vec<([usize; 4], (usize, usize))>, bool) {
     let mut found = Vec::new();
     let mut search_from = 0;
     let mut tokens = 0usize;
     while found.len() < MAX_SIGNATURES && tokens < MAX_BYTERANGE_TOKENS {
-        let Some(rel) = find_subslice(&data[search_from..], b"/ByteRange") else {
+        let Some((at, token_end)) = find_name_token(data, search_from, "ByteRange") else {
             break;
         };
         tokens += 1;
-        let at = search_from + rel;
-        search_from = at + "/ByteRange".len();
-        let rest = &data[at + "/ByteRange".len()..];
+        search_from = token_end;
+        let rest = &data[token_end..];
         let rest_text = String::from_utf8_lossy(&rest[..rest.len().min(200)]);
-        let Some(open) = rest_text.find('[') else {
+        // The array must be the value, not some later array in
+        // the dictionary salvaged past a non-array value.
+        let Some(open) = rest_text
+            .find('[')
+            .filter(|&at| rest_text[..at].trim().is_empty())
+        else {
             continue;
         };
         let Some(close) = rest_text.find(']') else {
@@ -1045,29 +1084,38 @@ fn find_signatures(data: &[u8]) -> (Vec<([usize; 4], (usize, usize))>, bool) {
             .rposition(|w| w == b" obj")
             .map(|p| window_start + p + 4)
             .unwrap_or(window_start);
-        let contents_at =
-            find_subslice(&data[obj_start..obj_end], b"/Contents").map(|r| obj_start + r);
-        let Some(contents_at) = contents_at else {
+        let Some((contents_at, contents_end)) =
+            find_name_token(&data[..obj_end], obj_start, "Contents")
+        else {
             continue;
         };
-        let after = &data[contents_at + "/Contents".len()..obj_end];
-        let Some(lt) = after.iter().position(|&b| b == b'<') else {
+        let _ = contents_at;
+        let after = &data[contents_end..obj_end];
+        // The hex string must be the value, not a later `<...>`
+        // salvaged past a non-string /Contents.
+        let Some(lt) = after
+            .iter()
+            .position(|&b| b == b'<')
+            .filter(|&at| after[..at].iter().all(|b| b.is_ascii_whitespace()))
+        else {
             continue;
         };
         if after.get(lt + 1) == Some(&b'<') {
             continue; // a dict, not a hex string
         }
-        let hex_start = contents_at + "/Contents".len() + lt + 1;
+        let hex_start = contents_end + lt + 1;
         let Some(gt) = data[hex_start..obj_end].iter().position(|&b| b == b'>') else {
             continue;
         };
-        found.push((
-            [numbers[0], numbers[1], numbers[2], numbers[3]],
-            (hex_start, hex_start + gt),
-        ));
+        // A duplicate /ByteRange key naming the same Contents
+        // is one signature, not two reports.
+        let span = (hex_start, hex_start + gt);
+        if !found.iter().any(|(_, existing)| *existing == span) {
+            found.push(([numbers[0], numbers[1], numbers[2], numbers[3]], span));
+        }
     }
     let truncated = (found.len() >= MAX_SIGNATURES || tokens >= MAX_BYTERANGE_TOKENS)
-        && find_subslice(&data[search_from..], b"/ByteRange").is_some();
+        && find_name_token(data, search_from, "ByteRange").is_some();
     (found, truncated)
 }
 
