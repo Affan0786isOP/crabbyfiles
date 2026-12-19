@@ -159,14 +159,19 @@ pub(crate) fn read_frame_line<R: std::io::BufRead>(
     line: &mut String,
 ) -> std::io::Result<bool> {
     line.clear();
+    // Byte-based, not read_line: invalid UTF-8 is a malformed
+    // frame the caller answers with a parse error, not an I/O
+    // error that kills the session -- and never lossy-decoded,
+    // which would silently rewrite argument strings.
+    let mut bytes: Vec<u8> = Vec::new();
     let read = {
         let mut limited = std::io::Read::take(&mut *input, (MAX_JSON_BYTES + 2) as u64);
-        std::io::BufRead::read_line(&mut limited, line)?
+        std::io::BufRead::read_until(&mut limited, b'\n', &mut bytes)?
     };
     if read == 0 {
         return Ok(false);
     }
-    if !line.ends_with('\n') && line.len() > MAX_JSON_BYTES {
+    if !bytes.ends_with(b"\n") && bytes.len() > MAX_JSON_BYTES {
         // Oversized frame: drain to the newline (or EOF)
         // chunk-wise; the truncated prefix stays for the
         // parse error.
@@ -186,6 +191,12 @@ pub(crate) fn read_frame_line<R: std::io::BufRead>(
                 }
             }
         }
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => *line = text,
+        // Unparseable sentinel (control char): Json::parse
+        // refuses it, the session continues at the next line.
+        Err(_) => line.push('\u{0}'),
     }
     Ok(true)
 }
@@ -268,7 +279,12 @@ impl Parser<'_> {
                     self.expect(b':')?;
                     self.ws();
                     let val = self.value(depth + 1)?;
-                    map.insert(key, val);
+                    // Duplicate keys: last-wins would let one
+                    // frame carry two tokens / _dry_run values
+                    // for different readers. Refuse outright.
+                    if map.insert(key, val).is_some() {
+                        return Err("duplicate object key".into());
+                    }
                     self.ws();
                     match self.peek()? {
                         b',' => self.pos += 1,
@@ -345,20 +361,30 @@ impl Parser<'_> {
                         b'u' => {
                             let hi = self.hex4()?;
                             if (0xD800..0xDC00).contains(&hi) {
-                                // Surrogate pair.
+                                // Surrogate pair; an unpaired
+                                // surrogate must not silently
+                                // rewrite the string (U+FFFD
+                                // substitution would change the
+                                // argument the host acts on).
                                 if self.bytes.get(self.pos) == Some(&b'\\')
                                     && self.bytes.get(self.pos + 1) == Some(&b'u')
                                 {
                                     self.pos += 2;
                                     let lo = self.hex4()?;
-                                    let c =
-                                        0x10000 + ((hi - 0xD800) << 10) + lo.saturating_sub(0xDC00);
-                                    out.push(char::from_u32(c).unwrap_or('\u{FFFD}'));
+                                    if !(0xDC00..0xE000).contains(&lo) {
+                                        return Err("unpaired surrogate in string".into());
+                                    }
+                                    let c = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
+                                    out.push(
+                                        char::from_u32(c).ok_or("unpaired surrogate in string")?,
+                                    );
                                 } else {
-                                    out.push('\u{FFFD}');
+                                    return Err("unpaired surrogate in string".into());
                                 }
+                            } else if (0xDC00..0xE000).contains(&hi) {
+                                return Err("unpaired surrogate in string".into());
                             } else {
-                                out.push(char::from_u32(hi).unwrap_or('\u{FFFD}'));
+                                out.push(char::from_u32(hi).ok_or("invalid \\u escape")?);
                             }
                         }
                         _ => return Err("invalid string escape".into()),
@@ -413,7 +439,12 @@ impl Parser<'_> {
         // type between plan, hash, and execution.
         match text.parse::<f64>() {
             Ok(n) if n.is_finite() => Ok(Json::Num(n)),
-            _ => Err(format!("invalid number {text:?}")),
+            // Do not reflect an unbounded hostile token into
+            // the error reply / logs.
+            _ => Err(format!(
+                "invalid number at offset {start} ({} bytes)",
+                text.len()
+            )),
         }
     }
 }
@@ -470,5 +501,43 @@ mod tests {
         assert!(Json::parse("{} extra").is_err());
         let deep = "[".repeat(200) + &"]".repeat(200);
         assert!(Json::parse(&deep).is_err());
+    }
+
+    #[test]
+    fn large_integral_numbers_serialize_without_saturating() {
+        // 1e30 as i64 saturates to i64::MAX: two distinct
+        // argument values would serialize (and plan-hash)
+        // identically, and the value would silently change.
+        let a = Json::parse("1e30").unwrap();
+        let b = Json::parse("2e30").unwrap();
+        assert_ne!(a.to_string_compact(), b.to_string_compact());
+        assert_eq!(Json::parse(&a.to_string_compact()).unwrap(), a);
+        assert_eq!(Json::Num(42.0).to_string_compact(), "42");
+    }
+
+    #[test]
+    fn duplicate_keys_and_unpaired_surrogates_are_refused() {
+        // Last-wins duplicate keys let one frame carry two
+        // different tokens / _dry_run values for different
+        // readers; unpaired surrogates silently rewrite the
+        // argument string the host acts on.
+        assert!(Json::parse(r#"{"a":1,"a":2}"#).is_err());
+        assert!(Json::parse(r#""\ud800""#).is_err());
+        assert!(Json::parse(r#""\udc00""#).is_err());
+        assert!(Json::parse(r#""\ud800\u0041""#).is_err());
+        assert_eq!(
+            Json::parse(r#""\ud83d\ude00""#).unwrap(),
+            Json::s("\u{1f600}")
+        );
+    }
+
+    #[test]
+    fn frame_line_invalid_utf8_is_a_parse_error_not_eof_or_lossy() {
+        let mut input = std::io::Cursor::new(vec![b'\"', 0xff, b'\"', b'\n', b'{', b'}', b'\n']);
+        let mut line = String::new();
+        assert!(read_frame_line(&mut input, &mut line).unwrap());
+        assert!(Json::parse(line.trim()).is_err(), "{line:?}");
+        assert!(read_frame_line(&mut input, &mut line).unwrap());
+        assert_eq!(line.trim(), "{}");
     }
 }
