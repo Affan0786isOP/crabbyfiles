@@ -155,6 +155,31 @@ impl std::fmt::Display for PlanError {
 }
 impl std::error::Error for PlanError {}
 
+/// Cap on extra env entries a request/profile may add to a plan.
+/// Entries past the cap are dropped with a warning, so a stored
+/// profile cannot bloat (or warning-flood) a plan unboundedly.
+pub(crate) const MAX_EXTRA_ENV: usize = 64;
+
+/// Keys the plan builder owns: their values (or deliberate
+/// absence) encode the request's runtime/dxvk/sync/prefix choices,
+/// so extra env must never override them. `WINEDLLOVERRIDES` is
+/// owned by the validated DLL-override channel
+/// (`profile::apply_to_request`); see `build_launch_plan` for its
+/// one grammar-checked entry path.
+pub(crate) const PLAN_OWNED_ENV: &[&str] = &[
+    "WINEARCH",
+    "WINEESYNC",
+    "WINEFSYNC",
+    "WINEPREFIX",
+    "WINEDLLOVERRIDES",
+    "PROTON_USE_WINED3D",
+    "PROTON_NO_D3D12",
+    "PROTON_NO_ESYNC",
+    "PROTON_NO_FSYNC",
+    "STEAM_COMPAT_DATA_PATH",
+    "STEAM_COMPAT_CLIENT_INSTALL_PATH",
+];
+
 const DENIED_ENV: &[&str] = &[
     // Loader injection.
     "LD_PRELOAD",
@@ -163,10 +188,38 @@ const DENIED_ENV: &[&str] = &[
     "DYLD_INSERT_LIBRARIES",
     "DYLD_LIBRARY_PATH",
     "PATH",
-    // Plan-owned compat paths (set by the builder, never by profiles).
-    "STEAM_COMPAT_DATA_PATH",
-    "STEAM_COMPAT_CLIENT_INSTALL_PATH",
-    "WINEPREFIX",
+    // Graphics/driver loader substitution: point the Vulkan/GL
+    // loaders at attacker-chosen ICDs, layers, or drivers.
+    "VK_ICD_FILENAMES",
+    "VK_LAYER_PATH",
+    "VK_DRIVER_FILES",
+    "LIBGL_DRIVERS_PATH",
+    "GCONV_PATH",
+    // Interpreter startup hooks / module search paths.
+    "PYTHONSTARTUP",
+    "PYTHONPATH",
+    "PERL5OPT",
+    "PERL5LIB",
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "RUBYOPT",
+    "RUBYLIB",
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+    "LUA_PATH",
+    "LUA_CPATH",
+    "BASH_ENV",
+    "ENV",
+    "ZDOTDIR",
+    // Toolkit plugin/module search paths.
+    "QT_PLUGIN_PATH",
+    "QML2_IMPORT_PATH",
+    "GTK_PATH",
+    "GTK_EXE_PREFIX",
+    "GIO_EXTRA_MODULES",
+    "GST_PLUGIN_PATH",
+    "GST_PLUGIN_SYSTEM_PATH",
     // Executable/library substitution inside Wine/Proton: these
     // redirect which loader, server, or DLL search path runs.
     "WINELOADER",
@@ -181,18 +234,58 @@ const DENIED_ENV: &[&str] = &[
     "SSH_AUTH_SOCK",
 ];
 
+/// Denied key families (prefix match): loader, Vulkan layer/ICD,
+/// and interpreter variables are open-ended, so deny the family,
+/// not just the spellings known today. Compat tuning keys profiles
+/// legitimately set (`DXVK_*`, `VKD3D_*`, `MANGOHUD`, `PROTON_LOG`,
+/// `WINEDEBUG`) are deliberately not in this list.
+const DENIED_ENV_PREFIXES: &[&str] = &[
+    "LD_",
+    "DYLD_",
+    "STEAM_COMPAT_",
+    "VK_",
+    "PYTHON",
+    "PERL",
+    "NODE_",
+    "RUBY",
+    "QT_",
+    "GTK_",
+    "LIBGL_",
+    "GCONV",
+];
+
 /// Whether an env key may enter a launch plan from a profile or
 /// request. Shared with profile validation so the two layers can
-/// never disagree about what is allowed.
+/// never disagree about what is allowed. Key shape is
+/// `[A-Z_][A-Z0-9_]*` (a leading digit is not a valid env name),
+/// loader/interpreter families and plan-owned keys are denied.
 pub(crate) fn env_key_allowed(key: &str) -> bool {
-    !key.is_empty()
-        && key
-            .chars()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+    let mut chars = key.chars();
+    let shape_ok = key.len() <= 128
+        && chars
+            .next()
+            .is_some_and(|c| c.is_ascii_uppercase() || c == '_')
+        && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+    shape_ok
         && !DENIED_ENV.contains(&key)
-        && !key.starts_with("LD_")
-        && !key.starts_with("DYLD_")
-        && !key.starts_with("STEAM_COMPAT_")
+        && !PLAN_OWNED_ENV.contains(&key)
+        && !DENIED_ENV_PREFIXES.iter().any(|p| key.starts_with(p))
+}
+
+/// Grammar check for a `WINEDLLOVERRIDES` value: `dll=mode`
+/// entries joined by `;`, where each dll is a base name (same rule
+/// profile validation enforces) and each mode is a Wine token
+/// (`n`, `b`, `n,b`, `b,n`, or empty = disabled). Anything else —
+/// e.g. an injected `d3d11=n;evil` — is refused whole.
+pub(crate) fn winedlloverrides_value_allowed(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 4096
+        && value.split(';').all(|entry| {
+            let Some((dll, mode)) = entry.split_once('=') else {
+                return false;
+            };
+            crate::profile::dll_name_allowed(dll) && matches!(mode, "" | "n" | "b" | "n,b" | "b,n")
+        })
 }
 
 /// Env values ride in argv-adjacent structures and text stores:
@@ -584,20 +677,56 @@ pub fn build_launch_plan(
         argv
     };
 
-    for (k, v) in &req.extra_env {
-        if env_key_allowed(k) && !env_value_allowed(v) {
-            warnings.push(format!(
-                "dropped env key {k}: value contains NUL/newline or exceeds 4096 bytes"
-            ));
-        } else if env_key_allowed(k) {
-            if let Some(existing) = env.iter_mut().find(|(ek, _)| ek == k) {
-                warnings.push(format!("env key {k} set twice; last value wins"));
-                existing.1 = v.clone();
+    for (i, (k, v)) in req.extra_env.iter().enumerate() {
+        if i >= MAX_EXTRA_ENV {
+            if i == MAX_EXTRA_ENV {
+                warnings.push(format!(
+                    "dropped extra env past the {MAX_EXTRA_ENV}-entry cap \
+                     ({} entries supplied)",
+                    req.extra_env.len()
+                ));
+            }
+            continue;
+        }
+        // WINEDLLOVERRIDES is plan-owned, with exactly one entry
+        // path: the validated DLL-override channel
+        // (`profile::apply_to_request` renders it into extra_env).
+        // Accept a grammar-valid value once; a second one (or an
+        // injected entry) is dropped and the first value retained,
+        // so profile env / later entries cannot override it.
+        if k == "WINEDLLOVERRIDES" {
+            if env.iter().any(|(ek, _)| ek == k) {
+                warnings.push(
+                    "dropped env key WINEDLLOVERRIDES: plan-owned, \
+                     earlier validated value retained"
+                        .into(),
+                );
+            } else if !winedlloverrides_value_allowed(v) {
+                warnings.push(
+                    "dropped env key WINEDLLOVERRIDES: value is not \
+                     dll=mode entries (n/b/n,b/b,n) joined by ';'"
+                        .into(),
+                );
             } else {
                 env.push((k.clone(), v.clone()));
             }
-        } else {
+        } else if PLAN_OWNED_ENV.contains(&k.as_str()) {
+            warnings.push(format!(
+                "dropped env key {k}: plan-owned, builder value retained"
+            ));
+        } else if !env_key_allowed(k) {
             warnings.push(format!("dropped disallowed env key {k}"));
+        } else if !env_value_allowed(v) {
+            warnings.push(format!(
+                "dropped env key {k}: value contains NUL/newline or exceeds 4096 bytes"
+            ));
+        } else if let Some(existing) = env.iter_mut().find(|(ek, _)| ek == k) {
+            // Only an earlier extra-env entry can collide here:
+            // every builder-set key is plan-owned/denied above.
+            warnings.push(format!("env key {k} set twice; last value wins"));
+            existing.1 = v.clone();
+        } else {
+            env.push((k.clone(), v.clone()));
         }
     }
     // Deterministic env order for display, diffing, and tests.
@@ -880,5 +1009,130 @@ mod tests {
             height: 1080,
         });
         assert!(build_launch_plan(&r, &[wine()], None).unwrap().is_blocked());
+    }
+
+    #[test]
+    fn loader_and_interpreter_env_keys_are_dropped() {
+        let mut r = req(BinaryKind::PeExecutable);
+        let denied = [
+            "VK_ICD_FILENAMES",
+            "VK_LAYER_PATH",
+            "VK_INSTANCE_LAYERS",
+            "LIBGL_DRIVERS_PATH",
+            "GCONV_PATH",
+            "PYTHONSTARTUP",
+            "PYTHONPATH",
+            "PERL5OPT",
+            "NODE_OPTIONS",
+            "BASH_ENV",
+            "ENV",
+            "QT_PLUGIN_PATH",
+            "GTK_PATH",
+            "9BAD",
+            "_OK_BUT_DENIED_BY_NOTHING",
+        ];
+        r.extra_env = denied
+            .iter()
+            .map(|k| (k.to_string(), "/tmp/evil".to_string()))
+            .collect();
+        r.extra_env.push(("DXVK_HUD".into(), "fps".into()));
+        let plan = build_launch_plan(&r, &[wine()], None).unwrap();
+        for key in denied.iter().filter(|k| !k.starts_with('_')) {
+            assert!(
+                plan.env.iter().all(|(k, _)| k != key),
+                "{key} leaked into plan env"
+            );
+            assert!(!env_key_allowed(key), "{key}");
+        }
+        // Underscore-leading shape is valid; compat tuning survives.
+        assert!(env_key_allowed("_OK_BUT_DENIED_BY_NOTHING"));
+        assert!(plan.env.contains(&("DXVK_HUD".into(), "fps".into())));
+    }
+
+    #[test]
+    fn extra_env_cannot_override_plan_owned_keys() {
+        // Wine: builder sets WINEARCH/WINEESYNC/WINEFSYNC/WINEPREFIX.
+        let mut r = req(BinaryKind::PeExecutable);
+        r.choice = RuntimeChoice::WineOnly;
+        r.esync = true;
+        r.fsync = true;
+        r.extra_env = vec![
+            ("WINEARCH".into(), "win32".into()),
+            ("WINEESYNC".into(), "0".into()),
+            ("WINEFSYNC".into(), "0".into()),
+            ("WINEPREFIX".into(), "/tmp/evil".into()),
+            // Validated DLL-override channel: accepted once...
+            ("WINEDLLOVERRIDES".into(), "d3d11=n,b".into()),
+            // ...a second entry cannot override it...
+            ("WINEDLLOVERRIDES".into(), "d3d11=b".into()),
+        ];
+        let plan = build_launch_plan(&r, &[wine()], None).unwrap();
+        let get = |key: &str| {
+            plan.env
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(get("WINEARCH"), Some("win64"));
+        assert_eq!(get("WINEESYNC"), Some("1"));
+        assert_eq!(get("WINEFSYNC"), Some("1"));
+        assert_eq!(
+            get("WINEPREFIX"),
+            Some("/home/u/.local/share/crabby/compat/game")
+        );
+        assert_eq!(get("WINEDLLOVERRIDES"), Some("d3d11=n,b"));
+        assert_eq!(
+            plan.warnings
+                .iter()
+                .filter(|w| w.contains("plan-owned"))
+                .count(),
+            5,
+            "{:?}",
+            plan.warnings
+        );
+
+        // Proton: builder's PROTON_USE_WINED3D / PROTON_NO_FSYNC win.
+        let mut r = req(BinaryKind::PeExecutable);
+        r.choice = RuntimeChoice::ProtonOnly;
+        r.dxvk = false;
+        r.fsync = true;
+        r.extra_env = vec![
+            ("PROTON_USE_WINED3D".into(), "0".into()),
+            ("PROTON_NO_FSYNC".into(), "1".into()),
+            // Injected override entry is refused whole.
+            ("WINEDLLOVERRIDES".into(), "d3d11=n;evil".into()),
+        ];
+        let plan = build_launch_plan(&r, &[proton()], None).unwrap();
+        let get = |key: &str| {
+            plan.env
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(get("PROTON_USE_WINED3D"), Some("1"));
+        assert_eq!(get("PROTON_NO_FSYNC"), Some("0"));
+        assert_eq!(get("WINEDLLOVERRIDES"), None);
+    }
+
+    #[test]
+    fn extra_env_is_capped() {
+        let mut r = req(BinaryKind::PeExecutable);
+        r.extra_env = (0..MAX_EXTRA_ENV + 6)
+            .map(|i| (format!("CUSTOM_{i}"), "1".to_string()))
+            .collect();
+        let plan = build_launch_plan(&r, &[wine()], None).unwrap();
+        assert_eq!(
+            plan.env
+                .iter()
+                .filter(|(k, _)| k.starts_with("CUSTOM_"))
+                .count(),
+            MAX_EXTRA_ENV
+        );
+        assert_eq!(
+            plan.warnings.iter().filter(|w| w.contains("cap")).count(),
+            1,
+            "{:?}",
+            plan.warnings
+        );
     }
 }

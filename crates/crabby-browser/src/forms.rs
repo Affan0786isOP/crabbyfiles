@@ -30,8 +30,12 @@
 //! [`FormControl::file`] (name + bytes, capped by the picker),
 //! multipart sends a proper file part, other enctypes send the
 //! file name (HTML rule), and a required file with nothing
-//! chosen fails validation. Image buttons stay excluded and
-//! labeled in [`Form::notes`]; charset is always UTF-8.
+//! chosen fails validation. Image buttons submit for real:
+//! the activated `<input type=image>` contributes `name.x` /
+//! `name.y` click coordinates (bare `x`/`y` when unnamed, per
+//! HTML), with the shell supplying the click point through
+//! [`FormControl::image_click`]; keyboard activation reports
+//! the centre. Charset is always UTF-8.
 
 use crate::engine::{resolve_url, Document, Element, Node};
 
@@ -65,8 +69,10 @@ pub enum ControlKind {
     /// chose one, else an empty file part (multipart) / empty
     /// name (other enctypes), per HTML.
     File,
-    /// Image inputs: present in the model, never submitted
-    /// (no click coordinates in this slice; labeled).
+    /// Image submit button: contributes click coordinates
+    /// (`name.x`/`name.y`) when it is the submitter.
+    Image,
+    /// Present in the model, never submitted (labeled).
     Unsupported,
 }
 
@@ -112,11 +118,15 @@ pub struct FormControl {
     /// Chosen file for a file input: (file name, bytes). Set by
     /// the shell picker only; a page can never set it.
     pub file: Option<(String, Vec<u8>)>,
+    /// Click point for an image submit button, in CSS px from
+    /// its border-box top-left. Set by the shell on activation;
+    /// `None` (keyboard/programmatic) submits 0,0 per HTML.
+    pub image_click: Option<(i32, i32)>,
 }
 
 impl FormControl {
     pub fn is_submitter_candidate(&self) -> bool {
-        self.kind == ControlKind::Submit && !self.disabled
+        matches!(self.kind, ControlKind::Submit | ControlKind::Image) && !self.disabled
     }
 }
 
@@ -237,13 +247,18 @@ fn control_from_input(el: &Element, fieldset_disabled: bool, base: &str) -> Form
         "button" => ControlKind::Button,
         "reset" => ControlKind::Reset,
         "file" => ControlKind::File,
-        "image" => ControlKind::Unsupported,
+        "image" => ControlKind::Image,
         t if TEXT_LIKE.contains(&t) => ControlKind::Text,
         // Unknown types fall back to text, per HTML.
         _ => ControlKind::Text,
     };
     let value = el.attr("value").unwrap_or("").to_string();
     let label = match kind {
+        ControlKind::Image => el
+            .attr("alt")
+            .filter(|a| !a.is_empty())
+            .unwrap_or("Submit")
+            .to_string(),
         ControlKind::Submit => {
             if value.is_empty() {
                 "Submit".to_string()
@@ -284,6 +299,7 @@ fn control_from_input(el: &Element, fieldset_disabled: bool, base: &str) -> Form
         label,
         accept: el.attr("accept").unwrap_or("").to_string(),
         file: None,
+        image_click: None,
     }
 }
 
@@ -382,6 +398,7 @@ fn collect_controls(
                         label: child.attr("placeholder").unwrap_or("").to_string(),
                         accept: String::new(),
                         file: None,
+                        image_click: None,
                     },
                 });
             }
@@ -437,6 +454,7 @@ fn collect_controls(
                         label: String::new(),
                         accept: String::new(),
                         file: None,
+                        image_click: None,
                     },
                 });
             }
@@ -480,6 +498,7 @@ fn collect_controls(
                         label: crate::engine::collapse_ws(&child.text_content()),
                         accept: String::new(),
                         file: None,
+                        image_click: None,
                     },
                 });
             }
@@ -728,7 +747,13 @@ impl Form {
     pub fn entries(&self, submitter: Option<usize>) -> Vec<FormEntry> {
         let mut out = Vec::new();
         for (i, c) in self.controls.iter().enumerate() {
-            if c.disabled || c.name.is_empty() {
+            if c.disabled {
+                continue;
+            }
+            // An unnamed image submitter still contributes bare
+            // x/y (HTML rule); every other unnamed control is
+            // not successful.
+            if c.name.is_empty() && !(c.kind == ControlKind::Image && submitter == Some(i)) {
                 continue;
             }
             match c.kind {
@@ -783,6 +808,26 @@ impl Form {
                         file: Some((filename, content_type, bytes)),
                     });
                 }
+                ControlKind::Image => {
+                    if submitter == Some(i) {
+                        let (x, y) = c.image_click.unwrap_or((0, 0));
+                        let prefix = if c.name.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{}.", c.name)
+                        };
+                        out.push(FormEntry {
+                            name: format!("{prefix}x"),
+                            value: x.max(0).to_string(),
+                            file: None,
+                        });
+                        out.push(FormEntry {
+                            name: format!("{prefix}y"),
+                            value: y.max(0).to_string(),
+                            file: None,
+                        });
+                    }
+                }
                 ControlKind::Button | ControlKind::Reset | ControlKind::Unsupported => {}
             }
         }
@@ -807,6 +852,7 @@ impl Form {
                         | ControlKind::Submit
                         | ControlKind::Button
                         | ControlKind::Reset
+                        | ControlKind::Image
                         | ControlKind::Unsupported
                 )
                 || (c.readonly && matches!(c.kind, ControlKind::Text | ControlKind::Textarea))
@@ -1749,5 +1795,51 @@ pub fn submit_form(
         FormMethod::Dialog => Err(crate::engine::FetchError::Unsupported(
             "method=dialog forms do not submit".into(),
         )),
+    }
+    #[test]
+    fn image_button_submits_click_coordinates() {
+        let doc = crate::engine::parse_html(
+            "<form action='/go'><input name='q' value='x'>\
+             <input type='image' name='pin' alt='Go'>\
+             <input type='image' alt='Unnamed'></form>",
+            "https://example.com/",
+        );
+        let mut form = doc.forms().remove(0);
+        assert!(
+            form.notes.is_empty(),
+            "image buttons no longer labeled unsupported: {:?}",
+            form.notes
+        );
+        let pin = form.controls.iter().position(|c| c.name == "pin").unwrap();
+        assert_eq!(form.controls[pin].kind, ControlKind::Image);
+        assert!(form.controls[pin].is_submitter_candidate());
+        form.controls[pin].image_click = Some((12, 34));
+        let submission = form.build_submission(Some(pin), None).unwrap();
+        assert_eq!(
+            submission.url,
+            "https://example.com/go?q=x&pin.x=12&pin.y=34"
+        );
+        // Unnamed image submitter contributes bare x/y.
+        let unnamed = form
+            .controls
+            .iter()
+            .rposition(|c| c.kind == ControlKind::Image)
+            .unwrap();
+        form.controls[unnamed].image_click = Some((3, 4));
+        let submission = form.build_submission(Some(unnamed), None).unwrap();
+        assert_eq!(submission.url, "https://example.com/go?q=x&x=3&y=4");
+        // Not the submitter: no coordinate entries at all.
+        let entries = form.entries(None);
+        assert!(entries
+            .iter()
+            .all(|e| !e.name.contains(".x") && e.name != "x"));
+        // Keyboard activation (no click) submits 0,0.
+        form.controls[pin].image_click = None;
+        let submission = form.build_submission(Some(pin), None).unwrap();
+        assert!(
+            submission.url.contains("pin.x=0&pin.y=0"),
+            "{}",
+            submission.url
+        );
     }
 }

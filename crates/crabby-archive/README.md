@@ -166,26 +166,35 @@ cargo run --manifest-path crates/crabby-archive/Cargo.toml -- [--theme light|dar
 ```
 
 Keys: `E` extract all, `T` test, `I` inspect, `P` preview,
-`C` convert,
+`C` convert, `D` edit (rename/delete/add),
 Ctrl+F filter (text / `*.txt` / `ext:` / `type:` / `size:`),
 arrows move selection, Esc closes dialogs/filter.
 Create format/level, sort, overwrite mode and recent archives
 persist in `~/.config/crabby/archive.conf`
 (`CRABBY_ARCHIVE_PREFS` overrides, empty disables).
 With no archive argument a clearly labeled sample archive is
-shown. QA hooks: `CRABBY_ARCHIVE_DIALOG=preview|inspect|convert`,
+shown. QA hooks: `CRABBY_ARCHIVE_DIALOG=preview|inspect|convert|edit`,
 `CRABBY_ARCHIVE_FILTER=text`, `CRABBY_ARCHIVE_SORT=name|size|modified`.
 
 ## Honest caveats
 
 - Workspace member (`crates/crabby-archive`); no dependencies
   beyond the Crabby engine crates.
-- Convert carries names, directory entries and mtimes only:
-  permissions/ownership/comments/encryption do not survive a
-  repack, duplicate-named or link entries refuse the whole
-  conversion (named, never dropped/renamed), and there is no
-  in-place edit (rename/delete/add inside an existing archive)
-  yet — convert-to-new-file is the editing surface.
+- Convert/edit carry names, directory entries and mtimes
+  only: permissions/ownership/comments/encryption do not
+  survive a repack, and duplicate-named or link entries
+  refuse the whole operation (named, never dropped/renamed).
+  Editing (Swoop-D) is rename/delete/add/replace into a new
+  verified `<stem>-edited.<ext>` archive (directory
+  rename/delete take their subtree; listing-only plan names
+  every refusal first; kept entries decode-verified; output
+  reopened and integrity-tested) — never an in-place
+  rewrite, so the original stays intact as the undo. GUI:
+  Edit button / key `D` dialog (rename field, delete
+  selected, add queued files, password prompt with the
+  not-encrypted warning). Agent: confirmation-gated `edit`
+  verb inside `allowed_root` with path-confined add/replace
+  sources; encrypted kept entries refuse there.
 - RAR writing and encrypted-archive writing are not offered
   (proprietary format / legacy-cipher policy). ar/cpio/ISO are
   read-only; the xz writer is a greedy LZMA2 encoder (correct,

@@ -337,6 +337,34 @@ impl FilesApp {
                 stale_days: opt_u64(args, "stale_days").map(|n| n as u32),
                 limit: opt_u64(args, "limit").map(|n| n as usize),
             },
+            // Cleanup recommendations preview (read-only):
+            // candidates/totals/fingerprint only; nothing is
+            // trashed by this verb.
+            "cleanup_plan" => AgentRequest::CleanupPlan {
+                path: path("path")?,
+                include_hidden: opt_bool(args, "include_hidden", false),
+                categories: match args.get("categories") {
+                    Some(Json::Arr(rows)) => rows
+                        .iter()
+                        .map(|row| {
+                            let tag = row.as_str().ok_or_else(|| BusError::InvalidInput {
+                                reason: "categories rows must be strings".into(),
+                            })?;
+                            crabby_core::cleanup::CleanupCategory::parse_tag(tag).ok_or_else(|| {
+                                BusError::InvalidInput {
+                                    reason: format!(
+                                        "unknown cleanup category {tag:?} \
+                                         (temporary|cache|logs|installers|old-large|\
+                                         empty-files|empty-folders|broken-symlinks)"
+                                    ),
+                                }
+                            })
+                        })
+                        .collect::<Result<Vec<_>, BusError>>()?,
+                    _ => Vec::new(),
+                },
+                limit: opt_u64(args, "limit").map(|n| n as usize),
+            },
             "trash" => AgentRequest::Trash {
                 path: path("path")?,
             },
@@ -1376,6 +1404,97 @@ fn response_json(r: &AgentResponse) -> Json {
                 ),
             ])
         }
+        AgentResponse::CleanupPlanned {
+            root,
+            scanned_at_unix,
+            visited,
+            files,
+            dirs,
+            symlinks,
+            candidates,
+            totals,
+            reclaimable_bytes,
+            preselected_bytes,
+            excluded_entries,
+            skipped_hidden,
+            depth_limited_dirs,
+            error_count,
+            truncated,
+            plan_fingerprint,
+        } => Json::obj(vec![
+            ("root", Json::s(root.to_string_lossy())),
+            ("scanned_at_unix", Json::Num(*scanned_at_unix as f64)),
+            ("visited", Json::Num(*visited as f64)),
+            ("files", Json::Num(*files as f64)),
+            ("dirs", Json::Num(*dirs as f64)),
+            ("symlinks", Json::Num(*symlinks as f64)),
+            (
+                "candidates",
+                Json::Arr(
+                    candidates
+                        .iter()
+                        .map(|c| {
+                            Json::obj(vec![
+                                ("path", Json::s(c.path.to_string_lossy())),
+                                ("category", Json::s(c.category.tag())),
+                                ("size", Json::Num(c.size as f64)),
+                                (
+                                    "reclaimable_bytes",
+                                    Json::Num(c.reclaimable_bytes as f64),
+                                ),
+                                ("modified_unix", Json::Num(c.modified_unix as f64)),
+                                ("is_dir", Json::Bool(c.is_dir)),
+                                ("is_symlink", Json::Bool(c.is_symlink)),
+                                ("link_count", Json::Num(c.link_count as f64)),
+                                ("preselected", Json::Bool(c.preselected)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "totals",
+                Json::Arr(
+                    totals
+                        .iter()
+                        .map(|t| {
+                            Json::obj(vec![
+                                ("category", Json::s(t.category.tag())),
+                                ("label", Json::s(t.category.label())),
+                                ("items", Json::Num(t.items as f64)),
+                                ("logical_bytes", Json::Num(t.logical_bytes as f64)),
+                                (
+                                    "reclaimable_bytes",
+                                    Json::Num(t.reclaimable_bytes as f64),
+                                ),
+                                ("listed", Json::Num(t.listed as f64)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            ("reclaimable_bytes", Json::Num(*reclaimable_bytes as f64)),
+            ("preselected_bytes", Json::Num(*preselected_bytes as f64)),
+            ("excluded_entries", Json::Num(*excluded_entries as f64)),
+            ("skipped_hidden", Json::Num(*skipped_hidden as f64)),
+            (
+                "depth_limited_dirs",
+                Json::Num(*depth_limited_dirs as f64),
+            ),
+            ("error_count", Json::Num(*error_count as f64)),
+            ("truncated", Json::Bool(*truncated)),
+            (
+                "complete",
+                Json::Bool(!*truncated && *error_count == 0 && *depth_limited_dirs == 0),
+            ),
+            ("plan_fingerprint", Json::s(plan_fingerprint)),
+            (
+                "note",
+                Json::s(
+                    "read-only cleanup recommendations; nothing trashed - execution stays with the human in Explorer or files.trash, one path at a time",
+                ),
+            ),
+        ]),
         AgentResponse::Trashed { original, trashed } => Json::obj(vec![
             ("original", Json::s(original.to_string_lossy())),
             ("trashed", Json::s(trashed.to_string_lossy())),
@@ -1552,6 +1671,19 @@ impl SemanticApp for FilesApp {
                     ("path", "string", true),
                     ("include_hidden", "boolean", false),
                     ("stale_days", "integer", false),
+                    ("limit", "integer", false),
+                ]),
+            ),
+            desc(
+                "files",
+                "cleanup_plan",
+                "Cleanup recommendations preview for a folder (temporary/cache/old-log/installer/old-large/empty/broken-link candidates, per-category totals, honest hard-link reclaimable bytes, plan fingerprint); read-only, nothing trashed, sensitive/denied/hidden excluded during the walk and counted only, escaping links excluded entirely (categories: temporary|cache|logs|installers|old-large|empty-files|empty-folders|broken-symlinks)",
+                false,
+                false,
+                p(&[
+                    ("path", "string", true),
+                    ("include_hidden", "boolean", false),
+                    ("categories", "array", false),
                     ("limit", "integer", false),
                 ]),
             ),
@@ -4455,6 +4587,49 @@ impl SemanticApp for OfficeApp {
                 "Document lint plan across Writer/Sheets/Slides (heading structure, placeholders, tables, sheet names/formula errors, slide density) with score and first findings; read-only, fixes nothing (sensitive: document content, explicit grant)",
                 schema(&[]),
             ),
+            desc_sensitive(
+                "office",
+                "writer_toc",
+                "Writer table of contents entries (heading level + text, no page numbers); read-only (sensitive: document content, explicit grant)",
+                schema(&[]),
+            ),
+            desc_sensitive(
+                "office",
+                "writer_stats",
+                "Writer document statistics (words/chars/sentences/paragraphs/headings/tables, reading/speaking minutes); read-only (sensitive: document content, explicit grant)",
+                schema(&[]),
+            ),
+            desc(
+                "office",
+                "writer_insert_toc",
+                "Insert a generated Contents section after the Writer title block (in-process state, not undoable through the bus)",
+                true,
+                true,
+                schema(&[]),
+            ),
+            desc_sensitive(
+                "office",
+                "slides_find",
+                "Case-insensitive find across slide shapes + speaker notes: match count + slide numbers; read-only (sensitive: document content, explicit grant)",
+                schema(&[("needle", "string", true)]),
+            ),
+            desc(
+                "office",
+                "slides_replace_all",
+                "Replace all occurrences in slide shapes + speaker notes (in-process state, not undoable through the bus)",
+                true,
+                true,
+                schema(&[("needle", "string", true), ("replacement", "string", true)]),
+            ),
+            desc_sensitive(
+                "office",
+                "slides_timing",
+                "Presenter timing plan per slide from notes word counts (wpm/transition_secs optional); read-only (sensitive: slide titles, explicit grant)",
+                schema(&[
+                    ("wpm", "integer", false),
+                    ("transition_secs", "integer", false),
+                ]),
+            ),
             desc(
                 "office",
                 "slides_set_notes",
@@ -4520,6 +4695,27 @@ impl SemanticApp for OfficeApp {
                 theirs_text: arg_str(args, "theirs_text")?.to_string(),
             },
             "lint_plan" => A::LintPlan,
+            "writer_toc" => A::WriterToc,
+            "writer_stats" => A::WriterStats,
+            "writer_insert_toc" => A::WriterInsertToc,
+            "slides_find" => A::SlidesFind {
+                needle: arg_str(args, "needle")?.to_string(),
+            },
+            "slides_replace_all" => A::SlidesReplaceAll {
+                needle: arg_str(args, "needle")?.to_string(),
+                replacement: arg_str(args, "replacement")?.to_string(),
+            },
+            "slides_timing" => A::SlidesTiming {
+                wpm: u32::try_from(opt_u64(args, "wpm").unwrap_or(130)).map_err(|_| {
+                    BusError::InvalidInput {
+                        reason: "wpm out of range".into(),
+                    }
+                })?,
+                transition_secs: u32::try_from(opt_u64(args, "transition_secs").unwrap_or(5))
+                    .map_err(|_| BusError::InvalidInput {
+                        reason: "transition_secs out of range".into(),
+                    })?,
+            },
             "slides_set_notes" => A::SlideSetNotes {
                 slide: idx("slide")?,
                 notes: arg_str(args, "notes")?.to_string(),
@@ -5358,11 +5554,41 @@ mod catalog_pin_tests {
             "calendar.presence_ooo_conflicts",
             "calendar.presence_next_up",
             "mail.assess_message_safety",
+            // Swoop fold-in (+9 newly advertised; measured
+            // catalog 739 at fold-in -- the old 691 pin was stale by 39
+            // against descriptors actually registered): p1/files verbs
+            // newly advertised; the four ttev verbs were
+            // already counted unavailable and are now wired
+            // available (task_manager x3, image_viewer x1).
+            "notes.set_recurring_reminder",
+            "mail.carddav_sync_preview",
+            "archive.edit",
+            "backup.rotation_plan",
+            "media.import_playlist",
+            "media.export_playlist",
+            "pdf.split_plan",
+            "store.import_preview",
+            "files.cleanup_plan",
+            "task_manager.process_inspector",
+            "task_manager.set_efficiency_mode",
+            "task_manager.set_affinity",
+            "image_viewer.strip_metadata_copy",
+            // Integrator landing 2026-12-19 (chief chunks 1-5 +
+            // Remy Leap-13): office x6 + process_report +
+            // write_metadata_copy wired here; measured 761.
+            "office.writer_toc",
+            "office.writer_stats",
+            "office.writer_insert_toc",
+            "office.slides_find",
+            "office.slides_replace_all",
+            "office.slides_timing",
+            "task_manager.process_report",
+            "image_viewer.write_metadata_copy",
         ] {
             assert!(ids.contains(&verb), "missing {verb}");
         }
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 691; // 645 + 18 Leap-14/Paint facade verbs + 4 Paint pro-tools reads + 7 Text Editor body reads (p1 x9 + shell/search x5 auto-counted since the 645 pin, dispatch now wired; files/office/paint x4 new; notifications.list_redacted wired as sensitive metadata-only read + 16 verbs landed on main since bundle base (9 counted + 7 facade verbs wired here: browser service workers x2, calendar presence x4, mail assess_message_safety) = 691 union)
+    const CATALOG_PIN: usize = 761; // measured recount 2026-12-19 integrator landing: 739 (2026-12-18 fold-in) + 6 office verbs newly advertised (writer_toc/stats/insert_toc, slides_find/replace_all/timing) + task_manager.process_report + image_viewer.write_metadata_copy (facade actions, now wired available) + 14 facade-action descriptors auto-counted from main/Remy Leap-12/13 since the chunk base = 761
 }

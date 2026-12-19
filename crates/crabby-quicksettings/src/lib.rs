@@ -50,8 +50,11 @@ pub use model::{
     WEEKDAYS, WEEKDAYS_SHORT,
 };
 pub use persist::{
-    deserialize as deserialize_state, deserialize_bytes as deserialize_state_bytes, load_state,
-    save_state, serialize as serialize_state, MAX_LINE_CHARS, MAX_STORE_BYTES, MAX_STORE_LINES,
+    default_store_path, default_store_path_from, deserialize as deserialize_state,
+    deserialize_bytes as deserialize_state_bytes, deserialize_bytes_with_tray_pins,
+    deserialize_with_tray_pins, load_state, load_state_with_tray_pins, save_state,
+    save_state_with_tray_pins, serialize as serialize_state, serialize_with_tray_pins,
+    MAX_LINE_CHARS, MAX_STORE_BYTES, MAX_STORE_LINES, MAX_TRAY_PINS,
 };
 pub use png::{encode_png_argb, encode_png_rgba};
 pub use probe::{probe_linux, Probe, Readout};
