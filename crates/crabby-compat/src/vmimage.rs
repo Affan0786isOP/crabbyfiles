@@ -240,6 +240,17 @@ pub fn parse_qcow2_header(bytes: &[u8]) -> Option<Qcow2Header> {
         if header_length >= 112 && *bytes.get(104)? != 0 {
             return None;
         }
+        // Bytes between the fixed fields and header_length are
+        // reserved (compression_type at 104 included: it is 0
+        // above whenever present).
+        if header_length > 104
+            && bytes
+                .get(104..header_length as usize)?
+                .iter()
+                .any(|&c| c != 0)
+        {
+            return None;
+        }
         (
             header_length,
             refcount_order,
@@ -250,6 +261,9 @@ pub fn parse_qcow2_header(bytes: &[u8]) -> Option<Qcow2Header> {
         (72, 4, false, false)
     };
     let virtual_size_bytes = be_u64(bytes, 24)?;
+    if virtual_size_bytes == 0 {
+        return None; // a zero-byte guest disk is not a disk
+    }
     let l1_size = be_u32(bytes, 36)?;
     let l1_table_offset = be_u64(bytes, 40)?;
     let refcount_table_offset = be_u64(bytes, 48)?;
@@ -354,6 +368,7 @@ pub fn parse_qcow2_header(bytes: &[u8]) -> Option<Qcow2Header> {
         cluster_size
     };
     let mut cursor = header_len;
+    let mut trailing_start = ext_limit;
     let mut seen_types: Vec<u32> = Vec::new();
     let mut backing_format: Option<String> = None;
     let mut bitmap_directory: Option<Qcow2BitmapDirectory> = None;
@@ -372,6 +387,7 @@ pub fn parse_qcow2_header(bytes: &[u8]) -> Option<Qcow2Header> {
             if ext_len != 0 {
                 return None;
             }
+            trailing_start = cursor + 8;
             break;
         }
         if seen_types.contains(&ext_type) {
@@ -384,6 +400,15 @@ pub fn parse_qcow2_header(bytes: &[u8]) -> Option<Qcow2Header> {
         if padded_end > ext_limit {
             return None;
         }
+        // Padding to the 8-byte boundary is written zero; a
+        // non-zero pad is hidden data no reader interprets.
+        if bytes
+            .get(data_end as usize..padded_end as usize)?
+            .iter()
+            .any(|&c| c != 0)
+        {
+            return None;
+        }
         let data = bytes.get(data_start as usize..data_end as usize)?;
         match ext_type {
             // Backing file format name string.
@@ -392,7 +417,15 @@ pub fn parse_qcow2_header(bytes: &[u8]) -> Option<Qcow2Header> {
                     return None;
                 }
                 let name = std::str::from_utf8(data).ok()?;
-                if name.chars().any(|c| c.is_control()) {
+                // A QEMU block-driver token (qcow2, raw, vmdk):
+                // lowercase, no punctuation/space. Anything else
+                // names no driver QEMU can open the backing with.
+                if name.len() > 32
+                    || !name.as_bytes()[0].is_ascii_lowercase()
+                    || !name.bytes().all(|c| {
+                        c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_' || c == b'-'
+                    })
+                {
                     return None;
                 }
                 backing_format = Some(name.to_string());
@@ -404,10 +437,18 @@ pub fn parse_qcow2_header(bytes: &[u8]) -> Option<Qcow2Header> {
                 if data.is_empty() || data.len() % 48 != 0 {
                     return None;
                 }
+                let mut seen_features: Vec<(u8, u8)> = Vec::new();
+                let mut seen_feature_names: Vec<&[u8]> = Vec::new();
                 for entry in data.chunks_exact(48) {
                     if entry[0] > 2 || entry[1] > 63 || entry[2] == 0 {
                         return None;
                     }
+                    // One name per (type, bit): a second entry
+                    // for the same feature is ambiguous.
+                    if seen_features.contains(&(entry[0], entry[1])) {
+                        return None;
+                    }
+                    seen_features.push((entry[0], entry[1]));
                     let name = &entry[2..48];
                     let name_len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
                     if name[..name_len]
@@ -417,6 +458,28 @@ pub fn parse_qcow2_header(bytes: &[u8]) -> Option<Qcow2Header> {
                     {
                         return None;
                     }
+                    // Known features carry their spec names; a
+                    // forged name misdescribes the bit it labels.
+                    let known: Option<&[u8]> = match (entry[0], entry[1]) {
+                        (0, 0) => Some(b"dirty bit"),
+                        (0, 1) => Some(b"corrupt bit"),
+                        (0, 2) => Some(b"external data file"),
+                        (0, 3) => Some(b"compression type"),
+                        (0, 4) => Some(b"extended L2 entries"),
+                        (1, 0) => Some(b"lazy refcounts"),
+                        (2, 0) => Some(b"bitmaps"),
+                        (2, 1) => Some(b"raw external data"),
+                        _ => None,
+                    };
+                    if known.is_some_and(|k| k != &name[..name_len]) {
+                        return None;
+                    }
+                    // One bit per name too: the same label on
+                    // two bits makes the table ambiguous.
+                    if seen_feature_names.contains(&&name[..name_len]) {
+                        return None;
+                    }
+                    seen_feature_names.push(&name[..name_len]);
                 }
             }
             // Bitmaps extension. A present extension with the
@@ -480,6 +543,25 @@ pub fn parse_qcow2_header(bytes: &[u8]) -> Option<Qcow2Header> {
             _ => {}
         }
         cursor = padded_end;
+    }
+    // Unused header-cluster bytes are written zero: after the
+    // extension terminator (up to the backing name or cluster
+    // end) and after the backing name. Non-zero there is
+    // hidden data no reader interprets. Only the bytes the
+    // caller actually read can be checked.
+    let cluster_end = (cluster_size as usize).min(bytes.len());
+    let zero_range = |from: u64, to: usize| -> bool {
+        let from = from as usize;
+        from >= to
+            || bytes
+                .get(from..to)
+                .is_some_and(|r| r.iter().all(|&c| c == 0))
+    };
+    if !zero_range(trailing_start, (ext_limit as usize).min(cluster_end)) {
+        return None;
+    }
+    if backing_offset != 0 && !zero_range(backing_offset + backing_size as u64, cluster_end) {
+        return None;
     }
     // Presence rules: the bitmaps autoclear bit is an error
     // without the bitmaps extension, and the encryption
@@ -826,8 +908,19 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
             let mut name = vec![0u8; name_size as usize];
             if !read_at(file, cursor + 32 + extra_size, &mut name)
                 || name.iter().any(|&c| c < 0x20 || c == 0x7f)
+                || std::str::from_utf8(&name).is_err()
             {
                 return false;
+            }
+            // Entry padding to 8 bytes is written zero.
+            let pad_len = (padded - entry_len) as usize;
+            if pad_len > 0 {
+                let mut pad = [0u8; 7];
+                if !read_at(file, cursor + entry_len, &mut pad[..pad_len])
+                    || pad[..pad_len].iter().any(|&c| c != 0)
+                {
+                    return false;
+                }
             }
             names.push(name);
             if table_size == 0 {
@@ -940,13 +1033,18 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
             let snap_l1_size = be_u32(&fixed, 8).unwrap();
             let id_size = u16::from_be_bytes([fixed[12], fixed[13]]) as u64;
             let name_size = u16::from_be_bytes([fixed[14], fixed[15]]) as u64;
+            let date_sec = be_u32(&fixed, 16).unwrap();
             let date_nsec = be_u32(&fixed, 20).unwrap();
             let vm_state_size = be_u32(&fixed, 32).unwrap();
             let extra_size = be_u32(&fixed, 36).unwrap() as u64;
             // A real snapshot always carries a unique id and a
             // name; an all-zero entry is table padding being
             // claimed as a snapshot.
-            if date_nsec >= 1_000_000_000
+            // date_sec is the snapshot creation time: epoch or
+            // pre-2000 values are forged (qcow2 snapshots do
+            // not predate the format), whatever the id/name say.
+            if date_sec < 946_684_800
+                || date_nsec >= 1_000_000_000
                 || snap_l1_size > MAX_QCOW2_L1_ENTRIES
                 || id_size == 0
                 || name_size == 0
@@ -1016,9 +1114,22 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
             let text_start = cursor + 40 + extra_size;
             let text_len = (id_size + name_size) as usize;
             let mut text = vec![0u8; text_len];
-            if !read_at(file, text_start, &mut text) || text.iter().any(|&c| c < 0x20 || c == 0x7f)
+            if !read_at(file, text_start, &mut text)
+                || text.iter().any(|&c| c < 0x20 || c == 0x7f)
+                || std::str::from_utf8(&text[..id_size as usize]).is_err()
+                || std::str::from_utf8(&text[id_size as usize..]).is_err()
             {
                 return false;
+            }
+            // Entry padding to 8 bytes is written zero.
+            let pad_len = (padded - entry_len) as usize;
+            if pad_len > 0 {
+                let mut pad = [0u8; 7];
+                if !read_at(file, cursor + entry_len, &mut pad[..pad_len])
+                    || pad[..pad_len].iter().any(|&c| c != 0)
+                {
+                    return false;
+                }
             }
             snap_ids.push(text[..id_size as usize].to_vec());
             snap_names.push(text[id_size as usize..].to_vec());
@@ -1172,9 +1283,12 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
             || payload_bytes > enc.length
             || enc.length >= payload_bytes + cluster
             || !key_ok
-            || h[112..132].iter().all(|&c| c == 0)
-            || h[132..164].iter().all(|&c| c == 0)
+            || h[112..132].iter().all(|&c| c == h[112])
+            || h[132..164].iter().all(|&c| c == h[132])
+            // PBKDF2 counts are benchmarked to ~1-2 s (millions
+            // at most); an unbounded count hangs any opener.
             || be_u32(&h, 164).unwrap() == 0
+            || be_u32(&h, 164).unwrap() > 100_000_000
         {
             return false;
         }
@@ -1184,28 +1298,75 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
         // payload offset, never overlapping another slot's.
         let mut enabled = 0usize;
         let mut material: Vec<(u64, u64)> = Vec::new();
+        let mut salts: Vec<&[u8]> = Vec::new();
         for i in 0..8 {
             let slot = 208 + i * 48;
             match be_u32(&h, slot).unwrap() {
-                0x0000_AC71 => {}
+                // A disabled slot is wiped: any surviving field
+                // is garbage a reader must not half-trust.
+                0x0000_AC71 => {
+                    if h[slot + 4..slot + 48].iter().any(|&c| c != 0) {
+                        return false;
+                    }
+                }
                 0x00AC_71F3 => {
                     enabled += 1;
                     let iterations = be_u32(&h, slot + 4).unwrap();
                     let material_sectors = be_u32(&h, slot + 40).unwrap() as u64;
                     let stripes = be_u32(&h, slot + 44).unwrap() as u64;
+                    // AF stripes are fixed at 4000 in LUKS1, and
+                    // the slot salt is independently random: equal
+                    // to the master-key digest salt (or another
+                    // slot's) means it was copied, not generated.
                     if iterations == 0
-                        || stripes == 0
+                        || iterations > 100_000_000
+                        || stripes != 4000
                         || material_sectors < 2
-                        || h[slot + 8..slot + 40].iter().all(|&c| c == 0)
+                        || h[slot + 8..slot + 40].iter().all(|&c| c == h[slot + 8])
+                        || h[slot + 8..slot + 40] == h[132..164]
+                        || salts.contains(&&h[slot + 8..slot + 40])
                     {
                         return false;
                     }
+                    salts.push(&h[slot + 8..slot + 40]);
                     let start = material_sectors * 512;
                     let len = (key_bytes * stripes).div_ceil(512) * 512;
                     let Some(end) = start.checked_add(len) else {
                         return false;
                     };
                     if end > payload_bytes {
+                        return false;
+                    }
+                    // AF material that is all zero was wiped: the
+                    // slot can never unlock, however sane the
+                    // header struct looks. Budget-charged scan.
+                    if len / 8 + 1 > budget {
+                        return false;
+                    }
+                    budget -= len / 8 + 1;
+                    let mut any_nonzero = false;
+                    let mut first_byte: Option<u8> = None;
+                    let mut all_same = true;
+                    let mut off = start;
+                    let mut chunk = [0u8; 4096];
+                    while off < end {
+                        let n = ((end - off) as usize).min(chunk.len());
+                        if !read_at(file, enc.offset + off, &mut chunk[..n]) {
+                            return false;
+                        }
+                        any_nonzero |= chunk[..n].iter().any(|&c| c != 0);
+                        for &c in &chunk[..n] {
+                            match first_byte {
+                                None => first_byte = Some(c),
+                                Some(f) if f != c => all_same = false,
+                                _ => {}
+                            }
+                        }
+                        off += n as u64;
+                    }
+                    // All-zero was wiped; all-one-byte cannot be
+                    // AFsplit output over a random salt either.
+                    if !any_nonzero || all_same {
                         return false;
                     }
                     material.push((start, end));
@@ -1219,6 +1380,44 @@ fn validate_qcow2_structure(file: &mut std::fs::File, header: &Qcow2Header, file
         material.sort_unstable();
         if material.windows(2).any(|w| w[1].0 < w[0].1) {
             return false;
+        }
+        // Byte-identical AF material in two slots (different
+        // salts) is a copy, not two independently split keys:
+        // at most one of them can unlock. Exact compare,
+        // budget-charged per byte compared.
+        for i in 0..material.len() {
+            for j in i + 1..material.len() {
+                let (a, a_end) = material[i];
+                let (b, b_end) = material[j];
+                if a_end - a != b_end - b {
+                    continue;
+                }
+                let len = a_end - a;
+                if len / 8 + 1 > budget {
+                    return false;
+                }
+                budget -= len / 8 + 1;
+                let mut identical = true;
+                let mut off = 0u64;
+                let mut ca = [0u8; 4096];
+                let mut cb = [0u8; 4096];
+                while off < len {
+                    let n = ((len - off) as usize).min(ca.len());
+                    if !read_at(file, enc.offset + a + off, &mut ca[..n])
+                        || !read_at(file, enc.offset + b + off, &mut cb[..n])
+                    {
+                        return false;
+                    }
+                    if ca[..n] != cb[..n] {
+                        identical = false;
+                        break;
+                    }
+                    off += n as u64;
+                }
+                if identical {
+                    return false;
+                }
+            }
         }
     }
 
@@ -1661,6 +1860,157 @@ pub struct ImageInspection {
     pub warnings: Vec<String>,
 }
 
+/// Little-endian field readers for VDI/VMDK headers.
+fn le_u32(b: &[u8], off: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(b.get(off..off + 4)?.try_into().ok()?))
+}
+fn le_u64(b: &[u8], off: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(b.get(off..off + 8)?.try_into().ok()?))
+}
+
+/// VDI header geometry check (dynamic/fixed only). This walks
+/// the header fields against the file length; the block map
+/// contents are not walked, and the caller says so. Undo /
+/// differencing images reference a parent this cannot verify,
+/// so they never verify here.
+fn vdi_header_ok(head: &[u8], file_len: u64) -> bool {
+    if head.len() < 0x1C8 || le_u32(head, 0x40) != Some(0xBEDA_107F) {
+        return false;
+    }
+    let (Some(version), Some(cb_header), Some(image_type)) =
+        (le_u32(head, 0x44), le_u32(head, 0x48), le_u32(head, 0x4C))
+    else {
+        return false;
+    };
+    let (Some(off_blocks), Some(off_data), Some(cb_sector)) = (
+        le_u32(head, 0x154),
+        le_u32(head, 0x158),
+        le_u32(head, 0x168),
+    ) else {
+        return false;
+    };
+    let (Some(cb_disk), Some(cb_block), Some(cb_block_extra)) = (
+        le_u64(head, 0x170),
+        le_u32(head, 0x178),
+        le_u32(head, 0x17C),
+    ) else {
+        return false;
+    };
+    let (Some(c_blocks), Some(c_allocated)) = (le_u32(head, 0x180), le_u32(head, 0x184)) else {
+        return false;
+    };
+    let uuid_nonzero = head[0x188..0x198].iter().any(|&x| x != 0);
+    (version >> 16) == 1
+        && (version & 0xFFFF) <= 1
+        && (0x180..=0x1000).contains(&cb_header)
+        && 0x40 + u64::from(cb_header) <= file_len
+        && matches!(image_type, 1 | 2)
+        && cb_sector == 512
+        && cb_disk > 0
+        && cb_disk % 512 == 0
+        && cb_disk <= MAX_IMAGE_BYTES
+        && cb_block >= 512
+        && cb_block <= 16 * 1024 * 1024
+        && cb_block.is_power_of_two()
+        && cb_block_extra == 0
+        && u64::from(c_blocks) == cb_disk.div_ceil(u64::from(cb_block))
+        && c_allocated <= c_blocks
+        && u64::from(off_blocks) >= 0x40 + u64::from(cb_header)
+        && u64::from(off_blocks) + u64::from(c_blocks) * 4 <= u64::from(off_data)
+        && off_data % 512 == 0
+        && u64::from(off_data) <= file_len
+        && (image_type != 2 || u64::from(off_data) + cb_disk <= file_len)
+        && uuid_nonzero
+}
+
+/// VMDK sparse-extent header geometry check. Descriptor-file
+/// VMDKs (text referencing extent files) never verify here:
+/// the extents are not walked, so claiming the disk would be
+/// claiming files nobody checked. Grain tables likewise are
+/// not walked; the caller states that.
+fn vmdk_header_ok(head: &[u8], file_len: u64) -> bool {
+    if head.len() < 512 || &head[0..4] != b"KDMV" || file_len % 512 != 0 {
+        return false;
+    }
+    let (Some(version), Some(flags)) = (le_u32(head, 4), le_u32(head, 8)) else {
+        return false;
+    };
+    let (Some(capacity), Some(grain), Some(desc_off), Some(desc_size)) = (
+        le_u64(head, 12),
+        le_u64(head, 20),
+        le_u64(head, 28),
+        le_u64(head, 36),
+    ) else {
+        return false;
+    };
+    let Some(num_gtes) = le_u32(head, 44) else {
+        return false;
+    };
+    let (Some(rgd_off), Some(gd_off), Some(overhead)) =
+        (le_u64(head, 48), le_u64(head, 56), le_u64(head, 64))
+    else {
+        return false;
+    };
+    let compress = u16::from_le_bytes([head[77], head[78]]);
+    let file_sectors = file_len / 512;
+    let grains = if grain == 0 {
+        u64::MAX
+    } else {
+        capacity.div_ceil(grain)
+    };
+    let grain_tables = if num_gtes == 0 {
+        u64::MAX
+    } else {
+        grains.div_ceil(u64::from(num_gtes))
+    };
+    let gd_sectors = grain_tables.saturating_mul(4).div_ceil(512);
+    (1..=3).contains(&version)
+        // Known flag bits: newline detection, redundant GT,
+        // zeroed-grain, compressed grains, markers.
+        && flags & !0b11_0000_0000_0000_0111 == 0
+        && capacity > 0
+        && capacity.checked_mul(512).is_some_and(|n| n <= MAX_IMAGE_BYTES)
+        && grain > 0
+        && grain <= 1 << 20
+        && grain.is_power_of_two()
+        && (1..=1 << 20).contains(&num_gtes)
+        && ((desc_off == 0 && desc_size == 0)
+            || (desc_off > 0
+                && desc_size > 0
+                && desc_size <= 64
+                && desc_off.checked_add(desc_size).is_some_and(|e| e <= file_sectors)))
+        && gd_off > 0
+        && gd_off.checked_add(gd_sectors).is_some_and(|e| e <= file_sectors)
+        && (rgd_off == 0
+            || (rgd_off != gd_off
+                && rgd_off.checked_add(gd_sectors).is_some_and(|e| e <= file_sectors)))
+        && overhead > 0
+        && overhead <= file_sectors
+        && overhead >= gd_off + gd_sectors
+        && head[72] == 0 // clean shutdown; unclean needs a check we do not run
+        && head[73] == b'\n'
+        && head[74] == b' '
+        && head[75] == b'\r'
+        && head[76] == b'\n'
+        && if flags & (1 << 16) != 0 {
+            compress == 1
+        } else {
+            compress == 0
+        }
+}
+
+fn foreign_magic(head: &[u8]) -> Option<&'static str> {
+    if head.starts_with(b"QFI\xfb") {
+        Some("qcow2")
+    } else if head.starts_with(b"KDMV") || head.starts_with(b"# Disk DescriptorFile") {
+        Some("VMDK")
+    } else if le_u32(head, 0x40) == Some(0xBEDA_107F) {
+        Some("VDI")
+    } else {
+        None
+    }
+}
+
 pub fn inspect_image(path: &Path) -> ImageInspection {
     let mut warnings = Vec::new();
     let ext_format = ImageFormat::from_extension(path);
@@ -1704,6 +2054,8 @@ pub fn inspect_image(path: &Path) -> ImageInspection {
     // A parsed header is only verified once its L1/refcount/
     // snapshot tables validate against this same open file, so
     // a header-only fake never reports as a usable image.
+    let mut head: Vec<u8> = Vec::new();
+    let mut opened_len = 0u64;
     let qcow2 = crate::textfmt::open_store_file(path, "disk image")
         .ok()
         .and_then(|mut f| {
@@ -1741,20 +2093,80 @@ pub fn inspect_image(path: &Path) -> ImageInspection {
                 target = want;
             }
             buf.truncate(filled);
+            head = buf.clone();
+            opened_len = file_len;
             let header = parse_qcow2_header(&buf)?;
             validate_qcow2_structure(&mut f, &header, file_len).then_some(header)
         });
-    let (format, format_verified) = match &qcow2 {
-        Some(_) => (ImageFormat::Qcow2, true),
-        None => (ext_format, false),
+    // Non-qcow2 formats: VDI/VMDK headers are geometry-checked
+    // against the file (tables not walked, stated in the
+    // warning); a descriptor VMDK, a fake header, a raw file
+    // carrying foreign magic, or a non-sector-multiple raw
+    // file does not parse as what its name claims. Raw with no
+    // foreign magic stays honestly unverified.
+    let file_len = if opened_len > 0 {
+        opened_len
+    } else {
+        meta.len()
     };
-    if ext_format == ImageFormat::Qcow2 && qcow2.is_none() {
-        warnings.push(
-            "named .qcow2 but the header does not parse or its \
-             tables do not validate — corrupt, truncated, or \
-             not actually qcow2"
-                .into(),
-        );
+    let (format, format_verified) = if qcow2.is_some() {
+        (ImageFormat::Qcow2, true)
+    } else if vdi_header_ok(&head, file_len) {
+        warnings.push("VDI header geometry verified; block map contents not walked".into());
+        (ImageFormat::Vdi, true)
+    } else if vmdk_header_ok(&head, file_len) {
+        warnings.push("VMDK sparse header geometry verified; grain tables not walked".into());
+        (ImageFormat::Vmdk, true)
+    } else {
+        match ext_format {
+            ImageFormat::Qcow2 => warnings.push(
+                "named .qcow2 but the header does not parse or its \
+                 tables do not validate — corrupt, truncated, or \
+                 not actually qcow2"
+                    .into(),
+            ),
+            ImageFormat::Vdi => warnings.push(
+                "named .vdi but the header does not parse as a \
+                 dynamic/fixed VDI — corrupt, truncated, a \
+                 differencing image, or not actually VDI"
+                    .into(),
+            ),
+            ImageFormat::Vmdk => warnings.push(
+                "named .vmdk but the header does not parse as a \
+                 self-contained sparse VMDK — corrupt, truncated, \
+                 a descriptor file whose extents are not walked, \
+                 or not actually VMDK"
+                    .into(),
+            ),
+            ImageFormat::Raw => {
+                if let Some(magic) = foreign_magic(&head) {
+                    warnings.push(format!(
+                        "named raw but the header does not parse as raw: \
+                         it carries {magic} magic — format drift"
+                    ));
+                } else if file_len % 512 != 0 || file_len > MAX_IMAGE_BYTES {
+                    warnings.push(
+                        "named raw but the header does not parse as a \
+                         usable raw disk: size is not a whole number \
+                         of 512-byte sectors within the size cap"
+                            .into(),
+                    );
+                } else {
+                    warnings.push("raw format is unverified: raw has no header to check".into());
+                }
+            }
+            ImageFormat::Unknown => {}
+        }
+        (ext_format, false)
+    };
+    if format_verified && ext_format != ImageFormat::Unknown && format != ext_format {
+        warnings.push(format!(
+            "named {} but the header does not parse as {}: it verifies as {} \
+             — format drift",
+            ext_format.label(),
+            ext_format.label(),
+            format.label()
+        ));
     }
     if let Some(h) = &qcow2 {
         if h.encrypted {
@@ -1829,14 +2241,24 @@ pub fn validate_backing_chain(path: &Path) -> Result<Vec<PathBuf>, String> {
         if !inspection.exists {
             return Err(format!("backing image {} is missing", current.display()));
         }
-        // A file claiming qcow2 (extension) whose header does
-        // not parse — including a strict-backing refusal above —
-        // breaks the chain; it does not end it as if standalone.
-        if ImageFormat::from_extension(&current) == ImageFormat::Qcow2 && inspection.qcow2.is_none()
+        // A file claiming a header format (extension) whose
+        // header does not parse — or verifies as a different
+        // format — breaks the chain; it does not end it as if
+        // standalone. Raw carrying foreign magic likewise.
+        let claimed = ImageFormat::from_extension(&current);
+        if (matches!(
+            claimed,
+            ImageFormat::Qcow2 | ImageFormat::Vdi | ImageFormat::Vmdk
+        ) && (!inspection.format_verified || inspection.format != claimed))
+            || inspection
+                .warnings
+                .iter()
+                .any(|w| w.contains("does not parse"))
         {
             return Err(format!(
-                "backing image {} has an unparseable qcow2 header",
-                current.display()
+                "backing image {} has an unparseable {} header",
+                current.display(),
+                claimed.label()
             ));
         }
         chain.push(canonical);
@@ -2550,6 +2972,26 @@ pub fn register_image_path(
             "refusing to register {}: unknown disk-image format \
              (no qcow2 header and no .qcow2/.raw/.img/.vdi/.vmdk extension)",
             absolute.display()
+        ));
+    }
+    // A name claiming a header format must verify as that
+    // format, and raw must not carry foreign magic or a
+    // non-sector size: registering an arbitrary file under a
+    // disk extension is how a later plan points qemu-img at
+    // the user's data. Plain raw stays registerable, with its
+    // unverified warning propagated.
+    let claimed = ImageFormat::from_extension(&absolute);
+    if (matches!(
+        claimed,
+        ImageFormat::Qcow2 | ImageFormat::Vdi | ImageFormat::Vmdk
+    ) && (!got.format_verified || got.format != claimed))
+        || got.warnings.iter().any(|w| w.contains("does not parse"))
+    {
+        return Err(format!(
+            "refusing to register {}: header does not parse as {} ({})",
+            absolute.display(),
+            claimed.label(),
+            got.warnings.join("; ")
         ));
     }
     let base = image_slug(name);
@@ -3495,6 +3937,7 @@ mod tests {
             b[e + 8..e + 12].copy_from_slice(&l1_size.to_be_bytes());
             b[e + 12..e + 14].copy_from_slice(&2u16.to_be_bytes()); // id size
             b[e + 14..e + 16].copy_from_slice(&4u16.to_be_bytes()); // name size
+            b[e + 16..e + 20].copy_from_slice(&1_700_000_000u32.to_be_bytes()); // date_sec
             b[e + 40..e + 42].copy_from_slice(format!("s{s}").as_bytes());
             b[e + 42..e + 46].copy_from_slice(format!("sn{:02}", s).as_bytes());
         }
@@ -4570,6 +5013,7 @@ mod proof3_qcow2_tests {
             put32(&mut b, e + 8, l1_size);
             b[e + 12..e + 14].copy_from_slice(&2u16.to_be_bytes()); // id size
             b[e + 14..e + 16].copy_from_slice(&4u16.to_be_bytes()); // name size
+            put32(&mut b, e + 16, 1_700_000_000); // date_sec
             b[e + 40..e + 42].copy_from_slice(format!("s{i}").as_bytes());
             b[e + 42..e + 46].copy_from_slice(format!("sn{i:02}").as_bytes());
         }
@@ -5792,19 +6236,30 @@ mod proof3_qcow2_tests {
         b[h + 72..h + 78].copy_from_slice(b"sha256");
         put32(&mut b, h + 104, 2048); // payload_offset sectors
         put32(&mut b, h + 108, 32); // key_bytes
-        b[h + 112..h + 132].fill(0xA5); // mk_digest
-        b[h + 132..h + 164].fill(0x5A); // mk_digest_salt
+        for i in 0..20 {
+            b[h + 112 + i] = (i as u8).wrapping_mul(37).wrapping_add(0xA5);
+        } // mk_digest
+        for i in 0..32 {
+            b[h + 132 + i] = (i as u8).wrapping_mul(53).wrapping_add(0x5A);
+        } // mk_digest_salt
         put32(&mut b, h + 164, 100_000); // mk_digest_iter
         b[h + 168..h + 204].copy_from_slice(b"12345678-1234-1234-1234-123456789abc");
         // Key slot 0 enabled; slots 1..8 disabled.
         let slot = h + 208;
         put32(&mut b, slot, 0x00AC_71F3);
         put32(&mut b, slot + 4, 100_000); // iterations
-        b[slot + 8..slot + 40].fill(0x3C); // salt
+        for i in 0..32 {
+            b[slot + 8 + i] = (i as u8).wrapping_mul(71).wrapping_add(0x3C);
+        } // salt
         put32(&mut b, slot + 40, 8); // key_material_offset sectors
         put32(&mut b, slot + 44, 4000); // stripes
         for i in 1..8 {
             put32(&mut b, h + 208 + i * 48, 0x0000_AC71);
+        }
+        // AF key material for slot 0 (sector 8, 32*4000 bytes):
+        // real material is never all zero.
+        for i in 0..128_000usize {
+            b[h + 4096 + i] = (i as u8).wrapping_mul(31).wrapping_add((i >> 8) as u8);
         }
         put32(&mut b, 32, 2); // crypt_method LUKS
         let mut fde = Vec::new();
@@ -5932,6 +6387,7 @@ mod proof3_qcow2_tests {
         put32(&mut b, e + 8, lay.l1_size);
         put16(&mut b, e + 12, 2); // id size
         put16(&mut b, e + 14, 4); // name size
+        put32(&mut b, e + 16, 1_700_000_000); // date_sec
         put32(&mut b, e + 32, vm_state_size);
         put32(&mut b, e + 36, extra.len() as u32);
         b[e + 40..e + 40 + extra.len()].copy_from_slice(extra);
@@ -6128,5 +6584,410 @@ mod proof3_qcow2_tests {
         let mut b = base;
         set_token(&mut b, 72, 32, b"sha512");
         assert!(inspect_bytes(&b).format_verified, "sha512");
+    }
+
+    // ---- proof round 7: padding, feature-table, name encoding,
+    // backing-format token, LUKS stripes/iterations ----
+
+    #[test]
+    fn proof7_padding_feature_names_and_tokens_refused() {
+        let spec = Spec {
+            data_clusters: 2,
+            ..Spec::default()
+        };
+        let (base, _lay) = build(&spec);
+        // Non-zero padding after extension data ("abc" padded to 8).
+        let mut b = base.clone();
+        let next = put_ext(&mut b, 104, 0x1234_5678, b"abc");
+        put_ext(&mut b, next, 0, &[]);
+        b[115] = 1;
+        assert_refused(&b, "extension padding nonzero");
+        // Feature name table: duplicate (type, bit) entry, and a
+        // known bit carrying a forged name.
+        let entry = |name: &[u8]| {
+            let mut e = vec![0u8; 48];
+            e[0] = 1;
+            e[1] = 0;
+            e[2..2 + name.len()].copy_from_slice(name);
+            e
+        };
+        let mut both = entry(b"lazy refcounts");
+        both.extend_from_slice(&entry(b"lazy refcounts"));
+        let mut b = base.clone();
+        let next = put_ext(&mut b, 104, 0x6803_f857, &both);
+        put_ext(&mut b, next, 0, &[]);
+        assert_refused(&b, "feature table duplicate entry");
+        let mut b = base.clone();
+        let next = put_ext(&mut b, 104, 0x6803_f857, &entry(b"evil feature"));
+        put_ext(&mut b, next, 0, &[]);
+        assert_refused(&b, "feature table forged known name");
+        // Backing format is a QEMU driver token: uppercase or
+        // punctuation forms name no driver QEMU can open.
+        let spec = Spec {
+            backing: Some("base.qcow2"),
+            ..Spec::default()
+        };
+        let (base, _) = build(&spec);
+        for fmt in [&b"QCOW2"[..], b"qcow2;evil", b" qcow2"] {
+            let mut b = base.clone();
+            let next = put_ext(&mut b, 104, 0xe279_2aca, fmt);
+            put_ext(&mut b, next, 0, &[]);
+            assert_refused(&b, "backing format not a driver token");
+        }
+        // Bitmap name must be UTF-8, and directory-entry padding
+        // (name ends at 35, entry padded to 40) must be zero.
+        let (base, lay) = bitmap_image();
+        let dir = lay.data_off as usize;
+        let mut b = base.clone();
+        b[dir + 33] = 0xFF;
+        assert_refused(&b, "bitmap name not UTF-8");
+        let mut b = base;
+        b[dir + 36] = 1;
+        assert_refused(&b, "bitmap directory padding nonzero");
+        // Snapshot id/name UTF-8 and entry padding zero.
+        let (base, lay) = snapshot_extra_image(&[], 0);
+        let e = lay.snap_off as usize;
+        let mut b = base.clone();
+        b[e + 44] = 0xFF;
+        assert_refused(&b, "snapshot name not UTF-8");
+        let mut b = base;
+        b[e + 47] = 1;
+        assert_refused(&b, "snapshot entry padding nonzero");
+    }
+
+    #[test]
+    fn proof7_luks_stripes_and_iterations_refused() {
+        let (base, lay) = luks_image();
+        let h = lay.data_off as usize;
+        // AF stripes are fixed at 4000 in LUKS1; anything else is
+        // a header cryptsetup/QEMU refuse, however well it fits.
+        let mut b = base.clone();
+        put32(&mut b, h + 252, 3999);
+        assert_refused(&b, "LUKS stripes not 4000");
+        // PBKDF2 iteration counts near u32::MAX hang any opener
+        // for years: a verified image must not carry them.
+        let mut b = base.clone();
+        put32(&mut b, h + 212, u32::MAX);
+        assert_refused(&b, "LUKS slot iterations absurd");
+        let mut b = base;
+        put32(&mut b, h + 164, u32::MAX);
+        assert_refused(&b, "LUKS mk_digest_iter absurd");
+    }
+
+    // ---- proof round 7 seeded: LUKS material/salts/iterations,
+    // bitmap + header-extension padding, feature-table dupes ----
+    #[test]
+    fn proof7_hostile_luks_material_salts_iterations_refused() {
+        let (base, lay) = luks_image();
+        let h = lay.data_off as usize;
+        let cases: Vec<(&str, Box<dyn Fn(&mut Vec<u8>)>)> = vec![
+            (
+                "AF key material wiped",
+                Box::new(move |b| {
+                    b[h + 4096..h + 4096 + 128_000].fill(0);
+                }),
+            ),
+            (
+                "slot salt duplicates mk_digest_salt",
+                Box::new(move |b| {
+                    let salt: Vec<u8> = b[h + 132..h + 164].to_vec();
+                    b[h + 216..h + 248].copy_from_slice(&salt);
+                }),
+            ),
+            (
+                "disabled slot iterations garbage",
+                Box::new(move |b| {
+                    put32(b, h + 208 + 48 + 4, 5);
+                }),
+            ),
+            (
+                "disabled slot salt garbage",
+                Box::new(move |b| {
+                    b[h + 208 + 48 + 8] = 1;
+                }),
+            ),
+            (
+                "disabled slot material offset garbage",
+                Box::new(move |b| {
+                    put32(b, h + 208 + 48 + 40, 8);
+                }),
+            ),
+            (
+                "disabled slot stripes garbage",
+                Box::new(move |b| {
+                    put32(b, h + 208 + 48 + 44, 4000);
+                }),
+            ),
+            (
+                "mk_digest_iter unbounded",
+                Box::new(move |b| {
+                    put32(b, h + 164, u32::MAX);
+                }),
+            ),
+            (
+                "slot iterations unbounded",
+                Box::new(move |b| {
+                    put32(b, h + 212, u32::MAX);
+                }),
+            ),
+        ];
+        for (why, mutate) in cases {
+            let mut b = base.clone();
+            mutate(&mut b);
+            assert_refused(&b, why);
+        }
+    }
+
+    #[test]
+    fn proof7_padding_feature_dupes_and_zero_virtual_refused() {
+        // Bitmap directory entry padding (name "bm0": 35 -> 40).
+        let (mut b, lay) = bitmap_image();
+        let dir = lay.data_off as usize;
+        b[dir + 35..dir + 40].fill(0xFF);
+        assert_refused(&b, "bitmap directory padding nonzero");
+        // Header extension data padding ("abc": 3 -> 8).
+        let spec = Spec {
+            data_clusters: 2,
+            ..Spec::default()
+        };
+        let (base, _) = build(&spec);
+        let mut b = base.clone();
+        let next = put_ext(&mut b, 104, 0x1234_5678, b"abc");
+        b[104 + 8 + 3..104 + 16].fill(0xFF);
+        put_ext(&mut b, next, 0, &[]);
+        assert_refused(&b, "header extension padding nonzero");
+        // Feature name table: same (type, bit) named twice.
+        let mut b = base.clone();
+        let mut entries = vec![0u8; 96];
+        for (i, name) in [&b"lazy refcounts"[..], b"other name"].iter().enumerate() {
+            entries[i * 48] = 1;
+            entries[i * 48 + 1] = 0;
+            entries[i * 48 + 2..i * 48 + 2 + name.len()].copy_from_slice(name);
+        }
+        let next = put_ext(&mut b, 104, 0x6803_f857, &entries);
+        put_ext(&mut b, next, 0, &[]);
+        assert_refused(&b, "feature table duplicate type/bit");
+        // Zero virtual size is not a disk.
+        let mut b = base.clone();
+        put64(&mut b, 24, 0);
+        assert_refused(&b, "zero virtual size");
+        // header_length cutting through compression_type field.
+        let mut b = base;
+        put32(&mut b, 100, 108);
+        b[104] = 1;
+        assert_refused(&b, "partial compression_type header");
+    }
+    // ---- proof round 8 seeded ----
+    #[test]
+    fn proof8_header_trailing_and_feature_name_dupes_refused() {
+        let spec = Spec {
+            data_clusters: 2,
+            ..Spec::default()
+        };
+        let (base, _lay) = build(&spec);
+        // Non-zero bytes after the extension terminator, in the
+        // unused header cluster: hidden data no reader interprets.
+        let mut b = base.clone();
+        let next = put_ext(&mut b, 104, 0x1234_5678, b"abc");
+        put_ext(&mut b, next, 0, &[]);
+        b[4096] = 0xFF;
+        assert_refused(&b, "header cluster trailing nonzero");
+        // Feature table: one name labelling two different bits.
+        let mut entries = vec![0u8; 96];
+        for (i, bit) in [0u8, 1].iter().enumerate() {
+            entries[i * 48] = 1;
+            entries[i * 48 + 1] = *bit;
+            entries[i * 48 + 2..i * 48 + 2 + 14].copy_from_slice(b"lazy refcounts");
+        }
+        let mut b = base.clone();
+        let next = put_ext(&mut b, 104, 0x6803_f857, &entries);
+        put_ext(&mut b, next, 0, &[]);
+        assert_refused(&b, "feature table duplicate name");
+        // Snapshot with epoch/zero creation date is forged.
+        let (mut b, lay) = build(&Spec::default());
+        put32(&mut b, lay.snap_off as usize + 16, 0);
+        assert_refused(&b, "snapshot date_sec zero");
+    }
+
+    #[test]
+    fn proof8_luks_constant_and_duplicated_material_refused() {
+        let (base, lay) = luks_image();
+        let h = lay.data_off as usize;
+        // Constant-byte digest/salt/AF material cannot be the
+        // output of PBKDF2/AFsplit over random salts.
+        for (why, off, len) in [
+            ("constant mk_digest", h + 112, 20usize),
+            ("constant mk_digest_salt", h + 132, 32),
+            ("constant slot salt", h + 216, 32),
+            ("constant AF material", h + 4096, 128_000),
+        ] {
+            let mut b = base.clone();
+            b[off..off + len].fill(0x5A);
+            assert_refused(&b, why);
+        }
+        // Second enabled slot carrying a byte-identical copy of
+        // slot 0's AF material (different salt/offset).
+        let mut b = base.clone();
+        let slot1 = h + 208 + 48;
+        put32(&mut b, slot1, 0x00AC_71F3);
+        put32(&mut b, slot1 + 4, 100_000);
+        for i in 0..32 {
+            b[slot1 + 8 + i] = (i as u8).wrapping_mul(29).wrapping_add(7);
+        }
+        put32(&mut b, slot1 + 40, 264);
+        put32(&mut b, slot1 + 44, 4000);
+        let material: Vec<u8> = b[h + 4096..h + 4096 + 128_000].to_vec();
+        b[h + 264 * 512..h + 264 * 512 + 128_000].copy_from_slice(&material);
+        assert_refused(&b, "duplicated AF material across slots");
+    }
+}
+
+#[cfg(test)]
+mod proof9_tests {
+    use super::*;
+
+    fn dir9(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("crabby-proof9-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sparse_vmdk() -> Vec<u8> {
+        let mut b = vec![0u8; 128 * 1024];
+        b[0..4].copy_from_slice(b"KDMV");
+        let p32 =
+            |b: &mut [u8], off: usize, v: u32| b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        let p64 =
+            |b: &mut [u8], off: usize, v: u64| b[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        p32(&mut b, 4, 1); // version
+        p32(&mut b, 8, 1); // flags: valid new-line detection
+        p64(&mut b, 12, 2048); // capacity sectors (1 MiB)
+        p64(&mut b, 20, 128); // grain sectors (64 KiB)
+        p64(&mut b, 28, 1); // descriptor offset (sectors)
+        p64(&mut b, 36, 1); // descriptor size (sectors)
+        p32(&mut b, 44, 512); // GTEs per GT
+        p64(&mut b, 48, 0); // redundant GD offset
+        p64(&mut b, 56, 4); // GD offset (sectors)
+        p64(&mut b, 64, 8); // overhead (sectors)
+        b[72] = 0; // clean shutdown
+        b[73] = b'\n';
+        b[74] = b' ';
+        b[75] = b'\r';
+        b[76] = b'\n';
+        b
+    }
+
+    fn dynamic_vdi() -> Vec<u8> {
+        let mut b = vec![0u8; 1024 * 1024 + 4096];
+        let p32 =
+            |b: &mut [u8], off: usize, v: u32| b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        let p64 =
+            |b: &mut [u8], off: usize, v: u64| b[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        p32(&mut b, 0x40, 0xBEDA_107F); // signature
+        p32(&mut b, 0x44, 0x0001_0001); // version 1.1
+        p32(&mut b, 0x48, 0x190); // header size
+        p32(&mut b, 0x4C, 1); // dynamic
+        p32(&mut b, 0x154, 1024); // block map offset
+        p32(&mut b, 0x158, 1024 * 1024); // data offset
+        p32(&mut b, 0x168, 512); // sector size
+        p64(&mut b, 0x170, 16 * 1024 * 1024); // disk size
+        p32(&mut b, 0x178, 1024 * 1024); // block size
+        p32(&mut b, 0x180, 16); // blocks
+        p32(&mut b, 0x184, 1); // allocated
+        b[0x188] = 0x42; // image UUID nonzero
+        b
+    }
+
+    #[test]
+    fn proof9_fake_vdi_vmdk_qcow2_and_raw_refused_at_register() {
+        let dir = dir9("fake");
+        for (name, bytes) in [
+            ("fake.vmdk", b"not a disk image at all".to_vec()),
+            ("fake.vdi", b"not a disk image at all".to_vec()),
+            ("fake.qcow2", b"not a disk image at all".to_vec()),
+            ("short.raw", vec![0u8; 100]),
+            (
+                "desc.vmdk",
+                b"# Disk DescriptorFile\nversion=1\nRW 2048 SPARSE \"evil.vmdk\"\n".to_vec(),
+            ),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, &bytes).unwrap();
+            let got = inspect_image(&path);
+            assert!(!got.format_verified, "{name}");
+            assert!(
+                got.warnings.iter().any(|w| w.contains("does not parse")),
+                "{name} warnings: {:?}",
+                got.warnings
+            );
+            let mut reg = VmImageRegistry::new();
+            assert!(
+                register_image_path(&mut reg, &path, "x", GuestOs::Linux, 0).is_err(),
+                "{name} registered"
+            );
+            assert!(validate_backing_chain(&path).is_err(), "{name} chain");
+        }
+        // Foreign magic under a .raw name is drift, not a raw disk.
+        let path = dir.join("sneaky.raw");
+        std::fs::write(&path, dynamic_vdi()).unwrap();
+        let got = inspect_image(&path);
+        assert!(
+            got.warnings.iter().any(|w| w.contains("does not parse")),
+            "{:?}",
+            got.warnings
+        );
+        let mut reg = VmImageRegistry::new();
+        assert!(register_image_path(&mut reg, &path, "x", GuestOs::Linux, 0).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proof9_valid_vdi_vmdk_headers_verify_and_raw_warns() {
+        let dir = dir9("valid");
+        for (name, bytes, format) in [
+            ("ok.vmdk", sparse_vmdk(), ImageFormat::Vmdk),
+            ("ok.vdi", dynamic_vdi(), ImageFormat::Vdi),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, &bytes).unwrap();
+            let got = inspect_image(&path);
+            assert_eq!(got.format, format, "{name}");
+            assert!(got.format_verified, "{name}: {:?}", got.warnings);
+            // Header geometry only: the unwalked tables must be
+            // stated, not silently implied verified.
+            assert!(
+                got.warnings.iter().any(|w| w.contains("not walked")),
+                "{name}: {:?}",
+                got.warnings
+            );
+            let mut reg = VmImageRegistry::new();
+            assert!(
+                register_image_path(&mut reg, &path, "x", GuestOs::Linux, 0).is_ok(),
+                "{name}"
+            );
+        }
+        // Mutated geometry must not verify.
+        let mut bad = sparse_vmdk();
+        bad[20..28].copy_from_slice(&3u64.to_le_bytes()); // grain not power of two
+        let path = dir.join("badgrain.vmdk");
+        std::fs::write(&path, &bad).unwrap();
+        assert!(!inspect_image(&path).format_verified);
+        let mut bad = dynamic_vdi();
+        bad[0x184..0x188].copy_from_slice(&99u32.to_le_bytes()); // allocated > blocks
+        let path = dir.join("badalloc.vdi");
+        std::fs::write(&path, &bad).unwrap();
+        assert!(!inspect_image(&path).format_verified);
+        // Raw: sector-multiple zeros register, with the honest
+        // unverified warning propagated (not silence).
+        let path = dir.join("ok.raw");
+        std::fs::write(&path, vec![0u8; 1024 * 1024]).unwrap();
+        let mut reg = VmImageRegistry::new();
+        let (_, warnings) = register_image_path(&mut reg, &path, "x", GuestOs::Linux, 0).unwrap();
+        assert!(
+            warnings.iter().any(|w| w.contains("unverified")),
+            "{warnings:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
