@@ -1425,6 +1425,9 @@ pub fn extract_subtitle_cues(data: &[u8]) -> Result<MatroskaSubtitleExtraction> 
         return Ok(extraction);
     }
     let scale = info.timestamp_scale_ns;
+    // Running count: extraction.total_cues() per cue is
+    // quadratic in (tracks x cues) on a cue flood.
+    let mut cues_seen = 0usize;
     let wanted = |track: u64| plans.contains_key(&track);
     let mut on_frame = |frame: &BlockFrame, pts_secs: f64, duration_secs: Option<f64>| {
         let plan = &plans[&frame.track_number];
@@ -1440,7 +1443,7 @@ pub fn extract_subtitle_cues(data: &[u8]) -> Result<MatroskaSubtitleExtraction> 
         }
         match cue_text(plan.codec, &data[frame.start..frame.end]) {
             Some(text) => {
-                if extraction.total_cues() >= MAX_CUES {
+                if cues_seen >= MAX_CUES {
                     return invalid(format!(
                         "more than {MAX_CUES} embedded subtitle cues"
                     ));
@@ -1449,6 +1452,7 @@ pub fn extract_subtitle_cues(data: &[u8]) -> Result<MatroskaSubtitleExtraction> 
                 if end_secs.is_some_and(|e| !e.is_finite()) {
                     return invalid("subtitle cue duration is out of range");
                 }
+                cues_seen += 1;
                 extraction.tracks[plan.index]
                     .cues
                     .push(MatroskaSubtitleCue {
@@ -1759,7 +1763,7 @@ fn walk_cluster(
             }
             _ => {}
         }
-        if pending.len() > MAX_BLOCK_FRAMES {
+        if frames_seen.saturating_add(pending.len()) > MAX_BLOCK_FRAMES {
             return invalid(format!("more than {MAX_BLOCK_FRAMES} block frames"));
         }
         pos = elem_end;
@@ -1931,7 +1935,15 @@ fn lace_frames(data: &[u8], start: usize, end: usize, flags: u8) -> Result<Vec<(
             }
         }
     }
-    let sized: usize = sizes.iter().sum();
+    // Checked: EBML lacing sizes can each approach 2^63
+    // after signed growth, so the sum itself can overflow
+    // usize (debug panic / release wrap into fake ranges).
+    let sized: usize = sizes
+        .iter()
+        .try_fold(0usize, |acc, &n| acc.checked_add(n))
+        .ok_or_else(|| {
+            MatroskaError::Invalid("lacing sizes overflow".into())
+        })?;
     let remaining = end - pos;
     if sized > remaining {
         return invalid(format!(
@@ -1962,10 +1974,31 @@ fn webvtt_cue_text(raw: &str) -> String {
         .split('\n')
         .map(|l| l.trim_end())
         .collect();
-    // Timing line (with optional identifier before it): text
-    // is everything after.
-    if let Some(at) = lines.iter().position(|l| l.contains("-->")) {
-        lines.drain(..=at);
+    // Timing preamble only: a timing line first, or an
+    // identifier line then a timing line. A later text line
+    // containing "-->" is cue text, not framing, and must
+    // not strip the lines before it.
+    let is_timing = |l: &str| {
+        let mut parts = l.splitn(2, "-->");
+        match (parts.next(), parts.next()) {
+            (Some(start), Some(_)) => {
+                let start = start.trim();
+                start
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_digit())
+                    && start.contains(':')
+                    && start
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || matches!(c, ':' | '.'))
+            }
+            _ => false,
+        }
+    };
+    if !lines.is_empty() && is_timing(lines[0]) {
+        lines.drain(..1);
+    } else if lines.len() > 1 && is_timing(lines[1]) {
+        lines.drain(..2);
     } else if lines.len() > 1 && is_webvtt_settings_line(lines[0]) {
         lines.drain(..1);
     }
@@ -2914,6 +2947,39 @@ mod tests {
         );
         // A text line that merely contains a colon is kept.
         assert_eq!(webvtt_cue_text("Note: hello\nworld"), "Note: hello\nworld");
+    }
+
+    #[test]
+    fn proof_ebml_lacing_size_sum_overflow_refused() {
+        // Many EBML-laced frames each claiming ~2^55 bytes:
+        // the size sum must be checked, not wrap (release) /
+        // panic (debug) into in-range-looking frame ranges.
+        let mut payload = vec![255u8]; // 256 frames
+        // First size: 8-byte vint, value near 2^56.
+        payload.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE]);
+        // Signed diffs at the 8-byte maximum (+2^55 each)
+        // grow every following size further, so the size
+        // sum itself overflows usize if unchecked.
+        for _ in 0..254 {
+            payload.extend_from_slice(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        }
+        payload.extend_from_slice(b"data");
+        let flags = 0x06; // EBML lacing (bits 1-2 = 3)
+        assert!(lace_frames(&payload, 0, payload.len(), flags).is_err());
+    }
+
+    #[test]
+    fn proof_webvtt_text_arrow_line_kept() {
+        // Only an identifier/timing preamble is stripped; a
+        // text line containing an arrow is cue text.
+        assert_eq!(
+            webvtt_cue_text("first line\nhe said a --> b\nthird"),
+            "first line\nhe said a --> b\nthird"
+        );
+        assert_eq!(
+            webvtt_cue_text("00:01.000 --> 00:02.000\nHello"),
+            "Hello"
+        );
     }
 
     #[test]
