@@ -2522,6 +2522,50 @@ app, the testing still owed before the app can be called done.
       i18n, high-DPI; Windows/macOS/Linux real-host
       equivalents for every leg above. Previews and stored
       prefs here claim none of it.
+## Shell print-queue/flyout/desktop-menu/OOBE depth (2026-12-19, chief/shell-next24)
+- [x] Offline scoped tests + CLI smoke + screenshots
+      (2026-12-19): shell lib filtered (shell_panels, agent::,
+      core::, settings_applet_backends) 76 passed (5 new
+      panel tests: print jobs add/status/copies/duplex/
+      reorder/clear-done-only and sharing/resume/copies
+      tighten-only with redacted titles, flyout devices/
+      levels/volume-cap bounds and discoverability/VPN/
+      spatial/raise tighten-only, desktop menu entries/
+      sort/group/spacing bounds and system-location
+      exposure tighten-only, OOBE privacy-never-skippable/
+      finish-gated/completion and diagnostics/location/
+      settle tighten-only, no print/cancel/unlock op in the
+      grammar, 0600 persistence and corrupt refusal for all
+      four state files plus hand-edited privacy-skip
+      refusal); shell bin 36 passed; crabby-agent
+      shell/catalog 13 passed (catalog pin measured 811 =
+      803 + 8 from the pin test's own left/right output,
+      then updated). CLI smoke in an isolated HOME for all
+      four panels incl. unconfirmed refusal, out-of-bounds
+      refusals, privacy-skip refusal and preview plans;
+      state files 0600. 12 screenshots
+      (print-queue-depth/flyout-depth/desktop-menu-depth/
+      oobe-depth x Light/Dark/Glass, seeded state) read
+      visually (opaque Glass, no overlap/truncation/tofu,
+      seeded state and host-leg notes visible); gallery
+      header == refs == disk == 2328 (2313 headings, 15
+      pre-existing grouped entries untouched).
+- [ ] Real-host proof: CUPS print queue with real
+      pause/resume/cancel/reorder, printer status and
+      toner/paper levels; compositor battery/network/volume
+      flyouts with live per-device levels, known-network
+      join, airplane/VPN toggles, output/input switching
+      and per-app mixer against Power/Network/Sound
+      backends; compositor desktop context menu with real
+      sort/group/auto-arrange, icon size/spacing, system
+      icons and new folder/file templates; installer/OOBE
+      session with real language/keyboard/network/account/
+      privacy/apps steps, resume after interruption and
+      existing-user non-blocking; GUI pointer/keyboard
+      interaction with the four cards; screen-reader pass;
+      native-speaker i18n review (en/es/fr/de/ar chrome);
+      high-DPI rendering; Windows/macOS/Linux real-host
+      runs. No live enforcement is claimed until then.
 ## Shell task-view/quick-tile/share/greeter panels (2026-12-19, chief/shell-next23)
 - [x] Offline scoped tests + CLI smoke + screenshots
       (2026-12-19): shell lib filtered (shell_panels, agent::,

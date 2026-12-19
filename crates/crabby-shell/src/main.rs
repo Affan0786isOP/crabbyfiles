@@ -655,6 +655,13 @@ struct Shell {
     quickedit_tiles: PanelSurface,
     share_sheet: PanelSurface,
     lock_greeter: PanelSurface,
+    /// Shell-next24 depth panels (Settings search
+    /// "print-queue-depth" / "flyout-depth" /
+    /// "desktop-menu-depth" / "oobe-depth").
+    print_queue_depth: PanelSurface,
+    flyout_depth: PanelSurface,
+    desktop_menu_depth: PanelSurface,
+    oobe_depth: PanelSurface,
     widgets_lines: Vec<String>,
     clipboard_lines: Vec<String>,
     emoji_lines: Vec<String>,
@@ -663,6 +670,10 @@ struct Shell {
     quickedit_lines: Vec<String>,
     share_lines: Vec<String>,
     greeter_lines: Vec<String>,
+    printqueue_lines: Vec<String>,
+    flyout_lines: Vec<String>,
+    desktopmenu_lines: Vec<String>,
+    oobe_lines: Vec<String>,
     /// Selected layout row in the Settings layouts card.
     layout_sel: usize,
     /// Layout rename text entry: (old name, draft).
@@ -958,6 +969,10 @@ impl Shell {
             quickedit_tiles: PanelSurface::load(PanelKind::QuickEdit),
             share_sheet: PanelSurface::load(PanelKind::Share),
             lock_greeter: PanelSurface::load(PanelKind::Greeter),
+            print_queue_depth: PanelSurface::load(PanelKind::PrintQueue),
+            flyout_depth: PanelSurface::load(PanelKind::Flyout),
+            desktop_menu_depth: PanelSurface::load(PanelKind::DesktopMenu),
+            oobe_depth: PanelSurface::load(PanelKind::Oobe),
             widgets_lines: Vec::new(),
             clipboard_lines: Vec::new(),
             emoji_lines: Vec::new(),
@@ -966,6 +981,10 @@ impl Shell {
             quickedit_lines: Vec::new(),
             share_lines: Vec::new(),
             greeter_lines: Vec::new(),
+            printqueue_lines: Vec::new(),
+            flyout_lines: Vec::new(),
+            desktopmenu_lines: Vec::new(),
+            oobe_lines: Vec::new(),
             layout_sel: 0,
             layout_rename: None,
             last_surface_poll: Instant::now(),
@@ -2721,6 +2740,14 @@ impl Shell {
         self.share_lines = self.share_sheet.state_rows();
         self.lock_greeter.reload();
         self.greeter_lines = self.lock_greeter.state_rows();
+        self.print_queue_depth.reload();
+        self.printqueue_lines = self.print_queue_depth.state_rows();
+        self.flyout_depth.reload();
+        self.flyout_lines = self.flyout_depth.state_rows();
+        self.desktop_menu_depth.reload();
+        self.desktopmenu_lines = self.desktop_menu_depth.state_rows();
+        self.oobe_depth.reload();
+        self.oobe_lines = self.oobe_depth.state_rows();
     }
     /// Poll the cross-process seams on the existing tick:
     /// progress reports, snooze wake-ups, tray attention badge.
@@ -10571,6 +10598,45 @@ fn shell_settings_rows(shell: &Shell) -> Vec<settings::Row> {
                 shell.lock_greeter.state.pref("show_notifications")
             ),
         ),
+
+        (
+            "shell.print-queue-depth.open",
+            shell.locale.t("print_queue_depth").to_string(),
+            format!(
+                "Print queue: {} job(s), sharing {}; search print-queue-depth for jobs, duplex and supplies",
+                shell.print_queue_depth.state.items.len(),
+                shell.print_queue_depth.state.pref("sharing_enabled")
+            ),
+        ),
+        (
+            "shell.flyout-depth.open",
+            shell.locale.t("flyout_depth").to_string(),
+            format!(
+                "Flyout: {} device(s), volume {}% cap {}%; search flyout-depth for battery, network and mixer",
+                shell.flyout_depth.state.items.len(),
+                shell.flyout_depth.state.pref("volume_pct"),
+                shell.flyout_depth.state.pref("volume_cap_pct")
+            ),
+        ),
+        (
+            "shell.desktop-menu-depth.open",
+            shell.locale.t("desktop_menu_depth").to_string(),
+            format!(
+                "Desktop: sort {}, {} menu entr(ies); search desktop-menu-depth for arrangement and context menu",
+                shell.desktop_menu_depth.state.pref("sort_by"),
+                shell.desktop_menu_depth.state.items.len()
+            ),
+        ),
+        (
+            "shell.oobe-depth.open",
+            shell.locale.t("oobe_depth").to_string(),
+            format!(
+                "First-run: step {}, progress {}%, completed {}; search oobe-depth for setup steps and privacy",
+                shell.oobe_depth.state.pref("current_step"),
+                shell.oobe_depth.state.pref("progress_pct"),
+                shell.oobe_depth.state.pref("completed")
+            ),
+        ),
         (
             "shell.privacy-security.open",
             shell.locale.t("privacy_security").to_string(),
@@ -11277,6 +11343,16 @@ fn surface_card_term(shell: &Shell) -> Option<&'static str> {
         "quick-tile-edit" | "edit tiles" | "quick tiles" => Some("quick-tile-edit"),
         "share-sheet" | "share" | "nearby sharing" => Some("share-sheet"),
         "lock-greeter" | "lock screen" | "greeter" | "sign-in screen" => Some("lock-greeter"),
+        "print-queue-depth" | "print queue" | "printer queue" | "print jobs" => {
+            Some("print-queue-depth")
+        }
+        "flyout-depth" | "battery flyout" | "network flyout" | "volume flyout" => {
+            Some("flyout-depth")
+        }
+        "desktop-menu-depth" | "desktop menu" | "desktop icons" | "arrange icons" => {
+            Some("desktop-menu-depth")
+        }
+        "oobe-depth" | "first-run setup" | "oobe" | "setup steps" => Some("oobe-depth"),
         _ => None,
     }
 }
@@ -13124,6 +13200,86 @@ fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<
             ],
             "Presence flags only; greeter leg signs in, no credential handled here.",
             "Greeter state loads on the next surface poll.",
+        ),
+        "print-queue-depth" => group_card21(
+            &shell.printqueue_lines,
+            &[
+                "jobs:",
+                "queued:",
+                "job:",
+                "printer_status:",
+                "supplies_warn:",
+                "devices_link:",
+                "privacy:",
+            ],
+            shell.locale.t("print_queue_depth").into(),
+            vec![
+                "Pause all".into(),
+                "Queue plan".into(),
+                "Supplies plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Queue model stored; CUPS leg prints, nothing printed from here.",
+            "Print queue state loads on the next surface poll.",
+        ),
+        "flyout-depth" => group_card21(
+            &shell.flyout_lines,
+            &[
+                "devices:",
+                "device:",
+                "battery_estimate:",
+                "volume_cap:",
+                "links:",
+                "privacy:",
+            ],
+            shell.locale.t("flyout_depth").into(),
+            vec![
+                "Battery saver".into(),
+                "Network plan".into(),
+                "Mixer plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "One flyout model; host leg changes radios and audio live.",
+            "Flyout state loads on the next surface poll.",
+        ),
+        "desktop-menu-depth" => group_card21(
+            &shell.desktopmenu_lines,
+            &[
+                "menu_entries:",
+                "entry:",
+                "arrangement:",
+                "system_icons:",
+                "links:",
+                "privacy:",
+            ],
+            shell.locale.t("desktop_menu_depth").into(),
+            vec![
+                "Sort by name".into(),
+                "Arrange plan".into(),
+                "Menu plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Arrangement model stored; compositor leg moves real icons.",
+            "Desktop menu state loads on the next surface poll.",
+        ),
+        "oobe-depth" => group_card21(
+            &shell.oobe_lines,
+            &[
+                "steps:",
+                "step:",
+                "resume:",
+                "account_presence:",
+                "privacy:",
+            ],
+            shell.locale.t("oobe_depth").into(),
+            vec![
+                "Resume plan".into(),
+                "Privacy plan".into(),
+                "Steps plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Privacy step never skippable; session leg runs real setup.",
+            "First-run state loads on the next surface poll.",
         ),
         _ => {
             let lines: Vec<String> = if shell.audit_lines.is_empty() {
@@ -16326,6 +16482,84 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                         shell.lock_greeter.plan_rows("privacy-plan", "");
                                     shell.status = "Lock privacy: preview only".into();
                                 }
+
+                                ("print-queue-depth", 0) => {
+                                    let out = shell.print_queue_depth.apply(
+                                        PanelAction::Set {
+                                            key: "pause_all".into(),
+                                            value: "true".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("print-queue-depth", 1) => {
+                                    shell.printqueue_lines =
+                                        shell.print_queue_depth.plan_rows("queue-plan", "");
+                                    shell.status = "Print queue: preview only".into();
+                                }
+                                ("print-queue-depth", 2) => {
+                                    shell.printqueue_lines =
+                                        shell.print_queue_depth.plan_rows("supplies-plan", "");
+                                    shell.status = "Supplies: modelled levels".into();
+                                }
+                                ("flyout-depth", 0) => {
+                                    let out = shell.flyout_depth.apply(
+                                        PanelAction::Set {
+                                            key: "battery_saver".into(),
+                                            value: "true".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("flyout-depth", 1) => {
+                                    shell.flyout_lines =
+                                        shell.flyout_depth.plan_rows("network-plan", "");
+                                    shell.status = "Network flyout: preview only".into();
+                                }
+                                ("flyout-depth", 2) => {
+                                    shell.flyout_lines =
+                                        shell.flyout_depth.plan_rows("mixer-plan", "");
+                                    shell.status = "Mixer: preview only".into();
+                                }
+                                ("desktop-menu-depth", 0) => {
+                                    let out = shell.desktop_menu_depth.apply(
+                                        PanelAction::Set {
+                                            key: "sort_by".into(),
+                                            value: "name".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("desktop-menu-depth", 1) => {
+                                    shell.desktopmenu_lines =
+                                        shell.desktop_menu_depth.plan_rows("arrange-plan", "");
+                                    shell.status = "Desktop arrangement: preview only".into();
+                                }
+                                ("desktop-menu-depth", 2) => {
+                                    shell.desktopmenu_lines =
+                                        shell.desktop_menu_depth.plan_rows("menu-plan", "");
+                                    shell.status = "Context menu: preview only".into();
+                                }
+                                ("oobe-depth", 0) => {
+                                    shell.oobe_lines =
+                                        shell.oobe_depth.plan_rows("resume-plan", "");
+                                    shell.status = "First-run resume: preview only".into();
+                                }
+                                ("oobe-depth", 1) => {
+                                    shell.oobe_lines =
+                                        shell.oobe_depth.plan_rows("privacy-plan", "");
+                                    shell.status = "Privacy step: never skippable".into();
+                                }
+                                ("oobe-depth", 2) => {
+                                    shell.oobe_lines = shell.oobe_depth.plan_rows("steps-plan", "");
+                                    shell.status = "Setup steps: preview only".into();
+                                }
                                 ("widgets-board", _)
                                 | ("clipboard-history", _)
                                 | ("emoji-picker", _)
@@ -16333,7 +16567,11 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                 | ("task-view-overview", _)
                                 | ("quick-tile-edit", _)
                                 | ("share-sheet", _)
-                                | ("lock-greeter", _) => {
+                                | ("lock-greeter", _)
+                                | ("print-queue-depth", _)
+                                | ("flyout-depth", _)
+                                | ("desktop-menu-depth", _)
+                                | ("oobe-depth", _) => {
                                     shell.refresh_surface_caches();
                                     shell.status = "Panel refreshed".into();
                                 }
@@ -16419,6 +16657,10 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                             "quick-tile-edit",
                             "share-sheet",
                             "lock-greeter",
+                            "print-queue-depth",
+                            "flyout-depth",
+                            "desktop-menu-depth",
+                            "oobe-depth",
                         ]
                         .iter()
                         .find(|term| row.id == format!("shell.{term}.open"))
@@ -19215,7 +19457,20 @@ fn surfaces_cli(args: &[String]) -> i32 {
         taskview|quickedit|share|greeter remove <id> --confirm | \
         taskview|quickedit|share|greeter move <id> <delta> --confirm | \
         quickedit|share clear --confirm | \
-        taskview|quickedit|share|greeter reset --confirm";
+        taskview|quickedit|share|greeter reset --confirm | \
+        printqueue|flyout|desktopmenu|oobe state | \
+        printqueue plan <queue-plan|job-plan|pause-plan|reorder-plan|printer-plan|supplies-plan|sharing-plan> [job] | \
+        flyout plan <battery-plan|network-plan|volume-plan|mixer-plan|saver-plan|privacy-plan> | \
+        desktopmenu plan <arrange-plan|icons-plan|menu-plan|templates-plan|locations-plan|grid-plan> | \
+        oobe plan <steps-plan|resume-plan|privacy-plan|account-plan|network-plan|finish-plan> | \
+        printqueue|flyout|desktopmenu|oobe set <key> <value> --confirm | \
+        printqueue add <title:pages:copies:duplex:colour:printer> --confirm | \
+        flyout add <kind:label:level:state> --confirm | \
+        desktopmenu add <catalogue-id|label:kind> --confirm | oobe add <label> --confirm | \
+        printqueue|flyout|desktopmenu|oobe remove <id> --confirm | \
+        printqueue|flyout|desktopmenu|oobe move <id> <delta> --confirm | \
+        printqueue|desktopmenu clear --confirm | \
+        printqueue|flyout|desktopmenu|oobe reset --confirm";
     let confirm = args.iter().any(|a| a == "--confirm");
     let args: Vec<&str> = args
         .iter()
@@ -21560,7 +21815,7 @@ fn surfaces_cli(args: &[String]) -> i32 {
             }
         }
         [panel @ ("widgets" | "clipboard" | "emoji" | "snip" | "taskview" | "quickedit"
-        | "share" | "greeter"), "state"] => {
+        | "share" | "greeter" | "printqueue" | "flyout" | "desktopmenu" | "oobe"), "state"] => {
             let kind = match *panel {
                 "widgets" => PanelKind::Widgets,
                 "clipboard" => PanelKind::Clipboard,
@@ -21569,7 +21824,11 @@ fn surfaces_cli(args: &[String]) -> i32 {
                 "taskview" => PanelKind::TaskView,
                 "quickedit" => PanelKind::QuickEdit,
                 "share" => PanelKind::Share,
-                _ => PanelKind::Greeter,
+                "greeter" => PanelKind::Greeter,
+                "printqueue" => PanelKind::PrintQueue,
+                "flyout" => PanelKind::Flyout,
+                "desktopmenu" => PanelKind::DesktopMenu,
+                _ => PanelKind::Oobe,
             };
             for row in PanelSurface::load(kind).state_rows() {
                 println!("{row}");
@@ -21577,7 +21836,8 @@ fn surfaces_cli(args: &[String]) -> i32 {
             0
         }
         [panel @ ("widgets" | "clipboard" | "emoji" | "snip" | "taskview" | "quickedit"
-        | "share" | "greeter"), "plan", what, rest @ ..] => {
+        | "share" | "greeter" | "printqueue" | "flyout" | "desktopmenu" | "oobe"), "plan", what, rest @ ..] =>
+        {
             let kind = match *panel {
                 "widgets" => PanelKind::Widgets,
                 "clipboard" => PanelKind::Clipboard,
@@ -21586,7 +21846,11 @@ fn surfaces_cli(args: &[String]) -> i32 {
                 "taskview" => PanelKind::TaskView,
                 "quickedit" => PanelKind::QuickEdit,
                 "share" => PanelKind::Share,
-                _ => PanelKind::Greeter,
+                "greeter" => PanelKind::Greeter,
+                "printqueue" => PanelKind::PrintQueue,
+                "flyout" => PanelKind::Flyout,
+                "desktopmenu" => PanelKind::DesktopMenu,
+                _ => PanelKind::Oobe,
             };
             let arg = rest.join(" ");
             let rows = PanelSurface::load(kind).plan_rows(what, &arg);
@@ -21601,7 +21865,8 @@ fn surfaces_cli(args: &[String]) -> i32 {
             }
         }
         [panel @ ("widgets" | "clipboard" | "emoji" | "snip" | "taskview" | "quickedit"
-        | "share" | "greeter"), op, rest @ ..] => {
+        | "share" | "greeter" | "printqueue" | "flyout" | "desktopmenu" | "oobe"), op, rest @ ..] =>
+        {
             if let Some(code) = need_confirm(panel) {
                 return code;
             }
@@ -21636,7 +21901,11 @@ fn surfaces_cli(args: &[String]) -> i32 {
                 "taskview" => PanelKind::TaskView,
                 "quickedit" => PanelKind::QuickEdit,
                 "share" => PanelKind::Share,
-                _ => PanelKind::Greeter,
+                "greeter" => PanelKind::Greeter,
+                "printqueue" => PanelKind::PrintQueue,
+                "flyout" => PanelKind::Flyout,
+                "desktopmenu" => PanelKind::DesktopMenu,
+                _ => PanelKind::Oobe,
             };
             outcome_code(&PanelSurface::load(kind).apply(action, true))
         }
@@ -23144,10 +23413,11 @@ mod layout_tests {
         // speech-typing/remote-casting/storage-maintenance/
         // advanced-system + widgets-board/clipboard-history/
         // emoji-picker/snipping-tool + task-view-overview/
-        // quick-tile-edit/share-sheet/lock-greeter + clear history.
+        // quick-tile-edit/share-sheet/lock-greeter + print-queue-depth/
+        // flyout-depth/desktop-menu-depth/oobe-depth + clear history.
         assert_eq!(
             rows.len(),
-            ShellAction::all().len() + 45 + shell.profiles.len()
+            ShellAction::all().len() + 49 + shell.profiles.len()
         );
         assert!(rows.iter().all(|r| r.id.starts_with("shell.")));
         assert!(rows.iter().any(|r| r.id == "shell.profiles.__header"));

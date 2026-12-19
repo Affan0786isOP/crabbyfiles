@@ -120,6 +120,12 @@ pub const SURFACE_BACKEND_MODULES: &[&str] = &[
     "quickedit_tiles",
     "share_sheet",
     "lock_greeter",
+    // Shell-next24 depth panels: print queue, flyout,
+    // desktop context-menu/arrangement, OOBE first-run.
+    "print_queue_depth",
+    "flyout_depth",
+    "desktop_menu_depth",
+    "oobe_depth",
 ];
 
 pub fn has_surface_backend(module: &str) -> bool {
@@ -416,6 +422,22 @@ fn default_text(module: &str) -> Option<String> {
             crate::shell_panels::PanelState::default_for(crate::shell_panels::PanelKind::Greeter)
                 .to_text_for(crate::shell_panels::PanelKind::Greeter)
         }
+        "print_queue_depth" => {
+            crate::shell_panels::PanelState::default_for(crate::shell_panels::PanelKind::PrintQueue)
+                .to_text_for(crate::shell_panels::PanelKind::PrintQueue)
+        }
+        "flyout_depth" => {
+            crate::shell_panels::PanelState::default_for(crate::shell_panels::PanelKind::Flyout)
+                .to_text_for(crate::shell_panels::PanelKind::Flyout)
+        }
+        "desktop_menu_depth" => crate::shell_panels::PanelState::default_for(
+            crate::shell_panels::PanelKind::DesktopMenu,
+        )
+        .to_text_for(crate::shell_panels::PanelKind::DesktopMenu),
+        "oobe_depth" => {
+            crate::shell_panels::PanelState::default_for(crate::shell_panels::PanelKind::Oobe)
+                .to_text_for(crate::shell_panels::PanelKind::Oobe)
+        }
         _ => return None,
     })
 }
@@ -668,6 +690,38 @@ fn canonical_text(module: &str, text: &str) -> Result<(String, usize), String> {
                 text,
             )?
             .to_text_for(crate::shell_panels::PanelKind::Greeter),
+            0,
+        ),
+        "print_queue_depth" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::PrintQueue,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::PrintQueue),
+            0,
+        ),
+        "flyout_depth" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::Flyout,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::Flyout),
+            0,
+        ),
+        "desktop_menu_depth" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::DesktopMenu,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::DesktopMenu),
+            0,
+        ),
+        "oobe_depth" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::Oobe,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::Oobe),
             0,
         ),
         _ => return Err(format!("{module} has no applet backend")),

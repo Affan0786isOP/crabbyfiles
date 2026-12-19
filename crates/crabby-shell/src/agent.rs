@@ -375,6 +375,14 @@ pub struct AgentApi {
     pub quickedit_tiles: PanelSurface,
     pub share_sheet: PanelSurface,
     pub lock_greeter: PanelSurface,
+    /// Shell-next24 depth panels: print queue, flyout,
+    /// desktop context-menu/arrangement, OOBE first-run.
+    /// Agent writes tighten-only; job/device labels redacted;
+    /// no print/cancel/power/credential/unlock verb.
+    pub print_queue_depth: PanelSurface,
+    pub flyout_depth: PanelSurface,
+    pub desktop_menu_depth: PanelSurface,
+    pub oobe_depth: PanelSurface,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
     audit_dropped: usize,
@@ -453,6 +461,10 @@ impl AgentApi {
             quickedit_tiles: PanelSurface::in_memory(PanelKind::QuickEdit),
             share_sheet: PanelSurface::in_memory(PanelKind::Share),
             lock_greeter: PanelSurface::in_memory(PanelKind::Greeter),
+            print_queue_depth: PanelSurface::in_memory(PanelKind::PrintQueue),
+            flyout_depth: PanelSurface::in_memory(PanelKind::Flyout),
+            desktop_menu_depth: PanelSurface::in_memory(PanelKind::DesktopMenu),
+            oobe_depth: PanelSurface::in_memory(PanelKind::Oobe),
             permissions,
             audit: Vec::new(),
             audit_dropped: 0,
@@ -512,6 +524,10 @@ impl AgentApi {
         self.quickedit_tiles = PanelSurface::load(PanelKind::QuickEdit);
         self.share_sheet = PanelSurface::load(PanelKind::Share);
         self.lock_greeter = PanelSurface::load(PanelKind::Greeter);
+        self.print_queue_depth = PanelSurface::load(PanelKind::PrintQueue);
+        self.flyout_depth = PanelSurface::load(PanelKind::Flyout);
+        self.desktop_menu_depth = PanelSurface::load(PanelKind::DesktopMenu);
+        self.oobe_depth = PanelSurface::load(PanelKind::Oobe);
     }
 
     /// True when surfaces are attached to persisted stores
@@ -1078,6 +1094,10 @@ impl AgentApi {
             ("taskview", "Task view overview state: desktop strip, window-thumbnail counts, timeline and wallpaper prefs (sensitive read; desktop names redacted, window contents never returned)", "Apply a task view action: set a preference (tighten-only for agents; confirmation-gated; cannot enable timeline/wallpaper exposure or add desktops)"),
             ("quickedit", "Quick settings tile-edit state: tile grid order/states, brightness/volume sliders, edit-mode prefs (sensitive read)", "Apply a quick tile-edit action: set a preference or tile state (tighten-only for agents; confirmation-gated; cannot turn tiles on, enter edit mode or raise sliders)"),
             ("share", "Share sheet state: target counts/kinds, nearby discoverability, PIN/QR accept and encryption prefs (sensitive read; target labels redacted, nothing sent)", "Apply a share sheet action: set a preference or target state (tighten-only for agents; confirmation-gated; cannot enable nearby/discoverability/targets or drop PIN/QR/encryption; no share-send op exists)"),
+            ("printqueue", "Print queue depth state: job counts/statuses/pages/copies/duplex/colour, printer status and supplies warnings (sensitive read; document titles and printer labels redacted, nothing printed)", "Apply a print queue action: set a preference or pause a job (tighten-only for agents; confirmation-gated; cannot enable printer sharing, resume/print or cancel; no print-execute op exists)"),
+            ("flyout", "Flyout depth state: per-device battery levels, known-network/airplane/VPN states, output/input and per-app volume (sensitive read; device/network labels redacted)", "Apply a flyout action: set a preference or lower a level (tighten-only for agents; confirmation-gated; cannot enable discoverability/VPN/spatial or raise volume/brightness beyond caps)"),
+            ("desktopmenu", "Desktop menu depth state: sort/group/auto-arrange, icon size/spacing, system-icon exposure, context-menu entries (sensitive read; desktop folder redacted)", "Apply a desktop menu action: set a preference or hide an entry (tighten-only for agents; confirmation-gated; cannot expose system locations/hidden files or show entries)"),
+            ("oobe", "First-run setup depth state: step states, skip rules, resume/progress, privacy choices, account presence flag (sensitive read; no credential handled)", "Apply a first-run action: set a privacy-tightening preference (tighten-only for agents; confirmation-gated; cannot skip/settle steps, privacy steps are never agent-skippable, no credential op exists)"),
             ("greeter", "Lock greeter state: user counts/roles, sign-in option presence flags, lock notification/media/widget exposure prefs (sensitive read; user labels redacted, no credential handled)", "Apply a lock greeter action: set a preference (tighten-only for agents; confirmation-gated; cannot expose lock content or enable sign-in options/power menu; no unlock/credential/power op exists)"),
         ] {
             v.push(read(desc));
@@ -1089,7 +1109,11 @@ impl AgentApi {
                 "taskview" => "taskview_state",
                 "quickedit" => "quickedit_state",
                 "share" => "share_state",
-                _ => "greeter_state",
+                "greeter" => "greeter_state",
+                "printqueue" => "printqueue_state",
+                "flyout" => "flyout_state",
+                "desktopmenu" => "desktopmenu_state",
+                _ => "oobe_state",
             };
             v.push(control(apply_desc));
             v.last_mut().unwrap().name = match name {
@@ -1100,7 +1124,11 @@ impl AgentApi {
                 "taskview" => "taskview_apply",
                 "quickedit" => "quickedit_apply",
                 "share" => "share_apply",
-                _ => "greeter_apply",
+                "greeter" => "greeter_apply",
+                "printqueue" => "printqueue_apply",
+                "flyout" => "flyout_apply",
+                "desktopmenu" => "desktopmenu_apply",
+                _ => "oobe_apply",
             };
         }
         v
@@ -4208,6 +4236,78 @@ impl AgentApi {
         Ok(out)
     }
 
+    pub fn printqueue_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("print queue depth state")?;
+        self.print_queue_depth.reload();
+        Ok(self.print_queue_depth.agent_rows())
+    }
+    pub fn printqueue_apply(
+        &mut self,
+        action: PanelAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("printqueue_apply", confirmed, now)?;
+        self.print_queue_depth.reload();
+        let out = self.print_queue_depth.apply(action, false);
+        self.log(now, "printqueue_apply", out.message.clone(), out.is_applied(), "print queue prefs can be tightened again from the shell panel or this verb (enabling printer sharing is user-only; nothing was printed or cancelled)");
+        Ok(out)
+    }
+
+    pub fn flyout_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("flyout depth state")?;
+        self.flyout_depth.reload();
+        Ok(self.flyout_depth.agent_rows())
+    }
+    pub fn flyout_apply(
+        &mut self,
+        action: PanelAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("flyout_apply", confirmed, now)?;
+        self.flyout_depth.reload();
+        let out = self.flyout_depth.apply(action, false);
+        self.log(now, "flyout_apply", out.message.clone(), out.is_applied(), "flyout prefs can be tightened again from the shell panel or this verb (enabling discoverability is user-only; no radio or audio changed live)");
+        Ok(out)
+    }
+
+    pub fn desktopmenu_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("desktop menu depth state")?;
+        self.desktop_menu_depth.reload();
+        Ok(self.desktop_menu_depth.agent_rows())
+    }
+    pub fn desktopmenu_apply(
+        &mut self,
+        action: PanelAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("desktopmenu_apply", confirmed, now)?;
+        self.desktop_menu_depth.reload();
+        let out = self.desktop_menu_depth.apply(action, false);
+        self.log(now, "desktopmenu_apply", out.message.clone(), out.is_applied(), "desktop menu prefs can be tightened again from the shell panel or this verb (exposing system locations is user-only; no icon moved)");
+        Ok(out)
+    }
+
+    pub fn oobe_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("first-run setup state")?;
+        self.oobe_depth.reload();
+        Ok(self.oobe_depth.agent_rows())
+    }
+    pub fn oobe_apply(
+        &mut self,
+        action: PanelAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("oobe_apply", confirmed, now)?;
+        self.oobe_depth.reload();
+        let out = self.oobe_depth.apply(action, false);
+        self.log(now, "oobe_apply", out.message.clone(), out.is_applied(), "first-run prefs can be tightened again from the shell panel or this verb (privacy steps are never agent-skippable; no credential was handled)");
+        Ok(out)
+    }
+
     /// Shared panel op parsing for GUI/CLI/agent (one
     /// grammar). No capture, paste, insert, share-send,
     /// credential, PIN or unlock op exists.
@@ -6824,6 +6924,14 @@ mod tests {
             "share_apply",
             "greeter_state",
             "greeter_apply",
+            "printqueue_state",
+            "printqueue_apply",
+            "flyout_state",
+            "flyout_apply",
+            "desktopmenu_state",
+            "desktopmenu_apply",
+            "oobe_state",
+            "oobe_apply",
         ] {
             assert!(names.contains(&verb), "missing action {verb}");
         }
@@ -6831,8 +6939,11 @@ mod tests {
             !names.iter().any(|n| n.contains("unlock")
                 || n.contains("credential")
                 || n.contains("password")
+                || n.contains("print_execute")
+                || n.contains("cancel_execute")
+                || n.contains("power_execute")
                 || n.contains("reset_execute")),
-            "no credential/unlock/reset-execute verb may exist"
+            "no credential/unlock/print/cancel/power/reset-execute verb may exist"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

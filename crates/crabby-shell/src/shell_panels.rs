@@ -1,4 +1,4 @@
-//! Shell panels (shell-next22/23): the non-Settings shell surfaces
+//! Shell panels (shell-next22/23/24): the non-Settings shell surfaces
 //! that had no shared entry point — widgets board, clipboard
 //! history panel, emoji/symbol/GIF picker and the snipping /
 //! screenshot tool. Start, tray, notification center, taskbar
@@ -23,7 +23,8 @@
 //! are counts/metadata only — clipboard previews, the coarse
 //! widget city and the screenshot folder never cross the agent
 //! seam. No capture-execute, paste, insert, share-send,
-//! credential, PIN or unlock verb exists: capture, paste and
+//! credential, PIN, unlock, print-execute or cancel-execute
+//! verb exists: capture, paste, print and
 //! insert are preview plans with honest host-leg refusals.
 //! Precise location is never stored (city label only, and the
 //! `precise` value refuses), weather/news/GIF data is local
@@ -47,6 +48,10 @@ pub enum PanelKind {
     QuickEdit,
     Share,
     Greeter,
+    PrintQueue,
+    Flyout,
+    DesktopMenu,
+    Oobe,
 }
 
 impl PanelKind {
@@ -60,6 +65,10 @@ impl PanelKind {
             PanelKind::QuickEdit => "quickedit",
             PanelKind::Share => "share",
             PanelKind::Greeter => "greeter",
+            PanelKind::PrintQueue => "printqueue",
+            PanelKind::Flyout => "flyout",
+            PanelKind::DesktopMenu => "desktopmenu",
+            PanelKind::Oobe => "oobe",
         }
     }
     /// Guarded applet-backend state file stem.
@@ -73,6 +82,10 @@ impl PanelKind {
             PanelKind::QuickEdit => "quickedit_tiles",
             PanelKind::Share => "share_sheet",
             PanelKind::Greeter => "lock_greeter",
+            PanelKind::PrintQueue => "print_queue_depth",
+            PanelKind::Flyout => "flyout_depth",
+            PanelKind::DesktopMenu => "desktop_menu_depth",
+            PanelKind::Oobe => "oobe_depth",
         }
     }
     pub fn owed(self) -> &'static str {
@@ -101,6 +114,18 @@ impl PanelKind {
             PanelKind::Greeter => {
                 "greeter/session host leg owed (lock prefs stored; nobody was signed in, unlocked or powered off, no credential was handled)"
             }
+            PanelKind::PrintQueue => {
+                "CUPS host leg owed (queue model stored; nothing was printed, paused, resumed, cancelled or reordered on a real printer)"
+            }
+            PanelKind::Flyout => {
+                "compositor flyout host leg owed (flyout model stored; no battery, radio, VPN or audio device changed live)"
+            }
+            PanelKind::DesktopMenu => {
+                "compositor desktop host leg owed (arrangement and menu model stored; no icon moved and no file was created on the real desktop)"
+            }
+            PanelKind::Oobe => {
+                "installer/OOBE session host leg owed (first-run model stored; no account, network or privacy choice was applied to a real session)"
+            }
         }
     }
     fn item_key(self) -> &'static str {
@@ -113,6 +138,10 @@ impl PanelKind {
             PanelKind::QuickEdit => "tile",
             PanelKind::Share => "target",
             PanelKind::Greeter => "user",
+            PanelKind::PrintQueue => "job",
+            PanelKind::Flyout => "device",
+            PanelKind::DesktopMenu => "entry",
+            PanelKind::Oobe => "step",
         }
     }
 }
@@ -500,6 +529,319 @@ const GREETER_PREFS: &[PrefSpec] = &[
         default: "false",
     },
 ];
+
+const PRINTQUEUE_PREFS: &[PrefSpec] = &[
+    PrefSpec {
+        key: "enabled",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "default_printer",
+        kind: PrefKind::Text(40),
+        default: "Office printer",
+    },
+    PrefSpec {
+        key: "sharing_enabled",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "pause_all",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "notify_done",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "notify_error",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "keep_done_days",
+        kind: PrefKind::Num(0, 90),
+        default: "7",
+    },
+    PrefSpec {
+        key: "max_jobs",
+        kind: PrefKind::Num(1, 200),
+        default: "50",
+    },
+    PrefSpec {
+        key: "duplex_default",
+        kind: PrefKind::Choice(&["off", "long-edge", "short-edge"]),
+        default: "long-edge",
+    },
+    PrefSpec {
+        key: "colour_default",
+        kind: PrefKind::Choice(&["colour", "mono"]),
+        default: "colour",
+    },
+    PrefSpec {
+        key: "toner_warn_pct",
+        kind: PrefKind::Num(1, 50),
+        default: "20",
+    },
+    PrefSpec {
+        key: "paper_warn_sheets",
+        kind: PrefKind::Num(0, 500),
+        default: "50",
+    },
+];
+const FLYOUT_PREFS: &[PrefSpec] = &[
+    PrefSpec {
+        key: "enabled",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "battery_saver",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "saver_threshold_pct",
+        kind: PrefKind::Num(10, 90),
+        default: "20",
+    },
+    PrefSpec {
+        key: "airplane_mode",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "vpn_enabled",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "network_discoverable",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "volume_pct",
+        kind: PrefKind::Num(0, 100),
+        default: "50",
+    },
+    PrefSpec {
+        key: "volume_cap_pct",
+        kind: PrefKind::Num(0, 100),
+        default: "80",
+    },
+    PrefSpec {
+        key: "brightness_pct",
+        kind: PrefKind::Num(0, 100),
+        default: "70",
+    },
+    PrefSpec {
+        key: "spatial_audio",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "show_battery_pct",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "data_usage_warn_gb",
+        kind: PrefKind::Num(1, 1000),
+        default: "50",
+    },
+];
+const DESKTOPMENU_PREFS: &[PrefSpec] = &[
+    PrefSpec {
+        key: "enabled",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "sort_by",
+        kind: PrefKind::Choice(&["name", "date", "size", "type", "none"]),
+        default: "name",
+    },
+    PrefSpec {
+        key: "group_by",
+        kind: PrefKind::Choice(&["none", "type", "date"]),
+        default: "none",
+    },
+    PrefSpec {
+        key: "auto_arrange",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "align_to_grid",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "icon_size",
+        kind: PrefKind::Choice(&["small", "medium", "large"]),
+        default: "medium",
+    },
+    PrefSpec {
+        key: "icon_spacing_px",
+        kind: PrefKind::Num(48, 160),
+        default: "88",
+    },
+    PrefSpec {
+        key: "show_system_icons",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "show_this_pc",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "show_recycle_bin",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "show_user_folder",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "show_network",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "desktop_folder",
+        kind: PrefKind::Text(96),
+        default: "~/Desktop",
+    },
+    PrefSpec {
+        key: "context_menu_enabled",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "new_file_templates",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "show_hidden_files",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+];
+const OOBE_PREFS: &[PrefSpec] = &[
+    PrefSpec {
+        key: "enabled",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "completed",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "current_step",
+        kind: PrefKind::Choice(&[
+            "language", "keyboard", "network", "account", "privacy", "apps", "finish",
+        ]),
+        default: "language",
+    },
+    PrefSpec {
+        key: "language",
+        kind: PrefKind::Text(16),
+        default: "en",
+    },
+    PrefSpec {
+        key: "keyboard",
+        kind: PrefKind::Text(16),
+        default: "us",
+    },
+    PrefSpec {
+        key: "network_setup",
+        kind: PrefKind::Choice(&["pending", "connected", "skipped", "offline"]),
+        default: "pending",
+    },
+    PrefSpec {
+        key: "account_setup",
+        kind: PrefKind::Choice(&["pending", "present", "skipped"]),
+        default: "pending",
+    },
+    PrefSpec {
+        key: "privacy_reviewed",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "diagnostics",
+        kind: PrefKind::Choice(&["off", "basic", "full"]),
+        default: "off",
+    },
+    PrefSpec {
+        key: "location_enabled",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "advertising_id",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "tailored_experiences",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "app_suggestions",
+        kind: PrefKind::Bool,
+        default: "false",
+    },
+    PrefSpec {
+        key: "resume_on_boot",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "never_block_existing",
+        kind: PrefKind::Bool,
+        default: "true",
+    },
+    PrefSpec {
+        key: "progress_pct",
+        kind: PrefKind::Num(0, 100),
+        default: "0",
+    },
+];
+/// Desktop context-menu catalogue: (id, label, kind).
+pub const DESKTOP_MENU_CATALOGUE: &[(&str, &str, &str)] = &[
+    ("new-folder", "New folder", "template"),
+    ("new-text", "New text document", "template"),
+    ("sort", "Sort by", "action"),
+    ("group", "Group by", "action"),
+    ("refresh", "Refresh", "action"),
+    ("display", "Display settings", "link"),
+    ("personalize", "Personalize", "link"),
+    ("terminal", "Open terminal here", "action"),
+];
+/// OOBE step catalogue: (id, label, skippable).
+pub const OOBE_STEP_CATALOGUE: &[(&str, &str, bool)] = &[
+    ("language", "Language", false),
+    ("keyboard", "Keyboard", true),
+    ("network", "Network", true),
+    ("account", "Account", true),
+    ("privacy", "Privacy", false),
+    ("apps", "Apps", true),
+    ("finish", "Finish", false),
+];
+
 /// Quick-settings tile catalogue: (id, label, source surface).
 pub const TILE_CATALOGUE: &[(&str, &str, &str)] = &[
     ("wifi", "Wi-Fi", "Network surface"),
@@ -526,6 +868,10 @@ fn prefs(kind: PanelKind) -> &'static [PrefSpec] {
         PanelKind::QuickEdit => QUICKEDIT_PREFS,
         PanelKind::Share => SHARE_PREFS,
         PanelKind::Greeter => GREETER_PREFS,
+        PanelKind::PrintQueue => PRINTQUEUE_PREFS,
+        PanelKind::Flyout => FLYOUT_PREFS,
+        PanelKind::DesktopMenu => DESKTOPMENU_PREFS,
+        PanelKind::Oobe => OOBE_PREFS,
     }
 }
 
@@ -662,6 +1008,42 @@ impl PanelState {
                 "user1:Primary user:admin:0".into(),
                 "user2:Guest user:standard:3".into(),
             ],
+            PanelKind::PrintQueue => vec![
+                "j1:Quarterly report:printing:12:1:long-edge:colour:Office printer".into(),
+                "j2:Boarding pass:queued:2:2:off:mono:Office printer".into(),
+                "j3:Photo set:paused:6:1:off:colour:Photo printer".into(),
+                "j4:Invoice batch:error:30:1:long-edge:mono:Office printer".into(),
+                "j5:Meeting notes:done:4:3:long-edge:mono:Office printer".into(),
+            ],
+            PanelKind::Flyout => vec![
+                "laptop:battery:Laptop battery:82:on".into(),
+                "mouse:battery:Wireless mouse:64:on".into(),
+                "home-wifi:network:Home Wi-Fi:76:connected".into(),
+                "work-vpn:network:Work VPN:0:disconnected".into(),
+                "speakers:output:Speakers:50:on".into(),
+                "mic:input:Microphone:40:muted".into(),
+                "browser:app:Browser:60:on".into(),
+                "mail:app:Mail:30:on".into(),
+            ],
+            PanelKind::DesktopMenu => vec![
+                "new-folder:New folder:template:shown".into(),
+                "new-text:New text document:template:shown".into(),
+                "sort:Sort by:action:shown".into(),
+                "group:Group by:action:shown".into(),
+                "refresh:Refresh:action:shown".into(),
+                "display:Display settings:link:shown".into(),
+                "personalize:Personalize:link:shown".into(),
+                "terminal:Open terminal here:action:hidden".into(),
+            ],
+            PanelKind::Oobe => vec![
+                "language:Language:current:no".into(),
+                "keyboard:Keyboard:pending:yes".into(),
+                "network:Network:pending:yes".into(),
+                "account:Account:pending:yes".into(),
+                "privacy:Privacy:pending:no".into(),
+                "apps:Apps:pending:yes".into(),
+                "finish:Finish:pending:no".into(),
+            ],
         };
         PanelState {
             prefs: prefs(kind)
@@ -713,6 +1095,16 @@ fn validate_pref(kind: PanelKind, key: &str, value: &str) -> Result<String, Stri
     if key == "auto_accept" && value == "true" {
         return Err(format!(
             "{name} auto_accept refused: nearby transfers always need the PIN/QR accept flow"
+        ));
+    }
+    if key == "never_block_existing" && value == "false" {
+        return Err(format!(
+            "{name} never_block_existing refused: first-run setup never blocks existing users"
+        ));
+    }
+    if (key == "desktop_folder" || key == "save_folder") && value.split('/').any(|p| p == "..") {
+        return Err(format!(
+            "{name} {key} refused: parent-directory components are not stored"
         ));
     }
     if key == "telemetry" && value == "true" {
@@ -938,6 +1330,86 @@ fn validate_item(kind: PanelKind, item: &str) -> Result<String, String> {
             }
             Ok(item.to_string())
         }
+
+        PanelKind::PrintQueue => {
+            // id:title:status:pages:copies:duplex:colour:printer
+            let parts: Vec<&str> = item.split(':').collect();
+            if parts.len() != 8
+                || parts[0].is_empty()
+                || parts[1].is_empty()
+                || parts[1].chars().count() > 64
+                || !matches!(
+                    parts[2],
+                    "queued" | "printing" | "paused" | "error" | "done"
+                )
+                || parts[3]
+                    .parse::<u32>()
+                    .map(|n| n == 0 || n > 10000)
+                    .unwrap_or(true)
+                || parts[4]
+                    .parse::<u32>()
+                    .map(|n| n == 0 || n > 99)
+                    .unwrap_or(true)
+                || !matches!(parts[5], "off" | "long-edge" | "short-edge")
+                || !matches!(parts[6], "colour" | "mono")
+                || parts[7].is_empty()
+                || parts[7].chars().count() > 40
+            {
+                return Err(format!("{name} job refused: malformed print-job record (title, status, pages, copies, duplex, colour, printer)"));
+            }
+            Ok(item.to_string())
+        }
+        PanelKind::Flyout => {
+            // id:kind:label:level:state
+            let parts: Vec<&str> = item.split(':').collect();
+            if parts.len() != 5
+                || parts[0].is_empty()
+                || !matches!(parts[1], "battery" | "network" | "output" | "input" | "app")
+                || parts[2].is_empty()
+                || parts[2].chars().count() > 40
+                || parts[3].parse::<u32>().map(|n| n > 100).unwrap_or(true)
+                || !matches!(
+                    parts[4],
+                    "on" | "off" | "connected" | "disconnected" | "muted" | "unavailable"
+                )
+            {
+                return Err(format!(
+                    "{name} device refused: malformed flyout device record"
+                ));
+            }
+            Ok(item.to_string())
+        }
+        PanelKind::DesktopMenu => {
+            // id:label:kind:state
+            let parts: Vec<&str> = item.split(':').collect();
+            if parts.len() != 4
+                || parts[0].is_empty()
+                || parts[1].is_empty()
+                || parts[1].chars().count() > 48
+                || !matches!(parts[2], "action" | "template" | "link")
+                || !matches!(parts[3], "shown" | "hidden")
+            {
+                return Err(format!(
+                    "{name} entry refused: malformed context-menu entry record"
+                ));
+            }
+            Ok(item.to_string())
+        }
+        PanelKind::Oobe => {
+            // id:label:state:skippable
+            let parts: Vec<&str> = item.split(':').collect();
+            if parts.len() != 4
+                || parts[0].is_empty()
+                || parts[1].is_empty()
+                || parts[1].chars().count() > 40
+                || !matches!(parts[2], "pending" | "current" | "done" | "skipped")
+                || !matches!(parts[3], "yes" | "no")
+                || (parts[0] == "privacy" && (parts[3] != "no" || parts[2] == "skipped"))
+            {
+                return Err(format!("{name} step refused: malformed first-run step record (the privacy step is never skippable)"));
+            }
+            Ok(item.to_string())
+        }
     }
 }
 
@@ -1090,7 +1562,11 @@ impl PanelSurface {
         let mut out = vec![format!("attached:{}", self.attached())];
         for spec in prefs(kind) {
             let value = s.pref(spec.key);
-            let shown = if redacted && matches!(spec.key, "city" | "save_folder") {
+            let shown = if redacted
+                && matches!(
+                    spec.key,
+                    "city" | "save_folder" | "desktop_folder" | "default_printer"
+                ) {
                 if value.is_empty() {
                     "<unset>".to_string()
                 } else {
@@ -1285,6 +1761,135 @@ impl PanelSurface {
                 );
                 out.push("wallpaper_link:lock wallpaper and status follow Personalization".into());
                 out.push("privacy:lock notifications follow the show_notifications setting; contents never cross the agent seam".into());
+            }
+
+            PanelKind::PrintQueue => {
+                let count = |st: &str| {
+                    s.items
+                        .iter()
+                        .filter(|i| i.split(':').nth(2) == Some(st))
+                        .count()
+                };
+                out.push(format!("jobs:{}", s.items.len()));
+                out.push(format!(
+                    "queued:{} printing:{} paused:{} error:{} done:{}",
+                    count("queued"),
+                    count("printing"),
+                    count("paused"),
+                    count("error"),
+                    count("done")
+                ));
+                let pages: u32 = s
+                    .items
+                    .iter()
+                    .filter_map(|i| {
+                        let p: Vec<&str> = i.split(':').collect();
+                        Some(p[3].parse::<u32>().ok()? * p[4].parse::<u32>().ok()?)
+                    })
+                    .sum();
+                out.push(format!("pages_modelled:{pages}"));
+                for item in &s.items {
+                    let p: Vec<&str> = item.split(':').collect();
+                    let title = if redacted { "<redacted>" } else { p[1] };
+                    let printer = if redacted { "<redacted>" } else { p[7] };
+                    out.push(format!(
+                        "job:{}:{}:{}:{} page(s) x{} copies:duplex {}:{}:{}",
+                        p[0], title, p[2], p[3], p[4], p[5], p[6], printer
+                    ));
+                }
+                out.push(format!(
+                    "printer_status:{} (modelled; CUPS leg reports the real printer)",
+                    if s.pref("pause_all") == "true" {
+                        "paused"
+                    } else if count("error") > 0 {
+                        "error present"
+                    } else if count("printing") > 0 {
+                        "printing"
+                    } else {
+                        "idle"
+                    }
+                ));
+                out.push(format!("supplies_warn:toner below {}% or paper below {} sheet(s) warns (modelled levels, no sensor read)", s.pref("toner_warn_pct"), s.pref("paper_warn_sheets")));
+                out.push(
+                    "devices_link:default printer and sharing mirror the Devices surface".into(),
+                );
+                out.push("privacy:document titles are redacted for agents and never logged; nothing prints from the queue model".into());
+            }
+            PanelKind::Flyout => {
+                out.push(format!("devices:{}", s.items.len()));
+                for item in &s.items {
+                    let p: Vec<&str> = item.split(':').collect();
+                    let label = if redacted { "<redacted>" } else { p[2] };
+                    out.push(format!(
+                        "device:{}:{}:{}:{}%:{}",
+                        p[0], p[1], label, p[3], p[4]
+                    ));
+                }
+                let laptop = s
+                    .items
+                    .iter()
+                    .find(|i| i.split(':').next() == Some("laptop"))
+                    .and_then(|i| i.split(':').nth(3))
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(0);
+                out.push(format!("battery_estimate:about {} hour(s) remaining at current modelled level (estimate only, not a sensor reading)", laptop / 12));
+                out.push(format!(
+                    "volume_cap:volume {}% capped at {}% (Sound surface)",
+                    s.pref("volume_pct"),
+                    s.pref("volume_cap_pct")
+                ));
+                out.push("links:battery saver follows Power, known networks and data usage follow Network, per-app mixer follows Sound".into());
+                out.push("privacy:network and device labels are redacted for agents; one flyout model, no divergent state".into());
+            }
+            PanelKind::DesktopMenu => {
+                let shown = s
+                    .items
+                    .iter()
+                    .filter(|i| i.split(':').nth(3) == Some("shown"))
+                    .count();
+                out.push(format!("menu_entries:{} shown:{}", s.items.len(), shown));
+                for item in &s.items {
+                    let p: Vec<&str> = item.split(':').collect();
+                    out.push(format!("entry:{}:{}:{}:{}", p[0], p[1], p[2], p[3]));
+                }
+                out.push(format!("arrangement:sort {}, group {}, auto-arrange {}, align to grid {}, icon {} spacing {}px", s.pref("sort_by"), s.pref("group_by"), s.pref("auto_arrange"), s.pref("align_to_grid"), s.pref("icon_size"), s.pref("icon_spacing_px")));
+                out.push(format!(
+                    "system_icons:this-pc {}, recycle-bin {}, user-folder {}, network {}",
+                    s.pref("show_this_pc"),
+                    s.pref("show_recycle_bin"),
+                    s.pref("show_user_folder"),
+                    s.pref("show_network")
+                ));
+                out.push("links:display and personalize entries deep-link to Display and Personalization".into());
+                out.push("privacy:desktop folder path is redacted for agents; templates create nothing from the model".into());
+            }
+            PanelKind::Oobe => {
+                let done = s
+                    .items
+                    .iter()
+                    .filter(|i| matches!(i.split(':').nth(2), Some("done" | "skipped")))
+                    .count();
+                out.push(format!("steps:{} settled:{}", s.items.len(), done));
+                for item in &s.items {
+                    let p: Vec<&str> = item.split(':').collect();
+                    out.push(format!(
+                        "step:{}:{}:{}:skippable {}",
+                        p[0], p[1], p[2], p[3]
+                    ));
+                }
+                out.push(format!(
+                    "resume:progress {}%, resume on boot {}, never blocks existing users",
+                    s.pref("progress_pct"),
+                    s.pref("resume_on_boot")
+                ));
+                out.push(
+                    "account_presence:presence flag only; no credential is stored or handled"
+                        .into(),
+                );
+                out.push(
+                    "privacy:the privacy step is never skippable, by the user flow or by an agent"
+                        .into(),
+                );
             }
         }
         if let Some(e) = &self.load_error {
@@ -1665,6 +2270,155 @@ impl PanelSurface {
                 ));
                 preview(&mut out, "no wallpaper was changed");
             }
+
+            (PanelKind::PrintQueue, "queue-plan") => {
+                out.push(format!("plan_queue:{} job(s) in order {}; pause-all {}; default printer follows Devices", s.items.len(), s.items.iter().map(|i| i.split(':').next().unwrap_or("")).collect::<Vec<_>>().join(", "), s.pref("pause_all")));
+                preview(
+                    &mut out,
+                    "the CUPS leg prints; nothing was printed, paused or cancelled",
+                );
+            }
+            (PanelKind::PrintQueue, "job-plan") => {
+                match s.items.iter().find(|i| i.split(':').next() == Some(arg)) {
+                    Some(item) => {
+                        let p: Vec<&str> = item.split(':').collect();
+                        out.push(format!("plan_job:{} is {}; {} page(s) x{} copies, duplex {}, {}; pause, resume, cancel and reorder are plans until the CUPS leg confirms", p[0], p[2], p[3], p[4], p[5], p[6]));
+                    }
+                    None => out.push(format!("plan_job:no job {arg:?} in the modelled queue")),
+                }
+                preview(&mut out, "no job state changed on a real printer");
+            }
+            (PanelKind::PrintQueue, "pause-plan") => {
+                out.push(format!("plan_pause:pause-all {}; a paused queue holds queued jobs and lets the printing job finish in the CUPS leg", s.pref("pause_all")));
+                preview(&mut out, "nothing was paused or resumed");
+            }
+            (PanelKind::PrintQueue, "reorder-plan") => {
+                out.push("plan_reorder:move a queued job up or down; printing, paused, error and done jobs keep their place".into());
+                preview(&mut out, "the real queue order was not changed");
+            }
+            (PanelKind::PrintQueue, "printer-plan") => {
+                out.push(format!("plan_printer:default printer and sharing {} mirror Devices; printer status is modelled until CUPS reports it", s.pref("sharing_enabled")));
+                preview(&mut out, "no printer was added, shared or made default");
+            }
+            (PanelKind::PrintQueue, "supplies-plan") => {
+                out.push(format!("plan_supplies:warn below {}% toner or {} sheet(s) of paper; levels are modelled, no sensor was read", s.pref("toner_warn_pct"), s.pref("paper_warn_sheets")));
+                preview(&mut out, "no supplies level was measured");
+            }
+            (PanelKind::PrintQueue, "sharing-plan") => {
+                out.push(format!("plan_sharing:printer sharing {}; enabling sharing is a user action in Devices, never an agent action", s.pref("sharing_enabled")));
+                preview(&mut out, "nothing was shared on the network");
+            }
+            (PanelKind::Flyout, "battery-plan") => {
+                let levels: Vec<String> = s
+                    .items
+                    .iter()
+                    .filter(|i| i.split(':').nth(1) == Some("battery"))
+                    .map(|i| {
+                        let p: Vec<&str> = i.split(':').collect();
+                        format!("{} {}%", p[0], p[3])
+                    })
+                    .collect();
+                out.push(format!("plan_battery:{}; saver {} below {}% links to Power; time remaining is a labelled estimate", levels.join(", "), s.pref("battery_saver"), s.pref("saver_threshold_pct")));
+                preview(&mut out, "no battery or power plan changed live");
+            }
+            (PanelKind::Flyout, "network-plan") => {
+                out.push(format!("plan_network:airplane {}, VPN {}, discoverable {}; known networks and data usage (warn at {} GB) link to Network", s.pref("airplane_mode"), s.pref("vpn_enabled"), s.pref("network_discoverable"), s.pref("data_usage_warn_gb")));
+                preview(&mut out, "no radio, VPN or network changed live");
+            }
+            (PanelKind::Flyout, "volume-plan") => {
+                out.push(format!("plan_volume:volume {}% capped at {}%, spatial {}; output and input devices link to Sound", s.pref("volume_pct"), s.pref("volume_cap_pct"), s.pref("spatial_audio")));
+                preview(&mut out, "no mixer level changed live");
+            }
+            (PanelKind::Flyout, "mixer-plan") => {
+                let apps: Vec<String> = s
+                    .items
+                    .iter()
+                    .filter(|i| i.split(':').nth(1) == Some("app"))
+                    .map(|i| {
+                        let p: Vec<&str> = i.split(':').collect();
+                        format!("{} {}%", p[0], p[3])
+                    })
+                    .collect();
+                out.push(format!("plan_mixer:per-app levels {}; the full mixer lives in Sound, this flyout mirrors it", apps.join(", ")));
+                preview(&mut out, "no app level changed live");
+            }
+            (PanelKind::Flyout, "saver-plan") => {
+                out.push(format!(
+                    "plan_saver:battery saver {} at {}%; brightness {}% mirrors Display",
+                    s.pref("battery_saver"),
+                    s.pref("saver_threshold_pct"),
+                    s.pref("brightness_pct")
+                ));
+                preview(&mut out, "no power or brightness setting changed live");
+            }
+            (PanelKind::Flyout, "privacy-plan") => {
+                out.push(format!("plan_privacy:discoverable {}; device and network labels stay on this device and are redacted for agents", s.pref("network_discoverable")));
+                preview(&mut out, "nothing was broadcast or collected");
+            }
+            (PanelKind::DesktopMenu, "arrange-plan") => {
+                out.push(format!("plan_arrange:sort {}, group {}, auto-arrange {}, align to grid {}; icons reflow on the alignment grid in the compositor leg", s.pref("sort_by"), s.pref("group_by"), s.pref("auto_arrange"), s.pref("align_to_grid")));
+                preview(&mut out, "no icon moved on the real desktop");
+            }
+            (PanelKind::DesktopMenu, "icons-plan") => {
+                out.push(format!("plan_icons:size {}, spacing {}px, system icons {}; this-pc {}, recycle-bin {}, user-folder {}, network {}", s.pref("icon_size"), s.pref("icon_spacing_px"), s.pref("show_system_icons"), s.pref("show_this_pc"), s.pref("show_recycle_bin"), s.pref("show_user_folder"), s.pref("show_network")));
+                preview(&mut out, "no desktop icon appeared or disappeared");
+            }
+            (PanelKind::DesktopMenu, "menu-plan") => {
+                let shown: Vec<&str> = s
+                    .items
+                    .iter()
+                    .filter(|i| i.split(':').nth(3) == Some("shown"))
+                    .map(|i| i.split(':').next().unwrap_or(""))
+                    .collect();
+                out.push(format!(
+                    "plan_menu:context menu {}; entries in order {}",
+                    s.pref("context_menu_enabled"),
+                    shown.join(", ")
+                ));
+                preview(&mut out, "the compositor leg renders the real context menu");
+            }
+            (PanelKind::DesktopMenu, "templates-plan") => {
+                out.push(format!("plan_templates:new folder/file templates {}; choosing one creates the file in the desktop folder via the compositor leg", s.pref("new_file_templates")));
+                preview(&mut out, "no folder or file was created");
+            }
+            (PanelKind::DesktopMenu, "locations-plan") => {
+                out.push("plan_locations:desktop icons come from the desktop folder; display and personalize entries deep-link to their Settings surfaces".into());
+                preview(&mut out, "no folder was opened or moved");
+            }
+            (PanelKind::DesktopMenu, "grid-plan") => {
+                out.push(format!("plan_grid:alignment grid spacing {}px with {} icons; snap keeps labels clear of the taskbar", s.pref("icon_spacing_px"), s.pref("icon_size")));
+                preview(&mut out, "no icon snapped anywhere");
+            }
+            (PanelKind::Oobe, "steps-plan") => {
+                out.push(format!("plan_steps:language, keyboard, network, account, privacy, apps, finish; current {}; completed {}", s.pref("current_step"), s.pref("completed")));
+                preview(
+                    &mut out,
+                    "the installer/OOBE session leg runs the real steps",
+                );
+            }
+            (PanelKind::Oobe, "resume-plan") => {
+                out.push(format!("plan_resume:progress {}% persists; resume on boot {}; an interrupted setup resumes at {} and never blocks existing users", s.pref("progress_pct"), s.pref("resume_on_boot"), s.pref("current_step")));
+                preview(&mut out, "no session was started or resumed");
+            }
+            (PanelKind::Oobe, "privacy-plan") => {
+                out.push(format!("plan_privacy:privacy reviewed {}; diagnostics {}, location {}, advertising {}, tailored {}; the privacy step is never skippable", s.pref("privacy_reviewed"), s.pref("diagnostics"), s.pref("location_enabled"), s.pref("advertising_id"), s.pref("tailored_experiences")));
+                preview(&mut out, "no privacy choice was applied");
+            }
+            (PanelKind::Oobe, "account-plan") => {
+                out.push(format!("plan_account:account setup {}; presence flag only, the account step handles credentials in the session leg, never here", s.pref("account_setup")));
+                preview(
+                    &mut out,
+                    "no account was created and no credential was handled",
+                );
+            }
+            (PanelKind::Oobe, "network-plan") => {
+                out.push(format!("plan_network:network setup {}; joining a network happens in the session leg and links to Network afterwards", s.pref("network_setup")));
+                preview(&mut out, "no network was joined");
+            }
+            (PanelKind::Oobe, "finish-plan") => {
+                out.push(format!("plan_finish:finish needs the privacy step done; app suggestions {}; completion is stored so setup does not run again", s.pref("app_suggestions")));
+                preview(&mut out, "setup was not finished");
+            }
             _ => {
                 out.push(format!(
                     "execution:refused: unknown {} plan {what:?}",
@@ -1711,13 +2465,22 @@ impl PanelSurface {
                 if !allow_loosen && kind != PanelKind::Clipboard {
                     return Err(refuse_loosen(name, "clearing the panel"));
                 }
-                if matches!(kind, PanelKind::TaskView | PanelKind::Greeter) {
+                if matches!(
+                    kind,
+                    PanelKind::TaskView | PanelKind::Greeter | PanelKind::Flyout | PanelKind::Oobe
+                ) {
                     return Err(format!(
                         "{name} clear refused: at least one {} must remain; remove entries one at a time or reset",
-                        if kind == PanelKind::TaskView { "desktop" } else { "user" }
+                        match kind { PanelKind::TaskView => "desktop", PanelKind::Greeter => "user", PanelKind::Flyout => "device", _ => "step" }
                     ));
                 }
                 let n = match kind {
+                    PanelKind::PrintQueue => {
+                        // Clear only finished jobs; active work stays.
+                        let before = next.items.len();
+                        next.items.retain(|i| i.split(':').nth(2) != Some("done"));
+                        before - next.items.len()
+                    }
                     PanelKind::Emoji => {
                         let before = next.items.len();
                         next.items.retain(|i| i.starts_with("fav:"));
@@ -1904,6 +2667,132 @@ fn apply_set(
                 *item = validate_item(kind, &format!("{}:{}:{}:{}", p[0], p[1], value, p[3]))?;
                 return Ok(format!("{name} user {target} role stored: {value}"));
             }
+
+            (PanelKind::PrintQueue, "status")
+            | (PanelKind::PrintQueue, "copies")
+            | (PanelKind::PrintQueue, "duplex")
+            | (PanelKind::PrintQueue, "colour") => {
+                if !allow_loosen && scope == "status" && value != "paused" {
+                    return Err(refuse_loosen(
+                        name,
+                        "resuming or printing a job (agents may only pause)",
+                    ));
+                }
+                let item = state
+                    .items
+                    .iter_mut()
+                    .find(|i| i.split(':').next() == Some(target))
+                    .ok_or_else(|| {
+                        format!("{name} {scope} refused: no job {target:?} in the queue")
+                    })?;
+                let p: Vec<&str> = item.split(':').collect();
+                if !allow_loosen && scope == "copies" {
+                    let new: i64 = value.parse().unwrap_or(i64::MAX);
+                    let old: i64 = p[4].parse().unwrap_or(0);
+                    if new > old {
+                        return Err(refuse_loosen(name, "raising copies"));
+                    }
+                }
+                if scope == "status" && p[2] == "done" && value != "done" {
+                    return Err(format!(
+                        "{name} status refused: a done job cannot change state; add a new job"
+                    ));
+                }
+                let candidate = match scope {
+                    "status" => format!(
+                        "{}:{}:{}:{}:{}:{}:{}:{}",
+                        p[0], p[1], value, p[3], p[4], p[5], p[6], p[7]
+                    ),
+                    "copies" => format!(
+                        "{}:{}:{}:{}:{}:{}:{}:{}",
+                        p[0], p[1], p[2], p[3], value, p[5], p[6], p[7]
+                    ),
+                    "duplex" => format!(
+                        "{}:{}:{}:{}:{}:{}:{}:{}",
+                        p[0], p[1], p[2], p[3], p[4], value, p[6], p[7]
+                    ),
+                    _ => format!(
+                        "{}:{}:{}:{}:{}:{}:{}:{}",
+                        p[0], p[1], p[2], p[3], p[4], p[5], value, p[7]
+                    ),
+                };
+                *item = validate_item(kind, &candidate)?;
+                return Ok(format!("{name} job {target} {scope} stored: {value} (plan until the CUPS leg confirms)"));
+            }
+            (PanelKind::Flyout, "level") | (PanelKind::Flyout, "state") => {
+                let item = state
+                    .items
+                    .iter_mut()
+                    .find(|i| i.split(':').next() == Some(target))
+                    .ok_or_else(|| {
+                        format!("{name} {scope} refused: no flyout device {target:?}")
+                    })?;
+                let p: Vec<&str> = item.split(':').collect();
+                if !allow_loosen && scope == "level" {
+                    let new: i64 = value.parse().unwrap_or(i64::MAX);
+                    let old: i64 = p[3].parse().unwrap_or(0);
+                    if new > old {
+                        return Err(refuse_loosen(name, "raising a flyout level"));
+                    }
+                }
+                if !allow_loosen && scope == "state" && matches!(value, "on" | "connected") {
+                    return Err(refuse_loosen(
+                        name,
+                        "turning a flyout device on or connecting it",
+                    ));
+                }
+                let candidate = if scope == "level" {
+                    format!("{}:{}:{}:{}:{}", p[0], p[1], p[2], value, p[4])
+                } else {
+                    format!("{}:{}:{}:{}:{}", p[0], p[1], p[2], p[3], value)
+                };
+                *item = validate_item(kind, &candidate)?;
+                return Ok(format!("{name} device {target} {scope} stored: {value}"));
+            }
+            (PanelKind::DesktopMenu, "state") => {
+                if !allow_loosen && value == "shown" {
+                    return Err(refuse_loosen(name, "showing a context-menu entry"));
+                }
+                let item = state
+                    .items
+                    .iter_mut()
+                    .find(|i| i.split(':').next() == Some(target))
+                    .ok_or_else(|| format!("{name} state refused: no menu entry {target:?}"))?;
+                let p: Vec<&str> = item.split(':').collect();
+                *item = validate_item(kind, &format!("{}:{}:{}:{}", p[0], p[1], p[2], value))?;
+                return Ok(format!("{name} entry {target} stored: {value}"));
+            }
+            (PanelKind::Oobe, "state") => {
+                if target == "privacy" && value == "skipped" {
+                    return Err(format!(
+                        "{name} state refused: the privacy step is never skippable"
+                    ));
+                }
+                if !allow_loosen && matches!(value, "done" | "skipped" | "current") {
+                    return Err(refuse_loosen(name, "settling or skipping a first-run step (privacy steps are never agent-skippable)"));
+                }
+                let privacy_done = state.items.iter().any(|i| {
+                    i.split(':').next() == Some("privacy") && i.split(':').nth(2) == Some("done")
+                });
+                let item = state
+                    .items
+                    .iter_mut()
+                    .find(|i| i.split(':').next() == Some(target))
+                    .ok_or_else(|| format!("{name} state refused: no first-run step {target:?}"))?;
+                let p: Vec<&str> = item.split(':').collect();
+                if value == "skipped" && p[3] != "yes" {
+                    return Err(format!(
+                        "{name} state refused: step {target} is not skippable"
+                    ));
+                }
+                if target == "finish" && value == "done" && !privacy_done {
+                    return Err(format!(
+                        "{name} state refused: finish needs the privacy step done first"
+                    ));
+                }
+                *item = validate_item(kind, &format!("{}:{}:{}:{}", p[0], p[1], value, p[3]))?;
+                return Ok(format!("{name} step {target} stored: {value}"));
+            }
             _ => {
                 return Err(format!(
                     "{name} key {key:?} refused: unknown scoped key for this panel"
@@ -1936,6 +2825,28 @@ fn apply_set(
                     | "show_media"
                     | "show_widgets"
                     | "power_menu"
+                    | "sharing_enabled"
+                    | "notify_done"
+                    | "notify_error"
+                    | "vpn_enabled"
+                    | "network_discoverable"
+                    | "spatial_audio"
+                    | "show_battery_pct"
+                    | "show_system_icons"
+                    | "show_this_pc"
+                    | "show_user_folder"
+                    | "show_network"
+                    | "context_menu_enabled"
+                    | "new_file_templates"
+                    | "show_hidden_files"
+                    | "auto_arrange"
+                    | "align_to_grid"
+                    | "location_enabled"
+                    | "advertising_id"
+                    | "tailored_experiences"
+                    | "app_suggestions"
+                    | "privacy_reviewed"
+                    | "completed"
                     | "pin_option"
                     | "biometric_option"
                     | "smartcard_option"
@@ -1951,6 +2862,10 @@ fn apply_set(
                     | "accessibility_shortcuts"
                     | "show_sliders"
                     | "persist_layout"
+                    | "pause_all"
+                    | "airplane_mode"
+                    | "battery_saver"
+                    | "resume_on_boot"
                     | "password_option"
             );
         let growing = matches!(
@@ -1962,6 +2877,13 @@ fn apply_set(
                 | "timeline_days"
                 | "brightness_pct"
                 | "volume_pct"
+                | "volume_cap_pct"
+                | "keep_done_days"
+                | "max_jobs"
+                | "paper_warn_sheets"
+                | "data_usage_warn_gb"
+                | "icon_spacing_px"
+                | "progress_pct"
                 | "max_transfer_mb"
         ) && canonical.parse::<i64>().unwrap_or(0) > old.parse::<i64>().unwrap_or(0);
         let exposing = (key == "location_mode" && canonical != "none")
@@ -1972,13 +2894,59 @@ fn apply_set(
                 && discoverability_rank(&canonical) > discoverability_rank(&old))
             || (key == "show_notifications"
                 && notification_rank(&canonical) > notification_rank(&old))
-            || (key == "encryption" && canonical == "preferred" && old == "required");
+            || (key == "encryption" && canonical == "preferred" && old == "required")
+            || (matches!(
+                key,
+                "default_printer"
+                    | "desktop_folder"
+                    | "language"
+                    | "keyboard"
+                    | "current_step"
+                    | "sort_by"
+                    | "group_by"
+                    | "icon_size"
+                    | "duplex_default"
+                    | "colour_default"
+                    | "network_setup"
+                    | "account_setup"
+            ) && canonical != old)
+            || (key == "diagnostics" && canonical != "off" && canonical != old);
         if enabling || weakening || growing || exposing {
             return Err(refuse_loosen(name, &format!("setting {key}")));
         }
     }
+    if kind == PanelKind::Flyout && (key == "volume_pct" || key == "volume_cap_pct") {
+        let vol: i64 = if key == "volume_pct" {
+            canonical.parse().unwrap_or(0)
+        } else {
+            state.pref("volume_pct").parse().unwrap_or(0)
+        };
+        let cap: i64 = if key == "volume_cap_pct" {
+            canonical.parse().unwrap_or(0)
+        } else {
+            state.pref("volume_cap_pct").parse().unwrap_or(100)
+        };
+        if vol > cap {
+            return Err(format!("{name} {key}={} is out of bounds (volume {vol}% over cap {cap}%); refusing, not clamping", canonical));
+        }
+    }
+    if kind == PanelKind::Oobe && key == "completed" && canonical == "true" {
+        let privacy_done = state
+            .items
+            .iter()
+            .any(|i| i.split(':').next() == Some("privacy") && i.split(':').nth(2) == Some("done"));
+        if !privacy_done {
+            return Err(format!(
+                "{name} completed refused: the privacy step must be done before setup completes"
+            ));
+        }
+    }
     state.set_pref(key, canonical.clone());
-    let shown = if matches!(key, "city" | "save_folder") && !canonical.is_empty() {
+    let shown = if matches!(
+        key,
+        "city" | "save_folder" | "desktop_folder" | "default_printer"
+    ) && !canonical.is_empty()
+    {
         "<redacted>".to_string()
     } else {
         canonical
@@ -2222,11 +3190,156 @@ fn apply_add(kind: PanelKind, state: &mut PanelState, value: &str) -> Result<Str
                 "{name} user user{next_id} added stored (presence only, no credential)"
             ))
         }
+
+        PanelKind::PrintQueue => {
+            // title:pages:copies:duplex:colour:printer (queued)
+            let parts: Vec<&str> = value.split(':').collect();
+            if parts.len() != 6 {
+                return Err(format!(
+                    "{name} add refused: use <title>:<pages>:<copies>:<duplex>:<colour>:<printer>"
+                ));
+            }
+            let cap: usize = state.pref("max_jobs").parse().unwrap_or(50);
+            if state.items.len() >= cap {
+                return Err(format!(
+                    "{name} add refused: queue is full ({cap} jobs); refusing, not dropping"
+                ));
+            }
+            let next_id = state
+                .items
+                .iter()
+                .filter_map(|i| i.split(':').next()?.strip_prefix('j')?.parse::<u64>().ok())
+                .max()
+                .unwrap_or(0)
+                + 1;
+            let record = format!(
+                "j{next_id}:{}:queued:{}:{}:{}:{}:{}",
+                parts[0], parts[1], parts[2], parts[3], parts[4], parts[5]
+            );
+            validate_item(kind, &record)?;
+            state.items.push(record);
+            Ok(format!(
+                "{name} job j{next_id} queued stored (plan until the CUPS leg prints)"
+            ))
+        }
+        PanelKind::Flyout => {
+            // kind:label:level:state
+            let parts: Vec<&str> = value.split(':').collect();
+            if parts.len() != 4 {
+                return Err(format!("{name} add refused: use <battery|network|output|input|app>:<label>:<level>:<state>"));
+            }
+            if state.items.len() >= 32 {
+                return Err(format!("{name} add refused: flyout is full (32 devices)"));
+            }
+            let next_id = state
+                .items
+                .iter()
+                .filter_map(|i| {
+                    i.split(':')
+                        .next()?
+                        .strip_prefix("dev")?
+                        .parse::<u64>()
+                        .ok()
+                })
+                .max()
+                .unwrap_or(0)
+                + 1;
+            let record = format!(
+                "dev{next_id}:{}:{}:{}:{}",
+                parts[0], parts[1], parts[2], parts[3]
+            );
+            validate_item(kind, &record)?;
+            state.items.push(record);
+            Ok(format!("{name} device dev{next_id} added stored"))
+        }
+        PanelKind::DesktopMenu => {
+            // label:kind  (or a catalogue id)
+            if let Some((id, label, mkind)) =
+                DESKTOP_MENU_CATALOGUE.iter().find(|(id, ..)| *id == value)
+            {
+                if state.items.iter().any(|i| i.split(':').next() == Some(id)) {
+                    return Err(format!("{name} add refused: entry {id} already exists"));
+                }
+                state.items.push(format!("{id}:{label}:{mkind}:shown"));
+                return Ok(format!("{name} entry {id} added stored"));
+            }
+            let Some((label, mkind)) = value.rsplit_once(':') else {
+                return Err(format!(
+                    "{name} add refused: use a catalogue id or <label>:<action|template|link>"
+                ));
+            };
+            if label.contains(':') || state.items.len() >= 32 {
+                return Err(format!(
+                    "{name} add refused: labels cannot contain ':' and the menu holds 32 entries"
+                ));
+            }
+            let next_id = state
+                .items
+                .iter()
+                .filter_map(|i| {
+                    i.split(':')
+                        .next()?
+                        .strip_prefix("entry")?
+                        .parse::<u64>()
+                        .ok()
+                })
+                .max()
+                .unwrap_or(0)
+                + 1;
+            let record = format!("entry{next_id}:{label}:{mkind}:shown");
+            validate_item(kind, &record)?;
+            state.items.push(record);
+            Ok(format!("{name} entry entry{next_id} added stored"))
+        }
+        PanelKind::Oobe => {
+            // label (optional extra step, skippable)
+            if value.is_empty() || value.contains(':') || value.chars().count() > 40 {
+                return Err(format!(
+                    "{name} add refused: step label must be 1..=40 characters without ':'"
+                ));
+            }
+            if state.items.len() >= 16 {
+                return Err(format!(
+                    "{name} add refused: first-run flow is full (16 steps)"
+                ));
+            }
+            let next_id = state
+                .items
+                .iter()
+                .filter_map(|i| {
+                    i.split(':')
+                        .next()?
+                        .strip_prefix("step")?
+                        .parse::<u64>()
+                        .ok()
+                })
+                .max()
+                .unwrap_or(0)
+                + 1;
+            let record = format!("step{next_id}:{value}:pending:yes");
+            validate_item(kind, &record)?;
+            state.items.push(record);
+            Ok(format!("{name} step step{next_id} added stored"))
+        }
     }
 }
 
 fn apply_remove(kind: PanelKind, state: &mut PanelState, value: &str) -> Result<String, String> {
     let name = kind.name();
+    if kind == PanelKind::Oobe && matches!(value, "language" | "privacy" | "finish") {
+        return Err(format!("{name} remove refused: core step {value} cannot be removed (the privacy step is never skippable)"));
+    }
+    if kind == PanelKind::PrintQueue {
+        if let Some(item) = state
+            .items
+            .iter()
+            .find(|i| i.split(':').next() == Some(value))
+        {
+            if item.split(':').nth(2) == Some("printing") {
+                return Err(format!("{name} remove refused: job {value} is printing in the model; pause it first (cancel is a CUPS-leg plan)"));
+            }
+        }
+    }
     if kind == PanelKind::TaskView && state.items.len() <= 1 {
         return Err(format!(
             "{name} remove refused: the last desktop cannot be closed"
@@ -2370,7 +3483,7 @@ pub fn parse_panel_action(
         }),
         "reset" => Ok(PanelAction::Reset),
         other => Err(format!(
-            "unknown panel op {other:?}: use set|add|remove|move|clear|reset (no capture, paste, insert, share-send, unlock, credential, PIN or power op exists)"
+            "unknown panel op {other:?}: use set|add|remove|move|clear|reset (no capture, paste, insert, share-send, unlock, credential, PIN, print-execute, cancel-execute or power op exists)"
         )),
     }
 }
@@ -2882,6 +3995,358 @@ mod tests {
         assert!(!g
             .apply(PanelAction::Clear { value: "".into() }, true)
             .is_applied());
+    }
+
+    #[test]
+    fn shell_next24_print_queue_depth() {
+        let mut q = PanelSurface::in_memory(PanelKind::PrintQueue);
+        assert_eq!(q.state.items.len(), 5);
+        assert!(q
+            .apply(
+                PanelAction::Add {
+                    value: "Slides:10:2:long-edge:colour:Office printer".into()
+                },
+                true
+            )
+            .is_applied());
+        assert!(!q
+            .apply(
+                PanelAction::Add {
+                    value: "Bad:0:1:off:mono:P".into()
+                },
+                true
+            )
+            .is_applied());
+        assert!(q.apply(set("status:j2", "paused"), true).is_applied());
+        assert!(q.apply(set("status:j2", "queued"), true).is_applied());
+        assert!(q.apply(set("copies:j2", "5"), true).is_applied());
+        assert!(q.apply(set("duplex:j2", "short-edge"), true).is_applied());
+        assert!(!q.apply(set("status:j5", "queued"), true).is_applied());
+        assert!(!q
+            .apply(PanelAction::Remove { value: "j1".into() }, true)
+            .is_applied());
+        assert!(q
+            .apply(
+                PanelAction::Move {
+                    value: "j6".into(),
+                    delta: -1
+                },
+                true
+            )
+            .is_applied());
+        assert!(!q.apply(set("max_jobs", "999"), true).is_applied());
+        // Clear removes only done jobs.
+        assert!(q
+            .apply(PanelAction::Clear { value: "".into() }, true)
+            .is_applied());
+        assert!(q
+            .state
+            .items
+            .iter()
+            .all(|i| i.split(':').nth(2) != Some("done")));
+        // Agent: pause only, no sharing, no resume/print, no copies raise, titles redacted.
+        assert!(q.apply(set("status:j2", "paused"), false).is_applied());
+        assert!(!q.apply(set("status:j2", "queued"), false).is_applied());
+        assert!(!q.apply(set("status:j2", "printing"), false).is_applied());
+        assert!(!q.apply(set("sharing_enabled", "true"), false).is_applied());
+        assert!(!q.apply(set("copies:j2", "9"), false).is_applied());
+        assert!(!q
+            .apply(PanelAction::Remove { value: "j2".into() }, false)
+            .is_applied());
+        assert!(q
+            .agent_rows()
+            .iter()
+            .all(|r| !r.contains("Quarterly report") && !r.contains("Office printer")));
+        assert!(q.state_rows().iter().any(|r| r.contains("CUPS leg")));
+        for plan in [
+            "queue-plan",
+            "pause-plan",
+            "reorder-plan",
+            "printer-plan",
+            "supplies-plan",
+            "sharing-plan",
+        ] {
+            assert!(
+                q.plan_rows(plan, "")
+                    .iter()
+                    .any(|r| r.contains("preview only")),
+                "{plan}"
+            );
+        }
+        assert!(q
+            .plan_rows("job-plan", "j2")
+            .iter()
+            .any(|r| r.contains("preview only")));
+        assert!(parse_panel_action("print", "", "", 0).is_err());
+        assert!(parse_panel_action("cancel", "", "", 0).is_err());
+    }
+
+    #[test]
+    fn shell_next24_flyout_depth() {
+        let mut f = PanelSurface::in_memory(PanelKind::Flyout);
+        assert_eq!(f.state.items.len(), 8);
+        assert!(f
+            .apply(
+                PanelAction::Add {
+                    value: "battery:Keyboard:55:on".into()
+                },
+                true
+            )
+            .is_applied());
+        assert!(!f
+            .apply(
+                PanelAction::Add {
+                    value: "battery:Bad:101:on".into()
+                },
+                true
+            )
+            .is_applied());
+        assert!(f.apply(set("level:browser", "40"), true).is_applied());
+        assert!(f.apply(set("state:mic", "on"), true).is_applied());
+        assert!(f.apply(set("volume_pct", "80"), true).is_applied());
+        let oob = f.apply(set("volume_pct", "90"), true);
+        assert!(!oob.is_applied() && oob.message.contains("out of bounds"));
+        assert!(!f.apply(set("volume_cap_pct", "10"), true).is_applied());
+        assert!(!f
+            .apply(PanelAction::Clear { value: "".into() }, true)
+            .is_applied());
+        // Agent: no discoverability/VPN/spatial, no raise volume/brightness/level, no connect.
+        assert!(!f
+            .apply(set("network_discoverable", "true"), false)
+            .is_applied());
+        assert!(!f.apply(set("vpn_enabled", "true"), false).is_applied());
+        assert!(!f.apply(set("spatial_audio", "true"), false).is_applied());
+        assert!(!f.apply(set("volume_cap_pct", "100"), false).is_applied());
+        assert!(f.apply(set("volume_pct", "20"), false).is_applied());
+        assert!(!f.apply(set("level:browser", "90"), false).is_applied());
+        assert!(!f
+            .apply(set("state:work-vpn", "connected"), false)
+            .is_applied());
+        assert!(f
+            .apply(set("state:home-wifi", "disconnected"), false)
+            .is_applied());
+        assert!(f.apply(set("airplane_mode", "true"), false).is_applied());
+        assert!(!f.apply(set("airplane_mode", "false"), false).is_applied());
+        assert!(f.agent_rows().iter().all(|r| !r.contains("Home Wi-Fi")));
+        assert!(f.state_rows().iter().any(|r| r.contains("estimate only")));
+        for plan in [
+            "battery-plan",
+            "network-plan",
+            "volume-plan",
+            "mixer-plan",
+            "saver-plan",
+            "privacy-plan",
+        ] {
+            assert!(
+                f.plan_rows(plan, "")
+                    .iter()
+                    .any(|r| r.contains("preview only")),
+                "{plan}"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_next24_desktop_menu_depth() {
+        let mut d = PanelSurface::in_memory(PanelKind::DesktopMenu);
+        assert_eq!(d.state.items.len(), 8);
+        assert!(d
+            .apply(
+                PanelAction::Remove {
+                    value: "terminal".into()
+                },
+                true
+            )
+            .is_applied());
+        assert!(d
+            .apply(
+                PanelAction::Add {
+                    value: "terminal".into()
+                },
+                true
+            )
+            .is_applied());
+        assert!(!d
+            .apply(
+                PanelAction::Add {
+                    value: "terminal".into()
+                },
+                true
+            )
+            .is_applied());
+        assert!(d.apply(set("state:terminal", "shown"), true).is_applied());
+        assert!(d.apply(set("sort_by", "date"), true).is_applied());
+        assert!(d.apply(set("group_by", "type"), true).is_applied());
+        assert!(!d.apply(set("icon_spacing_px", "999"), true).is_applied());
+        assert!(!d
+            .apply(set("desktop_folder", "../escape"), true)
+            .is_applied());
+        assert!(d
+            .apply(
+                PanelAction::Move {
+                    value: "terminal".into(),
+                    delta: -1
+                },
+                true
+            )
+            .is_applied());
+        // Agent: cannot expose system locations/hidden files, show entries, or rearrange.
+        assert!(!d.apply(set("show_this_pc", "true"), false).is_applied());
+        assert!(!d.apply(set("show_user_folder", "true"), false).is_applied());
+        assert!(!d.apply(set("show_network", "true"), false).is_applied());
+        assert!(!d
+            .apply(set("show_hidden_files", "true"), false)
+            .is_applied());
+        assert!(d.apply(set("state:terminal", "hidden"), false).is_applied());
+        assert!(!d.apply(set("state:terminal", "shown"), false).is_applied());
+        assert!(!d.apply(set("icon_spacing_px", "160"), false).is_applied());
+        assert!(d.agent_rows().iter().all(|r| !r.contains("~/Desktop")));
+        for plan in [
+            "arrange-plan",
+            "icons-plan",
+            "menu-plan",
+            "templates-plan",
+            "locations-plan",
+            "grid-plan",
+        ] {
+            assert!(
+                d.plan_rows(plan, "")
+                    .iter()
+                    .any(|r| r.contains("preview only")),
+                "{plan}"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_next24_oobe_depth() {
+        let mut o = PanelSurface::in_memory(PanelKind::Oobe);
+        assert_eq!(o.state.items.len(), 7);
+        // Privacy never skippable, core steps never removed, finish gated.
+        assert!(!o.apply(set("state:privacy", "skipped"), true).is_applied());
+        assert!(!o
+            .apply(
+                PanelAction::Remove {
+                    value: "privacy".into()
+                },
+                true
+            )
+            .is_applied());
+        assert!(!o.apply(set("state:finish", "done"), true).is_applied());
+        assert!(!o.apply(set("completed", "true"), true).is_applied());
+        assert!(!o
+            .apply(set("never_block_existing", "false"), true)
+            .is_applied());
+        assert!(o.apply(set("state:keyboard", "skipped"), true).is_applied());
+        assert!(o.apply(set("state:privacy", "done"), true).is_applied());
+        assert!(o.apply(set("privacy_reviewed", "true"), true).is_applied());
+        assert!(o.apply(set("state:finish", "done"), true).is_applied());
+        assert!(o.apply(set("completed", "true"), true).is_applied());
+        assert!(o
+            .apply(
+                PanelAction::Add {
+                    value: "Accessibility".into()
+                },
+                true
+            )
+            .is_applied());
+        assert!(!o
+            .apply(PanelAction::Clear { value: "".into() }, true)
+            .is_applied());
+        // Agent: no privacy skip/settle, no diagnostics/location/ads, no progress raise.
+        let mut o2 = PanelSurface::in_memory(PanelKind::Oobe);
+        assert!(!o2
+            .apply(set("state:privacy", "skipped"), false)
+            .is_applied());
+        assert!(!o2.apply(set("state:privacy", "done"), false).is_applied());
+        assert!(!o2
+            .apply(set("state:network", "skipped"), false)
+            .is_applied());
+        assert!(!o2.apply(set("diagnostics", "basic"), false).is_applied());
+        assert!(!o2
+            .apply(set("location_enabled", "true"), false)
+            .is_applied());
+        assert!(!o2.apply(set("advertising_id", "true"), false).is_applied());
+        assert!(!o2
+            .apply(set("privacy_reviewed", "true"), false)
+            .is_applied());
+        assert!(!o2.apply(set("progress_pct", "50"), false).is_applied());
+        assert!(o2
+            .state_rows()
+            .iter()
+            .any(|r| r.contains("never skippable")));
+        assert!(o2
+            .state_rows()
+            .iter()
+            .any(|r| r.contains("presence flag only")));
+        for plan in [
+            "steps-plan",
+            "resume-plan",
+            "privacy-plan",
+            "account-plan",
+            "network-plan",
+            "finish-plan",
+        ] {
+            assert!(
+                o2.plan_rows(plan, "")
+                    .iter()
+                    .any(|r| r.contains("preview only")),
+                "{plan}"
+            );
+        }
+        assert!(parse_panel_action("unlock", "", "", 0).is_err());
+    }
+
+    #[test]
+    fn shell_next24_panel_persistence_guards() {
+        let dir = std::env::temp_dir().join(format!("crabby-panels24-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let roots = BackendRoots {
+            state_dir: dir.join("applets"),
+            config_home: dir.clone(),
+        };
+        for (kind, module) in [
+            (PanelKind::PrintQueue, "print_queue_depth"),
+            (PanelKind::Flyout, "flyout_depth"),
+            (PanelKind::DesktopMenu, "desktop_menu_depth"),
+            (PanelKind::Oobe, "oobe_depth"),
+        ] {
+            let mut surf = PanelSurface::with_roots(kind, roots.clone());
+            assert!(
+                surf.apply(PanelAction::Reset, true).is_applied(),
+                "{module}"
+            );
+            let path = state_file(&roots, module);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                    0o600,
+                    "{module}"
+                );
+            }
+            assert!(
+                PanelSurface::with_roots(kind, roots.clone())
+                    .load_error
+                    .is_none(),
+                "{module}"
+            );
+            std::fs::write(&path, format!("panel={}\nbogus=1\n", kind.name())).unwrap();
+            let mut corrupt = PanelSurface::with_roots(kind, roots.clone());
+            assert!(corrupt.load_error.is_some(), "{module}");
+            assert!(
+                !corrupt.apply(PanelAction::Reset, true).is_applied(),
+                "{module}"
+            );
+        }
+        // Hand-edited privacy skip refuses.
+        let opath = state_file(&roots, "oobe_depth");
+        std::fs::write(&opath, "panel=oobe\nstep=privacy:Privacy:skipped:no\n").unwrap();
+        assert!(PanelSurface::with_roots(PanelKind::Oobe, roots)
+            .load_error
+            .is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

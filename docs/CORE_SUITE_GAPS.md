@@ -2093,6 +2093,68 @@ default-apps registry/xdg-mime, compositor display apply,
 accountsservice/logind), live enforcement and real-host
 proof in TESTING_BACKLOG.
 
+## Closed 2026-12-19 (Shell print-queue/flyout/desktop-menu/OOBE depth, chief/shell-next24)
+
+Shell-next23's stated remaining backlog was host-leg depth
+for already-covered surfaces, verified against base
+5672f6b1 (devices/power/network/sound/DesktopSurface/
+installer existed; no depth card/CLI/agent seam for any of
+the four, so all four were built and no substitution was
+needed; existing surfaces not rebuilt):
+
+| Surface | Before | Disposition |
+|---|---|---|
+| Print queue / CUPS | Devices surface + CUPS settings rows | **print-queue-depth panel built** |
+| Battery/network/volume flyouts | Power/Network/Sound + tray/quick flyout | **flyout-depth panel built** |
+| Desktop context menu / arrangement | DesktopSurface icons only | **desktop-menu-depth panel built** |
+| First-run OOBE | installer/first-boot surfaces | **oobe-depth panel built** |
+
+The four depth panels extend `shell_panels` as the single
+shared entry points for the shell cards, CLI `surfaces
+printqueue|flyout|desktopmenu|oobe state|plan|set|add|
+remove|move|clear|reset` and eight agent verbs (catalog
+803 to 811, measured from the pin test; state sensitive,
+apply host-confirmation-only, tighten-only: agents cannot
+enable printer sharing, network discoverability, desktop
+icon exposure of system locations, or OOBE privacy skips,
+or raise volume/brightness beyond caps; document titles
+and device/network labels are redacted in agent rows and
+notification/clipboard/file contents are never returned; no
+credential, unlock, PIN, print-execute, cancel-execute or
+power-execute verb exists, asserted in tests). Print queue:
+jobs list model (queued/printing/paused/error/done, pages,
+copies, duplex/colour options), pause/resume/cancel/reorder
+plans, honest modelled printer status, default printer +
+Devices link, toner/paper warnings model; nothing prints
+or cancels for real without the CUPS leg, previews
+labelled. Flyout: battery per-device levels, saver link to
+Power, labelled time-remaining estimate; network known
+networks, data-usage link to Network, airplane/VPN states;
+volume output/input devices, per-app mixer link to Sound,
+spatial state, volume cap; one unified card sourcing
+existing surfaces, no divergent state. Desktop menu:
+sort/group/auto-arrange, icon size/spacing, show/hide
+system icons, desktop folder locations, context-menu
+entries model (new folder/file templates,
+display/personalize deep links), alignment grid. OOBE:
+steps model (language, keyboard, network, account,
+privacy, apps, finish), skip rules (privacy steps never
+skippable by agent or user flow), completion/resume state,
+progress persistence, never blocks existing users, account
+step presence-flags only (no credential handling). Guarded
+applet-backend state files (`print_queue_depth`,
+`flyout_depth`, `desktop_menu_depth`, `oobe_depth` join
+SURFACE_BACKEND_MODULES; canonicalized, atomic 0600,
+symlink/corrupt refused, strict parsers, bounds refuse,
+never clamp). Remaining shell surface backlog after this
+bundle: no named dedicated-panel or depth gap from the
+shell-next23 audit remains; the next largest depth
+candidates are Start recommendations depth, taskbar
+overflow depth, notification grouping depth and search
+provider depth, plus host-leg depth (CUPS, compositor
+flyouts/desktop, installer/OOBE session) and real-host
+proof in TESTING_BACKLOG. No live enforcement is claimed.
+
 ## Closed 2026-12-19 (Shell task-view/quick-tile/share/greeter panels, chief/shell-next23)
 
 Shell-next22's stated remaining dedicated-panel gaps, verified

@@ -201,6 +201,10 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "quickedit_state"
                 | "share_state"
                 | "greeter_state"
+                | "printqueue_state"
+                | "flyout_state"
+                | "desktopmenu_state"
+                | "oobe_state"
         ) | (
             "notifications",
             // list/search carry titles/bodies; list_schedules
@@ -270,6 +274,8 @@ fn is_host_confirmation_only(app: &str, name: &str) -> bool {
                         | "emoji_apply" | "snip_apply"
                         | "taskview_apply" | "quickedit_apply"
                         | "share_apply" | "greeter_apply"
+                        | "printqueue_apply" | "flyout_apply"
+                        | "desktopmenu_apply" | "oobe_apply"
             )
             | ("launcher", "launch")
             | ("wm", "close")
@@ -1603,7 +1609,11 @@ impl SemanticApp for ShellApp {
                     | "taskview_state"
                     | "quickedit_state"
                     | "share_state"
-                    | "greeter_state" => (false, schema(&[])),
+                    | "greeter_state"
+                    | "printqueue_state"
+                    | "flyout_state"
+                    | "desktopmenu_state"
+                    | "oobe_state" => (false, schema(&[])),
                     "sound_apply"
                     | "power_apply"
                     | "focus_apply"
@@ -1633,7 +1643,11 @@ impl SemanticApp for ShellApp {
                     | "taskview_apply"
                     | "quickedit_apply"
                     | "share_apply"
-                    | "greeter_apply" => (
+                    | "greeter_apply"
+                    | "printqueue_apply"
+                    | "flyout_apply"
+                    | "desktopmenu_apply"
+                    | "oobe_apply" => (
                         true,
                         schema(&[
                             ("op", "string", true),
@@ -4113,6 +4127,85 @@ impl SemanticApp for ShellApp {
                     .greeter_apply(action, confirmed, now)
                     .map_err(err)?;
                 mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "exposing lock content and enabling sign-in options is user-only in the shell panel; no credential was handled and nobody was unlocked")
+            }
+
+            "printqueue_state" => {
+                let rows = self.api.printqueue_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "printqueue_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .printqueue_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling printer sharing and resuming/printing/cancelling jobs is user-only in the shell panel; nothing was printed")
+            }
+            "flyout_state" => {
+                let rows = self.api.flyout_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "flyout_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self.api.flyout_apply(action, confirmed, now).map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling discoverability/VPN/spatial audio and raising volume beyond its cap is user-only in the shell panel; no radio or audio changed live")
+            }
+            "desktopmenu_state" => {
+                let rows = self.api.desktopmenu_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "desktopmenu_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .desktopmenu_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "exposing system locations and hidden files is user-only in the shell panel; no icon moved and no file was created")
+            }
+            "oobe_state" => {
+                let rows = self.api.oobe_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "oobe_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self.api.oobe_apply(action, confirmed, now).map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "settling or skipping first-run steps is user-only in the shell panel and the privacy step is never agent-skippable; no credential was handled")
             }
             other => Err(unknown("shell", other)),
         }
