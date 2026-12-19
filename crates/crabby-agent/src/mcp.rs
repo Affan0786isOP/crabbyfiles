@@ -56,13 +56,36 @@ pub fn handle_message(
     msg: &Json,
     now_unix: i64,
 ) -> Option<Json> {
-    let method = msg.get("method").and_then(Json::as_str).unwrap_or("");
     let id = msg.get("id").cloned();
     if id.is_none() {
-        // Notification (initialized, cancelled, …): no reply.
+        // Notification (initialized, cancelled, …): no reply,
+        // and never executed as a request.
         return None;
     }
     let id = id.unwrap();
+    // Strict envelope, fail closed: a frame that is not a
+    // well-formed JSON-RPC 2.0 request must not reach dispatch
+    // by defaulting (missing/wrong jsonrpc, non-string method,
+    // or an object/array id echoed back as if valid).
+    let id_ok = matches!(id, Json::Null | Json::Str(_) | Json::Num(_));
+    let method = msg.get("method").and_then(Json::as_str);
+    if !id_ok
+        || msg.get("jsonrpc").and_then(Json::as_str) != Some("2.0")
+        || method.is_none_or(|m| m.is_empty() || m.len() > 128)
+    {
+        return Some(Json::obj(vec![
+            ("jsonrpc", Json::s("2.0")),
+            ("id", if id_ok { id } else { Json::Null }),
+            (
+                "error",
+                Json::obj(vec![
+                    ("code", Json::Num(-32600.0)),
+                    ("message", Json::s("invalid JSON-RPC request envelope")),
+                ]),
+            ),
+        ]));
+    }
+    let method = method.unwrap();
     let params = msg.get("params").cloned().unwrap_or(Json::Null);
     let result = match method {
         "initialize" => {
@@ -112,7 +135,14 @@ pub fn handle_message(
         "ping" => Ok(Json::obj(vec![])),
         "tools/list" => Ok(tools_list(host, session)),
         "tools/call" => Ok(tools_call(host, session, &params, now_unix)),
-        other => Err((-32601, format!("method not found: {other}"))),
+        // Do not reflect an unbounded hostile method string.
+        other => Err((
+            -32601,
+            format!(
+                "method not found: {}",
+                other.chars().take(64).collect::<String>()
+            ),
+        )),
     };
     Some(match result {
         Ok(result) => Json::obj(vec![
@@ -200,11 +230,56 @@ fn tools_list(host: &Host, session: &SessionId) -> Json {
 }
 
 fn tools_call(host: &mut Host, session: &SessionId, params: &Json, now_unix: i64) -> Json {
-    let name = params.get("name").and_then(Json::as_str).unwrap_or("");
-    let mut arguments = params
-        .get("arguments")
-        .cloned()
-        .unwrap_or_else(|| Json::obj(vec![]));
+    // Strict types, fail closed -- mirroring the IPC envelope.
+    // Type-confused fields must never silently default into
+    // execution: `_dry_run: "true"` used to mean "not a dry
+    // run" and execute, a non-string `_confirmation_token` was
+    // ignored and re-planned, `_dry_run: true` together with a
+    // token executed the mutation, and non-object arguments
+    // were passed through to verbs that ignore missing fields.
+    let invalid = |host: &mut Host, action: &str, message: &str| {
+        let actor = host
+            .session_actor(session)
+            .unwrap_or("mcp-client")
+            .to_string();
+        host.registry_mut().record_external_denial(
+            &actor,
+            action,
+            format!("invalid MCP tools/call refused: {message}"),
+            now_unix,
+        );
+        let structured = Json::obj(vec![
+            ("code", Json::s("invalid_input")),
+            ("message", Json::s(message)),
+        ]);
+        Json::obj(vec![
+            (
+                "content",
+                Json::Arr(vec![Json::obj(vec![
+                    ("type", Json::s("text")),
+                    ("text", Json::s(structured.to_string_compact())),
+                ])]),
+            ),
+            ("structuredContent", structured),
+            ("isError", Json::Bool(true)),
+        ])
+    };
+    if !matches!(params, Json::Obj(_)) {
+        return invalid(host, "<none>", "params must be a JSON object");
+    }
+    let Some(name) = params.get("name").and_then(Json::as_str) else {
+        return invalid(host, "<none>", "tool name must be a string");
+    };
+    if name.is_empty() || name.len() > 160 {
+        return invalid(host, "<none>", "tool name is malformed");
+    }
+    let name = name.to_string();
+    let action = action_id(&name);
+    let mut arguments = match params.get("arguments") {
+        None => Json::obj(vec![]),
+        Some(args @ Json::Obj(_)) => args.clone(),
+        Some(_) => return invalid(host, &action, "arguments must be a JSON object"),
+    };
     // Only the two meta-arguments are read here. Reserved
     // identity/approval keys are stripped inside the host gate
     // before planning or hashing, so they cannot influence
@@ -212,15 +287,36 @@ fn tools_call(host: &mut Host, session: &SessionId, params: &Json, now_unix: i64
     let mut dry_run = false;
     let mut confirmation_token: Option<String> = None;
     if let Json::Obj(map) = &mut arguments {
-        dry_run = map
-            .remove("_dry_run")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        confirmation_token = map
-            .remove("_confirmation_token")
-            .and_then(|v| v.as_str().map(str::to_string));
+        match map.remove("_dry_run") {
+            None => {}
+            Some(value) => match value.as_bool() {
+                Some(flag) => dry_run = flag,
+                None => return invalid(host, &action, "_dry_run must be a boolean"),
+            },
+        }
+        match map.remove("_confirmation_token") {
+            None => {}
+            Some(value) => match value.as_str() {
+                Some(token) if !token.is_empty() && token.len() <= 128 => {
+                    confirmation_token = Some(token.to_string())
+                }
+                _ => {
+                    return invalid(
+                        host,
+                        &action,
+                        "_confirmation_token must be a non-empty string",
+                    )
+                }
+            },
+        }
     }
-    let action = action_id(name);
+    if dry_run && confirmation_token.is_some() {
+        return invalid(
+            host,
+            &action,
+            "_dry_run and _confirmation_token are mutually exclusive",
+        );
+    }
     let outcome = match &confirmation_token {
         Some(token) => host
             .execute(session, token, &action, &arguments, now_unix)
@@ -286,5 +382,150 @@ pub fn serve_stdio<R: BufRead, W: Write>(
             writeln!(output, "{}", response.to_string_compact())?;
             output.flush()?;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct CountingApp(Arc<AtomicUsize>);
+    impl crate::bus::SemanticApp for CountingApp {
+        fn app_id(&self) -> &'static str {
+            "clock"
+        }
+        fn descriptors(&self) -> Vec<crate::bus::ActionDescriptor> {
+            vec![crate::bus::ActionDescriptor {
+                id: "clock.add_alarm".into(),
+                app: "clock".into(),
+                name: "add_alarm".into(),
+                description: "add".into(),
+                mutates: true,
+                requires_confirmation: false,
+                available: true,
+                sensitive: false,
+                host_confirmation_only: false,
+                input_schema: Json::obj(vec![]),
+            }]
+        }
+        fn call(
+            &mut self,
+            _a: &str,
+            _args: &Json,
+            _c: bool,
+            _n: i64,
+        ) -> Result<crate::bus::CallOutcome, crate::bus::BusError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(crate::bus::CallOutcome::read(Json::obj(vec![(
+                "added",
+                Json::Bool(true),
+            )])))
+        }
+        fn undo(
+            &mut self,
+            _t: &crate::bus::UndoToken,
+            _n: i64,
+        ) -> Result<Json, crate::bus::BusError> {
+            Ok(Json::obj(vec![]))
+        }
+    }
+
+    fn host() -> (Host, SessionId, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut registry = crate::bus::Registry::new();
+        registry.register(Box::new(CountingApp(calls.clone())));
+        registry.grant("clock.*");
+        let mut host = Host::new(registry);
+        let session = host.open_session("agent", vec!["clock.*".into()]).unwrap();
+        (host, session, calls)
+    }
+
+    fn call_msg(arguments: &str) -> Json {
+        Json::parse(&format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"clock__add_alarm","arguments":{arguments}}}}}"#
+        )).unwrap()
+    }
+
+    fn is_error(reply: &Json) -> bool {
+        reply
+            .get("result")
+            .and_then(|r| r.get("isError"))
+            .and_then(Json::as_bool)
+            == Some(true)
+            || reply.get("error").is_some()
+    }
+
+    #[test]
+    fn wrong_typed_meta_arguments_fail_closed_without_executing() {
+        let (mut host, session, calls) = host();
+        for args in [
+            r#"{"_dry_run":"true"}"#,
+            r#"{"_dry_run":1}"#,
+            r#"{"_confirmation_token":42}"#,
+            r#"{"_confirmation_token":""}"#,
+            r#"{"_dry_run":true,"_confirmation_token":"ct_x"}"#,
+            r#"[]"#,
+            r#""junk""#,
+            r#"42"#,
+        ] {
+            let reply = handle_message(&mut host, &session, &call_msg(args), 100).unwrap();
+            assert!(is_error(&reply), "{args}: {reply:?}");
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "no malformed call may execute"
+        );
+        // Well-typed dry run still plans only; plain call still executes.
+        let reply =
+            handle_message(&mut host, &session, &call_msg(r#"{"_dry_run":true}"#), 101).unwrap();
+        assert!(!is_error(&reply), "{reply:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let reply = handle_message(&mut host, &session, &call_msg(r#"{}"#), 102).unwrap();
+        assert!(!is_error(&reply), "{reply:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn malformed_envelope_and_params_do_not_execute() {
+        let (mut host, session, calls) = host();
+        for frame in [
+            // No / wrong jsonrpc version, non-string method.
+            r#"{"id":1,"method":"tools/call","params":{"name":"clock__add_alarm","arguments":{}}}"#,
+            r#"{"jsonrpc":"1.0","id":1,"method":"tools/call","params":{"name":"clock__add_alarm","arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":42,"params":{}}"#,
+            // params / name type confusion.
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":[]}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":42,"arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"arguments":{}}}"#,
+            // id must be string/number/null, not an object echo.
+            r#"{"jsonrpc":"2.0","id":{"x":1},"method":"tools/call","params":{"name":"clock__add_alarm","arguments":{}}}"#,
+        ] {
+            let msg = Json::parse(frame).unwrap();
+            let reply = handle_message(&mut host, &session, &msg, 100).unwrap();
+            assert!(is_error(&reply), "{frame}: {reply:?}");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn serve_stdio_survives_invalid_utf8_frame() {
+        let (mut host, session, _calls) = host();
+        let mut input: Vec<u8> = vec![0xff, 0xfe, b'\n'];
+        input.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n");
+        let mut output: Vec<u8> = Vec::new();
+        serve_stdio(
+            &mut host,
+            &session,
+            std::io::Cursor::new(input),
+            &mut output,
+            &|| 100,
+        )
+        .unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.contains("-32700"), "{text}");
+        assert!(text.contains("\"id\":7"), "{text}");
     }
 }
