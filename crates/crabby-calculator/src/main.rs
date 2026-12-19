@@ -3622,6 +3622,11 @@ The Scientific tab's multi-argument row (min/max/gcd/lcm/hypot/
 ncr/npr/atan2/logb/nthroot/pow) wraps the current value as the
 first argument; the comma key separates further arguments and
 is disabled outside such a call.
+Typed/pasted expressions also reach the special functions
+airyai/airybi/fresnelc/fresnels/expinte1/si/ci/dawson/eta/
+ellipk/ellipe and hurwitzzeta(s,a)/legendrep(n,x)/
+hermite(n,x)/laguerre(n,x)/bvncdf(h,k,rho)/kepler(m,e);
+outside their domains they are errors, not approximations.
 Keyboard: digits/operators type the expression, Enter evaluates,
 Backspace deletes a token, Esc clears, Ctrl+C copies the result,
 Ctrl+V pastes an expression. Tab/Shift+Tab move keyboard focus
