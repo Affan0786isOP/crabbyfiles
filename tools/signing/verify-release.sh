@@ -82,9 +82,16 @@ while IFS= read -r line || [ -n "$line" ]; do
   case "$sep" in '  '|' *') ;; *)
     echo "MALFORMED $line"; fail=1; continue ;;
   esac
-  case "$name" in ''|.|..|*/*|*\\*|*' '*|*"$(printf '\t')"*|*[[:cntrl:]]*)
+  # Closed charset, at parity with the generator: a glob-shaped
+  # listed name (*.zip) is a pattern in the duplicate/unlisted
+  # case scans below and would hide stray assets. The sums file
+  # listing itself is likewise malformed, never a self-proof.
+  case "$name" in ''|.|..|-*|*[!A-Za-z0-9._+-]*)
     echo "MALFORMED (bad asset name)"; fail=1; continue ;;
   esac
+  if [ "$name" = "$sums_name" ]; then
+    echo "MALFORMED (sums file lists itself)"; fail=1; continue
+  fi
   # Entry cap before the duplicate scan: a release lists dozens
   # of assets, and the listed-set scan is quadratic in entries.
   entries=$((entries + 1))

@@ -2733,7 +2733,7 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
     for (i, line) in text
         .wrap(
-            "WebAuthn ceremony options, credential registry and cloned-authenticator detection are modeled in crabby-auth. There is no authenticator backend in this build (no CTAP2, Windows Hello, Touch ID or Android) and assertion signature verification is not implemented, so passkey sign-in cannot succeed or be faked here.",
+            "WebAuthn ceremony options, credential registry and cloned-authenticator detection are modeled in crabby-auth. Assertion signature verification (ES256/EdDSA/RS256, COSE key parsing) is implemented in crabby-auth, but there is no authenticator backend in this build (no CTAP2, Windows Hello, Touch ID or Android), so passkey sign-in cannot succeed or be faked here.",
             12.5,
             card.width() - 48.0,
             5,
@@ -3605,7 +3605,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             } else if vl.passkey_btn.contains(pt) {
                 app.dialog = Some(Dialog::Info {
                     title: "Passkeys not available yet".into(),
-                    body: "The WebAuthn ceremony model, credential registry and clone detection are implemented in crabby-auth, but there is no authenticator backend in this build (no CTAP2, Windows Hello, Touch ID or Android integration) and assertion signature verification is not implemented. Adding a passkey is therefore not offered yet; nothing here can fake a successful sign-in.".into(),
+                    body: "The WebAuthn ceremony model, credential registry, clone detection and assertion signature verification (ES256/EdDSA/RS256) are implemented in crabby-auth, but there is no authenticator backend in this build (no CTAP2, Windows Hello, Touch ID or Android integration) to create or use a credential. Adding a passkey is therefore not offered yet; nothing here can fake a successful sign-in.".into(),
                 });
             }
         }

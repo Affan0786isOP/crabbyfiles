@@ -88,6 +88,29 @@ pub struct AddressSpace {
 }
 
 impl AddressSpace {
+    /// Checked construction: `None` if any live valid segment
+    /// conflicts (stack/guard overlap, W+X union) or there is no
+    /// image segment — a partial space must never launch.
+    pub fn from_image_checked(image: &ElfImage) -> Option<Self> {
+        let space = Self::from_image(image);
+        let live = image.segment_count.min(MAX_LOAD_SEGMENTS);
+        let valid: usize = image.segments[..live]
+            .iter()
+            .flatten()
+            .filter(|s| segment_is_valid(s))
+            .count();
+        let image_vmas = space
+            .vmas
+            .iter()
+            .flatten()
+            .filter(|v| v.kind == VmaKind::Image)
+            .count();
+        if valid == 0 || image_vmas != valid {
+            return None;
+        }
+        Some(space)
+    }
+
     pub fn from_image(image: &ElfImage) -> Self {
         // Derive everything from live, valid segments: pub image
         // fields (map_end, segment_count, segment flags) are not
@@ -178,27 +201,26 @@ impl AddressSpace {
         if !(USER_VA_MIN..USER_VA_MAX).contains(&addr) {
             return false;
         }
-        // Range end must stay in user space even if a VMA was
-        // hand-built extending past the ceiling.
-        match addr.checked_add(len) {
-            Some(end) if end <= USER_VA_MAX => {}
+        let end = match addr.checked_add(len) {
+            Some(end) if end <= USER_VA_MAX => end,
             _ => return false,
-        }
+        };
         let stack_start = USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE;
+        let guard_start = stack_start - PAGE_SIZE;
         let brk_page_end = self
             .brk_current
             .div_ceil(PAGE_SIZE)
             .saturating_mul(PAGE_SIZE);
         let brk_ok = self.brk_invariants_ok();
-        self.live_vmas().iter().flatten().any(|v| {
-            // A forged VMA (unaligned, inverted, unknown/W+X
-            // flags, outside user space) vouches for nothing.
-            // Kind is part of the shape: a "Brk" VMA over text
-            // or an executable "Stack" VMA is forged whatever
-            // its geometry, because from_image/brk only ever
-            // create RW stack/brk regions in their own ranges.
+        let vma_valid = |v: &Vma| {
+            // Kind is part of the shape: a forged VMA relabeled
+            // Image over the guard/stack/brk, or an executable
+            // Stack, vouches for nothing.
             let kind_ok = match v.kind {
-                VmaKind::Image => true,
+                VmaKind::Image => {
+                    v.end <= guard_start
+                        && (!brk_ok || v.end <= self.brk_start || v.start >= self.brk_max)
+                }
                 VmaKind::Stack => {
                     v.flags == pf::R | pf::W && v.start >= stack_start && v.end <= USER_STACK_TOP
                 }
@@ -218,9 +240,30 @@ impl AddressSpace {
                 && v.flags & !(pf::R | pf::W | pf::X) == 0
                 && v.flags & pf::R != 0
                 && !(v.flags & pf::W != 0 && v.flags & pf::X != 0)
-                && v.flags & need == need
-                && v.contains_range(addr, len)
-        })
+        };
+        // Walk coverage across adjacent VMAs; effective flags at
+        // any point are the *intersection* of covering VMAs, so
+        // an added forged VMA can never widen an existing region.
+        let mut cursor = addr;
+        while cursor < end {
+            let mut effective: Option<u32> = None;
+            let mut next = end;
+            for v in self.live_vmas().iter().flatten().filter(|v| vma_valid(v)) {
+                if cursor >= v.start && cursor < v.end {
+                    effective = Some(match effective {
+                        None => v.flags,
+                        Some(f) => f & v.flags,
+                    });
+                    next = next.min(v.end);
+                }
+            }
+            match effective {
+                Some(f) if f & need == need => {}
+                _ => return false,
+            }
+            cursor = next;
+        }
+        true
     }
 
     /// brk decision: returns the new break, or the current one
@@ -233,8 +276,24 @@ impl AddressSpace {
     /// `brk_current`: a forged break must never drive map/unmap.
     pub fn brk_invariants_ok(&self) -> bool {
         let guard_start = USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE - PAGE_SIZE;
-        self.brk_start.is_multiple_of(PAGE_SIZE)
+        // A real image VMA must end exactly at brk_start (that is
+        // how from_image derives it): an imageless/forged space
+        // cannot invent a heap, and brk cannot sit in the stack.
+        let anchored = self.live_vmas().iter().flatten().any(|v| {
+            v.kind == VmaKind::Image
+                && v.end == self.brk_start
+                && v.start < v.end
+                && v.start >= USER_VA_MIN
+        });
+        let no_overlap =
+            self.live_vmas().iter().flatten().all(|v| {
+                v.kind == VmaKind::Brk || v.end <= self.brk_start || v.start >= self.brk_max
+            });
+        anchored
+            && no_overlap
+            && self.brk_start.is_multiple_of(PAGE_SIZE)
             && self.brk_start >= USER_VA_MIN
+            && self.brk_start <= guard_start
             && self.brk_start <= self.brk_current
             && self.brk_current <= self.brk_max
             && self.brk_max - self.brk_start <= BRK_MAX_GROWTH
@@ -243,9 +302,9 @@ impl AddressSpace {
 
     pub fn brk(&mut self, requested: u64) -> u64 {
         if !self.brk_invariants_ok() {
-            // Report the (clamped) start, never the forged current:
-            // the shell syncs mappings to the returned value.
-            return self.brk_start.clamp(USER_VA_MIN, USER_STACK_TOP);
+            // 0 sentinel: dispatch turns this into EINVAL; the
+            // shell must never sync mappings to a forged break.
+            return 0;
         }
         if requested == 0 {
             return self.brk_current;
@@ -342,8 +401,9 @@ pub const RFLAGS_RESERVED: u64 = 1 << 1;
 /// and DF. Everything else — IOPL, NT, TF (single-step trap
 /// loop), VM/RF, AC, ID, VIP/VIF, reserved bits — is cleared
 /// rather than preserved from a possibly forged frame.
-const RFLAGS_USER_ALLOWED: u64 =
-    (1 << 0) | (1 << 2) | (1 << 4) | (1 << 6) | (1 << 7) | (1 << 10) | (1 << 11);
+// DF (bit 10) is cleared, not preserved: SysV requires DF=0 at
+// entry and kernel string ops assume it.
+const RFLAGS_USER_ALLOWED: u64 = (1 << 0) | (1 << 2) | (1 << 4) | (1 << 6) | (1 << 7) | (1 << 11);
 
 pub fn sanitize_user_rflags(rflags: u64) -> u64 {
     (rflags & RFLAGS_USER_ALLOWED) | RFLAGS_IF | RFLAGS_RESERVED
@@ -428,7 +488,7 @@ impl UserContext {
             && self.ss == SEL_USER_DATA as u64
             && (USER_VA_MIN..USER_VA_MAX).contains(&self.rip)
             && self.rsp >= USER_VA_MIN
-            && self.rsp <= USER_VA_MAX
+            && self.rsp < USER_VA_MAX
             // Exactly the sanitized form: IF on, IOPL 0, VM/RF
             // clear, reserved bit set.
             && self.rflags == sanitize_user_rflags(self.rflags)
@@ -510,7 +570,13 @@ pub fn dispatch(number: u64, a0: u64, a1: u64, a2: u64, ctx: &mut SyscallContext
         // not wrap into a negative errno-looking result.
         sys::GETPID => SyscallAction::Return(ctx.pid.min(i64::MAX as u64) as i64),
         sys::UPTIME => SyscallAction::Return(ctx.ticks.min(i64::MAX as u64) as i64),
-        sys::BRK => SyscallAction::Brk(ctx.space.brk(a0)),
+        sys::BRK => {
+            if ctx.space.brk_invariants_ok() {
+                SyscallAction::Brk(ctx.space.brk(a0))
+            } else {
+                SyscallAction::Return(errno::EINVAL)
+            }
+        }
         _ => SyscallAction::Return(errno::ENOSYS),
     }
 }
@@ -685,9 +751,10 @@ mod hostile_tests {
         let guard_start = stack_bottom - PAGE_SIZE;
         let mut space = AddressSpace::from_image(&image_at(guard_start));
         assert_eq!(space.brk(stack_bottom), guard_start);
-        // Image at the very top of user space.
+        // Image at the very top of user space: brk fields are
+        // forged-shaped (past guard), so brk fails closed (0).
         let mut space = AddressSpace::from_image(&image_at(USER_VA_MAX));
-        assert_eq!(space.brk(USER_VA_MAX + 0x1000), USER_VA_MAX);
+        assert_eq!(space.brk(USER_VA_MAX + 0x1000), 0);
         assert!(!space.validate_range(USER_VA_MAX - 8, 16, pf::R));
     }
     #[test]
@@ -719,8 +786,8 @@ mod hostile_tests {
         // Forged brk ceiling into the stack: no growth.
         space.brk_max = USER_STACK_TOP;
         let cur = space.brk_current;
-        assert_eq!(space.brk(cur + 0x1000), cur);
-        // Full VMA table with no Brk VMA: brk does not advance.
+        assert_eq!(space.brk(cur + 0x1000), 0); // forged: fail closed
+                                                // Full VMA table with no Brk VMA: brk does not advance.
         let mut space = AddressSpace::from_image(&image_at(0x402000));
         space.vma_count = MAX_VMAS;
         let cur = space.brk_current;
@@ -903,8 +970,8 @@ mod hostile_round4_tests {
         space.brk_start = 0x400000;
         space.brk_current = 0x400000;
         space.brk_max = 0x400000 + BRK_MAX_GROWTH;
-        assert!(space.brk_invariants_ok());
-        assert_eq!(space.brk(0x401000), 0x400000);
+        assert!(!space.brk_invariants_ok());
+        assert_eq!(space.brk(0x401000), 0);
         assert!(!space.validate_range(0x400000, 16, pf::W));
     }
 

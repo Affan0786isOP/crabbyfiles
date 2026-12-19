@@ -19,12 +19,12 @@
 //!   machine (when a lock may be claimed / unlock may be sent).
 //!   No protocol or credential code.
 //! - [`passkey`]: WebAuthn/passkey ceremony options,
-//!   authenticator-data and client-data parsing, credential
-//!   registry with clone detection, and a fail-closed backend
-//!   seam. No CTAP2/platform authenticator and no signature
-//!   verification yet; every ceremony returns
-//!   `BackendUnavailable` and verification returns
-//!   `NotImplemented`, never success.
+//!   authenticator-data and client-data parsing, COSE_Key
+//!   parsing, assertion signature verification (ES256/EdDSA/
+//!   RS256), credential registry with clone detection, and a
+//!   fail-closed backend seam. No CTAP2/platform authenticator
+//!   or attestation-statement verification yet; every ceremony
+//!   returns `BackendUnavailable`, never success.
 //! - `greetd` (default-off `greetd-ipc` feature, no shipped
 //!   binary enables it): greetd IPC framing/codec, the PAM
 //!   conversation state machine and a Unix-socket transport.
@@ -33,7 +33,7 @@
 //!   `docs/LOGIN_LOCK_INTEGRATION.md` for the review gates that
 //!   still stand before a greeter binary may enable it.
 //!
-//! Pure Rust, zero dependencies. All state machines take `now`
+//! Pure Rust; the only dependency is the workspace `foundation` crate (signature verification primitives). All state machines take `now`
 //! (Unix seconds) as a parameter so lockout timing is
 //! deterministic in tests.
 
