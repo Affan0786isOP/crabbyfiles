@@ -1203,7 +1203,12 @@ pub struct ShellApp {
 }
 
 impl ShellApp {
-    pub fn new(api: crabby_shell::agent::AgentApi) -> ShellApp {
+    pub fn new(mut api: crabby_shell::agent::AgentApi) -> ShellApp {
+        // In-process state is never persisted, so an import
+        // must not resync real applet backends/host surfaces
+        // for a document nobody saved; the facade summary
+        // reports stored-only instead. `live` re-enables it.
+        api.settings_import_resync = false;
         ShellApp {
             api,
             undo_notifications: Vec::new(),
@@ -1236,6 +1241,9 @@ impl ShellApp {
     pub fn live() -> ShellApp {
         let mut app = ShellApp::new(Self::empty_api());
         app.bundle_mode = BundleMode::Live;
+        // Live imports persist, so they also resync applet
+        // backends/host surfaces like `settings.import`.
+        app.api.settings_import_resync = true;
         if let Err(e) = app.refresh_bundle_live() {
             app.bundle_mode = BundleMode::Unavailable(e.to_string());
         }
@@ -1544,10 +1552,10 @@ impl SemanticApp for ShellApp {
             ) {
                 match &self.bundle_mode {
                     BundleMode::Live => d.description.push_str(
-                        " (live settings document and profiles, reloaded before each verb; mutations persist)",
+                        " (live settings document and profiles, reloaded before each verb; mutations persist and imports resync applet backends/host surfaces)",
                     ),
                     BundleMode::InProcess => d.description.push_str(
-                        " (host-supplied in-process settings state only; mutations are not persisted)",
+                        " (host-supplied in-process settings state only; mutations are not persisted and imports do not resync applet backends/host surfaces)",
                     ),
                     BundleMode::Unavailable(reason) => {
                         d.available = false;
