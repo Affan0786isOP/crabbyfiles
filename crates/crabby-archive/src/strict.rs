@@ -1707,6 +1707,46 @@ pub fn audit_archive_bytes(file_name: &str, data: &[u8]) -> StrictAudit {
             Some(a.entries_walked),
             a.scan_capped,
         )
+    } else if crabby_core::deb::is_deb(data) {
+        // The ar member table is walked; the payload tar and
+        // control metadata are validated by the deb reader at
+        // open, not re-walked here.
+        let a = audit_ar(data);
+        let mut findings = a.findings;
+        findings.push(Finding::new(
+            Severity::Info,
+            "audit.deb-payload-not-walked",
+            "DEB package: ar members walked; data/control payloads not audited here".into(),
+        ));
+        (
+            "DEB",
+            findings,
+            a.findings_truncated,
+            Some(a.members_walked),
+            a.scan_capped,
+        )
+    } else if crabby_core::cab::is_cab(data)
+        || crabby_core::rpm::is_rpm(data)
+        || crabby_core::lz4::is_lz4(data)
+    {
+        let kind = if crabby_core::cab::is_cab(data) {
+            "CAB"
+        } else if crabby_core::rpm::is_rpm(data) {
+            "RPM"
+        } else {
+            "LZ4"
+        };
+        (
+            kind,
+            vec![Finding::new(
+                Severity::Info,
+                "audit.signature-only",
+                format!("{kind} signature recognized; structure not audited here"),
+            )],
+            false,
+            None,
+            false,
+        )
     } else if data.starts_with(b"!<arch>\n") || data.starts_with(b"!<thin>\n") {
         let a = audit_ar(data);
         (
@@ -1806,13 +1846,13 @@ impl ArchiveDoc {
     pub fn strict_audit(&self) -> StrictAudit {
         let dest = audit_destinations(&self.entries);
         let mut out = StrictAudit {
-            kind: crate::format_label(self.format),
+            kind: self.format.label(),
             findings: dest.findings,
             findings_truncated: dest.findings_truncated,
             entries_examined: Some(self.entries.len()),
             scan_capped: false,
         };
-        if self.format == crate::ArchiveFormat::Rar {
+        if self.format == crate::ArchiveKind::Core(crate::ArchiveFormat::Rar) {
             out.findings.push(Finding::new(
                 Severity::Info,
                 "audit.bytes-not-retained",
@@ -1866,6 +1906,26 @@ mod tests {
 
     fn codes(findings: &[Finding]) -> Vec<&'static str> {
         findings.iter().map(|f| f.code).collect()
+    }
+
+    #[test]
+    fn audit_recognizes_cab_rpm_lz4_deb() {
+        for (name, bytes, kind) in [
+            ("a.cab", b"MSCF".to_vec(), "CAB"),
+            ("a.rpm", vec![0xed, 0xab, 0xee, 0xdb], "RPM"),
+            ("a.lz4", vec![0x04, 0x22, 0x4d, 0x18], "LZ4"),
+        ] {
+            let audit = audit_archive_bytes(name, &bytes);
+            assert_eq!(audit.kind, kind, "{name}");
+            assert_eq!(audit.refusals(), 0, "{name}: {:?}", audit.findings);
+        }
+        let doc = crate::sample_deb_archive();
+        let audit = doc.strict_audit();
+        assert_eq!(audit.kind, "DEB");
+        assert!(audit
+            .findings
+            .iter()
+            .any(|f| f.code == "audit.deb-payload-not-walked"));
     }
 
     #[test]

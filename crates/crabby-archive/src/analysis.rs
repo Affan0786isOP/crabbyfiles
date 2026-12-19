@@ -162,9 +162,10 @@ pub fn unsafe_entry_name(name: &str) -> bool {
 /// not inspected, so this is a hint, never a verdict).
 pub fn looks_like_nested_archive(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    const EXTS: [&str; 18] = [
+    const EXTS: [&str; 21] = [
         ".zip", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2", ".tar.zst",
-        ".7z", ".rar", ".gz", ".xz", ".bz2", ".zst", ".iso", ".deb", ".cpio",
+        ".7z", ".rar", ".gz", ".xz", ".bz2", ".zst", ".iso", ".deb", ".cpio", ".cab", ".rpm",
+        ".lz4",
     ];
     EXTS.iter().any(|e| lower.ends_with(e))
 }

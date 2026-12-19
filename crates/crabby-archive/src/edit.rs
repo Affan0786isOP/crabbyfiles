@@ -197,16 +197,17 @@ pub fn edited_name(display_name: &str, spec: CreateSpec) -> String {
 
 /// The writable spec that keeps an opened archive's format
 /// where one exists (ZIP/TAR/TAR.GZ/TAR.XZ/TAR.BZ2/7Z); read-only
-/// containers (RAR/ar/cpio/ISO, single-file wrappers) edit
-/// into ZIP, which the plan/report format label states.
-pub fn edit_spec_for(format: ArchiveFormat, level: crate::CompressionLevel) -> CreateSpec {
-    let format = match format {
-        ArchiveFormat::Zip => CreateFormat::Zip,
-        ArchiveFormat::Tar => CreateFormat::Tar,
-        ArchiveFormat::Gzip => CreateFormat::TarGz,
-        ArchiveFormat::Xz => CreateFormat::TarXz,
-        ArchiveFormat::Bzip2 => CreateFormat::TarBz2,
-        ArchiveFormat::SevenZip => CreateFormat::SevenZip,
+/// containers (RAR/ar/cpio/ISO/CAB/RPM/DEB, single-file
+/// wrappers incl. LZ4) edit into ZIP, which the plan/report
+/// format label states.
+pub fn edit_spec_for(format: crate::ArchiveKind, level: crate::CompressionLevel) -> CreateSpec {
+    let format = match format.core_format() {
+        Some(ArchiveFormat::Zip) => CreateFormat::Zip,
+        Some(ArchiveFormat::Tar) => CreateFormat::Tar,
+        Some(ArchiveFormat::Gzip) => CreateFormat::TarGz,
+        Some(ArchiveFormat::Xz) => CreateFormat::TarXz,
+        Some(ArchiveFormat::Bzip2) => CreateFormat::TarBz2,
+        Some(ArchiveFormat::SevenZip) => CreateFormat::SevenZip,
         _ => CreateFormat::Zip,
     };
     CreateSpec { format, level }
@@ -851,11 +852,19 @@ mod tests {
             "photos-edited.zip"
         );
         assert_eq!(
-            edit_spec_for(ArchiveFormat::SevenZip, CompressionLevel::Fast).format,
+            edit_spec_for(
+                crate::ArchiveKind::Core(ArchiveFormat::SevenZip),
+                CompressionLevel::Fast
+            )
+            .format,
             CreateFormat::SevenZip
         );
         assert_eq!(
-            edit_spec_for(ArchiveFormat::Rar, CompressionLevel::Fast).format,
+            edit_spec_for(
+                crate::ArchiveKind::Core(ArchiveFormat::Rar),
+                CompressionLevel::Fast
+            )
+            .format,
             CreateFormat::Zip
         );
         // TAR edit round-trips through the tar writer.
@@ -904,7 +913,7 @@ mod chunk4_tests {
         ArchiveDoc {
             path: None,
             display_name: "forged.zip".into(),
-            format: ArchiveFormat::Zip,
+            format: crate::ArchiveKind::Core(ArchiveFormat::Zip),
             entries,
             archive_size: 100,
             volume_count: 1,

@@ -8,7 +8,12 @@
 //! drag-and-drop queue.
 //!
 //! Honest capability notes (P1):
-//! - Reading: ZIP, TAR, TAR.GZ, ar (.a/.deb), cpio (newc/odc),
+//! - Reading: ZIP, TAR, TAR.GZ, ar (.a), DEB/RPM packages
+//!   (payload entries listed; scripts never executed,
+//!   signatures reported unverified — see
+//!   [`ArchiveDoc::package_lines`]), CAB (stored/MSZIP read;
+//!   Quantum/LZX/continued list only), LZ4 (single-file or
+//!   tar-wrapping), cpio (newc/odc),
 //!   ISO 9660 (Joliet/Rock Ridge), gzip/xz/bzip2/zstd single-file or
 //!   tar-wrapping streams, 7z (copy/LZMA/LZMA2/deflate/bzip2/delta),
 //!   RAR5 stored/compressed and RAR4 stored plus
@@ -441,6 +446,64 @@ pub fn format_label(format: ArchiveFormat) -> &'static str {
     }
 }
 
+/// What an opened archive actually is. Core's [`ArchiveFormat`]
+/// has no variants for Cabinet, LZ4, RPM, or Debian packages
+/// (core's `detect_format` docs leave adding them to this
+/// lane), so the app layer carries them here instead of
+/// mislabeling a `.cab` as some core format it is not.
+/// `Core` wraps every format core names; the other variants
+/// are read-only containers/streams decoded through core's
+/// `cab` / `lz4` / `rpm` / `deb` readers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArchiveKind {
+    Core(ArchiveFormat),
+    /// Microsoft Cabinet (`.cab`): stored/MSZIP folders read;
+    /// Quantum/LZX/continued-across-cabinets entries list only.
+    Cab,
+    /// LZ4 frame stream (`.lz4` / `.tar.lz4`), single-file or
+    /// tar-wrapping like the other wrapper codecs.
+    Lz4,
+    /// RPM package: entries are the cpio payload's.
+    Rpm,
+    /// Debian package: entries are the `data.tar.*` payload's.
+    Deb,
+}
+
+impl ArchiveKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            ArchiveKind::Core(format) => format_label(format),
+            ArchiveKind::Cab => "CAB",
+            ArchiveKind::Lz4 => "LZ4",
+            ArchiveKind::Rpm => "RPM",
+            ArchiveKind::Deb => "DEB",
+        }
+    }
+    /// The core format, when core has a variant for this kind.
+    pub fn core_format(self) -> Option<ArchiveFormat> {
+        match self {
+            ArchiveKind::Core(format) => Some(format),
+            _ => None,
+        }
+    }
+    /// Detect by magic, package containers before the generic
+    /// container they are built from (a `.deb` is an `ar`
+    /// archive; it must not list as one).
+    pub fn detect(data: &[u8]) -> Option<Self> {
+        if crabby_core::cab::is_cab(data) {
+            Some(ArchiveKind::Cab)
+        } else if crabby_core::deb::is_deb(data) {
+            Some(ArchiveKind::Deb)
+        } else if crabby_core::rpm::is_rpm(data) {
+            Some(ArchiveKind::Rpm)
+        } else if crabby_core::lz4::is_lz4(data) {
+            Some(ArchiveKind::Lz4)
+        } else {
+            detect_format(data).map(ArchiveKind::Core)
+        }
+    }
+}
+
 fn zip_method_label(method: u16) -> String {
     match method {
         0 => "Stored".into(),
@@ -537,7 +600,7 @@ fn zip_entry_meta(data: &[u8]) -> Option<Vec<ZipEntryMeta>> {
 pub struct ArchiveDoc {
     pub path: Option<PathBuf>,
     pub display_name: String,
-    pub format: ArchiveFormat,
+    pub format: ArchiveKind,
     pub entries: Vec<EntryView>,
     pub archive_size: u64,
     /// Number of volume files in the set this doc was opened
@@ -920,7 +983,7 @@ impl ArchiveDoc {
             return Ok(Self {
                 path: Some(path.to_path_buf()),
                 display_name: name,
-                format: ArchiveFormat::Rar,
+                format: ArchiveKind::Core(ArchiveFormat::Rar),
                 entries,
                 archive_size,
                 volume_count,
@@ -953,9 +1016,9 @@ impl ArchiveDoc {
                 format_size(MAX_ARCHIVE_BYTES)
             )));
         }
-        let format =
-            detect_format(&data).ok_or(ArchiveError::Unsupported("unrecognized archive format"))?;
-        if format == ArchiveFormat::Rar {
+        let format = ArchiveKind::detect(&data)
+            .ok_or(ArchiveError::Unsupported("unrecognized archive format"))?;
+        if format == ArchiveKind::Core(ArchiveFormat::Rar) {
             // Keep the bytes in a single-volume set so reads
             // share its solid-chain session instead of
             // rebuilding the chain (and re-listing) per entry.
@@ -983,7 +1046,7 @@ impl ArchiveDoc {
                 rar_set: Some(set),
             });
         }
-        let entries = build_entries(format, &data, password)?;
+        let entries = build_entries(format, &display_name, &data, password)?;
         if entries.len() > MAX_LISTED_ENTRIES {
             return Err(ArchiveError::LimitExceeded(format!(
                 "more than {MAX_LISTED_ENTRIES} entries; refusing possible decompression bomb"
@@ -1039,8 +1102,10 @@ impl ArchiveDoc {
         self.entries.iter().any(|e| {
             e.encryption.is_encrypted()
                 && match self.format {
-                    ArchiveFormat::SevenZip | ArchiveFormat::Rar => e.decryptable,
-                    ArchiveFormat::Zip => matches!(
+                    ArchiveKind::Core(ArchiveFormat::SevenZip | ArchiveFormat::Rar) => {
+                        e.decryptable
+                    }
+                    ArchiveKind::Core(ArchiveFormat::Zip) => matches!(
                         zip_entry_encryption(&self.data, e.index),
                         Ok(ZipEncryption::Traditional | ZipEncryption::WinZipAes)
                     ),
@@ -1071,7 +1136,7 @@ impl ArchiveDoc {
             .join(", ");
         let mut out = format!(
             "{}: {} files, {} unpacked",
-            format_label(self.format),
+            self.format.label(),
             self.file_count(),
             format_size(self.total_unpacked())
         );
@@ -1097,6 +1162,122 @@ impl ArchiveDoc {
             out.push_str(&format!(" [{notable}]"));
         }
         out
+    }
+
+    /// Package/container metadata lines for the inspect
+    /// dialog and agent facade: DEB/RPM identity, payload
+    /// compression, maintainer scripts (listed, never
+    /// executed), and signature honesty (present-but-unverified
+    /// is stated, never implied verified); CAB folder
+    /// compression and list-only entries. Empty for formats
+    /// with no package metadata. Metadata that fails to parse
+    /// is reported as such, not omitted.
+    pub fn package_lines(&self) -> Vec<String> {
+        match self.format {
+            ArchiveKind::Deb => match crabby_core::deb::deb_info(&self.data) {
+                Ok(info) => {
+                    let mut lines = vec![
+                        format!(
+                            "Package: {} {} ({})",
+                            info.package, info.version, info.architecture
+                        ),
+                        format!(
+                            "Payload: data.tar ({}), control.tar ({})",
+                            info.data_compression, info.control_compression
+                        ),
+                    ];
+                    if let Some(desc) = &info.description {
+                        lines.push(format!("Description: {desc}"));
+                    }
+                    if !info.maintainer_scripts.is_empty() {
+                        lines.push(format!(
+                            "Maintainer scripts (listed only, never executed): {}",
+                            info.maintainer_scripts.join(", ")
+                        ));
+                    }
+                    if info.has_md5sums {
+                        lines.push(
+                            "md5sums present (corruption check only, not a signature)".into(),
+                        );
+                    }
+                    if !info.unverified_signatures.is_empty() {
+                        lines.push(format!(
+                            "Signatures present but NOT verified (no keyring): {}",
+                            info.unverified_signatures.join(", ")
+                        ));
+                    }
+                    if !info.unknown_members.is_empty() {
+                        lines.push(format!(
+                            "Unknown package members (not interpreted): {}",
+                            info.unknown_members.join(", ")
+                        ));
+                    }
+                    lines
+                }
+                Err(e) => vec![format!("Package metadata unreadable: {e}")],
+            },
+            ArchiveKind::Rpm => match crabby_core::rpm::rpm_info(&self.data) {
+                Ok(info) => {
+                    let mut lines = vec![
+                        format!("Package: {}", info.nevra()),
+                        format!(
+                            "Payload: {} ({})",
+                            info.payload_format.as_deref().unwrap_or("cpio"),
+                            info.payload_compressor.as_deref().unwrap_or("gzip")
+                        ),
+                    ];
+                    if let Some(summary) = &info.summary {
+                        lines.push(format!("Summary: {summary}"));
+                    }
+                    if !info.verified_digests.is_empty() {
+                        lines.push(format!(
+                            "Header digests verified: {}",
+                            info.verified_digests.join(", ")
+                        ));
+                    }
+                    if !info.unverified_signatures.is_empty() {
+                        lines.push(format!(
+                            "Signatures present but NOT verified (no keyring): {}",
+                            info.unverified_signatures.join(", ")
+                        ));
+                    }
+                    lines
+                }
+                Err(e) => vec![format!("Package metadata unreadable: {e}")],
+            },
+            ArchiveKind::Cab => match crabby_core::cab::list_cab(&self.data) {
+                Ok(listed) => {
+                    let mut kinds: Vec<&str> = Vec::new();
+                    for e in &listed {
+                        let label = e.compression.label();
+                        if !kinds.contains(&label) {
+                            kinds.push(label);
+                        }
+                    }
+                    let list_only = listed
+                        .iter()
+                        .filter(|e| e.unsupported_reason().is_some())
+                        .count();
+                    let mut lines = vec![format!(
+                        "Cabinet folders: {}",
+                        if kinds.is_empty() {
+                            "none".to_string()
+                        } else {
+                            kinds.join(", ")
+                        }
+                    )];
+                    if list_only > 0 {
+                        lines.push(format!(
+                            "{list_only} entr{} list only (Quantum/LZX or continued across cabinets)",
+                            if list_only == 1 { "y" } else { "ies" }
+                        ));
+                    }
+                    lines
+                }
+                Err(e) => vec![format!("Cabinet metadata unreadable: {e}")],
+            },
+            _ => Vec::new(),
+        }
     }
 
     /// Filter by `query` (see [`entry_matches_query`] for the
@@ -1170,7 +1351,7 @@ impl ArchiveDoc {
             .packed_size
             .or_else(|| (self.archive_size > 0).then_some(self.archive_size));
         ExtractionBudget::default().check_single(entry.size, packed)?;
-        let bytes = if self.format == ArchiveFormat::Rar {
+        let bytes = if self.format == ArchiveKind::Core(ArchiveFormat::Rar) {
             // Core re-lists with the password (header-encrypted
             // RAR5/RAR4 needs it even to reach the entry) or reads
             // through the loaded volume set; decryptable entries
@@ -1191,7 +1372,7 @@ impl ArchiveDoc {
                     &self.data, index, password,
                 )?,
             }
-        } else if self.format == ArchiveFormat::SevenZip {
+        } else if self.format == ArchiveKind::Core(ArchiveFormat::SevenZip) {
             // Always the password-aware core reader: an
             // AES-encrypted header must decrypt even to reach an
             // unencrypted folder, and encrypted folders need the
@@ -1204,7 +1385,7 @@ impl ArchiveDoc {
             }
             crabby_core::sevenzip::read_7z_entry_index_with_password(&self.data, index, password)?
         } else if entry.encryption.is_encrypted() {
-            if self.format != ArchiveFormat::Zip {
+            if self.format != ArchiveKind::Core(ArchiveFormat::Zip) {
                 return Err(ArchiveError::Unsupported(
                     "password-protected entry (decryption not supported for this format)",
                 ));
@@ -1235,15 +1416,15 @@ impl ArchiveDoc {
             }
         } else if matches!(
             self.format,
-            ArchiveFormat::Ar | ArchiveFormat::Cpio | ArchiveFormat::Iso
+            ArchiveKind::Core(ArchiveFormat::Ar | ArchiveFormat::Cpio | ArchiveFormat::Iso)
         ) {
             // Read through the same container listing the user
-            // saw. Core's generic reader re-detects a .deb (ar
-            // with debian-binary) as a package and interprets
-            // indexes as payload entries, so listing index 0
-            // (debian-binary) used to fail as "not an xz
-            // stream" and other indexes read the wrong member.
-            let entries = crabby_core::archive::list_container(self.format, &self.data)?;
+            // saw (a plain `.a` lists its ar members; a `.deb`
+            // is ArchiveKind::Deb and lists its payload).
+            let entries = crabby_core::archive::list_container(
+                self.format.core_format().unwrap(),
+                &self.data,
+            )?;
             let listed = entries
                 .get(index)
                 .ok_or(ArchiveError::Invalid("archive entry index"))?;
@@ -1251,6 +1432,35 @@ impl ArchiveDoc {
                 return Err(link_refusal(entry));
             }
             crabby_core::containers::read_container_entry(&self.data, listed)?
+        } else if self.format == ArchiveKind::Cab {
+            let listed = crabby_core::cab::list_cab(&self.data)?;
+            let listed = listed
+                .get(index)
+                .ok_or(ArchiveError::Invalid("archive entry index"))?;
+            crabby_core::cab::read_cab_entry(&self.data, listed)?
+        } else if self.format == ArchiveKind::Deb {
+            crabby_core::deb::read_deb_entry(&self.data, index)?
+        } else if self.format == ArchiveKind::Rpm {
+            crabby_core::rpm::read_rpm_entry(&self.data, index)?
+        } else if self.format == ArchiveKind::Lz4 {
+            // Re-decode the stream (bounded, budget-checked at
+            // open) and read through the same tar/single-file
+            // split the listing used.
+            let inner = crabby_core::lz4::decode_lz4_capped(
+                &self.data,
+                crabby_core::archive::ExtractionLimits::default().max_total_bytes,
+            )?;
+            if crabby_core::tar::looks_like_tar(&inner) {
+                let listed = crabby_core::tar::list_tar(&inner)?;
+                let listed = listed
+                    .get(index)
+                    .ok_or(ArchiveError::Invalid("archive entry index"))?;
+                crabby_core::tar::read_tar_entry(&inner, listed)?
+            } else if index == 0 {
+                inner
+            } else {
+                return Err(ArchiveError::Invalid("archive entry index"));
+            }
         } else {
             read_archive_entry(&self.data, index)?
         };
@@ -1347,9 +1557,10 @@ impl ArchiveDoc {
         let decryptable = |entry: &EntryView| {
             entry.encryption.is_encrypted()
                 && password.is_some()
-                && ((self.format == ArchiveFormat::SevenZip && entry.decryptable)
-                    || (self.format == ArchiveFormat::Rar && entry.decryptable)
-                    || (self.format == ArchiveFormat::Zip
+                && ((self.format == ArchiveKind::Core(ArchiveFormat::SevenZip)
+                    && entry.decryptable)
+                    || (self.format == ArchiveKind::Core(ArchiveFormat::Rar) && entry.decryptable)
+                    || (self.format == ArchiveKind::Core(ArchiveFormat::Zip)
                         && matches!(
                             zip_entry_encryption(&self.data, entry.index),
                             Ok(ZipEncryption::Traditional | ZipEncryption::WinZipAes)
@@ -1466,7 +1677,7 @@ impl ArchiveDoc {
                 )));
             }
             if entry.encryption.is_encrypted() {
-                if self.format == ArchiveFormat::Rar {
+                if self.format == ArchiveKind::Core(ArchiveFormat::Rar) {
                     if !entry.decryptable {
                         return Err(ArchiveError::Unsupported(
                             "password-protected entry (decryption not supported for this entry)",
@@ -1477,13 +1688,13 @@ impl ArchiveDoc {
                             "password-protected entry (password required)",
                         ));
                     }
-                } else if self.format == ArchiveFormat::SevenZip {
+                } else if self.format == ArchiveKind::Core(ArchiveFormat::SevenZip) {
                     if password.is_none() {
                         return Err(ArchiveError::Unsupported(
                             "password-protected entry (password required)",
                         ));
                     }
-                } else if self.format == ArchiveFormat::Zip {
+                } else if self.format == ArchiveKind::Core(ArchiveFormat::Zip) {
                     match zip_entry_encryption(&self.data, entry.index) {
                         Ok(kind) => {
                             if let Some(refusal) = kind.refusal() {
@@ -1907,8 +2118,20 @@ fn special_from_mode(mode: Option<u32>) -> Option<&'static str> {
 /// hardlink / device / fifo entries as ordinary empty files that
 /// extraction then wrote as regular files instead of refusing.
 fn tar_entry_views(data: &[u8], method: &str) -> Result<Vec<EntryView>> {
+    tar_views(crabby_core::tar::list_tar(data)?, method, true)
+}
+
+/// Views for already-listed tar entries. `packed_known` is false
+/// when the tar arrived inside a compressed package payload
+/// (`.deb` data member): per-entry packed sizes are not stored
+/// there and must not be invented from the unpacked tar.
+fn tar_views(
+    listed: Vec<crabby_core::tar::TarEntry>,
+    method: &str,
+    packed_known: bool,
+) -> Result<Vec<EntryView>> {
     use crabby_core::tar::TarKind;
-    Ok(crabby_core::tar::list_tar(data)?
+    Ok(listed
         .into_iter()
         .enumerate()
         .map(|(index, e)| {
@@ -1940,7 +2163,11 @@ fn tar_entry_views(data: &[u8], method: &str) -> Result<Vec<EntryView>> {
                 // Stored chunk bytes: exact for sparse entries
                 // (the ratio budget then sees the real expansion),
                 // equal to size for ordinary stored tar data.
-                packed_size: if is_dir { None } else { Some(e.stored_size) },
+                packed_size: if is_dir || !packed_known {
+                    None
+                } else {
+                    Some(e.stored_size)
+                },
                 is_dir,
                 modified_unix: Some(e.mtime),
                 method: method.to_string(),
@@ -2057,13 +2284,158 @@ fn rar_entry_views(
         .collect()
 }
 
+/// Views for ar/cpio/ISO container entries, and for an RPM's
+/// cpio payload. `packed_known` is false for the RPM payload
+/// (compressed as a whole; per-entry packed sizes not stored).
+fn container_views(
+    listed: Vec<crabby_core::containers::ContainerEntry>,
+    method: &str,
+    packed_known: bool,
+) -> Vec<EntryView> {
+    listed
+        .into_iter()
+        .enumerate()
+        .map(|(index, e)| {
+            let mut detail = e.detail.clone();
+            if let Some(target) = &e.link_target {
+                if !detail.is_empty() {
+                    detail.push_str(", ");
+                }
+                detail.push_str(&format!("link to {target}"));
+            }
+            EntryView {
+                index,
+                name: e.name.clone(),
+                size: e.size,
+                packed_size: if e.is_dir || !packed_known {
+                    None
+                } else {
+                    Some(e.size)
+                },
+                is_dir: e.is_dir,
+                modified_unix: e.modified_unix,
+                method: method.to_string(),
+                encryption: Encryption::No,
+                decryptable: false,
+                is_link: e.is_link(),
+                link_kind: if e.mode.is_some_and(|m| m & 0o170000 == 0o120000) {
+                    Some("symlink")
+                } else if e.link_target.is_some() {
+                    Some("link")
+                } else {
+                    None
+                },
+                link_target: e.link_target.clone(),
+                special: special_from_mode(e.mode),
+                crc32: None,
+                solid: false,
+                split: false,
+                detail,
+            }
+        })
+        .collect()
+}
+
 fn build_entries(
-    format: ArchiveFormat,
+    format: ArchiveKind,
+    display_name: &str,
     data: &[u8],
     password: Option<&[u8]>,
 ) -> Result<Vec<EntryView>> {
     match format {
-        ArchiveFormat::Zip => {
+        ArchiveKind::Cab => Ok(crabby_core::cab::list_cab(data)?
+            .into_iter()
+            .enumerate()
+            .map(|(index, e)| EntryView {
+                index,
+                // Cabinet names use backslash separators; the
+                // listing/extraction model is slash-separated
+                // (a literal backslash name would extract as
+                // one flat file on Unix and a tree on Windows).
+                name: e.name.replace('\\', "/"),
+                size: e.size,
+                // Folder-compressed as a whole: per-entry
+                // packed size is not stored, never invented.
+                packed_size: None,
+                is_dir: e.is_dir,
+                modified_unix: e.modified_unix,
+                method: e.compression.label().to_string(),
+                encryption: Encryption::No,
+                decryptable: false,
+                is_link: false,
+                link_kind: None,
+                link_target: None,
+                // Quantum/LZX/continued entries list only;
+                // `special` carries the named refusal through
+                // read/extract/convert/integrity.
+                special: e.unsupported_reason(),
+                crc32: None,
+                solid: false,
+                split: e.folder.is_none(),
+                detail: e.detail.clone(),
+            })
+            .collect()),
+        ArchiveKind::Deb => {
+            // Entries are the data payload's, like core's
+            // format-neutral facade; control members and
+            // maintainer scripts are metadata (see
+            // `package_lines`), never payload rows and never
+            // executed.
+            let info = crabby_core::deb::deb_info(data)?;
+            let payload = crabby_core::deb::deb_payload(data)?;
+            tar_views(
+                crabby_core::tar::list_tar(&payload)?,
+                &format!("tar ({})", info.data_compression),
+                false,
+            )
+        }
+        ArchiveKind::Rpm => Ok(container_views(
+            crabby_core::rpm::list_rpm(data)?,
+            "cpio (rpm payload)",
+            false,
+        )),
+        ArchiveKind::Lz4 => {
+            let inner = crabby_core::lz4::decode_lz4_capped(
+                data,
+                crabby_core::archive::ExtractionLimits::default().max_total_bytes,
+            )?;
+            let budget = ExtractionBudget::default();
+            budget.check_single(inner.len() as u64, None)?;
+            budget.check_archive_ratio(inner.len() as u64, data.len() as u64)?;
+            if crabby_core::tar::looks_like_tar(&inner) {
+                tar_entry_views(&inner, "LZ4")
+            } else {
+                // Single wrapped file: name it from the stream
+                // name (`notes.txt.lz4` -> `notes.txt`), never
+                // a bare invented "data" when the name says.
+                let lower = display_name.to_ascii_lowercase();
+                let name = if lower.ends_with(".lz4") && display_name.len() > 4 {
+                    display_name[..display_name.len() - 4].to_string()
+                } else {
+                    "data".to_string()
+                };
+                Ok(vec![EntryView {
+                    index: 0,
+                    name,
+                    size: inner.len() as u64,
+                    packed_size: Some(data.len() as u64),
+                    is_dir: false,
+                    modified_unix: None,
+                    method: "LZ4".into(),
+                    encryption: Encryption::No,
+                    decryptable: false,
+                    is_link: false,
+                    link_kind: None,
+                    link_target: None,
+                    special: None,
+                    crc32: None,
+                    solid: false,
+                    split: false,
+                    detail: String::new(),
+                }])
+            }
+        }
+        ArchiveKind::Core(ArchiveFormat::Zip) => {
             let listed = list_zip(data)?;
             // Flags are only trustworthy when the directory we
             // walked has exactly the entries core listed; a
@@ -2107,117 +2479,82 @@ fn build_entries(
                 })
                 .collect())
         }
-        ArchiveFormat::Rar => Ok(rar_entry_views(
+        ArchiveKind::Core(ArchiveFormat::Rar) => Ok(rar_entry_views(
             &crabby_core::rar::list_rar_with_password(data, password)?,
             false,
         )),
-        ArchiveFormat::SevenZip => Ok(crabby_core::sevenzip::list_7z_with_password(
-            data, password,
-        )?
-        .into_iter()
-        .enumerate()
-        .map(|(index, e)| {
-            let mut detail = String::new();
-            if e.solid {
-                detail.push_str("solid folder");
-                if let Some(folder_packed) = e.folder_packed_size {
-                    detail.push_str(&format!(
-                        ", {} packed total (per-entry size not stored)",
-                        format_size(folder_packed)
-                    ));
-                }
-            }
-            if e.is_anti {
-                if !detail.is_empty() {
-                    detail.push_str(", ");
-                }
-                detail.push_str("anti item (deletion marker)");
-            }
-            if let Some(crc) = e.crc32 {
-                if !detail.is_empty() {
-                    detail.push_str(", ");
-                }
-                detail.push_str(&format!("CRC-32 {crc:08x}"));
-            }
-            EntryView {
-                index,
-                name: e.name.clone(),
-                size: e.size,
-                packed_size: e.packed_size,
-                is_dir: e.is_dir,
-                modified_unix: e.mtime_unix,
-                method: e.method.clone(),
-                encryption: if e.encrypted {
-                    Encryption::Yes
-                } else {
-                    Encryption::No
-                },
-                decryptable: e.encrypted,
-                is_link: e
-                    .attrib
-                    .map(|a| (a >> 16) & 0o170000 == 0o120000)
-                    .unwrap_or(false),
-                link_kind: e
-                    .attrib
-                    .is_some_and(|a| (a >> 16) & 0o170000 == 0o120000)
-                    .then_some("symlink"),
-                link_target: None,
-                special: if e.is_anti {
-                    Some("anti item (deletion marker)")
-                } else {
-                    special_from_mode(e.attrib.map(|a| a >> 16))
-                },
-                crc32: e.crc32,
-                solid: e.solid,
-                split: false,
-                detail,
-            }
-        })
-        .collect()),
-        ArchiveFormat::Ar | ArchiveFormat::Cpio | ArchiveFormat::Iso => {
-            Ok(crabby_core::archive::list_container(format, data)?
+        ArchiveKind::Core(ArchiveFormat::SevenZip) => Ok(
+            crabby_core::sevenzip::list_7z_with_password(data, password)?
                 .into_iter()
                 .enumerate()
                 .map(|(index, e)| {
-                    let mut detail = e.detail.clone();
-                    if let Some(target) = &e.link_target {
+                    let mut detail = String::new();
+                    if e.solid {
+                        detail.push_str("solid folder");
+                        if let Some(folder_packed) = e.folder_packed_size {
+                            detail.push_str(&format!(
+                                ", {} packed total (per-entry size not stored)",
+                                format_size(folder_packed)
+                            ));
+                        }
+                    }
+                    if e.is_anti {
                         if !detail.is_empty() {
                             detail.push_str(", ");
                         }
-                        detail.push_str(&format!("link to {target}"));
+                        detail.push_str("anti item (deletion marker)");
+                    }
+                    if let Some(crc) = e.crc32 {
+                        if !detail.is_empty() {
+                            detail.push_str(", ");
+                        }
+                        detail.push_str(&format!("CRC-32 {crc:08x}"));
                     }
                     EntryView {
                         index,
                         name: e.name.clone(),
                         size: e.size,
-                        // Uncompressed containers: packed == size,
-                        // stated, not estimated.
-                        packed_size: if e.is_dir { None } else { Some(e.size) },
+                        packed_size: e.packed_size,
                         is_dir: e.is_dir,
-                        modified_unix: e.modified_unix,
-                        method: "Stored".into(),
-                        encryption: Encryption::No,
-                        decryptable: false,
-                        is_link: e.is_link(),
-                        link_kind: if e.mode.is_some_and(|m| m & 0o170000 == 0o120000) {
-                            Some("symlink")
-                        } else if e.link_target.is_some() {
-                            Some("link")
+                        modified_unix: e.mtime_unix,
+                        method: e.method.clone(),
+                        encryption: if e.encrypted {
+                            Encryption::Yes
                         } else {
-                            None
+                            Encryption::No
                         },
-                        link_target: e.link_target.clone(),
-                        special: special_from_mode(e.mode),
-                        crc32: None,
-                        solid: false,
+                        decryptable: e.encrypted,
+                        is_link: e
+                            .attrib
+                            .map(|a| (a >> 16) & 0o170000 == 0o120000)
+                            .unwrap_or(false),
+                        link_kind: e
+                            .attrib
+                            .is_some_and(|a| (a >> 16) & 0o170000 == 0o120000)
+                            .then_some("symlink"),
+                        link_target: None,
+                        special: if e.is_anti {
+                            Some("anti item (deletion marker)")
+                        } else {
+                            special_from_mode(e.attrib.map(|a| a >> 16))
+                        },
+                        crc32: e.crc32,
+                        solid: e.solid,
                         split: false,
                         detail,
                     }
                 })
-                .collect())
-        }
+                .collect(),
+        ),
+        ArchiveKind::Core(
+            format @ (ArchiveFormat::Ar | ArchiveFormat::Cpio | ArchiveFormat::Iso),
+        ) => Ok(container_views(
+            crabby_core::archive::list_container(format, data)?,
+            "Stored",
+            true,
+        )),
         // TAR and the single-file wrappers have no password feature.
-        ArchiveFormat::Tar => tar_entry_views(data, "TAR"),
+        ArchiveKind::Core(ArchiveFormat::Tar) => tar_entry_views(data, "TAR"),
         _ => {
             // Single-file wrapper (gzip/xz/bzip2/zstd), possibly
             // tar-wrapping. Unwrap here instead of via core's
@@ -2226,7 +2563,7 @@ fn build_entries(
             // unwrap: total cap + whole-archive ratio, gzip capped
             // during inflate.
             let (inner, name, mtime) = match format {
-                ArchiveFormat::Gzip => (
+                ArchiveKind::Core(ArchiveFormat::Gzip) => (
                     crabby_core::tar::gunzip_capped(
                         data,
                         crabby_core::archive::ExtractionLimits::default().max_total_bytes,
@@ -2236,16 +2573,22 @@ fn build_entries(
                         .filter(|&m| m != 0)
                         .map(|m| m as i64),
                 ),
-                ArchiveFormat::Xz => (crabby_core::xz::decode_xz(data)?, None, None),
-                ArchiveFormat::Bzip2 => (crabby_core::bzip2::decode_bzip2(data)?, None, None),
-                ArchiveFormat::Zstd => (crabby_core::zstd::decode_zstd(data)?, None, None),
+                ArchiveKind::Core(ArchiveFormat::Xz) => {
+                    (crabby_core::xz::decode_xz(data)?, None, None)
+                }
+                ArchiveKind::Core(ArchiveFormat::Bzip2) => {
+                    (crabby_core::bzip2::decode_bzip2(data)?, None, None)
+                }
+                ArchiveKind::Core(ArchiveFormat::Zstd) => {
+                    (crabby_core::zstd::decode_zstd(data)?, None, None)
+                }
                 _ => return Err(ArchiveError::Unsupported("archive format")),
             };
             let budget = ExtractionBudget::default();
             budget.check_single(inner.len() as u64, None)?;
             budget.check_archive_ratio(inner.len() as u64, data.len() as u64)?;
             if crabby_core::tar::looks_like_tar(&inner) {
-                tar_entry_views(&inner, format_label(format))
+                tar_entry_views(&inner, format.label())
             } else {
                 Ok(vec![EntryView {
                     index: 0,
@@ -2254,7 +2597,7 @@ fn build_entries(
                     packed_size: Some(data.len() as u64),
                     is_dir: false,
                     modified_unix: mtime,
-                    method: format_label(format).into(),
+                    method: format.label().into(),
                     encryption: Encryption::No,
                     decryptable: false,
                     is_link: false,
@@ -2655,7 +2998,9 @@ pub fn converted_name(display_name: &str, spec: CreateSpec) -> String {
     let name = display_name.trim_end_matches(" (sample)");
     let lower = name.to_ascii_lowercase();
     let mut stem = name;
-    for ext in [".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".tgz", ".txz"] {
+    for ext in [
+        ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".tar.lz4", ".tgz", ".txz",
+    ] {
         if lower.ends_with(ext) {
             stem = &name[..name.len() - ext.len()];
             break;
@@ -2680,8 +3025,8 @@ impl ArchiveDoc {
             return false;
         }
         match self.format {
-            ArchiveFormat::SevenZip | ArchiveFormat::Rar => entry.decryptable,
-            ArchiveFormat::Zip => matches!(
+            ArchiveKind::Core(ArchiveFormat::SevenZip | ArchiveFormat::Rar) => entry.decryptable,
+            ArchiveKind::Core(ArchiveFormat::Zip) => matches!(
                 zip_entry_encryption(&self.data, entry.index),
                 Ok(ZipEncryption::Traditional | ZipEncryption::WinZipAes)
             ),
@@ -3595,7 +3940,7 @@ pub fn looks_like_archive(path: &Path) -> bool {
     use std::io::{Read, Seek, SeekFrom};
     let mut head = [0u8; 512];
     let n = f.read(&mut head).unwrap_or(0);
-    if detect_format(&head[..n]).is_some() {
+    if ArchiveKind::detect(&head[..n]).is_some() {
         return true;
     }
     // ISO 9660's magic sits in the volume descriptor at sector
@@ -3607,9 +3952,12 @@ pub fn looks_like_archive(path: &Path) -> bool {
         && &descriptor[1..6] == b"CD001"
 }
 
-/// Clearly-labeled synthetic .deb (ar container with a nested
-/// tar.xz member) for screenshot QA of the container listing +
-/// inspect states. Built through the real ar parser.
+/// Clearly-labeled synthetic `.deb` for screenshot QA: a real
+/// package shape (debian-binary + control.tar.gz with a
+/// control file and a postinst script + data.tar.gz payload)
+/// built through the real create path and opened through the
+/// real DEB reader, so the listing is the payload tree and
+/// inspect shows package metadata.
 pub fn sample_deb_archive() -> ArchiveDoc {
     let member = |name: &str, data: &[u8]| {
         let mut out = format!(
@@ -3627,16 +3975,47 @@ pub fn sample_deb_archive() -> ArchiveDoc {
         }
         out
     };
+    let item = |name: &str, data: &[u8]| CreateItem {
+        archive_name: name.into(),
+        data: data.to_vec(),
+        is_dir: false,
+        modified_unix: Some(1_700_000_000),
+    };
+    let spec = CreateSpec {
+        format: CreateFormat::TarGz,
+        level: CompressionLevel::Normal,
+    };
+    let control = create_archive(
+        spec,
+        &[
+            item(
+                "control",
+                b"Package: crabby-sample\nVersion: 0.2.0\nArchitecture: amd64\nMaintainer: Crabby QA <qa@example.invalid>\nDescription: Synthetic sample package\n Built for screenshot QA.\n",
+            ),
+            item("postinst", b"#!/bin/sh\n# sample maintainer script, never executed\n"),
+        ],
+    )
+    .expect("sample control tar builds");
+    let data_tar = create_archive(
+        spec,
+        &[
+            item(
+                "usr/share/crabby-sample/readme.txt",
+                b"Crabby Archive sample package payload.\n"
+                    .repeat(8)
+                    .as_slice(),
+            ),
+            item(
+                "usr/share/crabby-sample/notes.md",
+                b"# Sample\n\nDrop a real .deb on this window to open it.\n",
+            ),
+        ],
+    )
+    .expect("sample data tar builds");
     let mut deb = b"!<arch>\n".to_vec();
     deb.extend(member("debian-binary/", b"2.0\n"));
-    deb.extend(member(
-        "control.tar.xz/",
-        &b"synthetic control payload ".repeat(8),
-    ));
-    deb.extend(member(
-        "data.tar.xz/",
-        &b"synthetic data payload ".repeat(40),
-    ));
+    deb.extend(member("control.tar.gz/", &control));
+    deb.extend(member("data.tar.gz/", &data_tar));
     ArchiveDoc::open_bytes("crabby-sample_0.2.0_amd64.deb".into(), deb)
         .expect("synthetic deb parses")
 }
@@ -3936,7 +4315,7 @@ mod tests {
     fn zip_round_trip_create_open_extract() {
         let bytes = create_archive(CreateSpec::default(), &items()).unwrap();
         let doc = ArchiveDoc::open_bytes("a.zip".into(), bytes).unwrap();
-        assert_eq!(doc.format, ArchiveFormat::Zip);
+        assert_eq!(doc.format, ArchiveKind::Core(ArchiveFormat::Zip));
         assert_eq!(doc.file_count(), 2);
         assert!(!doc.has_encrypted());
         let hello = doc
@@ -4001,7 +4380,11 @@ mod tests {
             let bytes = create_archive(spec, &queue).unwrap();
             assert!(crabby_core::sevenzip::is_7z(&bytes), "{level:?}");
             let doc = ArchiveDoc::open_bytes("a.7z".into(), bytes).unwrap();
-            assert_eq!(doc.format, ArchiveFormat::SevenZip, "{level:?}");
+            assert_eq!(
+                doc.format,
+                ArchiveKind::Core(ArchiveFormat::SevenZip),
+                "{level:?}"
+            );
             assert_eq!(doc.file_count(), 3, "{level:?}");
             assert!(!doc.has_encrypted());
             let hello = doc
@@ -4298,7 +4681,7 @@ mod tests {
         // through the app below.
         let bytes = hex_fixture(include_str!("../../core/src/sevenzip_fixture_aes_lzma.hex"));
         let doc = ArchiveDoc::open_bytes("aes.7z".into(), bytes).unwrap();
-        assert_eq!(doc.format, ArchiveFormat::SevenZip);
+        assert_eq!(doc.format, ArchiveKind::Core(ArchiveFormat::SevenZip));
         assert!(doc.has_encrypted());
         assert_eq!(doc.encrypted_count(), 1);
         assert_eq!(doc.entries[0].method, "LZMA+AES-256");
@@ -4427,7 +4810,7 @@ mod tests {
         let secret = b"RAR4 stored secret contents, AES-128 CBC.\n".repeat(3);
         let bytes = hex_fixture(include_str!("../../core/src/rar4_fixture_entry_crypt.hex"));
         let doc = ArchiveDoc::open_bytes("secret.rar".into(), bytes).unwrap();
-        assert_eq!(doc.format, ArchiveFormat::Rar);
+        assert_eq!(doc.format, ArchiveKind::Core(ArchiveFormat::Rar));
         assert_eq!(doc.entries.len(), 3);
         assert!(doc.has_encrypted());
         assert!(doc.has_decryptable_encrypted());
@@ -4506,7 +4889,7 @@ mod tests {
             "../../core/src/sevenzip_fixture_py7zr_aes.hex"
         ));
         let doc = ArchiveDoc::open_bytes("py7zr-aes.7z".into(), bytes).unwrap();
-        assert_eq!(doc.format, ArchiveFormat::SevenZip);
+        assert_eq!(doc.format, ArchiveKind::Core(ArchiveFormat::SevenZip));
         assert_eq!(doc.entries.len(), 3);
         assert_eq!(doc.entries[0].method, "AES-256+LZMA2");
         assert!(doc.has_encrypted());
@@ -4563,7 +4946,7 @@ mod tests {
         let password = "p\u{e4}ssw\u{f6}rd-rar5".as_bytes();
         let bytes = hex_fixture(include_str!("../../core/src/rar5_fixture_entry_crypt.hex"));
         let doc = ArchiveDoc::open_bytes("secret.rar".into(), bytes).unwrap();
-        assert_eq!(doc.format, ArchiveFormat::Rar);
+        assert_eq!(doc.format, ArchiveKind::Core(ArchiveFormat::Rar));
         assert_eq!(doc.encrypted_count(), 2);
         assert!(doc.has_decryptable_encrypted());
         assert!(doc.entries[0].decryptable);
@@ -5047,7 +5430,7 @@ mod tests {
             .unwrap();
             assert_eq!(&bytes[..3], b"BZh", "{level:?}");
             let doc = ArchiveDoc::open_bytes("t.tar.bz2".into(), bytes.clone()).unwrap();
-            assert_eq!(doc.format, ArchiveFormat::Bzip2);
+            assert_eq!(doc.format, ArchiveKind::Core(ArchiveFormat::Bzip2));
             assert_eq!(doc.read_entry(0).unwrap(), b"hello bz2 ".repeat(500));
             assert!(doc.test_integrity().is_clean());
             assert!(bytes.len() < 2000, "compressed: {}", bytes.len());
@@ -5093,7 +5476,7 @@ mod tests {
                 "{level:?}"
             );
             let doc = ArchiveDoc::open_bytes("t.tar.xz".into(), bytes.clone()).unwrap();
-            assert_eq!(doc.format, ArchiveFormat::Xz);
+            assert_eq!(doc.format, ArchiveKind::Core(ArchiveFormat::Xz));
             assert_eq!(doc.file_count(), 1);
             assert_eq!(doc.read_entry(1).unwrap(), b"hello xz ".repeat(500));
             assert!(doc.test_integrity().is_clean());
@@ -5121,9 +5504,369 @@ mod tests {
         assert_eq!(parse_archive_prefs(&serialize_archive_prefs(&prefs)), prefs);
     }
 
+    // ---- CAB / LZ4 / RPM / DEB integration (core readers,
+    // app-layer ArchiveKind) ----
+
+    fn build_cab(type_compress: u16) -> Vec<u8> {
+        let files: [(&str, &[u8]); 2] = [
+            ("docs\\readme.txt", b"cabinet hello\n"),
+            ("top.txt", b"top\n"),
+        ];
+        let stream: Vec<u8> = files.iter().flat_map(|(_, d)| d.iter().copied()).collect();
+        let coff_files = 36 + 8;
+        let files_len: usize = files.iter().map(|(n, _)| 16 + n.len() + 1).sum();
+        let data_at = coff_files + files_len;
+        let total = data_at + 8 + stream.len();
+        let mut out = Vec::new();
+        out.extend_from_slice(b"MSCF");
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(coff_files as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.push(3); // version minor
+        out.push(1); // version major
+        out.extend_from_slice(&1u16.to_le_bytes()); // folders
+        out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(&0u16.to_le_bytes()); // set id
+        out.extend_from_slice(&0u16.to_le_bytes()); // cabinet index
+                                                    // Folder.
+        out.extend_from_slice(&(data_at as u32).to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes()); // CFDATA blocks
+        out.extend_from_slice(&type_compress.to_le_bytes());
+        // Files. DOS date/time: 2023-11-14 22:13:20.
+        let dos_date: u16 = ((2023 - 1980) << 9) | (11 << 5) | 14;
+        let dos_time: u16 = (22 << 11) | (13 << 5) | 10;
+        let mut offset = 0u32;
+        for (name, data) in files {
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&offset.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // folder 0
+            out.extend_from_slice(&dos_date.to_le_bytes());
+            out.extend_from_slice(&dos_time.to_le_bytes());
+            out.extend_from_slice(&0x80u16.to_le_bytes()); // UTF-8 name
+            out.extend_from_slice(name.as_bytes());
+            out.push(0);
+            offset += data.len() as u32;
+        }
+        // CFDATA (checksum 0 = not present).
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(stream.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(stream.len() as u16).to_le_bytes());
+        out.extend_from_slice(&stream);
+        assert_eq!(out.len(), total);
+        out
+    }
+
+    fn xxh32(data: &[u8], seed: u32) -> u32 {
+        const P1: u32 = 0x9E37_79B1;
+        const P2: u32 = 0x85EB_CA77;
+        const P3: u32 = 0xC2B2_AE3D;
+        const P4: u32 = 0x27D4_EB2F;
+        const P5: u32 = 0x1656_67B1;
+        let mut pos = 0usize;
+        let mut hash = if data.len() >= 16 {
+            let mut v = [
+                seed.wrapping_add(P1).wrapping_add(P2),
+                seed.wrapping_add(P2),
+                seed,
+                seed.wrapping_sub(P1),
+            ];
+            while pos + 16 <= data.len() {
+                for (i, acc) in v.iter_mut().enumerate() {
+                    let lane =
+                        u32::from_le_bytes(data[pos + i * 4..pos + i * 4 + 4].try_into().unwrap());
+                    *acc = acc
+                        .wrapping_add(lane.wrapping_mul(P2))
+                        .rotate_left(13)
+                        .wrapping_mul(P1);
+                }
+                pos += 16;
+            }
+            v[0].rotate_left(1)
+                .wrapping_add(v[1].rotate_left(7))
+                .wrapping_add(v[2].rotate_left(12))
+                .wrapping_add(v[3].rotate_left(18))
+        } else {
+            seed.wrapping_add(P5)
+        };
+        hash = hash.wrapping_add(data.len() as u32);
+        while pos + 4 <= data.len() {
+            let lane = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
+            hash = hash
+                .wrapping_add(lane.wrapping_mul(P3))
+                .rotate_left(17)
+                .wrapping_mul(P4);
+            pos += 4;
+        }
+        while pos < data.len() {
+            hash = hash
+                .wrapping_add((data[pos] as u32).wrapping_mul(P5))
+                .rotate_left(11)
+                .wrapping_mul(P1);
+            pos += 1;
+        }
+        hash ^= hash >> 15;
+        hash = hash.wrapping_mul(P2);
+        hash ^= hash >> 13;
+        hash = hash.wrapping_mul(P3);
+        hash ^= hash >> 16;
+        hash
+    }
+
+    /// LZ4 frame with stored (uncompressed) blocks: a valid
+    /// stream any LZ4 reader must accept, built spec-first.
+    fn build_lz4_stored(payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x04, 0x22, 0x4d, 0x18];
+        let descriptor = [0x60u8, 0x70u8]; // v1, block-independent; 64 KiB blocks
+        out.extend_from_slice(&descriptor);
+        out.push(((xxh32(&descriptor, 0) >> 8) & 0xff) as u8);
+        for chunk in payload.chunks(65_536) {
+            out.extend_from_slice(&((chunk.len() as u32) | 0x8000_0000).to_le_bytes());
+            out.extend_from_slice(chunk);
+        }
+        out.extend_from_slice(&0u32.to_le_bytes()); // EndMark
+        out
+    }
+
+    fn build_rpm() -> Vec<u8> {
+        // Payload: gzip cpio (dir, file, symlink).
+        let cpio = |name: &str, mode: u32, data: &[u8]| {
+            let mut out = format!(
+                "070701{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
+                1,
+                mode,
+                0,
+                0,
+                1,
+                1_700_000_000u64,
+                data.len(),
+                0,
+                0,
+                0,
+                0,
+                name.len() + 1,
+                0
+            )
+            .into_bytes();
+            out.extend_from_slice(name.as_bytes());
+            out.push(0);
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+            out.extend_from_slice(data);
+            while out.len() % 4 != 0 {
+                out.push(0);
+            }
+            out
+        };
+        let mut payload = cpio("./usr/share/demo", 0o040755, &[]);
+        payload.extend(cpio(
+            "./usr/share/demo/hello.txt",
+            0o100644,
+            b"hello from an rpm payload\n",
+        ));
+        payload.extend(cpio("./usr/bin/demo", 0o120777, b"../share/demo/hello.txt"));
+        payload.extend(cpio("TRAILER!!!", 0, &[]));
+        let payload = crabby_core::tar::gzip(&payload, 0, None);
+
+        let header = |entries: &[(u32, &str)]| {
+            let mut store = Vec::new();
+            let mut index = Vec::new();
+            for (tag, value) in entries {
+                index.extend_from_slice(&tag.to_be_bytes());
+                index.extend_from_slice(&6u32.to_be_bytes()); // STRING
+                index.extend_from_slice(&(store.len() as u32).to_be_bytes());
+                index.extend_from_slice(&1u32.to_be_bytes());
+                store.extend_from_slice(value.as_bytes());
+                store.push(0);
+            }
+            let mut out = vec![0x8e, 0xad, 0xe8, 0x01, 0, 0, 0, 0];
+            out.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+            out.extend_from_slice(&(store.len() as u32).to_be_bytes());
+            out.extend_from_slice(&index);
+            out.extend_from_slice(&store);
+            out
+        };
+        let mut out = Vec::new();
+        out.extend_from_slice(&[0xed, 0xab, 0xee, 0xdb, 3, 0]);
+        out.extend_from_slice(&0u16.to_be_bytes()); // binary package
+        out.extend_from_slice(&1u16.to_be_bytes()); // arch num
+        let mut name = [0u8; 66];
+        name[..9].copy_from_slice(b"crabby-de");
+        out.extend_from_slice(&name);
+        out.extend_from_slice(&1u16.to_be_bytes()); // os num
+        out.extend_from_slice(&5u16.to_be_bytes()); // signature type
+        out.extend_from_slice(&[0u8; 16]);
+        assert_eq!(out.len(), 96);
+        let sig = header(&[]);
+        out.extend_from_slice(&sig);
+        while out.len() % 8 != 0 {
+            out.push(0);
+        }
+        out.extend_from_slice(&header(&[
+            (1000, "crabby-demo"),
+            (1001, "1.2.3"),
+            (1002, "4"),
+            (1022, "x86_64"),
+            (1004, "Demo package"),
+            (1124, "cpio"),
+            (1125, "gzip"),
+        ]));
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    #[test]
+    fn cab_lz4_rpm_deb_integration() {
+        // CAB stored: backslash names normalize, read/extract/
+        // integrity/convert all go through the listing.
+        let doc = ArchiveDoc::open_bytes("demo.cab".into(), build_cab(0)).unwrap();
+        assert_eq!(doc.format, ArchiveKind::Cab);
+        assert_eq!(doc.format.label(), "CAB");
+        assert_eq!(doc.entries[0].name, "docs/readme.txt");
+        assert_eq!(doc.entries[0].method, "stored");
+        assert_eq!(doc.entries[0].packed_size, None);
+        assert_eq!(doc.read_entry(0).unwrap(), b"cabinet hello\n");
+        assert!(doc.test_integrity().is_clean());
+        assert!(doc.package_lines()[0].contains("stored"));
+        assert_eq!(doc.probe.container, Some("Microsoft Cabinet"));
+        let dir = tempdir("cab-extract");
+        let report = doc.extract_all(&dir, Overwrite::Fail).unwrap();
+        assert_eq!(report.written.len(), 2);
+        assert_eq!(
+            fs::read(dir.join("docs/readme.txt")).unwrap(),
+            b"cabinet hello\n"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        assert!(doc.convert_plan(None).is_ready());
+
+        // CAB Quantum: lists only, named refusal everywhere.
+        let doc = ArchiveDoc::open_bytes("demo.cab".into(), build_cab(2)).unwrap();
+        assert_eq!(doc.entries[0].method, "Quantum");
+        assert!(doc.entries[0].is_refused_kind());
+        assert!(doc.read_entry(0).is_err());
+        assert!(!doc.convert_plan(None).is_ready());
+        assert!(doc.probe.warnings.iter().any(|w| w.contains("list only")));
+        let dir = tempdir("cab-quantum");
+        assert!(doc.extract_all(&dir, Overwrite::Fail).is_err());
+        let _ = fs::remove_dir_all(&dir);
+
+        // LZ4 single file: named from the stream name.
+        let doc = ArchiveDoc::open_bytes("notes.txt.lz4".into(), build_lz4_stored(b"lz4 hello\n"))
+            .unwrap();
+        assert_eq!(doc.format, ArchiveKind::Lz4);
+        assert_eq!(doc.entries[0].name, "notes.txt");
+        assert_eq!(doc.read_entry(0).unwrap(), b"lz4 hello\n");
+        assert!(doc.test_integrity().is_clean());
+
+        // LZ4 tar-wrapping lists the tar entries.
+        let tar = create_archive(
+            CreateSpec {
+                format: CreateFormat::Tar,
+                level: CompressionLevel::Normal,
+            },
+            &[CreateItem {
+                archive_name: "a/b.txt".into(),
+                data: b"tar in lz4\n".to_vec(),
+                is_dir: false,
+                modified_unix: None,
+            }],
+        )
+        .unwrap();
+        let doc = ArchiveDoc::open_bytes("bundle.tar.lz4".into(), build_lz4_stored(&tar)).unwrap();
+        assert_eq!(doc.entries[0].name, "a/b.txt");
+        assert_eq!(doc.read_entry(0).unwrap(), b"tar in lz4\n");
+        // Truncated LZ4 refuses at open, never lists empty.
+        let mut truncated = build_lz4_stored(b"hello world hello");
+        truncated.truncate(truncated.len() - 6);
+        assert!(ArchiveDoc::open_bytes("x.lz4".into(), truncated).is_err());
+
+        // RPM: payload listing, package lines, link refusal.
+        let doc = ArchiveDoc::open_bytes("crabby-demo.rpm".into(), build_rpm()).unwrap();
+        assert_eq!(doc.format, ArchiveKind::Rpm);
+        let names: Vec<&str> = doc.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "./usr/share/demo",
+                "./usr/share/demo/hello.txt",
+                "./usr/bin/demo"
+            ]
+        );
+        assert_eq!(doc.entries[1].packed_size, None);
+        assert_eq!(doc.read_entry(1).unwrap(), b"hello from an rpm payload\n");
+        assert!(doc.entries[2].is_link);
+        assert!(doc.read_entry(2).is_err());
+        assert!(doc
+            .package_lines()
+            .iter()
+            .any(|l| l.contains("crabby-demo-1.2.3-4.x86_64")));
+        assert_eq!(doc.probe.container, Some("RPM package"));
+        let dir = tempdir("rpm-extract");
+        assert_eq!(
+            doc.extract(&[0, 1], &dir, Overwrite::Fail)
+                .unwrap()
+                .written
+                .len(),
+            1
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        // DEB: payload listing (not ar members), scripts are
+        // metadata, extract/convert carry the payload tree.
+        let doc = sample_deb_archive();
+        assert_eq!(doc.format, ArchiveKind::Deb);
+        let names: Vec<&str> = doc.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "usr/share/crabby-sample/readme.txt",
+                "usr/share/crabby-sample/notes.md"
+            ]
+        );
+        assert!(doc.read_entry(0).unwrap().starts_with(b"Crabby Archive"));
+        assert!(doc.test_integrity().is_clean());
+        let lines = doc.package_lines().join("\n");
+        assert!(lines.contains("crabby-sample 0.2.0 (amd64)"), "{lines}");
+        assert!(lines.contains("postinst"), "{lines}");
+        assert!(lines.contains("never executed"), "{lines}");
+        assert_eq!(doc.probe.container, Some("DEB package"));
+        assert!(doc
+            .probe
+            .warnings
+            .iter()
+            .any(|w| w.contains("never executed")));
+        assert!(doc.convert_plan(None).is_ready());
+        let dir = tempdir("deb-extract");
+        assert_eq!(
+            doc.extract_all(&dir, Overwrite::Fail)
+                .unwrap()
+                .written
+                .len(),
+            2
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        // looks_like_archive sees all four by magic.
+        let dir = tempdir("looks-like");
+        for (name, bytes) in [
+            ("a.cab", build_cab(0)),
+            ("a.lz4", build_lz4_stored(b"x")),
+            ("a.rpm", build_rpm()),
+        ] {
+            let path = dir.join(name);
+            fs::write(&path, bytes).unwrap();
+            assert!(looks_like_archive(&path), "{name}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn container_formats_open_list_extract() {
-        // ar (.deb shape)
+        // ar (plain .a shape; .deb payload listing is
+        // covered by cab_lz4_rpm_deb_integration)
         let member = |name: &str, data: &[u8]| {
             let mut out = format!(
                 "{name:<16}{:<12}{:<6}{:<6}{:<8o}{:<10}`\n",
@@ -5140,12 +5883,12 @@ mod tests {
             }
             out
         };
-        let mut deb = b"!<arch>\n".to_vec();
-        deb.extend(member("debian-binary/", b"2.0\n"));
-        deb.extend(member("control.tar.xz/", b"nested"));
-        let doc = ArchiveDoc::open_bytes("pkg.deb".into(), deb).unwrap();
-        assert_eq!(doc.format, ArchiveFormat::Ar);
-        assert_eq!(doc.entries[0].name, "debian-binary");
+        let mut ar = b"!<arch>\n".to_vec();
+        ar.extend(member("libfoo.o/", b"2.0\n"));
+        ar.extend(member("control.tar.xz/", b"nested"));
+        let doc = ArchiveDoc::open_bytes("libfoo.a".into(), ar).unwrap();
+        assert_eq!(doc.format, ArchiveKind::Core(ArchiveFormat::Ar));
+        assert_eq!(doc.entries[0].name, "libfoo.o");
         assert_eq!(doc.entries[0].packed_size, Some(4));
         assert_eq!(doc.read_entry(0).unwrap(), b"2.0\n");
         assert_eq!(analyze_listing(&doc.entries).nested_archives.len(), 1);
@@ -5175,7 +5918,7 @@ mod tests {
         img.extend(cpio("link", 0o120777, b"init"));
         img.extend(cpio("TRAILER!!!", 0, &[]));
         let doc = ArchiveDoc::open_bytes("initramfs.cpio".into(), img).unwrap();
-        assert_eq!(doc.format, ArchiveFormat::Cpio);
+        assert_eq!(doc.format, ArchiveKind::Core(ArchiveFormat::Cpio));
         assert!(doc.entries[1].is_link);
         assert!(doc.entries[1].detail.contains("link to init"));
         assert!(doc.read_entry(1).is_err());
@@ -6366,7 +7109,7 @@ mod chunk4_lib_tests {
         .unwrap();
         assert_eq!(&bytes[..2], &[0x1f, 0x8b], "gzip magic");
         let doc = ArchiveDoc::open_bytes("x.tar.gz".into(), bytes).unwrap();
-        assert_eq!(doc.format, ArchiveFormat::Gzip);
+        assert_eq!(doc.format, ArchiveKind::Core(ArchiveFormat::Gzip));
         assert_eq!(doc.read_entry(0).unwrap(), b"stored but gzipped");
     }
 

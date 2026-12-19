@@ -26,8 +26,9 @@ pub struct SplitVolume {
     pub base_name: String,
 }
 
-const ARCHIVE_EXTS: [&str; 13] = [
-    "zip", "7z", "rar", "tar", "gz", "xz", "bz2", "zst", "tgz", "cbz", "iso", "deb", "cpio",
+const ARCHIVE_EXTS: [&str; 17] = [
+    "zip", "7z", "rar", "tar", "gz", "xz", "bz2", "zst", "tgz", "cbz", "iso", "deb", "cpio", "cab",
+    "rpm", "lz4", "ar",
 ];
 
 pub(crate) fn has_archive_ext(name: &str) -> bool {
@@ -598,7 +599,8 @@ pub struct ArchiveProbe {
     pub gzip: Option<GzipProbe>,
     /// Legacy container kind when recognized by magic:
     /// `"ar"`, `"cpio (newc)"`, `"cpio (odc)"`, `"ISO 9660"`,
-    /// `"thin ar (external members)"`.
+    /// `"thin ar (external members)"`, `"DEB package"`,
+    /// `"RPM package"`, `"Microsoft Cabinet"`, `"LZ4 stream"`.
     pub container: Option<&'static str>,
     pub warnings: Vec<String>,
 }
@@ -675,7 +677,15 @@ pub fn probe_archive(file_name: &str, data: &[u8]) -> ArchiveProbe {
         probe.tar = probe_tar(data);
     }
     probe.gzip = probe_gzip(data);
-    probe.container = if data.starts_with(b"!<thin>\n") {
+    probe.container = if crabby_core::deb::is_deb(data) {
+        Some("DEB package")
+    } else if crabby_core::rpm::is_rpm(data) {
+        Some("RPM package")
+    } else if crabby_core::cab::is_cab(data) {
+        Some("Microsoft Cabinet")
+    } else if crabby_core::lz4::is_lz4(data) {
+        Some("LZ4 stream")
+    } else if data.starts_with(b"!<thin>\n") {
         Some("thin ar (external members)")
     } else if data.starts_with(b"!<arch>\n") {
         Some("ar")
@@ -693,6 +703,61 @@ pub fn probe_archive(file_name: &str, data: &[u8]) -> ArchiveProbe {
             "thin ar archive: members are external files and cannot be listed from this image"
                 .into(),
         );
+    }
+
+    // Package honesty at probe time (before listing): scripts
+    // are never executed and signatures are never verified
+    // here, and the probe says so instead of letting a clean
+    // listing imply either.
+    if probe.container == Some("DEB package") {
+        match crabby_core::deb::deb_info(data) {
+            Ok(info) => {
+                if !info.maintainer_scripts.is_empty() {
+                    probe.warnings.push(format!(
+                        "maintainer scripts present ({}); listed only, never executed",
+                        info.maintainer_scripts.join(", ")
+                    ));
+                }
+                if !info.unverified_signatures.is_empty() {
+                    probe.warnings.push(format!(
+                        "package signatures present but not verified (no keyring): {}",
+                        info.unverified_signatures.join(", ")
+                    ));
+                }
+            }
+            Err(e) => probe
+                .warnings
+                .push(format!("DEB package metadata unreadable: {e}")),
+        }
+    }
+    if probe.container == Some("RPM package") {
+        match crabby_core::rpm::rpm_info(data) {
+            Ok(info) => {
+                if !info.unverified_signatures.is_empty() {
+                    probe.warnings.push(format!(
+                        "package signatures present but not verified (no keyring): {}",
+                        info.unverified_signatures.join(", ")
+                    ));
+                }
+            }
+            Err(e) => probe
+                .warnings
+                .push(format!("RPM package metadata unreadable: {e}")),
+        }
+    }
+    if probe.container == Some("Microsoft Cabinet") {
+        if let Ok(listed) = crabby_core::cab::list_cab(data) {
+            let list_only = listed
+                .iter()
+                .filter(|e| e.unsupported_reason().is_some())
+                .count();
+            if list_only > 0 {
+                probe.warnings.push(format!(
+                    "{list_only} cabinet entr{} list only (Quantum/LZX or continued across cabinets)",
+                    if list_only == 1 { "y" } else { "ies" }
+                ));
+            }
+        }
     }
 
     if let Some(s) = &probe.split {
