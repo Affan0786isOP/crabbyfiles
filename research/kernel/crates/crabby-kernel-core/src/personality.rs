@@ -1114,6 +1114,10 @@ impl PersonalityKernel {
         &mut self,
         binding: ProcessBinding,
     ) -> Result<KernelObjectId, KernelError> {
+        if binding.pid == 0 {
+            // pid 0 is the owner_pid sentinel for kernel objects.
+            return Err(KernelError::InvalidArgument);
+        }
         if self.is_registered(binding) {
             let id = self
                 .objects
@@ -1141,6 +1145,10 @@ impl PersonalityKernel {
             .find(|p| p.is_none())
             .ok_or(KernelError::TableFull)?;
         *slot = Some(binding);
+        // Spawn must never assign a pid that is already registered.
+        if binding.pid >= self.next_pid && binding.pid < u32::MAX {
+            self.next_pid = binding.pid + 1;
+        }
         let id = self.alloc_object(Object {
             id: 0,
             kind: ObjectKind::Process,
@@ -1497,13 +1505,26 @@ impl PersonalityKernel {
     }
 
     fn record_undo(&mut self, binding: ProcessBinding, inverse: Inverse) -> Option<UndoToken> {
+        // Reuse spent slots: used records otherwise exhaust the
+        // table after MAX_UNDO mutations for the kernel's life.
+        // Full of unspent records: evict the oldest (its token
+        // becomes a forgery) rather than silently returning no
+        // undo for a mutation the table calls undoable.
         let seq = self.audit_next; // unique: audit seq of this op follows
-                                   // Reuse spent slots: used records otherwise exhaust the
-                                   // table after MAX_UNDO mutations for the kernel's life.
-        let slot = self
+        let idx = match self
             .undo_records
-            .iter_mut()
-            .find(|u| u.is_none() || u.unwrap().used)?;
+            .iter()
+            .position(|u| u.is_none() || u.unwrap().used)
+        {
+            Some(i) => i,
+            None => self
+                .undo_records
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, u)| u.unwrap().seq)
+                .map(|(i, _)| i)?,
+        };
+        let slot = &mut self.undo_records[idx];
         *slot = Some(UndoRecord {
             seq,
             pid: binding.pid,
@@ -1866,6 +1887,26 @@ impl PersonalityKernel {
                 // cross-personality launch is a host decision
                 // that would register a fresh binding and mint
                 // fresh capabilities, never a syscall flag.
+                // Skip any pid already registered or owning a
+                // process object (manual registration may have
+                // claimed the next spawn pid).
+                while self.next_pid < u32::MAX
+                    && (self
+                        .processes
+                        .iter()
+                        .flatten()
+                        .any(|p| p.pid == self.next_pid)
+                        || self
+                            .objects
+                            .iter()
+                            .flatten()
+                            .any(|o| o.kind == ObjectKind::Process && o.owner_pid == self.next_pid))
+                {
+                    self.next_pid += 1;
+                }
+                if self.next_pid == u32::MAX {
+                    return Err(KernelError::TableFull);
+                }
                 let child_pid = self.next_pid;
                 self.next_pid += 1;
                 let child = ProcessBinding::new(child_pid, binding.personality);
@@ -3045,5 +3086,95 @@ mod hostile_tests {
             kernel.register_process(binding).err(),
             Some(KernelError::TableFull)
         );
+    }
+}
+
+#[cfg(test)]
+mod hostile_round3_tests {
+    use super::*;
+    const LINUX: ProcessBinding = ProcessBinding::new(10, Personality::Linux);
+    const DIR_RIGHTS: Rights =
+        Rights(Rights::READ.0 | Rights::WRITE.0 | Rights::CREATE.0 | Rights::SPAWN.0);
+    fn setup() -> (PersonalityKernel, CapabilityToken, NullAuditSink) {
+        let mut kernel = PersonalityKernel::new(0x1234_5678);
+        kernel.register_process(LINUX).unwrap();
+        let root = kernel
+            .register_object(ObjectKind::Directory, None, Personality::Linux, false)
+            .unwrap();
+        let dir = kernel.mint_capability(LINUX, root, DIR_RIGHTS).unwrap();
+        (kernel, dir, NullAuditSink)
+    }
+    #[test]
+    fn pid_zero_and_spawn_pid_collision_rejected() {
+        let (mut kernel, dir, mut sink) = setup();
+        assert!(kernel
+            .register_process(ProcessBinding::new(0, Personality::Linux))
+            .is_err());
+        // Register the pid spawn would assign next (100): the child
+        // must not alias that binding's process object.
+        kernel
+            .register_process(ProcessBinding::new(100, Personality::Linux))
+            .unwrap();
+        let image = normalize_posix_path(b"init").unwrap();
+        // Create the image file first.
+        let req = translate_linux(LinuxRequest::Open {
+            path: b"init",
+            flags: linux_flags::O_RDWR | linux_flags::O_CREAT,
+        })
+        .unwrap();
+        kernel.dispatch(LINUX, Some(dir), req, &mut sink).unwrap();
+        let out = kernel
+            .dispatch(LINUX, Some(dir), CommonRequest::Spawn { image }, &mut sink)
+            .unwrap();
+        assert_ne!(out.value, 100);
+        // Exiting the child must not mark pid 100 (or the parent) dead:
+        // parent can still dispatch.
+        let child = ProcessBinding::new(out.value as u32, Personality::Linux);
+        kernel
+            .dispatch(child, None, CommonRequest::Exit { code: 0 }, &mut sink)
+            .unwrap();
+        assert!(kernel
+            .dispatch(LINUX, None, CommonRequest::GetPid, &mut sink)
+            .is_ok());
+        assert!(kernel
+            .dispatch(
+                ProcessBinding::new(100, Personality::Linux),
+                None,
+                CommonRequest::GetPid,
+                &mut sink
+            )
+            .is_ok());
+    }
+    #[test]
+    fn undo_window_evicts_oldest_not_silent_none() {
+        let (mut kernel, dir, mut sink) = setup();
+        let req = translate_linux(LinuxRequest::Open {
+            path: b"f",
+            flags: linux_flags::O_RDWR | linux_flags::O_CREAT,
+        })
+        .unwrap();
+        let opened = kernel.dispatch(LINUX, Some(dir), req, &mut sink).unwrap();
+        let cap = opened.capability;
+        let handle = opened.handle.unwrap();
+        let mut first_undo = None;
+        let mut last_undo = None;
+        for i in 0..(MAX_UNDO + 2) {
+            let out = kernel
+                .dispatch(
+                    LINUX,
+                    cap,
+                    CommonRequest::Write { handle, len: 1 },
+                    &mut sink,
+                )
+                .unwrap();
+            assert!(out.undo.is_some(), "write {i} lost its undo token");
+            if i == 0 {
+                first_undo = out.undo;
+            }
+            last_undo = out.undo;
+        }
+        // Latest undo works; the evicted oldest is a forgery now.
+        assert!(kernel.undo(LINUX, last_undo.unwrap(), &mut sink).is_ok());
+        assert!(kernel.undo(LINUX, first_undo.unwrap(), &mut sink).is_err());
     }
 }

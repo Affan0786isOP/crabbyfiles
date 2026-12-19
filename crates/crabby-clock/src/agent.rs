@@ -1208,6 +1208,109 @@ impl AgentApi {
         Ok(crate::leap13::marzullo_intersection(peers))
     }
 
+    /// Leap-second / TAI / GPS offsets at an instant
+    /// (Leap-14), read-gated.
+    pub fn leap_second_info(
+        &self,
+        now_unix: i64,
+    ) -> Result<Option<crate::leap14::LeapSecondInfo>, String> {
+        self.read_gate()?;
+        Ok(crate::leap14::leap_second_info(now_unix))
+    }
+
+    /// ISO 8601 week date of a Gregorian date (Leap-14),
+    /// read-gated.
+    pub fn iso_week_date(&self, date: CivilDate) -> Result<crate::leap14::IsoWeekDate, String> {
+        self.read_gate()?;
+        Ok(crate::leap14::iso_week_date(date))
+    }
+
+    /// Moon illumination/distance state at an instant
+    /// (Leap-14), read-gated.
+    pub fn moon_state(&self, now_unix: i64) -> Result<Option<crate::leap14::MoonState14>, String> {
+        self.read_gate()?;
+        Ok(crate::leap14::moon_state14(now_unix))
+    }
+
+    /// Next elapse of a systemd OnCalendar expression at
+    /// the clock offset (Leap-15), read-gated.
+    pub fn oncalendar_next(
+        &self,
+        expression: &str,
+        after_unix: i64,
+    ) -> Result<Option<i64>, String> {
+        self.read_gate()?;
+        Ok(crate::leap15::oncalendar_next15(
+            expression,
+            after_unix,
+            self.offset_min,
+        ))
+    }
+
+    /// Bahá'í date of a Gregorian date (Leap-15),
+    /// read-gated.
+    pub fn bahai_date(
+        &self,
+        date: CivilDate,
+    ) -> Result<Option<crate::leap15::BahaiDate15>, String> {
+        self.read_gate()?;
+        Ok(crate::leap15::bahai_from_gregorian15(date))
+    }
+
+    /// CLDR-plural relative-time phrase for a signed delta
+    /// in a named locale (Leap-15), read-gated.
+    pub fn relative_time(
+        &self,
+        delta_secs: i64,
+        locale_code: &str,
+    ) -> Result<Option<String>, String> {
+        self.read_gate()?;
+        let Some(locale) = crate::leap15::PluralLocale15::from_code(locale_code) else {
+            return Ok(None);
+        };
+        Ok(crate::leap15::relative_time15(delta_secs, locale))
+    }
+
+    /// Parsed TLE summary (catalog, period, perigee/apogee)
+    /// for a two-line element set (Leap-15), read-gated.
+    pub fn tle_summary(
+        &self,
+        line1: &str,
+        line2: &str,
+    ) -> Result<Option<(u32, f64, f64, f64)>, String> {
+        self.read_gate()?;
+        let Some(tle) = crate::leap15::tle_parse15(line1, line2) else {
+            return Ok(None);
+        };
+        let (perigee, apogee) = tle.perigee_apogee_km();
+        Ok(Some((tle.catalog, tle.period_min(), perigee, apogee)))
+    }
+
+    /// Next fire instant of a Quartz cron expression at
+    /// the clock offset (Leap-16), read-gated.
+    pub fn quartz_next(&self, expression: &str, after_unix: i64) -> Result<Option<i64>, String> {
+        self.read_gate()?;
+        Ok(crate::leap16::quartz_next16(
+            expression,
+            after_unix,
+            self.offset_min,
+        ))
+    }
+
+    /// Hindu panchanga elements at an instant, weekday
+    /// read at the clock offset (Leap-16), read-gated.
+    pub fn panchanga(&self, now_unix: i64) -> Result<Option<crate::leap16::Panchanga16>, String> {
+        self.read_gate()?;
+        Ok(crate::leap16::panchanga16(now_unix, self.offset_min))
+    }
+
+    /// Next major meteor-shower peak (name, instant)
+    /// at or after an instant (Leap-16), read-gated.
+    pub fn next_meteor_peak(&self, now_unix: i64) -> Result<Option<(&'static str, i64)>, String> {
+        self.read_gate()?;
+        Ok(crate::leap16::next_meteor_peak16(now_unix).map(|(shower, when)| (shower.name, when)))
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read = |name, description| ActionInfo {
             name,
@@ -1499,6 +1602,40 @@ impl AgentApi {
             read(
                 "sync_estimate",
                 "Marzullo clock-sync intersection with falseticker detection",
+            ),
+            read(
+                "leap_second_info",
+                "TAI/GPS/TT offsets and leap-second state at an instant",
+            ),
+            read("iso_week_date", "ISO 8601 week date of a Gregorian date"),
+            read(
+                "moon_state",
+                "Moon illumination, distance and elongation at an instant",
+            ),
+            read(
+                "oncalendar_next",
+                "Next elapse of a systemd OnCalendar expression at the clock offset",
+            ),
+            read("bahai_date", "Bahá'í date of a Gregorian date"),
+            read(
+                "relative_time",
+                "CLDR-plural relative-time phrase for a signed delta in a named locale",
+            ),
+            read(
+                "tle_summary",
+                "Satellite catalog, period and perigee/apogee from a TLE pair",
+            ),
+            read(
+                "quartz_next",
+                "Next fire instant of a Quartz cron expression at the clock offset",
+            ),
+            read(
+                "panchanga",
+                "Hindu panchanga elements (tithi, nakshatra, yoga, karana) at an instant",
+            ),
+            read(
+                "next_meteor_peak",
+                "Next major meteor-shower peak and its instant",
             ),
             control("add_alarm", "Create an alarm (label, HH:MM, repeat days)"),
             control(
@@ -2419,6 +2556,16 @@ mod tests {
                     "visible_stars",
                     "holiday_calendar",
                     "sync_estimate",
+                    "leap_second_info",
+                    "iso_week_date",
+                    "moon_state",
+                    "oncalendar_next",
+                    "bahai_date",
+                    "relative_time",
+                    "tle_summary",
+                    "quartz_next",
+                    "panchanga",
+                    "next_meteor_peak",
                 ]
                 .contains(&a.name)
             {
@@ -3354,5 +3501,122 @@ mod leap3_tests {
         assert!(denied.visible_stars(51.5, 0.0, DEMO_NOW).is_err());
         assert!(denied.holiday_calendar("england", 2026).is_err());
         assert!(denied.sync_estimate(&[]).is_err());
+    }
+
+    #[test]
+    fn leap14_read_verbs_are_read_gated() {
+        let api = AgentApi::new(vec![], vec![], 0, AgentPermissions::default());
+        let info = api.leap_second_info(DEMO_NOW).unwrap().unwrap();
+        assert_eq!(info.tai_minus_utc, 37);
+        let week = api
+            .iso_week_date(CivilDate::new(2026, 12, 18).unwrap())
+            .unwrap();
+        assert_eq!((week.iso_year, week.week, week.weekday), (2026, 51, 5));
+        let moon = api.moon_state(DEMO_NOW).unwrap().unwrap();
+        assert!((0.0..=1.0).contains(&moon.illumination));
+        let names: Vec<_> = api.actions().iter().map(|a| a.name).collect();
+        for expected in ["leap_second_info", "iso_week_date", "moon_state"] {
+            assert!(names.contains(&expected), "{expected}");
+        }
+        let denied = AgentApi::new(
+            vec![],
+            vec![],
+            0,
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.leap_second_info(DEMO_NOW).is_err());
+        assert!(denied
+            .iso_week_date(CivilDate::new(2026, 12, 18).unwrap())
+            .is_err());
+        assert!(denied.moon_state(DEMO_NOW).is_err());
+    }
+
+    #[test]
+    fn leap15_read_verbs_are_read_gated() {
+        let api = AgentApi::new(vec![], vec![], 0, AgentPermissions::default());
+        let next = api.oncalendar_next("daily", DEMO_NOW).unwrap().unwrap();
+        assert!(next > DEMO_NOW);
+        assert_eq!(next % 86_400, 0);
+        let bahai = api
+            .bahai_date(CivilDate::new(2024, 3, 21).unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!((bahai.year, bahai.month, bahai.day), (181, 1, 1));
+        assert_eq!(
+            api.relative_time(-300, "en").unwrap().unwrap(),
+            "5 minutes ago"
+        );
+        assert_eq!(api.relative_time(-300, "xx").unwrap(), None);
+        let (catalog, period, perigee, apogee) = api
+            .tle_summary(
+                "1 25544U 98067A   08264.51782528 -.00002182  00000-0 -11606-4 0  2927",
+                "2 25544  51.6416 247.4627 0006703  69.9862  25.2906 15.72125391563535",
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(catalog, 25544);
+        assert!((period - 91.6).abs() < 0.2);
+        assert!(perigee < apogee);
+        let names: Vec<_> = api.actions().iter().map(|a| a.name).collect();
+        for expected in [
+            "oncalendar_next",
+            "bahai_date",
+            "relative_time",
+            "tle_summary",
+        ] {
+            assert!(names.contains(&expected), "{expected}");
+        }
+        let denied = AgentApi::new(
+            vec![],
+            vec![],
+            0,
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.oncalendar_next("daily", DEMO_NOW).is_err());
+        assert!(denied
+            .bahai_date(CivilDate::new(2024, 3, 21).unwrap())
+            .is_err());
+        assert!(denied.relative_time(-300, "en").is_err());
+        assert!(denied.tle_summary("a", "b").is_err());
+    }
+
+    #[test]
+    fn leap16_read_verbs_are_read_gated() {
+        let api = AgentApi::new(vec![], vec![], 0, AgentPermissions::default());
+        let next = api.quartz_next("0 0 12 * * ?", DEMO_NOW).unwrap().unwrap();
+        assert!(next > DEMO_NOW);
+        assert_eq!(next % 86_400, 12 * 3_600);
+        assert_eq!(api.quartz_next("not cron", DEMO_NOW).unwrap(), None);
+        let panchanga = api.panchanga(DEMO_NOW).unwrap().unwrap();
+        assert!(panchanga.tithi_index < 30);
+        assert!((1..=4).contains(&panchanga.pada));
+        let (name, when) = api.next_meteor_peak(DEMO_NOW).unwrap().unwrap();
+        assert!(!name.is_empty());
+        assert!(when >= DEMO_NOW);
+        let names: Vec<_> = api.actions().iter().map(|a| a.name).collect();
+        for expected in ["quartz_next", "panchanga", "next_meteor_peak"] {
+            assert!(names.contains(&expected), "{expected}");
+        }
+        let denied = AgentApi::new(
+            vec![],
+            vec![],
+            0,
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.quartz_next("0 0 12 * * ?", DEMO_NOW).is_err());
+        assert!(denied.panchanga(DEMO_NOW).is_err());
+        assert!(denied.next_meteor_peak(DEMO_NOW).is_err());
     }
 }

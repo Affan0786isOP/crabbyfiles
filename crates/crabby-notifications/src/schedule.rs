@@ -84,6 +84,16 @@ impl FocusSchedule {
         if self.name.trim().is_empty() {
             return Err("schedule needs a name".into());
         }
+        if self.name.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                        | '\u{feff}' | '\u{00ad}' | '\u{2060}'..='\u{2064}'
+                )
+        }) {
+            return Err("schedule name contains control/format characters".into());
+        }
         if self.name.chars().take(MAX_SCHEDULE_NAME_CHARS + 1).count() > MAX_SCHEDULE_NAME_CHARS {
             return Err(format!(
                 "schedule name is longer than {MAX_SCHEDULE_NAME_CHARS} characters"
@@ -140,18 +150,19 @@ impl FocusSchedule {
     /// Is this window active at `weekday` (0=Mon) / `minute`?
     /// Overnight windows are attributed to their start day.
     pub fn is_active(&self, weekday: u8, minute: u16) -> bool {
-        if !self.enabled || self.start_min == self.end_min {
+        let start_min = self.start_min % MINUTES_PER_DAY;
+        let end_min = self.end_min % MINUTES_PER_DAY;
+        if !self.enabled || start_min == end_min {
             return false;
         }
         let weekday = weekday % 7;
         let minute = minute % MINUTES_PER_DAY;
         let starts_today = self.days & (1 << weekday) != 0;
-        if !self.wraps_midnight() {
-            starts_today && minute >= self.start_min && minute < self.end_min
+        if start_min < end_min {
+            starts_today && minute >= start_min && minute < end_min
         } else {
             let started_yesterday = self.days & (1 << ((weekday + 6) % 7)) != 0;
-            (starts_today && minute >= self.start_min)
-                || (started_yesterday && minute < self.end_min)
+            (starts_today && minute >= start_min) || (started_yesterday && minute < end_min)
         }
     }
 
@@ -584,6 +595,17 @@ mod tests {
         // Wed 06:00 (DND) -> DND ends 07:00, Focus starts 09:00,
         // so first change is to Off in 60m.
         assert_eq!(set.next_transition(2, 6 * 60), Some((60, FocusMode::Off)));
+    }
+
+    #[test]
+    fn depth_schedule_names_reject_controls() {
+        assert!(
+            FocusSchedule::new("Work\u{1b}[31m", FocusMode::Focus, DAYS_WEEKDAYS, 540, 1020)
+                .is_err()
+        );
+        assert!(
+            FocusSchedule::new("Work\u{202e}", FocusMode::Focus, DAYS_WEEKDAYS, 540, 1020).is_err()
+        );
     }
 
     #[test]

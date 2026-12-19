@@ -822,6 +822,19 @@ pub fn save_prepared_state(
 /// Load a prepared-state record (64 KiB cap, non-UTF-8 refused,
 /// symlinked state file refused).
 pub fn load_prepared_state(path: &Path) -> Result<Vec<(PciAddress, Option<String>)>, String> {
+    load_prepared_state_with_identity(path).map(|(recorded, _identity)| recorded)
+}
+
+/// [`load_prepared_state`] plus the `(dev, ino)` identity of
+/// the inode actually read, so a caller that deletes the
+/// state file after a successful restore can prove the path
+/// still names that inode (see
+/// [`remove_prepared_state_if_unchanged`]) instead of deleting
+/// whatever was swapped onto the path during the restore.
+/// `None` only where the platform exposes no identity.
+pub fn load_prepared_state_with_identity(
+    path: &Path,
+) -> Result<(Vec<(PciAddress, Option<String>)>, Option<(u64, u64)>), String> {
     const MAX_STATE_BYTES: u64 = 64 * 1024;
     // Restore executes sysfs writes from this record, so it
     // must be read from where the spelled path says, not
@@ -853,6 +866,28 @@ pub fn load_prepared_state(path: &Path) -> Result<Vec<(PciAddress, Option<String
             format!("cannot read vfio state {}: {e}", path.display())
         }
     })?;
+    // Prove the opened handle is the inode just stat'ed: a
+    // regular file swapped in between is not the record the
+    // size/mode gates above approved.
+    let opened = file
+        .metadata()
+        .map_err(|e| format!("cannot stat vfio state {}: {e}", path.display()))?;
+    #[cfg(unix)]
+    let identity = {
+        use std::os::unix::fs::MetadataExt;
+        if (opened.dev(), opened.ino()) != (meta.dev(), meta.ino()) {
+            return Err(format!(
+                "vfio state {} changed while opening; refusing",
+                path.display()
+            ));
+        }
+        Some((opened.dev(), opened.ino()))
+    };
+    #[cfg(not(unix))]
+    let identity = {
+        let _ = &opened;
+        None
+    };
     use std::io::Read;
     let mut bytes = Vec::new();
     file.by_ref()
@@ -867,7 +902,53 @@ pub fn load_prepared_state(path: &Path) -> Result<Vec<(PciAddress, Option<String
     }
     let text = String::from_utf8(bytes)
         .map_err(|_| format!("vfio state {} is not valid UTF-8", path.display()))?;
-    parse_prepared_state(&text)
+    Ok((parse_prepared_state(&text)?, identity))
+}
+
+/// Remove a prepared-state file only while it still names
+/// the inode [`load_prepared_state_with_identity`] read.
+/// Returns `Ok(true)` when removed, `Ok(false)` when the
+/// path now names something else (or nothing) and was left
+/// exactly as found — a foreign file swapped onto the state
+/// path during a long restore is not ours to delete. A
+/// symlinked parent component likewise leaves it in place.
+pub fn remove_prepared_state_if_unchanged(
+    path: &Path,
+    identity: Option<(u64, u64)>,
+) -> Result<bool, String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        crate::detection::refuse_symlinked_dir_components(parent, "vfio state directory")?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Some(identity) = identity else {
+            return Ok(false);
+        };
+        match std::fs::symlink_metadata(path) {
+            Ok(meta)
+                if !meta.file_type().is_symlink()
+                    && meta.is_file()
+                    && (meta.dev(), meta.ino()) == identity =>
+            {
+                std::fs::remove_file(path)
+                    .map(|()| true)
+                    .map_err(|e| format!("cannot remove vfio state {}: {e}", path.display()))
+            }
+            Ok(_) => Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(format!("cannot stat vfio state {}: {e}", path.display())),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = identity;
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(format!("cannot remove vfio state {}: {e}", path.display())),
+        }
+    }
 }
 
 /// Open the state file without following a final symlink or
@@ -1476,6 +1557,26 @@ mod tests {
         if made {
             assert!(load_prepared_state(&fifo).is_err());
         }
+        // Removal after restore deletes only the inode that
+        // was read: a foreign file swapped onto the state
+        // path in between survives, the unchanged state goes.
+        let (loaded, identity) = load_prepared_state_with_identity(&state).unwrap();
+        assert_eq!(loaded, recorded);
+        std::fs::remove_file(&state).unwrap();
+        std::fs::write(&state, "foreign").unwrap();
+        assert_eq!(
+            remove_prepared_state_if_unchanged(&state, identity).unwrap(),
+            false
+        );
+        assert_eq!(std::fs::read_to_string(&state).unwrap(), "foreign");
+        std::fs::remove_file(&state).unwrap();
+        save_prepared_state(&state, &recorded).unwrap();
+        let (_loaded, identity) = load_prepared_state_with_identity(&state).unwrap();
+        assert_eq!(
+            remove_prepared_state_if_unchanged(&state, identity).unwrap(),
+            true
+        );
+        assert!(!state.exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

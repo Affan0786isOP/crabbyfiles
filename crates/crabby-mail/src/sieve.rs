@@ -285,12 +285,15 @@ fn lex(input: &str) -> Result<Vec<Lexed>, SieveError> {
                     i += 1;
                 }
             }
-            '/' if input[i..].starts_with("/*") => {
+            '/' if bytes.get(i + 1) == Some(&b'*') => {
                 let start = line;
                 i += 2;
                 let mut closed = false;
                 while i < bytes.len() {
-                    if input[i..].starts_with("*/") {
+                    // Byte checks, not input[i..]: i walks bytewise
+                    // through multibyte comment text, so slicing
+                    // there would panic on a non-boundary offset.
+                    if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
                         i += 2;
                         closed = true;
                         break;
@@ -418,8 +421,9 @@ fn lex(input: &str) -> Result<Vec<Lexed>, SieveError> {
             }
             _ if c.is_ascii_alphabetic() || c == '_' => {
                 // Multi-line `text:` literal (RFC 5228 section 2.4.2).
-                if input[i..].len() >= 5
-                    && input[i..i + 5].eq_ignore_ascii_case("text:")
+                if input
+                    .get(i..i + 5)
+                    .is_some_and(|w| w.eq_ignore_ascii_case("text:"))
                     && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
                 {
                     let start = line;

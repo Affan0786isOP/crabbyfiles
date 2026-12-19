@@ -224,6 +224,24 @@ impl SettingsJournal {
         None
     }
 
+    /// The entry `undo` would restore, without moving the
+    /// cursor (redacted entries are skipped exactly as undo
+    /// skips them, so a status label can never promise a
+    /// restore undo would not perform, or name a hidden
+    /// value).
+    pub fn peek_undo(&self) -> Option<&ChangeEntry> {
+        self.entries[..self.cursor]
+            .iter()
+            .rev()
+            .find(|e| !e.redacted)
+    }
+
+    /// The entry `redo` would re-apply, without moving the
+    /// cursor; same redacted-skip rule as `redo`.
+    pub fn peek_redo(&self) -> Option<&ChangeEntry> {
+        self.entries[self.cursor..].iter().find(|e| !e.redacted)
+    }
+
     /// History for one key, newest first.
     pub fn history_for(&self, key: &str) -> Vec<&ChangeEntry> {
         self.entries()
@@ -296,25 +314,47 @@ impl SettingsJournal {
                         ChangeSource::parse(source),
                     );
                     if let (Ok(seq), Ok(at), Some(key), Some(source)) = parsed {
+                        // Hostile-file honesty: a planted journal
+                        // must not be able to (a) reuse or reorder
+                        // sequence numbers, (b) smuggle a value
+                        // that fails validation in as "unset"
+                        // (undo would then clear a key the entry
+                        // never cleared), or (c) record a no-op
+                        // transition `record` would have refused.
+                        // Such lines are dropped whole, never
+                        // repaired into a different change.
+                        let seq_ok = seq > 0
+                            && j.entries
+                                .last()
+                                .map(|e: &ChangeEntry| seq > e.seq)
+                                .unwrap_or(true);
+                        let flag_ok = matches!(*redacted, "0" | "1");
                         let redacted = *redacted == "1" || is_sensitive_key(&key);
-                        let val = |v: &str| -> Option<String> {
+                        // Outer None = invalid present value;
+                        // inner None = genuinely unset (or
+                        // withheld for a redacted entry).
+                        let val = |v: &str| -> Option<Option<String>> {
                             if redacted || v == "-" {
-                                None
+                                Some(None)
                             } else {
-                                clean_value(&unesc(v))
+                                clean_value(&unesc(v)).map(Some)
                             }
                         };
-                        if j.entries.len() < MAX_JOURNAL {
-                            j.next_seq = j.next_seq.max(seq.saturating_add(1));
-                            j.entries.push(ChangeEntry {
-                                seq,
-                                at_unix: at,
-                                key,
-                                old_value: val(old),
-                                new_value: val(new),
-                                source,
-                                redacted,
-                            });
+                        if seq_ok && flag_ok && j.entries.len() < MAX_JOURNAL {
+                            if let (Some(old_value), Some(new_value)) = (val(old), val(new)) {
+                                if redacted || old_value != new_value {
+                                    j.next_seq = j.next_seq.max(seq.saturating_add(1));
+                                    j.entries.push(ChangeEntry {
+                                        seq,
+                                        at_unix: at,
+                                        key,
+                                        old_value,
+                                        new_value,
+                                        source,
+                                        redacted,
+                                    });
+                                }
+                            }
                         }
                     }
                 }
@@ -327,13 +367,71 @@ impl SettingsJournal {
     }
 
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        use std::io::Write;
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
         }
-        std::fs::write(path, self.to_text())
+        // Unique create_new temp + rename, owner-only on Unix:
+        // a predictable temp name would let a pre-planted
+        // symlink redirect the truncate onto another file, and
+        // the journal names every changed key.
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = path.with_extension(format!("txt.tmp-{}-{nonce}", std::process::id()));
+        let write_tmp = |tmp: &Path| -> std::io::Result<()> {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(tmp)?;
+            f.write_all(self.to_text().as_bytes())?;
+            f.sync_all()
+        };
+        if let Err(e) = write_tmp(&tmp) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        match std::fs::rename(&tmp, path) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(e)
+            }
+        }
     }
     pub fn load_from(path: &Path) -> SettingsJournal {
-        std::fs::read_to_string(path)
+        // Bounded: MAX_JOURNAL entries of capped fields fit in
+        // ~1 MiB; a planted oversized file is refused whole
+        // rather than slurped.
+        use std::io::Read;
+        const MAX_JOURNAL_BYTES: u64 = 2 * 1024 * 1024;
+        // Regular files only: a planted FIFO/device at the
+        // journal path must not block the Settings/Search
+        // status read forever.
+        match std::fs::metadata(path) {
+            Ok(m) if m.is_file() && m.len() <= MAX_JOURNAL_BYTES => {}
+            _ => return SettingsJournal::default(),
+        }
+        let Ok(mut f) = std::fs::File::open(path) else {
+            return SettingsJournal::default();
+        };
+        let mut buf = Vec::new();
+        if f.by_ref()
+            .take(MAX_JOURNAL_BYTES + 1)
+            .read_to_end(&mut buf)
+            .is_err()
+            || buf.len() as u64 > MAX_JOURNAL_BYTES
+        {
+            return SettingsJournal::default();
+        }
+        String::from_utf8(buf)
             .map(|t| SettingsJournal::from_text(&t))
             .unwrap_or_default()
     }
@@ -504,5 +602,50 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert!(loaded.entries()[0].redacted);
         assert_eq!(loaded.entries()[0].old_value, None);
+    }
+
+    #[test]
+    fn hostile_journal_lines_dropped_not_repaired() {
+        // Invalid present value must not become "unset"
+        // (undo would clear a key never cleared); duplicate/
+        // reordered/zero seq, bad redacted flag and no-op
+        // transitions are dropped whole.
+        let text = "\
+crabby-settings-journal\t1\n\
+entry\t1\t5\ttheme\tlight\tdark\tuser\t0\n\
+entry\t1\t6\ttheme\tdark\tglass\tuser\t0\n\
+entry\t0\t7\taccent\t-\tblue\tuser\t0\n\
+entry\t2\t8\taccent\t-\tbad%09value\tuser\t0\n\
+entry\t3\t9\taccent\tblue\tblue\tuser\t0\n\
+entry\t4\t10\taccent\t-\tblue\tuser\tyes\n\
+entry\t5\t11\taccent\t-\tblue\tuser\t0\n\
+cursor\t2\n";
+        let j = SettingsJournal::from_text(text);
+        assert_eq!(j.len(), 2);
+        assert_eq!(j.entries()[0].key, "theme");
+        assert_eq!(j.entries()[1].seq, 5);
+        assert_eq!(j.entries()[1].new_value.as_deref(), Some("blue"));
+    }
+
+    #[test]
+    fn peek_matches_undo_redo_without_moving_cursor() {
+        let mut j = SettingsJournal::new();
+        j.record("theme", Some("light"), Some("dark"), ChangeSource::User, 1)
+            .unwrap();
+        j.record(
+            "account.password",
+            Some("a"),
+            Some("b"),
+            ChangeSource::User,
+            2,
+        )
+        .unwrap();
+        // Peek skips the redacted tail exactly like undo.
+        assert_eq!(j.peek_undo().map(|e| e.key.as_str()), Some("theme"));
+        assert_eq!(j.len(), 2, "peek must not move the cursor");
+        assert_eq!(j.undo(), Some(("theme".into(), Some("light".into()))));
+        assert_eq!(j.peek_redo().map(|e| e.key.as_str()), Some("theme"));
+        assert_eq!(j.redo(), Some(("theme".into(), Some("dark".into()))));
+        assert_eq!(j.peek_redo(), None, "redacted tail is not redoable");
     }
 }

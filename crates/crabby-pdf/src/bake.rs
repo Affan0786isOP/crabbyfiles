@@ -81,25 +81,100 @@ pub(crate) fn parse_objects(data: &[u8]) -> BTreeMap<u32, String> {
     object_set(data).dicts
 }
 
-pub(crate) fn trailer_value(data: &[u8], key: &str) -> Option<String> {
-    let text = String::from_utf8_lossy(data);
-    // Search from the end: latest trailer / xref-stream dict wins.
-    let needle = format!("/{key}");
-    let mut search_end = text.len();
-    loop {
-        let at = text[..search_end].rfind(&needle)?;
-        let after = &text[at + needle.len()..];
-        // Key must be a whole name token.
-        if after
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphanumeric())
-        {
-            search_end = at;
-            continue;
+/// Value text for `/key` inside one trailer/xref-stream
+/// dictionary, or `None` when absent or explicitly `null`
+/// (`/Encrypt null` / `/Root null` mean "none", not a value
+/// to act on). Name tokens are compared after `#xx`
+/// unescaping, so `/Encry#70t` is recognised as `/Encrypt`
+/// instead of slipping past encryption refusal. Only the
+/// dictionary's top level is searched: a same-named key
+/// inside a nested dict or a literal string is not a
+/// trailer entry.
+pub(crate) fn trailer_dict_value(dict: &str, key: &str) -> Option<String> {
+    let bytes = dict.as_bytes();
+    let mut i = 0;
+    let mut depth = 0usize;
+    // Duplicate keys: last wins (matching the decrypt lexer's
+    // dict_get), except /Encrypt, where any non-null entry
+    // wins -- a planted `/Encrypt null` must not mask a real
+    // encryption dictionary later (or earlier) in the trailer.
+    let mut found: Option<String> = None;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => {
+                let (_, used) = crate::scan::read_literal(bytes, i + 1);
+                i += 1 + used;
+            }
+            b'<' if bytes.get(i + 1) == Some(&b'<') => {
+                depth += 1;
+                i += 2;
+            }
+            b'>' if bytes.get(i + 1) == Some(&b'>') => {
+                depth = depth.saturating_sub(1);
+                i += 2;
+            }
+            b'<' => {
+                // Hex string: skip to its closing '>'.
+                while i < bytes.len() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            b'/' if depth == 1 => {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len()
+                    && !bytes[end].is_ascii_whitespace()
+                    && !matches!(
+                        bytes[end],
+                        b'/' | b'<' | b'>' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'%'
+                    )
+                {
+                    end += 1;
+                }
+                if crate::scan::unescape_name(&dict[start..end]) == key {
+                    let value = dict[end..].trim_start();
+                    let is_null = value == "null"
+                        || value.starts_with("null/")
+                        || value.starts_with("null>")
+                        || value
+                            .strip_prefix("null")
+                            .is_some_and(|r| r.starts_with(char::is_whitespace));
+                    if is_null {
+                        if key != "Encrypt" {
+                            found = None;
+                        }
+                    } else if key != "Encrypt" || found.is_none() {
+                        found = Some(value.to_string());
+                    }
+                }
+                i = end.max(i + 1);
+            }
+            _ => i += 1,
         }
-        return Some(after.trim_start().to_string());
     }
+    found
+}
+
+/// Trailer entry from the document's actual trailer /
+/// xref-stream dictionaries (newest first). Never a
+/// whole-file token search: `/Encrypt`, `/Root` or `/Size`
+/// appearing in page content, metadata or an embedded file
+/// are content, and must neither refuse an unencrypted
+/// document nor forge the entries an incremental update
+/// chains to. The returned value is bounded by the trailer
+/// dictionary itself, not the rest of the file.
+pub(crate) fn trailer_value(data: &[u8], key: &str) -> Option<String> {
+    crate::scan::trailer_dicts(data)
+        .iter()
+        .find_map(|dict| trailer_dict_value(dict, key))
+}
+
+/// `/Prev` target for an incremental update: the newest
+/// startxref that points at a real xref section (see
+/// [`crate::scan::prev_xref_offset`]).
+pub(crate) fn prev_xref(data: &[u8]) -> Option<u64> {
+    crate::scan::prev_xref_offset(data)
 }
 
 pub(crate) fn parse_ref(s: &str) -> Option<u32> {
@@ -133,27 +208,11 @@ pub(crate) fn trailer_carry_forward(data: &[u8]) -> String {
 }
 
 pub(crate) fn dict_ref(dict: &str, key: &str) -> Option<u32> {
-    let needle = format!("/{key}");
-    let mut rest = dict;
-    loop {
-        let at = rest.find(&needle)?;
-        let after = &rest[at + needle.len()..];
-        if after
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphanumeric())
-        {
-            rest = after;
-            continue;
-        }
-        return parse_ref(after.trim_start());
-    }
+    parse_ref(crate::scan::key_value_rest(dict, key)?.trim_start())
 }
 
 pub(crate) fn dict_numbers(dict: &str, key: &str) -> Option<Vec<f32>> {
-    let needle = format!("/{key}");
-    let at = dict.find(&needle)?;
-    let after = &dict[at + needle.len()..];
+    let after = crate::scan::key_value_rest(dict, key)?;
     let open = after.find('[')?;
     let close = after.find(']')?;
     if close < open {
@@ -190,10 +249,10 @@ pub(crate) fn page_height(page: u32, objects: &BTreeMap<u32, String>) -> f32 {
 
 /// Existing /Annots refs on a page dict (array or single ref).
 pub(crate) fn existing_annots(dict: &str) -> Result<Vec<u32>> {
-    let Some(at) = dict.find("/Annots") else {
+    let Some(rest) = crate::scan::key_value_rest(dict, "Annots") else {
         return Ok(Vec::new());
     };
-    let after = dict[at + "/Annots".len()..].trim_start();
+    let after = rest.trim_start();
     if let Some(arr) = after.strip_prefix('[') {
         let Some(close) = arr.find(']') else {
             return err("unterminated /Annots array");
@@ -226,10 +285,9 @@ pub(crate) fn existing_annots(dict: &str) -> Result<Vec<u32>> {
 
 /// Remove the /Annots entry (array or ref form) from a page dict.
 pub(crate) fn strip_annots(dict: &str) -> Result<String> {
-    let Some(at) = dict.find("/Annots") else {
+    let Some((at, after_start)) = crate::scan::find_key_span(dict, "/Annots") else {
         return Ok(dict.to_string());
     };
-    let after_start = at + "/Annots".len();
     let after = dict[after_start..].trim_start();
     let skipped_ws = dict[after_start..].len() - after.len();
     let value_end = if let Some(arr) = after.strip_prefix('[') {
@@ -384,7 +442,8 @@ pub fn import_pdf_annotations(data: &[u8]) -> Result<AnnotationStore> {
             }
             let contents = parse_pdf_string_value(adict, "Contents").unwrap_or_default();
             let author = parse_pdf_string_value(adict, "T");
-            let resolved = adict.contains("/CrabbyResolved true");
+            let resolved = crate::scan::key_value_rest(adict, "CrabbyResolved")
+                .is_some_and(|v| v.trim_start().starts_with("true"));
             if subtype == "Text" {
                 let x = rect[0].min(rect[2]);
                 let top = height - rect[1].max(rect[3]);
@@ -631,16 +690,8 @@ pub fn bake_annotations(data: &[u8], store: &AnnotationStore, mode: BakeMode) ->
     if trailer_value(data, "Encrypt").is_some() {
         return err("encrypted PDF: refusing to append annotations");
     }
-    let text = String::from_utf8_lossy(data);
-    let prev_xref: u64 = text
-        .rfind("startxref")
-        .and_then(|at| {
-            text[at + "startxref".len()..]
-                .split_whitespace()
-                .next()
-                .and_then(|n| n.parse().ok())
-        })
-        .ok_or_else(|| BakeError("no startxref found".into()))?;
+    let prev_xref: u64 =
+        prev_xref(data).ok_or_else(|| BakeError("no usable startxref found".into()))?;
     let root = trailer_value(data, "Root")
         .and_then(|v| parse_ref(&v))
         .ok_or_else(|| BakeError("no /Root in trailer".into()))?;
@@ -684,7 +735,11 @@ pub fn bake_annotations(data: &[u8], store: &AnnotationStore, mode: BakeMode) ->
     let mut written: Vec<(u32, usize)> = Vec::new(); // (obj num, offset)
     let mut write_obj = |out: &mut Vec<u8>, num: u32, body: &str| {
         written.push((num, out.len()));
-        out.extend_from_slice(format!("{num} 0 obj\n{body}\nendobj\n").as_bytes());
+        out.extend_from_slice(format!("{num} 0 obj\n").as_bytes());
+        // Dict text from object_set is latin-1; write it back
+        // byte-for-byte instead of UTF-8-expanding high bytes.
+        out.extend_from_slice(&crate::scan::latin1_bytes(body));
+        out.extend_from_slice(b"\nendobj\n");
     };
 
     for (page_idx, page_obj) in scanned.page_objects.iter().enumerate() {

@@ -342,7 +342,10 @@ pub fn classify(facts: &[BlockFacts], mounts: &[Mount]) -> Vec<ProbedDisk> {
             if is_virtual(&f.name) {
                 refusals.push(TargetRefusal::VirtualDevice);
             }
-            if f.size_sectors == 0 {
+            // Zero, or too large for the u32 GiB identity the
+            // manifest seals: wrapping modulo 2^32 GiB would
+            // seal a different disk size than probed.
+            if f.size_sectors == 0 || f.size_sectors / 2 / 1024 / 1024 > u64::from(u32::MAX) {
                 refusals.push(TargetRefusal::UnknownSize);
             }
             if boot_disks.contains(&f.name) {
@@ -361,7 +364,7 @@ pub fn classify(facts: &[BlockFacts], mounts: &[Mount]) -> Vec<ProbedDisk> {
             if !mounted.is_empty() {
                 refusals.push(TargetRefusal::HasMountedPartitions(mounted));
             }
-            let size_gib = (f.size_sectors / 2 / 1024 / 1024) as u32;
+            let size_gib = u32::try_from(f.size_sectors / 2 / 1024 / 1024).unwrap_or(u32::MAX);
             ProbedDisk {
                 disk: Disk {
                     device: format!("/dev/{}", f.name),
@@ -409,7 +412,9 @@ pub fn classify(facts: &[BlockFacts], mounts: &[Mount]) -> Vec<ProbedDisk> {
                                 .partition_sizes
                                 .iter()
                                 .find(|(n, _)| n == p)
-                                .map(|(_, sectors)| (sectors / 2 / 1024 / 1024) as u32)
+                                .map(|(_, sectors)| {
+                                    u32::try_from(sectors / 2 / 1024 / 1024).unwrap_or(u32::MAX)
+                                })
                                 .unwrap_or(0),
                             // Mounted partitions report their
                             // fs from /proc/mounts; unmounted
@@ -742,7 +747,16 @@ fn enrich_partition_identities(disks: &mut [ProbedDisk]) {
                     continue;
                 }
                 let mut buf = vec![0u8; 70 * 1024];
-                if let Ok(mut f) = std::fs::File::open(&part.name) {
+                // O_NONBLOCK: a fifo planted at the device
+                // path must not hang the probe (a real block
+                // device ignores the flag for this read).
+                let mut opts = std::fs::OpenOptions::new();
+                opts.read(true);
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.custom_flags(0o4000); // O_NONBLOCK (Linux)
+                }
+                if let Ok(mut f) = opts.open(&part.name) {
                     if let Ok(n) = f.read(&mut buf) {
                         if let Some(fs) = detect_fs_magic(&buf[..n]) {
                             part.fs = fs.into();
@@ -900,6 +914,20 @@ mod tests {
         assert!(disks[0].refusals.contains(&TargetRefusal::VirtualDevice));
         assert!(disks[0].refusals.contains(&TargetRefusal::UnknownSize));
         assert!(!disks[1].offerable());
+    }
+
+    #[test]
+    fn oversized_disk_size_refuses_instead_of_wrapping() {
+        // 2^32 GiB + 512 GiB must not wrap to a 512 GiB
+        // offerable disk sealing the wrong identity.
+        let mut huge = facts("sda", 512, false, &["sda1"]);
+        huge.size_sectors = (u64::from(u32::MAX) + 1 + 512) * 1024 * 1024 * 2;
+        huge.partition_sizes = vec![("sda1".into(), huge.size_sectors)];
+        let disks = classify(&[huge], &[]);
+        assert!(!disks[0].offerable());
+        assert!(disks[0].refusals.contains(&TargetRefusal::UnknownSize));
+        assert_eq!(disks[0].disk.size_gib, u32::MAX);
+        assert_eq!(disks[0].disk.partitions[0].size_gib, u32::MAX);
     }
 
     #[test]
@@ -1290,7 +1318,9 @@ pub fn parse_memtotal_gib(meminfo: &str) -> Option<u32> {
     for line in meminfo.lines() {
         if let Some(rest) = line.strip_prefix("MemTotal:") {
             let kib: u64 = rest.split_whitespace().next()?.parse().ok()?;
-            return Some((kib / 1024 / 1024) as u32);
+            // Saturate, never wrap: a wrapped small value
+            // could pass (or fail) the RAM gate on fiction.
+            return Some(u32::try_from(kib / 1024 / 1024).unwrap_or(u32::MAX));
         }
     }
     None
@@ -1446,6 +1476,12 @@ mod requirement_tests {
         );
         assert_eq!(parse_memtotal_gib("nothing here"), None);
         assert_eq!(parse_memtotal_gib("MemTotal: junk kB"), None);
+        // Huge values saturate instead of wrapping modulo
+        // 2^32 GiB into a plausible-looking RAM size.
+        assert_eq!(
+            parse_memtotal_gib("MemTotal: 18446744073709551615 kB\n"),
+            Some(u32::MAX)
+        );
     }
 
     #[test]

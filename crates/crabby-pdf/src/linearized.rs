@@ -635,18 +635,10 @@ fn hint_stream_bytes(data: &[u8], offset: usize) -> Result<(String, Vec<u8>, usi
     }
     // /Length as a direct integer; an indirect length
     // (`/Length 12 0 R`) falls back to the endstream marker.
-    let direct_length = dict_number(&dict, "Length").filter(|len| {
-        let rest = dict[find_key(&dict, "/Length").unwrap_or(0) + "/Length".len()..]
-            .trim_start()
-            .trim_start_matches(|c: char| c.is_ascii_digit())
-            .trim_start();
-        // Indirect when two more tokens (`G R`) follow.
-        let mut tokens = rest.split_whitespace();
-        !matches!(
-            (tokens.next(), tokens.next()),
-            (Some(gen), Some("R")) if gen.chars().all(|c| c.is_ascii_digit())
-        ) && *len <= data.len()
-    });
+    // dict_number is strict: an indirect `/Length 12 0 R` or a
+    // fractional length yields None and the endstream marker
+    // bounds the stream instead.
+    let direct_length = dict_number(&dict, "Length").filter(|len| *len <= data.len());
     let (raw, stream_end) = match direct_length {
         Some(len) if start.saturating_add(len) <= data.len() => {
             (&data[start..start + len], start + len)
@@ -685,7 +677,7 @@ fn file_is_encrypted(data: &[u8], lin: &Linearization) -> bool {
         .flatten()
     {
         if let Some(dict) = object_dict_at(data, section) {
-            if find_key(&dict, "/Encrypt").is_some() {
+            if crate::bake::trailer_dict_value(&dict, "Encrypt").is_some() {
                 return true;
             }
         }
@@ -697,7 +689,7 @@ fn file_is_encrypted(data: &[u8], lin: &Linearization) -> bool {
         let text = latin1(window);
         if let Some(dict_at) = text.find("<<") {
             if let Some((dict, _)) = extract_balanced_dict(&text[dict_at..]) {
-                if find_key(dict, "/Encrypt").is_some() {
+                if crate::bake::trailer_dict_value(dict, "Encrypt").is_some() {
                     return true;
                 }
             }
@@ -1405,7 +1397,7 @@ fn points_at_xref(data: &[u8], offset: usize) -> bool {
         return true;
     }
     match object_dict_at(data, pos) {
-        Some(dict) => dict.contains("/XRef") || find_key(&dict, "/W").is_some(),
+        Some(dict) => crate::scan::has_type(&dict, "XRef") || find_key(&dict, "/W").is_some(),
         None => false,
     }
 }
@@ -1541,33 +1533,12 @@ fn last_startxref(data: &[u8]) -> Option<usize> {
     last
 }
 
-/// Byte offset of `/Key` as a whole name token.
-fn find_key(dict: &str, key: &str) -> Option<usize> {
-    let mut from = 0;
-    while let Some(rel) = dict[from..].find(key) {
-        let pos = from + rel;
-        let after = dict[pos + key.len()..].chars().next();
-        match after {
-            None => return Some(pos),
-            Some(c) if c.is_whitespace() || matches!(c, '[' | '<' | '(' | '/' | '>') => {
-                return Some(pos)
-            }
-            _ => from = pos + key.len(),
-        }
-    }
-    None
-}
-
-fn dict_number(dict: &str, key: &str) -> Option<usize> {
-    let pos = find_key(dict, &format!("/{key}"))?;
-    let rest = dict[pos + key.len() + 1..].trim_start();
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse().ok()
-}
+/// Shared with the scan layer: whole name tokens, `#xx`
+/// escapes decoded, string mentions skipped.
+use crate::scan::{dict_number, find_key};
 
 fn dict_value_token(dict: &str, key: &str) -> Option<String> {
-    let pos = find_key(dict, &format!("/{key}"))?;
-    dict[pos + key.len() + 1..]
+    crate::scan::key_value_rest(dict, key)?
         .split_whitespace()
         .next()
         .map(|t| t.trim_end_matches(['>', '/']).to_string())
@@ -1575,8 +1546,7 @@ fn dict_value_token(dict: &str, key: &str) -> Option<String> {
 
 /// `/Key [a b ...]` as an array of integers.
 fn dict_int_array(dict: &str, key: &str) -> Option<Vec<usize>> {
-    let pos = find_key(dict, &format!("/{key}"))?;
-    let rest = dict[pos + key.len() + 1..].trim_start();
+    let rest = crate::scan::key_value_rest(dict, key)?.trim_start();
     let arr = rest.strip_prefix('[')?;
     let end = arr.find(']')?;
     let nums: Vec<usize> = arr[..end]

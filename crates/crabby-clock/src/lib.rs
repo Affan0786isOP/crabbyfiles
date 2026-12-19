@@ -108,6 +108,104 @@
 //! holiday rule engine (observed shifts, US-federal and
 //! England sample sets, bridge days, long weekends).
 //!
+//! Leap-14 adds `leap14`: TZif writing (v2/3/4) with
+//! validation, POSIX TZ formatting and evaluator depth
+//! (next transition, offset segments, gap/fold local
+//! resolution), the leap-second table as data (NTP
+//! leap-seconds file parse/write, linear smear, 23:59:60
+//! labelling), ISO week dates, Julian/Gregorian cutover
+//! presets, proleptic Julian and Revised Julian
+//! conversion, Hebrew molad/Rosh Hashanah arithmetic,
+//! tabular Islamic variants, truncated-series Moon state
+//! with quarter refinement, Saros/inex/tritos projection,
+//! planetary synodic/retrograde/conjunction search,
+//! cron-under-DST policies, business-calendar models with
+//! date-adjustment and day-count conventions, and
+//! time-series resampling/gap-filling/LTTB/as-of alignment.
+//!
+//! Leap-15 adds `leap15`: IEEE 1588 PTP discipline
+//! (end-to-end/peer-delay measurement, BMCA dataset
+//! comparison, PI servo simulation, holdover projection),
+//! timing metrology (MTIE, TDEV, phase-noise jitter,
+//! wander-mask compliance), satellite TLE parsing with
+//! Kepler propagation, look angles and pass prediction,
+//! systemd `OnCalendar` expressions, Bahá'í/Armenian/
+//! Egyptian/Fasli/Nanakshahi calendars with era years, and
+//! Go/systemd/verbose duration parsing with five formatting
+//! styles and CLDR-plural relative-time phrasing.
+//!
+//! Leap-16 adds `leap16`: NTP/SNTP wire packets (RFC 5905
+//! encode/decode, extension fields, Kiss-o'-Death and
+//! reference-id decoding, timestamp era resolution), NMEA
+//! 0183 GNSS sentences (GGA/RMC/ZDA/GSA/GSV/GLL/VTG,
+//! GPS week rollover), Quartz-style cron (`?`, `L`, `nW`,
+//! `x#n`, optional year), Hindu panchanga elements
+//! (tithi/nakshatra/yoga/karana/vara), major meteor
+//! showers (peak solar longitude, radiant, rate estimate),
+//! and timing-policy algorithms (token bucket, GCRA,
+//! fixed/sliding windows, jittered backoff, circuit
+//! breaker).
+//!
+//! Leap-18 adds `leap18`: horology (pendulum circular
+//! error, thermal/gravity rate terms, balance amplitude,
+//! gear-train ratios and approximation, chronometer rate
+//! fitting), Aztec Tonalpohualli/Xiuhpohualli calendars
+//! with the Calendar Round and the Pawukon/weton 210-day
+//! cycle (Galungan/Kuningan/Saraswati/Pagerwesi), exoplanet
+//! transit ephemeris fitting (linear/quadratic, O-C,
+//! duration/depth geometry), Lomb-Scargle/PDM spectral
+//! analysis of uneven samples, and flow-shop scheduling
+//! (Johnson, NEH, CDS) with PERT project analysis.
+//!
+//! Leap-20 adds `leap20`: relativistic time (Lorentz
+//! factor, twin paradox, 1g rocket flight, Schwarzschild
+//! dilation/redshift, GPS rate budget, flown-clock
+//! estimates), geochronology (Bateman decay chains,
+//! isochron dating with MSWD, K-Ar/Ar-Ar, U-Pb concordia
+//! and discordia), the geologic time scale with polarity
+//! chrons, orbital-mechanics time (Kepler/Barker/hyperbolic
+//! anomalies, Hohmann transfers, synodic phase waits),
+//! Milankovitch Berger insolation, phenology degree-days
+//! and climate indices, and Julian Period chronology with
+//! Assyrian/Amazigh/Kurdish eras and Doomsday weekdays.
+//!
+//! Leap-21 adds `leap21`: pulsar and variable-star timing
+//! (spin-down age/field/luminosity, braking index, glitch
+//! recovery, binary Roemer/Shapiro/Einstein delays, Cepheid
+//! and RR Lyrae distances), Lambda-CDM cosmological time
+//! (age, lookback, comoving/luminosity/angular distances,
+//! horizons, redshift drift), queueing waiting times
+//! (M/M/1, M/M/c Erlang B/C, Pollaczek-Khinchine, Kingman,
+//! finite capacity, priorities, staffing), reliability
+//! lifetimes (Weibull hazard/quantiles, FIT/availability,
+//! k-out-of-n, bathtub hazard, age replacement, spares),
+//! embedded/media clock timing (UART/I2C/SPI/CAN, LoRa
+//! airtime and duty cycle, PWM/servo, audio sample-clock
+//! drift, video pacing/pulldown, 5G NR slots), and traffic-
+//! signal timing (Webster cycle/greens, HCM delay/LOS,
+//! yellow/all-red/pedestrian intervals, dilemma zone,
+//! gap-acceptance capacity).
+//!
+//! Leap-22 adds `leap22` and `leap22b`: pharmacokinetic
+//! timing (compartment curves, accumulation, infusion and
+//! oral absorption, loading/maintenance doses), thermal-
+//! process timing (Newton heating/cooling, lumped
+//! capacitance, D/z lethality with F0 and pasteurisation
+//! integrals, Arrhenius/Q10 and mean kinetic temperature),
+//! battery charge/discharge timing (Peukert capacity,
+//! CC-CV taper, Coulomb counting, cycle fade, packs),
+//! acoustic timing (sound speed and alignment delays, SPL
+//! sums/Leq, Sabine/Eyring/Millington-Sette reverberation,
+//! room modes, A-weighting, Haas zones), radar/lidar/FMCW/
+//! sonar ranging (resolution, unambiguous range/velocity,
+//! Doppler, range equation, Mackenzie/Thorp, sonar
+//! margins), and control step-response timing (first- and
+//! second-order metrics and exact step, margins,
+//! Ziegler-Nichols, sampling/aliasing, Bode). The suggested
+//! cron/business-day/computus/planet/eclipse/TZif/NTP/
+//! stopwatch/ISO-week/sunrise areas were already covered by
+//! earlier leaps and are not repeated.
+//!
 //! Honest limits: DST is a current-rules engine, not a full
 //! timezone database (see `dst`), alarms ring only while the
 //! app runs, a focus phase that ends while the app is closed
@@ -121,6 +219,16 @@ pub mod leap10;
 pub mod leap11;
 pub mod leap12;
 pub mod leap13;
+pub mod leap14;
+pub mod leap15;
+pub mod leap16;
+pub mod leap17;
+pub mod leap18;
+pub mod leap19;
+pub mod leap20;
+pub mod leap21;
+pub mod leap22;
+pub mod leap22b;
 pub mod leap6;
 pub mod leap7;
 pub mod leap8;
@@ -353,4 +461,316 @@ pub use leap13::{
     FRENCH_REPUBLICAN_MONTHS, MAX_ALLAN_SAMPLES, MAX_DOZE_WINDOWS, MAX_HOLIDAY_RULES,
     MAX_HOLIDAY_YEARS, MAX_KALMAN_UPDATES, MAX_MONTE_CARLO_DAYS, MAX_PERIODIC_TASKS,
     MAX_SIM_ALARMS, MAX_SIM_EVENTS, MAX_SYNC_PEERS, SAKA_MONTHS, SOL_SECS, US_FEDERAL_HOLIDAYS,
+};
+
+pub use leap14::{
+    accrued_interest, add_iso_weeks, adjust_date, asof_align, cron_fires_in_zone,
+    cron_next_in_zone, cutover_classify, cutover_preset, cutover_skipped_days,
+    date_from_iso_week_date, day_count_fraction, eclipse_season_centres, eclipse_series_members,
+    ewma, fill_gaps, format_iso_week_date, format_leap_seconds_file, format_posix_tz,
+    gregorian_from_islamic14, gregorian_from_julian14, gregorian_from_revised_julian,
+    hebrew_leap_year, hebrew_month_lengths, hebrew_new_year, hebrew_year_kind,
+    historical_to_gregorian14, islamic_from_gregorian14, islamic_year_length, iso_week_date,
+    iso_week_span, iso_weeks_in_year, julian_from_gregorian14, leap_days_between,
+    leap_file_expired, leap_second_info, leap_smear_offset_secs, leap_smear_ppm, lttb_downsample,
+    moon_quarters_between, moon_state14, next_conjunction, next_moon_quarter, parse_iso_week_date,
+    parse_leap_seconds_file, posix_next_transition, posix_offset_segments, posix_resolve_local,
+    resample_series, retrograde_intervals, revised_julian_from_gregorian, revised_julian_leap,
+    rolling_stat, series_diff, series_summary14, settlement_date, sidereal_period_days,
+    swedish_1712_feb30_gregorian, synodic_period_days, tai_minus_utc_from, tai_to_unix14,
+    tz_write_zone_from_parsed, unix_to_tai14, utc_day_length_secs, utc_label_with_leap,
+    validate_tz_write_zone, write_tzif, BucketAgg, BusinessCalendar14, CronDstPolicy,
+    CutoverPreset, CutoverSide14, DateAdjustment, DayCount, GapFoldPolicy, HebrewNewYear,
+    HebrewYearKind, IslamicVariant, IsoWeekDate, LeapSecondEntry, LeapSecondInfo, LeapSecondsFile,
+    LocalResolution14, MoonQuarter14, MoonState14, OffsetSegment14, RetrogradeInterval,
+    RollingStat, SeriesMember, SeriesSummary14, TsBucket, TsPoint, TzWriteType, TzWriteZone,
+    CUTOVER_PRESETS, INEX_DAYS, LEAP_SECOND_TABLE, MAX_BUSINESS_HOLIDAYS,
+    MAX_CONJUNCTION_SCAN_DAYS, MAX_CRON_DST_FIRES, MAX_CRON_DST_SEARCH_MINUTES,
+    MAX_CRON_DST_TOTAL_SEARCH_MINUTES, MAX_LEAP_FILE_CHARS, MAX_LEAP_FILE_ENTRIES,
+    MAX_OFFSET_SEGMENTS, MAX_RESAMPLE_BUCKETS, MAX_RETROGRADE_SCAN_DAYS, MAX_SERIES_MEMBERS,
+    MAX_SETTLE_DAYS, MAX_TS_POINTS, MAX_TZIF_ABBREV_CHARS, MAX_TZIF_WRITE_LEAPS,
+    MAX_TZIF_WRITE_TRANSITIONS, MAX_TZIF_WRITE_TYPES, MAX_UNIX_MAGNITUDE, SAROS_DAYS14,
+    TRITOS_DAYS,
+};
+
+pub use leap15::{
+    add_duration15, armenian_from_gregorian15, bahai_from_gregorian15, bmca_best, compare_bmca,
+    decompose_duration15, duration_ratio15, egyptian_from_gregorian15, era_years15,
+    fasli_from_gregorian15, format_duration15, gregorian_from_armenian15, gregorian_from_bahai15,
+    gregorian_from_egyptian15, gregorian_from_fasli15, gregorian_from_nanakshahi15, mtie_series15,
+    nanakshahi_from_gregorian15, oncalendar_next15, oncalendar_parse15, parse_go_duration15,
+    parse_systemd_timespan15, parse_verbose_duration15, phase_noise_jitter15, plural_category15,
+    ptp_accuracy_bound_ns, ptp_announce_timeout_secs, ptp_apply_correction, ptp_clock_class_label,
+    ptp_offset_delay, ptp_peer_delay, ptp_state_recommendation, relative_time15, round_duration15,
+    satellite_look_angles15, satellite_passes15, satellite_state15, satellite_sunlit15,
+    scale_duration15, simulate_ptp_servo, split_duration15, tdev_series15, tie_stats15,
+    timing_mask_check15, tle_checksum15, tle_parse15, BahaiDate15, BmcaDataset, DurationPart15,
+    DurationStyle15, DurationUnit15, EraYears15, FasliDate15, HoldoverModel, LookAngles15,
+    MaskCheck15, MaskPoint15, MtiePoint15, NanakshahiDate15, Observer15, OnCalendar15,
+    PdelayExchange, PdelayMeasurement, PhaseNoiseJitter15, PhaseNoisePoint15, PluralCategory15,
+    PluralLocale15, PtpExchange, PtpMeasurement, PtpPortState15, PtpServoConfig, PtpServoReport,
+    RoundMode15, SatellitePass15, SatelliteState15, TdevPoint15, TieStats15, Tle15,
+    WanderingDate15, ARMENIAN_MONTHS15, BAHAI_MONTHS15, EARTH_MU_KM3_S2, EARTH_RADIUS_KM15,
+    EGYPTIAN_MONTHS15, FASLI_MONTHS15, MAX_DURATION_CHARS, MAX_DURATION_NS15, MAX_HOLDOVER_SAMPLES,
+    MAX_MASK_POINTS, MAX_ONCALENDAR_CHARS, MAX_ONCALENDAR_NEXT, MAX_ONCALENDAR_YEARS, MAX_PASSES,
+    MAX_PASS_WINDOW_SECS, MAX_PHASE_NOISE_POINTS, MAX_PHASE_SAMPLES, MAX_PTP_LEG_NS, MAX_PTP_PEERS,
+    MAX_SERVO_STEPS, MAX_TAU_POINTS, MAX_TLE_CHARS, MAX_UNIX_MAGNITUDE15, NANAKSHAHI_MONTHS15,
+};
+
+pub use leap16::{
+    gps_time_of_week16, gps_week_rollover16, karana_name16, lahiri_ayanamsa16, meteor_activity16,
+    meteor_outlook16, meteor_peak_unix16, meteor_rate_estimate16, nakshatra_end16,
+    next_meteor_peak16, nmea_build_sentence16, nmea_checksum16, nmea_dop_rating16,
+    nmea_fix_quality_label16, nmea_format_coordinate16, nmea_parse_coordinate16, nmea_parse_date16,
+    nmea_parse_gga16, nmea_parse_gll16, nmea_parse_gsa16, nmea_parse_gsv16, nmea_parse_rmc16,
+    nmea_parse_sentence16, nmea_parse_time16, nmea_parse_vtg16, nmea_parse_zda16,
+    nmea_talker_label16, ntp_client_request16, ntp_decode16, ntp_dispersion_at16, ntp_encode16,
+    ntp_fixed16_to_secs16, ntp_kiss_code16, ntp_kiss_meaning16, ntp_origin_matches16,
+    ntp_poll_interval_secs16, ntp_precision_secs16, ntp_reference_id_label16,
+    ntp_root_distance_secs16, ntp_secs_to_fixed16, ntp_secs_to_ufixed16, ntp_server_response16,
+    ntp_stratum_label16, ntp_validate16, panchanga16, quartz_next16, quartz_parse16,
+    retry_schedule16, tithi_end16, Backoff16, BackoffRng16, BreakerState16, CircuitBreaker16,
+    FixedWindow16, Gcra16, Jitter16, LimitDecision16, MeteorOutlook16, MeteorShower16, NmeaGga16,
+    NmeaGll16, NmeaGsa16, NmeaGsv16, NmeaRmc16, NmeaSatellite16, NmeaSentence16, NmeaVtg16,
+    NmeaZda16, NtpExtension16, NtpIssue16, NtpLeap16, NtpMode16, NtpPacket16, NtpTimestamp16,
+    Panchanga16, QuartzCron16, QuartzDom16, QuartzDow16, RetrySchedule16, SlidingWindow16,
+    TokenBucket16, GPS_EPOCH_UNIX16, KARANA_MOVABLE16, MAX_GSV_SATS16, MAX_METEOR_RESULTS16,
+    MAX_NMEA_CHARS16, MAX_NMEA_FIELDS16, MAX_NTP_EXTENSIONS16, MAX_NTP_PACKET16,
+    MAX_QUARTZ_CHARS16, MAX_QUARTZ_OCCURRENCES16, MAX_QUARTZ_SEARCH_DAYS16, MAX_RETRY_ATTEMPTS16,
+    MAX_UNIX_MAGNITUDE16, MAX_WINDOW_EVENTS16, METEOR_SHOWERS16, NAKSHATRA_NAMES16,
+    NTP_UNIX_EPOCH_OFFSET16, TITHI_NAMES16, VARA_NAMES16, YOGA_NAMES16,
+};
+
+pub use leap17::{
+    causal_history_first_violation17, chinese_add_months17, chinese_festivals17,
+    chinese_from_gregorian17, chinese_leap_month17, chinese_month_days17, chinese_new_year17,
+    chinese_year_days17, chinese_year_name17, dcf77_decode17, dcf77_encode17, edtf_contains17,
+    edtf_format17, edtf_parse17, edtf_parse_interval17, edtf_parse_set17, edtf_union_bound17,
+    gregorian_from_chinese17, jjy_decode17, jjy_encode17, jjy_leap_second_kind17, ksuid_decode17,
+    ksuid_encode17, metronome_schedule17, midi_bpm_from_us_per_quarter17, midi_format_division17,
+    midi_note_ticks17, midi_parse_division17, midi_us_per_quarter_from_bpm17, polyrhythm17,
+    quantise_time17, radio_frame_unix17, radio_pulse_ms17, radio_symbol_from_pulse17, radio_time17,
+    tap_tempo_bpm17, ulid_decode17, ulid_encode17, uuid_format17, uuid_parse17, uuid_unix_ms17,
+    uuid_v1_to_v6_17, uuid_v6_17, uuid_v6_to_v1_17, uuid_v7_17, uuid_version17, wwvb_decode17,
+    wwvb_encode17, Causal17, CausalEvent17, ChineseDate17, ChineseFestivals17, EdtfDate17,
+    EdtfInterval17, EdtfPrecision17, Hlc17, Lamport17, MetronomeClick17, MidiDivision17,
+    PolyrhythmHit17, RadioSignal17, RadioTime17, RollbackPolicy17, SnowflakeGenerator17,
+    SnowflakeLayout17, TempoEvent17, TempoMap17, TrueTime17, VectorClock17, VersionVector17,
+    CHINESE_BRANCHES17, CHINESE_FIRST_YEAR17, CHINESE_LAST_YEAR17, CHINESE_STEMS17,
+    CHINESE_ZODIAC17, KSUID_EPOCH17, MAX_BEATS17, MAX_CAUSAL_EVENTS17, MAX_CLOCK_NODES17,
+    MAX_EDTF_CHOICES17, MAX_GENERATED_IDS17, MAX_TEMPO_EVENTS17, MAX_TEXT17, MAX_UNIX_MAGNITUDE17,
+    UUID_EPOCH_OFFSET_100NS17,
+};
+
+pub use leap18::{
+    a_over_rstar_from_density18, amplitude_decay_q18, aztec_bearer_after18,
+    aztec_combination_occurs18, aztec_default_correlation18, aztec_from_gregorian18,
+    balance_amplitude18, beat_error_ms18, beat_interval18, best_compound_gears18, best_gear_pair18,
+    binned_fold18, bph_to_hz18, calendar_round_position18, cds_order18, circular_error_factor18,
+    daily_aliases18, days_until_pawukon18, days_until_zero_error18, dft_power18, dominant_period18,
+    escape_wheel_rph18, false_alarm_prob18, fit_ephemeris18, fit_quadratic_ephemeris18, fit_rate18,
+    fit_sinusoid18, flowshop_completion18, flowshop_lower_bound18, flowshop_makespan18,
+    flowshop_total_flow18, flowshop_utilisation18, gear_output_rph18, gear_ratio_f64_18,
+    gear_train_ratio18, gravity_at18, gravity_rate18, gregorian_from_aztec18, hz_to_bph18,
+    ingress_duration_hours18, johnson_order18, length_frac_to_correct18, lomb_scargle18,
+    lomb_scargle_grid18, nearest_epoch18, neh_order18, next_aztec_reading18, next_galungan18,
+    next_kuningan18, next_pagerwesi18, next_saraswati18, next_transit18, next_weton18,
+    normal_cdf18, oc_residuals18, pawukon_festivals_between18, pawukon_from_gregorian18,
+    pdm_best_period18, pdm_theta18, pendulum_bph18, pendulum_length18, pendulum_period18,
+    pendulum_period_amplitude18, pert_analyse18, pert_completion_prob18, pert_deadline_for_prob18,
+    pert_expected18, pert_variance18, phase_fold18, planet_radius_earth18, positional_spread18,
+    power_for_fap18, power_reserve_hours18, predicted_transit_sigma18, project_error18,
+    quadratic_period_at18, radius_ratio_from_depth18, rate_from_length_frac18, rate_secs_per_day18,
+    rating_nut_turns18, ratio_convergents18, secs_to_nearest_transit18, spectral_window18,
+    string_length18, thermal_rate18, transit_depth_ppm18, transit_duration_hours18,
+    transit_duty_cycle18, transit_phase18, transit_snr18, transit_time18, transits_between18,
+    transits_needed18, valid_gregorian18, weton_label18, AztecCorrelation18, AztecDate18,
+    EphemerisFit18, FlowJob18, GearPair18, Pawukon18, PawukonFestival18, PertResult18,
+    PertSchedule18, PertTask18, PhaseBin18, QuadraticFit18, RateFit18, RateObs18, SinusoidFit18,
+    SpectralPeak18, TimeSample18, TimedTransit18, TransitEphemeris18, CALENDAR_ROUND_DAYS18,
+    MAX_FLOW_JOBS18, MAX_FLOW_MACHINES18, MAX_GEAR_PAIRS18, MAX_GEAR_TEETH18, MAX_NEH_JOBS18,
+    MAX_PERT_EDGES18, MAX_PERT_TASKS18, MAX_PHASE_BINS18, MAX_RATE_OBS18, MAX_SPECTRAL_GRID18,
+    MAX_SPECTRAL_SAMPLES18, MAX_SPECTRAL_WORK18, MAX_TIMED_TRANSITS18, MAX_TRANSITS18,
+    MAX_UNIX_MAGNITUDE18, PANCAWARA18, PANCA_NEPTU18, PASARAN18, PAWUKON_DAYS18, SAPTAWARA18,
+    SAPTA_NEPTU18, STANDARD_GRAVITY18, TONAL_SIGNS18, WUKU18, XIUH_MONTHS18, YEAR_BEARER_SIGNS18,
+};
+
+pub use leap19::{
+    bp_to_calendar19, calendar_to_bp19, calibrate_radiocarbon19, crossdate19, decay_age19,
+    decay_remaining19, decode_cbor_epoch19, decode_msgpack_timestamp19, encode_cbor_epoch19,
+    encode_msgpack_timestamp19, f14c_from_age_bp19, format_asn1_generalized_time19,
+    format_asn1_utc_time19, format_gtfs_date19, format_gtfs_time19, format_tz_offset19,
+    gleichlaeufigkeit19, glonass_from_unix19, glonass_to_unix19, gnss_convert19, gnss_minus_utc19,
+    gnss_resolve_week19, gnss_scale_seconds19, gnss_truncated_week19, gnss_unix_from_scale19,
+    gnss_unix_from_week_tow19, gnss_week_tow19, gtfs_active_services19, gtfs_departures19,
+    gtfs_frequency_departures19, gtfs_headway_stats19, gtfs_next_departure19,
+    gtfs_service_active19, gtfs_service_days_between19, gtfs_trip_summary19, mean_sensitivity19,
+    parse_asn1_generalized_time19, parse_asn1_utc_time19, parse_gtfs_calendar19,
+    parse_gtfs_calendar_dates19, parse_gtfs_date19, parse_gtfs_frequencies19,
+    parse_gtfs_stop_times19, parse_gtfs_time19, parse_opening_hours19, parse_tz_offset19,
+    parse_tz_source19, pmc_from_f14c19, pointer_years19, radiocarbon_age_bp19, ring_index19,
+    ring_lag1_autocorr19, serial_add19, serial_compare19, serial_is_newer19, soa_timer_issues19,
+    tz_format_abbrev19, tz_offset_at19, tz_resolve_zone19, tz_transitions19, CalibrationPoint19,
+    GnssScale19, GtfsCalendar19, GtfsCalendarDate19, GtfsFrequency19, GtfsStopTime19,
+    OpeningHours19, OpeningRule19, ProtoDuration19, ProtoTimestamp19, RadiocarbonScale19,
+    SoaTimerIssue19, TzLink19, TzOn19, TzRule19, TzRulesRef19, TzSource19, TzTimeSuffix19,
+    TzTransition19, TzUntil19, TzZone19, TzZoneLine19, MAX_CALIBRATION_POINTS19,
+    MAX_CROSSDATE_WORK19, MAX_FREQUENCY_DEPARTURES19, MAX_GTFS_CHARS19, MAX_GTFS_FIELDS19,
+    MAX_GTFS_ID_CHARS19, MAX_GTFS_ROWS19, MAX_GTFS_TIME_SECS19, MAX_NEXT_CHANGE_DAYS19,
+    MAX_OPENING_HOURS_CHARS19, MAX_OPENING_RANGES19, MAX_OPENING_RULES19, MAX_RING_SERIES19,
+    MAX_SERVICE_SPAN_DAYS19, MAX_TZ_COMPILE_YEARS19, MAX_TZ_ENTRIES19, MAX_TZ_SOURCE_CHARS19,
+    MAX_TZ_SOURCE_LINES19, MAX_TZ_TRANSITIONS19, MAX_TZ_ZONE_LINES19, MAX_UNIX_MAGNITUDE19,
+    MAX_WIRE_BYTES19, PROTO_DURATION_MAX19, PROTO_TIMESTAMP_MAX19, PROTO_TIMESTAMP_MIN19,
+    TZ_MAX_YEAR19, TZ_MIN_YEAR19,
+};
+
+pub use leap20::{
+    accumulated_gdd20, add_velocities20, age_from_ratio20, altitude_rate_gain20,
+    annual_mean_insolation20, ar_ar_age_years20, barker_time_secs20, bateman_chain20,
+    beta_from_rapidity20, callippic_position20, chilling_hours20, climatic_precession20,
+    concordia_point20, contracted_length20, cooling_degree_days20, coordinate_time20,
+    daily_insolation20, daughter_parent_ratio20, dew_point_c20, dilated_survival20,
+    dionysian_cycles20, discordance_percent20, discordia_upper_intercept20, distance_factor20,
+    diurnal_range_stats20, doomsday_weekday20, doomsday_weekday_of_date20, doppler_factor20,
+    earth_history_calendar20, earth_history_fraction20, eccentric_anomaly_from_true20,
+    equilibrium_kind20, escape_speed20, flown_clock_ns20, format_age_ma20, freeze_thaw_cycles20,
+    frost_free_season20, gdd_reached_day20, geo_unit_at_ma20, geo_unit_by_name20,
+    geo_units_at_ma20, geometric_day_length_hours20, gps_rate_budget20, gravitational_redshift20,
+    growing_degree_days20, growing_degree_days_sine20, growing_season20, heat_index_f20,
+    heating_degree_days20, hill_radius_m20, hohmann_transfer20, humidex20, hyperbolic_anomaly20,
+    hyperbolic_true_anomaly20, ingrowth_time20, isochron_fit20, julian_period_from_cycles20,
+    julian_period_year20, k_ar_age_years20, k_ar_ratio20, kepler_eccentric_anomaly20,
+    lorentz_gamma20, mean_anomaly20, mean_chron_duration_ma20, mean_motion20,
+    milankovitch_elements20, nearest_period_boundary20, orbital_period_secs20, orbital_radius20,
+    pb207_pb206_age_years20, phase_wait_secs20, polarity_at_ma20,
+    pole_equator_crossover_obliquity20, proper_time20, rapidity20, reversals_between_ma20,
+    roche_limit_m20, rocket_after_proper20, rocket_flip_and_burn20, rocket_to_beta20,
+    schwarzschild_rate20, seasonal_contrast20, solar_declination_deg20, summer_half_insolation20,
+    synodic_period_secs20, time_of_flight_secs20, transient_activity_ratio20, transverse_doppler20,
+    true_anomaly20, true_anomaly_from_eccentric20, twin_paradox20, utah_chill_total20,
+    utah_chill_unit20, vis_viva_speed20, wind_chill_f20, ConcordiaPoint20, DayTemps20,
+    DecaySystem20, Equilibrium20, EraSystem20, GeoRank20, GeoUnit20, GpsRateBudget20,
+    HohmannTransfer20, IsochronFit20, IsochronPoint20, OrbitalElements20, Polarity20,
+    PolarityChron20, RocketFlight20, AU_METRES20, EARTH_MU20, EARTH_RADIUS20, GEOLOGIC_EONS20,
+    GEOLOGIC_EPOCHS20, GEOLOGIC_ERAS20, GEOLOGIC_PERIODS20, JULIAN_PERIOD_YEARS20,
+    JULIAN_YEAR_SECS20, MAX_AGE_MA20, MAX_CHAIN_MEMBERS20, MAX_INSOLATION_SAMPLES20,
+    MAX_ISOCHRON_POINTS20, MAX_KEPLER_ECC20, MAX_TEMP_DAYS20, POLARITY_CHRONS20, SOLAR_CONSTANT20,
+    SPEED_OF_LIGHT20, STANDARD_GRAVITY20, SUN_MU20, U238_U23520,
+};
+
+pub use leap21::{
+    acceleration_transition_redshift21, age_at_redshift_gyr21, age_fraction_at_redshift21,
+    age_of_universe_gyr21, age_replacement_cost_rate21, all_red_interval_secs21,
+    allen_cunneen_mean_wait21, angular_diameter_distance_mpc21, angular_scale_kpc_per_arcsec21,
+    audio_buffer_latency_ms21, audio_frames_for_ms21, availability21, availability_from_downtime21,
+    availability_nines21, baud_error_ppm21, baud_error_tolerable21, binary_roemer_delay_secs21,
+    burn_in_benefit21, can_bus_load21, can_frame_bits21, cepheid_abs_mag21, cepheid_distance_pc21,
+    cmb_temperature_k21, comoving_distance_mpc21, coordination_offset_secs21,
+    cosmology_distance_modulus21, critical_density_kg_m3_21, deceleration_parameter21,
+    degree_of_saturation21, density_ratio_from_pulsation21, dilemma_zone_m21,
+    distance_from_modulus_pc21, distance_modulus21, downtime_secs_per_year21,
+    duty_cycle_messages_per_hour21, duty_cycle_min_interval_ms21, effective_fps21,
+    einstein_delay_secs21, erlang_b21, erlang_c21, event_horizon_mpc21, expansion_rate_e21,
+    expected_shortage21, fit_from_mtbf_hours21, foreground_background_response21,
+    frame_duration_ms21, frame_intervals_spanned21, gamma21, gap_acceptance_capacity_veh_h21,
+    glitch_recovery21, green_splits_secs21, hubble_at_redshift21, hubble_distance_mpc21,
+    hubble_time_gyr21, i2c_max_pullup_ohms21, i2c_rise_time_ns21, i2c_transfer_secs21,
+    incremental_delay_secs21, input_lag_total_ms21, k_out_of_n_reliability21, kingman_mean_wait21,
+    lane_capacity_veh_h21, level_of_service21, littles_law_number21, littles_law_time21,
+    ln_gamma21, lookback_time_gyr21, lora_max_payload_for_budget21, luminosity_distance_mpc21,
+    main_sequence_lifetime_years21, matter_radiation_equality_redshift21, md1_mean_wait21,
+    mg1_mean_wait21, mm1_metrics21, mm1_prob_wait_over21, mm1_wait_quantile21, mm1k_metrics21,
+    mmc_metrics21, mmc_service_level21, mmc_wait_quantile21, ms_until_vsync21, mtbf_estimate21,
+    mtbf_hours_from_fit21, nr_slot_duration_ms21, nr_subcarrier_spacing_khz21,
+    nr_symbol_duration_us21, nyquist_hz21, offered_load_erlangs21, omega_m_at_redshift21,
+    operational_availability21, optimal_replacement_age21, parallel_reliability21,
+    parallel_units_needed21, particle_horizon_mpc21, pcm_bitrate21, pedestrian_clearance_secs21,
+    pedestrian_phase_secs21, poisson_cdf21, priority_mean_waits21, processor_sharing_response21,
+    pulldown_video_fps21, pulsar_age_for_braking21, pulsar_braking_index21, pulsar_by_name21,
+    pulsar_characteristic_age_years21, pulsar_death_parameter21, pulsar_light_cylinder_m21,
+    pulsar_next_pulse_unix21, pulsar_pdot_after_years21, pulsar_period_after_years21,
+    pulsar_phase21, pulsar_rotational_energy_j21, pulsar_spindown_luminosity_w21, pulsar_state21,
+    pulsar_surface_field_gauss21, pulsation_constant_days21, pulse_toa_residual_secs21, pwm_duty21,
+    pwm_resolution_bits21, queue_at_end_of_red21, queue_clearance_secs21,
+    redshift_drift_cm_s_per_decade21, redshift_of_cmb_temperature21, redshift_of_scale_factor21,
+    renewal_expected21, resampled_frames21, residual_queue_veh21, roche_lobe_fraction21,
+    rr_lyrae_abs_mag21, run_to_failure_cost_rate21, sample_clock_drift_samples21, scale_factor21,
+    secs_per_sample_slip21, series_reliability21, servers_for_service_level21, servo_angle_deg21,
+    servo_pulse_us21, shapiro_delay_secs21, shutter_angle_deg21, shutter_exposure_ms21,
+    signal_plan21, spares_needed21, spi_transfer_secs21, sqrt_staffing21, startup_lost_time_secs21,
+    stellar_luminosity_solar21, transverse_comoving_distance_mpc21, trunks_for_blocking21,
+    tx_charge_mah21, uart_actual_baud21, uart_best_divider21, uniform_delay_secs21,
+    webster_cycle_secs21, yellow_interval_secs21, Bathtub21, BathtubPhase21, Cosmology21,
+    FiniteQueue21, I2cMode21, LevelOfService21, LoraConfig21, PriorityClass21,
+    PulsarCatalogueEntry21, PulsarState21, QueueMetrics21, SignalPhase21, SignalPlan21,
+    UartConfig21, Weibull21, JULIAN_YEAR_SECS21, MAX_ITEMS21, MAX_REDSHIFT21, MAX_SERVERS21,
+    MAX_TEXT21, MAX_UNIX_MAGNITUDE21, PARSEC_M21, PULLDOWN_FIELDS21, PULSAR_CATALOGUE21,
+    PULSAR_INERTIA21, SOLAR_GM_OVER_C3_SECS21, SPEED_OF_LIGHT21,
+};
+pub use leap22::{
+    accelerated_aging_factor22, accumulation_ratio22, activation_energy_from_rates22,
+    adjusted_body_weight22, arrhenius_k22, arrhenius_rate_ratio22, auc_tau_steady22, average_css22,
+    battery_pack22, bioavailability_from_auc22, biot_number22, bsa_mosteller22, c_rate_current22,
+    c_rate_of_current22, capacity_after_cycles22, cc_cv_total_time22, charge_time_cc22,
+    charge_time_from_power22, clearance_from_vd_ke22, cockcroft_gault22, conc_after_doses22,
+    conduction_flux_w_m2_22, conduction_time_secs22, coulomb_count_soc22, cv_charge_added_ah22,
+    cv_taper_current22, cv_time_to_current22, cycles_to_capacity_fraction22, d_at_temp22,
+    d_value_time22, degree_minutes_above22, delayed_trough22, depth_of_discharge22,
+    discharge_time_hours22, dose_for_target_peak22, dose_schedule22, dosing_interval_for_ratio22,
+    elimination_rate_from_half_life22, energy_density_wh_l22, energy_wh22,
+    equivalent_full_cycles22, equivalent_time_at_ref22, f0_integral22, flip_flop22,
+    fourier_number22, fraction_steady_state_at22, half_cooling_time22, half_life_from_rate22,
+    half_life_from_two_concs22, heating_time_secs22, hepatic_clearance22,
+    ideal_body_weight_devine22, infusion_conc22, infusion_css22, infusion_stop_conc22,
+    internal_heating_w22, iv_bolus_auc22, iv_bolus_auc_to_time22, iv_bolus_conc22,
+    ke_from_clearance_vd22, ke_from_two_concs22, layer_resistance22, lethality_integral22,
+    lethality_rate22, loading_dose22, log_reduction22, lumped_tau_secs22, lumped_valid22,
+    maintenance_dose_rate22, mean_kinetic_temp_c22, newton_k_from_reading22, newton_rate22,
+    newton_temp22, newton_time_to_temp22, oral_cmax22, oral_conc22, oral_tmax22,
+    pasteurization_units22, peak_trough_ratio22, penetration_depth_m22, peukert_capacity_ah22,
+    peukert_exponent_from_tests22, peukert_runtime_hours22, q10_from_rates22, radiative_power_w22,
+    ragone_time_hours22, round_trip_efficiency22, runtime_from_power22,
+    self_discharge_half_life_months22, self_discharge_soc22, sensible_heat_j22,
+    shelf_life_at_temp_q10_22, slab_centre_ratio22, soc_after_discharge22,
+    soc_exponential_charge22, specific_energy_wh_kg22, specific_power_w_kg22,
+    steady_state_peak_trough22, survivors22, terminal_half_life22, terminal_voltage22,
+    thermal_diffusivity22, time_to_conc_decay22, time_to_fraction_steady_state22,
+    time_to_soc_exponential22, two_compartment_auc22, two_compartment_conc22,
+    two_compartment_mrt22, u_value22, vd_from_clearance_ke22, vss_from_mrt_clearance22,
+    washout_time22, BatteryPack22, PeakTrough22, F0_REFERENCE_C22, F0_Z_C22, GAS_CONSTANT22,
+    MAX_DOSES22, MAX_ITEMS22, MAX_UNIX_MAGNITUDE22, PU_REFERENCE_C22, PU_Z_C22, STEFAN_BOLTZMANN22,
+};
+pub use leap22b::{
+    a_weighting_db22, absorption_for_rt60_22, active_sonar_margin_db22, alias_freq_hz22,
+    aperture_gain22, axial_modes22, bandwidth_for_resolution22, beamwidth_deg22, beat_freq22,
+    blind_range_m22, bode_mag_first_order22, bode_mag_second_order22, bode_phase_first_order_deg22,
+    bode_phase_second_order_deg22, cents_between22, chirp_slope_hz_s22, closed_pipe_freq22,
+    comb_notch_freq22, comb_peak_freq22, critical_distance_m22, damped_freq_rad_s22,
+    db_from_linear22, decay_ratio22, delay_margin_secs22, delay_ms_for_distance22,
+    delay_ms_for_samples22, discrete_pole22, doppler_shift_hz22, doppler_sound22,
+    echo_distance_m22, echo_time_secs22, ess_parabola22, ess_ramp22, ess_step22, eyring_rt60_22,
+    first_order_bandwidth_hz22, first_order_rise_time22, first_order_settling_time22,
+    first_order_step22, first_order_time_to_fraction22, fmcw_beat_hz22, fmcw_range_m22,
+    fopdt_step22, freq_from_wavelength22, gain_crossover_first_order22, gain_margin_db22,
+    haas_zone22, integrator_windup_time22, lead_centre_freq_rad_s22, lead_max_phase_deg22,
+    leq_db22, lidar_tof_ns22, linear_from_db22, log_decrement22, mach_number22,
+    max_unambiguous_range_m22, max_unambiguous_velocity22, mean_free_path_m22, midi_from_freq22,
+    millington_sette_rt60_22, natural_freq_from_damped22, node_spacing_m22, note_freq22,
+    octave_band_edges22, open_pipe_freq22, overshoot_fraction22, passive_sonar_margin_db22,
+    peak_time_secs22, period_ms22, phase_lag_delay_deg22, pressure_from_spl22,
+    prf_for_unambiguous_range22, pulse_compression_gain22, pulse_energy_j22, pulses_in_dwell22,
+    radar_avg_power_w22, radar_duty_cycle22, radar_max_range_m22, radar_range_m22,
+    radar_received_power_w22, radar_two_way_secs22, range_resolution_m22, ratio_from_cents22,
+    reflections_per_sec22, resonant_freq_rad_s22, resonant_peak22, room_constant22,
+    room_mode_freq22, sabine_rt60_22, sabine_rt60_with_speed22, samples_for_delay22,
+    samples_per_time_constant22, schroeder_freq22, second_order_bandwidth_rad_s22,
+    second_order_metrics22, second_order_poles22, second_order_rise_time22,
+    second_order_settling_time22, second_order_step22, slew_limited_position22, slew_time_secs22,
+    sonar_range_m22, sonar_speed_mackenzie22, sonar_transmission_loss_db22, speed_of_sound_air22,
+    speed_of_sound_linear22, spl_at_distance22, spl_from_pressure22, spl_sum22, string_freq22,
+    string_tension22, tau_from_bandwidth_hz22, third_octave_band_edges22, thorp_absorption_db_km22,
+    velocity_from_doppler22, velocity_resolution22, wavelength_m22, zeta_from_log_decrement22,
+    zeta_from_overshoot22, ziegler_nichols_reaction22, ziegler_nichols_ultimate22,
+    zoh_equivalent_delay_secs22, HaasZone22, PidGains22, SecondOrderMetrics22, ZnController22,
+    MAX_ITEMS22B, MAX_MODE22, SPEED_OF_LIGHT22, SPL_REFERENCE_PA22,
 };

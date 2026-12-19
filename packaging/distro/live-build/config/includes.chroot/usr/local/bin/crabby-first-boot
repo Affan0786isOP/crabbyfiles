@@ -126,9 +126,19 @@ fi
 command -v crabby-installer >/dev/null 2>&1 || command -v crabbyfiles >/dev/null 2>&1 || exit 0
 STATE_DIR="$CONFIG_BASE/crabby"
 DONE="$STATE_DIR/first-boot-done"
-# A symlinked state dir would redirect the lock and done marker
-# outside the home (persistence-home threat model): refuse it,
-# same rule as every sibling wrapper.
+# A symlinked config base or state dir would redirect the lock
+# and done marker outside the home (persistence-home threat
+# model; ~/.config as a dotfiles symlink): refuse any symlinked
+# component of the spelled state path below the home.
+_check="$CONFIG_BASE"
+while [ "$_check" != "/" ] && [ -n "$_check" ]; do
+  [ -L "$_check" ] && exit 0
+  case "$_check" in
+    "${HOME:-}"|"${HOME:-}/.config") break ;;
+  esac
+  _check=${_check%/*}
+  [ -n "$_check" ] || _check="/"
+done
 [ -L "$STATE_DIR" ] && exit 0
 # A symlinked done marker counts as consumed: never write through it.
 if [ -e "$DONE" ] || [ -L "$DONE" ]; then exit 0; fi

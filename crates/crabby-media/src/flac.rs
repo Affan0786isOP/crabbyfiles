@@ -174,7 +174,14 @@ impl FlacDecoder {
         let mut pos = 4usize;
         let mut streaminfo: Option<(AudioFormat, u32, Option<u64>)> = None;
         let mut seek_table = Vec::new();
+        let mut block_count = 0usize;
         loop {
+            block_count += 1;
+            if block_count > 10_000 {
+                return Err(DecodeError::Invalid(
+                    "FLAC has too many metadata blocks".into(),
+                ));
+            }
             let header = *data
                 .get(pos)
                 .ok_or_else(|| DecodeError::Invalid("FLAC metadata truncated".into()))?;
@@ -189,8 +196,18 @@ impl FlacDecoder {
                 .ok_or_else(|| DecodeError::Invalid("FLAC metadata block truncated".into()))?;
             match block_type {
                 0 => {
-                    if body.len() < 34 {
-                        return Err(DecodeError::Invalid("FLAC STREAMINFO too small".into()));
+                    if streaminfo.is_some() {
+                        return Err(DecodeError::Invalid("FLAC has duplicate STREAMINFO".into()));
+                    }
+                    if block_count != 1 {
+                        return Err(DecodeError::Invalid(
+                            "FLAC STREAMINFO is not the first metadata block".into(),
+                        ));
+                    }
+                    if body.len() != 34 {
+                        return Err(DecodeError::Invalid(
+                            "FLAC STREAMINFO is not 34 bytes".into(),
+                        ));
                     }
                     let rate = ((body[10] as u32) << 12)
                         | ((body[11] as u32) << 4)
@@ -202,8 +219,15 @@ impl FlacDecoder {
                         | ((body[15] as u64) << 16)
                         | ((body[16] as u64) << 8)
                         | (body[17] as u64);
-                    if rate == 0 {
-                        return Err(DecodeError::Invalid("FLAC sample rate is 0".into()));
+                    if !(1_000..=768_000).contains(&rate) {
+                        return Err(DecodeError::Invalid(format!(
+                            "FLAC sample rate {rate} Hz out of range"
+                        )));
+                    }
+                    if !(4..=32).contains(&bps) {
+                        return Err(DecodeError::Invalid(format!(
+                            "FLAC bits per sample {bps} out of range"
+                        )));
                     }
                     streaminfo = Some((
                         AudioFormat {
@@ -216,13 +240,22 @@ impl FlacDecoder {
                 }
                 3 => {
                     for point in body.chunks_exact(18) {
+                        if seek_table.len() >= 100_000 {
+                            break;
+                        }
                         let sample = u64::from_be_bytes(point[0..8].try_into().unwrap());
                         if sample == u64::MAX {
                             continue; // placeholder point
                         }
+                        let offset = u64::from_be_bytes(point[8..16].try_into().unwrap());
+                        // A seek offset past the file can only
+                        // fake a position; drop the point.
+                        if offset > data.len() as u64 {
+                            continue;
+                        }
                         seek_table.push(SeekPoint {
                             sample,
-                            offset: u64::from_be_bytes(point[8..16].try_into().unwrap()),
+                            offset,
                             frame_samples: u16::from_be_bytes([point[16], point[17]]),
                         });
                     }
@@ -379,6 +412,20 @@ impl FlacDecoder {
             }
         }
         let eff_bps = bps - wasted;
+        // Reconstructed samples must fit the coded range;
+        // a residual stream that explodes past it is corrupt,
+        // not loud audio (and must not overflow i64).
+        let range_check = |v: i128| -> DecodeResult<i64> {
+            let lo = -(1i128 << (eff_bps - 1));
+            let hi = (1i128 << (eff_bps - 1)) - 1;
+            if (lo..=hi).contains(&v) {
+                Ok(v as i64)
+            } else {
+                Err(DecodeError::Invalid(
+                    "FLAC reconstructed sample out of range".into(),
+                ))
+            }
+        };
         let mut samples: Vec<i64> = Vec::with_capacity(block_size);
         if sub_type == 0 {
             // Constant.
@@ -394,26 +441,34 @@ impl FlacDecoder {
             if order > 4 {
                 return Err(DecodeError::Invalid("FLAC fixed order > 4".into()));
             }
+            if order > block_size {
+                return Err(DecodeError::Invalid(
+                    "FLAC fixed order exceeds block size".into(),
+                ));
+            }
             for _ in 0..order {
                 samples.push(br.signed(eff_bps)?);
             }
             let residual = decode_residual(br, block_size, order)?;
             for (i, r) in residual.into_iter().enumerate() {
                 let n = order + i;
-                let pred = match order {
+                let s = |i: usize| samples[i] as i128;
+                let pred: i128 = match order {
                     0 => 0,
-                    1 => samples[n - 1],
-                    2 => 2 * samples[n - 1] - samples[n - 2],
-                    3 => 3 * samples[n - 1] - 3 * samples[n - 2] + samples[n - 3],
-                    _ => {
-                        4 * samples[n - 1] - 6 * samples[n - 2] + 4 * samples[n - 3]
-                            - samples[n - 4]
-                    }
+                    1 => s(n - 1),
+                    2 => 2 * s(n - 1) - s(n - 2),
+                    3 => 3 * s(n - 1) - 3 * s(n - 2) + s(n - 3),
+                    _ => 4 * s(n - 1) - 6 * s(n - 2) + 4 * s(n - 3) - s(n - 4),
                 };
-                samples.push(pred + r);
+                samples.push(range_check(pred + r as i128)?);
             }
         } else if sub_type >= 0b100000 {
             let order = (sub_type & 0b011111) as usize + 1;
+            if order > block_size {
+                return Err(DecodeError::Invalid(
+                    "FLAC LPC order exceeds block size".into(),
+                ));
+            }
             for _ in 0..order {
                 samples.push(br.signed(eff_bps)?);
             }
@@ -430,9 +485,9 @@ impl FlacDecoder {
             let residual = decode_residual(br, block_size, order)?;
             for (i, r) in residual.into_iter().enumerate() {
                 let n = order + i;
-                let mut pred: i64 = 0;
+                let mut pred: i128 = 0;
                 for (j, c) in coeffs.iter().enumerate() {
-                    pred += c * samples[n - 1 - j];
+                    pred += *c as i128 * samples[n - 1 - j] as i128;
                 }
                 // Arithmetic shift; negative shift means left shift.
                 let pred = if shift >= 0 {
@@ -440,7 +495,7 @@ impl FlacDecoder {
                 } else {
                     pred << (-shift)
                 };
-                samples.push(pred + r);
+                samples.push(range_check(pred + r as i128)?);
             }
         } else {
             return Err(DecodeError::Invalid(format!(
@@ -461,8 +516,17 @@ impl FlacDecoder {
         // Skip any padding/garbage by scanning for frame sync; ID3v1
         // trailers and trailing junk end the stream cleanly.
         let mut at = self.cursor;
+        // No frame decoded yet and none in reach: that is a
+        // corrupt/truncated stream, not a clean empty one
+        // (a claimed total must not read as silent EOF).
+        let never_decoded = self.position == 0 && self.cursor == self.frames_start;
         loop {
             if at + 4 > self.data.len() {
+                if never_decoded && self.total_samples != Some(0) {
+                    return Err(DecodeError::Invalid(
+                        "FLAC stream has no audio frames".into(),
+                    ));
+                }
                 self.eof = true;
                 return Ok(0);
             }
@@ -471,6 +535,9 @@ impl FlacDecoder {
             }
             at += 1;
             if at - self.cursor > 65536 {
+                if never_decoded {
+                    return Err(DecodeError::Invalid("FLAC frame sync not found".into()));
+                }
                 self.eof = true;
                 return Ok(0);
             }
@@ -525,8 +592,8 @@ impl FlacDecoder {
                 for i in 0..header.block_size {
                     let left = channel_samples[0][i];
                     let right = left - channel_samples[1][i];
-                    self.pending.push(left as f32 * scale);
-                    self.pending.push(right as f32 * scale);
+                    self.pending.push((left as f32 * scale).clamp(-1.0, 1.0));
+                    self.pending.push((right as f32 * scale).clamp(-1.0, 1.0));
                 }
             }
             9 => {
@@ -534,8 +601,8 @@ impl FlacDecoder {
                 for i in 0..header.block_size {
                     let right = channel_samples[1][i];
                     let left = right + channel_samples[0][i];
-                    self.pending.push(left as f32 * scale);
-                    self.pending.push(right as f32 * scale);
+                    self.pending.push((left as f32 * scale).clamp(-1.0, 1.0));
+                    self.pending.push((right as f32 * scale).clamp(-1.0, 1.0));
                 }
             }
             10 => {
@@ -545,14 +612,15 @@ impl FlacDecoder {
                     let mid = (channel_samples[0][i] << 1) | (side & 1);
                     let left = (mid + side) >> 1;
                     let right = (mid - side) >> 1;
-                    self.pending.push(left as f32 * scale);
-                    self.pending.push(right as f32 * scale);
+                    self.pending.push((left as f32 * scale).clamp(-1.0, 1.0));
+                    self.pending.push((right as f32 * scale).clamp(-1.0, 1.0));
                 }
             }
             _ => {
                 for i in 0..header.block_size {
                     for ch in 0..channels {
-                        self.pending.push(channel_samples[ch][i] as f32 * scale);
+                        self.pending
+                            .push((channel_samples[ch][i] as f32 * scale).clamp(-1.0, 1.0));
                     }
                 }
             }
@@ -583,7 +651,7 @@ fn decode_residual(
     }
     let per_partition = block_size / partitions;
     let escape = (1u64 << param_bits) - 1;
-    let mut out = Vec::with_capacity(block_size - predictor_order);
+    let mut out = Vec::with_capacity(block_size.saturating_sub(predictor_order));
     for p in 0..partitions {
         let count = if p == 0 {
             per_partition
@@ -643,8 +711,14 @@ impl Decoder for FlacDecoder {
         let mut start_offset = self.frames_start;
         for point in &self.seek_table {
             if point.sample <= target && point.sample >= start_sample {
-                start_sample = point.sample;
-                start_offset = self.frames_start + point.offset as usize;
+                if let Some(off) = self
+                    .frames_start
+                    .checked_add(point.offset as usize)
+                    .filter(|off| *off <= self.data.len())
+                {
+                    start_sample = point.sample;
+                    start_offset = off;
+                }
             }
         }
         // If we are already closer (and not past target), stay.

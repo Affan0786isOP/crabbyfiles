@@ -28,7 +28,7 @@ def make_pe(size=8192):
     data[0:2] = b"MZ"
     struct.pack_into("<I", data, 0x3C, 128)
     data[128:132] = b"PE\x00\x00"
-    struct.pack_into("<HHIIIHH", data, 132, 0x8664, 1, 0, 0, 0, 240, 0)
+    struct.pack_into("<HHIIIHH", data, 132, 0x8664, 1, 0, 0, 0, 240, 0x0002)
     struct.pack_into("<H", data, 152, 0x20B)
     return bytes(data)
 
@@ -289,6 +289,32 @@ class WingetGeneratorTests(unittest.TestCase):
     def test_regeneration_over_regular_files_still_works(self):
         self.assertEqual(self.run_gen(), 0)
         self.assertEqual(self.run_gen(), 0)
+
+
+    def test_wrong_arch_dll_and_truncated_sections_refused(self):
+        # Manifest declares x64: ARM64/x86 PEs, a DLL, and a
+        # section table that does not fit must all refuse.
+        for mutate in (
+                lambda d: struct.pack_into("<H", d, 132, 0xAA64),
+                lambda d: struct.pack_into("<H", d, 132, 0x014C),
+                lambda d: struct.pack_into("<H", d, 150, 0x2002),
+                lambda d: struct.pack_into("<H", d, 150, 0x0000)):
+            data = bytearray(make_pe())
+            mutate(data)
+            self.installer.write_bytes(bytes(data))
+            self.assertEqual(self.run_gen(), 1)
+        # 96 sections' table does not fit a 4096-byte file.
+        data = bytearray(make_pe(4096))
+        struct.pack_into("<H", data, 134, 96)
+        self.installer.write_bytes(bytes(data))
+        self.assertEqual(self.run_gen(), 1)
+        self.assertFalse(self.out.exists())
+
+    def test_empty_optional_args_do_not_skip_cross_checks(self):
+        for extra in (("--sha256sums", ""), ("--repo-root", "")):
+            self.assertEqual(self.run_gen(*extra), 1, extra)
+        self.assertEqual(self.run_gen(out=""), 1)
+        self.assertFalse(self.out.exists())
 
 
 if __name__ == "__main__":

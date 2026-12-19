@@ -42,10 +42,12 @@ use crate::a11y::{a11y_summary, audit_accessibility, A11yReport};
 use crate::annotations::{
     annotation_summary, scan_annotations, AnnotationOptions, AnnotationReport,
 };
+use crate::bidi::{bidi_report, BidiReport};
 use crate::brackets::{diagnose as diagnose_brackets, BracketDiagnosis, DiagnoseOptions};
 use crate::breadcrumbs::{breadcrumb_trail, Crumb};
 use crate::colors::{color_summary, scan_colors, ColorScan, ColorScanOptions};
 use crate::column::ColumnSelection;
+use crate::completion::{completion_report, CompletionReport};
 use crate::conflicts::{conflict_report, ConflictReport};
 use crate::diff::{diff_texts, DiffStats};
 use crate::emmet::{expand as expand_emmet, Expansion};
@@ -57,6 +59,13 @@ use crate::guides::{indent_guides, whitespace_marks, LineGuides, WhitespaceMark,
 use crate::heading_ops::{generate_toc, heading_report, HeadingReport, TocOptions};
 use crate::keymap::{plan_keymap, KeymapPlan};
 use crate::largefile::{index_stats, IndexStats, LargeFilePolicy};
+use crate::leap15::{
+    multi_search, normalization_report, width_report, word_segment_report, AcOptions, AcReport,
+    NormalizationReport, WidthReport, WordSegReport,
+};
+use crate::leap16::{
+    code_metrics, find_clones, parse_gitignore, CloneOptions, CloneReport, CodeMetrics, IgnoreAudit,
+};
 use crate::links::{audit_links, link_summary, LinkReport};
 use crate::macros::{expand_macro, MacroLibrary, PlaybackPlan};
 use crate::merge3::{merge3, MergeOptions, MergeOutcome};
@@ -77,6 +86,7 @@ use crate::syntax_tree::{parse as parse_syntax_tree, TreeStats as SyntaxTreeStat
 use crate::table::{detect_delimiter, parse_table, TableReport};
 use crate::table_ops::{infer_schema, ColumnSchema};
 use crate::textobjects::{expand_selection, text_object, Scope, TextObjectKind};
+use crate::tsquery::{query_report as ts_query_report, QueryReport};
 use crate::unicode_audit::{audit_unicode, UnicodeAudit};
 use crate::{Document, Editor};
 use std::path::{Path, PathBuf};
@@ -994,6 +1004,76 @@ impl AgentApi {
             info(
                 "semantic_tokens_tab",
                 "LSP semantic-token classification report for a tab (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "bidi_report_tab",
+                "Bidirectional layout report for a tab: rtl chars, levels, runs (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "completion_report_tab",
+                "Local completion report at a tab caret: harvested/returned counts (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "ts_query_tab",
+                "Tree-sitter-style structural query match counts for a tab (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "normalization_report_tab",
+                "Unicode normalization audit of a tab: combining/precomposed/Hangul counts, NFC/NFD state (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "word_segment_report_tab",
+                "UAX #29 word segmentation counts for a tab (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "width_report_tab",
+                "Display-width audit of a tab: lines, max width, wide/zero-width chars (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "multi_search_tab",
+                "Aho-Corasick multi-pattern search in a tab: total and per-pattern counts (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "code_metrics_tab",
+                "Code metrics for a tab: functions, cyclomatic complexity, nesting, maintainability (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "clone_report_tab",
+                "Duplicated-block (clone) report for a tab: groups, occurrences, duplication percent (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "gitignore_audit_tab",
+                "Audit paths against a tab parsed as .gitignore: ignored/allowed counts with deciding rules (body grant; audited counts only, never the paths)",
                 p.can_read_body,
                 false,
                 body_reason.clone(),
@@ -3089,6 +3169,239 @@ impl AgentApi {
         Ok(report)
     }
 
+    /// Bidi layout report for a tab (Leap-14). Body grant;
+    /// audit counts only.
+    pub fn bidi_report_tab(&mut self, tab: usize, now: i64) -> Result<BidiReport, String> {
+        self.body_gate("bidi_report_tab", tab, now)?;
+        self.doc_or_err("bidi_report_tab", tab, now)?;
+        let report = bidi_report(&self.editor.tabs[tab].text);
+        self.log(
+            now,
+            "bidi_report_tab",
+            format!("bidi tab {tab}: {}", report.summary()),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
+    /// Local completion report at the tab caret (Leap-14).
+    /// Body grant; audit counts only, never labels/prefix.
+    pub fn completion_report_tab(
+        &mut self,
+        tab: usize,
+        now: i64,
+    ) -> Result<CompletionReport, String> {
+        self.body_gate("completion_report_tab", tab, now)?;
+        self.doc_or_err("completion_report_tab", tab, now)?;
+        let doc = &self.editor.tabs[tab];
+        let report = completion_report(&doc.text, doc.cursor);
+        self.log(
+            now,
+            "completion_report_tab",
+            format!("completion tab {tab}: {}", report.summary()),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
+    /// Tree-sitter-style structural query over a tab (Leap-14).
+    /// Body grant; audit counts only, never the query text.
+    pub fn ts_query_tab(
+        &mut self,
+        tab: usize,
+        query: &str,
+        now: i64,
+    ) -> Result<QueryReport, String> {
+        self.body_gate("ts_query_tab", tab, now)?;
+        self.doc_or_err("ts_query_tab", tab, now)?;
+        let text = &self.editor.tabs[tab].text;
+        let tree = parse_syntax_tree(text).map_err(|e| e)?;
+        let report = ts_query_report(query, &tree, text).map_err(|e| {
+            self.log(
+                now,
+                "ts_query_tab",
+                format!("ts query on tab {tab}: invalid query"),
+                false,
+                "no state changed",
+            );
+            e
+        })?;
+        self.log(
+            now,
+            "ts_query_tab",
+            format!("ts query tab {tab}: {}", report.summary()),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
+    /// Unicode normalization audit of a tab (Leap-15). Body
+    /// grant; audit counts only, never the text.
+    pub fn normalization_report_tab(
+        &mut self,
+        tab: usize,
+        now: i64,
+    ) -> Result<NormalizationReport, String> {
+        self.body_gate("normalization_report_tab", tab, now)?;
+        self.doc_or_err("normalization_report_tab", tab, now)?;
+        let report = normalization_report(&self.editor.tabs[tab].text);
+        self.log(
+            now,
+            "normalization_report_tab",
+            format!("normalization tab {tab}: {}", report.summary()),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
+    /// UAX #29 word segmentation counts for a tab (Leap-15).
+    /// Body grant; audit counts only.
+    pub fn word_segment_report_tab(
+        &mut self,
+        tab: usize,
+        now: i64,
+    ) -> Result<WordSegReport, String> {
+        self.body_gate("word_segment_report_tab", tab, now)?;
+        self.doc_or_err("word_segment_report_tab", tab, now)?;
+        let report = word_segment_report(&self.editor.tabs[tab].text);
+        self.log(
+            now,
+            "word_segment_report_tab",
+            format!("word segments tab {tab}: {}", report.summary()),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
+    /// Display-width audit of a tab (Leap-15). Body grant;
+    /// audit counts only.
+    pub fn width_report_tab(&mut self, tab: usize, now: i64) -> Result<WidthReport, String> {
+        self.body_gate("width_report_tab", tab, now)?;
+        self.doc_or_err("width_report_tab", tab, now)?;
+        let report = width_report(&self.editor.tabs[tab].text, 4);
+        self.log(
+            now,
+            "width_report_tab",
+            format!("width tab {tab}: {}", report.summary()),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
+    /// Aho-Corasick multi-pattern search in a tab (Leap-15).
+    /// Body grant; audit counts only, never the patterns or
+    /// matched text.
+    pub fn multi_search_tab(
+        &mut self,
+        tab: usize,
+        patterns: &[&str],
+        now: i64,
+    ) -> Result<AcReport, String> {
+        self.body_gate("multi_search_tab", tab, now)?;
+        self.doc_or_err("multi_search_tab", tab, now)?;
+        let report = multi_search(&self.editor.tabs[tab].text, patterns, AcOptions::default())
+            .map_err(|e| {
+                self.log(
+                    now,
+                    "multi_search_tab",
+                    format!("multi search on tab {tab}: invalid patterns"),
+                    false,
+                    "no state changed",
+                );
+                e
+            })?;
+        self.log(
+            now,
+            "multi_search_tab",
+            format!("multi search tab {tab}: {}", report.summary()),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
+    /// Code metrics for a tab (Leap-16). Body grant; audit
+    /// counts only, never the text or function names.
+    pub fn code_metrics_tab(&mut self, tab: usize, now: i64) -> Result<CodeMetrics, String> {
+        self.body_gate("code_metrics_tab", tab, now)?;
+        self.doc_or_err("code_metrics_tab", tab, now)?;
+        let report = code_metrics(&self.editor.tabs[tab].text);
+        self.log(
+            now,
+            "code_metrics_tab",
+            format!("code metrics tab {tab}: {}", report.summary()),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
+    /// Duplicated-block report for a tab (Leap-16). Body
+    /// grant; audit counts only, never block previews.
+    pub fn clone_report_tab(&mut self, tab: usize, now: i64) -> Result<CloneReport, String> {
+        self.body_gate("clone_report_tab", tab, now)?;
+        self.doc_or_err("clone_report_tab", tab, now)?;
+        let report = find_clones(&self.editor.tabs[tab].text, CloneOptions::default());
+        self.log(
+            now,
+            "clone_report_tab",
+            format!("clones tab {tab}: {}", report.summary()),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
+    /// Audit `paths` against a tab parsed as `.gitignore`
+    /// (Leap-16). A trailing `/` on a path marks it a
+    /// directory. Body grant; audit counts only, never the
+    /// paths or patterns.
+    pub fn gitignore_audit_tab(
+        &mut self,
+        tab: usize,
+        paths: &[&str],
+        now: i64,
+    ) -> Result<IgnoreAudit, String> {
+        self.body_gate("gitignore_audit_tab", tab, now)?;
+        self.doc_or_err("gitignore_audit_tab", tab, now)?;
+        if paths.is_empty() || paths.len() > crate::leap16::MAX_IGNORE_AUDIT_PATHS {
+            self.log(
+                now,
+                "gitignore_audit_tab",
+                format!("gitignore audit on tab {tab}: invalid path list"),
+                false,
+                "no state changed",
+            );
+            return Err(format!(
+                "path list must hold 1..={} paths",
+                crate::leap16::MAX_IGNORE_AUDIT_PATHS
+            ));
+        }
+        let set = parse_gitignore(&self.editor.tabs[tab].text);
+        let pairs: Vec<(&str, bool)> = paths
+            .iter()
+            .map(|p| match p.strip_suffix('/') {
+                Some(dir) if !dir.is_empty() => (dir, true),
+                _ => (*p, false),
+            })
+            .collect();
+        let report = set.audit(&pairs);
+        self.log(
+            now,
+            "gitignore_audit_tab",
+            format!("gitignore tab {tab}: {}", report.summary()),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
     /// Rename a file-backed tab's file within its own
     /// directory. `new_name` must be a plain basename (no path
     /// separators, no `.`/`..`, no Windows-illegal characters),
@@ -4200,7 +4513,7 @@ mod leap9_agent_tests {
         }
         // 46 catalog entries before Leap-9, +3 = 49, +4 in
         // Leap-10 = 53, +4 in Leap-11 = 57.
-        assert_eq!(names.len(), 63);
+        assert_eq!(names.len(), 73);
     }
 
     #[test]
@@ -4280,7 +4593,7 @@ mod leap10_agent_tests {
         ] {
             assert!(names.contains(&name), "{name}");
         }
-        assert_eq!(names.len(), 63);
+        assert_eq!(names.len(), 73);
     }
 }
 
@@ -4334,7 +4647,7 @@ mod leap11_agent_tests {
         ] {
             assert!(names.contains(&name), "{name}");
         }
-        assert_eq!(names.len(), 63);
+        assert_eq!(names.len(), 73);
     }
 }
 
@@ -4381,7 +4694,7 @@ mod leap12_agent_tests {
         ] {
             assert!(names.contains(&name), "{name}");
         }
-        assert_eq!(names.len(), 63);
+        assert_eq!(names.len(), 73);
     }
 }
 
@@ -4423,6 +4736,131 @@ mod leap13_agent_tests {
         for name in ["syntax_tree_tab", "regex_search_tab", "semantic_tokens_tab"] {
             assert!(names.contains(&name), "{name}");
         }
-        assert_eq!(names.len(), 63);
+        assert_eq!(names.len(), 73);
+    }
+}
+
+#[cfg(test)]
+mod leap14_agent_tests {
+    use super::*;
+
+    #[test]
+    fn leap14_verbs_gated_and_audited_without_text() {
+        let now = 1_700_005_000;
+        let text = "let secretword = compute(secretword);\n";
+        let mut e = Editor::new();
+        e.tabs[0] = Document::from_path(PathBuf::from("/tmp/code.rs"), text.to_string());
+        let mut api = AgentApi::new(e, AgentPermissions::default());
+        assert!(api.bidi_report_tab(0, now).is_err());
+        assert!(api.completion_report_tab(0, now).is_err());
+        assert!(api.ts_query_tab(0, "(identifier) @x", now).is_err());
+
+        let mut e = Editor::new();
+        e.tabs[0] = Document::from_path(PathBuf::from("/tmp/code.rs"), text.to_string());
+        let perms = AgentPermissions {
+            can_read_body: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(e, perms);
+        assert!(api.bidi_report_tab(0, now).unwrap().chars > 0);
+        assert!(api.completion_report_tab(0, now).unwrap().harvested > 0);
+        let q = api.ts_query_tab(0, "(identifier) @x", now).unwrap();
+        assert!(q.matches >= 2);
+        assert!(api.ts_query_tab(0, "(identifier", now).is_err());
+        assert!(api.audit().iter().all(|e| !e.detail.contains("secretword")));
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for name in ["bidi_report_tab", "completion_report_tab", "ts_query_tab"] {
+            assert!(names.contains(&name), "{name}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod leap15_agent_tests {
+    use super::*;
+
+    #[test]
+    fn leap15_verbs_gated_and_audited_without_text() {
+        let now = 1_700_006_000;
+        let text = "let secretword = caf\u{00E9}; // secretword\n";
+        let mut e = Editor::new();
+        e.tabs[0] = Document::from_path(PathBuf::from("/tmp/code.rs"), text.to_string());
+        let mut api = AgentApi::new(e, AgentPermissions::default());
+        assert!(api.normalization_report_tab(0, now).is_err());
+        assert!(api.word_segment_report_tab(0, now).is_err());
+        assert!(api.width_report_tab(0, now).is_err());
+        assert!(api.multi_search_tab(0, &["secretword"], now).is_err());
+
+        let mut e = Editor::new();
+        e.tabs[0] = Document::from_path(PathBuf::from("/tmp/code.rs"), text.to_string());
+        let perms = AgentPermissions {
+            can_read_body: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(e, perms);
+        assert!(api.normalization_report_tab(0, now).unwrap().chars > 0);
+        assert!(api.word_segment_report_tab(0, now).unwrap().words >= 3);
+        assert!(api.width_report_tab(0, now).unwrap().max_width > 0);
+        let r = api
+            .multi_search_tab(0, &["secretword", "caf"], now)
+            .unwrap();
+        assert_eq!(r.total, 3);
+        assert!(api.multi_search_tab(0, &[""], now).is_err());
+        assert!(api.audit().iter().all(|e| !e.detail.contains("secretword")));
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for name in [
+            "normalization_report_tab",
+            "word_segment_report_tab",
+            "width_report_tab",
+            "multi_search_tab",
+        ] {
+            assert!(names.contains(&name), "{name}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod leap16_agent_tests {
+    use super::*;
+
+    #[test]
+    fn leap16_verbs_gated_and_audited_without_text() {
+        let now = 1_700_007_000;
+        let block = "let a1 = f1();\nlet a2 = f2();\nlet a3 = f3();\nlet a4 = f4();\nlet a5 = f5();\nlet a6 = f6();\n";
+        let text = format!("fn secretword() {{\n{block}}}\nfn other() {{\n{block}}}\n*.log\n");
+        let mut e = Editor::new();
+        e.tabs[0] = Document::from_path(PathBuf::from("/tmp/code.rs"), text.clone());
+        let mut api = AgentApi::new(e, AgentPermissions::default());
+        assert!(api.code_metrics_tab(0, now).is_err());
+        assert!(api.clone_report_tab(0, now).is_err());
+        assert!(api.gitignore_audit_tab(0, &["a.log"], now).is_err());
+
+        let mut e = Editor::new();
+        e.tabs[0] = Document::from_path(PathBuf::from("/tmp/code.rs"), text);
+        let perms = AgentPermissions {
+            can_read_body: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(e, perms);
+        let metrics = api.code_metrics_tab(0, now).unwrap();
+        assert_eq!(metrics.functions.len(), 2);
+        let clones = api.clone_report_tab(0, now).unwrap();
+        assert_eq!(clones.groups.len(), 1);
+        let audit = api
+            .gitignore_audit_tab(0, &["secretword.log", "main.rs", "build/"], now)
+            .unwrap();
+        assert_eq!(audit.total, 3);
+        assert_eq!(audit.ignored, 1);
+        assert!(api.gitignore_audit_tab(0, &[], now).is_err());
+        assert!(api.audit().iter().all(|e| !e.detail.contains("secretword")));
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for name in [
+            "code_metrics_tab",
+            "clone_report_tab",
+            "gitignore_audit_tab",
+        ] {
+            assert!(names.contains(&name), "{name}");
+        }
+        assert_eq!(names.len(), 73);
     }
 }

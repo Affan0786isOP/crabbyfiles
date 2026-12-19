@@ -167,10 +167,13 @@ impl BannerQueue {
     /// happened; the notification itself always lives in the
     /// center regardless of banner outcome.
     pub fn offer(&mut self, n: &Notification, now: i64) -> BannerOutcome {
-        // Coalesce same app+title anywhere in the stack.
+        // Sanitize identity first so coalesce/rate-limit compare
+        // the same strings that get stored.
+        let app_id = sanitize_text(&n.app_id, 128, false);
+        let title = sanitize_text(&n.title, MAX_TITLE_CHARS, false);
         let policy = self.policy;
         for banner in self.visible.iter_mut() {
-            if banner.app_id == n.app_id && banner.title == n.title {
+            if banner.app_id == app_id && banner.title == title {
                 banner.count = banner.count.saturating_add(1);
                 banner.notification_id = n.id;
                 if n.urgency > banner.urgency {
@@ -186,9 +189,12 @@ impl BannerQueue {
             }
         }
         for queued in self.queue.iter_mut() {
-            if queued.banner.app_id == n.app_id && queued.banner.title == n.title {
+            if queued.banner.app_id == app_id && queued.banner.title == title {
                 queued.banner.count = queued.banner.count.saturating_add(1);
                 queued.banner.notification_id = n.id;
+                if n.urgency > queued.banner.urgency {
+                    queued.banner.urgency = n.urgency;
+                }
                 return BannerOutcome::Coalesced;
             }
         }
@@ -196,14 +202,14 @@ impl BannerQueue {
             notification_id: n.id,
             // Bounded copies: a hand-built notification cannot
             // park megabyte strings in the banner stack.
-            app_id: sanitize_text(&n.app_id, 128, false),
-            title: sanitize_text(&n.title, MAX_TITLE_CHARS, false),
+            app_id: app_id.clone(),
+            title,
             urgency: n.urgency,
             count: 1,
             shown_at: now,
             expires_at: self.expiry(n.urgency, now),
         };
-        let limited = n.urgency != Urgency::Critical && self.rate_limited(&n.app_id, now);
+        let limited = n.urgency != Urgency::Critical && self.rate_limited(&app_id, now);
         if limited {
             if !self.enqueue(banner, now.saturating_add(self.policy.rate_window_secs)) {
                 return BannerOutcome::Dropped;
@@ -460,6 +466,30 @@ mod tests {
         // Extreme clock values saturate, never panic.
         let _ = q.tick(i64::MAX);
         let _ = q.offer(&notif(10000, "a", "t", Urgency::Low), i64::MAX);
+    }
+
+    #[test]
+    fn depth_coalesce_and_rate_use_sanitized_identity() {
+        let mut q = BannerQueue::new(BannerPolicy {
+            max_visible: 10,
+            rate_limit: 1,
+            rate_window_secs: 60,
+            ..BannerPolicy::default()
+        });
+        assert_eq!(
+            q.offer(&notif(1, "mail", "Hi", Urgency::Normal), 100),
+            BannerOutcome::Shown
+        );
+        let mut a = notif(2, "mail", "Hi", Urgency::Normal);
+        a.app_id = format!("mail{}", "\u{7}".repeat(500));
+        a.title = format!("Hi{}", "\u{7}".repeat(500));
+        // Same sanitized app+title coalesces instead of stacking.
+        assert_eq!(q.offer(&a, 101), BannerOutcome::Coalesced);
+        // Rate limit sees the sanitized app id too.
+        assert_eq!(
+            q.offer(&notif(3, "mail", "Other", Urgency::Normal), 102),
+            BannerOutcome::RateLimited
+        );
     }
 
     #[test]

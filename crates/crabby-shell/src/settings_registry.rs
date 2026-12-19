@@ -9,13 +9,20 @@
 //!
 //! Honesty: extension rows are stored preferences until a backend
 //! applies them — their descriptions say so, every write is
-//! confirmation-gated. The seventeen host-executor surfaces (the
+//! confirmation-gated. The twenty host-executor surfaces apply
+//! to the host on every confirmed write, reporting the
+//! executor's outcome: seventeen through this registry (the
 //! round-1 input, accessibility, time & language, multitasking,
 //! privacy, search, storage and apps pages, plus the round-2
 //! accounts, devices, display, gaming, notifications,
-//! personalization, power, sound and system-update pages) apply
-//! to the host on every confirmed write and via their "Apply to
-//! host now" button, reporting the executor's
+//! personalization, power, sound and system-update pages, the
+//! latter dispatched via
+//! `settings_applet_backends::non_applet_host_outcome`), and
+//! explorer options, speech and advanced/environment through
+//! the applet-backend dispatch
+//! (`settings_applet_backends::applet_host_outcome`) after
+//! their backend state syncs. Registry host pages also carry
+//! an "Apply to host now" button, reporting the executor's
 //! Applied/Partial/Refused outcome per leg. Backend button/write
 //! rows are the
 //! exception: confirming runs the allowlisted backend executor
@@ -28,7 +35,11 @@
 //! confirmation-gated by the shell, and confirmed writes persist
 //! as `ext.<module>.<row-id>` overrides in the shared settings
 //! file via the merge-save in [`crate::settings`], never by
-//! truncating it. Dispatched rows share the core backend; the
+//! truncating it. Confirmed writes and clears are journaled
+//! (`settings-journal.txt`, sensitive values dropped) so
+//! [`undo_last_ext_write`] / [`redo_last_ext_write`] can
+//! restore the previous override. Dispatched rows share the
+//! core backend; the
 //! 16 text-form Control Panel applet modules sync into guarded
 //! backend state files (plus environment.d / fontconfig /
 //! systemd user units where a real consumer exists) via
@@ -1188,13 +1199,24 @@ pub fn search(query: &str, all: &[(Category, Row)]) -> Vec<SearchHit> {
     if tokens.is_empty() {
         return Vec::new();
     }
+    // Bounded scan: the row set is caller-supplied, so a
+    // hostile or corrupt corpus must not turn one keystroke
+    // into unbounded folding. The real registry is ~1k rows;
+    // 16k is far above it. Per-field folding is likewise
+    // capped (labels/descriptions past 512 chars cannot be
+    // matched on their tail — an honest limit, not a silent
+    // full-text claim).
+    fn fold_capped(s: &str) -> String {
+        fold(&s.chars().take(512).collect::<String>())
+    }
     let mut hits: Vec<SearchHit> = all
         .iter()
+        .take(16_384)
         .filter(|(_, r)| !r.id.ends_with(".__header"))
         .filter_map(|(cat, r)| {
-            let label = fold(&r.label);
-            let desc = fold(&r.desc);
-            let id = fold(&r.id);
+            let label = fold_capped(&r.label);
+            let desc = fold_capped(&r.desc);
+            let id = fold_capped(&r.id);
             let keywords =
                 r.id.strip_prefix("ext.")
                     .and_then(|rest| rest.split('.').next())
@@ -1233,14 +1255,25 @@ pub fn search(query: &str, all: &[(Category, Row)]) -> Vec<SearchHit> {
             })
         })
         .collect();
-    hits.sort_by(|a, b| b.score.cmp(&a.score).then(a.row.label.cmp(&b.row.label)));
+    // Deterministic even for duplicate labels/ids in a
+    // caller-supplied corpus: score, label, category, id.
+    hits.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then(a.row.label.cmp(&b.row.label))
+            .then(a.category.label().cmp(b.category.label()))
+            .then(a.row.id.cmp(&b.row.id))
+    });
     hits
 }
 
 /// Deep-link for a row: `settings://<category-slug>/<row-id>`,
 /// the spelling agent search emits and
-/// `settings_deeplink::parse_settings_deeplink` accepts (the
-/// slug is the canonical deeplink slug, not a re-derived label).
+/// [`crate::settings_deeplink::parse_settings_deeplink`]
+/// accepts. The slug is the canonical one from
+/// [`crate::settings_deeplink::category_slug`] (the same table
+/// `--open-settings` resolves), never re-derived from the
+/// display label, so the two parsers cannot drift apart.
 pub fn deep_link(cat: Category, row_id: &str) -> String {
     format!(
         "settings://{}/{row_id}",
@@ -1268,7 +1301,21 @@ pub fn parse_deep_link(link: &str) -> Option<(Option<Category>, String)> {
             // Bare row id with no page head (`display.brightness`,
             // `startup.entry:foo.desktop`): not a deeplink page,
             // but a row the caller can resolve by search.
-            if !text.contains('/') && !text.contains("://") {
+            // Hostile bare ids (`..`, `a..b`, `%2e%2e`,
+            // `@evil`, over-long) are refused, never guessed:
+            // a row id is only matched against the registry
+            // by the caller, never used as a path.
+            let valid_bare = !text.contains('/')
+                && !text.contains("://")
+                && text.chars().count() <= 128
+                && text
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
+                && !text.starts_with(['.', ':'])
+                && !text.ends_with(['.', ':'])
+                && !text.contains("..")
+                && !text.contains("::");
+            if valid_bare {
                 Some((None, text.to_string()))
             } else {
                 None
@@ -1846,6 +1893,48 @@ fn module_overrides(cfg: &Config, module: &str) -> Vec<(String, String)> {
 fn text_overlay(default_text: &str, overrides: &[(String, String)]) -> String {
     let mut lines: Vec<String> = default_text.lines().map(|l| l.to_string()).collect();
     for (key, value) in overrides {
+        // Override spellings (on/off, NN%) translate against the
+        // model line they replace: boolean lines take true/false,
+        // numeric lines take the bare number. Anything else is
+        // passed through for the module parser to judge.
+        let value = match lines
+            .iter()
+            .find(|l| l.split_once('=').map(|(k, _)| k.trim()) == Some(key.as_str()))
+            .and_then(|l| l.split_once('=').map(|(_, v)| v.trim().to_string()))
+        {
+            Some(default) if matches!(default.as_str(), "true" | "false") => match value.as_str() {
+                "on" => "true".to_string(),
+                "off" => "false".to_string(),
+                _ => value.clone(),
+            },
+            Some(default) if default.parse::<i64>().is_ok() => {
+                value.trim_end_matches('%').to_string()
+            }
+            // Choice overrides store the row's option label
+            // ("Top left"); model text stores the slug
+            // ("top_left" / "top-left"). Slugify against the
+            // default line's own separator convention.
+            Some(default)
+                if !default.is_empty()
+                    && default.chars().all(|c| {
+                        c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_')
+                    })
+                    && !value.chars().all(|c| {
+                        c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_')
+                    }) =>
+            {
+                let sep = if default.contains('_') { '_' } else { '-' };
+                value
+                    .trim()
+                    .to_ascii_lowercase()
+                    .chars()
+                    .map(|c| if c.is_ascii_alphanumeric() { c } else { sep })
+                    .collect::<String>()
+                    .trim_matches(sep)
+                    .to_string()
+            }
+            _ => value.clone(),
+        };
         let new_line = format!("{key}={value}");
         match lines
             .iter_mut()
@@ -2233,6 +2322,12 @@ fn build_startup_apps() -> settings_apps::StartupApps {
     }
     startup
 }
+
+// Round-2 non-applet host surfaces reconstruct in
+// `settings_applet_backends::non_applet_host_outcome`
+// (fail-closed on corrupt overrides); the applet host
+// surfaces (advanced / explorer_options / speech) reconstruct
+// from their backend state in `applet_host_outcome` there.
 
 /// Run one host surface's executor against the persisted state.
 /// `None` for non-host modules. This is the single entry point
@@ -3169,10 +3264,19 @@ pub fn apply_write(
         (RowKind::Button { .. }, Action::Press) => "requested".into(),
         _ => return Err(format!("{} is read-only", row.label)),
     };
+    let old_value = settings::load_config_file()
+        .get_string(&override_key(&row.id))
+        .map(str::to_string);
     let mut owned = Config::new();
     owned.set(&override_key(&row.id), ConfigValue::String(value.clone()));
     settings::write_config_merged(&owned).map_err(|e| e.to_string())?;
     let _ = crate::settings_bundle::record_history(&row.id, &value);
+    record_journal(
+        &row.id,
+        old_value.as_deref(),
+        Some(&value),
+        crate::settings_change_history::ChangeSource::User,
+    );
     // Applet modules with a file backend: sync the module's
     // full override set into its backend state (and external
     // consumers where they exist). A sync failure never undoes
@@ -3314,11 +3418,18 @@ pub fn clear_override(row_id: &str) -> Result<bool, String> {
         return Err(format!("{row_id} is not an extension row"));
     }
     let mut cfg = settings::load_config_file_checked()?;
+    let old_value = cfg.get_string(&override_key(row_id)).map(str::to_string);
     if !cfg.remove(&override_key(row_id)) {
         return Ok(false);
     }
     settings::write_config_document(&cfg).map_err(|e| e.to_string())?;
     let _ = crate::settings_bundle::record_history(row_id, "<reset to default>");
+    record_journal(
+        row_id,
+        old_value.as_deref(),
+        None,
+        crate::settings_change_history::ChangeSource::Reset,
+    );
     if let Some(module) = applet_module_of(row_id) {
         if settings_applet_backends::has_backend(module) {
             let native = row_id
@@ -3353,6 +3464,204 @@ pub fn clear_override(row_id: &str) -> Result<bool, String> {
         }
     }
     Ok(true)
+}
+
+// ---------- change journal wiring (undo/redo) ----------
+//
+// `settings_change_history` was a tested model with no writer:
+// confirmed extension writes recorded only the append-only
+// bundle history, so nothing could be undone. Every confirmed
+// stored-override write and clear now also journals its
+// old -> new transition (sensitive values dropped by the
+// journal itself), and undo/redo restore the stored override.
+// Host-module pages re-apply through their executor after a
+// restore and applet-backend pages resync their backend state
+// (plus host executor where one exists); backend-write rows
+// (network radios, sound
+// enhancements, ...) restore the stored preference only and
+// say so — the next confirmed write re-runs their backend.
+
+fn journal_file() -> std::path::PathBuf {
+    let mut p = settings::Settings::file_path();
+    p.set_file_name("settings-journal.txt");
+    p
+}
+
+/// Best-effort journal append: history must never block or
+/// undo a settings write that already persisted.
+fn record_journal(
+    key: &str,
+    old: Option<&str>,
+    new: Option<&str>,
+    source: crate::settings_change_history::ChangeSource,
+) {
+    let path = journal_file();
+    let mut journal = crate::settings_change_history::SettingsJournal::load_from(&path);
+    let at_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    if journal.record(key, old, new, source, at_unix).is_ok() {
+        let _ = journal.save_to(&path);
+    }
+}
+
+/// Pure restore step: set or remove one extension override in
+/// `cfg`. Refuses non-extension keys, so a planted journal
+/// cannot rewrite core settings through undo.
+fn apply_journal_restore(cfg: &mut Config, key: &str, value: Option<&str>) -> Result<(), String> {
+    if !is_ext_id(key) {
+        return Err(format!("{key} is not an extension row; not restored"));
+    }
+    match value {
+        Some(v) => cfg.set(&override_key(key), ConfigValue::String(v.to_string())),
+        None => {
+            cfg.remove(&override_key(key));
+        }
+    }
+    Ok(())
+}
+
+fn journal_step(undo: bool) -> Result<String, String> {
+    let path = journal_file();
+    let mut journal = crate::settings_change_history::SettingsJournal::load_from(&path);
+    let step = if undo { journal.undo() } else { journal.redo() };
+    let Some((key, value)) = step else {
+        return Err(if undo {
+            "nothing to undo".into()
+        } else {
+            "nothing to redo".into()
+        });
+    };
+    // Persist the cursor move first: if the config write then
+    // fails, the opposite step can re-apply, and a planted
+    // entry is not retried forever.
+    journal
+        .save_to(&path)
+        .map_err(|e| format!("journal save failed: {e}"))?;
+    let mut cfg = settings::load_config_file_checked()?;
+    apply_journal_restore(&mut cfg, &key, value.as_deref())?;
+    settings::write_config_document(&cfg).map_err(|e| e.to_string())?;
+    let _ = crate::settings_bundle::record_history(
+        &key,
+        value.as_deref().unwrap_or("<reset to default>"),
+    );
+    let verb = if undo { "Undid" } else { "Redid" };
+    let mut message = format!(
+        "{verb} {key}: stored override {}",
+        match &value {
+            Some(v) => format!("restored to {v}"),
+            None => "cleared to the model default".to_string(),
+        }
+    );
+    if let Some(module) = applet_module_of(&key) {
+        if settings_applet_backends::has_backend(module) {
+            // Applet-backend pages (incl. the advanced /
+            // explorer_options / speech host surfaces): the
+            // backend state file must follow the restored
+            // override, and its host executor re-runs, exactly
+            // as on a confirmed write/clear. A resync failure
+            // is reported in the message; the stored restore
+            // already persisted and is not claimed applied.
+            let roots = settings_applet_backends::default_roots();
+            let native = key
+                .strip_prefix(&format!("ext.{module}."))
+                .unwrap_or(&key)
+                .to_string();
+            let synced = if value.is_some() {
+                let prefix = format!("ext.{module}.");
+                let overrides: Vec<(String, String)> =
+                    flatten_config_strings(&cfg, &format!("ext.{module}"))
+                        .into_iter()
+                        .filter_map(|(k, v)| k.strip_prefix(&prefix).map(|n| (n.to_string(), v)))
+                        .collect();
+                settings_applet_backends::sync_module(&roots, module, &overrides)
+                    .map(|report| report.suffix())
+            } else {
+                settings_applet_backends::clear_module_keys(&roots, module, &[native])
+                    .map(|report| report.suffix())
+            };
+            match synced {
+                Ok(suffix) => {
+                    message.push_str(&format!("; {suffix}"));
+                    let runner = crate::settings_backends::SystemRunner {
+                        timeout: std::time::Duration::from_secs(20),
+                    };
+                    if let Some(out) = settings_applet_backends::applet_host_outcome(
+                        &roots,
+                        module,
+                        &runner,
+                        crate::settings_personalization::OsKind::current(),
+                    ) {
+                        message.push_str(&format!("; host: {}", out.message));
+                    }
+                }
+                Err(e) => {
+                    message.push_str(&format!(" (backend resync failed: {e})"));
+                }
+            }
+            return Ok(message);
+        }
+        if is_host_module(module) && module != "apps" {
+            if let Some(suffix) = host_write_suffix(module) {
+                message.push_str(&suffix);
+                return Ok(message);
+            }
+        }
+    }
+    if is_backend_write(&key) {
+        message.push_str(" (stored only; its backend re-runs on the next confirmed write)");
+    }
+    Ok(message)
+}
+
+/// What the journal can do next, for GUI/Search/CLI affordances.
+/// Labels name the next undoable/redoable entry (redacted entries
+/// are skipped exactly as `undo`/`redo` skip them, and their
+/// values were never stored, so a label cannot leak one).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JournalStatus {
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub undo_label: Option<String>,
+    pub redo_label: Option<String>,
+    /// Entries currently applied (before the cursor).
+    pub applied: usize,
+}
+
+pub fn journal_status_from(
+    journal: &crate::settings_change_history::SettingsJournal,
+) -> JournalStatus {
+    let undo_label = journal.peek_undo().map(|e| e.describe());
+    let redo_label = journal.peek_redo().map(|e| match &e.new_value {
+        Some(v) => format!("{} set to {v}", e.key),
+        None => format!("{} cleared", e.key),
+    });
+    JournalStatus {
+        can_undo: undo_label.is_some(),
+        can_redo: redo_label.is_some(),
+        undo_label,
+        redo_label,
+        applied: journal.len(),
+    }
+}
+
+/// Live journal status from disk (bounded load; a missing or
+/// planted-oversized journal reads as empty, never an error).
+pub fn journal_status() -> JournalStatus {
+    journal_status_from(&crate::settings_change_history::SettingsJournal::load_from(
+        &journal_file(),
+    ))
+}
+
+/// Undo the most recent journaled extension write/clear.
+pub fn undo_last_ext_write() -> Result<String, String> {
+    journal_step(true)
+}
+
+/// Redo the most recently undone extension write/clear.
+pub fn redo_last_ext_write() -> Result<String, String> {
+    journal_step(false)
 }
 
 /// Resync applet backends and host pages after a bulk clear
@@ -3570,6 +3879,102 @@ mod tests {
             Some(Category::Accessibility)
         );
         assert!(parse_deep_link("").is_none());
+        // Canonical slug table shared with --open-settings:
+        // every category round-trips through both parsers.
+        for cat in Category::ALL {
+            let link = deep_link(cat, "probe.row");
+            let (parsed_cat, id) = parse_deep_link(&link).unwrap();
+            assert_eq!(parsed_cat, Some(cat), "{link}");
+            assert_eq!(id, "probe.row");
+            let cli = crate::settings_deeplink::parse_settings_deeplink(&link).unwrap();
+            assert_eq!(cli.category, cat, "{link}");
+            assert_eq!(cli.row.as_deref(), Some("probe.row"));
+        }
+        // Hostile links are rejected, never guessed into a row.
+        for bad in [
+            "settings://display/../../etc/passwd",
+            "settings://display/a/b",
+            "settings://display/display.brightness?x=1",
+            "settings://display/display.brightness#frag",
+            "settings://display/%2e%2e",
+            "settings://display/.hidden",
+            "settings://display/trail.",
+            "settings://nope/display.brightness",
+            "https://example.com/display",
+            "display brightness",
+            "settings://display\\brightness",
+            "..",
+            "a..b",
+            "%2e%2e",
+            "@evil",
+            ":evil",
+        ] {
+            assert!(parse_deep_link(bad).is_none(), "{bad:?} must fail");
+        }
+        // Scheme case is URI-insensitive in both parsers.
+        assert_eq!(
+            parse_deep_link("SETTINGS://Display/display.brightness"),
+            Some((Some(Category::Display), "display.brightness".into()))
+        );
+        assert!(parse_deep_link(&"x".repeat(300)).is_none());
+        assert!(parse_deep_link(&format!("settings://display/{}", "a".repeat(129))).is_none());
+    }
+
+    #[test]
+    fn journal_status_labels_skip_redacted_and_track_cursor() {
+        use crate::settings_change_history::{ChangeSource, SettingsJournal};
+        let mut j = SettingsJournal::new();
+        assert_eq!(journal_status_from(&j), JournalStatus::default());
+        j.record("ext.gaming.mode", None, Some("on"), ChangeSource::User, 1)
+            .unwrap();
+        j.record(
+            "ext.accounts.password_hint",
+            None,
+            Some("hunter2"),
+            ChangeSource::User,
+            2,
+        )
+        .unwrap();
+        let s = journal_status_from(&j);
+        assert!(s.can_undo && !s.can_redo && s.applied == 2);
+        assert_eq!(s.undo_label.as_deref(), Some("ext.gaming.mode set to on"));
+        assert_eq!(j.undo().unwrap().0, "ext.gaming.mode");
+        let s = journal_status_from(&j);
+        assert!(!s.can_undo && s.can_redo);
+        assert_eq!(s.redo_label.as_deref(), Some("ext.gaming.mode set to on"));
+        assert!(!format!("{s:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn journal_restore_undo_redo_and_planted_key_refusal() {
+        use crate::settings_change_history::{ChangeSource, SettingsJournal};
+        let mut cfg = Config::new();
+        let mut journal = SettingsJournal::new();
+        // Confirmed write, then clear, journaled like apply_write
+        // and clear_override do.
+        journal
+            .record("ext.gaming.mode", None, Some("on"), ChangeSource::User, 10)
+            .unwrap();
+        apply_journal_restore(&mut cfg, "ext.gaming.mode", Some("on")).unwrap();
+        journal
+            .record("ext.gaming.mode", Some("on"), None, ChangeSource::Reset, 11)
+            .unwrap();
+        apply_journal_restore(&mut cfg, "ext.gaming.mode", None).unwrap();
+        assert_eq!(cfg.get_string("ext.gaming.mode"), None);
+        // Undo the clear, then the write, then redo the write.
+        let (key, value) = journal.undo().unwrap();
+        apply_journal_restore(&mut cfg, &key, value.as_deref()).unwrap();
+        assert_eq!(cfg.get_string("ext.gaming.mode"), Some("on"));
+        let (key, value) = journal.undo().unwrap();
+        apply_journal_restore(&mut cfg, &key, value.as_deref()).unwrap();
+        assert_eq!(cfg.get_string("ext.gaming.mode"), None);
+        let (key, value) = journal.redo().unwrap();
+        apply_journal_restore(&mut cfg, &key, value.as_deref()).unwrap();
+        assert_eq!(cfg.get_string("ext.gaming.mode"), Some("on"));
+        // A planted journal entry naming a core key is refused:
+        // undo can only ever touch extension overrides.
+        assert!(apply_journal_restore(&mut cfg, "personalization.theme", Some("dark")).is_err());
+        assert_eq!(cfg.get_string("personalization.theme"), None);
     }
 
     #[test]
@@ -4190,6 +4595,48 @@ mod tests {
         assert!(notes[0].starts_with("gaming:"), "{notes:?}");
         assert!(notes[0].contains("did not apply"), "{notes:?}");
         assert!(notes[0].contains("stored-only"), "{notes:?}");
+    }
+
+    #[test]
+    fn notifications_host_outcome_runs_banners_leg() {
+        // Lane-5 leg proof, through main's non-applet dispatch:
+        // banners off must reach the GNOME leg by name.
+        use crate::settings_backends::{CommandOutput, MockRunner};
+        use crate::settings_personalization::OsKind;
+        let mut cfg = Config::new();
+        cfg.set(
+            "ext.notifications.global.banners_enabled",
+            ConfigValue::String("off".into()),
+        );
+        let mock = MockRunner::new()
+            .on(
+                &[
+                    "gsettings",
+                    "set",
+                    "org.gnome.desktop.notifications",
+                    "show-banners",
+                    "false",
+                ],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &[
+                    "gsettings",
+                    "get",
+                    "org.gnome.desktop.notifications",
+                    "show-banners",
+                ],
+                CommandOutput::ok("false\n"),
+            );
+        let out = host_apply_outcome("notifications", &cfg, &mock, OsKind::Linux).unwrap();
+        assert!(
+            mock.calls()
+                .iter()
+                .any(|c| c.join(" ").contains("show-banners false")),
+            "banners leg ran: {:?}",
+            mock.calls()
+        );
+        assert!(out.message.contains("banners"), "{}", out.message);
     }
 
     #[test]

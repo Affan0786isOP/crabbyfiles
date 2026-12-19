@@ -12,10 +12,10 @@
 //! Env CRABBY_NOTIFICATIONS_RENDER_STATE=history|apps|dnd renders
 //! those demo states for screenshots (see apply_render_state).
 //!
-//! Honest limits, labelled in the window (Platform tab): no OS
-//! notification system is wired yet — Linux D-Bus, Windows
-//! toast and macOS bridges are designed stubs with tested
-//! payload conversion. Banners are drawn by this window.
+//! Honest limits, labelled in the window (Platform tab): Linux
+//! D-Bus is wired opt-in (`--serve-dbus`); Windows toast and
+//! macOS bridges are designed stubs with tested payload
+//! conversion. Banners are drawn by this window.
 
 use crabby_suite_ui::chrome;
 
@@ -62,12 +62,26 @@ struct App {
     test_counter: usize,
     collapsed_groups: std::collections::HashSet<String>,
     locale: Locale,
-    store_mtime: Option<std::time::SystemTime>,
+    /// Shared-store sync: merges external `--post`/`--serve-dbus`
+    /// writes instead of clobbering them on save, and preserves
+    /// unsaved local edits across a tick reload.
+    store_sync: Option<crabby_notifications::StoreSync>,
+    /// Cheap stat gate for the tick fingerprint check, plus
+    /// when it last ran (same-stat rewrites are still caught
+    /// by the periodic fingerprint).
+    store_stat: Option<(Option<std::time::SystemTime>, u64, bool)>,
+    last_store_check: Instant,
     /// Local UTC offset (minutes) for quiet hours/schedules.
     offset_min: i32,
     /// Shared-store reload failed; retry next tick and never
     /// persist over a store we could not read.
     store_reload_failed: bool,
+}
+
+fn store_stat_of(path: &std::path::Path) -> Option<(Option<std::time::SystemTime>, u64, bool)> {
+    std::fs::symlink_metadata(path)
+        .ok()
+        .map(|m| (m.modified().ok(), m.len(), m.file_type().is_symlink()))
 }
 
 impl App {
@@ -81,24 +95,28 @@ impl App {
         let mut center = Center::default();
         let mut status: String;
         let mut store_path = store_path;
+        let mut store_sync = None;
         if demo {
             seed_demo(&mut center, DEMO_NOW_UNIX);
             status =
                 "Demo data: seeded notifications. Linux D-Bus wired opt-in - see Platform.".into();
         } else if let Some(path) = &store_path {
-            match crabby_notifications::load(path) {
-                Ok(loaded) => {
+            let existed = crabby_notifications::store_entry_exists(path);
+            match crabby_notifications::StoreSync::open(path) {
+                Ok((loaded, sync)) => {
                     center = loaded;
-                    status = format!("Loaded from {}.", path.display());
+                    store_sync = Some(sync);
+                    status = if existed {
+                        format!("Loaded from {}.", path.display())
+                    } else {
+                        "No store yet; notifications you receive will be saved.".into()
+                    };
                 }
-                Err(e) if path.exists() => {
-                    // Never clobber a corrupt/oversized store:
-                    // run session-only until it is repaired.
+                Err(e) => {
+                    // Never clobber a corrupt/oversized/symlinked
+                    // store: run session-only until it is repaired.
                     status = format!("Store unreadable ({e}); not overwriting it.");
                     store_path = None;
-                }
-                Err(_) => {
-                    status = "No store yet; notifications you receive will be saved.".into();
                 }
             }
         } else {
@@ -139,13 +157,7 @@ impl App {
             None
         };
         let selected = center.items().first().map(|n| n.id);
-        // Record the store mtime we just loaded so the first
-        // external --post/--serve-dbus write is actually seen
-        // as a change and reloaded (previously the first change
-        // only primed the mtime and was silently missed).
-        let store_mtime = store_path
-            .as_ref()
-            .and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+        let store_stat = store_path.as_ref().and_then(|p| store_stat_of(p));
         Self {
             kind,
             tab: 0,
@@ -164,7 +176,10 @@ impl App {
             test_counter: 0,
             collapsed_groups: std::collections::HashSet::new(),
             locale: Locale::En,
-            store_mtime,
+            store_sync,
+            store_stat,
+            // First tick checks the fingerprint immediately.
+            last_store_check: Instant::now() - Duration::from_secs(60),
             offset_min,
             store_reload_failed: false,
         }
@@ -180,42 +195,88 @@ impl App {
     fn persist(&mut self) {
         if self.demo || self.store_reload_failed {
             // Never clobber a shared store whose reload failed;
-            // tick retries the load first.
+            // tick retries the merge first, then persists any
+            // local edits made meanwhile.
             return;
         }
-        if let Some(path) = &self.store_path {
-            match crabby_notifications::save(&self.center, path) {
+        if let Some(sync) = &mut self.store_sync {
+            // Merge-before-save: an external write since our
+            // last sync is merged in, never overwritten. A
+            // corrupt newer store refuses the save outright.
+            match sync.save(&mut self.center) {
                 Ok(()) => {
-                    self.store_mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+                    self.store_stat = self.store_path.as_ref().and_then(|p| store_stat_of(p));
+                    self.last_store_check = Instant::now();
+                    self.prune_selection();
                 }
-                Err(e) => self.status = format!("Could not save: {e}"),
+                Err(e) => {
+                    self.store_reload_failed = true;
+                    self.status = format!("Could not save: {e}");
+                }
             }
         }
     }
 
-    /// Per-tick housekeeping: expiry and snooze wake-ups.
+    /// Selection/dialog/toast must not point at notifications
+    /// an external merge removed.
+    fn prune_selection(&mut self) {
+        let live = |id: u64| self.center.get(id).is_some();
+        if self.selected.map(|id| !live(id)).unwrap_or(false) {
+            self.selected = self.center.items().first().map(|n| n.id);
+        }
+        if self.toast.map(|id| !live(id)).unwrap_or(false) {
+            self.toast = None;
+        }
+        if let Dialog::Details(id) = self.dialog {
+            if !live(id) {
+                self.dialog = Dialog::None;
+            }
+        }
+        let apps: std::collections::HashSet<&str> = self
+            .center
+            .items()
+            .iter()
+            .map(|n| n.app_id.as_str())
+            .collect();
+        self.collapsed_groups.retain(|a| apps.contains(a.as_str()));
+    }
+
+    /// Per-tick housekeeping: shared-store merge, expiry and
+    /// snooze wake-ups. The merge is three-way, so unsaved
+    /// local edits (read flags, focus override) survive an
+    /// external write instead of being reloaded away.
     fn tick(&mut self) {
         if self.demo {
             return;
         }
-        // Shared-store merge: --serve-dbus and --post write the
-        // same file; reload when it changes under us.
-        if let Some(path) = &self.store_path.clone() {
-            let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-            if mtime.is_some() && mtime != self.store_mtime {
-                match crabby_notifications::load(path) {
-                    Ok(loaded) => {
-                        self.center = loaded;
-                        self.status = "Reloaded shared notification store.".into();
-                        self.store_reload_failed = false;
-                        // Only a successful load advances the
-                        // mtime; a failure retries next tick
-                        // instead of silently dropping the update.
-                        self.store_mtime = mtime;
-                    }
-                    Err(e) => {
-                        self.store_reload_failed = true;
-                        self.status = format!("Shared store reload failed ({e}); will retry.");
+        let mut was_reload_failed = false;
+        if let Some(path) = self.store_path.clone() {
+            let stat = store_stat_of(&path);
+            // Stat gate keeps the per-frame tick cheap; the
+            // periodic fingerprint catches same-stat rewrites.
+            if stat != self.store_stat || self.last_store_check.elapsed() >= Duration::from_secs(2)
+            {
+                self.store_stat = stat;
+                self.last_store_check = Instant::now();
+                if let Some(sync) = &mut self.store_sync {
+                    match sync.reload_if_changed(&mut self.center) {
+                        Ok(merged) => {
+                            was_reload_failed = self.store_reload_failed;
+                            self.store_reload_failed = false;
+                            if merged {
+                                self.status = "Merged shared notification store changes.".into();
+                                self.prune_selection();
+                            }
+                        }
+                        Err(e) => {
+                            // Fail closed: keep local state, do
+                            // not persist over the unreadable
+                            // store, retry on a later tick. The
+                            // sync fingerprint has not advanced,
+                            // so the change is not consumed.
+                            self.store_reload_failed = true;
+                            self.status = format!("Shared store reload failed ({e}); will retry.");
+                        }
                     }
                 }
             }
@@ -232,6 +293,8 @@ impl App {
                 self.toast = Some(*id);
                 self.status = "A snoozed notification is back.".into();
             }
+        }
+        if expired > 0 || !woken.is_empty() || was_reload_failed {
             self.persist();
         }
         let _ = self.start;
@@ -468,6 +531,16 @@ impl App {
             }
             "app-toggle" => {
                 // a = app_id (no colons), b = field
+                if !matches!(b, "allowed" | "banners" | "allow_in_focus" | "keep_history") {
+                    self.status = format!("Unknown permission field {b}.");
+                    return;
+                }
+                if self.center.permission(a).is_none()
+                    && self.center.permissions.len() >= crabby_notifications::model::MAX_PERMISSIONS
+                {
+                    self.status = "Permission table is full; cannot add that app.".into();
+                    return;
+                }
                 let app_name = self
                     .center
                     .permission(a)
@@ -2292,8 +2365,11 @@ Usage: crabby-notifications [--theme light|dark|glass] [--demo]
                    else UTC; fixed offset, no DST database)
   --help           This text
 
-GUI, --serve-dbus and --post share one store file (last writer
-wins; no lock yet). Windows toast and macOS bridges are designed
+GUI, --serve-dbus and --post share one store file (writers
+serialize on an advisory <store>.lock and external writes
+are three-way merged, never clobbered; see
+docs/NOTIFICATIONS.md).
+Windows toast and macOS bridges are designed
 stubs with tested payload conversion; see the Platform tab.
 ";
 
@@ -2315,7 +2391,9 @@ fn run_serve_dbus(store: Option<PathBuf>, offset_min: i32) -> i32 {
     println!("stdin commands: action <id> <action-key> | dismiss <id>");
     // Stdin commands stand in for UI clicks in headless mode, so
     // ActionInvoked is reachable end to end without the GUI.
-    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    // Bounded channel: a flooding stdin blocks its reader
+    // thread instead of queueing unbounded lines in memory.
+    let (tx, rx) = std::sync::mpsc::sync_channel::<String>(64);
     std::thread::spawn(move || {
         use std::io::{BufRead, Read};
         // Bounded line reads: a hostile stdin cannot force an
@@ -2354,25 +2432,33 @@ fn run_serve_dbus(store: Option<PathBuf>, offset_min: i32) -> i32 {
         );
         return 1;
     };
-    let mut center = match crabby_notifications::load(&store) {
-        Ok(center) => center,
-        Err(e) if store.exists() => {
+    // StoreSync, not load-once/save-blindly: GUI/--post writes
+    // during our lifetime are merged in, and a corrupt newer
+    // store stops the server instead of being overwritten.
+    let (mut center, mut sync) = match crabby_notifications::StoreSync::open(&store) {
+        Ok(opened) => opened,
+        Err(e) => {
             eprintln!("crabby-notifications: refusing to overwrite unreadable store: {e}");
             return 1;
         }
-        Err(_) => Center::default(),
     };
     center.set_clock_from_unix(crabby_notifications::now_unix(), offset_min);
     let mut server = crabby_notifications::NotificationServer::new(center);
-    let save_store = |server: &crabby_notifications::NotificationServer| {
-        if let Some(parent) = store.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Err(e) = crabby_notifications::save(&server.center, &store) {
-            eprintln!("crabby-notifications: could not save store: {e}");
-        }
-    };
     loop {
+        // Reload-before-serve: pick up external writes (new
+        // posts, permission/focus changes, dismissals) before
+        // handling the next call, so delivery decisions and
+        // ids are based on current state, not startup state.
+        match sync.reload_if_changed(&mut server.center) {
+            Ok(true) => server.retain_live(),
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!(
+                    "crabby-notifications: shared store unreadable ({e}); stopping rather than overwriting it"
+                );
+                return 1;
+            }
+        }
         while let Ok(line) = rx.try_recv() {
             let parts: Vec<&str> = line.split_whitespace().collect();
             let now = crabby_notifications::now_unix();
@@ -2395,13 +2481,22 @@ fn run_serve_dbus(store: Option<PathBuf>, offset_min: i32) -> i32 {
                 ["__overlong__"] => Err("command line too long".to_string()),
                 _ => Err("unknown command (action <id> <key> | dismiss <id>)".to_string()),
             };
+            let mutated = result.is_ok() && !parts.is_empty();
             if let Err(e) = result {
                 eprintln!("crabby-notifications: {e}");
             }
             for line in server.event_log.drain(..) {
                 println!("{line}");
             }
-            save_store(&server);
+            if mutated {
+                if let Err(e) = sync.save(&mut server.center) {
+                    eprintln!(
+                        "crabby-notifications: could not save store ({e}); stopping rather than overwriting it"
+                    );
+                    return 1;
+                }
+                server.retain_live();
+            }
             // Flush queued signals promptly, not on next bus call.
             for signal in server.drain_signals() {
                 if let Err(e) = conn.send_signal(
@@ -2425,11 +2520,17 @@ fn run_serve_dbus(store: Option<PathBuf>, offset_min: i32) -> i32 {
         ) {
             Ok(handled) => {
                 // Only persist on actual change (handled call
-                // or expiry events): rewriting the shared store
-                // twice a second clobbers concurrent GUI/--post
-                // writes for no reason.
+                // or expiry events), and merge-before-save so a
+                // concurrent GUI/--post write is never clobbered
+                // by this server's older center.
                 if handled || !server.event_log.is_empty() {
-                    save_store(&server);
+                    if let Err(e) = sync.save(&mut server.center) {
+                        eprintln!(
+                            "crabby-notifications: could not save store ({e}); stopping rather than overwriting it"
+                        );
+                        return 1;
+                    }
+                    server.retain_live();
                 }
                 for line in server.event_log.drain(..) {
                     println!("{line}");
@@ -2561,7 +2662,7 @@ fn main() {
         let shared_store = require_store(&shared_store);
         let center = match crabby_notifications::load(&shared_store) {
             Ok(center) => center,
-            Err(e) if shared_store.exists() => {
+            Err(e) if crabby_notifications::store_entry_exists(&shared_store) => {
                 eprintln!("crabby-notifications: {e}");
                 std::process::exit(1);
             }
@@ -2857,13 +2958,12 @@ mod tests {
         let store = dir.join("notifications.crabby");
         crabby_notifications::save(&Center::default(), &store).unwrap();
         let mut app = App::new(ThemeKind::Light, false, Some(store.clone()), None, -300);
-        // External writer corrupts the store; reload fails and
-        // the mtime must NOT advance, so the next tick retries.
+        // External writer corrupts the store; reload fails
+        // closed and the sync fingerprint must NOT advance, so
+        // the next tick retries instead of consuming the change.
         std::fs::write(&store, "not a store").unwrap();
-        app.store_mtime = None;
         app.tick();
         assert!(app.store_reload_failed);
-        assert_eq!(app.store_mtime, None, "failure must not consume the change");
         // Persist must not clobber the unreadable store.
         app.persist();
         assert_eq!(std::fs::read_to_string(&store).unwrap(), "not a store");
@@ -2879,9 +2979,64 @@ mod tests {
         crabby_notifications::save(&center, &store).unwrap();
         app.tick();
         assert!(!app.store_reload_failed);
-        assert!(app.store_mtime.is_some());
         assert_eq!(app.center.items().len(), 1);
         assert_eq!(app.center.items()[0].title, "Marker");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn depth_gui_tick_merges_external_and_keeps_unsaved_edits() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-notifications-merge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("notifications.crabby");
+        let mut seed = Center::default();
+        seed.post(
+            NewNotification::new("mail", "Mail", "Seed", "b"),
+            crabby_notifications::now_unix(),
+        )
+        .unwrap();
+        crabby_notifications::save(&seed, &store).unwrap();
+        let mut app = App::new(
+            ThemeKind::Light,
+            false,
+            Some(store.clone()),
+            Some(FocusMode::Focus),
+            -300,
+        );
+        // Unsaved local edit (card click marks read, no persist).
+        assert!(app.center.mark_read(1));
+        app.selected = Some(1);
+        // External --post lands while the GUI is open.
+        crabby_notifications::post_to_store(
+            &store,
+            NewNotification::new("cal", "Cal", "External", "b"),
+            crabby_notifications::now_unix(),
+        )
+        .unwrap();
+        app.tick();
+        assert_eq!(app.center.items().len(), 2, "external post merged in");
+        assert!(
+            app.center.get(1).unwrap().read,
+            "unsaved edit survived tick"
+        );
+        assert_eq!(
+            app.center.focus,
+            FocusMode::Focus,
+            "focus override survived"
+        );
+        // Persisting now must not clobber the external post.
+        app.persist();
+        let on_disk = crabby_notifications::load(&store).unwrap();
+        assert_eq!(on_disk.items().len(), 2);
+        assert!(on_disk.items().iter().any(|n| n.title == "External"));
+        // External dismissal of the selected item prunes selection.
+        let mut external = crabby_notifications::load(&store).unwrap();
+        assert!(external.dismiss(1, crabby_notifications::now_unix()));
+        crabby_notifications::save(&external, &store).unwrap();
+        app.tick();
+        assert!(app.center.get(1).is_none());
+        assert_ne!(app.selected, Some(1));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

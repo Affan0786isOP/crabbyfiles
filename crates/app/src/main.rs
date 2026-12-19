@@ -3117,7 +3117,7 @@ impl App {
         };
         text.draw(p, &left_fit, left_x, sy + 22.0, 12.5, t.text_muted);
         let right = if let Some(s) = &self.archive.session {
-            format!("{} ({})", s.display, archive_ui::format_label(s.format))
+            format!("{} ({})", s.display, s.format)
         } else if let Some(s) = self.network_view() {
             format!("{} ({})", s.name, s.protocol.label())
         } else if self.index_status.is_empty() {

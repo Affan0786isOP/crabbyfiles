@@ -147,7 +147,9 @@ bounded_read() {
   BYTES=$(wc -c < "$1" 2>/dev/null | tr -d ' \t') || return 1
   case "$BYTES" in ''|*[!0-9]*) return 1 ;; esac
   [ "$BYTES" -le "$2" ] || return 1
-  head -c "$2" "$1" 2>/dev/null
+  _data=$(head -c "$(($2 + 1))" "$1" 2>/dev/null) || return 1
+  [ "${#_data}" -le "$2" ] || return 1
+  printf '%s' "$_data"
 }
 
 uid_now() {
@@ -312,7 +314,7 @@ snapper_config_present() {
 snapper_config_valid() {
   [ -f "$CONFIG_FILE" ] && [ ! -L "$CONFIG_FILE" ] || return 1
   CONTENT=$(bounded_read "$CONFIG_FILE" 65536) || return 1
-  _sub=0; _fs=0
+  _sub=0; _fs=0; _bad=0
   OLDIFS=$IFS; IFS='
 '
   for line in $CONTENT; do
@@ -324,12 +326,16 @@ snapper_config_valid() {
       'FSTYPE="btrfs"') _fs=1 ;;
       "FSTYPE='btrfs'") _fs=1 ;;
       'FSTYPE=btrfs') _fs=1 ;;
+      # A conflicting later assignment overrides in snapper:
+      # SUBVOLUME="/" followed by SUBVOLUME="/other" is not a
+      # root config, however the first line reads.
+      SUBVOLUME=*|FSTYPE=*) _bad=1 ;;
     esac
     IFS='
 '
   done
   IFS=$OLDIFS
-  [ "$_sub" = 1 ] && [ "$_fs" = 1 ]
+  [ "$_sub" = 1 ] && [ "$_fs" = 1 ] && [ "$_bad" = 0 ]
 }
 
 # Timeshift minimal validity: JSON object with a non-empty
@@ -339,8 +345,15 @@ timeshift_config_valid() {
   CONTENT=$(bounded_read "$TIMESHIFT_JSON" 262144) || return 1
   TRIMMED=$(printf '%s' "$CONTENT" | tr -d ' \t\r\n')
   case "$TRIMMED" in '{'*'}') ;; *) return 1 ;; esac
+  # No trailing commas, exactly one backup-device choice, and a
+  # value with real device characters (not whitespace-only).
+  case "$TRIMMED" in *',}'*|*',]'*) return 1 ;; esac
+  for _key in backup_device_uuid backup_device_path; do
+    _count=$(printf '%s' "$CONTENT" | grep -o "\"$_key\"" | wc -l | tr -d ' \t')
+    [ "$_count" -le 1 ] || return 1
+  done
   printf '%s' "$CONTENT" | grep -Eq \
-    '"backup_device_(uuid|path)"[[:space:]]*:[[:space:]]*"[^"]+'
+    '"backup_device_(uuid|path)"[[:space:]]*:[[:space:]]*"[A-Za-z0-9/_.-]+'
 }
 timeshift_ready() {
   timeshift_present && timeshift_config_valid
@@ -843,8 +856,13 @@ boot_apply() {
   # --boot-status when present (CRABBY_RECOVERY_BIN overrides;
   # empty forces the exact-token fallback below).
   RECOVERY_BIN="${CRABBY_RECOVERY_BIN-$(command -v crabby-recovery 2>/dev/null || true)}"
+  if [ -n "${CRABBY_RECOVERY_BIN:-}" ] && [ ! -x "$CRABBY_RECOVERY_BIN" ]; then
+    echo "snapshot setup: boot: skipped (CRABBY_RECOVERY_BIN not executable)"
+    exit 0
+  fi
   if [ -n "$RECOVERY_BIN" ] && [ -x "$RECOVERY_BIN" ]; then
     BOOT_OUT=$("$RECOVERY_BIN" --boot-status --cmdline-file "$CMDLINE_FILE" 2>/dev/null)
+    BOOT_RC=$?
     case "$BOOT_OUT" in
       *"boot mode: recovery"*|*"boot mode: inconsistent"*|*"boot mode: unknown"*)
         echo "snapshot setup: boot: skipped (recovery/smoke boot)"
@@ -857,6 +875,10 @@ boot_apply() {
             exit 0
             ;;
         esac
+        if [ "$BOOT_RC" != 0 ]; then
+          echo "snapshot setup: boot: skipped (boot mode verdict rc $BOOT_RC)"
+          exit 0
+        fi
         ;;
       *)
         echo "snapshot setup: boot: skipped (boot mode verdict unparseable)"

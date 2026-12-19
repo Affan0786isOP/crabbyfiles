@@ -137,12 +137,32 @@ impl AgentApi {
             self.audit.remove(0);
             self.audit_dropped += 1;
         }
+        fn clean(raw: &str, max: usize) -> String {
+            raw.chars()
+                .take(max.saturating_mul(4).saturating_add(64))
+                .map(|c| {
+                    if c.is_control()
+                        || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                    {
+                        ' '
+                    } else {
+                        c
+                    }
+                })
+                .collect::<String>()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(max)
+                .collect()
+        }
         self.audit.push(AuditEntry {
             at_unix: now,
-            action: action.to_string(),
-            detail,
+            action: clean(action, 64),
+            detail: clean(&detail, 240),
             ok,
-            undo_note: undo.to_string(),
+            undo_note: clean(undo, 128),
         });
     }
 
@@ -353,7 +373,10 @@ impl AgentApi {
         let t = match Toggle::from_id(id) {
             Some(t) => t,
             None => {
-                let msg = format!("unknown toggle {id:?}");
+                let msg = format!(
+                    "unknown toggle {:?}",
+                    id.chars().take(64).collect::<String>()
+                );
                 self.log(now, "set_toggle", msg.clone(), false, "");
                 return Err(msg);
             }
@@ -370,7 +393,10 @@ impl AgentApi {
         let s = match Slider::from_id(id) {
             Some(s) => s,
             None => {
-                let msg = format!("unknown slider {id:?}");
+                let msg = format!(
+                    "unknown slider {:?}",
+                    id.chars().take(64).collect::<String>()
+                );
                 self.log(now, "set_slider", msg.clone(), false, "");
                 return Err(msg);
             }
@@ -394,7 +420,10 @@ impl AgentApi {
         let p = match PowerProfile::from_id(id) {
             Some(p) => p,
             None => {
-                let msg = format!("unknown power profile {id:?}");
+                let msg = format!(
+                    "unknown power profile {:?}",
+                    id.chars().take(64).collect::<String>()
+                );
                 self.log(now, "set_power_profile", msg.clone(), false, "");
                 return Err(msg);
             }
@@ -437,7 +466,11 @@ impl AgentApi {
             self.log(
                 now,
                 "set_tray_pinned",
-                format!("{service}{path}"),
+                format!(
+                    "{}{}",
+                    service.chars().take(128).collect::<String>(),
+                    path.chars().take(128).collect::<String>()
+                ),
                 false,
                 "",
             );
@@ -445,13 +478,19 @@ impl AgentApi {
         }
         if self.tray.set_pinned(service, path, pinned) {
             let note = format!(
-                "{} tray item {service}{path}",
-                if pinned { "Pinned" } else { "Unpinned" }
+                "{} tray item {}{}",
+                if pinned { "Pinned" } else { "Unpinned" },
+                service.chars().take(128).collect::<String>(),
+                path.chars().take(128).collect::<String>()
             );
             self.log(now, "set_tray_pinned", note.clone(), true, "");
             Ok(note)
         } else {
-            let msg = format!("unknown tray item {service}{path}");
+            let msg = format!(
+                "unknown tray item {}{}",
+                service.chars().take(128).collect::<String>(),
+                path.chars().take(128).collect::<String>()
+            );
             self.log(now, "set_tray_pinned", msg.clone(), false, "");
             Err(msg)
         }
@@ -657,6 +696,20 @@ mod tests {
             .is_err());
         assert_eq!(a.audit().len(), 2);
         assert!(a.audit()[0].ok && !a.audit()[1].ok);
+    }
+
+    #[test]
+    fn depth_audit_details_are_bounded_and_sanitized() {
+        let mut a = api(control());
+        let evil = format!("evil\u{1b}[31m{}", "x".repeat(100_000));
+        assert!(a
+            .set_tray_pinned(0, &evil, "/StatusNotifierItem", true)
+            .is_err());
+        assert!(a.set_toggle(0, &evil, true, true).is_err());
+        for e in a.audit() {
+            assert!(e.detail.chars().count() <= 240, "{}", e.detail.len());
+            assert!(!e.detail.chars().any(|c| c.is_control()));
+        }
     }
 
     #[test]

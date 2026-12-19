@@ -211,12 +211,56 @@ impl Mp3Index {
                 continue;
             };
             let next = pos + header.frame_len;
-            let plausible = next >= data.len()
-                || parse_frame_header(&data[next.min(data.len())..]).is_some()
-                || frames.is_empty() && next + 4 > data.len();
-            if !plausible && !frames.is_empty() {
+            if next > data.len() {
+                // Truncated frame: never counted. A lone
+                // header is not 1152 frames of silence, and a
+                // cut final frame does not claim its samples.
+                if frames.is_empty() {
+                    pos += 1;
+                    continue;
+                }
+                break;
+            }
+            // Mixed version/layer/rate/channels is a different
+            // stream (concatenation or false sync), not more
+            // frames of this one: indexing it would corrupt
+            // the format, total, and channel interleave.
+            if let Some(first) = frames.first() {
+                let f = &first.header;
+                if header.version != f.version
+                    || header.layer != f.layer
+                    || header.sample_rate != f.sample_rate
+                    || header.channels != f.channels
+                {
+                    let plausible_next =
+                        next == data.len() || parse_frame_header(&data[next..]).is_some();
+                    if plausible_next {
+                        break;
+                    }
+                    pos += 1;
+                    continue;
+                }
+            }
+            // A frame chained exactly after the previous one
+            // (or at the audio start) is proven sync even
+            // when trailing junk follows it.
+            let chained = match frames.last() {
+                Some(last) => last.offset + last.header.frame_len == pos,
+                None => pos == audio_start,
+            };
+            let plausible = chained
+                || next == data.len()
+                || parse_frame_header(&data[next..]).is_some()
+                // ID3v1 trailer after the final frame.
+                || (next + 128 == data.len() && &data[next..next + 3] == b"TAG");
+            if !plausible {
                 pos += 1;
                 continue;
+            }
+            if frames.len() >= 8_000_000 {
+                return Err(DecodeError::Invalid(
+                    "MPEG stream has too many frames to index".into(),
+                ));
             }
             if frames.is_empty() {
                 if let Some((frames, trim, toc)) = parse_xing(&data, pos, &header) {
@@ -458,7 +502,10 @@ impl Decoder for Mp3Index {
         // restarts empty: the usual short seek transient.)
         if self.layer() == 3 {
             let mut tail: Vec<u8> = Vec::new();
-            for entry in self.frames[..self.next_frame].iter().rev() {
+            // The reservoir reaches back at most 511 bytes;
+            // scanning every prior frame (empty main data)
+            // would make seek O(frames) for nothing.
+            for entry in self.frames[..self.next_frame].iter().rev().take(64) {
                 if tail.len() >= 1024 {
                     break;
                 }
@@ -519,6 +566,16 @@ impl Decoder for Mp3Index {
                     .resize(entry.header.samples_per_frame as usize * chs, 0.0);
                 self.synth.reset();
                 self.l3.reset_synthesis();
+            } else {
+                // Corrupt granules can synthesize non-finite
+                // or exploding samples; PCM out is finite.
+                for s in &mut self.pending {
+                    *s = if s.is_finite() {
+                        s.clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                }
             }
         }
         Ok(produced)

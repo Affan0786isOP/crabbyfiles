@@ -62,8 +62,8 @@
 //! remaining wiring (GUI approval prompt).
 
 use crate::bus::{
-    grant_pattern_matches, introspection_json, sanitize_grants, ActionDescriptor, AuditOutcome,
-    BusError, CallOptions, Registry,
+    grant_pattern_matches, introspection_json, opt_bool, opt_u64, sanitize_grants,
+    validate_against_schema, ActionDescriptor, AuditOutcome, BusError, CallOptions, Registry,
 };
 
 /// Re-exported: the canonical list lives in [`crate::bus`]
@@ -1016,6 +1016,12 @@ impl Host {
         // of any of them plans instead of reading.
         if is_meta_read(action_id) && !dry_run {
             if action_id == "bus.actions" {
+                // Schema parity with the registry path: meta
+                // reads served here refuse undeclared arguments
+                // instead of silently ignoring them.
+                if let Some(desc) = &descriptor {
+                    validate_against_schema(desc, &arguments).map_err(HostError::Bus)?;
+                }
                 if let Some(reason) = self.registry.audit_sink_error() {
                     let err = HostError::Bus(BusError::Failed {
                         reason: format!(
@@ -1043,6 +1049,9 @@ impl Host {
                 )])));
             }
             if action_id == "bus.session" {
+                if let Some(desc) = &descriptor {
+                    validate_against_schema(desc, &arguments).map_err(HostError::Bus)?;
+                }
                 // Fail closed like bus.actions: no unaudited
                 // introspection (bus.audit read is the exception).
                 if let Some(reason) = self.registry.audit_sink_error() {
@@ -1052,10 +1061,10 @@ impl Host {
                         ),
                     }));
                 }
-                let include_actions = arguments
-                    .get("include_actions")
-                    .and_then(Json::as_bool)
-                    .unwrap_or(true);
+                // Wrong-typed optional args fail closed, never
+                // default (registry path parity).
+                let include_actions =
+                    opt_bool(&arguments, "include_actions", true).map_err(HostError::Bus)?;
                 let result = self.session_introspection(session, include_actions, now_unix)?;
                 self.registry.record_host_event(
                     &actor,
@@ -1077,11 +1086,13 @@ impl Host {
                 self.audit_denial(&actor, action_id, &err, now_unix);
                 return Err(err);
             }
+            if let Some(desc) = &descriptor {
+                validate_against_schema(desc, &arguments).map_err(HostError::Bus)?;
+            }
             let see_all =
                 grants.iter().any(|g| g == "*") && self.registry.grants().iter().any(|g| g == "*");
-            let limit = arguments
-                .get("limit")
-                .and_then(Json::as_u64)
+            let limit = opt_u64(&arguments, "limit")
+                .map_err(HostError::Bus)?
                 .unwrap_or(100)
                 .min(1000) as usize;
             let entries: Vec<Json> = self
