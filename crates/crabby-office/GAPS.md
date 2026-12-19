@@ -55,7 +55,7 @@ external dependencies, no telemetry):
   and the 2010 STDEV.S/STDEV.P/VAR.S/VAR.P spellings (Leap-6;
   dotted names carry `_xlfn.`/`COM.MICROSOFT.` as above,
   LibreOffice recalculation unverified; TREND array return
-  landed in Leap-25, LINEST still owed),
+  landed in Leap-25; LINEST landed in Leap-26, see spill section),
   HLOOKUP (exact/approximate), MATCH
   (exact with wildcards, approximate largest-<= /
   smallest->=), INDEX (one- and two-dimensional) and
@@ -372,8 +372,13 @@ external dependencies, no telemetry):
   materialised, not a live pivotTable — rebuild after
   source edits), a Data-ribbon Pivot prompt in the window
   (Light/Dark/Glass), and a read-only agent verb
-  `sheets.pivot` returning summary + CSV. Still owed:
-  XLSX/ODS pivotTable parts and an agent materialise verb;
+  `sheets.pivot` returning summary + CSV. Leap-26 adds the
+  agent materialise verb `sheets.pivot_materialise`
+  (read-write grant required even to plan; `confirm:false`
+  returns the target rectangle + empty/non-empty verdict and
+  writes nothing, `confirm:true` materialises values into an
+  existing sheet, overwrite refused whole; it is not a live
+  pivotTable). Still owed: XLSX/ODS pivotTable parts;
   calculated fields are a
   single value field (no extra calculated columns beside a
   plain aggregate, no calculated items), and date grouping
@@ -395,13 +400,32 @@ external dependencies, no telemetry):
   spellings and ODS `COM.MICROSOFT.*`, both stripped back
   on import; ghost cells are not written (the anchor
   formula + cached value travel, the reader recalcs).
-  Honest limits: scalar context is `#VALUE!` (no implicit
-  intersection/`@`), broadcast shape mismatch is
-  `#VALUE!` (Excel pads `#N/A`), no RANDARRAY (no entropy
-  source), omitted-argument `,,` syntax unsupported,
-  cross-sheet `A1#` is `#REF!`, spill capped at 100,000
-  cells, LibreOffice recalculation of the ODS spelling
-  unverified.
+  Leap-26 closes the named spill gaps: implicit
+  intersection (`@` operator plus legacy scalar-context
+  intersection for ranges/names/spill refs/array calls,
+  host-cell relative, out-of-extent `#VALUE!`), broadcast
+  shape mismatch pads `#N/A` to the larger extent,
+  omitted-argument `,,` syntax (missing = parameter default
+  in scalar/optional positions, empty in aggregate lists),
+  cross-sheet `Sheet!A1#` references (linked spill
+  rectangles, obstructed `#SPILL!`, missing `#REF!`), bare
+  range/name/spill-ref anchors, lazy array branches
+  (IF/CHOOSE/IFS/SWITCH/IFERROR/IFNA), `ROW()`/`COLUMN()`
+  host-cell forms, RAND/RANDBETWEEN/RANDARRAY (volatile per
+  recalc, coherent across anchor/ghosts/dependents;
+  SplitMix64 seeded from time/PID/counter — deterministic
+  stream, not a cryptographic or high-quality statistical
+  RNG claim), and LINEST (OLS normal equations, optional
+  known-x, forced-zero intercept, Excel five-row stats
+  block; collinear x refuses `#NUM!` where Excel drops a
+  column). Import maps `_xlfn.SINGLE(x)` to `@(x)` and
+  `_xlfn.ANCHORARRAY(A1)` to `A1#`; export writes `@`/`A1#`
+  literally and `_xlfn.RANDARRAY` /
+  `COM.MICROSOFT.RANDARRAY`. Honest limits: spill capped at
+  100,000 cells; Excel/LibreOffice acceptance and
+  recalculation of literal `@`/`A1#` export and the ODS
+  spellings are unverified (testing backlog); no live
+  pivotTable part (materialise verb above).
 - **BOS refill depth (2026-12-18)**: Sheets gained the math/
   trig/text/info family (SIN..ATANH, EXP/LN/LOG/LOG10,
   DEGREES/RADIANS, EVEN/ODD/MROUND/QUOTIENT/CEILING.MATH/

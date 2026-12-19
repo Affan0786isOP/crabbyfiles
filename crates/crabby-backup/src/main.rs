@@ -17,7 +17,8 @@
 //!     CRABBY_BACKUP_RENDER_STATE=health|restore-plan|
 //!     restore-empty|verified|restored|restore-conflict|
 //!     jobs-error|editor-new|editor-edit|editor-error|
-//!     backup-progress|bundle picks the rendered state,
+//!     backup-progress|bundle|manage-keys|manage-shared|
+//!     manage-orch picks the rendered state,
 //!     defaulting to the legacy health-dialog demo render)
 //!   crabby-backup --once             (demo job table, then exit)
 //!
@@ -433,6 +434,40 @@ fn signed_suffix(report: &RunReport) -> String {
     }
 }
 
+/// Manage dialog tabs (Leap-26): signing-key custody,
+/// cross-job shared store, and orchestration waves — the
+/// three GUI surfaces Leap-25 left owed, in one modal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ManageTab {
+    Keys,
+    Shared,
+    Orchestration,
+}
+
+/// A manage action planned and awaiting its confirming
+/// second press, bound to exactly what was reviewed (job +
+/// new seed path, or a plan fingerprint). Any path/tab/job
+/// change discards it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ManagePending {
+    Rotate {
+        job_id: String,
+        new_path: String,
+    },
+    SharedMigrate {
+        path: String,
+        fingerprint: String,
+        retire: bool,
+    },
+    SharedGc {
+        path: String,
+        fingerprint: String,
+    },
+    OrchRun {
+        fingerprint: String,
+    },
+}
+
 struct App {
     pal: Palette,
     jobs: Vec<JobView>,
@@ -465,6 +500,14 @@ struct App {
     /// (bundle path, plan). Cleared when the path text or the
     /// selected job changes; execution re-inspects fresh.
     bundle_pending_import: Option<(String, BundleImportPlan)>,
+    /// Manage dialog (Leap-26): key rotation ceremony,
+    /// shared-store migration/GC, orchestration plan/run.
+    manage_dialog: bool,
+    manage_tab: ManageTab,
+    manage_path: String,
+    manage_note: String,
+    manage_pending: Option<ManagePending>,
+    manage_retire: bool,
     /// Semantic hit registry rebuilt each frame (Tab order).
     hits: suite::Hits,
     a11y: SuiteA11y,
@@ -547,6 +590,12 @@ impl App {
             bundle_path: String::new(),
             bundle_note: String::new(),
             bundle_pending_import: None,
+            manage_dialog: false,
+            manage_tab: ManageTab::Keys,
+            manage_path: String::new(),
+            manage_note: String::new(),
+            manage_pending: None,
+            manage_retire: false,
             hits: suite::Hits::default(),
             a11y,
             a11y_shared: ui::A11yShared::new(),
@@ -596,6 +645,7 @@ impl App {
         // selection discards it rather than confirming blind.
         self.pending_repair = None;
         self.bundle_pending_import = None;
+        self.manage_pending = None;
         self.ensure_selected_visible();
     }
 
@@ -1063,6 +1113,94 @@ impl App {
             );
             return;
         }
+        if self.manage_dialog {
+            let d = manage_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "manage-dialog",
+                HitMeta::button(tr(&self.locale, "a11y.manage_dialog", &[]))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            for (i, (tab, key)) in [
+                (ManageTab::Keys, "manage.tab_keys"),
+                (ManageTab::Shared, "manage.tab_shared"),
+                (ManageTab::Orchestration, "manage.tab_orch"),
+            ]
+            .iter()
+            .enumerate()
+            {
+                self.hits.push_semantic(
+                    manage_tab_rects(d)[i],
+                    format!(
+                        "manage-tab:{}",
+                        match tab {
+                            ManageTab::Keys => "keys",
+                            ManageTab::Shared => "shared",
+                            ManageTab::Orchestration => "orch",
+                        }
+                    ),
+                    HitMeta::button(tr(&self.locale, key, &[]))
+                        .role(ui::Role::RadioButton)
+                        .group(tr(&self.locale, "dialog.manage_title", &[]))
+                        .selected(self.manage_tab == *tab)
+                        .checked(self.manage_tab == *tab),
+                );
+            }
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 104.0, d.width() - 48.0, 64.0),
+                "manage-summary",
+                HitMeta::button(self.manage_summary())
+                    .role(ui::Role::Label)
+                    .disabled(true),
+            );
+            if self.manage_tab != ManageTab::Orchestration {
+                self.hits.push_semantic(
+                    manage_field_rect(d),
+                    "manage-path",
+                    HitMeta::button(format!(
+                        "{}: {}",
+                        tr(
+                            &self.locale,
+                            if self.manage_tab == ManageTab::Keys {
+                                "manage.path_key"
+                            } else {
+                                "manage.path_shared"
+                            },
+                            &[]
+                        ),
+                        self.manage_path
+                    ))
+                    .role(ui::Role::TextField),
+                );
+            }
+            if !self.manage_note.is_empty() {
+                self.hits.push_semantic(
+                    Rect::new(d.x() + 24.0, d.y() + 268.0, d.width() - 48.0, 150.0),
+                    "manage-note",
+                    HitMeta::button(self.manage_note.clone())
+                        .role(ui::Role::Label)
+                        .disabled(true),
+                );
+            }
+            let rects = manage_button_rects(d);
+            for (i, label) in self.manage_action_labels().iter().enumerate() {
+                let meta = HitMeta::button(label.clone());
+                let meta = if self.manage_tab == ManageTab::Shared && i == 2 {
+                    meta.role(ui::Role::CheckBox).checked(self.manage_retire)
+                } else {
+                    meta
+                };
+                self.hits
+                    .push_semantic(rects[i], format!("manage-action:{i}"), meta);
+            }
+            self.hits.push_semantic(
+                rects[3],
+                "manage-close",
+                HitMeta::button(tr(&self.locale, "action.close", &[])).shortcut("Esc"),
+            );
+            return;
+        }
         if self.bundle_dialog {
             let d = bundle_dialog_rect(w, h);
             self.hits.push_semantic(
@@ -1394,6 +1532,11 @@ impl App {
             ))
             .access_key('x'),
         );
+        self.hits.push_semantic(
+            l.manage_btn,
+            "manage-open",
+            HitMeta::button(tr(&self.locale, "action.manage", &[])).access_key('m'),
+        );
         if self.backup_task.is_some() {
             let progress = &self.backup_task.as_ref().unwrap().progress;
             self.hits.push_semantic(
@@ -1522,6 +1665,12 @@ impl App {
                 self.bundle_pending_import = None;
                 self.pending_focus = Some("bundle-open".into());
             }
+            "manage-open" => self.open_manage(),
+            "manage-close" => {
+                self.manage_dialog = false;
+                self.manage_pending = None;
+                self.pending_focus = Some("manage-open".into());
+            }
             "bundle-export" => self.bundle_export(),
             "bundle-inspect" => self.bundle_inspect(),
             "bundle-import" => self.bundle_import(),
@@ -1536,6 +1685,22 @@ impl App {
                 } else if let Some(n) = id.strip_prefix("job:") {
                     if let Ok(i) = n.parse::<usize>() {
                         self.select_job(i);
+                    }
+                } else if let Some(tab) = id.strip_prefix("manage-tab:") {
+                    self.manage_tab = match tab {
+                        "shared" => ManageTab::Shared,
+                        "orch" => ManageTab::Orchestration,
+                        _ => ManageTab::Keys,
+                    };
+                    self.manage_pending = None;
+                    self.manage_note = String::new();
+                    self.manage_path = self.manage_default_path();
+                    if self.manage_tab != ManageTab::Orchestration {
+                        self.pending_focus = Some("manage-path".into());
+                    }
+                } else if let Some(n) = id.strip_prefix("manage-action:") {
+                    if let Ok(i) = n.parse::<usize>() {
+                        self.manage_action(i);
                     }
                 } else if let Some(n) = id.strip_prefix("policy:") {
                     if let Ok(i) = n.parse::<usize>() {
@@ -1552,7 +1717,11 @@ impl App {
     /// (theme, job, conflict policy), matching platform patterns.
     fn after_focus_move(&mut self, outcome: A11yKeyOutcome) {
         if let A11yKeyOutcome::Focused(id) = outcome {
-            if id.starts_with("theme:") || id.starts_with("job:") || id.starts_with("policy:") {
+            if id.starts_with("theme:")
+                || id.starts_with("job:")
+                || id.starts_with("policy:")
+                || id.starts_with("manage-tab:")
+            {
                 self.activate(&id);
             }
         }
@@ -1629,6 +1798,52 @@ impl App {
                         A11yKey::Up
                     });
                     self.after_focus_move(outcome);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if self.manage_dialog {
+            let in_field = self.a11y.focused_id() == Some("manage-path");
+            match key {
+                Key::Escape => {
+                    self.activate("manage-close");
+                    return true;
+                }
+                Key::Tab => {
+                    let _ = self.a11y.handle_key(if modifiers.shift {
+                        A11yKey::ShiftTab
+                    } else {
+                        A11yKey::Tab
+                    });
+                    return true;
+                }
+                Key::Char(c)
+                    if in_field && !modifiers.alt && !modifiers.ctrl && !modifiers.meta =>
+                {
+                    self.manage_path.push(c);
+                    self.manage_pending = None;
+                    return true;
+                }
+                Key::Space if in_field => {
+                    self.manage_path.push(' ');
+                    self.manage_pending = None;
+                    return true;
+                }
+                Key::Backspace if in_field => {
+                    self.manage_path.pop();
+                    self.manage_pending = None;
+                    return true;
+                }
+                Key::Enter if in_field => {
+                    // Safe default in the path field: the
+                    // read-only plan/verify action for the tab,
+                    // never a confirming press.
+                    self.manage_action(match self.manage_tab {
+                        ManageTab::Keys => 2,
+                        ManageTab::Shared => 0,
+                        ManageTab::Orchestration => 0,
+                    });
                     return true;
                 }
                 _ => {}
@@ -1714,7 +1929,8 @@ impl App {
                     && !modifiers.ctrl
                     && !modifiers.meta
                     && !self.dialog
-                    && !self.bundle_dialog =>
+                    && !self.bundle_dialog
+                    && !self.manage_dialog =>
             {
                 if self.health_dialog {
                     self.activate("health-close");
@@ -1727,6 +1943,7 @@ impl App {
                 if !self.dialog
                     && !self.health_dialog
                     && !self.bundle_dialog
+                    && !self.manage_dialog
                     && self.editor.is_none() =>
             {
                 let delta: isize = if key == Key::Down { 1 } else { -1 };
@@ -1789,6 +2006,7 @@ impl App {
                 if !self.dialog
                     && !self.health_dialog
                     && !self.bundle_dialog
+                    && !self.manage_dialog
                     && self.editor.is_none() =>
             {
                 if self.focused_job().is_some() || self.a11y.focused_id().is_none() {
@@ -1814,6 +2032,7 @@ impl App {
                 if !self.dialog
                     && !self.health_dialog
                     && !self.bundle_dialog
+                    && !self.manage_dialog
                     && self.editor.is_none() =>
             {
                 if self.focused_job().is_some() || self.a11y.focused_id().is_none() {
@@ -1907,7 +2126,10 @@ impl App {
                     }
                 }
                 ui::A11yCommand::SetText { action_id, text } => {
-                    if action_id == "bundle-path" && self.bundle_dialog {
+                    if action_id == "manage-path" && self.manage_dialog {
+                        self.manage_path = text;
+                        self.manage_pending = None;
+                    } else if action_id == "bundle-path" && self.bundle_dialog {
                         self.bundle_path = text;
                         self.bundle_pending_import = None;
                     } else if let Some(editor) = &mut self.editor {
@@ -2359,6 +2581,483 @@ impl App {
         }
     }
 
+    // ---- Manage dialog (Leap-26) ----
+
+    fn manage_jobs(&self) -> Vec<BackupJob> {
+        if self.real {
+            self.jobs.iter().map(|v| v.job.clone()).collect()
+        } else {
+            vec![Self::demo_job()]
+        }
+    }
+
+    fn manage_default_path(&self) -> String {
+        let job = self.bundle_job();
+        match self.manage_tab {
+            ManageTab::Keys => {
+                let dir = job
+                    .signing_key_file
+                    .as_ref()
+                    .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                    .or_else(|| job.destination.parent().map(|d| d.to_path_buf()))
+                    .unwrap_or_else(|| job.destination.clone());
+                dir.join("signing-key-next.txt").display().to_string()
+            }
+            ManageTab::Shared => job
+                .destination
+                .parent()
+                .map(|d| d.join("shared-store"))
+                .unwrap_or_else(|| job.destination.join("shared-store"))
+                .display()
+                .to_string(),
+            ManageTab::Orchestration => String::new(),
+        }
+    }
+
+    fn open_manage(&mut self) {
+        self.manage_dialog = true;
+        self.manage_pending = None;
+        self.manage_note = String::new();
+        self.manage_path = self.manage_default_path();
+        self.status = tr(&self.locale, "dialog.manage_title", &[]);
+        if self.manage_tab != ManageTab::Orchestration {
+            self.pending_focus = Some("manage-path".into());
+        }
+    }
+
+    fn manage_summary(&self) -> String {
+        let job = self.bundle_job();
+        match self.manage_tab {
+            ManageTab::Keys => {
+                let key = match &job.signing_key_file {
+                    Some(path) => match load_signing_seed(path) {
+                        Ok(seed) => format!(
+                            "auto-sign key {} (id {})",
+                            path.display(),
+                            signing_key_id(&public_key_for_seed(&seed))
+                        ),
+                        Err(e) => {
+                            format!("auto-sign key {} cannot load ({e})", path.display())
+                        }
+                    },
+                    None => "no auto-sign key yet".to_string(),
+                };
+                tr(
+                    &self.locale,
+                    "manage.summary_keys",
+                    &[("job", &job.name), ("key", &key)],
+                )
+            }
+            ManageTab::Shared => tr(
+                &self.locale,
+                "manage.summary_shared",
+                &[("count", &self.manage_jobs().len().to_string())],
+            ),
+            ManageTab::Orchestration => tr(&self.locale, "manage.summary_orch", &[]),
+        }
+    }
+
+    fn manage_action_labels(&self) -> Vec<String> {
+        let job = self.bundle_job();
+        let pending = &self.manage_pending;
+        match self.manage_tab {
+            ManageTab::Keys => {
+                let rotate_pending = matches!(pending, Some(ManagePending::Rotate { .. }));
+                vec![
+                    tr(
+                        &self.locale,
+                        if job.signing_key_file.is_some() {
+                            if rotate_pending {
+                                "manage.confirm_rotate"
+                            } else {
+                                "manage.rotate"
+                            }
+                        } else if rotate_pending {
+                            "manage.confirm_generate"
+                        } else {
+                            "manage.generate"
+                        },
+                        &[],
+                    ),
+                    tr(&self.locale, "manage.verify_sigs", &[]),
+                ]
+            }
+            ManageTab::Shared => vec![
+                tr(
+                    &self.locale,
+                    if matches!(pending, Some(ManagePending::SharedMigrate { .. })) {
+                        "manage.confirm_migrate"
+                    } else {
+                        "manage.plan_migrate"
+                    },
+                    &[],
+                ),
+                tr(
+                    &self.locale,
+                    if matches!(pending, Some(ManagePending::SharedGc { .. })) {
+                        "manage.confirm_gc"
+                    } else {
+                        "manage.plan_gc"
+                    },
+                    &[],
+                ),
+                tr(
+                    &self.locale,
+                    if self.manage_retire {
+                        "manage.retire_on"
+                    } else {
+                        "manage.retire_off"
+                    },
+                    &[],
+                ),
+            ],
+            ManageTab::Orchestration => vec![
+                tr(&self.locale, "manage.plan_waves", &[]),
+                tr(
+                    &self.locale,
+                    if matches!(pending, Some(ManagePending::OrchRun { .. })) {
+                        "manage.confirm_run"
+                    } else {
+                        "manage.run_due"
+                    },
+                    &[],
+                ),
+            ],
+        }
+    }
+
+    fn manage_set_note(&mut self, note: String) {
+        self.status = note.clone();
+        self.manage_note = note;
+    }
+
+    fn manage_action(&mut self, index: usize) {
+        match (self.manage_tab, index) {
+            (ManageTab::Keys, 0) => self.manage_rotate(),
+            (ManageTab::Keys, 1) | (ManageTab::Keys, 2) => self.manage_verify_sigs(),
+            (ManageTab::Shared, 0) => self.manage_shared_migrate(),
+            (ManageTab::Shared, 1) => self.manage_shared_gc(),
+            (ManageTab::Shared, 2) => {
+                self.manage_retire = !self.manage_retire;
+                // The retire choice is part of the reviewed
+                // plan; toggling discards a pending confirm.
+                if matches!(
+                    self.manage_pending,
+                    Some(ManagePending::SharedMigrate { .. })
+                ) {
+                    self.manage_pending = None;
+                }
+                self.manage_set_note(format!(
+                    "retire per-job copies after migration: {}",
+                    if self.manage_retire {
+                        "on (deleted last, per job, only after snapshots verify against the shared store)"
+                    } else {
+                        "off (per-job copies kept; saving not yet realized)"
+                    }
+                ));
+            }
+            (ManageTab::Orchestration, 0) => self.manage_orch_plan(false),
+            (ManageTab::Orchestration, 1) => self.manage_orch_plan(true),
+            _ => {}
+        }
+    }
+
+    /// Generate/rotate ceremony, two-step: first press names
+    /// exactly what will happen and writes nothing; second
+    /// press generates the fresh seed (create-new, owner-only),
+    /// re-signs every snapshot with it, then points the jobs
+    /// file at it. The old seed file is never touched, so
+    /// bundles/snapshots signed with it stay verifiable by
+    /// anyone holding its public key.
+    fn manage_rotate(&mut self) {
+        let path = self.manage_path.trim().to_string();
+        if path.is_empty() {
+            self.manage_set_note("key ceremony refused: the new seed path is empty".into());
+            return;
+        }
+        if !self.real || self.jobs_path.is_none() {
+            self.manage_set_note(
+                "key ceremony refused: demo data has no jobs file to point at a new key; open a real jobs file first"
+                    .into(),
+            );
+            return;
+        }
+        let job = self.selected_job();
+        let confirmed = matches!(
+            &self.manage_pending,
+            Some(ManagePending::Rotate { job_id, new_path })
+                if *job_id == job.id && *new_path == path
+        );
+        if !confirmed {
+            let old = match &job.signing_key_file {
+                Some(old_path) => match load_signing_seed(old_path) {
+                    Ok(seed) => format!(
+                        "current key {} (id {}) stays untouched",
+                        old_path.display(),
+                        signing_key_id(&public_key_for_seed(&seed))
+                    ),
+                    Err(e) => format!(
+                        "current key {} cannot load ({e}); it stays untouched",
+                        old_path.display()
+                    ),
+                },
+                None => "job has no auto-sign key yet".to_string(),
+            };
+            self.manage_pending = Some(ManagePending::Rotate {
+                job_id: job.id.clone(),
+                new_path: path.clone(),
+            });
+            self.manage_set_note(format!(
+                "plan only: generate a fresh seed at {path} (create-new, owner-only), re-sign {} snapshot(s) of {}, then update the jobs file; {old}. Press confirm to run the ceremony.",
+                list_snapshots(&job).len(),
+                job.name
+            ));
+            return;
+        }
+        self.manage_pending = None;
+        let public = match generate_signing_key(std::path::Path::new(&path)) {
+            Ok(public) => public,
+            Err(e) => {
+                self.manage_set_note(format!("key ceremony failed before anything changed: {e}"));
+                return;
+            }
+        };
+        let seed = match load_signing_seed(std::path::Path::new(&path)) {
+            Ok(seed) => seed,
+            Err(e) => {
+                self.manage_set_note(format!(
+                    "new seed created at {path} but could not be loaded back ({e}); jobs file unchanged, nothing re-signed"
+                ));
+                return;
+            }
+        };
+        let signed = if list_snapshots(&job).is_empty() {
+            0
+        } else {
+            match sign_all_manifests(&job, &seed, now_unix()) {
+                Ok(sigs) => sigs.len(),
+                Err(e) => {
+                    self.manage_set_note(format!(
+                        "new seed created at {path} (key id {}) but re-signing failed ({e}); jobs file unchanged, earlier sidecars may already carry the new key",
+                        signing_key_id(&public)
+                    ));
+                    return;
+                }
+            }
+        };
+        // Point the jobs file at the new seed last, so a
+        // failure above never leaves auto-sign aimed at a
+        // key that did not finish the ceremony.
+        let jobs_path = self.jobs_path.clone().unwrap();
+        let persist = load_jobs_file(&jobs_path).and_then(|mut jobs| {
+            let mut found = false;
+            for j in &mut jobs {
+                if j.id == job.id {
+                    j.signing_key_file = Some(PathBuf::from(&path));
+                    found = true;
+                }
+            }
+            if !found {
+                return Err(BackupError::Invalid(format!(
+                    "job {} no longer in the jobs file",
+                    job.id
+                )));
+            }
+            save_jobs_file(&jobs_path, &jobs)
+        });
+        match persist {
+            Ok(()) => {
+                self.refresh_real();
+                self.manage_set_note(format!(
+                    "key ceremony complete: {} now auto-signs with key id {} (public key {}); {signed} snapshot(s) re-signed; old seed file kept untouched for verifying older bundles",
+                    job.name,
+                    signing_key_id(&public),
+                    hex(&public)
+                ));
+            }
+            Err(e) => self.manage_set_note(format!(
+                "new seed at {path} (key id {}) and {signed} snapshot(s) re-signed, but the jobs file could not be updated ({e}); auto-sign still points at the old key until the jobs file is fixed",
+                signing_key_id(&public)
+            )),
+        }
+    }
+
+    fn manage_verify_sigs(&mut self) {
+        let job = self.bundle_job();
+        let (policy, warning) = self.bundle_policy();
+        let report = verify_job_signatures(&job, &policy.trusted_keys);
+        let mut note = format!(
+            "signature verification for {}: {} (trusted = this job's own auto-sign key only)",
+            job.name,
+            report.summary()
+        );
+        for (id, verdict) in report.rows.iter().take(6) {
+            note.push_str(&format!("; {id}: {}", verdict.label()));
+        }
+        if let Some(w) = warning {
+            note.push_str(&format!("; {w}"));
+        }
+        self.manage_set_note(note);
+    }
+
+    fn manage_shared_migrate(&mut self) {
+        let path = self.manage_path.trim().to_string();
+        if path.is_empty() {
+            self.manage_set_note("shared-store migration refused: the store path is empty".into());
+            return;
+        }
+        let jobs = self.manage_jobs();
+        if let Some(ManagePending::SharedMigrate {
+            path: pending_path,
+            fingerprint,
+            retire,
+        }) = self.manage_pending.take()
+        {
+            if pending_path == path && retire == self.manage_retire {
+                match execute_shared_store_migration(
+                    &jobs,
+                    std::path::Path::new(&path),
+                    &SharedStorePolicy::default(),
+                    &fingerprint,
+                    retire,
+                ) {
+                    Ok(report) => {
+                        self.manage_set_note(report.report_lines().join("; "));
+                        if self.real {
+                            self.refresh_real();
+                        }
+                    }
+                    Err(e) => self.manage_set_note(format!("shared-store migration failed: {e}")),
+                }
+                return;
+            }
+        }
+        match plan_shared_store_for_jobs(
+            &jobs,
+            std::path::Path::new(&path),
+            &SharedStorePolicy::default(),
+        ) {
+            Ok(plan) => {
+                let mut note = format!(
+                    "plan only (fingerprint {}): {}",
+                    plan.fingerprint,
+                    plan.summary()
+                );
+                for blocker in plan.blockers.iter().take(4) {
+                    note.push_str(&format!("; blocker: {blocker}"));
+                }
+                if plan.verdict == SharedStoreVerdict::Recommend {
+                    note.push_str(&format!(
+                        "; press Confirm migration to copy the union into {path}, repoint {} job(s){}",
+                        jobs.len(),
+                        if self.manage_retire {
+                            " and retire per-job copies after verification"
+                        } else {
+                            " (per-job copies kept)"
+                        }
+                    ));
+                    self.manage_pending = Some(ManagePending::SharedMigrate {
+                        path,
+                        fingerprint: plan.fingerprint.clone(),
+                        retire: self.manage_retire,
+                    });
+                }
+                self.manage_set_note(note);
+            }
+            Err(e) => self.manage_set_note(format!("shared-store plan failed: {e}")),
+        }
+    }
+
+    fn manage_shared_gc(&mut self) {
+        let path = self.manage_path.trim().to_string();
+        if path.is_empty() {
+            self.manage_set_note("shared-store GC refused: the store path is empty".into());
+            return;
+        }
+        let jobs = self.manage_jobs();
+        if let Some(ManagePending::SharedGc {
+            path: pending_path,
+            fingerprint,
+        }) = self.manage_pending.take()
+        {
+            if pending_path == path {
+                match execute_shared_store_gc(&jobs, std::path::Path::new(&path), &fingerprint) {
+                    Ok(report) => self.manage_set_note(report.summary()),
+                    Err(e) => self.manage_set_note(format!("shared-store GC failed: {e}")),
+                }
+                return;
+            }
+        }
+        match plan_shared_store_gc(&jobs, std::path::Path::new(&path)) {
+            Ok(plan) => {
+                let mut note = format!(
+                    "plan only (fingerprint {}): {}",
+                    plan.fingerprint,
+                    plan.summary()
+                );
+                if !plan.unreferenced.is_empty() {
+                    note.push_str("; press Confirm GC to delete exactly the unreferenced chunks");
+                    self.manage_pending = Some(ManagePending::SharedGc {
+                        path,
+                        fingerprint: plan.fingerprint.clone(),
+                    });
+                }
+                self.manage_set_note(note);
+            }
+            Err(e) => self.manage_set_note(format!("shared-store GC plan failed: {e}")),
+        }
+    }
+
+    /// Orchestration: `run=false` plans only; `run=true` is
+    /// the two-step run (first press plans + arms, second
+    /// press executes exactly that fingerprint, re-planning
+    /// fresh and refusing if the wave shape changed).
+    fn manage_orch_plan(&mut self, run: bool) {
+        let jobs = self.manage_jobs();
+        let now = now_unix();
+        let policy = OrchestrationPolicy {
+            now_unix: now,
+            ..OrchestrationPolicy::default()
+        };
+        if run {
+            if let Some(ManagePending::OrchRun { fingerprint }) = self.manage_pending.take() {
+                let (plan, _, _) =
+                    plan_due_orchestration(&jobs, now, CatchUpPolicy::RunOnceNow, &policy);
+                if plan.fingerprint() != fingerprint {
+                    self.manage_set_note(format!(
+                        "orchestration plan changed since review (fingerprint {} != confirmed {fingerprint}); nothing ran, plan again",
+                        plan.fingerprint()
+                    ));
+                    return;
+                }
+                let tick =
+                    run_due_jobs_orchestrated(&jobs, now, CatchUpPolicy::RunOnceNow, &policy);
+                self.manage_set_note(format!(
+                    "orchestrated tick: {} ran, {} failed, {} deferred (fingerprint {}); retention/GC are separate plan-first actions",
+                    tick.ran(),
+                    tick.failed(),
+                    tick.deferred(),
+                    tick.plan.fingerprint()
+                ));
+                if self.real {
+                    self.refresh_real();
+                }
+                return;
+            }
+        }
+        let (plan, _, _) = plan_due_orchestration(&jobs, now, CatchUpPolicy::RunOnceNow, &policy);
+        let mut note = format!("plan only: {}", plan.report_text().replace('\n', "; "));
+        if run && plan.can_run() {
+            note.push_str("; press Confirm run to execute these waves");
+            self.manage_pending = Some(ManagePending::OrchRun {
+                fingerprint: plan.fingerprint(),
+            });
+        } else if run {
+            note.push_str("; nothing due or blockers present, run not armed");
+        }
+        self.manage_set_note(note);
+    }
+
     fn restore_plan_summary(&self) -> String {
         match self.active_snapshot() {
             None => tr(
@@ -2579,6 +3278,7 @@ struct Layout {
     edit_job_btn: Rect,
     toggle_job_btn: Rect,
     repair_btn: Rect,
+    manage_btn: Rect,
 }
 fn layout(w: f32, _h: f32, job_count: usize, job_scroll: usize) -> Layout {
     let margin = 24.0;
@@ -2607,10 +3307,11 @@ fn layout(w: f32, _h: f32, job_count: usize, job_scroll: usize) -> Layout {
         restore_btn: Rect::new(688.0, 404.0, 176.0, 36.0),
         health_btn: Rect::new(876.0, 404.0, 132.0, 36.0),
         bundle_btn: Rect::new(1020.0, 404.0, 136.0, 36.0),
-        new_job_btn: Rect::new(340.0, 448.0, 200.0, 36.0),
-        edit_job_btn: Rect::new(552.0, 448.0, 190.0, 36.0),
-        toggle_job_btn: Rect::new(754.0, 448.0, 196.0, 36.0),
-        repair_btn: Rect::new(962.0, 448.0, 194.0, 36.0),
+        new_job_btn: Rect::new(340.0, 448.0, 170.0, 36.0),
+        edit_job_btn: Rect::new(522.0, 448.0, 160.0, 36.0),
+        toggle_job_btn: Rect::new(694.0, 448.0, 170.0, 36.0),
+        repair_btn: Rect::new(876.0, 448.0, 170.0, 36.0),
+        manage_btn: Rect::new(1058.0, 448.0, 98.0, 36.0),
     }
 }
 fn dialog_rect(w: f32, h: f32) -> Rect {
@@ -2656,6 +3357,27 @@ fn bundle_button_rects(d: Rect) -> [Rect; 4] {
         Rect::new(d.x() + 24.0, y, 176.0, 36.0),
         Rect::new(d.x() + 212.0, y, 130.0, 36.0),
         Rect::new(d.x() + 354.0, y, 160.0, 36.0),
+        Rect::new(d.right() - 134.0, y, 110.0, 36.0),
+    ]
+}
+fn manage_dialog_rect(w: f32, h: f32) -> Rect {
+    let dw = (w - 160.0).min(720.0);
+    let dh = (h - 80.0).min(520.0);
+    Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
+}
+fn manage_tab_rects(d: Rect) -> [Rect; 3] {
+    [0, 1, 2].map(|i| Rect::new(d.x() + 24.0 + i as f32 * 162.0, d.y() + 56.0, 150.0, 34.0))
+}
+fn manage_field_rect(d: Rect) -> Rect {
+    Rect::new(d.x() + 24.0, d.y() + 202.0, d.width() - 48.0, 38.0)
+}
+/// Action buttons (up to three) + Close.
+fn manage_button_rects(d: Rect) -> [Rect; 4] {
+    let y = d.bottom() - 56.0;
+    [
+        Rect::new(d.x() + 24.0, y, 190.0, 36.0),
+        Rect::new(d.x() + 226.0, y, 170.0, 36.0),
+        Rect::new(d.x() + 408.0, y, 170.0, 36.0),
         Rect::new(d.right() - 134.0, y, 110.0, 36.0),
     ]
 }
@@ -2984,6 +3706,15 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         app.pending_repair.is_some(),
     );
 
+    button(
+        app,
+        text,
+        &mut p,
+        l.manage_btn,
+        &tr(&app.locale, "action.manage", &[]),
+        false,
+    );
+
     draw_history(app, text, &mut p, &l);
 
     // Footer status (the progress bar replaces it mid-backup).
@@ -3060,6 +3791,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     if app.bundle_dialog {
         draw_bundle_dialog(app, text, &mut p, w, h);
+    }
+    if app.manage_dialog {
+        draw_manage_dialog(app, text, &mut p, w, h);
     }
     if app.editor.is_some() {
         draw_editor(app, text, &mut p, w, h);
@@ -3789,6 +4523,173 @@ fn draw_bundle_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     }
 }
 
+fn draw_manage_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let pal = &app.pal;
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let d = manage_dialog_rect(w, h);
+    let dw = d.width();
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    // Modal surface is opaque in every theme (Glass chrome
+    // only); pal.dialog is the opaque paper colour.
+    p.rounded_rect(d, 16.0, pal.dialog);
+    p.border(d, 16.0, 1.0, pal.border);
+    text.draw(
+        p,
+        &tr(&app.locale, "dialog.manage_title", &[]),
+        d.x() + 24.0,
+        d.y() + 42.0,
+        19.0,
+        pal.text,
+    );
+    text.draw_right(
+        p,
+        &tr(&app.locale, "dialog.esc_close", &[]),
+        d.right() - 24.0,
+        d.y() + 42.0,
+        12.0,
+        pal.muted,
+    );
+    for (i, (tab, key)) in [
+        (ManageTab::Keys, "manage.tab_keys"),
+        (ManageTab::Shared, "manage.tab_shared"),
+        (ManageTab::Orchestration, "manage.tab_orch"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        button(
+            app,
+            text,
+            p,
+            manage_tab_rects(d)[i],
+            &tr(&app.locale, key, &[]),
+            app.manage_tab == *tab,
+        );
+    }
+    // Summary wraps to three fitted lines.
+    let summary = app.manage_summary();
+    let mut rest = summary.as_str();
+    for i in 0..3 {
+        if rest.is_empty() {
+            break;
+        }
+        let line = text.fit(rest, 12.5, dw - 48.0);
+        let shown = wrap_prefix(rest, line.trim_end_matches("..."));
+        text.draw(
+            p,
+            shown,
+            d.x() + 24.0,
+            d.y() + 122.0 + i as f32 * 20.0,
+            12.5,
+            pal.text,
+        );
+        if shown.len() >= rest.len() {
+            break;
+        }
+        rest = rest[shown.len()..].trim_start();
+    }
+    if app.manage_tab != ManageTab::Orchestration {
+        let field = manage_field_rect(d);
+        text.draw(
+            p,
+            &tr(
+                &app.locale,
+                if app.manage_tab == ManageTab::Keys {
+                    "manage.path_key"
+                } else {
+                    "manage.path_shared"
+                },
+                &[],
+            ),
+            field.x(),
+            field.y() - 10.0,
+            12.0,
+            pal.muted,
+        );
+        let focused = app.a11y.focused_id() == Some("manage-path");
+        p.rounded_rect(field, 8.0, pal.panel_alt);
+        p.border(
+            field,
+            8.0,
+            if focused { 2.0 } else { 1.0 },
+            if focused { CRAB } else { pal.border },
+        );
+        let value = &app.manage_path;
+        let shown = text.fit(value, 13.5, field.width() - 24.0);
+        let shown = if shown.ends_with("...") && value.len() > shown.len() {
+            let tail: String = value
+                .chars()
+                .skip(value.chars().count().saturating_sub(shown.chars().count()))
+                .collect();
+            format!("...{tail}")
+        } else {
+            shown
+        };
+        text.draw(
+            p,
+            &shown,
+            field.x() + 12.0,
+            field.center().y + 5.0,
+            13.5,
+            pal.text,
+        );
+        if focused {
+            let caret_x = field.x() + 12.0 + text.width(&shown, 13.5) + 2.0;
+            p.fill_rect(
+                Rect::new(caret_x.min(field.right() - 6.0), field.y() + 9.0, 2.0, 20.0),
+                CRAB,
+            );
+        }
+    }
+    if !app.manage_note.is_empty() {
+        let mut rest = app.manage_note.as_str();
+        for i in 0..7 {
+            if rest.is_empty() {
+                break;
+            }
+            let line = text.fit(rest, 12.5, dw - 48.0);
+            let shown = wrap_prefix(rest, line.trim_end_matches("..."));
+            text.draw(
+                p,
+                shown,
+                d.x() + 24.0,
+                d.y() + 282.0 + i as f32 * 20.0,
+                12.5,
+                pal.text,
+            );
+            if shown.len() >= rest.len() {
+                break;
+            }
+            rest = rest[shown.len()..].trim_start();
+        }
+    }
+    let rects = manage_button_rects(d);
+    for (i, label) in app.manage_action_labels().iter().enumerate() {
+        let armed = match (&app.manage_pending, app.manage_tab, i) {
+            (Some(ManagePending::Rotate { .. }), ManageTab::Keys, 0) => true,
+            (Some(ManagePending::SharedMigrate { .. }), ManageTab::Shared, 0) => true,
+            (Some(ManagePending::SharedGc { .. }), ManageTab::Shared, 1) => true,
+            (Some(ManagePending::OrchRun { .. }), ManageTab::Orchestration, 1) => true,
+            _ => false,
+        };
+        button(app, text, p, rects[i], label, armed);
+    }
+    button(
+        app,
+        text,
+        p,
+        rects[3],
+        &tr(&app.locale, "action.close", &[]),
+        false,
+    );
+}
+
 fn draw_health_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let pal = &app.pal;
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
@@ -4098,6 +4999,9 @@ enum RenderState {
     EditorError,
     BackupProgress,
     Bundle,
+    ManageKeys,
+    ManageShared,
+    ManageOrch,
 }
 
 fn parse_render_state(v: &str) -> Option<RenderState> {
@@ -4115,6 +5019,9 @@ fn parse_render_state(v: &str) -> Option<RenderState> {
         "editor-error" => Some(RenderState::EditorError),
         "backup-progress" => Some(RenderState::BackupProgress),
         "bundle" => Some(RenderState::Bundle),
+        "manage-keys" => Some(RenderState::ManageKeys),
+        "manage-shared" => Some(RenderState::ManageShared),
+        "manage-orch" => Some(RenderState::ManageOrch),
         _ => None,
     }
 }
@@ -4256,6 +5163,23 @@ fn apply_render_state(app: &mut App, state: RenderState) {
                 app.run_demo_backup();
             }
             app.open_bundle();
+        }
+        RenderState::ManageKeys | RenderState::ManageShared | RenderState::ManageOrch => {
+            if !app.real {
+                app.run_demo_backup();
+            }
+            app.manage_tab = match state {
+                RenderState::ManageShared => ManageTab::Shared,
+                RenderState::ManageOrch => ManageTab::Orchestration,
+                _ => ManageTab::Keys,
+            };
+            app.open_manage();
+            // Show the read-only plan state in the shot.
+            match app.manage_tab {
+                ManageTab::Keys => app.manage_verify_sigs(),
+                ManageTab::Shared => app.manage_shared_migrate(),
+                ManageTab::Orchestration => app.manage_orch_plan(false),
+            }
         }
         RenderState::JobsError => {
             // Fail-closed jobs-file surface: a malformed jobs
@@ -6399,6 +7323,130 @@ mod gui_wiring_tests {
         assert!(app.bundle_pending_import.is_none());
         let imported = BackupJob::new("Docs", vec![dir.join("docs")], dir.join("fresh-backups"));
         assert_eq!(list_snapshots(&imported).len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manage_dialog_key_rotation_shared_store_and_orchestration_all_themes() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-backup-gui-manage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = dir.join("docs");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("shared.txt"), "shared payload for dedup").unwrap();
+        let old_seed = dir.join("old-seed.txt");
+        generate_signing_key(&old_seed).unwrap();
+        let old_seed_bytes = std::fs::read(&old_seed).unwrap();
+        let mut job_a = BackupJob::new("Docs A", vec![src.clone()], dir.join("backups-a"));
+        job_a.signing_key_file = Some(old_seed.clone());
+        job_a.schedule = Schedule::Hourly;
+        let mut job_b = BackupJob::new("Docs B", vec![src], dir.join("backups-b"));
+        job_b.schedule = Schedule::Manual;
+        let jobs_path = dir.join("jobs.txt");
+        save_jobs_file(&jobs_path, &[job_a.clone(), job_b.clone()]).unwrap();
+        // Two hours old: the hourly job is genuinely overdue
+        // for the orchestration confirm-run below.
+        run_backup(&job_a, now_unix() - 7200).unwrap();
+        run_backup(&job_b, now_unix() - 7200).unwrap();
+
+        for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
+            let mut app = App::with_jobs_path(kind, Some(jobs_path.clone()));
+            drawn(&mut app);
+            assert!(
+                app.hits.entries().any(|(_, id, _)| id == "manage-open"),
+                "manage button registered"
+            );
+            app.activate("manage-open");
+            assert!(app.manage_dialog);
+            drawn(&mut app);
+            // Modal containment.
+            assert!(!app.hits.entries().any(|(_, id, _)| id == "backup-now"));
+            assert!(app.hits.entries().any(|(_, id, _)| id == "manage-path"));
+            // Verify signatures is read-only and names trust.
+            app.activate("manage-action:1");
+            assert!(app.status.contains("1 trusted"), "{}", app.status);
+            assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+            assert!(!app.manage_dialog);
+        }
+
+        // Key rotation ceremony, two-step.
+        let mut app = App::with_jobs_path(ThemeKind::Light, Some(jobs_path.clone()));
+        app.activate("manage-open");
+        let new_seed = dir.join("new-seed.txt");
+        app.manage_path = new_seed.display().to_string();
+        app.activate("manage-action:0");
+        assert!(app.status.contains("plan only"), "{}", app.status);
+        assert!(!new_seed.exists(), "planning created no seed");
+        drawn(&mut app);
+        let label = app
+            .hits
+            .entries()
+            .find(|(_, id, _)| *id == "manage-action:0")
+            .map(|(_, _, meta)| meta.label.clone())
+            .expect("rotate semantic");
+        assert_eq!(label, "Confirm rotation");
+        app.activate("manage-action:0");
+        assert!(
+            app.status.contains("key ceremony complete"),
+            "{}",
+            app.status
+        );
+        assert!(new_seed.is_file());
+        assert_eq!(std::fs::read(&old_seed).unwrap(), old_seed_bytes);
+        let loaded = load_jobs_file(&jobs_path).unwrap();
+        assert_eq!(
+            loaded[0].signing_key_file.as_deref(),
+            Some(new_seed.as_path())
+        );
+        // Re-signed snapshot verifies trusted under the new key.
+        app.activate("manage-action:1");
+        assert!(app.status.contains("1 trusted"), "{}", app.status);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&new_seed).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "seed owner-only");
+        }
+
+        // Shared store: plan, confirm migration, GC plan.
+        app.activate("manage-tab:shared");
+        let shared = dir.join("shared-store");
+        app.manage_path = shared.display().to_string();
+        app.activate("manage-action:0");
+        assert!(app.status.contains("plan only"), "{}", app.status);
+        assert!(matches!(
+            app.manage_pending,
+            Some(ManagePending::SharedMigrate { .. })
+        ));
+        assert!(!shared.exists(), "planning wrote nothing");
+        app.activate("manage-action:0");
+        assert!(app.status.contains("repointed"), "{}", app.status);
+        assert!(shared.is_dir());
+        app.activate("manage-action:1");
+        assert!(
+            app.status.contains("shared-store GC") && app.status.contains("0 unreferenced"),
+            "{}",
+            app.status
+        );
+        assert!(
+            app.manage_pending.is_none(),
+            "nothing to collect, no confirm armed"
+        );
+
+        // Orchestration: plan waves, two-step run of the due
+        // hourly job.
+        app.activate("manage-tab:orch");
+        drawn(&mut app);
+        assert!(!app.hits.entries().any(|(_, id, _)| id == "manage-path"));
+        app.activate("manage-action:0");
+        assert!(app.status.contains("orchestration plan"), "{}", app.status);
+        let before = list_snapshots(&load_jobs_file(&jobs_path).unwrap()[0]).len();
+        app.activate("manage-action:1");
+        assert!(app.status.contains("Confirm run"), "{}", app.status);
+        app.activate("manage-action:1");
+        assert!(app.status.contains("orchestrated tick"), "{}", app.status);
+        let after = list_snapshots(&load_jobs_file(&jobs_path).unwrap()[0]).len();
+        assert!(after > before, "due job ran: {before} -> {after}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

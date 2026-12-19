@@ -31,8 +31,14 @@
 //!   delimiter strings are ignored (Excel refuses them; here
 //!   a formula built from empty cells still splits on the
 //!   other delimiter rather than failing whole).
-//! - No `RANDARRAY`: the model has no entropy source and a
-//!   seeded fake would be a lie in a spreadsheet.
+//! - `RANDARRAY`/`LINEST` (Leap-26): the sheet supplies a
+//!   volatile seed (OS time + process + per-recalc generation,
+//!   stable within one recalc so anchor/ghosts/dependents
+//!   agree); this module only expands it deterministically.
+//!   `LINEST` is ordinary least squares over the normal
+//!   equations; a singular (collinear) design is `#NUM!`
+//!   where Excel silently drops a column — refusing is the
+//!   honest subset, said in GAPS.md.
 //!
 //! Caps: one spill is at most [`MAX_SPILL_CELLS`] cells, the
 //! same bound range expansion already uses.
@@ -639,6 +645,285 @@ pub fn trend(
     }
 }
 
+/// SplitMix64 stream: expands the sheet's volatile seed into
+/// uniform `f64`s in `[0, 1)`. Deterministic given the seed,
+/// which is what makes one recalc self-consistent; the seed
+/// itself changes every volatile recalc (see sheet.rs).
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// One uniform draw in `[0, 1)` from a seed stream (scalar
+/// `RAND()` shares the RANDARRAY stream machinery).
+pub fn random_unit(seed: u64) -> f64 {
+    let mut state = seed;
+    (splitmix64(&mut state) >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// `RANDARRAY([rows], [columns], [min], [max], [integer])`
+/// (Leap-26). `seed` is the sheet's volatile per-cell seed;
+/// the grid is row-major. Whole-number mode draws integers
+/// from `ceil(min)..=floor(max)` inclusive, as in Excel.
+pub fn rand_array(
+    seed: u64,
+    rows: i64,
+    cols: i64,
+    min: f64,
+    max: f64,
+    integer: bool,
+) -> Result<ArrayGrid, String> {
+    if rows < 1 || cols < 1 || !min.is_finite() || !max.is_finite() || min > max {
+        return Err("#VALUE!".into());
+    }
+    let (rows, cols) = (rows as usize, cols as usize);
+    if rows.saturating_mul(cols) > MAX_SPILL_CELLS {
+        return Err("#VALUE!".into());
+    }
+    let (lo, hi) = if integer {
+        let (lo, hi) = (min.ceil(), max.floor());
+        if lo > hi {
+            return Err("#VALUE!".into());
+        }
+        (lo, hi)
+    } else {
+        (min, max)
+    };
+    let mut state = seed;
+    let mut out = Vec::with_capacity(rows);
+    for _ in 0..rows {
+        let mut line = Vec::with_capacity(cols);
+        for _ in 0..cols {
+            let u = (splitmix64(&mut state) >> 11) as f64 / (1u64 << 53) as f64;
+            let v = if integer {
+                // Inclusive integer range; u in [0,1) keeps
+                // the draw at or below hi.
+                (lo + (u * (hi - lo + 1.0)).floor()).min(hi)
+            } else {
+                lo + u * (hi - lo)
+            };
+            line.push(CellValue::Number(v));
+        }
+        out.push(line);
+    }
+    ArrayGrid::new(out)
+}
+
+/// Solve `a x = b` (square, small) by Gaussian elimination
+/// with partial pivoting; also returns `a^-1` when `want_inv`
+/// (LINEST standard errors need the diagonal). Singular is
+/// `None`.
+fn solve_linear(a: &[Vec<f64>], b: &[f64], want_inv: bool) -> Option<(Vec<f64>, Vec<Vec<f64>>)> {
+    let n = b.len();
+    // Augmented matrix [a | b | I].
+    let width = n + 1 + if want_inv { n } else { 0 };
+    let mut m: Vec<Vec<f64>> = (0..n)
+        .map(|i| {
+            let mut row = vec![0.0; width];
+            row[..n].copy_from_slice(&a[i]);
+            row[n] = b[i];
+            if want_inv {
+                row[n + 1 + i] = 1.0;
+            }
+            row
+        })
+        .collect();
+    for col in 0..n {
+        let pivot = (col..n).max_by(|&x, &y| {
+            m[x][col]
+                .abs()
+                .partial_cmp(&m[y][col].abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })?;
+        if m[pivot][col].abs() < 1e-12 {
+            return None;
+        }
+        m.swap(col, pivot);
+        let d = m[col][col];
+        for v in &mut m[col] {
+            *v /= d;
+        }
+        for row in 0..n {
+            if row != col && m[row][col] != 0.0 {
+                let f = m[row][col];
+                for k in 0..width {
+                    let sub = f * m[col][k];
+                    m[row][k] -= sub;
+                }
+            }
+        }
+    }
+    let x: Vec<f64> = m.iter().map(|r| r[n]).collect();
+    let inv: Vec<Vec<f64>> = if want_inv {
+        m.iter().map(|r| r[n + 1..].to_vec()).collect()
+    } else {
+        Vec::new()
+    };
+    Some((x, inv))
+}
+
+/// `LINEST(known_y, [known_x], [const], [stats])` (Leap-26):
+/// multiple linear regression by ordinary least squares.
+/// `known_y` is one column (variables are the columns of
+/// `known_x`) or one row (variables are its rows); omitted
+/// `known_x` is `1..=n`. `const = FALSE` forces the intercept
+/// to zero. Without `stats` the spill is one row:
+/// coefficients in reverse variable order, then the
+/// intercept (`m_n ... m_1, b`), as in Excel. With `stats`
+/// it is the full 5-row block (coefficients; standard
+/// errors; R-squared + standard error of y; F + degrees of
+/// freedom; regression + residual sums of squares), extra
+/// cells `#N/A`. Non-numeric or error entries refuse
+/// (`#VALUE!` / the error itself) rather than being silently
+/// dropped, and a collinear design is `#NUM!` (Excel drops a
+/// column and zeroes its coefficient; that invention is not
+/// reproduced).
+pub fn linest(
+    known_y: &ArrayGrid,
+    known_x: Option<&ArrayGrid>,
+    with_const: bool,
+    stats: bool,
+) -> Result<ArrayGrid, String> {
+    let num = |v: &CellValue| -> Result<f64, String> {
+        match v {
+            CellValue::Number(n) if n.is_finite() => Ok(*n),
+            CellValue::Error(e) => Err(e.clone()),
+            _ => Err("#VALUE!".into()),
+        }
+    };
+    let y_is_row = known_y.height() == 1 && known_y.width() > 1;
+    if known_y.height() > 1 && known_y.width() > 1 {
+        return Err("#VALUE!".into());
+    }
+    let ys: Vec<f64> = known_y
+        .flatten()
+        .iter()
+        .map(&num)
+        .collect::<Result<_, _>>()?;
+    let n = ys.len();
+    // Design columns, one per variable.
+    let vars: Vec<Vec<f64>> = match known_x {
+        None => vec![(1..=n).map(|i| i as f64).collect()],
+        Some(g) if y_is_row => {
+            if g.width() != n {
+                return Err("#REF!".into());
+            }
+            g.rows
+                .iter()
+                .map(|row| row.iter().map(&num).collect::<Result<Vec<_>, _>>())
+                .collect::<Result<_, _>>()?
+        }
+        Some(g) => {
+            if g.height() != n {
+                return Err("#REF!".into());
+            }
+            (0..g.width())
+                .map(|c| {
+                    g.rows
+                        .iter()
+                        .map(|row| num(&row[c]))
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .collect::<Result<_, _>>()?
+        }
+    };
+    let k = vars.len();
+    if k == 0 || n == 0 {
+        return Err("#VALUE!".into());
+    }
+    // Design matrix columns: variables, then intercept last.
+    let mut design: Vec<Vec<f64>> = vars;
+    if with_const {
+        design.push(vec![1.0; n]);
+    }
+    let p = design.len();
+    // Normal equations (X'X) beta = X'y.
+    let xtx: Vec<Vec<f64>> = (0..p)
+        .map(|i| {
+            (0..p)
+                .map(|j| design[i].iter().zip(&design[j]).map(|(a, b)| a * b).sum())
+                .collect()
+        })
+        .collect();
+    let xty: Vec<f64> = design
+        .iter()
+        .map(|col| col.iter().zip(&ys).map(|(a, b)| a * b).sum())
+        .collect();
+    let (beta, inv) = solve_linear(&xtx, &xty, stats).ok_or_else(|| "#NUM!".to_string())?;
+    // Excel order: last variable first, intercept last (a
+    // forced-zero intercept still shows, as 0).
+    let mut coefs: Vec<f64> = beta[..k].iter().rev().copied().collect();
+    coefs.push(if with_const { beta[k] } else { 0.0 });
+    let coef_row: Vec<CellValue> = coefs.iter().map(|v| CellValue::Number(*v)).collect();
+    if !stats {
+        return ArrayGrid::new(vec![coef_row]);
+    }
+    let fitted: Vec<f64> = (0..n)
+        .map(|i| design.iter().zip(&beta).map(|(col, b)| col[i] * b).sum())
+        .collect();
+    let ss_res: f64 = ys.iter().zip(&fitted).map(|(y, f)| (y - f).powi(2)).sum();
+    // With a forced-zero intercept Excel's sums of squares are
+    // about zero, not about the mean.
+    let ss_tot: f64 = if with_const {
+        let mean = ys.iter().sum::<f64>() / n as f64;
+        ys.iter().map(|y| (y - mean).powi(2)).sum()
+    } else {
+        ys.iter().map(|y| y.powi(2)).sum()
+    };
+    let ss_reg = ss_tot - ss_res;
+    let df = n as i64 - p as i64;
+    let na = || CellValue::Error("#N/A".into());
+    let width = k + 1;
+    let pad = |mut row: Vec<CellValue>| -> Vec<CellValue> {
+        while row.len() < width {
+            row.push(na());
+        }
+        row
+    };
+    let (r2, se_y, f_stat, se_row) = if df > 0 {
+        let mse = ss_res / df as f64;
+        let se_y = mse.sqrt();
+        let mut ses: Vec<f64> = (0..k)
+            .rev()
+            .map(|i| (mse * inv[i][i].max(0.0)).sqrt())
+            .collect();
+        ses.push(if with_const {
+            (mse * inv[k][k].max(0.0)).sqrt()
+        } else {
+            0.0
+        });
+        let r2 = if ss_tot > 0.0 { ss_reg / ss_tot } else { 0.0 };
+        // F = (ss_reg / k) / mse; a perfect fit has no finite
+        // F, reported as #DIV/0! rather than an invented huge
+        // number.
+        let f = if mse > 0.0 {
+            CellValue::Number((ss_reg / k as f64) / mse)
+        } else {
+            CellValue::Error("#DIV/0!".into())
+        };
+        (
+            CellValue::Number(r2),
+            CellValue::Number(se_y),
+            f,
+            ses.into_iter().map(CellValue::Number).collect::<Vec<_>>(),
+        )
+    } else {
+        // No residual degrees of freedom: Excel shows #N/A
+        // for the inferential rows.
+        (na(), na(), na(), vec![na(); width])
+    };
+    ArrayGrid::new(vec![
+        coef_row,
+        pad(se_row),
+        pad(vec![r2, se_y]),
+        pad(vec![f_stat, CellValue::Number(df as f64)]),
+        pad(vec![CellValue::Number(ss_reg), CellValue::Number(ss_res)]),
+    ])
+}
+
 /// Split `text` on any of `delims` (longest match wins at
 /// each position), optionally case-insensitively.
 fn split_on(text: &str, delims: &[String], ignore_case: bool) -> Vec<String> {
@@ -755,6 +1040,8 @@ pub fn is_spill_function(name: &str) -> bool {
             | "TRANSPOSE"
             | "MODE.MULT"
             | "TREND"
+            | "RANDARRAY"
+            | "LINEST"
     )
 }
 
@@ -1046,6 +1333,103 @@ mod tests {
         assert_eq!(displays(&ci), vec![vec!["a", "b", "c"]]);
         let keep_empty = text_split("a,,b", &[",".into()], &[], false, false, text("")).unwrap();
         assert_eq!(displays(&keep_empty), vec![vec!["a", "", "b"]]);
+    }
+
+    #[test]
+    fn rand_array_seeded_bounds_and_integer_mode() {
+        let a = rand_array(42, 3, 2, 0.0, 1.0, false).unwrap();
+        // Same seed, same grid (one recalc agrees with itself);
+        // a different seed is a different draw.
+        assert_eq!(a, rand_array(42, 3, 2, 0.0, 1.0, false).unwrap());
+        assert_ne!(a, rand_array(43, 3, 2, 0.0, 1.0, false).unwrap());
+        for v in a.flatten() {
+            match v {
+                CellValue::Number(n) => assert!((0.0..1.0).contains(&n), "{n}"),
+                other => panic!("{other:?}"),
+            }
+        }
+        let ints = rand_array(7, 20, 5, 1.2, 6.9, true).unwrap();
+        for v in ints.flatten() {
+            match v {
+                CellValue::Number(n) => {
+                    assert_eq!(n, n.trunc());
+                    assert!((2.0..=6.0).contains(&n), "{n}");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(rand_array(1, 0, 1, 0.0, 1.0, false).is_err());
+        assert!(rand_array(1, 1, 1, 2.0, 1.0, false).is_err());
+        assert!(rand_array(1, 1, 1, 1.2, 1.8, true).is_err());
+        assert!(rand_array(1, 1000, 1000, 0.0, 1.0, false).is_err());
+        assert!((0.0..1.0).contains(&random_unit(9)));
+    }
+
+    #[test]
+    fn linest_simple_multiple_stats_and_refusals() {
+        // y = 0.6x + 2.2 exactly in the least-squares sense
+        // for x=1..5, y=2,4,5,4,5 (hand-computed).
+        let y = nums(vec![vec![2.0], vec![4.0], vec![5.0], vec![4.0], vec![5.0]]);
+        let x = nums(vec![vec![1.0], vec![2.0], vec![3.0], vec![4.0], vec![5.0]]);
+        let plain = linest(&y, Some(&x), true, false).unwrap();
+        assert_eq!(displays(&plain), vec![vec!["0.6", "2.2"]]);
+        let stats = linest(&y, Some(&x), true, true).unwrap();
+        let cell = |r: usize, c: usize| match stats.rows[r][c] {
+            CellValue::Number(n) => n,
+            ref other => panic!("{other:?}"),
+        };
+        assert!((cell(1, 0) - 0.282842712474619).abs() < 1e-12);
+        assert!((cell(1, 1) - 0.938083151964686).abs() < 1e-12);
+        assert!((cell(2, 0) - 0.6).abs() < 1e-12, "R2");
+        assert!((cell(2, 1) - 0.8944271909999159).abs() < 1e-12, "se_y");
+        assert!((cell(3, 0) - 4.5).abs() < 1e-12, "F");
+        assert_eq!(cell(3, 1), 3.0, "df");
+        assert!((cell(4, 0) - 3.6).abs() < 1e-12, "ss_reg");
+        assert!((cell(4, 1) - 2.4).abs() < 1e-12, "ss_res");
+        // Omitted known_x is 1..=n.
+        assert_eq!(linest(&y, None, true, false).unwrap(), plain);
+        // Multiple regression: y = 1 + 2a + 3b exactly;
+        // coefficients come back reversed (b, a, intercept).
+        let x2 = nums(vec![
+            vec![1.0, 1.0],
+            vec![1.0, 2.0],
+            vec![2.0, 2.0],
+            vec![2.0, 3.0],
+        ]);
+        // 1+2+3=6, 1+2+6=9, 1+4+6=11, 1+4+9=14.
+        let y2 = nums(vec![vec![6.0], vec![9.0], vec![11.0], vec![14.0]]);
+        assert_eq!(
+            displays(&linest(&y2, Some(&x2), true, false).unwrap()),
+            vec![vec!["3", "2", "1"]]
+        );
+        // Forced-zero intercept: y = 2x exactly.
+        let y3 = nums(vec![vec![2.0], vec![4.0], vec![6.0]]);
+        let x3 = nums(vec![vec![1.0], vec![2.0], vec![3.0]]);
+        assert_eq!(
+            displays(&linest(&y3, Some(&x3), false, false).unwrap()),
+            vec![vec!["2", "0"]]
+        );
+        // Row-oriented y with row variables.
+        let yr = nums(vec![vec![2.0, 4.0, 6.0]]);
+        let xr = nums(vec![vec![1.0, 2.0, 3.0]]);
+        assert_eq!(
+            displays(&linest(&yr, Some(&xr), false, false).unwrap()),
+            vec![vec!["2", "0"]]
+        );
+        // Collinear design refuses; shape mismatch is #REF!;
+        // text refuses instead of dropping the pair.
+        let xc = nums(vec![vec![1.0, 2.0], vec![2.0, 4.0], vec![3.0, 6.0]]);
+        assert_eq!(
+            linest(&y3, Some(&xc), true, false),
+            Err("#NUM!".to_string())
+        );
+        assert_eq!(
+            linest(&y3, Some(&nums(vec![vec![1.0]])), true, false),
+            Err("#REF!".to_string())
+        );
+        let yt = grid(vec![vec![text("x")], vec![CellValue::Number(2.0)]]);
+        assert!(linest(&yt, None, true, false).is_err());
+        assert!(is_spill_function("LINEST") && is_spill_function("RANDARRAY"));
     }
 
     #[test]

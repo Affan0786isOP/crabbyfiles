@@ -20,8 +20,9 @@ Leap-5 as read-only audited verbs `file_history` /
 `storage_forecast`, bounded to 1,000 rows, and completed in
 Leap-6 with `churn` / `chain_health` (exact totals, bounded
 lists) / `point_in_time` / `restore_to_time_plan` (plan only,
-bounded actions, exact counts); GUI wiring and bus
-registration are still owed; Leap-7 added the read-only
+bounded actions, exact counts); GUI wiring still owed,
+bus registration landed Leap-7..11; Leap-7 added the
+read-only
 `--timeline <id>` CLI report — chain health, growth, churn,
 most-changed, deleted/recoverable, optional `--timeline-file`
 history, `--timeline-at` point-in-time + restore-to-time plan
@@ -33,13 +34,13 @@ strict `--locale`, `--version`, diff detail with moved-file/
 kind-change detection plus the `KeepNewer` conflict policy and
 restore dry-run report (Leap-9: `--diff`, `--restore-plan
 --policy`, agent `diff_snapshots` / `restore_dry_run` read-only
-verbs, bus registration still owed; move detection is
+verbs, on the bus since Leap-26; move detection is
 manifest-deep, move-plus-edit is delete + add, target free
 space is not probed), and restore-drill planning with persisted
 per-job drill history (`drill-history.log`, Leap-15:
 `--drill-plan` / `--drill-record` CLI + agent cadence from
 real records + detail-panel drill row in the GUI; unsigned
-local evidence, bus registration still owed),
+local evidence; drill verbs on the bus since Leap-13/14),
 confirmation-gated agent
 verbs (`backup.*`, 17 on the bus) with separate overwrite /
 prune / job-management grants. Leap-16: repair execution
@@ -58,8 +59,10 @@ selected job, healthy/unrecoverable-only snapshots store no
 plan) and agent facade verbs `plan_repair` (read-only,
 bounded view, stores the plan) / `execute_repair` (control +
 confirmation, runs the stored plan once, bounded report);
-bus registration in crabby-agent is still chief-batch
-shared work. Leap-19: OS service plan (`src/service.rs`,
+bus registration landed in Leap-26
+(`backup.plan_repair` stateful + `backup.execute_repair`
+confirmation-gated, approver plan names the pending
+snapshot). Leap-19: OS service plan (`src/service.rs`,
 CLI `--service-plan systemd|launchd|windows
 --service-exe <path> --service-jobs <path>`, agent facade
 `service_plan`/`local_next_runs`): generated systemd user
@@ -82,7 +85,8 @@ per-job failure backoff (`daemon-state.txt`, 5m doubling
 to 6h + deterministic jitter, success clears, lock-held
 is not a failure, malformed state fails closed, manual
 runs ignore it), and agent facade `daemon_status`
-(read-only, bounded; bus registration still owed). Leap-19: multi-job
+(read-only, bounded; on the bus as `backup.daemon_status`
+since Leap-26). Leap-19: multi-job
 orchestration planner (`src/orchestration.rs`, pure):
 dependency DAG waves under parallelism/CPU/IO budgets,
 exclusive groups (same disk/uplink never share a wave),
@@ -111,7 +115,12 @@ counts as satisfied, plan blockers (cycle, oversized job)
 run nothing, and deferred jobs record no backoff. Agent
 facade `orchestration_plan` (read-only) /
 `run_orchestrated_tick` (control + confirmation); bus
-registration and GUI wiring are still owed. The plain tick
+registration landed in Leap-26 (plan read-only/sensitive,
+tick destructive with approver plan naming the wave
+fingerprint). Leap-26 also wires the GUI:
+Manage dialog Orchestration tab (plan waves dry-run,
+two-step confirm-run bound to the reviewed plan
+fingerprint, ran/failed/deferred outcome). The plain tick
 still runs due jobs sequentially in jobs-file order.
 
 Honest limits / not yet:
@@ -131,7 +140,7 @@ Honest limits / not yet:
   `plan_bundle_import` read-only, `export_bundle` control +
   confirmation and never overwriting, two-step
   `execute_bundle_import` that re-plans and refuses a bundle
-  swapped since planning), bus registration still owed.
+  swapped since planning), on the bus since Leap-9/11.
 - **No installed scheduler/service.** A host (shell service,
   cron, Task Scheduler) must start `--daemon-once` ticks or
   the `--daemon-loop` process. Leap-19 generates the exact
@@ -172,6 +181,17 @@ Honest limits / not yet:
   rotation is generate + re-sign/auto-sign with the new
   seed + trust its public key. Still owed: key rotation
   UI, bus registration. Leap-24 signed bundles: export carries
+  protecting it is the operator's job. Leap-26 adds the
+  key ceremony UI: Manage dialog Keys tab
+  (generate/rotate two-step confirmation naming job,
+  snapshot count, new path and old-key state; create-new
+  owner-only seed, re-sign all manifests, jobs file updated
+  last, old seed untouched, partial failures named with
+  exactly what did/did not change; seed value never shown
+  or logged) plus Verify signatures against the job's own
+  auto-sign key. `verify_signatures` is on the bus since
+  Leap-26 (caller trusted keys; none = untrusted, never
+  trusted). Leap-24 signed bundles: export carries
   the exact `manifest.sig` bytes as an 'S' record (an invalid
   sidecar refuses export), inspect/plan/import verify it
   against the bundled manifest with trusted/untrusted/
@@ -217,8 +237,15 @@ Honest limits / not yet:
   job, re-plans and refuses a changed fingerprint, reports
   missing/corrupt referenced chunks without deleting them,
   and never deletes unrecognized store entries. Per-job GC
-  still refuses on a repointed job. GUI wiring and bus
-  registration are still owed;
+  still refuses on a repointed job. Leap-26 wires the GUI:
+  Manage dialog Shared store tab (plan migration/GC
+  dry-runs with fingerprints + blockers, confirm bound to
+  path/fingerprint/retire choice, retire toggle clears a
+  reviewed plan). Bus registration landed in Leap-26
+  (`plan_shared_store`/`plan_shared_gc` stateful plans,
+  `execute_shared_store`/`execute_shared_gc`
+  confirmation-gated, approver plan names jobs/store/
+  fingerprint/retire);
   legacy unchunked bytes stay per-snapshot and never count
   toward the saving. Chunk existence is trusted
   by size at ingest; Verify re-hashes every chunk, which is
@@ -243,8 +270,12 @@ Honest limits / not yet:
   counts/summary, not full path lists. Leap-2 added the
   `health_all` facade verb, Leap-5 five timeline verbs and
   Leap-6 the remaining four timeline verbs plus four bundle
-  verbs (bounded lists/audit); bus wiring for all of them is
-  chief-batch shared work, not yet on the bus.
+  verbs (bounded lists/audit); bus wiring for all of them
+  landed across Leap-7..26 — as of Leap-26 every facade
+  catalog verb plus `list_snapshots`/`history`/
+  `service_plan`/`local_next_runs`/`verify_signatures`
+  extras is registered in crabby-agent with real dispatch
+  (catalog pin test counts them).
 - **Case collisions (Leap-2).** Paths differing only by case,
   Windows reserved device names, and trailing-dot/space
   components are refused at scan and manifest parse, so a

@@ -1569,6 +1569,7 @@ fn xlsx_formula_text(body: &str) -> String {
                         | "CHOOSECOLS"
                         | "CHOOSEROWS"
                         | "TEXTSPLIT"
+                        | "RANDARRAY"
                 ) && chars.get(i) == Some(&'(')
                 {
                     out.push_str("_xlfn.");
@@ -2023,6 +2024,7 @@ fn crabby_formula_to_odf(body: &str) -> String {
                         "CHOOSECOLS" => "COM.MICROSOFT.CHOOSECOLS",
                         "CHOOSEROWS" => "COM.MICROSOFT.CHOOSEROWS",
                         "TEXTSPLIT" => "COM.MICROSOFT.TEXTSPLIT",
+                        "RANDARRAY" => "COM.MICROSOFT.RANDARRAY",
                         _ => &upper,
                     });
                     i = next;

@@ -1691,6 +1691,45 @@ nothing here claims real-Windows/Mac proof.
   indexed-only. No UI surface changed, so no
   screenshots.
 
+## Closed 2026-12-18 (Backup + Office + Store Leap-26, chief lane 4/5)
+
+- Office: implicit intersection/`@` + legacy scalar
+  intersection, broadcast `#N/A` padding, omitted `,,`
+  arguments, cross-sheet `A1#`, bare range/name anchors,
+  lazy array branches, RAND/RANDBETWEEN/RANDARRAY
+  (volatile coherent SplitMix stream, not a crypto RNG
+  claim), LINEST with Excel stats block (collinear x
+  refuses `#NUM!`), `_xlfn.SINGLE`/`ANCHORARRAY` import
+  mapping, agent `sheets.pivot_materialise`
+  (plan/confirm, existing sheet, overwrite refused whole;
+  still no live XLSX/ODS pivotTable part), spill/pivot
+  render state. Excel/LibreOffice recalculation of literal
+  `@`/`A1#` export + ODS spellings still owed.
+- Backup: Manage dialog (Keys/Shared store/Orchestration
+  tabs, EN/ES/DE/FR chrome, modal semantics) — key
+  generate/rotate ceremony (two-step, create-new 0600
+  seed, re-sign, jobs file last, old seed untouched,
+  partial failures named), verify signatures, shared-store
+  migration/GC plan-confirm (fingerprint + retire bound),
+  orchestration plan/confirm-run (fingerprint bound).
+  Agent-bus registration landed with it: every backup
+  facade catalog verb + service/verify extras on the bus
+  (plans stateful/sensitive, executors confirmation-
+  gated with approver plans naming pending fingerprints).
+- Store: GUI batch install/uninstall dialog (plan dry-run,
+  confirmation bound to exact inputs, synchronous
+  journaled executors, honest per-item outcomes, no
+  invented progress; signed-manifest/freshness/channel/
+  pinned-key gates, disk-only installed state, preview/
+  demo refusal, pending journals surfaced with explicit
+  single-journal recovery, multiple recover none).
+  Agent-bus registration landed with it: remote status,
+  uninstall plan, batch install/uninstall in-memory +
+  journaled on-disk + journal recovery (host store-home
+  opt-in, pinned-key/manifest gates refuse honestly).
+  Artifact picker, real screen
+  reader/Windows/Mac/high-DPI proof still owed.
+
 ## Remaining, ranked
 
 1. Media decode depth: SILK/Hybrid Opus synthesis (LP-layer

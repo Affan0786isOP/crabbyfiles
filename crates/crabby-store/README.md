@@ -179,7 +179,8 @@ lines directly (`deps::signed_install_blockers` in
 installed at their minimum and conflicts absent, otherwise
 the install refuses and names what to install/uninstall
 first. GUI wiring (detail-page relation display, GUI install
-gate) and bus registration are still owed; optional/recommended and ranged relations are Leap-19/20
+gate) is still owed; bus registration landed in Leap-26
+(batch/remote/recovery verbs in crabby-agent); optional/recommended and ranged relations are Leap-19/20
 (below). Agent `health` verb reports catalog/install counts,
 update/revocation state and honest blockers (no pinned key / no
 verified manifest / expired manifest). Manifest validation caps
@@ -206,8 +207,8 @@ blocked. `--present app:version:bytes:sha256hex` rows switch
 to receiving-side exact-match contents verification
 (missing/extra/mismatched/duplicate named). The app detail
 facts panel shows the same plan state (verified-manifest
-pinned or honestly blocked); bus registration is still
-owed. Nothing is downloaded, copied or installed.
+pinned or honestly blocked); the planner verb is on the
+bus (Leap-14/26). Nothing is downloaded, copied or installed.
 
 ## Install transaction journal + recovery (Leap-16, GUI Leap-17)
 
@@ -273,7 +274,8 @@ typed `RemoteError::Retryable` with the server's
 hidden retry loop, the update scheduler decides. Agent
 facade `remote_status` reports the host-supplied config
 (primary, mirrors, source label, blockers) read-only with
-no network; bus registration is still owed. Still no
+no network; on the bus as `store.remote_status` since
+Leap-26. Still no
 production server or pinned key: mirrors/validators only
 matter once a host configures a real manifest URL.
 
@@ -345,7 +347,8 @@ skipped recommendations/optionals ride in the report. A
 mid-batch state-machine refusal names what already
 installed. This drives the verified state machine like
 single installs; on-disk staging stays with the GUI/CLI
-verified-download path, and bus registration is still owed.
+verified-download path; bus registration landed in
+Leap-26 (`store.install_batch` + on-disk variant).
 
 ## Dependency-aware uninstall (Leap-22)
 
@@ -396,7 +399,9 @@ version drifted from the journal (reinstalled meanwhile).
 Superseded versions and staged copies of removed apps are
 kept and counted for the library reclaim decision. (Leap-25
 gave the agent facade a store home, below.) GUI batch
-uninstall and bus registration are still owed. Nothing
+uninstall landed in Leap-26 (below), bus registration
+with it (`store.uninstall_batch` + on-disk variant).
+Nothing
 executes an uninstaller binary.
 
 ## On-disk batch install execution (Leap-24)
@@ -428,8 +433,9 @@ the journal pin, otherwise rolls the unrecorded items back
 (the batch lands whole or not at all), and refuses with the
 journal kept on version drift, a recorded item whose
 artifact no longer verifies, or unknown files in a rollback
-target. GUI batch install and bus registration are still
-owed. Nothing downloads or executes an installer.
+target. GUI batch install landed in Leap-26 (below),
+bus registration with it. Nothing downloads or
+executes an installer.
 
 ## Agent on-disk batch verbs + GUI batch recovery (Leap-25)
 
@@ -457,9 +463,38 @@ install, install batch, uninstall batch) before reading
 state, naming the recovery in the status line. More than
 one pending journal recovers none and keeps all for a human
 decision (executors refuse while another journal is pending,
-so multiples were not written by them). Still owed: GUI
-batch install/uninstall dialogs (artifact picking), bus
-registration.
+so multiples were not written by them).
+
+## GUI batch dialog (Leap-26)
+
+Updates/Library gain a Batch button opening a modal
+install/uninstall dialog (Light/Dark/Glass, opaque modal,
+full semantic registry, EN/ES/FR/DE chrome; engine
+diagnostics stay English). Fields: comma-separated app
+IDs, signed manifest file, public key, and (install only)
+`app=path; app=path` artifacts. Plan is a dry run writing
+nothing; Execute first press re-plans and arms a
+confirmation bound to the exact mode + field contents
+(any edit/mode switch/close cancels), second press
+re-validates and runs the synchronous journaled executor,
+then shows honest per-item outcomes. No live progress is
+invented. Install requires manifest+key (signature,
+freshness, channel and pinned-key gates; signed relations
+always apply, recommended included); uninstall is exact
+requested apps only (installed dependents block, orphans
+kept and named) with an optional manifest+key pair for
+signed relations. Installed state is read from disk only
+— the preview seed is never counted; uninstall with no
+persisted state refuses, malformed state refuses, demo
+fixtures (`--view batch`) refuse execution/recovery and
+persist nothing. Pending journals are named in the
+dialog, plan/execute refuse while any is pending, and
+Recover journals runs recovery only when exactly one is
+pending (multiple recover none, kept for a human).
+After execute/recover the GUI re-syncs from disk. Still
+owed: artifact file picker (paths are
+typed/AT SetText), real screen reader / Windows / Mac /
+high-DPI proof.
 
 ## Tests
 

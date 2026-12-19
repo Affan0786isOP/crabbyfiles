@@ -218,6 +218,11 @@ fn every_facade_action_registered_exactly_once() {
         "pdf.add_highlight",
         "backup.list_snapshots",
         "backup.history",
+        // Leap-26: backup facade methods omitted from its
+        // catalog, wired as extras like list_snapshots.
+        "backup.service_plan",
+        "backup.local_next_runs",
+        "backup.verify_signatures",
         // Browser Leap-4 reading list: adapter-held model, no
         // facade catalog verbs yet.
         "browser.list_reading_list",
@@ -289,12 +294,12 @@ fn every_facade_action_registered_exactly_once() {
     // workers x2, calendar presence x4, mail
     // assess_message_safety): measured 285.
     // +2 calendar JSCalendar import/export and +3 calendar
-    // facade verbs wired at the same time
-    // (preview_availability, apply/build iTIP message;
-    // Mail/Calendar Leap-22): measured 290. The set-equality
-    // check above still fails on other lanes' unwired facade
-    // verbs (backup/mail/store) landed without adapter rows.
-    assert_eq!(actual.len(), 290);
+    // facade verbs (Mail/Calendar Leap-22): 285 + 5 = 290.
+    // +17 Leap-26 Backup/Store facade catalog verbs +3
+    // backup extras: 290 + 20 = 310 at union landing.
+    // Set-equality still names unwired mail facade verbs
+    // (quota/PGP) owned by the mail lane.
+    assert_eq!(actual.len(), 310);
 }
 
 #[test]

@@ -232,6 +232,14 @@ enum Expr {
     SpillRef(Option<String>, CellAddr),
     Neg(Box<Expr>),
     Percent(Box<Expr>),
+    /// Implicit-intersection operator `@expr` (Leap-26):
+    /// reduce an array/range to the single value at the
+    /// formula cell's row/column intersection.
+    Implicit(Box<Expr>),
+    /// Omitted argument in a call (`XLOOKUP(a,b,c,,2)`,
+    /// Leap-26): optional parameters take their default, a
+    /// required position reads as 0/empty as in Excel.
+    Missing,
     Bin(Box<Expr>, BinOp, Box<Expr>),
     Call(String, Vec<Expr>),
     /// Error literal written into a formula (`#REF!` after a
@@ -270,6 +278,7 @@ enum Tok {
     Comma,
     Colon,
     Percent,
+    At,
 }
 
 fn lex(src: &str) -> Result<Vec<Tok>, String> {
@@ -298,6 +307,10 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
             }
             '%' => {
                 toks.push(Tok::Percent);
+                i += 1;
+            }
+            '@' => {
+                toks.push(Tok::At);
                 i += 1;
             }
             '!' => {
@@ -531,6 +544,12 @@ impl Parser {
                 self.next();
                 self.parse_unary()
             }
+            // `@` binds to the following ref/range/call:
+            // `@A1:A9`, `@SORT(A1:A9)`, `@Sheet2!A1#`.
+            Some(Tok::At) => {
+                self.next();
+                Ok(Expr::Implicit(Box::new(self.parse_unary()?)))
+            }
             _ => self.parse_postfix(),
         }
     }
@@ -565,9 +584,19 @@ impl Parser {
                     let mut args = Vec::new();
                     if self.peek() != Some(&Tok::RParen) {
                         loop {
-                            args.push(self.parse_expr()?);
+                            // Omitted argument: `,,`, `(,` and
+                            // a trailing `,)` are all Missing.
+                            if matches!(self.peek(), Some(Tok::Comma) | Some(Tok::RParen)) {
+                                args.push(Expr::Missing);
+                            } else {
+                                args.push(self.parse_expr()?);
+                            }
                             if self.peek() == Some(&Tok::Comma) {
                                 self.next();
+                                if self.peek() == Some(&Tok::RParen) {
+                                    args.push(Expr::Missing);
+                                    break;
+                                }
                             } else {
                                 break;
                             }
@@ -736,7 +765,7 @@ fn dependencies(e: &Expr, names: &BTreeMap<String, NamedRange>, out: &mut Vec<Ce
                 dependencies(&Expr::Range(None, named.lo, named.hi), names, out);
             }
         }
-        Expr::Neg(x) | Expr::Percent(x) => dependencies(x, names, out),
+        Expr::Neg(x) | Expr::Percent(x) | Expr::Implicit(x) => dependencies(x, names, out),
         Expr::Bin(a, _, b) => {
             dependencies(a, names, out);
             dependencies(b, names, out);
@@ -2917,6 +2946,11 @@ pub struct LinkedSheet {
     pub name: String,
     pub values: BTreeMap<CellAddr, CellValue>,
     pub names: BTreeMap<String, NamedRange>,
+    /// Spill rectangles on that sheet (Leap-26), so a
+    /// cross-sheet `Sheet2!A1#` resolves to the landed
+    /// rectangle; ghost values ride in `values` (the cache
+    /// already holds them).
+    pub spills: BTreeMap<CellAddr, SpillInfo>,
 }
 
 /// One dynamic-array spill from the last recalc (Leap-25).
@@ -2998,6 +3032,12 @@ pub struct Sheet {
     pub linked: Vec<LinkedSheet>,
     /// Workbook tab order (names), for 3-D ranges.
     pub workbook_order: Vec<String>,
+    /// Volatile-function generation (Leap-26): mixed from OS
+    /// time + process + a process counter at creation and
+    /// refreshed by every volatile recalc, so `RANDARRAY` /
+    /// `RAND` redraw on edit (Excel volatility) while staying
+    /// stable inside one recalc. Not persisted.
+    rand_generation: u64,
     cache: HashMap<CellAddr, CellValue>,
     undo: Vec<SheetSnapshot>,
     redo: Vec<SheetSnapshot>,
@@ -3027,6 +3067,7 @@ impl Sheet {
             spill_values: BTreeMap::new(),
             linked: Vec::new(),
             workbook_order: Vec::new(),
+            rand_generation: fresh_rand_generation(),
             cache: HashMap::new(),
             undo: Vec::new(),
             redo: Vec::new(),
@@ -4609,15 +4650,29 @@ impl Sheet {
             // values but their rectangle is not in the snapshot,
             // so they refuse honestly.
             Expr::SpillRef(sheet, anchor) => {
-                if sheet
-                    .as_deref()
-                    .is_some_and(|s| !s.eq_ignore_ascii_case(&self.name))
-                {
-                    return Err("#REF!".into());
-                }
-                match self.spills.get(anchor) {
+                // Same-sheet reads the live spill table;
+                // cross-sheet (Leap-26) reads the linked
+                // snapshot's spill rectangles, installed by
+                // `recalc_workbook`. No link, or no spill at
+                // the anchor, is `#REF!`; an obstructed spill
+                // is `#SPILL!`, as in Excel.
+                let (info, qualifier) = match sheet {
+                    None => (self.spills.get(anchor), None),
+                    Some(name) if name.eq_ignore_ascii_case(&self.name) => {
+                        (self.spills.get(anchor), None)
+                    }
+                    Some(name) => {
+                        let linked = self
+                            .linked
+                            .iter()
+                            .find(|l| l.name.eq_ignore_ascii_case(name))
+                            .ok_or_else(|| "#REF!".to_string())?;
+                        (linked.spills.get(anchor), Some(name.clone()))
+                    }
+                };
+                match info {
                     Some(info) if info.landed() => Ok(Some((
-                        None,
+                        qualifier,
                         *anchor,
                         CellAddr::new(anchor.col + info.cols - 1, anchor.row + info.rows - 1),
                     ))),
@@ -5294,6 +5349,17 @@ impl Sheet {
     /// formula reading a ghost cell, and spills feeding
     /// spills, converge; sheets without spills run one pass.
     pub fn recalc(&mut self) {
+        self.recalc_inner(true);
+    }
+
+    /// `refresh_volatile` redraws `RANDARRAY`/`RAND` seeds;
+    /// workbook fixpoint rounds after the first keep the
+    /// generation so cross-sheet dependents converge on the
+    /// same draw instead of chasing a moving one.
+    fn recalc_inner(&mut self, refresh_volatile: bool) {
+        if refresh_volatile {
+            self.rand_generation = fresh_rand_generation() ^ self.rand_generation.rotate_left(17);
+        }
         let mut prev: Option<(
             HashMap<CellAddr, CellValue>,
             BTreeMap<CellAddr, SpillInfo>,
@@ -5361,6 +5427,7 @@ impl Sheet {
             }
             let mut visiting = HashSet::new();
             visiting.insert(*anchor);
+            eval_cell_push(*anchor);
             let grid = match self.eval_array(&expr, &mut visiting) {
                 Ok(grid) => grid,
                 Err(e) => {
@@ -5371,12 +5438,28 @@ impl Sheet {
                     if matches!(&expr, Expr::Call(name, _) if spill::is_spill_function(name)) {
                         anchor_values.insert(*anchor, CellValue::Error(e));
                     }
+                    eval_cell_pop();
                     continue;
                 }
             };
+            eval_cell_pop();
             anchor_values.insert(*anchor, grid.rows[0][0].clone());
             if grid.height() == 1 && grid.width() == 1 {
-                continue; // a 1x1 result is just the anchor value
+                // A 1x1 dynamic-array result still owns its
+                // spill rectangle, so `A1#` resolves (Excel);
+                // a 1x1 range/name formula is not a spill.
+                if matches!(&expr, Expr::Call(name, _) if spill::is_spill_function(name)) {
+                    spills.insert(
+                        *anchor,
+                        SpillInfo {
+                            anchor: *anchor,
+                            rows: 1,
+                            cols: 1,
+                            obstructed_by: Vec::new(),
+                        },
+                    );
+                }
+                continue;
             }
             let (rows, cols) = (grid.height() as u32, grid.width() as u32);
             let mut obstructed_by: Vec<CellAddr> = Vec::new();
@@ -5521,7 +5604,9 @@ fn workbook_dependencies(e: &Expr, own: usize, sheets: &[Sheet], out: &mut Vec<(
                 }
             }
         }
-        Expr::Neg(x) | Expr::Percent(x) => workbook_dependencies(x, own, sheets, out),
+        Expr::Neg(x) | Expr::Percent(x) | Expr::Implicit(x) => {
+            workbook_dependencies(x, own, sheets, out)
+        }
         Expr::Bin(a, _, b) => {
             workbook_dependencies(a, own, sheets, out);
             workbook_dependencies(b, own, sheets, out);
@@ -5558,7 +5643,7 @@ fn qualified_sheet_names(e: &Expr, out: &mut Vec<String>) {
             out.push(first.clone());
             out.push(last.clone());
         }
-        Expr::Neg(x) | Expr::Percent(x) => qualified_sheet_names(x, out),
+        Expr::Neg(x) | Expr::Percent(x) | Expr::Implicit(x) => qualified_sheet_names(x, out),
         Expr::Bin(a, _, b) => {
             qualified_sheet_names(a, out);
             qualified_sheet_names(b, out);
@@ -5687,6 +5772,7 @@ pub fn recalc_workbook(sheets: &mut [Sheet]) -> WorkbookRecalc {
                 name: s.name.clone(),
                 values: s.cache.iter().map(|(a, v)| (*a, v.clone())).collect(),
                 names: s.names.clone(),
+                spills: s.spills.clone(),
             })
             .collect();
         for (i, sheet) in sheets.iter_mut().enumerate() {
@@ -5697,7 +5783,7 @@ pub fn recalc_workbook(sheets: &mut [Sheet]) -> WorkbookRecalc {
                 .filter(|(j, _)| *j != i)
                 .map(|(_, l)| l.clone())
                 .collect();
-            sheet.recalc();
+            sheet.recalc_inner(round == 1);
         }
         for &(i, addr) in &forced {
             sheets[i]
@@ -5788,19 +5874,77 @@ fn literal_expr(v: &CellValue) -> Expr {
     }
 }
 
+/// Broadcast shape (Leap-26): a 1-wide axis stretches, and a
+/// genuine size mismatch pads the shorter side with `#N/A`
+/// to the larger extent, as in Excel (`{1;2;3}+{10;20}` is
+/// `11, 22, #N/A`) — Leap-25 refused the whole array.
+/// A fresh volatile seed from OS time, process id and a
+/// process-wide counter (two sheets created in the same
+/// nanosecond still differ). No external entropy crate: the
+/// clock + pid + counter is the honest std-only source, and
+/// spreadsheet randomness needs no cryptographic quality.
+fn fresh_rand_generation() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut z = nanos
+        ^ (u64::from(std::process::id()) << 32)
+        ^ COUNTER.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+    // SplitMix64 finaliser so nearby seeds decorrelate.
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+thread_local! {
+    /// Stack of formula cells currently evaluating (Leap-26),
+    /// innermost last, each with its volatile-draw sequence.
+    /// Implicit intersection (`@`, legacy scalar ranges),
+    /// `ROW()`/`COLUMN()` with no argument, and the
+    /// `RANDARRAY`/`RAND` seed all need "the cell this
+    /// formula lives in", which the recursive evaluator
+    /// otherwise does not carry. A referenced formula pushes
+    /// its own cell, so its `@` and its random draw are
+    /// relative to itself, never to the referencing cell.
+    static EVAL_CELLS: std::cell::RefCell<Vec<(CellAddr, u64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn eval_cell_push(addr: CellAddr) {
+    EVAL_CELLS.with(|c| c.borrow_mut().push((addr, 0)));
+}
+fn eval_cell_pop() {
+    EVAL_CELLS.with(|c| {
+        c.borrow_mut().pop();
+    });
+}
+/// The innermost formula cell being evaluated, if any.
+fn host_cell() -> Option<CellAddr> {
+    EVAL_CELLS.with(|c| c.borrow().last().map(|(a, _)| *a))
+}
+/// Next volatile-draw sequence number for the innermost
+/// formula cell (two RANDARRAYs in one formula differ; the
+/// same formula re-evaluated in the same recalc repeats).
+fn volatile_seq() -> u64 {
+    EVAL_CELLS.with(|c| {
+        let mut stack = c.borrow_mut();
+        match stack.last_mut() {
+            Some((_, seq)) => {
+                let out = *seq;
+                *seq += 1;
+                out
+            }
+            None => 0,
+        }
+    })
+}
+
 fn broadcast_dims(a: &ArrayGrid, b: &ArrayGrid) -> Result<(usize, usize), String> {
-    let rows = match (a.height(), b.height()) {
-        (x, y) if x == y => x,
-        (1, y) => y,
-        (x, 1) => x,
-        _ => return Err("#VALUE!".into()),
-    };
-    let cols = match (a.width(), b.width()) {
-        (x, y) if x == y => x,
-        (1, y) => y,
-        (x, 1) => x,
-        _ => return Err("#VALUE!".into()),
-    };
+    let rows = a.height().max(b.height());
+    let cols = a.width().max(b.width());
     if rows.saturating_mul(cols) > spill::MAX_SPILL_CELLS {
         return Err("#VALUE!".into());
     }
@@ -5810,6 +5954,9 @@ fn broadcast_dims(a: &ArrayGrid, b: &ArrayGrid) -> Result<(usize, usize), String
 fn broadcast_get(grid: &ArrayGrid, row: usize, col: usize) -> CellValue {
     let r = if grid.height() == 1 { 0 } else { row };
     let c = if grid.width() == 1 { 0 } else { col };
+    if r >= grid.height() || c >= grid.width() {
+        return CellValue::Error("#N/A".into());
+    }
     grid.rows[r][c].clone()
 }
 
@@ -5820,11 +5967,20 @@ fn contains_array(e: &Expr) -> bool {
         Expr::Range(..) | Expr::SpillRef(..) => true,
         Expr::Name(..) => true,
         Expr::Neg(x) | Expr::Percent(x) => contains_array(x),
+        // `@` reduces to a scalar; Missing is empty.
+        Expr::Implicit(_) | Expr::Missing => false,
         Expr::Bin(a, _, b) => contains_array(a) || contains_array(b),
         Expr::Call(name, args) => {
             spill::is_spill_function(name)
                 || matches!(name.as_str(), "INDEX" | "XLOOKUP")
                 || (is_elementwise_function(name) && args.iter().any(contains_array))
+                // Lazy branch functions return whichever array
+                // the taken branch holds (Leap-26):
+                // CHOOSE(1,SORT(A1:A9)) spills like SORT does.
+                || (matches!(
+                    name.as_str(),
+                    "CHOOSE" | "SWITCH" | "IFS" | "IF" | "IFERROR" | "IFNA"
+                ) && args.iter().any(contains_array))
         }
         _ => false,
     }
@@ -5881,14 +6037,88 @@ fn is_anchor_expr(e: &Expr) -> bool {
             spill::is_spill_function(name)
                 || matches!(name.as_str(), "INDEX" | "XLOOKUP")
                 || (is_elementwise_function(name) && args.iter().any(contains_array))
+                || (matches!(
+                    name.as_str(),
+                    "CHOOSE" | "SWITCH" | "IFS" | "IF" | "IFERROR" | "IFNA"
+                ) && args.iter().any(contains_array))
         }
         Expr::Bin(..) | Expr::Neg(_) | Expr::Percent(_) => contains_array(e),
-        Expr::SpillRef(..) => true,
+        // A bare range / name / spill ref spills its rectangle
+        // (Leap-26; `=A1:A9`, `=Sheet2!A1#`), as in Excel.
+        Expr::SpillRef(..) | Expr::Range(..) | Expr::Name(..) => true,
         _ => false,
     }
 }
 
 impl Sheet {
+    /// Seed for one volatile draw (`RANDARRAY`/`RAND`) in the
+    /// innermost formula cell: generation + host address +
+    /// draw sequence, so anchor, ghosts and dependents in one
+    /// recalc all see the same grid.
+    fn volatile_seed(&self) -> u64 {
+        let host = host_cell().unwrap_or(CellAddr::new(0, 0));
+        let mut z = self.rand_generation
+            ^ (u64::from(host.col) << 32)
+            ^ u64::from(host.row)
+            ^ volatile_seq().wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Implicit intersection (Leap-26): reduce an array
+    /// expression to the single value at the host formula
+    /// cell's row/column. A range/name/spill-ref carries its
+    /// origin rectangle, so the host must lie in the
+    /// rectangle's rows (for a vertical array), columns (for
+    /// a horizontal one) or both (2-D); a pure array result
+    /// (`@SORT(...)`, a scalar-context spill function) is
+    /// indexed by the host's own row/column. Outside the
+    /// extent is `#VALUE!`, as in Excel.
+    fn implicit_intersect(
+        &self,
+        e: &Expr,
+        visiting: &mut HashSet<CellAddr>,
+    ) -> Result<CellValue, String> {
+        let host = host_cell().ok_or_else(|| "#VALUE!".to_string())?;
+        // Origin rectangle for ref-shaped expressions.
+        let origin = match e {
+            Expr::Range(..) | Expr::Name(..) | Expr::SpillRef(..) => {
+                match self.resolve_range(e)? {
+                    Some((_, lo, _)) => Some(lo),
+                    None => return self.eval(e, visiting),
+                }
+            }
+            _ => None,
+        };
+        let grid = self.eval_array(e, visiting)?;
+        if grid.height() == 1 && grid.width() == 1 {
+            return Ok(grid.rows[0][0].clone());
+        }
+        let (row_off, col_off) = match origin {
+            Some(lo) => (
+                i64::from(host.row) - i64::from(lo.row),
+                i64::from(host.col) - i64::from(lo.col),
+            ),
+            None => (i64::from(host.row), i64::from(host.col)),
+        };
+        let row = if grid.height() == 1 {
+            0
+        } else if (0..grid.height() as i64).contains(&row_off) {
+            row_off as usize
+        } else {
+            return Err("#VALUE!".into());
+        };
+        let col = if grid.width() == 1 {
+            0
+        } else if (0..grid.width() as i64).contains(&col_off) {
+            col_off as usize
+        } else {
+            return Err("#VALUE!".into());
+        };
+        Ok(grid.rows[row][col].clone())
+    }
+
     fn eval_cell(&self, addr: CellAddr, visiting: &mut HashSet<CellAddr>) -> CellValue {
         let Some(cell) = self.cells.get(&addr) else {
             // A spilled ghost value (Leap-25) reads as the
@@ -5905,6 +6135,7 @@ impl Sheet {
         if !visiting.insert(addr) {
             return CellValue::Error("#CYCLE!".into());
         }
+        eval_cell_push(addr);
         let result = match parse_formula(&cell.input[1..]) {
             // An anchor-capable formula's own cell shows the
             // array top-left (or the array error, e.g.
@@ -5921,6 +6152,7 @@ impl Sheet {
             },
             Err(e) => CellValue::Error(e),
         };
+        eval_cell_pop();
         visiting.remove(&addr);
         result
     }
@@ -5931,21 +6163,40 @@ impl Sheet {
             Expr::Str(s) => Ok(CellValue::Text(s.clone())),
             Expr::Bool(b) => Ok(CellValue::Bool(*b)),
             Expr::Ref(sheet, a) => self.eval_ref(sheet, *a, visiting),
-            Expr::Range(..) | Expr::Range3d(..) | Expr::SpillRef(..) => Err("#VALUE!".into()),
+            // Scalar context (Leap-26): a range / spill ref /
+            // multi-cell name implicitly intersects with the
+            // host cell's row/column, exactly as `@` spells
+            // explicitly. At a cell's top level these spill
+            // instead (is_anchor_expr), and aggregate/lookup
+            // arguments take the whole array (arg_values).
+            Expr::Range(..) | Expr::SpillRef(..) => self.implicit_intersect(e, visiting),
+            Expr::Range3d(..) => Err("#VALUE!".into()),
             Expr::Name(sheet, name) => match self.lookup_name(sheet.as_deref(), name)? {
-                // A name for one cell is that cell's value; a
-                // multi-cell name in scalar context is #VALUE!
-                // (no implicit intersection / spill model).
                 Some(named) if named.lo == named.hi => self.eval_ref(sheet, named.lo, visiting),
-                Some(_) => Err("#VALUE!".into()),
+                Some(_) => self.implicit_intersect(e, visiting),
                 None => Err("#NAME?".into()),
             },
+            Expr::Implicit(x) => self.implicit_intersect(x, visiting),
+            // An omitted argument in a required position reads
+            // as 0, as in Excel; optional parameters intercept
+            // Missing before this and take their default.
+            Expr::Missing => Ok(CellValue::Number(0.0)),
             Expr::Neg(x) => Ok(CellValue::Number(-self.eval(x, visiting)?.as_number()?)),
             Expr::Percent(x) => Ok(CellValue::Number(
                 self.eval(x, visiting)?.as_number()? / 100.0,
             )),
             Expr::Bin(a, op, b) => self.eval_bin(a, *op, b, visiting),
-            Expr::Call(name, args) => self.eval_call(name, args, visiting),
+            Expr::Call(name, args) => {
+                // An array-returning call in scalar context
+                // implicitly intersects (Leap-26), e.g.
+                // `=@SORT(A1:A9)` spelled without the `@`, or
+                // `PMT(SORT(...),...)`.
+                if is_anchor_expr(e) {
+                    self.implicit_intersect(e, visiting)
+                } else {
+                    self.eval_call(name, args, visiting)
+                }
+            }
             Expr::Err(e) => Ok(CellValue::Error(e.clone())),
         }
     }
@@ -6018,6 +6269,11 @@ impl Sheet {
         // A spill function in aggregate context contributes
         // its whole array, row-major: SUM(SORT(A1:A3)),
         // COUNT(UNIQUE(B1:B9)), SUM(A1#) via resolve_range.
+        if matches!(e, Expr::Missing) {
+            // Omitted aggregate argument contributes nothing
+            // countable: SUM(1,,2) is 3, COUNT(1,,2) is 2.
+            return Ok(vec![CellValue::Empty]);
+        }
         if is_anchor_expr(e) {
             return Ok(self.eval_array(e, visiting)?.flatten());
         }
@@ -6127,9 +6383,8 @@ impl Sheet {
     /// elementwise functions broadcast, `INDEX` with a 0 (or
     /// single 2-D) index returns a whole row/column, and
     /// `XLOOKUP` returns the whole matched row/column.
-    /// Broadcast shapes must agree or be 1-wide on an axis;
-    /// a genuine mismatch is `#VALUE!` (Excel pads `#N/A`;
-    /// refusing is the honest subset).
+    /// Broadcast: a 1-wide axis stretches and a genuine size
+    /// mismatch pads `#N/A` (Leap-26), as in Excel.
     fn eval_array(&self, e: &Expr, visiting: &mut HashSet<CellAddr>) -> Result<ArrayGrid, String> {
         match e {
             Expr::Range(..) | Expr::Name(..) | Expr::SpillRef(..) => {
@@ -6218,6 +6473,8 @@ impl Sheet {
                 ArrayGrid::new(out)
             }
             Expr::Call(name, args) => self.eval_array_call(name, args, visiting),
+            Expr::Implicit(x) => Ok(ArrayGrid::scalar(self.implicit_intersect(x, visiting)?)),
+            Expr::Missing => Ok(ArrayGrid::scalar(CellValue::Empty)),
             _ => Ok(ArrayGrid::scalar(self.eval(e, visiting)?)),
         }
     }
@@ -6242,9 +6499,15 @@ impl Sheet {
         visiting: &mut HashSet<CellAddr>,
     ) -> Result<f64, String> {
         match args.get(idx) {
+            // Omitted (,,) takes the parameter default.
+            Some(Expr::Missing) | None => Ok(default),
             Some(e) => self.eval(e, visiting)?.as_number(),
-            None => Ok(default),
         }
+    }
+
+    /// True when argument `idx` is present and not omitted.
+    fn arg_present(args: &[Expr], idx: usize) -> bool {
+        matches!(args.get(idx), Some(e) if !matches!(e, Expr::Missing))
     }
 
     fn scalar_bool_arg(
@@ -6255,8 +6518,8 @@ impl Sheet {
         visiting: &mut HashSet<CellAddr>,
     ) -> Result<bool, String> {
         match args.get(idx) {
+            Some(Expr::Missing) | None => Ok(default),
             Some(e) => self.eval(e, visiting)?.truthy(),
-            None => Ok(default),
         }
     }
 
@@ -6325,8 +6588,8 @@ impl Sheet {
                 let array = self.array_arg(args, 0, visiting)?;
                 let include = self.array_arg(args, 1, visiting)?;
                 let if_empty = match args.get(2) {
-                    Some(e) => Some(self.eval(e, visiting)?),
-                    None => None,
+                    Some(e) if !matches!(e, Expr::Missing) => Some(self.eval(e, visiting)?),
+                    _ => None,
                 };
                 spill::filter(&array, &include, if_empty)
             }
@@ -6342,9 +6605,10 @@ impl Sheet {
                 arity(2, 3)?;
                 let array = self.array_arg(args, 0, visiting)?;
                 let rows = self.scalar_num_arg(args, 1, 0.0, visiting)? as i64;
-                let cols = match args.get(2) {
-                    Some(_) => Some(self.scalar_num_arg(args, 2, 0.0, visiting)? as i64),
-                    None => None,
+                let cols = if Self::arg_present(args, 2) {
+                    Some(self.scalar_num_arg(args, 2, 0.0, visiting)? as i64)
+                } else {
+                    None
                 };
                 if name == "TAKE" {
                     spill::take(&array, rows, cols)
@@ -6381,8 +6645,8 @@ impl Sheet {
                 }
                 let wrap = self.scalar_num_arg(args, 1, 0.0, visiting)? as i64;
                 let pad = match args.get(2) {
-                    Some(e) => self.eval(e, visiting)?,
-                    None => CellValue::Error("#N/A".into()),
+                    Some(e) if !matches!(e, Expr::Missing) => self.eval(e, visiting)?,
+                    _ => CellValue::Error("#N/A".into()),
                 };
                 if name == "WRAPROWS" {
                     spill::wrap_rows(&vector, wrap, pad)
@@ -6394,13 +6658,14 @@ impl Sheet {
                 arity(2, 4)?;
                 let array = self.array_arg(args, 0, visiting)?;
                 let rows = self.scalar_num_arg(args, 1, 0.0, visiting)? as i64;
-                let cols = match args.get(2) {
-                    Some(_) => Some(self.scalar_num_arg(args, 2, 0.0, visiting)? as i64),
-                    None => None,
+                let cols = if Self::arg_present(args, 2) {
+                    Some(self.scalar_num_arg(args, 2, 0.0, visiting)? as i64)
+                } else {
+                    None
                 };
                 let pad = match args.get(3) {
-                    Some(e) => self.eval(e, visiting)?,
-                    None => CellValue::Error("#N/A".into()),
+                    Some(e) if !matches!(e, Expr::Missing) => self.eval(e, visiting)?,
+                    _ => CellValue::Error("#N/A".into()),
                 };
                 spill::expand(&array, rows, cols, pad)
             }
@@ -6432,7 +6697,7 @@ impl Sheet {
                 let delims =
                     |idx: usize, visiting: &mut HashSet<CellAddr>| -> Result<Vec<String>, String> {
                         match args.get(idx) {
-                            None => Ok(Vec::new()),
+                            None | Some(Expr::Missing) => Ok(Vec::new()),
                             Some(e) if contains_array(e) => Ok(self
                                 .eval_array(e, visiting)?
                                 .flatten()
@@ -6450,8 +6715,8 @@ impl Sheet {
                     return Err("#VALUE!".into());
                 }
                 let pad = match args.get(5) {
-                    Some(e) => self.eval(e, visiting)?,
-                    None => CellValue::Error("#N/A".into()),
+                    Some(e) if !matches!(e, Expr::Missing) => self.eval(e, visiting)?,
+                    _ => CellValue::Error("#N/A".into()),
                 };
                 spill::text_split(
                     &text,
@@ -6473,15 +6738,110 @@ impl Sheet {
             "TREND" => {
                 arity(1, 3)?;
                 let y = self.array_arg(args, 0, visiting)?;
-                let x = match args.get(1) {
-                    Some(_) => Some(self.array_arg(args, 1, visiting)?),
-                    None => None,
+                let x = if Self::arg_present(args, 1) {
+                    Some(self.array_arg(args, 1, visiting)?)
+                } else {
+                    None
                 };
-                let new_x = match args.get(2) {
-                    Some(_) => Some(self.array_arg(args, 2, visiting)?),
-                    None => None,
+                let new_x = if Self::arg_present(args, 2) {
+                    Some(self.array_arg(args, 2, visiting)?)
+                } else {
+                    None
                 };
                 spill::trend(&y, x.as_ref(), new_x.as_ref())
+            }
+            "RANDARRAY" => {
+                arity(0, 5)?;
+                let rows = self.scalar_num_arg(args, 0, 1.0, visiting)? as i64;
+                let cols = self.scalar_num_arg(args, 1, 1.0, visiting)? as i64;
+                let min = self.scalar_num_arg(args, 2, 0.0, visiting)?;
+                let max = self.scalar_num_arg(args, 3, 1.0, visiting)?;
+                let integer = self.scalar_bool_arg(args, 4, false, visiting)?;
+                spill::rand_array(self.volatile_seed(), rows, cols, min, max, integer)
+            }
+            "LINEST" => {
+                arity(1, 4)?;
+                let y = self.array_arg(args, 0, visiting)?;
+                let x = if Self::arg_present(args, 1) {
+                    Some(self.array_arg(args, 1, visiting)?)
+                } else {
+                    None
+                };
+                let with_const = self.scalar_bool_arg(args, 2, true, visiting)?;
+                let stats = self.scalar_bool_arg(args, 3, false, visiting)?;
+                spill::linest(&y, x.as_ref(), with_const, stats)
+            }
+            // Lazy branch functions returning arrays: only
+            // the taken branch evaluates, as an array.
+            "CHOOSE" => {
+                if args.len() < 2 || args.len() > 255 {
+                    return Err("#VALUE!".into());
+                }
+                let idx = self.eval(&args[0], visiting)?.as_number()? as i64;
+                if idx < 1 || idx as usize >= args.len() {
+                    return Err("#VALUE!".into());
+                }
+                self.eval_array(&args[idx as usize], visiting)
+            }
+            "IF" if args.iter().any(contains_array) && !contains_array(&args[0]) => {
+                if args.len() < 2 || args.len() > 3 {
+                    return Err("#VALUE!".into());
+                }
+                // A scalar condition picks a whole branch
+                // array; an array condition broadcasts
+                // elementwise (the fallback below).
+                if self.eval(&args[0], visiting)?.truthy()? {
+                    self.eval_array(&args[1], visiting)
+                } else {
+                    match args.get(2) {
+                        Some(e) => self.eval_array(e, visiting),
+                        None => Ok(ArrayGrid::scalar(CellValue::Bool(false))),
+                    }
+                }
+            }
+            "IFERROR" | "IFNA" if matches!(args.first(), Some(e) if contains_array(e)) => {
+                if args.len() != 2 {
+                    return Err("#VALUE!".into());
+                }
+                match self.eval_array(&args[0], visiting) {
+                    Ok(grid) => Ok(grid),
+                    Err(e) if name == "IFERROR" || e == "#N/A" => {
+                        self.eval_array(&args[1], visiting)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            "SWITCH" if args.iter().any(contains_array) => {
+                if args.len() < 3 || args.len() > 255 {
+                    return Err("#VALUE!".into());
+                }
+                let subject = self.eval(&args[0], visiting)?;
+                if let CellValue::Error(e) = &subject {
+                    return Err(e.clone());
+                }
+                let mut i = 1usize;
+                while i + 1 < args.len() {
+                    let candidate = self.eval(&args[i], visiting)?;
+                    if lookup_eq(&candidate, &subject) {
+                        return self.eval_array(&args[i + 1], visiting);
+                    }
+                    i += 2;
+                }
+                if i < args.len() {
+                    return self.eval_array(&args[i], visiting);
+                }
+                Err("#N/A".into())
+            }
+            "IFS" if args.iter().any(contains_array) => {
+                if args.len() < 2 || args.len() % 2 != 0 || args.len() > 254 {
+                    return Err("#VALUE!".into());
+                }
+                for pair in args.chunks(2) {
+                    if self.eval(&pair[0], visiting)?.truthy()? {
+                        return self.eval_array(&pair[1], visiting);
+                    }
+                }
+                Err("#N/A".into())
             }
             "INDEX" => {
                 arity(2, 4)?;
@@ -6491,11 +6851,13 @@ impl Sheet {
                 let array = self.array_arg(args, 0, visiting)?;
                 let first = self.eval(&args[1], visiting)?.as_number()? as i64;
                 let (row, col) = match args.get(2) {
-                    Some(e) => (first, self.eval(e, visiting)?.as_number()? as i64),
-                    None if array.height() == 1 && array.width() > 1 => (1, first),
-                    None if array.width() == 1 => (first, 1),
+                    Some(e) if !matches!(e, Expr::Missing) => {
+                        (first, self.eval(e, visiting)?.as_number()? as i64)
+                    }
+                    _ if array.height() == 1 && array.width() > 1 => (1, first),
+                    _ if array.width() == 1 => (first, 1),
                     // One index into a 2-D array: the whole row.
-                    None => (first, 0),
+                    _ => (first, 0),
                 };
                 if row < 0
                     || col < 0
@@ -6551,9 +6913,10 @@ impl Sheet {
                         ArrayGrid::new(returns.rows.iter().map(|r| vec![r[i].clone()]).collect())
                     }
                     None => match args.get(3) {
-                        // if_not_found is lazy and may itself spill.
-                        Some(e) => self.eval_array(e, visiting),
-                        None => Err("#N/A".into()),
+                        // if_not_found is lazy and may itself
+                        // spill; omitted means #N/A.
+                        Some(e) if !matches!(e, Expr::Missing) => self.eval_array(e, visiting),
+                        _ => Err("#N/A".into()),
                     },
                 }
             }
@@ -6603,16 +6966,37 @@ impl Sheet {
         args: &[Expr],
         visiting: &mut HashSet<CellAddr>,
     ) -> Result<CellValue, String> {
-        // A spill function in scalar context (inside
-        // arithmetic, a comparison, ...) has no single value:
-        // honest #VALUE!. At a cell's top level it anchors a
-        // spill (recalc), and in aggregate/lookup argument
-        // context it contributes its array (arg_values).
+        // A spill function reaching here is in a context
+        // that already refused array evaluation; scalar
+        // context proper implicitly intersects in `eval`
+        // (Leap-26) before dispatching here.
         if spill::is_spill_function(name) {
             return Err("#VALUE!".into());
         }
         // Lazy / special forms first.
         match name {
+            "RAND" => {
+                if !(args.is_empty()
+                    || matches!(args.first(), Some(Expr::Missing)) && args.len() == 1)
+                {
+                    return Err("#VALUE!".into());
+                }
+                return Ok(CellValue::Number(spill::random_unit(self.volatile_seed())));
+            }
+            "RANDBETWEEN" => {
+                if args.len() != 2 {
+                    return Err("#VALUE!".into());
+                }
+                let lo = self.eval(&args[0], visiting)?.as_number()?.ceil();
+                let hi = self.eval(&args[1], visiting)?.as_number()?.floor();
+                if lo > hi {
+                    return Err("#NUM!".into());
+                }
+                let u = spill::random_unit(self.volatile_seed());
+                return Ok(CellValue::Number(
+                    (lo + (u * (hi - lo + 1.0)).floor()).min(hi),
+                ));
+            }
             "IF" => {
                 if args.len() < 2 || args.len() > 3 {
                     return Err("#VALUE!".into());
@@ -6749,15 +7133,20 @@ impl Sheet {
             }
             "ROW" | "COLUMN" | "ROWS" | "COLUMNS" => {
                 // Reference geometry. ROW()/COLUMN() with no
-                // argument would need the host cell, which the
-                // evaluator does not carry: honest #VALUE!
-                // rather than a guessed 1. A scalar is 1x1 for
-                // ROWS/COLUMNS and #VALUE! for ROW/COLUMN.
+                // argument (or an omitted one) is the host
+                // formula cell (Leap-26); ROWS()/COLUMNS()
+                // with none is #VALUE!, as in Excel. A scalar
+                // is 1x1 for ROWS/COLUMNS and #VALUE! for
+                // ROW/COLUMN.
                 if args.len() > 1 {
                     return Err("#VALUE!".into());
                 }
-                let Some(arg) = args.first() else {
-                    return Err("#VALUE!".into());
+                let Some(arg) = args.first().filter(|a| !matches!(a, Expr::Missing)) else {
+                    return match (name, host_cell()) {
+                        ("ROW", Some(host)) => Ok(CellValue::Number(host.row as f64 + 1.0)),
+                        ("COLUMN", Some(host)) => Ok(CellValue::Number(host.col as f64 + 1.0)),
+                        _ => Err("#VALUE!".into()),
+                    };
                 };
                 let n = match (name, arg, self.resolve_range(arg)?) {
                     ("ROW", Expr::Ref(_, a), _) => a.row as f64 + 1.0,
@@ -12127,11 +12516,15 @@ mod tests {
             ("F4", "=XLOOKUP(\"pear\",A1:A3,B1:B3,\"x\",3)", "#VALUE!"),
             ("F5", "=XLOOKUP(\"pear\",A1:A3,B1:B3,\"x\",0,0)", "#VALUE!"),
             ("F6", "=XLOOKUP(", "#VALUE!"),
-            ("F7", "=XLOOKUP(\"pear\",A1:A3,B1:B3,)", "#VALUE!"),
         ] {
             set(&mut w, addr, formula);
             assert_eq!(val(&w, addr), CellValue::Error(err.into()), "{formula}");
         }
+
+        // Trailing omitted if-not-found is a default, not an
+        // error (Leap-26 omitted arguments).
+        set(&mut w, "F7", "=XLOOKUP(\"pear\",A1:A3,B1:B3,)");
+        assert_eq!(num(&w, "F7"), 1.0);
 
         // HLOOKUP: exact and approximate over the first row.
         let mut h = Sheet::from_csv("t", "0,10,20\n0,5,10\nitem,pear,fig\n");
@@ -12534,7 +12927,9 @@ mod tests {
         assert_eq!(v(&s, "B1"), CellValue::Number(60.0));
         assert_eq!(v(&s, "B2"), CellValue::Number(20.0));
         assert_eq!(v(&s, "B3"), CellValue::Number(20.0));
-        assert_eq!(v(&s, "B4"), CellValue::Error("#VALUE!".into()));
+        // Bare multi-cell name spills (Leap-26); B5/B6 are
+        // occupied, so the spill is honestly obstructed.
+        assert_eq!(v(&s, "B4"), CellValue::Error("#SPILL!".into()));
         assert_eq!(v(&s, "B5"), CellValue::Error("#NAME?".into()));
         assert_eq!(v(&s, "B6"), CellValue::Number(2.0));
         assert_eq!(s.named_range("AMOUNTS").unwrap().reference(), "A1:A3");
@@ -13024,7 +13419,7 @@ mod tests {
             ("=CHOOSE(9,1)", "#VALUE!"),
             ("=SWITCH(9,1,10)", "#N/A"),
             ("=NA()", "#N/A"),
-            ("=ROW()", "#VALUE!"),
+            ("=ROWS()", "#VALUE!"),
             ("=TEXT(5,\"bogus\")", "#VALUE!"),
             ("=ADDRESS(0,1)", "#VALUE!"),
         ];
@@ -13769,13 +14164,17 @@ mod tests {
         s.set(CellAddr::parse("H1").unwrap(), "=LEFT(SORT(A1:A4),1)");
         assert_eq!(s.display(CellAddr::parse("H1").unwrap()), "1");
         assert_eq!(s.display(CellAddr::parse("H4").unwrap()), "3");
-        // A spill in a scalar branch is #VALUE! (no implicit
-        // intersection).
+        // A lazy branch returning an array spills (Leap-26).
         s.set(CellAddr::parse("I1").unwrap(), "=CHOOSE(1,SORT(A1:A4))");
-        assert_eq!(s.display(CellAddr::parse("I1").unwrap()), "#VALUE!");
-        // Mismatched broadcast refuses.
-        s.set(CellAddr::parse("H2").unwrap(), "=A1:A4+B1:B2");
-        assert_eq!(s.display(CellAddr::parse("H2").unwrap()), "#VALUE!");
+        assert_eq!(s.display(CellAddr::parse("I1").unwrap()), "10");
+        assert_eq!(s.display(CellAddr::parse("I4").unwrap()), "30");
+        // Mismatched broadcast pads #N/A (Leap-26): text
+        // operands error per-cell, the padded rows are #N/A.
+        s.set(CellAddr::parse("J1").unwrap(), "=A1:A4+A1:A2");
+        assert_eq!(s.display(CellAddr::parse("J1").unwrap()), "60");
+        assert_eq!(s.display(CellAddr::parse("J2").unwrap()), "20");
+        assert_eq!(s.display(CellAddr::parse("J3").unwrap()), "#N/A");
+        assert_eq!(s.display(CellAddr::parse("J4").unwrap()), "#N/A");
     }
 
     #[test]
@@ -13806,6 +14205,190 @@ mod tests {
             "=HSTACK(UNIQUE(B1:B4),SEQUENCE(2))",
         );
         assert_eq!(s.display(CellAddr::parse("E16").unwrap()), "2");
+    }
+
+    #[test]
+    fn implicit_intersection_at_and_legacy_scalar() {
+        let mut s = spill_sheet(); // A:30,10,20,10 B:East,West,East,West
+                                   // @ over a vertical range picks the host row.
+        s.set(addr("D2"), "=@A1:A4");
+        assert_eq!(s.display(addr("D2")), "10");
+        s.set(addr("D3"), "=@A1:A4");
+        assert_eq!(s.display(addr("D3")), "20");
+        // Host row outside the range is #VALUE!.
+        s.set(addr("D6"), "=@A1:A4");
+        assert_eq!(s.display(addr("D6")), "#VALUE!");
+        // @ over a horizontal range picks the host column.
+        s.set(addr("B6"), "=@A1:B1");
+        assert_eq!(s.display(addr("B6")), "East");
+        // @ over a 2-D array needs both coordinates inside
+        // (a same-sheet 2-D range would contain the host
+        // cell itself, so this uses a pure array result).
+        s.set(addr("B2"), "=@SEQUENCE(2,3)");
+        assert_eq!(s.display(addr("B2")), "5");
+        s.set(addr("B8"), "=@SEQUENCE(2,3)");
+        assert_eq!(s.display(addr("B8")), "#VALUE!");
+        s.set(addr("D3"), "=@A1:B4");
+        assert_eq!(s.display(addr("D3")), "#VALUE!");
+        // @ over a spill function indexes by host row.
+        s.set(addr("E2"), "=@SORT(A1:A4)");
+        assert_eq!(s.display(addr("E2")), "10");
+        s.set(addr("E4"), "=@SORT(A1:A4)");
+        assert_eq!(s.display(addr("E4")), "30");
+        // @ over a spill reference uses the anchor origin.
+        s.set(addr("F1"), "=SORT(A1:A4)");
+        s.set(addr("G3"), "=@F1#");
+        assert_eq!(s.display(addr("G3")), "20");
+        s.set(addr("G6"), "=@F1#");
+        assert_eq!(s.display(addr("G6")), "#VALUE!");
+        // Legacy scalar context intersects the same way.
+        s.set(addr("H2"), "=A1:A4+1");
+        // (broadcast: H2:H5 spill 31,11,21,11)
+        assert_eq!(s.display(addr("H3")), "11");
+        s.set(addr("I1"), "=ROUND(A1:A4,0)");
+        assert_eq!(s.display(addr("I3")), "20");
+        // A scalar function argument intersects.
+        s.set(addr("J2"), "=ABS(A1:A4-15)");
+        assert_eq!(s.display(addr("J2")), "15");
+        // Defined name intersection.
+        assert!(s.define_name("Amounts", addr("A1"), addr("A4")).is_ok());
+        s.set(addr("K4"), "=@Amounts");
+        assert_eq!(s.display(addr("K4")), "10");
+        // Bare range spills its rectangle.
+        s.set(addr("L1"), "=A1:A4");
+        assert_eq!(s.display(addr("L1")), "30");
+        assert_eq!(s.display(addr("L4")), "10");
+        assert!(s.is_spill_ghost(addr("L2")));
+        // ROW()/COLUMN() with no argument are the host cell.
+        s.set(addr("M5"), "=ROW()+COLUMN()");
+        assert_eq!(s.display(addr("M5")), "18");
+    }
+
+    #[test]
+    fn omitted_arguments_take_defaults() {
+        let mut s = spill_sheet();
+        s.set(addr("D1"), "=SEQUENCE(3,,5)");
+        assert_eq!(s.display(addr("D1")), "5");
+        assert_eq!(s.display(addr("D3")), "7");
+        s.set(addr("E1"), "=SORT(A1:A4,,-1)");
+        assert_eq!(s.display(addr("E1")), "30");
+        s.set(addr("F1"), "=XLOOKUP(20,A1:A4,B1:B4,,0)");
+        assert_eq!(s.display(addr("F1")), "East");
+        s.set(addr("F2"), "=XLOOKUP(99,A1:A4,B1:B4)");
+        assert_eq!(s.display(addr("F2")), "#N/A");
+        s.set(addr("F3"), "=SUM(1,,2)");
+        assert_eq!(s.display(addr("F3")), "3");
+        s.set(addr("F4"), "=COUNT(1,,2)");
+        assert_eq!(s.display(addr("F4")), "2");
+        s.set(addr("F5"), "=IF(TRUE,,5)");
+        assert_eq!(s.display(addr("F5")), "0");
+        s.set(addr("G1"), "=TAKE(A1:A4,2,)");
+        assert_eq!(s.display(addr("G2")), "10");
+        s.set(addr("H1"), "=TEXTSPLIT(\"a,b\",\",\")");
+        assert_eq!(s.display(addr("I1")), "b");
+        s.set(addr("H3"), "=TREND(A1:A4,,A1)");
+        assert_eq!(s.display(addr("H3")), "-120");
+        s.set(addr("H5"), "=RANDARRAY(2,,1,1,TRUE)");
+        assert_eq!(s.display(addr("H5")), "1");
+        assert_eq!(s.display(addr("H6")), "1");
+        // 1x1 spill still owns A1#.
+        s.set(addr("J5"), "=SUM(H5#)");
+        assert_eq!(s.display(addr("J5")), "2");
+    }
+
+    #[test]
+    fn randarray_and_rand_are_volatile_but_coherent() {
+        let mut s = Sheet::new("t");
+        s.set(addr("A1"), "=RANDARRAY(3,2,10,20,TRUE)");
+        let first: Vec<String> = ["A1", "B1", "A2", "B2", "A3", "B3"]
+            .iter()
+            .map(|a| s.display(addr(a)))
+            .collect();
+        for v in &first {
+            let n: f64 = v.parse().unwrap();
+            assert_eq!(n, n.trunc());
+            assert!((10.0..=20.0).contains(&n), "{n}");
+        }
+        // Dependents agree with the landed ghosts.
+        s.set(addr("D1"), "=SUM(A1#)");
+        let sum: f64 = first.iter().map(|v| v.parse::<f64>().unwrap()).sum();
+        // (set() recalced, so the draw may have moved; the
+        // invariant is D1 == sum of the current rectangle.)
+        let now: f64 = ["A1", "B1", "A2", "B2", "A3", "B3"]
+            .iter()
+            .map(|a| s.display(addr(a)).parse::<f64>().unwrap())
+            .sum();
+        assert_eq!(s.display(addr("D1")), format_number(now));
+        let _ = sum;
+        s.set(addr("D2"), "=RAND()");
+        let r: f64 = s.display(addr("D2")).parse().unwrap();
+        assert!((0.0..1.0).contains(&r));
+        s.set(addr("D3"), "=RANDBETWEEN(5,5)");
+        assert_eq!(s.display(addr("D3")), "5");
+        s.set(addr("D4"), "=RANDBETWEEN(6,5)");
+        assert_eq!(s.display(addr("D4")), "#NUM!");
+        s.set(addr("D5"), "=RANDARRAY(0)");
+        assert_eq!(s.display(addr("D5")), "#VALUE!");
+    }
+
+    #[test]
+    fn linest_spills_coefficients_and_stats() {
+        let mut s = Sheet::new("t");
+        for (a, v) in [
+            ("A1", "1"),
+            ("A2", "2"),
+            ("A3", "3"),
+            ("A4", "4"),
+            ("A5", "5"),
+            ("B1", "2"),
+            ("B2", "4"),
+            ("B3", "5"),
+            ("B4", "4"),
+            ("B5", "5"),
+        ] {
+            s.set(addr(a), v);
+        }
+        s.set(addr("D1"), "=LINEST(B1:B5,A1:A5)");
+        assert_eq!(s.display(addr("D1")), "0.6");
+        assert_eq!(s.display(addr("E1")), "2.2");
+        s.set(addr("D3"), "=LINEST(B1:B5,A1:A5,TRUE,TRUE)");
+        assert_eq!(s.display(addr("D5")), "0.6"); // R2 row
+        assert_eq!(s.display(addr("D6")), "4.5"); // F
+        assert_eq!(s.display(addr("E6")), "3"); // df
+        assert_eq!(s.display(addr("D7")), "3.6"); // ss_reg
+        assert_eq!(s.display(addr("E7")), "2.4"); // ss_res
+                                                  // Omitted known_x defaults to 1..=n.
+        s.set(addr("D9"), "=LINEST(B1:B5,,TRUE,FALSE)");
+        assert_eq!(s.display(addr("D9")), "0.6");
+    }
+
+    #[test]
+    fn cross_sheet_spill_ref_resolves() {
+        let mut data = Sheet::new("Data");
+        for (a, v) in [("A1", "30"), ("A2", "10"), ("A3", "20")] {
+            data.set(addr(a), v);
+        }
+        data.set(addr("B1"), "=SORT(A1:A3)");
+        let mut calc = Sheet::new("Calc");
+        calc.set(addr("A1"), "=SUM(Data!B1#)");
+        calc.set(addr("A2"), "=ROWS(Data!B1#)");
+        calc.set(addr("A3"), "=Data!B1#");
+        calc.set(addr("C3"), "=@Data!B1#");
+        calc.set(addr("A6"), "=SUM(Data!A1#)");
+        calc.set(addr("A7"), "=SUM(Nope!B1#)");
+        let mut sheets = vec![data, calc];
+        recalc_workbook(&mut sheets);
+        assert_eq!(sheets[1].display(addr("A1")), "60");
+        assert_eq!(sheets[1].display(addr("A2")), "3");
+        // Bare cross-sheet spill ref spills the rectangle.
+        assert_eq!(sheets[1].display(addr("A3")), "10");
+        assert_eq!(sheets[1].display(addr("A4")), "20");
+        assert_eq!(sheets[1].display(addr("A5")), "30");
+        // @ cross-sheet intersects by host row.
+        assert_eq!(sheets[1].display(addr("C3")), "30");
+        // No spill at the anchor / missing sheet: #REF!.
+        assert_eq!(sheets[1].display(addr("A6")), "#REF!");
+        assert_eq!(sheets[1].display(addr("A7")), "#REF!");
     }
 
     #[test]
