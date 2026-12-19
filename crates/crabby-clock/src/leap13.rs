@@ -93,6 +93,21 @@ fn norm360(deg: f64) -> f64 {
     }
 }
 
+/// A `CivilDate` built through its public fields can be
+/// forged (year `i64::MAX`, month 13, 30 February); every
+/// entry point taking one re-validates it before doing
+/// year arithmetic on it.
+fn valid_civil(date: CivilDate) -> bool {
+    CivilDate::new(date.year, date.month, date.day) == Some(date)
+}
+
+/// Same for `Equatorial`'s public fields: re-run the
+/// constructor (finite, declination in range, RA
+/// normalised) or refuse.
+fn valid_equatorial(eq: Equatorial) -> Option<Equatorial> {
+    Equatorial::new(eq.ra_deg, eq.dec_deg)
+}
+
 fn norm180(deg: f64) -> f64 {
     let d = norm360(deg);
     if d > 180.0 {
@@ -178,10 +193,15 @@ pub fn cristian_estimate(
     if rtt_secs < 0.0 || min_one_way_secs < 0.0 || 2.0 * min_one_way_secs > rtt_secs {
         return None;
     }
-    Some(CristianEstimate {
+    let estimate = CristianEstimate {
         server_time_at_receipt: server_reading + rtt_secs / 2.0,
         max_error_secs: rtt_secs / 2.0 - min_one_way_secs,
-    })
+    };
+    if finite(estimate.server_time_at_receipt) && finite(estimate.max_error_secs) {
+        Some(estimate)
+    } else {
+        None
+    }
 }
 
 /// Berkeley algorithm result: the fault-tolerant average of
@@ -328,7 +348,7 @@ pub fn marzullo_intersection(peers: &[PeerInterval]) -> Option<MarzulloResult> {
     Some(MarzulloResult {
         low_secs: lo,
         high_secs: hi,
-        estimate_secs: (lo + hi) / 2.0,
+        estimate_secs: lo / 2.0 + hi / 2.0,
         agreeing,
         falsetickers,
     })
@@ -390,7 +410,7 @@ impl ClockFilter {
     ) -> bool {
         if ![offset_secs, delay_secs, dispersion_secs, at_secs]
             .iter()
-            .all(|v| finite(*v))
+            .all(|v| finite(*v) && v.abs() <= 1.0e15)
             || delay_secs < 0.0
             || dispersion_secs < 0.0
         {
@@ -421,7 +441,14 @@ impl ClockFilter {
     /// Samples from the future relative to `now_secs` age by
     /// zero rather than gaining negative dispersion.
     pub fn select(&self, now_secs: f64) -> Option<FilterSelection> {
-        if self.stages.is_empty() || !finite(now_secs) {
+        // `max_freq_error_ppm` is a public field: a forged
+        // NaN/negative value must not yield a selection.
+        if self.stages.is_empty()
+            || !finite(now_secs)
+            || now_secs.abs() > 1.0e15
+            || !finite(self.max_freq_error_ppm)
+            || !(0.0..=10_000.0).contains(&self.max_freq_error_ppm)
+        {
             return None;
         }
         let mut best = 0usize;
@@ -443,6 +470,9 @@ impl ClockFilter {
         } else {
             0.0
         };
+        if !finite(dispersion) || !finite(jitter) {
+            return None;
+        }
         Some(FilterSelection {
             offset_secs: sel.offset_secs,
             delay_secs: sel.delay_secs,
@@ -491,9 +521,13 @@ pub fn allan_deviation(phase_secs: &[f64], tau0_secs: f64) -> Option<Vec<AllanPo
         }
         let tau = tau0_secs * m as f64;
         let var = ss / (2.0 * terms as f64 * tau * tau);
+        let deviation = var.sqrt();
+        if !finite(tau) || !finite(deviation) {
+            return None;
+        }
         out.push(AllanPoint {
             tau_secs: tau,
-            deviation: var.sqrt(),
+            deviation,
         });
         m = m.checked_mul(2)?;
     }
@@ -521,7 +555,11 @@ pub fn classify_allan_slope(points: &[AllanPoint]) -> ClockNoise {
     }
     let first = points[0];
     let last = points[points.len() - 1];
-    if !(first.tau_secs > 0.0
+    if !(finite(first.tau_secs)
+        && finite(last.tau_secs)
+        && finite(first.deviation)
+        && finite(last.deviation)
+        && first.tau_secs > 0.0
         && last.tau_secs > first.tau_secs
         && first.deviation > 0.0
         && last.deviation > 0.0)
@@ -580,16 +618,43 @@ impl KalmanClock {
         })
     }
 
-    /// Standard deviation of the offset estimate.
+    /// Public fields can be forged after construction;
+    /// refuse to run on a non-finite or negative-noise
+    /// state instead of propagating it.
+    fn valid_state(&self) -> bool {
+        [
+            self.offset_secs,
+            self.drift,
+            self.phase_noise,
+            self.freq_noise,
+        ]
+        .iter()
+        .all(|v| finite(*v))
+            && self.phase_noise >= 0.0
+            && self.freq_noise >= 0.0
+            && finite(self.p00)
+            && finite(self.p01)
+            && finite(self.p11)
+            && self.p00 >= 0.0
+            && self.p11 >= 0.0
+    }
+
+    /// Standard deviation of the offset estimate; NaN if
+    /// the covariance was corrupted.
     pub fn offset_sigma(&self) -> f64 {
-        self.p00.max(0.0).sqrt()
+        if finite(self.p00) && self.p00 >= 0.0 {
+            self.p00.sqrt()
+        } else {
+            f64::NAN
+        }
     }
 
     /// Predict forward `dt_secs`, then update with a measured
     /// offset whose variance is `meas_var`. Returns the
     /// innovation (measurement minus prediction).
     pub fn update(&mut self, dt_secs: f64, measured_offset: f64, meas_var: f64) -> Option<f64> {
-        if !finite(dt_secs)
+        if !self.valid_state()
+            || !finite(dt_secs)
             || dt_secs < 0.0
             || dt_secs > 1.0e9
             || !finite(measured_offset)
@@ -598,8 +663,12 @@ impl KalmanClock {
         {
             return None;
         }
-        // Predict: x = F x, P = F P F^T + Q.
-        self.offset_secs += self.drift * dt_secs;
+        // Predict: x = F x, P = F P F^T + Q. Everything is
+        // computed in locals and committed only on success,
+        // so a refused update leaves the filter untouched
+        // (previously it returned None with offset/drift
+        // already overwritten by NaN/inf).
+        let predicted_offset = self.offset_secs + self.drift * dt_secs;
         let (p00, p01, p11) = (self.p00, self.p01, self.p11);
         let q00 = self.phase_noise * dt_secs + self.freq_noise * dt_secs.powi(3) / 3.0;
         let q01 = self.freq_noise * dt_secs.powi(2) / 2.0;
@@ -612,19 +681,34 @@ impl KalmanClock {
         if !finite(s) || s <= 0.0 {
             return None;
         }
+        if !finite(np00) || !finite(np01) || !finite(np11) || np00 < 0.0 || np11 < 0.0 {
+            return None;
+        }
         let k0 = np00 / s;
         let k1 = np01 / s;
-        let innovation = measured_offset - self.offset_secs;
-        self.offset_secs += k0 * innovation;
-        self.drift += k1 * innovation;
-        self.p00 = (1.0 - k0) * np00;
-        self.p01 = (1.0 - k0) * np01;
-        self.p11 = np11 - k1 * np01;
-        if finite(self.offset_secs) && finite(self.drift) {
-            Some(innovation)
-        } else {
-            None
+        let innovation = measured_offset - predicted_offset;
+        let new_offset = predicted_offset + k0 * innovation;
+        let new_drift = self.drift + k1 * innovation;
+        let new_p00 = (1.0 - k0) * np00;
+        let new_p01 = (1.0 - k0) * np01;
+        let new_p11 = np11 - k1 * np01;
+        if !finite(innovation)
+            || !finite(new_offset)
+            || !finite(new_drift)
+            || !finite(new_p00)
+            || !finite(new_p01)
+            || !finite(new_p11)
+            || new_p00 < 0.0
+            || new_p11 < -1.0e-18
+        {
+            return None;
         }
+        self.offset_secs = new_offset;
+        self.drift = new_drift;
+        self.p00 = new_p00;
+        self.p01 = new_p01;
+        self.p11 = new_p11.max(0.0);
+        Some(innovation)
     }
 }
 
@@ -632,7 +716,7 @@ impl KalmanClock {
 /// updates, returning the final filter. Bounded by
 /// [`MAX_KALMAN_UPDATES`].
 pub fn kalman_clock_run(initial: KalmanClock, updates: &[(f64, f64, f64)]) -> Option<KalmanClock> {
-    if updates.len() > MAX_KALMAN_UPDATES {
+    if updates.len() > MAX_KALMAN_UPDATES || !initial.valid_state() {
         return None;
     }
     let mut clock = initial;
@@ -688,10 +772,15 @@ pub fn steering_plan(
     } else if mag > step_threshold_secs {
         Some(SteeringPlan::Step { offset_secs })
     } else {
-        Some(SteeringPlan::Slew {
-            rate_ppm: max_slew_ppm * offset_secs.signum(),
-            duration_secs: mag / (max_slew_ppm * 1.0e-6),
-        })
+        let duration_secs = mag / (max_slew_ppm * 1.0e-6);
+        if finite(duration_secs) {
+            Some(SteeringPlan::Slew {
+                rate_ppm: max_slew_ppm * offset_secs.signum(),
+                duration_secs,
+            })
+        } else {
+            None
+        }
     }
 }
 
@@ -923,7 +1012,18 @@ pub fn simulate_alarms(
     }
 
     let mut ringing: Vec<(usize, i64)> = Vec::new(); // (alarm, ring start)
-    let mut waiting: Vec<usize> = Vec::new();
+                                                     // Queued alarms as a max-heap by (priority, earliest
+                                                     // scheduled fire, earliest queued): promotion is
+                                                     // O(log n), not a scan of every waiter per ring end.
+                                                     // A queued alarm's scheduled fire cannot change before
+                                                     // it rings, so the snapshot key stays exact.
+    let mut waiting: BinaryHeap<(i32, Reverse<i64>, Reverse<u64>, usize)> = BinaryHeap::new();
+    let mut wait_seq: u64 = 0;
+    // Doze windows are sorted by start and event times are
+    // processed in nondecreasing order, so one advancing
+    // pointer finds the containing window in amortised
+    // O(1) instead of scanning all windows per fire.
+    let mut doze_idx: usize = 0;
     let mut busy_since: Option<i64> = None;
     let mut processed: u64 = 0;
     const MAX_PROCESSED: u64 = 2_000_000;
@@ -971,21 +1071,36 @@ pub fn simulate_alarms(
             break;
         }
         let now = item.at;
-        if now > horizon_end_unix && item.kind == QueueKind::Fire {
+        if now > horizon_end_unix {
+            // Nothing past the horizon counts: no ring-end
+            // event, dismissal, snooze, or promotion of a
+            // queued alarm into a ring past the horizon.
+            // Speaker-busy time is clipped at the horizon.
+            if item.kind == QueueKind::RingEnd {
+                if let Some(since) = busy_since.take() {
+                    report.speaker_busy_secs = report
+                        .speaker_busy_secs
+                        .saturating_add(horizon_end_unix.saturating_sub(since).max(0));
+                }
+            }
             continue;
         }
         let idx = item.alarm;
         match item.kind {
             QueueKind::Fire => {
                 states[idx].pending_scheduled = item.scheduled_fire;
-                // Doze deferral / miss.
-                let mut deferred_to: Option<i64> = None;
-                for w in &windows {
-                    if now >= w.start_unix && now < w.end_unix {
-                        deferred_to = Some(w.end_unix);
-                        break;
-                    }
+                // Doze deferral / miss. Advance past windows
+                // that have ended; the first remaining window
+                // is the earliest-started one that could
+                // contain `now`, and if it starts later no
+                // window contains `now`.
+                while doze_idx < windows.len() && windows[doze_idx].end_unix <= now {
+                    doze_idx += 1;
                 }
+                let deferred_to = windows
+                    .get(doze_idx)
+                    .filter(|w| now >= w.start_unix)
+                    .map(|w| w.end_unix);
                 if let Some(wake) = deferred_to {
                     let lateness = wake.saturating_sub(item.scheduled_fire);
                     if lateness > policy.miss_grace_secs {
@@ -1076,7 +1191,13 @@ pub fn simulate_alarms(
                             lateness_secs: 0,
                         },
                     );
-                    waiting.push(idx);
+                    waiting.push((
+                        alarms[idx].priority,
+                        Reverse(states[idx].pending_scheduled),
+                        Reverse(wait_seq),
+                        idx,
+                    ));
+                    wait_seq = wait_seq.saturating_add(1);
                 }
             }
             QueueKind::RingEnd => {
@@ -1110,18 +1231,10 @@ pub fn simulate_alarms(
                     true,
                 );
                 // Promote queued alarms into free speaker slots.
-                while ringing.len() < policy.max_concurrent_rings && !waiting.is_empty() {
-                    let mut best = 0usize;
-                    for i in 1..waiting.len() {
-                        let (a, b) = (waiting[i], waiting[best]);
-                        if alarms[a].priority > alarms[b].priority
-                            || (alarms[a].priority == alarms[b].priority
-                                && states[a].pending_scheduled < states[b].pending_scheduled)
-                        {
-                            best = i;
-                        }
-                    }
-                    let next = waiting.remove(best);
+                while ringing.len() < policy.max_concurrent_rings {
+                    let Some((_, _, _, next)) = waiting.pop() else {
+                        break;
+                    };
                     start_ring!(next, now);
                 }
             }
@@ -1349,6 +1462,7 @@ pub fn periodic_feasibility(tasks: &[PeriodicTask]) -> Option<PeriodicFeasibilit
         let higher = &order[..rank];
         let mut r: i128 = tasks[i].wcet_ms as i128;
         let mut ok = true;
+        let mut converged = false;
         for _ in 0..10_000 {
             let mut next: i128 = tasks[i].wcet_ms as i128;
             for &j in higher {
@@ -1360,11 +1474,20 @@ pub fn periodic_feasibility(tasks: &[PeriodicTask]) -> Option<PeriodicFeasibilit
                 break;
             }
             if next == r {
+                converged = true;
+                break;
+            }
+            if next < r {
                 break;
             }
             r = next;
         }
-        if ok && r <= tasks[i].deadline_ms as i128 {
+        // Exhausting the iteration cap without a fixed
+        // point is divergence, not schedulability: the
+        // response time is still growing past every bound
+        // tried, so report it unschedulable with no
+        // response time.
+        if ok && converged && r <= tasks[i].deadline_ms as i128 {
             response[i] = Some(r as i64);
         } else {
             rm_schedulable = false;
@@ -1465,6 +1588,7 @@ pub fn equatorial_to_horizontal(
     if !valid_lat_lon(lat_deg, lon_deg) {
         return None;
     }
+    let eq = valid_equatorial(eq)?;
     let lst = local_sidereal_deg(unix_secs, lon_deg)?;
     Some(horizontal_from_hour_angle(
         eq,
@@ -1616,6 +1740,7 @@ pub fn transit_times(
     if !valid_lat_lon(lat_deg, lon_deg) {
         return None;
     }
+    let eq = valid_equatorial(eq)?;
     let lst = local_sidereal_deg(from_unix, lon_deg)?;
     // Sidereal degrees per solar second.
     const RATE: f64 = 360.0 / 86_164.090_5;
@@ -1641,7 +1766,12 @@ pub fn transit_times(
 /// Angular separation between two equatorial positions,
 /// degrees, by the Vincenty formula (stable at both small
 /// and near-antipodal separations, unlike naive acos).
+/// NaN if either position was forged through the public
+/// fields (non-finite, declination out of range).
 pub fn angular_separation_deg(a: Equatorial, b: Equatorial) -> f64 {
+    let (Some(a), Some(b)) = (valid_equatorial(a), valid_equatorial(b)) else {
+        return f64::NAN;
+    };
     let (d1, d2) = (a.dec_deg.to_radians(), b.dec_deg.to_radians());
     let dra = (b.ra_deg - a.ra_deg).to_radians();
     let num = ((d2.cos() * dra.sin()).powi(2)
@@ -1652,8 +1782,12 @@ pub fn angular_separation_deg(a: Equatorial, b: Equatorial) -> f64 {
 }
 
 /// Position angle of `b` as seen from `a`, degrees east of
-/// north (0 = toward the north celestial pole).
+/// north (0 = toward the north celestial pole). NaN for a
+/// forged position, as in [`angular_separation_deg`].
 pub fn position_angle_deg(a: Equatorial, b: Equatorial) -> f64 {
+    let (Some(a), Some(b)) = (valid_equatorial(a), valid_equatorial(b)) else {
+        return f64::NAN;
+    };
     let (d1, d2) = (a.dec_deg.to_radians(), b.dec_deg.to_radians());
     let dra = (b.ra_deg - a.ra_deg).to_radians();
     norm360(
@@ -1722,6 +1856,7 @@ pub fn ecliptic_to_equatorial(lon_deg: f64, lat_deg: f64, unix_secs: i64) -> Opt
 
 /// Equatorial to ecliptic longitude/latitude at an instant.
 pub fn equatorial_to_ecliptic(eq: Equatorial, unix_secs: i64) -> Option<(f64, f64)> {
+    let eq = valid_equatorial(eq)?;
     let eps = mean_obliquity_deg(unix_secs)?.to_radians();
     let (ra, dec) = (eq.ra_deg.to_radians(), eq.dec_deg.to_radians());
     let lon = (ra.sin() * eps.cos() + dec.tan() * eps.sin()).atan2(ra.cos());
@@ -1744,8 +1879,16 @@ const NGP_RA: f64 = 192.859_508;
 const NGP_DEC: f64 = 27.128_336;
 const GAL_L_OMEGA: f64 = 122.932_0;
 
-/// Equatorial (J2000) to galactic coordinates.
+/// Equatorial (J2000) to galactic coordinates. NaN
+/// fields for a forged position, as in
+/// [`angular_separation_deg`].
 pub fn equatorial_to_galactic(eq: Equatorial) -> Galactic {
+    let Some(eq) = valid_equatorial(eq) else {
+        return Galactic {
+            l_deg: f64::NAN,
+            b_deg: f64::NAN,
+        };
+    };
     let (ra, dec) = (eq.ra_deg.to_radians(), eq.dec_deg.to_radians());
     let (ra_p, dec_p) = (NGP_RA.to_radians(), NGP_DEC.to_radians());
     let sin_b = dec.sin() * dec_p.sin() + dec.cos() * dec_p.cos() * (ra - ra_p).cos();
@@ -1780,6 +1923,7 @@ pub fn galactic_to_equatorial(gal: Galactic) -> Option<Equatorial> {
 /// equinox of an instant (IAU 1976 angles zeta, z, theta).
 /// Arcminute-class near J2000; no nutation term.
 pub fn precess_from_j2000(eq: Equatorial, unix_secs: i64) -> Option<Equatorial> {
+    let eq = valid_equatorial(eq)?;
     if !(-4_102_444_800..=4_102_444_800).contains(&unix_secs) {
         return None;
     }
@@ -2108,7 +2252,12 @@ impl FrenchRepublicanDate {
     /// Day within its décade, 1..=10 (complementary days
     /// return their own day number).
     pub fn decade_day(self) -> u32 {
-        if self.month == 13 {
+        if self.day == 0 {
+            // Forged through the public fields; 0 is
+            // outside the 1..=10 range, so it reads as
+            // invalid instead of underflowing.
+            0
+        } else if self.month == 13 {
             self.day
         } else {
             (self.day - 1) % 10 + 1
@@ -2125,7 +2274,8 @@ pub fn french_republican_leap(year: i64) -> bool {
     if year < 1 {
         return false;
     }
-    let y = year + 1;
+    // i128 so `year == i64::MAX` cannot overflow the +1.
+    let y = year as i128 + 1;
     (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
 }
 
@@ -2140,6 +2290,9 @@ fn french_days_before_year(year: i64) -> i64 {
 /// Gregorian to French Republican. Epoch: 1 Vendémiaire
 /// Year I = 1792-09-22. Dates before the epoch are refused.
 pub fn french_republican_from_gregorian(date: CivilDate) -> Option<FrenchRepublicanDate> {
+    if !valid_civil(date) {
+        return None;
+    }
     let epoch = gregorian_days(1792, 9, 22)?;
     let days = date.to_days().checked_sub(epoch)?;
     if days < 0 || days > 3_650_000 {
@@ -2233,6 +2386,17 @@ impl DiscordianDate {
 }
 
 pub fn discordian_from_gregorian(date: CivilDate) -> DiscordianDate {
+    if !valid_civil(date) {
+        // Forged date: season/day 0 without the St. Tib's
+        // flag is the invalid sentinel (a real date always
+        // has a season, or is St. Tib's Day).
+        return DiscordianDate {
+            yold: date.year.saturating_add(1166),
+            season: 0,
+            day: 0,
+            is_st_tibs_day: false,
+        };
+    }
     let yold = date.year + 1166;
     if date.month == 2 && date.day == 29 {
         return DiscordianDate {
@@ -2260,6 +2424,9 @@ pub fn discordian_from_gregorian(date: CivilDate) -> DiscordianDate {
 
 pub fn gregorian_from_discordian(dd: DiscordianDate) -> Option<CivilDate> {
     let year = dd.yold.checked_sub(1166)?;
+    if !(-9999..=9999).contains(&year) {
+        return None;
+    }
     if dd.is_st_tibs_day {
         return CivilDate::new(year, 2, 29);
     }
@@ -2321,6 +2488,9 @@ fn saka_year_start(saka_year: i64) -> Option<i64> {
 }
 
 pub fn saka_from_gregorian(date: CivilDate) -> Option<SakaDate> {
+    if !valid_civil(date) {
+        return None;
+    }
     let days = date.to_days();
     let mut year = date.year - 78;
     if days < saka_year_start(year)? {
@@ -2348,6 +2518,11 @@ pub fn saka_from_gregorian(date: CivilDate) -> Option<SakaDate> {
 
 pub fn gregorian_from_saka(saka: SakaDate) -> Option<CivilDate> {
     if !(1..=12).contains(&saka.month) || saka.day == 0 {
+        return None;
+    }
+    // Keep the Gregorian year in the supported range so
+    // the day-count arithmetic cannot saturate/overflow.
+    if !(-9999..=9999).contains(&saka.year.checked_add(78)?) {
         return None;
     }
     let leap = is_leap_year(saka.year.checked_add(78)?);
@@ -2418,6 +2593,9 @@ fn bengali_year_start(bengali_year: i64) -> Option<i64> {
 }
 
 pub fn bengali_from_gregorian(date: CivilDate) -> Option<BengaliDate> {
+    if !valid_civil(date) {
+        return None;
+    }
     let days = date.to_days();
     let mut year = date.year - 593;
     if days < bengali_year_start(year)? {
@@ -2445,6 +2623,9 @@ pub fn bengali_from_gregorian(date: CivilDate) -> Option<BengaliDate> {
 
 pub fn gregorian_from_bengali(bd: BengaliDate) -> Option<CivilDate> {
     if !(1..=12).contains(&bd.month) || bd.day == 0 {
+        return None;
+    }
+    if !(-9999..=9999).contains(&bd.year.checked_add(594)?) {
         return None;
     }
     let lengths = bengali_lengths(is_leap_year(bd.year.checked_add(594)?));
@@ -2490,6 +2671,9 @@ pub struct EraYears13 {
 }
 
 pub fn era_years13(date: CivilDate) -> Option<EraYears13> {
+    if !valid_civil(date) {
+        return None;
+    }
     Some(EraYears13 {
         buddhist_era: date.year + 543,
         minguo: date.year - 1911,
@@ -2566,7 +2750,7 @@ pub fn rata_die(date: CivilDate) -> i64 {
 }
 
 pub fn date_from_rata_die(rd: i64) -> Option<CivilDate> {
-    if rd.abs() > 3_650_000 {
+    if rd.unsigned_abs() > 3_650_000 {
         return None;
     }
     date_from_days(days_from_civil(1, 1, 1) + rd - 1)
@@ -2579,7 +2763,7 @@ pub fn lilian_date(date: CivilDate) -> i64 {
 }
 
 pub fn date_from_lilian(lilian: i64) -> Option<CivilDate> {
-    if lilian.abs() > 3_650_000 {
+    if lilian.unsigned_abs() > 3_650_000 {
         return None;
     }
     date_from_days(days_from_civil(1582, 10, 15) + lilian - 1)
@@ -2669,16 +2853,29 @@ pub struct Holiday {
 
 fn valid_rule(rule: &HolidayRule) -> bool {
     match *rule {
-        HolidayRule::Fixed { month, day, .. }
-        | HolidayRule::WeekdayOnOrAfter { month, day, .. }
-        | HolidayRule::WeekdayOnOrBefore { month, day, .. } => {
+        HolidayRule::Fixed { month, day, .. } => {
             (1..=12).contains(&month) && (1..=31).contains(&day)
         }
+        // Weekday must be validated here: an unchecked
+        // `u32::MAX` weekday overflowed the delta
+        // arithmetic in `resolve_holiday`.
+        HolidayRule::WeekdayOnOrAfter {
+            month,
+            day,
+            weekday,
+        }
+        | HolidayRule::WeekdayOnOrBefore {
+            month,
+            day,
+            weekday,
+        } => (1..=12).contains(&month) && (1..=31).contains(&day) && weekday <= 6,
         HolidayRule::NthWeekday { month, weekday, n } => {
             (1..=12).contains(&month) && weekday <= 6 && (1..=5).contains(&n)
         }
         HolidayRule::LastWeekday { month, weekday } => (1..=12).contains(&month) && weekday <= 6,
-        HolidayRule::EasterOffset { offset_days, .. } => offset_days.abs() <= 366,
+        // unsigned_abs: `i64::MIN.abs()` panics in debug
+        // and wraps past the bound in release.
+        HolidayRule::EasterOffset { offset_days, .. } => offset_days.unsigned_abs() <= 366,
     }
 }
 
@@ -2790,20 +2987,46 @@ pub fn holidays_in_year(defs: &[HolidayDef], year: i64) -> Option<Vec<Holiday>> 
     }
     out.sort_by_key(|h| (h.date.to_days(), h.actual.to_days()));
     // Substitute-day collision resolution for shifted
-    // holidays: bump forward past taken weekdays.
-    let mut taken: Vec<i64> = Vec::new();
+    // holidays. Unshifted dates are taken up front, so a
+    // holiday shifted onto an unshifted one bumps past it
+    // (previously only collisions with earlier-processed
+    // holidays were seen). A bump also skips other shifted
+    // holidays' original dates, which are already spoken
+    // for; the first of several shifted onto one day keeps
+    // it and the rest bump.
+    let unshifted: Vec<i64> = out
+        .iter()
+        .filter(|h| !h.shifted)
+        .map(|h| h.date.to_days())
+        .collect();
+    let shifted_originals: Vec<i64> = out
+        .iter()
+        .filter(|h| h.shifted)
+        .map(|h| h.date.to_days())
+        .collect();
+    let mut taken: Vec<i64> = unshifted.clone();
     for h in out.iter_mut() {
         if h.shifted {
-            let mut days = h.date.to_days();
-            loop {
-                let wd = crate::time::weekday_from_days(days);
-                if wd != 0 && wd != 6 && !taken.contains(&days) {
-                    break;
+            let days0 = h.date.to_days();
+            let wd0 = crate::time::weekday_from_days(days0);
+            let duplicate = shifted_originals.iter().filter(|&&d| d == days0).count() > 1;
+            let collides = unshifted.contains(&days0) || (duplicate && taken.contains(&days0));
+            if collides || wd0 == 0 || wd0 == 6 {
+                let mut days = days0;
+                loop {
+                    days += 1;
+                    let wd = crate::time::weekday_from_days(days);
+                    if wd != 0
+                        && wd != 6
+                        && !taken.contains(&days)
+                        && !shifted_originals.contains(&days)
+                    {
+                        break;
+                    }
                 }
-                days += 1;
-            }
-            if let Some(d) = CivilDate::from_days(days) {
-                h.date = d;
+                if let Some(d) = CivilDate::from_days(days) {
+                    h.date = d;
+                }
             }
         }
         taken.push(h.date.to_days());
@@ -3012,7 +3235,13 @@ pub fn merge_holiday_calendars(
 }
 
 fn holiday_day_set(defs: &[HolidayDef], from_year: i64, to_year: i64) -> Option<Vec<i64>> {
-    if to_year < from_year || to_year - from_year > MAX_HOLIDAY_YEARS {
+    // Callers pad by a year each side for observed-date
+    // spill, so the internal cap allows MAX_HOLIDAY_YEARS
+    // of caller span plus that padding; callers enforce
+    // their own span. (Previously the padding tripped the
+    // cap and 199-200 year spans were refused despite the
+    // documented allowance.)
+    if to_year < from_year || to_year as i128 - from_year as i128 > MAX_HOLIDAY_YEARS as i128 + 2 {
         return None;
     }
     let mut days = Vec::new();
@@ -3029,18 +3258,24 @@ fn holiday_day_set(defs: &[HolidayDef], from_year: i64, to_year: i64) -> Option<
 /// Is a date a working day (Mon–Fri and not an observed
 /// holiday in the set)?
 pub fn is_working_day13(date: CivilDate, defs: &[HolidayDef]) -> Option<bool> {
+    if !valid_civil(date) {
+        return None;
+    }
     let wd = date.weekday();
     if wd == 0 || wd == 6 {
         return Some(false);
     }
     // Observed dates can spill across year boundaries.
     let days = holiday_day_set(defs, date.year - 1, date.year + 1)?;
-    Some(!days.contains(&date.to_days()))
+    Some(days.binary_search(&date.to_days()).is_err())
 }
 
 /// Working days in `[from, to]` inclusive. Refused for
 /// spans over [`MAX_HOLIDAY_YEARS`] years.
 pub fn working_days_between13(from: CivilDate, to: CivilDate, defs: &[HolidayDef]) -> Option<i64> {
+    if !valid_civil(from) || !valid_civil(to) {
+        return None;
+    }
     if to < from {
         return working_days_between13(to, from, defs).map(|n| -n);
     }
@@ -3053,7 +3288,7 @@ pub fn working_days_between13(from: CivilDate, to: CivilDate, defs: &[HolidayDef
     let end = to.to_days();
     while day <= end {
         let wd = crate::time::weekday_from_days(day);
-        if wd != 0 && wd != 6 && !holidays.contains(&day) {
+        if wd != 0 && wd != 6 && holidays.binary_search(&day).is_err() {
             count += 1;
         }
         day += 1;
@@ -3065,7 +3300,7 @@ pub fn working_days_between13(from: CivilDate, to: CivilDate, defs: &[HolidayDef
 /// The start date itself is not counted; landing is always
 /// on a working day unless `n` is 0.
 pub fn add_working_days13(date: CivilDate, n: i64, defs: &[HolidayDef]) -> Option<CivilDate> {
-    if n.unsigned_abs() > 36_500 {
+    if !valid_civil(date) || n.unsigned_abs() > 36_500 {
         return None;
     }
     if n == 0 {
@@ -3077,13 +3312,28 @@ pub fn add_working_days13(date: CivilDate, n: i64, defs: &[HolidayDef]) -> Optio
     // Bound the walk: at most ~2 calendar days per working
     // day plus holiday slack.
     let mut guard = remaining.saturating_mul(3).saturating_add(370);
+    // Hoist the holiday set out of the walk: one sorted set
+    // for a five-year window around the current date,
+    // rebuilt only when the walk leaves the window's
+    // middle years (the outer years cover observed-date
+    // spill). Previously every step rebuilt a three-year
+    // set, making a long walk quadratic in rule count.
+    let mut win_from = date.year - 2;
+    let mut win_to = date.year + 2;
+    let mut holidays = holiday_day_set(defs, win_from, win_to)?;
     while remaining > 0 {
         current = current.add_days(step)?;
         guard -= 1;
         if guard < 0 {
             return None;
         }
-        if is_working_day13(current, defs)? {
+        if current.year < win_from + 1 || current.year > win_to - 1 {
+            win_from = current.year - 2;
+            win_to = current.year + 2;
+            holidays = holiday_day_set(defs, win_from, win_to)?;
+        }
+        let wd = current.weekday();
+        if wd != 0 && wd != 6 && holidays.binary_search(&current.to_days()).is_err() {
             remaining -= 1;
         }
     }
@@ -3099,13 +3349,20 @@ pub fn nth_working_day_of_month(
     n: i64,
     defs: &[HolidayDef],
 ) -> Option<CivilDate> {
-    if !(1..=12).contains(&month) || n == 0 || n.unsigned_abs() > 31 {
+    if !(1..=12).contains(&month)
+        || n == 0
+        || n.unsigned_abs() > 31
+        || !(-9999..=9999).contains(&year)
+    {
         return None;
     }
+    // One holiday set for the month, not one per day.
+    let holidays = holiday_day_set(defs, year - 1, year + 1)?;
     let mut working: Vec<CivilDate> = Vec::new();
     for day in 1..=days_in_month(year, month) {
         let date = CivilDate::new(year, month, day)?;
-        if is_working_day13(date, defs)? {
+        let wd = date.weekday();
+        if wd != 0 && wd != 6 && holidays.binary_search(&date.to_days()).is_err() {
             working.push(date);
         }
     }
@@ -3133,10 +3390,13 @@ pub struct BridgeDay {
 }
 
 pub fn bridge_days(year: i64, defs: &[HolidayDef]) -> Option<Vec<BridgeDay>> {
+    if !(-9999..=9999).contains(&year) {
+        return None;
+    }
     let holidays = holiday_day_set(defs, year - 1, year + 1)?;
     let is_off = |day: i64| {
         let wd = crate::time::weekday_from_days(day);
-        wd == 0 || wd == 6 || holidays.contains(&day)
+        wd == 0 || wd == 6 || holidays.binary_search(&day).is_ok()
     };
     let mut out = Vec::new();
     let start = gregorian_days(year, 1, 1)?;
@@ -3178,10 +3438,13 @@ pub struct LongWeekend {
 }
 
 pub fn long_weekends(year: i64, defs: &[HolidayDef]) -> Option<Vec<LongWeekend>> {
+    if !(-9999..=9999).contains(&year) {
+        return None;
+    }
     let holidays = holiday_day_set(defs, year - 1, year + 1)?;
     let is_off = |day: i64| {
         let wd = crate::time::weekday_from_days(day);
-        wd == 0 || wd == 6 || holidays.contains(&day)
+        wd == 0 || wd == 6 || holidays.binary_search(&day).is_ok()
     };
     let start = gregorian_days(year, 1, 1)?;
     let end = gregorian_days(year, 12, 31)?;
@@ -3193,7 +3456,7 @@ pub fn long_weekends(year: i64, defs: &[HolidayDef]) -> Option<Vec<LongWeekend>>
             let mut has_weekday_holiday = false;
             while day <= end && is_off(day) {
                 let wd = crate::time::weekday_from_days(day);
-                if wd != 0 && wd != 6 && holidays.contains(&day) {
+                if wd != 0 && wd != 6 && holidays.binary_search(&day).is_ok() {
                     has_weekday_holiday = true;
                 }
                 day += 1;
@@ -3221,6 +3484,9 @@ pub fn long_weekends(year: i64, defs: &[HolidayDef]) -> Option<Vec<LongWeekend>>
 /// Next holiday on or after a date, searching the given
 /// year and the next.
 pub fn next_holiday(from: CivilDate, defs: &[HolidayDef]) -> Option<(Holiday, i64)> {
+    if !valid_civil(from) {
+        return None;
+    }
     let mut best: Option<Holiday> = None;
     for year in from.year..=from.year + 1 {
         for h in holidays_in_year(defs, year)? {
@@ -3998,6 +4264,348 @@ mod tests {
                 .any(|w| w.start == date(2026, 9, 5) && w.length_days == 3),
             "{weekends:?}"
         );
+    }
+
+    // ----- Glint Leap-13 cross-review regressions -----
+
+    #[test]
+    fn glint_rule_weekday_and_offset_extremes() {
+        // Weekday u32::MAX in the on-or-after/before rules
+        // overflowed the delta arithmetic; now refused.
+        for rule in [
+            HolidayRule::WeekdayOnOrAfter {
+                month: 5,
+                day: 1,
+                weekday: u32::MAX,
+            },
+            HolidayRule::WeekdayOnOrBefore {
+                month: 5,
+                day: 24,
+                weekday: u32::MAX,
+            },
+            HolidayRule::WeekdayOnOrAfter {
+                month: 5,
+                day: 1,
+                weekday: 7,
+            },
+            HolidayRule::EasterOffset {
+                kind: EasterKind::Western,
+                offset_days: i64::MIN,
+            },
+        ] {
+            let def = HolidayDef { name: "Bad", rule };
+            assert!(resolve_holiday(def, 2026).is_none(), "{rule:?}");
+            assert_eq!(holidays_in_year(&[def], 2026).unwrap().len(), 0);
+        }
+        // i64::MIN must be refused, not panic in abs() or
+        // wrap past the bound in release.
+        assert!(date_from_rata_die(i64::MIN).is_none());
+        assert!(date_from_rata_die(i64::MAX).is_none());
+        assert!(date_from_lilian(i64::MIN).is_none());
+        assert!(date_from_lilian(i64::MAX).is_none());
+    }
+
+    #[test]
+    fn glint_french_extremes() {
+        assert!(french_republican_leap(i64::MAX));
+        assert!(!french_republican_leap(i64::MIN));
+        let forged = FrenchRepublicanDate {
+            year: 1,
+            month: 1,
+            day: 0,
+        };
+        assert_eq!(forged.decade_day(), 0);
+        let forged = FrenchRepublicanDate {
+            year: 1,
+            month: 13,
+            day: 0,
+        };
+        assert_eq!(forged.decade_day(), 0);
+    }
+
+    #[test]
+    fn glint_forged_civil_date_refused() {
+        for forged in [
+            CivilDate {
+                year: i64::MAX,
+                month: 1,
+                day: 1,
+            },
+            CivilDate {
+                year: i64::MIN,
+                month: 1,
+                day: 1,
+            },
+            CivilDate {
+                year: 2026,
+                month: 13,
+                day: 1,
+            },
+            CivilDate {
+                year: 2026,
+                month: 2,
+                day: 30,
+            },
+            CivilDate {
+                year: 2026,
+                month: 1,
+                day: 0,
+            },
+        ] {
+            assert!(is_working_day13(forged, US_FEDERAL_HOLIDAYS).is_none());
+            assert!(next_holiday(forged, US_FEDERAL_HOLIDAYS).is_none());
+            assert!(
+                working_days_between13(forged, date(2026, 1, 1), US_FEDERAL_HOLIDAYS).is_none()
+            );
+            assert!(
+                working_days_between13(date(2026, 1, 1), forged, US_FEDERAL_HOLIDAYS).is_none()
+            );
+            assert!(add_working_days13(forged, 1, US_FEDERAL_HOLIDAYS).is_none());
+            assert!(era_years13(forged).is_none());
+            assert!(saka_from_gregorian(forged).is_none());
+            assert!(bengali_from_gregorian(forged).is_none());
+            assert!(french_republican_from_gregorian(forged).is_none());
+            let dd = discordian_from_gregorian(forged);
+            assert_eq!((dd.season, dd.day, dd.is_st_tibs_day), (0, 0, false));
+        }
+        assert!(bridge_days(i64::MAX, US_FEDERAL_HOLIDAYS).is_none());
+        assert!(bridge_days(i64::MIN, US_FEDERAL_HOLIDAYS).is_none());
+        assert!(long_weekends(i64::MAX, US_FEDERAL_HOLIDAYS).is_none());
+        assert!(long_weekends(i64::MIN, US_FEDERAL_HOLIDAYS).is_none());
+        assert!(nth_working_day_of_month(i64::MAX, 1, 1, US_FEDERAL_HOLIDAYS).is_none());
+    }
+
+    #[test]
+    fn glint_working_days_full_span_and_long_walk() {
+        // 199- and 200-year spans are within the documented
+        // allowance; the padded holiday set must not refuse
+        // them. 201 years is over.
+        assert!(
+            working_days_between13(date(2000, 1, 1), date(2199, 12, 31), US_FEDERAL_HOLIDAYS)
+                .is_some()
+        );
+        assert!(
+            working_days_between13(date(2000, 1, 1), date(2200, 1, 1), US_FEDERAL_HOLIDAYS)
+                .is_some()
+        );
+        assert!(
+            working_days_between13(date(2000, 1, 1), date(2201, 1, 1), US_FEDERAL_HOLIDAYS)
+                .is_none()
+        );
+        // Long walk with the hoisted holiday window:
+        // 20,000 working days forward and back round-trips,
+        // and the inclusive count between the endpoints is
+        // 20,001 (both endpoints are working days).
+        let start = date(2026, 1, 5); // Monday
+        let landed = add_working_days13(start, 20_000, US_FEDERAL_HOLIDAYS).unwrap();
+        assert_eq!(is_working_day13(landed, US_FEDERAL_HOLIDAYS), Some(true));
+        assert_eq!(
+            working_days_between13(start, landed, US_FEDERAL_HOLIDAYS),
+            Some(20_001)
+        );
+        assert_eq!(
+            add_working_days13(landed, -20_000, US_FEDERAL_HOLIDAYS),
+            Some(start)
+        );
+    }
+
+    #[test]
+    fn glint_simulation_horizon_and_overlapping_doze() {
+        // Ring end and queued promotion past the horizon do
+        // not count; busy time clips at the horizon.
+        let mut a = sim_alarm(1, 0);
+        a.ring_secs = 60;
+        let b = sim_alarm(2, 10);
+        let report = simulate_alarms(&[a, b], &[], SimPolicy::default(), 30).unwrap();
+        assert_eq!(report.rings, 1);
+        assert_eq!(report.dismissals, 0);
+        assert_eq!(report.speaker_busy_secs, 30);
+        assert!(
+            report
+                .events
+                .iter()
+                .all(|e| e.at_unix <= 30 && e.kind != SimEventKind::RingEnd),
+            "{:?}",
+            report.events
+        );
+        // Overlapping doze windows defer step by step to the
+        // last containing window's end.
+        let doze = [
+            DozeWindow {
+                start_unix: 0,
+                end_unix: 100,
+            },
+            DozeWindow {
+                start_unix: 50,
+                end_unix: 200,
+            },
+        ];
+        let mut policy = SimPolicy::default();
+        policy.miss_grace_secs = 7 * 86_400;
+        let report = simulate_alarms(&[sim_alarm(1, 10)], &doze, policy, 100_000).unwrap();
+        assert_eq!(report.deferred, 2);
+        assert_eq!(report.rings, 1);
+        assert_eq!(report.max_lateness_secs, 190);
+        // Many past windows do not slow or break the fire.
+        let doze: Vec<DozeWindow> = (0..512)
+            .map(|i| DozeWindow {
+                start_unix: i * 10,
+                end_unix: i * 10 + 5,
+            })
+            .collect();
+        let report = simulate_alarms(
+            &[sim_alarm(1, 100_000)],
+            &doze,
+            SimPolicy::default(),
+            200_000,
+        )
+        .unwrap();
+        assert_eq!(report.rings, 1);
+        assert_eq!(report.deferred, 0);
+    }
+
+    #[test]
+    fn glint_periodic_diverging_rta_unschedulable() {
+        // The third task's response time diverges (higher
+        // priority utilisation leaves it no slack); hitting
+        // the iteration cap must not read as schedulable.
+        let tasks = [
+            PeriodicTask {
+                period_ms: 10,
+                wcet_ms: 7,
+                deadline_ms: 10,
+            },
+            PeriodicTask {
+                period_ms: 100,
+                wcet_ms: 30,
+                deadline_ms: 100,
+            },
+            PeriodicTask {
+                period_ms: 1_000_000_000,
+                wcet_ms: 1,
+                deadline_ms: 1_000_000_000,
+            },
+        ];
+        let f = periodic_feasibility(&tasks).unwrap();
+        assert!(!f.rm_schedulable);
+        assert_eq!(f.response_times_ms[2], None);
+    }
+
+    #[test]
+    fn glint_kalman_atomic_and_forged_state() {
+        // A refused update leaves the filter untouched.
+        let mut k = KalmanClock::new(1.0, 1.0e308, 0.0, 0.0).unwrap();
+        let before = k;
+        assert!(k.update(1.0e9, 0.0, 1.0).is_none());
+        assert_eq!(k, before);
+        assert!(finite(k.offset_secs) && finite(k.drift));
+        // Forged public fields are refused, not propagated.
+        let mut k = KalmanClock::new(0.0, 0.0, 0.0, 0.0).unwrap();
+        k.phase_noise = f64::NAN;
+        assert!(k.update(1.0, 0.0, 1.0).is_none());
+        assert!(kalman_clock_run(k, &[]).is_none());
+        let mut k = KalmanClock::new(0.0, 0.0, 0.0, 0.0).unwrap();
+        k.offset_secs = f64::NAN;
+        assert!(k.update(1.0, 0.0, 1.0).is_none());
+        let mut k = KalmanClock::new(0.0, 0.0, 0.0, 0.0).unwrap();
+        k.freq_noise = -1.0;
+        assert!(k.update(1.0, 0.0, 1.0).is_none());
+        // Clock filter: forged ppm refuses selection, huge
+        // samples are not stored.
+        let mut filter = ClockFilter::new(15.0).unwrap();
+        assert!(filter.push(0.1, 0.02, 0.001, 100.0));
+        filter.max_freq_error_ppm = f64::NAN;
+        assert!(filter.select(200.0).is_none());
+        filter.max_freq_error_ppm = -5.0;
+        assert!(filter.select(200.0).is_none());
+        assert!(!filter.push(1.0e308, 0.02, 0.001, 100.0));
+    }
+
+    #[test]
+    fn glint_equatorial_forged_refused() {
+        for eq in [
+            Equatorial {
+                ra_deg: f64::NAN,
+                dec_deg: 0.0,
+            },
+            Equatorial {
+                ra_deg: 0.0,
+                dec_deg: f64::NAN,
+            },
+            Equatorial {
+                ra_deg: 0.0,
+                dec_deg: 91.0,
+            },
+            Equatorial {
+                ra_deg: f64::INFINITY,
+                dec_deg: 0.0,
+            },
+        ] {
+            assert!(equatorial_to_horizontal(eq, 51.5, 0.0, 1_767_225_600).is_none());
+            assert!(transit_times(eq, 51.5, 0.0, 1_767_225_600, 0.0).is_none());
+            assert!(equatorial_to_ecliptic(eq, 1_767_225_600).is_none());
+            assert!(precess_from_j2000(eq, 1_767_225_600).is_none());
+            let good = Equatorial::new(10.0, 20.0).unwrap();
+            assert!(angular_separation_deg(eq, good).is_nan());
+            assert!(position_angle_deg(eq, good).is_nan());
+            let gal = equatorial_to_galactic(eq);
+            assert!(gal.l_deg.is_nan() && gal.b_deg.is_nan());
+        }
+    }
+
+    #[test]
+    fn glint_low_nonfinite_outputs_and_collision() {
+        // Finite inputs must not yield non-finite outputs.
+        assert!(cristian_estimate(1.7e308, 1.0e308, 0.0).is_none());
+        let m = marzullo_intersection(&[PeerInterval {
+            offset_secs: 1.0e308,
+            dispersion_secs: 0.0,
+        }])
+        .unwrap();
+        assert!(finite(m.estimate_secs));
+        assert!(steering_plan(1.0e308, 1.0e-300, 1.7e308, 1.7e308).is_none());
+        let phase: Vec<f64> = (0..16)
+            .map(|i| if i % 2 == 0 { 1.0e308 } else { -1.0e308 })
+            .collect();
+        assert!(allan_deviation(&phase, 1.0).is_none());
+        assert_eq!(
+            classify_allan_slope(&[
+                AllanPoint {
+                    tau_secs: 1.0,
+                    deviation: f64::INFINITY,
+                },
+                AllanPoint {
+                    tau_secs: 2.0,
+                    deviation: 1.0,
+                },
+            ]),
+            ClockNoise::Indeterminate
+        );
+        // Shifted onto an unshifted holiday: Christmas 2021
+        // (Sat, Mondayised to Mon 27th) collides with an
+        // unshifted 27th, so it bumps to Tue 28th.
+        let defs = [
+            HolidayDef {
+                name: "Christmas Day",
+                rule: HolidayRule::Fixed {
+                    month: 12,
+                    day: 25,
+                    observed: ObservedShift::Mondayised,
+                },
+            },
+            HolidayDef {
+                name: "Fixed 27th",
+                rule: HolidayRule::Fixed {
+                    month: 12,
+                    day: 27,
+                    observed: ObservedShift::None,
+                },
+            },
+        ];
+        let holidays = holidays_in_year(&defs, 2021).unwrap();
+        let by_name = |name: &str| holidays.iter().find(|h| h.name == name).unwrap().date;
+        assert_eq!(by_name("Fixed 27th"), date(2021, 12, 27));
+        assert_eq!(by_name("Christmas Day"), date(2021, 12, 28));
     }
 
     #[test]
