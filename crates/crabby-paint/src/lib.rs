@@ -177,6 +177,18 @@
 //! vote reconstruction, texture synthesis, Criminisi
 //! exemplar inpainting, `patchmatch`). All library/agent-
 //! API only; GUI wiring is owed integration.
+//!
+//! Leap-14 depth: wavelets (Haar/Daubechies-4 DWT,
+//! VisuShrink denoising, compression planning) and block-DCT
+//! codec planning (JPEG quantisation tables, zig-zag scan,
+//! entropy rate estimate), GrabCut segmentation (GMM colour
+//! models + exact graph cut), Telea fast-marching and
+//! Navier-Stokes-style PDE inpainting, panorama geometry
+//! (normalised-DLT/RANSAC homographies, cylindrical/spherical
+//! projection, feather stitching), Efros-Leung texture
+//! quilting with minimum-error boundary cuts, and depth
+//! from defocus, all in `leap14`. All library/agent-API
+//! only; GUI wiring is owed integration.
 
 pub mod access;
 pub mod agent;
@@ -196,6 +208,7 @@ pub mod frequency;
 pub mod fusion;
 pub mod hough;
 pub mod imaging;
+pub mod leap14;
 pub mod lut3d;
 pub mod morphology;
 pub mod optical_flow;
@@ -477,4 +490,22 @@ pub use restore::{
     adaptive_median, convolve_psf, estimate_noise_sigma, mean_squared_error, non_local_means,
     richardson_lucy, sharpness, tv_denoise, wiener_deconvolve, Psf, MAX_NLM_PATCH, MAX_NLM_SEARCH,
     MAX_PSF_SIDE, MAX_RESTORE_PIXELS, MAX_RL_ITERATIONS, MAX_TV_ITERATIONS,
+};
+
+pub use leap14::{
+    dct_1d_8, dct_2d_8x8, dct_report, dct_round_trip, defocus_sigma, depth_from_defocus,
+    dequantize_block, dwt_1d, dwt_2d, entropy_estimate_bits, estimate_homography,
+    fast_marching_times, fit_gmm, grabcut, grabcut_rect, hole_from_rect, idct_1d_8, idct_2d_8x8,
+    idwt_1d, idwt_2d, last_nonzero_scan, max_wavelet_levels, median, min_error_cut_horizontal,
+    min_error_cut_vertical, navier_stokes_inpaint, project_point, quantize_block, quilt_texture,
+    ransac_homography, reprojection_error, scaled_quant_table, shrink, stitch_pair, telea_inpaint,
+    trimap_from_rect, universal_threshold, warp_bounds, warp_homography, warp_projection,
+    wavelet_compress_plan, wavelet_denoise, wavelet_noise_sigma, wavelet_report, zigzag_scan,
+    DctReport, DefocusDepth, DefocusModel, GaussianComponent, GaussianMixture, GrabCutResult,
+    HomographyMatrix, Projection, QuiltReport, QuiltSpec, RansacHomography, Shrinkage, TrimapLabel,
+    WarpBounds, WaveletCompressPlan, WaveletDecomposition, WaveletKind, WaveletReport,
+    JPEG_CHROMA_QUANT, JPEG_LUMA_QUANT, MAX_CORRESPONDENCES, MAX_GMM_COMPONENTS,
+    MAX_GRABCUT_ITERATIONS, MAX_GRABCUT_PIXELS, MAX_LEAP14_PIXELS, MAX_NS_ITERATIONS,
+    MAX_PANORAMA_DIM, MAX_PANORAMA_PIXELS, MAX_QUILT_BLOCK, MAX_QUILT_PIXELS, MAX_QUILT_WORK,
+    MAX_RANSAC_ITERATIONS, MAX_RANSAC_WORK, MAX_TELEA_RADIUS, MAX_WAVELET_LEVELS, ZIGZAG,
 };
