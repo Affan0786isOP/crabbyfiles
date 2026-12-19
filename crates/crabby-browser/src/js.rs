@@ -120,11 +120,14 @@ use std::sync::Arc;
 
 use crate::css_anim::{AnimationDirection, FillMode, TimingFunction};
 use crate::engine::{
-    collapse_ws, document_cookie, escape_html, fetch_api, fetch_subresource_from,
-    fetch_worker_script, parse_html, resolve_url, set_document_cookie, set_fetch_interceptor,
+    collapse_ws, document_cookie, element_referrer_policy, escape_html, fetch_api,
+    fetch_subresource_with_referrer, fetch_worker_script, hsts_upgraded_url, parse_html,
+    resolve_url,
+    set_document_cookie, set_fetch_interceptor,
     status_text_for, CredentialsMode, Document, Element, HttpRequest, InterceptedResponse, Node,
     RedirectMode, Selector,
 };
+use crate::transport_security::{nosniff_block, NosniffKind, ReferrerPolicy};
 use crate::web_security::ResourceKind;
 use crate::message_clone::{CloneData, CloneGraph, CloneNode};
 use crate::service_worker as sw;
@@ -5510,7 +5513,18 @@ impl<'d> Interp<'d> {
                 if url.is_empty() {
                     url = self.doc.base_url.clone();
                 }
-                request_object(&url, &method, headers, &body, "cors", "")
+                let request = request_object(&url, &method, headers, &body, "cors", "");
+                // referrer/referrerPolicy init (inherited from
+                // a Request argument, overridden by init).
+                for prop in ["referrer", "referrerPolicy"] {
+                    if let Some(value) = object_get_own(&arg0, prop) {
+                        object_set_own(&request, prop, value);
+                    }
+                    if let Some(value) = object_get_own(&init, prop) {
+                        object_set_own(&request, prop, value);
+                    }
+                }
+                request
             }
             "MessageChannel" => {
                 if !is_new {
@@ -6156,6 +6170,7 @@ impl<'d> Interp<'d> {
         // content apply to the entry module and every import
         // (imports carry no nonce; strict-dynamic trust
         // propagation is not modeled, labeled in web_security).
+        let resolved = hsts_upgraded_url(&resolved);
         let url = self.doc.csp.check_load(
             ResourceKind::ScriptElem,
             &self.doc.source_url.clone(),
@@ -6170,8 +6185,15 @@ impl<'d> Interp<'d> {
         let namespace = Value::obj(vec![("__crabby_module".into(), Value::Str(url.clone()))]);
         self.modules.insert(url.clone(), namespace.clone());
         let result = (|| -> Result<(), String> {
-            let fetched = fetch_subresource_from(&url, &self.doc.source_url.clone())
-                .map_err(|e| format!("module {url}: {e}"))?;
+            let fetched = fetch_subresource_with_referrer(
+                &url,
+                &self.doc.source_url.clone(),
+                self.doc.referrer_policy,
+            )
+            .map_err(|e| format!("module {url}: {e}"))?;
+            if let Some(reason) = nosniff_block(&fetched.headers, NosniffKind::Script) {
+                return Err(format!("module {url}: {reason}"));
+            }
             if fetched.body.len() > MAX_SCRIPT_BYTES {
                 return Err(format!("module {url} exceeds the script size cap"));
             }
@@ -7957,6 +7979,7 @@ impl<'d> Interp<'d> {
                 .map(Value::Element)
                 .unwrap_or(Value::Null),
             "cookie" => Value::Str(document_cookie(&self.doc.source_url.clone())),
+            "referrer" => Value::Str(self.doc.referrer.clone()),
             "readyState" => Value::Str("complete".into()),
             "timeline" if matches!(self.realm, Realm::Page) => self.timeline_facade(),
             "getAnimations" if matches!(self.realm, Realm::Page) => {
@@ -12928,6 +12951,8 @@ fn request_object(
         ("mode".into(), Value::Str(mode.to_string())),
         ("destination".into(), Value::Str(destination.to_string())),
         ("credentials".into(), Value::Str("same-origin".into())),
+        ("referrer".into(), Value::Str("about:client".into())),
+        ("referrerPolicy".into(), Value::Str(String::new())),
         (
             "headers".into(),
             make_entry_list(EntryListKind::Headers, header_entries),
@@ -13854,6 +13879,7 @@ fn register_service_worker(
     if let Err(error) = sw::validate_registration(page_url, &script_url, None, None) {
         return reject(error.to_string());
     }
+    let script_url = hsts_upgraded_url(&script_url);
     // CSP worker-src gates registration before any fetch.
     if let Some(interp) = interp.as_ref() {
         if let Err(error) =
@@ -13874,6 +13900,9 @@ fn register_service_worker(
             "service worker script fetch returned HTTP {}",
             fetched.status
         ));
+    }
+    if let Some(reason) = nosniff_block(&fetched.headers, NosniffKind::Script) {
+        return reject(format!("service worker script: {reason}"));
     }
     if !sw::is_js_content_type(&fetched.content_type) {
         return reject(format!(
@@ -15941,6 +15970,58 @@ impl<'d> Interp<'d> {
                         return reject(format!("fetch: invalid credentials mode {other}"))
                     }
                 };
+                // referrer / referrerPolicy: init wins over a
+                // Request argument; defaults are the document
+                // URL under the document's policy. "" (or
+                // "about:client" resolving to the document)
+                // per fetch spec: empty suppresses, about:client
+                // means the client document. A referrer that is
+                // not same-origin with the document (and not
+                // about:client) is a TypeError, as in browsers.
+                let document_url_early = interp.doc.source_url.clone();
+                let referrer_init = init_prop("referrer")
+                    .map(|v| v.to_js_string())
+                    .or_else(|| {
+                        request_arg
+                            .and_then(|req| object_get_own(req, "referrer"))
+                            .map(|v| v.to_js_string())
+                    });
+                let referrer_url = match referrer_init.as_deref() {
+                    None | Some("about:client") => Some(document_url_early.clone()),
+                    Some("") => Some(String::new()),
+                    Some(raw) => {
+                        let resolved = resolve_url(&document_url_early, raw)
+                            .unwrap_or_else(|| raw.to_string());
+                        if crate::web_security::is_cross_origin(
+                            &document_url_early,
+                            &resolved,
+                        ) {
+                            return reject(format!(
+                                "fetch: referrer {resolved} is not same-origin with the document"
+                            ));
+                        }
+                        Some(resolved)
+                    }
+                };
+                let referrer_policy = match init_prop("referrerPolicy")
+                    .map(|v| v.to_js_string())
+                    .or_else(|| {
+                        request_arg
+                            .and_then(|req| object_get_own(req, "referrerPolicy"))
+                            .map(|v| v.to_js_string())
+                    })
+                    .as_deref()
+                {
+                    None | Some("") => interp.doc.referrer_policy,
+                    Some(raw) => match ReferrerPolicy::parse_token(raw) {
+                        Some(policy) => policy,
+                        None => {
+                            return reject(format!(
+                                "fetch: invalid referrerPolicy {raw}"
+                            ))
+                        }
+                    },
+                };
                 let mode = init_prop("mode")
                     .map(|v| v.to_js_string())
                     .unwrap_or_else(|| "cors".into());
@@ -15950,6 +16031,7 @@ impl<'d> Interp<'d> {
                 let document_url = interp.doc.source_url.clone();
                 // CSP connect-src + mixed content first: a
                 // blocked load never reaches the network.
+                let url = hsts_upgraded_url(&url);
                 let url = match interp.doc.csp.check_load(
                     ResourceKind::Connect,
                     &document_url,
@@ -16001,6 +16083,8 @@ impl<'d> Interp<'d> {
                             redirect: RedirectMode::Error,
                             origin: Some(origin.clone()),
                             credentials: CredentialsMode::Omit,
+                            referrer_url: referrer_url.clone(),
+                            referrer_policy: Some(referrer_policy),
                         };
                         match fetch_api(&url, &document_url, &preflight) {
                             Ok(fetched) if (200..300).contains(&fetched.status) => {
@@ -16044,6 +16128,8 @@ impl<'d> Interp<'d> {
                         None
                     },
                     credentials,
+                    referrer_url,
+                    referrer_policy: Some(referrer_policy),
                 };
                 match fetch_api(&url, &document_url, &request) {
                     Ok(fetched) => {
@@ -16658,6 +16744,14 @@ impl<'d> Interp<'d> {
                                 format!("importScripts {url} returned HTTP {}", fetched.status),
                             ));
                         }
+                        if let Some(reason) =
+                            nosniff_block(&fetched.headers, NosniffKind::Script)
+                        {
+                            return Err(throw_error(
+                                "NetworkError",
+                                format!("importScripts {url}: {reason}"),
+                            ));
+                        }
                         interp
                             .run_source(&fetched.body)
                             .map_err(|e| throw_error("Error", e))?;
@@ -16997,6 +17091,7 @@ struct ScriptTag {
     type_attr: String,
     nonce: Option<String>,
     integrity: Option<String>,
+    referrer_policy: Option<ReferrerPolicy>,
 }
 
 fn collect_scripts(el: &Element, out: &mut Vec<ScriptTag>) {
@@ -17007,6 +17102,7 @@ fn collect_scripts(el: &Element, out: &mut Vec<ScriptTag>) {
             type_attr: el.attr("type").unwrap_or("").trim().to_ascii_lowercase(),
             nonce: el.attr("nonce").map(|s| s.to_string()),
             integrity: el.attr("integrity").map(|s| s.to_string()),
+            referrer_policy: element_referrer_policy(el),
         });
     }
     for child in &el.children {
@@ -17133,6 +17229,7 @@ pub fn run_document_scripts_with_runtime(doc: &mut Document) -> (ScriptReport, P
                     };
                     // CSP script-src + mixed content gate the
                     // fetch itself; SRI gates execution.
+                    let url = hsts_upgraded_url(&url);
                     let url = match interp.doc.csp.check_load(
                         ResourceKind::ScriptElem,
                         &interp.doc.source_url.clone(),
@@ -17146,8 +17243,21 @@ pub fn run_document_scripts_with_runtime(doc: &mut Document) -> (ScriptReport, P
                             continue;
                         }
                     };
-                    match fetch_subresource_from(&url, &interp.doc.source_url.clone()) {
+                    let policy =
+                        script.referrer_policy.unwrap_or(interp.doc.referrer_policy);
+                    match fetch_subresource_with_referrer(
+                        &url,
+                        &interp.doc.source_url.clone(),
+                        policy,
+                    ) {
                         Ok(fetched) if fetched.body.len() <= MAX_SCRIPT_BYTES => {
+                            if let Some(reason) =
+                                nosniff_block(&fetched.headers, NosniffKind::Script)
+                            {
+                                report.skipped += 1;
+                                report.errors.push(format!("script {url}: {reason}"));
+                                continue;
+                            }
                             if let Some(integrity) = &script.integrity {
                                 if let Err(e) = crate::web_security::verify_integrity(
                                     integrity,
@@ -21466,6 +21576,121 @@ mod tests {
             ),
             "{text}"
         );
+    }
+
+    #[test]
+    fn fetch_referrer_policy_init_and_document_referrer() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                requests.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\
+                      Cache-Control: no-store\r\nContent-Length: 2\r\n\r\nok",
+                );
+            }
+            requests
+        });
+        let html = format!(
+            r#"<body><h1 id="h">before</h1><script>
+            async function main() {{
+              await fetch("http://127.0.0.1:{port}/a");
+              await fetch("http://127.0.0.1:{port}/b", {{referrerPolicy: "no-referrer"}});
+              await fetch("http://127.0.0.1:{port}/c", {{referrer: ""}});
+              let badPolicy = "", badReferrer = "";
+              try {{ await fetch("http://127.0.0.1:{port}/d", {{referrerPolicy: "bogus"}}); }}
+              catch (e) {{ badPolicy = e.name; }}
+              try {{ await fetch("http://127.0.0.1:{port}/e", {{referrer: "https://other.example/x"}}); }}
+              catch (e) {{ badReferrer = e.name; }}
+              const req = new Request("http://127.0.0.1:{port}/f", {{referrerPolicy: "origin"}});
+              document.getElementById("h").textContent = [
+                document.referrer, badPolicy, badReferrer, req.referrerPolicy
+              ].join("|");
+            }}
+            main();
+            </script></body>"#
+        );
+        let mut doc = parse_html(&html, &format!("http://127.0.0.1:{port}/page.html?x=1"));
+        doc.referrer = format!("http://127.0.0.1:{port}/from");
+        let report = run_document_scripts(&mut doc);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(&format!(
+                "http://127.0.0.1:{port}/from|TypeError|TypeError|origin"
+            )),
+            "{text}"
+        );
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 3, "{requests:?}");
+        // Default: document URL (same-origin, full, query kept).
+        assert!(
+            requests[0].contains(&format!(
+                "Referer: http://127.0.0.1:{port}/page.html?x=1\r\n"
+            )),
+            "{}",
+            requests[0]
+        );
+        assert!(!requests[1].contains("Referer:"), "{}", requests[1]);
+        assert!(!requests[2].contains("Referer:"), "{}", requests[2]);
+    }
+
+    #[test]
+    fn nosniff_external_script_blocked_js_mime_runs() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let (mime, body) = if request.contains("/bad.js") {
+                    (
+                        "text/html",
+                        "document.getElementById('h').textContent = 'pwned';",
+                    )
+                } else {
+                    (
+                        "text/javascript",
+                        "document.getElementById('h').textContent = 'ran';",
+                    )
+                };
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\n\
+                         X-Content-Type-Options: nosniff\r\n\
+                         Cache-Control: no-store\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        let html = format!(
+            r#"<body><h1 id="h">before</h1>
+            <script src="http://127.0.0.1:{port}/bad.js"></script>
+            <script src="http://127.0.0.1:{port}/good.js"></script>
+            </body>"#
+        );
+        let mut doc = parse_html(&html, &format!("http://127.0.0.1:{port}/page.html"));
+        let report = run_document_scripts(&mut doc);
+        let text = doc.plain_text();
+        assert!(text.contains("ran"), "{text}");
+        assert!(!text.contains("pwned"), "{text}");
+        assert!(
+            report.errors.iter().any(|e| e.contains("nosniff")),
+            "{:?}",
+            report.errors
+        );
+        server.join().unwrap();
     }
 
     #[test]

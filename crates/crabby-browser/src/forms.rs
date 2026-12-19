@@ -1806,11 +1806,24 @@ fn submit_form_inner(
     if let Some(document) = document {
         submission.url = document
             .csp
-            .check_form_action(&document.source_url, &submission.url)
+            .check_form_action(
+                &document.source_url,
+                &crate::engine::hsts_upgraded_url(&submission.url),
+            )
             .map_err(crate::engine::FetchError::Unsupported)?;
     }
     match submission.method {
-        FormMethod::Get => crate::engine::fetch(&submission.url),
+        FormMethod::Get => match document {
+            // Form navigation carries the document as referrer
+            // under its policy (rel/referrerpolicy on the form
+            // element are not modeled; document policy applies).
+            Some(document) => crate::engine::fetch_from_with_policy(
+                &submission.url,
+                &document.source_url,
+                document.referrer_policy,
+            ),
+            None => crate::engine::fetch(&submission.url),
+        },
         FormMethod::Post => {
             let mut request = crate::engine::HttpRequest::post(
                 submission
@@ -1822,6 +1835,8 @@ fn submit_form_inner(
             if let Some(document) = document {
                 request.origin = crate::web_security::origin_of(&document.source_url);
                 request.credentials = crate::engine::CredentialsMode::Include;
+                request.referrer_url = Some(document.source_url.clone());
+                request.referrer_policy = Some(document.referrer_policy);
             }
             crate::engine::fetch_request(&submission.url, &request)
         }
