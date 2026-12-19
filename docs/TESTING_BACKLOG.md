@@ -2328,3 +2328,30 @@ app, the testing still owed before the app can be called done.
 - [ ] Route GUI display apply through `plan_display_mode`
       runner/read-back chain (gate landed; read-back
       verification still owed)
+
+## Integrator landing chunks 1-5 + Remy Leap-13 (2026-12-19, catalog 739 -> 761)
+- [ ] Chunk 1/2/4 test suites were NOT completed before
+      landing (load/OOM): run Explorer trash/cleanup +
+      Task Manager report, Browser PSL/CHIPS/forms +
+      Viewer PCX/XMP/metadata, Archive TAR.BZ2 + PDF/Media/
+      Store/Backup/Office GUI-adjacent suites offline and
+      record results; chunk 3 (3 crates check + 3 targeted
+      tests) and chunk 5 (agent check, bus/host/ttev subsets,
+      catalog pin, release-facts) had partial proof, with
+      pre-existing failures distinguished (calculator typo,
+      live undo env, gated facade verbs set-equality)
+- [ ] Integrator union proof: files.cleanup_plan categories/
+      fingerprint/protected-root + kind-aware exclusion
+      targeted tests, office 6-verb bus dispatch,
+      write_metadata_copy bus call/undo, process_report
+      redaction through the bus (offline registry covered
+      only by catalog pin + check at landing)
+- [ ] GUI Light/Dark/Glass renders + gallery indexing for
+      new surfaces (trash batch/health, CardDAV/scheduling/
+      reminder dialogs, PDF merge/split, XSPF, Store
+      portability, Backup editor, Office TOC/stats/slides,
+      cleanup dialog); gallery stays 2,163 until rendered
+- [ ] Real-hardware proof: Windows/macOS trash + cleanup
+      scan on a large profile, process_report on real
+      Linux/Windows processes, XMP embed on real
+      JPEG/PNG/WebP photos, CardDAV against a real server

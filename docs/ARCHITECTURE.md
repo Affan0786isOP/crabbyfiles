@@ -148,9 +148,10 @@ binary on the shared engine). Details: `docs/PERFORMANCE.md`.
 
 Workspace: **51 crates** (50 workspace + quarantined tls-rustls),
 **2,163 screenshots** in `screenshots/`, agent registry at
-**739 typed actions** (measured recount: stale 691 pin + 39 already-registered + 9 swoop fold-in verbs;
-four ttev verbs already counted unavailable are now wired
-available, re-measured 2026-12-18,
+**761 typed actions** (measured recount 2026-12-19 integrator
+landing: 739 fold-in measure + 6 office verbs + process_report
++ write_metadata_copy + 14 facade descriptors auto-counted
+from main/Remy Leap-12/13;
 `packaging/check-release-facts.py` green; latest published
 release is still v0.1.3, v0.2.0 in development). Earlier
 2026-12-16 measure: ~528k lines of Rust, 2,878 tests green. The vision these

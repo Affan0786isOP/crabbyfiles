@@ -7,6 +7,46 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Integrator landing: chief chunks 1-5 + Remy Leap-13 (2026-12-19)
+- **One push-at-last landing** onto `b1c42fc2`: Remy Leap-13
+  Paint/Text Editor/Terminal/Calculator/Clock/Clipboard
+  (#685-#690) and chief offline chunks 1-5 (Explorer
+  trash batch/sort/prune/health + cleanup fingerprint;
+  Browser PSL/CHIPS/image-button/scrolling; Viewer
+  PCX/XMP/hue-gray-sepia; Mail CardDAV dialog+sync, Calendar
+  scheduling dialog, Notes custom reminder; Archive TAR.BZ2,
+  PDF merge/split GUI, Media XSPF GUI, Store portability
+  GUI, Backup editor, Office TOC/stats/slides GUI; swoop
+  fold-in + Settings display gate). Glint had no open PRs
+  (local offline union still in progress, nothing pushed).
+- **`files.cleanup_plan` unioned to one implementation**:
+  kind-aware in-walk policy exclusion + broken-link grant
+  check (chunk 5) with categories filter, protected-root
+  refusal, and plan fingerprint (chunk 1); flattened
+  response carries scanned_at/depth_limited/complete.
+  Excluded entries are counted only, never named; nothing
+  is trashed by the verb.
+- **New verbs wired honestly, none faked**:
+  `task_manager.process_report` (redacted by default;
+  unredacted paths/cmdline need the cmdline grant, audited),
+  `image_viewer.write_metadata_copy` (XMP embed into a new
+  crabby-export copy, host-confirmation, undo deletes the
+  tagged copy), and office `writer_toc` / `writer_stats` /
+  `writer_insert_toc` / `slides_find` / `slides_replace_all`
+  / `slides_timing` (sensitive reads; writes confirm-gated,
+  not bus-undoable).
+- **Catalog re-measured 761** (739 fold-in + 6 office +
+  process_report + write_metadata_copy + 14 facade-action
+  descriptors auto-counted from main/Remy Leap-12/13 since
+  the chunk base); pin updated everywhere (apps.rs, bus/
+  host/ttev tests, README, architecture, checklist, draft
+  notes). Gallery recounted exact: header == disk == 2,163
+  PNGs, every disk path indexed, no drift.
+- Proof owed is recorded in `docs/TESTING_BACKLOG.md`
+  (chunk 1/2/4 test suites unrun at landing, GUI
+  Light/Dark/Glass renders, real-hardware proof). CI stays
+  off; nothing signed, published, or outreached.
+
 ### Settings display advertised-mode gate (2026-12-18, chief chunk 5)
 - **Unadvertised resolutions no longer reach xrandr**: the
   direct GUI apply paths (`apply_display_mode` and the

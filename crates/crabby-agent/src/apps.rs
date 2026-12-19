@@ -5555,7 +5555,7 @@ mod catalog_pin_tests {
             "calendar.presence_next_up",
             "mail.assess_message_safety",
             // Swoop fold-in (+9 newly advertised; measured
-            // catalog 739 -- the old 691 pin was stale by 39
+            // catalog 739 at fold-in -- the old 691 pin was stale by 39
             // against descriptors actually registered): p1/files verbs
             // newly advertised; the four ttev verbs were
             // already counted unavailable and are now wired
@@ -5573,11 +5573,22 @@ mod catalog_pin_tests {
             "task_manager.set_efficiency_mode",
             "task_manager.set_affinity",
             "image_viewer.strip_metadata_copy",
+            // Integrator landing 2026-12-19 (chief chunks 1-5 +
+            // Remy Leap-13): office x6 + process_report +
+            // write_metadata_copy wired here; measured 761.
+            "office.writer_toc",
+            "office.writer_stats",
+            "office.writer_insert_toc",
+            "office.slides_find",
+            "office.slides_replace_all",
+            "office.slides_timing",
+            "task_manager.process_report",
+            "image_viewer.write_metadata_copy",
         ] {
             assert!(ids.contains(&verb), "missing {verb}");
         }
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 739; // measured recount 2026-12-18: old 691 pin was stale by 39 (730 descriptors actually registered at fold-in base) + 9 swoop fold-in verbs newly advertised (notes.set_recurring_reminder, mail.carddav_sync_preview, archive.edit, backup.rotation_plan, media.import/export_playlist, pdf.split_plan, store.import_preview, files.cleanup_plan); task_manager.process_inspector/set_efficiency_mode/set_affinity + image_viewer.strip_metadata_copy were already counted unavailable and are now wired available, count unchanged for those four
+    const CATALOG_PIN: usize = 761; // measured recount 2026-12-19 integrator landing: 739 (2026-12-18 fold-in) + 6 office verbs newly advertised (writer_toc/stats/insert_toc, slides_find/replace_all/timing) + task_manager.process_report + image_viewer.write_metadata_copy (facade actions, now wired available) + 14 facade-action descriptors auto-counted from main/Remy Leap-12/13 since the chunk base = 761
 }
