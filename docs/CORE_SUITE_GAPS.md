@@ -8,6 +8,21 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Closed 2026-12-18 (Mail/Calendar Leap-22, chief)
+
+- Calendar: Microsoft Graph delta sync (persisted
+  `@odata.deltaLink` bound to account/calendar/window,
+  tombstones via delta, expiry/window-roll/mismatch full
+  resync with in-window pruning), Graph GUI write wiring
+  via persisted coalescing pending-write queue (confirm
+  on delete, replay-before-read, create re-key, 404
+  already-gone, 429/401/403 honesty, never fake success),
+  and JSCalendar CLI import/export + agent verbs
+  (`calendar.import_jscalendar`/`export_jscalendar`, bus
+  catalog 285 -> 290). Still open: live Microsoft account
+  proof, JMAP transport/GUI account type, real-desktop
+  proof (TESTING_BACKLOG Calendar section).
+
 ## Closed 2026-12-17 (Browser whole-app run)
 
 - Browser: real downloads end to end (Content-Disposition

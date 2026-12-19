@@ -288,7 +288,13 @@ fn every_facade_action_registered_exactly_once() {
     // wired at catalog union landing (browser service
     // workers x2, calendar presence x4, mail
     // assess_message_safety): measured 285.
-    assert_eq!(actual.len(), 285);
+    // +2 calendar JSCalendar import/export and +3 calendar
+    // facade verbs wired at the same time
+    // (preview_availability, apply/build iTIP message;
+    // Mail/Calendar Leap-22): measured 290. The set-equality
+    // check above still fails on other lanes' unwired facade
+    // verbs (backup/mail/store) landed without adapter rows.
+    assert_eq!(actual.len(), 290);
 }
 
 #[test]
