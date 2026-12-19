@@ -17,7 +17,11 @@
 //! X11/EWMH window manager and syncs them into the model;
 //! `foreground` publishes the active window's `WM_CLASS`
 //! class (never its title) to the shell's foreground-app
-//! seam, explicit `none` whenever no identity is established;
+//! seam, explicit `none` whenever no identity is established,
+//! and `foreground_wayland` does the same from the activated
+//! toplevel's `app_id` via `zwlr_foreign_toplevel_manager_v1`
+//! on wlroots-style compositors (explicit `none` where the
+//! manager global is not offered);
 //! `ewmh_control` can ask that WM to focus/move/restate/close
 //! them, but only behind a deny-by-default gate plus per-call
 //! confirmation for close, and the GUI does not drive it yet.
@@ -43,6 +47,7 @@ pub mod drag;
 pub mod ewmh;
 pub mod ewmh_control;
 pub mod foreground;
+pub mod foreground_wayland;
 pub mod model;
 pub mod persist;
 pub mod placement;
@@ -74,6 +79,13 @@ pub use foreground::{
     render as render_foreground_app, should_publish as should_publish_foreground,
     Published as PublishedForeground, MAX_IDENTITY_BYTES as MAX_FOREGROUND_IDENTITY_BYTES,
     REFRESH_SECS as FOREGROUND_REFRESH_SECS,
+};
+pub use foreground_wayland::{
+    read_identity_once as wayland_foreground_identity_once,
+    select_source as select_foreground_source, Feed as WaylandForegroundFeed, ForegroundSource,
+    ForegroundTracker as WaylandForegroundTracker, WaylandForeground,
+    DEFAULT_HANDSHAKE_TIMEOUT as WAYLAND_FOREGROUND_HANDSHAKE_TIMEOUT,
+    MANAGER_INTERFACE as WAYLAND_FOREGROUND_MANAGER_INTERFACE,
 };
 pub use model::{
     cascade_rect, demo_wm, layout_rects, remap_rect, snap_rect, snap_zone_at, AltTabSession,
