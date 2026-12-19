@@ -483,6 +483,13 @@ impl PciDevice {
     }
 }
 
+/// Cap on devices the quadratic BAR-overlap pass examines.
+/// Real inventories are far smaller; past this the pass stops
+/// and flags `bar_overlaps_incomplete` rather than letting a
+/// hostile config space (up to 256 buses x 256 functions)
+/// turn enumeration into ~10^10 pair checks.
+pub const MAX_BAR_OVERLAP_DEVICES: usize = 512;
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct EnumStats {
     pub devices: usize,
@@ -502,6 +509,11 @@ pub struct EnumStats {
     /// overlap: two devices claiming one window is a firmware
     /// assignment bug no driver may paper over.
     pub bar_overlaps: usize,
+    /// True when the stored inventory exceeded the bounded
+    /// BAR-overlap pass: `bar_overlaps` then covers only the
+    /// first `MAX_BAR_OVERLAP_DEVICES` devices and must not be
+    /// read as "no overlaps" for the rest.
+    pub bar_overlaps_incomplete: bool,
     /// BAR/command restore readback mismatches after sizing.
     pub restore_mismatches: usize,
 }
@@ -799,11 +811,12 @@ fn scan_bus<C: ConfigSpace>(
 /// PCI-PCI bridges. Fixed-capacity output; overflow is counted in
 /// `truncated`, dropped bridge subtrees in `buses_dropped`, never
 /// silently omitted. `size_bars` runs the all-ones BAR probe
-/// (writes, all restored and readback-verified). Cost note: the
-/// cross-device BAR-overlap pass is quadratic in the number of
-/// stored devices, so callers must bound `out` to a plausible
-/// inventory size (the boot shell uses a fixed small table); a
-/// hostile config space cannot grow it past `out.len()`.
+/// (writes, all restored and readback-verified). The
+/// cross-device BAR-overlap pass is quadratic, so it examines
+/// at most [`MAX_BAR_OVERLAP_DEVICES`] stored devices and
+/// flags `bar_overlaps_incomplete` past that — bounded work
+/// with an honest incomplete marker, never a silent partial
+/// count presented as complete.
 pub fn enumerate<C: ConfigSpace>(
     cfg: &mut C,
     segment: u16,
@@ -828,10 +841,14 @@ pub fn enumerate<C: ConfigSpace>(
     // two usable windows in the same address space claiming the
     // same bytes is a firmware assignment bug.
     let stored = stats.devices.min(out.len());
-    for i in 0..stored {
-        for j in i..stored {
-            for (bi, a) in out[i].bars.iter().enumerate() {
-                for (bj, b) in out[j].bars.iter().enumerate() {
+    let checked = stored.min(MAX_BAR_OVERLAP_DEVICES);
+    stats.bar_overlaps_incomplete = stored > checked;
+    for i in 0..checked {
+        for j in i..checked {
+            let live_i = (out[i].bar_count as usize).min(out[i].bars.len());
+            let live_j = (out[j].bar_count as usize).min(out[j].bars.len());
+            for (bi, a) in out[i].bars[..live_i].iter().enumerate() {
+                for (bj, b) in out[j].bars[..live_j].iter().enumerate() {
                     if i == j && bj <= bi {
                         continue;
                     }
@@ -2311,6 +2328,70 @@ mod enum_audit_tests {
         assert_eq!(out[2].bars[0].unwrap().size, 0); // misaligned: untrusted
         assert!(!out[2].bars[0].unwrap().is_usable());
         assert!(out[0].bars[0].unwrap().is_usable());
+    }
+
+    #[test]
+    fn bar_overlap_pass_is_bounded_and_flagged_incomplete() {
+        // Every function on three buses present, all claiming the
+        // same BAR window: 768 stored devices. The overlap pass
+        // must not run quadratically over an unbounded inventory;
+        // it caps and says so instead of silently claiming a
+        // complete count.
+        struct AllCfg {
+            bar: std::collections::BTreeMap<(u8, u8, u8), u32>,
+        }
+        impl ConfigSpace for AllCfg {
+            fn read32(&mut self, addr: PciAddress, offset: u16) -> u32 {
+                let bridge = addr.device == 0 && addr.function == 0 && addr.bus < 2;
+                match offset {
+                    0x00 => 0x100E_8086,
+                    0x04 => 0x0000_0006,
+                    0x08 => {
+                        if bridge {
+                            0x0604_0000
+                        } else {
+                            0x0200_0000
+                        }
+                    }
+                    // Multi-function bit + header type.
+                    0x0C => {
+                        if bridge {
+                            0x0081_0000
+                        } else {
+                            0x0080_0000
+                        }
+                    }
+                    0x10 => *self
+                        .bar
+                        .get(&(addr.bus, addr.device, addr.function))
+                        .unwrap_or(&0xFEB0_0000),
+                    0x18 if bridge => {
+                        (addr.bus as u32) | (((addr.bus + 1) as u32) << 8) | (2u32 << 16)
+                    }
+                    _ => 0,
+                }
+            }
+            fn write32(&mut self, addr: PciAddress, offset: u16, value: u32) {
+                if offset == 0x10 {
+                    let v = if value == 0xFFFF_FFFF {
+                        0xFFFF_C000 // 16 KiB BAR mask
+                    } else {
+                        value
+                    };
+                    self.bar.insert((addr.bus, addr.device, addr.function), v);
+                }
+            }
+        }
+        let mut cfg = AllCfg {
+            bar: std::collections::BTreeMap::new(),
+        };
+        let mut out = std::vec![PciDevice::EMPTY; 1024];
+        let stats = enumerate(&mut cfg, 0, 0, true, &mut out);
+        assert!(stats.devices > 512, "devices={}", stats.devices);
+        assert!(stats.bar_overlaps_incomplete);
+        // Count covers exactly the capped prefix: every pair in
+        // it overlaps (same window), none beyond it is counted.
+        assert_eq!(stats.bar_overlaps, 512 * 511 / 2);
     }
 
     #[test]

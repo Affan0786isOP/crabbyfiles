@@ -61,7 +61,14 @@ power-of-two span of 4 KiB frames, orders 0..=18 (4 KiB..1 GiB):
   expose the difference between "plenty free" and "nothing large
   enough", which is the failure mode buddy allocators actually hit.
   A failed allocation does not split free blocks on its way down,
-  so probing for a large block is side-effect free.
+  so probing for a large block is side-effect free. Accounting,
+  `largest_free_order`, and allocation feasibility read per-order
+  free-block counts maintained on every state transition —
+  O(MAX_ORDER) per call, not a whole-tree walk — so polling them
+  or retrying a failing allocation cannot be made quadratic in
+  the tree size. `from_regions` likewise refuses region lists
+  past `MAX_MEMORY_REGIONS` (4096) instead of scanning
+  orders x regions unboundedly; merge the map first.
 
 ## Proven vs. not
 
