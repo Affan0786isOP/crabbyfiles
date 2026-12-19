@@ -308,13 +308,6 @@ const STRINGS: &[(&str, &str, &str, &str, &str)] = &[
     ("layer_merge", "Merge", "Fus.", "Fus.", "Ver."),
     ("opacity", "Opacity", "Opacidad", "Opacité", "Deckkraft"),
     (
-        "no_blend",
-        "No blend",
-        "Sin fusión",
-        "Sans fusion",
-        "Keine Mischung",
-    ),
-    (
         "mask_on",
         "Mask: on active layer",
         "Máscara: en capa activa",
@@ -392,6 +385,8 @@ const STRINGS: &[(&str, &str, &str, &str, &str)] = &[
     ("threshold", "Thresh", "Umbral", "Seuil", "Schwelle"),
     ("auto_levels", "AutoLv", "AutoNiv", "AutoNiv", "AutoTon"),
     ("emboss", "Emboss", "Relieve", "Relief", "Prägen"),
+    ("edge", "Edge", "Borde", "Contour", "Kante"),
+    ("pixelate", "Pixel", "Píxel", "Pixel", "Pixel"),
     // ---- image panel (resize / rename / canvas line)
     ("canvas", "Canvas", "Lienzo", "Toile", "Leinwand"),
     (

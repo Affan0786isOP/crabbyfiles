@@ -15,7 +15,10 @@
 //!   publish-diagnostics, hover (plaintext/markdown), completion
 //!   (no snippet support claimed), definition with link support,
 //!   find-all-references, rename (with prepareRename), document
-//!   + range formatting, `workspace/configuration` (answered
+//!   + range formatting, code actions (quick fix / refactor /
+//!   source, inline edits only — no resolve), semantic tokens
+//!   (full document, standard legend), execute-command for a
+//!   user-picked code action, `workspace/configuration` (answered
 //!   with nulls: we have no settings to give), UTF-16 positions.
 //! - `textDocument/didOpen|didChange|didClose|didSave` with
 //!   per-document version tracking; unchanged text is not resent.
@@ -90,10 +93,29 @@
 //! - UTF-16 code-unit position <-> byte offset conversion and
 //!   `file://` URI percent-encoding/decoding.
 //!
-//! Not implemented (not advertised): code actions, semantic
-//! tokens, server-initiated workspace edits
+//! - `textDocument/codeAction` (Ctrl+. in the binary): bare
+//!   commands and code-action literals, diagnostics in the
+//!   requested range sent as context, disabled/preferred
+//!   honoured, titles sanitised and the list capped with
+//!   skipped/truncated counts reported. The chosen action's
+//!   edit goes through the same all-or-nothing tab validation
+//!   as rename (dirty tabs, never written silently), then its
+//!   command, if any, runs via `workspace/executeCommand` —
+//!   only for an action the user explicitly picked, and only
+//!   when the server offered execute-command.
+//! - `textDocument/semanticTokens/full`: the server legend
+//!   (static provider options or a dynamic registration) is
+//!   remapped onto the standard token types/modifiers;
+//!   non-standard types are dropped with delta positions kept
+//!   exact, and the binary paints the tokens over the lexical
+//!   highlighting, refreshed debounced after edits.
+//!
+//! Not implemented (not advertised): code-action resolve,
+//! semantic-token range/delta requests, server-initiated
+//! workspace edits
 //! (`workspace/applyEdit` is still refused; only edits the user
-//! asked for — formatting, rename — are applied, in memory),
+//! asked for — formatting, rename, a picked code action —
+//! are applied, in memory),
 //! resource operations in rename edits, watched-files, snippet
 //! completion items, on-type formatting.
 //! Requests are synchronous-with-timeout from the caller's point
@@ -867,11 +889,18 @@ pub const MAX_RENAME_FILES: usize = 512;
 /// refused by name; annotated text edits are accepted with the
 /// annotation ignored (not advertised as honoured).
 pub fn parse_workspace_edit(result: &Json) -> Result<WorkspaceEdit, String> {
+    parse_workspace_edit_named(result, "rename")
+}
+
+/// [`parse_workspace_edit`] with the caller's noun in error
+/// messages (`"rename"`, `"code action"`), so a refused code
+/// action does not report itself as a rename.
+pub fn parse_workspace_edit_named(result: &Json, what: &str) -> Result<WorkspaceEdit, String> {
     if result.is_null() {
-        return Err("server returned no rename edit".into());
+        return Err(format!("server returned no {what} edit"));
     }
     if !matches!(result, Json::Object(_)) {
-        return Err("rename workspace edit is not an object".into());
+        return Err(format!("{what} workspace edit is not an object"));
     }
     let mut by_uri: Vec<(String, Vec<TextEdit>)> = Vec::new();
     let mut versions: Vec<(String, Option<i64>)> = Vec::new();
@@ -883,7 +912,7 @@ pub fn parse_workspace_edit(result: &Json) -> Result<WorkspaceEdit, String> {
         total += edits.len();
         if total > MAX_TEXT_EDITS {
             return Err(format!(
-                "rename returned over the {MAX_TEXT_EDITS} edit cap"
+                "{what} returned over the {MAX_TEXT_EDITS} edit cap"
             ));
         }
         match by_uri.iter_mut().find(|(u, _)| u == uri) {
@@ -891,7 +920,7 @@ pub fn parse_workspace_edit(result: &Json) -> Result<WorkspaceEdit, String> {
             None => {
                 if by_uri.len() >= MAX_RENAME_FILES {
                     return Err(format!(
-                        "rename touches over {MAX_RENAME_FILES} files; refused"
+                        "{what} touches over {MAX_RENAME_FILES} files; refused"
                     ));
                 }
                 by_uri.push((uri.to_string(), edits));
@@ -901,26 +930,26 @@ pub fn parse_workspace_edit(result: &Json) -> Result<WorkspaceEdit, String> {
     };
     if let Some(changes) = result.get("changes") {
         let Json::Object(entries) = changes else {
-            return Err("rename changes is not an object".into());
+            return Err(format!("{what} changes is not an object"));
         };
         for (uri, edits) in entries {
             if uri.is_empty() {
-                return Err("rename changes has an empty URI".into());
+                return Err(format!("{what} changes has an empty URI"));
             }
             let items = edits
                 .as_array()
-                .ok_or_else(|| format!("rename edits for {uri} are not an array"))?;
+                .ok_or_else(|| format!("{what} edits for {uri} are not an array"))?;
             add(&mut by_uri, uri, parse_text_edit_items(items)?)?;
         }
     }
     if let Some(document_changes) = result.get("documentChanges") {
         let items = document_changes
             .as_array()
-            .ok_or("rename documentChanges is not an array")?;
+            .ok_or_else(|| format!("{what} documentChanges is not an array"))?;
         for item in items {
             if let Some(kind) = item.get("kind").and_then(Json::as_str) {
                 return Err(format!(
-                    "rename wants a file {kind} operation, which is not supported; nothing applied"
+                    "{what} wants a file {kind} operation, which is not supported; nothing applied"
                 ));
             }
             let uri = item
@@ -928,7 +957,7 @@ pub fn parse_workspace_edit(result: &Json) -> Result<WorkspaceEdit, String> {
                 .and_then(|doc| doc.get("uri"))
                 .and_then(Json::as_str)
                 .filter(|uri| !uri.is_empty())
-                .ok_or("rename document change has no textDocument uri")?;
+                .ok_or_else(|| format!("{what} document change has no textDocument uri"))?;
             // VersionedTextDocumentIdentifier: null/absent means
             // "unknown"; anything else must be a non-negative
             // integer, and two entries for one URI must agree —
@@ -942,7 +971,7 @@ pub fn parse_workspace_edit(result: &Json) -> Result<WorkspaceEdit, String> {
                 }
                 Some(_) => {
                     return Err(format!(
-                        "rename document change for {uri} has a malformed version"
+                        "{what} document change for {uri} has a malformed version"
                     ))
                 }
             };
@@ -950,7 +979,7 @@ pub fn parse_workspace_edit(result: &Json) -> Result<WorkspaceEdit, String> {
                 Some((_, existing)) => match (*existing, version) {
                     (Some(a), Some(b)) if a != b => {
                         return Err(format!(
-                            "rename edits {uri} at two document versions ({a} and {b}); refused"
+                            "{what} edits {uri} at two document versions ({a} and {b}); refused"
                         ))
                     }
                     (None, Some(_)) => *existing = version,
@@ -961,7 +990,7 @@ pub fn parse_workspace_edit(result: &Json) -> Result<WorkspaceEdit, String> {
             let edits = item
                 .get("edits")
                 .and_then(Json::as_array)
-                .ok_or_else(|| format!("rename edits for {uri} are not an array"))?;
+                .ok_or_else(|| format!("{what} edits for {uri} are not an array"))?;
             add(&mut by_uri, uri, parse_text_edit_items(edits)?)?;
         }
     }
@@ -1022,6 +1051,283 @@ pub fn parse_prepare_rename(result: &Json) -> Result<Option<PrepareRename>, Stri
         }));
     }
     Err("prepareRename result is not a range or placeholder object".into())
+}
+
+/// One LSP `Command`: a server command the user explicitly
+/// picks (as a bare code action, or attached to one).
+/// `arguments` are passed back to the server verbatim.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LspCommand {
+    pub title: String,
+    pub command: String,
+    pub arguments: Vec<Json>,
+}
+
+/// One code action (`textDocument/codeAction`): a quick fix,
+/// refactoring or source action. Applying it is the caller's
+/// job: `edit` first (validated like a rename edit, tabs left
+/// dirty), then `command` via `workspace/executeCommand` —
+/// the order the spec prescribes. A `disabled_reason` action
+/// is shown but must not run. Resolve is not advertised, so a
+/// compliant server returns the edit/command inline; an
+/// action with neither is reported by the caller, not run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CodeAction {
+    pub title: String,
+    pub kind: Option<String>,
+    pub edit: Option<WorkspaceEdit>,
+    pub command: Option<LspCommand>,
+    pub disabled_reason: Option<String>,
+    pub is_preferred: bool,
+}
+
+/// Parsed code-action result. Malformed entries are skipped
+/// and counted (one broken action must not hide the rest —
+/// unlike an edit set, a list can safely lose an entry), and
+/// the list is capped with the truncation reported.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CodeActions {
+    pub actions: Vec<CodeAction>,
+    pub skipped: usize,
+    pub truncated: bool,
+}
+
+/// Most code actions kept from one response.
+pub const MAX_CODE_ACTIONS: usize = 512;
+
+/// Server-supplied display text (action titles, disabled
+/// reasons): control/bidi characters neutralised and length
+/// capped, so a hostile server cannot paint over the UI or
+/// flood it. The text is never executed.
+fn sanitize_server_text(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            if c.is_control()
+                || ('\u{202a}'..='\u{202e}').contains(&c)
+                || c == '\u{2066}'
+                || c == '\u{2067}'
+                || c == '\u{2068}'
+                || c == '\u{2069}'
+            {
+                ' '
+            } else {
+                c
+            }
+        })
+        .take(256)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn parse_lsp_command(value: &Json) -> Option<LspCommand> {
+    let command = value.get("command")?.as_str()?;
+    if command.is_empty() || command.len() > 512 {
+        return None;
+    }
+    Some(LspCommand {
+        title: sanitize_server_text(value.get("title").and_then(Json::as_str).unwrap_or("")),
+        command: command.to_string(),
+        arguments: value
+            .get("arguments")
+            .and_then(Json::as_array)
+            .map(<[Json]>::to_vec)
+            .unwrap_or_default(),
+    })
+}
+
+/// Parse a `textDocument/codeAction` result: `null` (none) or
+/// an array mixing bare `Command`s and `CodeAction` literals.
+/// An action whose `edit` fails strict parsing is skipped and
+/// counted, never half-applied.
+pub fn parse_code_actions(result: &Json) -> Result<CodeActions, String> {
+    if result.is_null() {
+        return Ok(CodeActions::default());
+    }
+    let items = result
+        .as_array()
+        .ok_or("code action result is not an array")?;
+    let mut out = CodeActions {
+        truncated: items.len() > MAX_CODE_ACTIONS,
+        ..CodeActions::default()
+    };
+    for item in items.iter().take(MAX_CODE_ACTIONS) {
+        // Bare Command: `command` is a string. CodeAction
+        // literal: `command` is an object or absent.
+        if matches!(item.get("command"), Some(Json::Str(_))) {
+            match parse_lsp_command(item) {
+                Some(command) if !command.title.is_empty() => out.actions.push(CodeAction {
+                    title: command.title.clone(),
+                    kind: None,
+                    edit: None,
+                    command: Some(command),
+                    disabled_reason: None,
+                    is_preferred: false,
+                }),
+                _ => out.skipped += 1,
+            }
+            continue;
+        }
+        let Some(title) = item
+            .get("title")
+            .and_then(Json::as_str)
+            .map(sanitize_server_text)
+            .filter(|t| !t.is_empty())
+        else {
+            out.skipped += 1;
+            continue;
+        };
+        let edit = match item.get("edit") {
+            None | Some(Json::Null) => None,
+            Some(edit) => match parse_workspace_edit_named(edit, "code action") {
+                Ok(edit) => Some(edit),
+                Err(_) => {
+                    out.skipped += 1;
+                    continue;
+                }
+            },
+        };
+        out.actions.push(CodeAction {
+            title,
+            kind: item
+                .get("kind")
+                .and_then(Json::as_str)
+                .map(|k| sanitize_server_text(k)),
+            edit,
+            command: item.get("command").and_then(parse_lsp_command),
+            disabled_reason: item
+                .get("disabled")
+                .and_then(|d| d.get("reason"))
+                .and_then(Json::as_str)
+                .map(sanitize_server_text),
+            is_preferred: matches!(item.get("isPreferred"), Some(Json::Bool(true))),
+        });
+    }
+    Ok(out)
+}
+
+/// Parse a `textDocument/semanticTokens/full` result against
+/// the server's legend, remapping type indices and modifier
+/// bits onto this crate's standard legend
+/// (`semantic_tokens::TOKEN_TYPES` / `TOKEN_MODIFIERS`).
+/// Tokens whose type is not a standard type are dropped (the
+/// delta position still advances, so later tokens stay
+/// correct); unknown modifier bits are dropped. Malformed
+/// wire data (non-multiple-of-5, non-integer or overflowing
+/// deltas) is an error, never a silently-wrong position.
+pub fn parse_semantic_tokens(
+    result: &Json,
+    legend_types: &[String],
+    legend_modifiers: &[String],
+) -> Result<Vec<crate::semantic_tokens::SemanticToken>, String> {
+    use crate::semantic_tokens::{modifier_bit, type_index, SemanticToken, MAX_TOKENS};
+    if result.is_null() {
+        return Ok(Vec::new());
+    }
+    let data = result
+        .get("data")
+        .and_then(Json::as_array)
+        .ok_or("semantic tokens result has no data array")?;
+    if data.len() % 5 != 0 {
+        return Err(format!(
+            "semantic token data length {} is not a multiple of 5",
+            data.len()
+        ));
+    }
+    if data.len() / 5 > MAX_TOKENS {
+        return Err("too many semantic tokens".into());
+    }
+    let field = |value: &Json| -> Result<u32, String> {
+        match value {
+            Json::Num(n)
+                if n.is_finite() && n.fract() == 0.0 && *n >= 0.0 && *n <= u32::MAX as f64 =>
+            {
+                Ok(*n as u32)
+            }
+            _ => Err("semantic token field is not an unsigned integer".into()),
+        }
+    };
+    let mut out = Vec::new();
+    let (mut line, mut col) = (0u32, 0u32);
+    for chunk in data.chunks_exact(5) {
+        let (dl, dc, len, ty, mods) = (
+            field(&chunk[0])?,
+            field(&chunk[1])?,
+            field(&chunk[2])?,
+            field(&chunk[3])?,
+            field(&chunk[4])?,
+        );
+        line = line.checked_add(dl).ok_or("semantic token line overflow")?;
+        col = if dl == 0 {
+            col.checked_add(dc)
+                .ok_or("semantic token column overflow")?
+        } else {
+            dc
+        };
+        if len == 0 {
+            continue;
+        }
+        let Some(token_type) = legend_types
+            .get(ty as usize)
+            .and_then(|name| type_index(name))
+        else {
+            continue; // non-standard type: dropped, position kept
+        };
+        let mut modifiers = 0u32;
+        for (bit, name) in legend_modifiers.iter().enumerate().take(32) {
+            if mods & (1u32 << bit) != 0 {
+                if let Some(standard) = modifier_bit(name) {
+                    modifiers |= standard;
+                }
+            }
+        }
+        out.push(SemanticToken {
+            line,
+            col,
+            len,
+            token_type,
+            modifiers,
+            byte_start: 0,
+        });
+    }
+    Ok(out)
+}
+
+/// Extract a semantic-tokens legend (`tokenTypes` /
+/// `tokenModifiers` string arrays) from a provider options
+/// object. Both must be present and bounded.
+fn semantic_legend(options: &Json) -> Option<(Vec<String>, Vec<String>)> {
+    let legend = options.get("legend")?;
+    let names = |key: &str| -> Option<Vec<String>> {
+        let items = legend.get(key)?.as_array()?;
+        if items.len() > crate::semantic_tokens::MAX_LEGEND {
+            return None;
+        }
+        items
+            .iter()
+            .map(|item| item.as_str().map(str::to_string))
+            .collect()
+    };
+    Some((names("tokenTypes")?, names("tokenModifiers")?))
+}
+
+impl Diagnostic {
+    /// Wire form, for the code-action context (the server
+    /// matches quick fixes to the diagnostics we send back).
+    fn to_json(&self) -> Json {
+        let mut fields = vec![
+            ("range", self.range.to_json()),
+            ("severity", Json::Num(self.severity as u8 as f64)),
+            ("message", Json::Str(self.message.clone())),
+        ];
+        if let Some(code) = &self.code {
+            fields.push(("code", Json::Str(code.clone())));
+        }
+        if let Some(source) = &self.source {
+            fields.push(("source", Json::Str(source.clone())));
+        }
+        Json::obj(fields)
+    }
 }
 
 /// Strict LSP position -> byte offset for edit application.
@@ -1479,6 +1785,9 @@ pub struct LspClient {
     /// registration (`registerOptions.syncKind`); overrides
     /// the static kind while registered.
     dynamic_sync_kind: Option<SyncKind>,
+    /// Legend from a dynamic `textDocument/semanticTokens/full`
+    /// registration's options; cleared on unregister.
+    dynamic_semantic_legend: Option<(Vec<String>, Vec<String>)>,
     initialized: bool,
     dead: Option<String>,
     child: Option<Child>,
@@ -1506,6 +1815,7 @@ impl LspClient {
             registered: HashSet::new(),
             sync_kind: SyncKind::Full,
             dynamic_sync_kind: None,
+            dynamic_semantic_legend: None,
             initialized: false,
             dead: None,
             child: None,
@@ -1758,10 +2068,20 @@ impl LspClient {
                                         self.dynamic_sync_kind = Some(kind);
                                     }
                                 }
+                                if name == "textDocument/semanticTokens/full" {
+                                    if let Some(legend) =
+                                        item.get("registerOptions").and_then(semantic_legend)
+                                    {
+                                        self.dynamic_semantic_legend = Some(legend);
+                                    }
+                                }
                             } else {
                                 self.registered.remove(name);
                                 if name == "textDocument/didChange" {
                                     self.dynamic_sync_kind = None;
+                                }
+                                if name == "textDocument/semanticTokens/full" {
+                                    self.dynamic_semantic_legend = None;
                                 }
                             }
                         }
@@ -1941,6 +2261,79 @@ impl LspClient {
                     ("honorsChangeAnnotations", Json::Bool(false)),
                 ]),
             ),
+            (
+                "codeAction",
+                Json::obj(vec![
+                    ("dynamicRegistration", Json::Bool(true)),
+                    (
+                        "codeActionLiteralSupport",
+                        Json::obj(vec![(
+                            "codeActionKind",
+                            Json::obj(vec![(
+                                "valueSet",
+                                Json::Array(
+                                    [
+                                        "",
+                                        "quickfix",
+                                        "refactor",
+                                        "refactor.extract",
+                                        "refactor.inline",
+                                        "refactor.rewrite",
+                                        "source",
+                                        "source.organizeImports",
+                                        "source.fixAll",
+                                    ]
+                                    .iter()
+                                    .map(|k| Json::Str(k.to_string()))
+                                    .collect(),
+                                ),
+                            )]),
+                        )]),
+                    ),
+                    ("isPreferredSupport", Json::Bool(true)),
+                    ("disabledSupport", Json::Bool(true)),
+                    // No resolveSupport: edits/commands must
+                    // come back inline, and `data` is not kept.
+                    ("dataSupport", Json::Bool(false)),
+                    ("honorsChangeAnnotations", Json::Bool(false)),
+                ]),
+            ),
+            (
+                "semanticTokens",
+                Json::obj(vec![
+                    ("dynamicRegistration", Json::Bool(true)),
+                    (
+                        "requests",
+                        Json::obj(vec![
+                            ("full", Json::obj(vec![("delta", Json::Bool(false))])),
+                            ("range", Json::Bool(false)),
+                        ]),
+                    ),
+                    (
+                        "tokenTypes",
+                        Json::Array(
+                            crate::semantic_tokens::TOKEN_TYPES
+                                .iter()
+                                .map(|t| Json::Str(t.to_string()))
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "tokenModifiers",
+                        Json::Array(
+                            crate::semantic_tokens::TOKEN_MODIFIERS
+                                .iter()
+                                .map(|t| Json::Str(t.to_string()))
+                                .collect(),
+                        ),
+                    ),
+                    ("formats", Json::Array(vec![Json::Str("relative".into())])),
+                    ("overlappingTokenSupport", Json::Bool(false)),
+                    ("multilineTokenSupport", Json::Bool(false)),
+                    ("serverCancelSupport", Json::Bool(false)),
+                    ("augmentsSyntaxTokens", Json::Bool(true)),
+                ]),
+            ),
         ]);
         let params = Json::obj(vec![
             ("processId", Json::Num(std::process::id() as f64)),
@@ -1956,6 +2349,10 @@ impl LspClient {
                         "workspace",
                         Json::obj(vec![
                             ("configuration", Json::Bool(true)),
+                            (
+                                "executeCommand",
+                                Json::obj(vec![("dynamicRegistration", Json::Bool(true))]),
+                            ),
                             (
                                 "workspaceEdit",
                                 Json::obj(vec![
@@ -2347,6 +2744,125 @@ impl LspClient {
         ]);
         let result = self.call("textDocument/rangeFormatting", params, timeout)?;
         parse_text_edits(&result)
+    }
+    pub fn supports_code_actions(&self) -> bool {
+        self.server_offers("codeActionProvider", "textDocument/codeAction")
+    }
+
+    /// `textDocument/codeAction` for `range`, with the
+    /// diagnostics overlapping it as context (quick fixes are
+    /// matched to them server-side). Only kinds this client
+    /// advertised are requested.
+    pub fn code_actions(
+        &mut self,
+        uri: &str,
+        range: Range,
+        diagnostics: &[Diagnostic],
+        timeout: Duration,
+    ) -> Result<CodeActions, String> {
+        let context_diags: Vec<Json> = diagnostics
+            .iter()
+            .filter(|d| d.range.start <= range.end && range.start <= d.range.end)
+            .take(256)
+            .map(Diagnostic::to_json)
+            .collect();
+        let params = Json::obj(vec![
+            (
+                "textDocument",
+                Json::obj(vec![("uri", Json::Str(uri.into()))]),
+            ),
+            ("range", range.to_json()),
+            (
+                "context",
+                Json::obj(vec![
+                    ("diagnostics", Json::Array(context_diags)),
+                    (
+                        "only",
+                        Json::Array(
+                            [
+                                "quickfix",
+                                "refactor",
+                                "refactor.extract",
+                                "refactor.inline",
+                                "refactor.rewrite",
+                                "source",
+                                "source.organizeImports",
+                                "source.fixAll",
+                            ]
+                            .iter()
+                            .map(|k| Json::Str(k.to_string()))
+                            .collect(),
+                        ),
+                    ),
+                    // 1 = Invoked (the user asked, Ctrl+.).
+                    ("triggerKind", Json::Num(1.0)),
+                ]),
+            ),
+        ]);
+        let result = self.call("textDocument/codeAction", params, timeout)?;
+        parse_code_actions(&result)
+    }
+
+    pub fn supports_execute_command(&self) -> bool {
+        self.server_offers("executeCommandProvider", "workspace/executeCommand")
+    }
+
+    /// `workspace/executeCommand`: run a server command the
+    /// user explicitly picked from the code-action list. The
+    /// result is discarded; a server that answers by asking
+    /// `workspace/applyEdit` still gets the honest refusal
+    /// (edits are never applied silently).
+    pub fn execute_command(
+        &mut self,
+        command: &LspCommand,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let params = Json::obj(vec![
+            ("command", Json::Str(command.command.clone())),
+            ("arguments", Json::Array(command.arguments.clone())),
+        ]);
+        self.call("workspace/executeCommand", params, timeout)?;
+        Ok(())
+    }
+
+    /// The server's semantic-tokens legend, when it offers
+    /// full-document tokens: static provider options (which
+    /// must declare `full`), or a dynamic registration.
+    fn semantic_tokens_legend(&self) -> Option<(Vec<String>, Vec<String>)> {
+        if let Some(legend) = &self.dynamic_semantic_legend {
+            if self.registered.contains("textDocument/semanticTokens/full") {
+                return Some(legend.clone());
+            }
+        }
+        let provider = self.capabilities.get("semanticTokensProvider")?;
+        let full = provider.get("full")?;
+        if matches!(full, Json::Bool(false)) {
+            return None;
+        }
+        semantic_legend(provider)
+    }
+
+    pub fn supports_semantic_tokens(&self) -> bool {
+        self.semantic_tokens_legend().is_some()
+    }
+
+    /// `textDocument/semanticTokens/full`: the server's
+    /// tokens for the document, remapped onto the standard
+    /// legend (see [`parse_semantic_tokens`]).
+    pub fn semantic_tokens(
+        &mut self,
+        uri: &str,
+        timeout: Duration,
+    ) -> Result<Vec<crate::semantic_tokens::SemanticToken>, String> {
+        let (types, modifiers) = self
+            .semantic_tokens_legend()
+            .ok_or("language server does not offer semantic tokens")?;
+        let params = Json::obj(vec![(
+            "textDocument",
+            Json::obj(vec![("uri", Json::Str(uri.into()))]),
+        )]);
+        let result = self.call("textDocument/semanticTokens/full", params, timeout)?;
+        parse_semantic_tokens(&result, &types, &modifiers)
     }
 }
 
@@ -3690,5 +4206,216 @@ mod tests {
                 Duration::from_millis(10)
             )
             .is_err());
+    }
+
+    #[test]
+    fn code_actions_parse_mixed_forms_and_skip_broken() {
+        let result = Json::parse(
+            r#"[
+              {"title":"Fix it","kind":"quickfix","isPreferred":true,
+               "edit":{"changes":{"file:///a.rs":[
+                 {"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},
+                  "newText":"x"}]}}},
+              {"title":"Organize imports","command":"rust-analyzer.organizeImports",
+               "arguments":[1,"two"]},
+              {"title":"Refactor","kind":"refactor.extract",
+               "command":{"title":"Extract","command":"extract","arguments":[]},
+               "disabled":{"reason":"selection is not an expression"}},
+              {"kind":"quickfix"},
+              {"title":"Broken edit","edit":{"changes":{"file:///a.rs":[{"range":null}]}}},
+              {"title":"evil\u0007title\u202eevil","kind":"quickfix"}
+            ]"#,
+        )
+        .unwrap();
+        let parsed = parse_code_actions(&result).unwrap();
+        assert_eq!(parsed.actions.len(), 4);
+        assert_eq!(parsed.skipped, 2);
+        assert!(!parsed.truncated);
+        assert!(parsed.actions[0].is_preferred);
+        assert_eq!(parsed.actions[0].edit.as_ref().unwrap().edit_count(), 1);
+        // Bare command form.
+        assert_eq!(
+            parsed.actions[1].command.as_ref().unwrap().command,
+            "rust-analyzer.organizeImports"
+        );
+        assert_eq!(
+            parsed.actions[1].command.as_ref().unwrap().arguments.len(),
+            2
+        );
+        // Disabled reason kept; command object parsed.
+        assert_eq!(
+            parsed.actions[2].disabled_reason.as_deref(),
+            Some("selection is not an expression")
+        );
+        assert!(parsed.actions[2].command.is_some());
+        // Control/bidi characters in titles are neutralised.
+        assert!(!parsed.actions[3].title.contains('\u{7}'));
+        assert!(!parsed.actions[3].title.contains('\u{202e}'));
+        // Null = none; non-array is an error.
+        assert_eq!(
+            parse_code_actions(&Json::Null).unwrap(),
+            CodeActions::default()
+        );
+        assert!(parse_code_actions(&Json::parse("{}").unwrap()).is_err());
+    }
+
+    #[test]
+    fn semantic_tokens_remap_legend_and_drop_unknown_types() {
+        // Server legend order differs from the standard one and
+        // includes a non-standard type.
+        let types: Vec<String> = ["keyword", "myCustomType", "variable"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let modifiers: Vec<String> = ["readonly", "myMod", "declaration"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        // Tokens: (0,0,len3,keyword,decl), (0,4,len2,custom,-),
+        // (1,2,len1,variable,readonly|myMod).
+        let result = Json::parse(r#"{"data":[0,0,3,0,4, 0,4,2,1,0, 1,2,1,2,3]}"#).unwrap();
+        let tokens = parse_semantic_tokens(&result, &types, &modifiers).unwrap();
+        assert_eq!(tokens.len(), 2, "custom type dropped, positions kept");
+        assert_eq!(tokens[0].type_name(), "keyword");
+        assert_eq!(
+            tokens[0].modifiers,
+            crate::semantic_tokens::modifier_bit("declaration").unwrap()
+        );
+        assert_eq!((tokens[1].line, tokens[1].col, tokens[1].len), (1, 2, 1));
+        assert_eq!(tokens[1].type_name(), "variable");
+        assert_eq!(
+            tokens[1].modifiers,
+            crate::semantic_tokens::modifier_bit("readonly").unwrap()
+        );
+        // Malformed wire data errors, never panics.
+        for bad in [
+            r#"{"data":[0,0,3]}"#,
+            r#"{"data":[0,0,-1,0,0]}"#,
+            r#"{"data":[0,0,1.5,0,0]}"#,
+            r#"{"data":"nope"}"#,
+            r#"{}"#,
+        ] {
+            assert!(
+                parse_semantic_tokens(&Json::parse(bad).unwrap(), &types, &modifiers).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(parse_semantic_tokens(&Json::Null, &types, &modifiers)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn code_action_and_semantic_token_requests() {
+        let (mut client, written, tx) = test_client();
+        let seen = fake_server(written.clone(), tx, |method| match method {
+            "initialize" => Json::parse(
+                r#"{"capabilities":{
+                     "codeActionProvider":{"codeActionKinds":["quickfix"]},
+                     "executeCommandProvider":{"commands":["fix.all"]},
+                     "semanticTokensProvider":{
+                       "legend":{"tokenTypes":["keyword","variable"],
+                                 "tokenModifiers":["declaration"]},
+                       "full":true}},
+                   "serverInfo":{"name":"fake-actions"}}"#,
+            )
+            .unwrap(),
+            "textDocument/codeAction" => Json::parse(
+                r#"[{"title":"Fix all","kind":"source.fixAll",
+                     "command":{"title":"Fix all","command":"fix.all","arguments":[]}}]"#,
+            )
+            .unwrap(),
+            "textDocument/semanticTokens/full" => Json::parse(r#"{"data":[0,0,2,0,1]}"#).unwrap(),
+            _ => Json::Null,
+        });
+        client.initialize(None, Duration::from_secs(5)).unwrap();
+        assert!(client.supports_code_actions());
+        assert!(client.supports_execute_command());
+        assert!(client.supports_semantic_tokens());
+        // Advertised honestly: code actions + semantic tokens
+        // claimed, resolve not claimed.
+        let init = seen.lock().unwrap()[0].clone();
+        let text_doc = init
+            .get("params")
+            .unwrap()
+            .get("capabilities")
+            .unwrap()
+            .get("textDocument")
+            .unwrap()
+            .clone();
+        assert!(text_doc.get("codeAction").is_some());
+        assert!(text_doc.get("semanticTokens").is_some());
+        assert_eq!(
+            text_doc.get("codeAction").unwrap().get("resolveSupport"),
+            None
+        );
+
+        let uri = "file:///a.rs";
+        let diag = Diagnostic {
+            range: Range {
+                start: Position {
+                    line: 0,
+                    character: 0,
+                },
+                end: Position {
+                    line: 0,
+                    character: 2,
+                },
+            },
+            severity: Severity::Warning,
+            code: Some("unused".into()),
+            source: Some("fake".into()),
+            message: "unused variable".into(),
+        };
+        let far = Diagnostic {
+            range: Range {
+                start: Position {
+                    line: 9,
+                    character: 0,
+                },
+                end: Position {
+                    line: 9,
+                    character: 1,
+                },
+            },
+            ..diag.clone()
+        };
+        let actions = client
+            .code_actions(uri, diag.range, &[diag, far], Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(actions.actions.len(), 1);
+        // Only the overlapping diagnostic went as context.
+        std::thread::sleep(Duration::from_millis(30));
+        let request = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|m| m.get("method").and_then(Json::as_str) == Some("textDocument/codeAction"))
+            .unwrap()
+            .clone();
+        let context = request
+            .get("params")
+            .unwrap()
+            .get("context")
+            .unwrap()
+            .clone();
+        assert_eq!(
+            context
+                .get("diagnostics")
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        // Execute the picked command.
+        let command = actions.actions[0].command.clone().unwrap();
+        client
+            .execute_command(&command, Duration::from_secs(5))
+            .unwrap();
+        // Semantic tokens decode through the server legend.
+        let tokens = client.semantic_tokens(uri, Duration::from_secs(5)).unwrap();
+        assert_eq!(tokens.len(), 1);
+        assert_eq!(tokens[0].type_name(), "keyword");
     }
 }

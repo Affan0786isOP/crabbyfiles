@@ -229,7 +229,7 @@ struct App {
     /// World-clock city search (name/country substring).
     city_query: String,
     city_search_focus: bool,
-    /// World-clock list page (the 85-city catalogue does not
+    /// World-clock list page (the 88-city catalogue does not
     /// fit one screen; Prev/Next page through it).
     city_page: usize,
     // Custom timer

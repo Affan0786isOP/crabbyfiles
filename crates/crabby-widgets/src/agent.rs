@@ -780,7 +780,7 @@ mod tests {
         let mut api = AgentApi::new(Board::starter(), perms);
         let (health, layout) = api.board_summary(NOW).unwrap();
         assert_eq!(health.widget_count, 8);
-        assert_eq!(health.providerless_ids.len(), 2);
+        assert!(health.providerless_ids.is_empty());
         assert_eq!(layout.rows, 4);
         let (placements, order) = api.get_layout(NOW).unwrap();
         assert_eq!(placements.len(), 8);

@@ -2238,6 +2238,822 @@ impl AgentApi {
         result
     }
 
+    // ---- Leap-17..23 agent wiring ----
+    // The Leap-17..23 libraries shipped library-only: no agent
+    // verb reached them, and `modular`/`string_metric`/
+    // `coin_change` were callable but missing from `actions()`
+    // (false-ready in reverse: real capability, unadvertised).
+    // Every verb below follows the established pattern: read
+    // gate, bounded typed-text parsing (length caps before any
+    // allocation sized by the input, non-finite numbers refused
+    // even though `f64::from_str` accepts `inf`/`NaN`), the
+    // library's own `None` refusal surfaced as a typed error
+    // (never a fabricated value), and an audit entry carrying
+    // input lengths only, never caller content.
+
+    /// Solve a DIMACS CNF formula (Leap-17 DPLL). Returns
+    /// `("satisfiable", model, nodes)`, `("unsatisfiable", [],
+    /// nodes)`, or `("unknown", [], nodes)` when the node budget
+    /// is spent — `unknown` is reported honestly, never as
+    /// unsatisfiable.
+    pub fn sat_solve(
+        &mut self,
+        dimacs: &str,
+        node_budget: u64,
+        now: i64,
+    ) -> Result<(String, Vec<bool>, u64), String> {
+        self.read_gate("sat_solve", now)?;
+        let result = (|| {
+            if dimacs.len() > 1_000_000 {
+                return Err("input too long".to_string());
+            }
+            let cnf = crate::leap17::cnf_from_dimacs(dimacs)
+                .ok_or_else(|| "invalid DIMACS CNF".to_string())?;
+            let solved = crate::leap17::solve_sat(&cnf, node_budget)
+                .ok_or_else(|| "invalid formula or node budget".to_string())?;
+            Ok(match solved.outcome {
+                crate::leap17::SatOutcome::Satisfiable(model) => {
+                    ("satisfiable".to_string(), model, solved.nodes)
+                }
+                crate::leap17::SatOutcome::Unsatisfiable => {
+                    ("unsatisfiable".to_string(), Vec::new(), solved.nodes)
+                }
+                crate::leap17::SatOutcome::Unknown => {
+                    ("unknown".to_string(), Vec::new(), solved.nodes)
+                }
+            })
+        })();
+        self.log(
+            now,
+            "sat_solve",
+            format!("dimacs text len {}, budget {node_budget}", dimacs.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Count models of a DIMACS CNF formula (Leap-17) up to
+    /// `cap`; `exact` is false when the cap or node budget
+    /// stopped the count early, so a capped count is never
+    /// presented as the true total.
+    pub fn sat_count(
+        &mut self,
+        dimacs: &str,
+        cap: u64,
+        node_budget: u64,
+        now: i64,
+    ) -> Result<(u64, bool, u64), String> {
+        self.read_gate("sat_count", now)?;
+        let result = (|| {
+            if dimacs.len() > 1_000_000 {
+                return Err("input too long".to_string());
+            }
+            let cnf = crate::leap17::cnf_from_dimacs(dimacs)
+                .ok_or_else(|| "invalid DIMACS CNF".to_string())?;
+            let counted = crate::leap17::count_sat_models(&cnf, cap, node_budget)
+                .ok_or_else(|| "invalid formula, cap, or node budget".to_string())?;
+            Ok((counted.count, counted.exact, counted.nodes))
+        })();
+        self.log(
+            now,
+            "sat_count",
+            format!("dimacs text len {}, cap {cap}", dimacs.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Seeded k-means (Leap-17) over points typed
+    /// `x,y;x,y;...` (any consistent dimension). Returns
+    /// `(labels, cluster_sizes, inertia, converged)`; the seed
+    /// makes the result reproducible, and non-convergence within
+    /// the iteration cap is reported, not hidden.
+    pub fn kmeans(
+        &mut self,
+        points: &str,
+        clusters: usize,
+        seed: u64,
+        now: i64,
+    ) -> Result<(Vec<usize>, Vec<usize>, f64, bool), String> {
+        self.read_gate("kmeans", now)?;
+        let result = (|| {
+            let data = parse_point_rows(points)?;
+            let fitted = crate::leap17::kmeans(&data, clusters, 300, seed)
+                .ok_or_else(|| "invalid points or cluster count".to_string())?;
+            if !fitted.inertia.is_finite() {
+                return Err("k-means inertia overflowed".to_string());
+            }
+            Ok((
+                fitted.labels,
+                fitted.cluster_sizes,
+                fitted.inertia,
+                fitted.converged,
+            ))
+        })();
+        self.log(
+            now,
+            "kmeans",
+            format!("points text len {}, clusters {clusters}", points.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Vietoris–Rips persistent homology (Leap-17) of points
+    /// typed `x,y;x,y;...`: Betti numbers at `scale`, the total
+    /// bar count, and total H1 persistence. Essential (infinite)
+    /// bars contribute to Betti numbers but not to the finite
+    /// persistence sum.
+    pub fn persistence_betti(
+        &mut self,
+        points: &str,
+        scale: f64,
+        now: i64,
+    ) -> Result<(Vec<usize>, usize, f64), String> {
+        self.read_gate("persistence_betti", now)?;
+        let result = (|| {
+            let data = parse_point_rows(points)?;
+            let computed = crate::leap17::vietoris_rips_persistence(&data, None)
+                .ok_or_else(|| "invalid point cloud".to_string())?;
+            let betti = crate::leap17::betti_numbers_at(&computed.bars, scale)
+                .ok_or_else(|| "scale must be finite and non-negative".to_string())?;
+            let h1 = crate::leap17::total_persistence(&computed.bars, 1, 1.0)
+                .ok_or_else(|| "persistence sum overflowed".to_string())?;
+            Ok((betti, computed.bars.len(), h1))
+        })();
+        self.log(
+            now,
+            "persistence_betti",
+            format!("points text len {}, scale {scale}", points.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Clenshaw–Curtis integral (Leap-18) of an expression in
+    /// `x` (radians) over `[a, b]` at Chebyshev order `order`.
+    /// The expression is length/depth capped exactly like
+    /// `evaluate`, and a non-finite sample anywhere on the grid
+    /// refuses the whole integral instead of integrating around
+    /// a pole.
+    pub fn clenshaw_curtis(
+        &mut self,
+        expr: &str,
+        a: f64,
+        b: f64,
+        order: usize,
+        now: i64,
+    ) -> Result<f64, String> {
+        self.read_gate("clenshaw_curtis", now)?;
+        let result = (|| {
+            if expr.len() > MAX_EXPRESSION_BYTES || recursion_depth(expr) > MAX_EXPRESSION_DEPTH {
+                return Err("expression too large or too deeply nested".to_string());
+            }
+            let grid = crate::leap18::cheb_lobatto_grid(order)
+                .ok_or_else(|| "invalid Chebyshev order".to_string())?;
+            let mut values = Vec::with_capacity(grid.len());
+            for t in grid {
+                let x = 0.5 * (a + b) + 0.5 * (b - a) * t;
+                let v = evaluate_with_x_for_agent(expr, x)
+                    .ok_or_else(|| "expression is not finite on the grid".to_string())?;
+                values.push(v);
+            }
+            // A pole landing near (not on) a grid node samples
+            // as one enormous value among modest neighbours
+            // (1/x on [-1, 1] at order 16 hits x ~ 6e-17).
+            // Integrating that would return grid noise as fact,
+            // so a sample dwarfing the median by 1e9x refuses.
+            let mut magnitudes: Vec<f64> = values.iter().map(|v| v.abs()).collect();
+            magnitudes.sort_by(|x, y| x.partial_cmp(y).unwrap());
+            let median = magnitudes[magnitudes.len() / 2];
+            let peak = magnitudes[magnitudes.len() - 1];
+            if peak > 1e12 && peak > 1e9 * median.max(1e-300) {
+                return Err("expression appears singular on the interval".to_string());
+            }
+            crate::leap18::clenshaw_curtis_integrate(&values, a, b)
+                .ok_or_else(|| "invalid interval or samples".to_string())
+        })();
+        self.log(
+            now,
+            "clenshaw_curtis",
+            format!("expr text len {}, [{a}, {b}], order {order}", expr.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Standard bivariate normal CDF `P(X <= h, Y <= k)` with
+    /// correlation `rho` (Leap-18). `|rho| >= 1` is refused
+    /// rather than clamped to a degenerate answer.
+    pub fn bivariate_normal(&mut self, h: f64, k: f64, rho: f64, now: i64) -> Result<f64, String> {
+        self.read_gate("bivariate_normal", now)?;
+        let result = crate::leap18::bivariate_normal_cdf(h, k, rho)
+            .ok_or_else(|| "need finite h, k and |rho| < 1".to_string());
+        self.log(
+            now,
+            "bivariate_normal",
+            format!("h {h}, k {k}, rho {rho}"),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Ear-clipping triangulation (Leap-18) of a simple polygon
+    /// typed `x,y;x,y;...`, as index triples into the input.
+    /// Self-intersecting polygons are refused.
+    pub fn polygon_triangulate(
+        &mut self,
+        points: &str,
+        now: i64,
+    ) -> Result<Vec<[usize; 3]>, String> {
+        self.read_gate("polygon_triangulate", now)?;
+        let result = (|| {
+            let rows = parse_point_rows(points)?;
+            let mut polygon = Vec::with_capacity(rows.len());
+            for row in rows {
+                if row.len() != 2 {
+                    return Err("polygon points must be x,y pairs".to_string());
+                }
+                polygon.push(crate::leap8::Point {
+                    x: row[0],
+                    y: row[1],
+                });
+            }
+            crate::leap18::ear_clip_triangulation(&polygon)
+                .ok_or_else(|| "not a simple polygon".to_string())
+        })();
+        self.log(
+            now,
+            "polygon_triangulate",
+            format!("points text len {}", points.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Leap-19 special functions by name: `airy_ai`, `airy_bi`,
+    /// `airy_ai_prime`, `airy_bi_prime`, `fresnel_c`,
+    /// `fresnel_s`, `expint_e1`, `sine_integral`,
+    /// `cosine_integral`, `dawson`, `dirichlet_eta`,
+    /// `elliptic_k`, `elliptic_e` (parameter `m`). Outside a
+    /// function's documented domain this errors; it never
+    /// extrapolates a series past where it is accurate.
+    pub fn special_function(&mut self, kind: &str, x: f64, now: i64) -> Result<f64, String> {
+        self.read_gate("special_function", now)?;
+        let result = (|| {
+            if kind.len() > 64 {
+                return Err("unknown special function".to_string());
+            }
+            let value = match kind {
+                "airy_ai" => crate::leap19::airy_ai(x),
+                "airy_bi" => crate::leap19::airy_bi(x),
+                "airy_ai_prime" => crate::leap19::airy_ai_prime(x),
+                "airy_bi_prime" => crate::leap19::airy_bi_prime(x),
+                "fresnel_c" => crate::leap19::fresnel_c(x),
+                "fresnel_s" => crate::leap19::fresnel_s(x),
+                "expint_e1" => crate::leap19::expint_e1(x),
+                "sine_integral" => crate::leap19::sine_integral(x),
+                "cosine_integral" => crate::leap19::cosine_integral(x),
+                "dawson" => crate::leap19::dawson_integral(x),
+                "dirichlet_eta" => crate::leap19::dirichlet_eta(x),
+                "elliptic_k" => crate::leap19::elliptic_k(x),
+                "elliptic_e" => crate::leap19::elliptic_e(x),
+                _ => return Err("unknown special function".to_string()),
+            };
+            value.ok_or_else(|| format!("{kind} is undefined there"))
+        })();
+        self.log(
+            now,
+            "special_function",
+            format!("kind text len {}, x {x}", kind.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Non-negative least squares (Leap-19 Lawson–Hanson):
+    /// matrix rows typed `a,b;c,d;...`, right-hand side `b` as
+    /// a comma list. Returns `(x, residual_norm)` with every
+    /// `x[i] >= 0` by construction.
+    pub fn nnls(&mut self, matrix: &str, rhs: &str, now: i64) -> Result<(Vec<f64>, f64), String> {
+        self.read_gate("nnls", now)?;
+        let result = (|| {
+            let rows = parse_point_rows(matrix)?;
+            let b = parse_f64_list(rhs)?;
+            crate::leap19::nnls(&rows, &b)
+                .ok_or_else(|| "invalid matrix or right-hand side".to_string())
+        })();
+        self.log(
+            now,
+            "nnls",
+            format!(
+                "matrix text len {}, rhs text len {}",
+                matrix.len(),
+                rhs.len()
+            ),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Bin packing (Leap-19): first-fit-decreasing bins (item
+    /// indices) plus the exact optimum bin count when the item
+    /// count is within the exact search cap (`None` above it —
+    /// the heuristic count is never labelled optimal).
+    pub fn bin_packing(
+        &mut self,
+        items: &str,
+        capacity: f64,
+        now: i64,
+    ) -> Result<(Vec<Vec<usize>>, Option<usize>), String> {
+        self.read_gate("bin_packing", now)?;
+        let result = (|| {
+            let sizes = parse_f64_list(items)?;
+            let bins = crate::leap19::bin_packing_ffd(&sizes, capacity)
+                .ok_or_else(|| "invalid item sizes or capacity".to_string())?;
+            let exact = crate::leap19::bin_packing_exact(&sizes, capacity);
+            Ok((bins, exact))
+        })();
+        self.log(
+            now,
+            "bin_packing",
+            format!("items text len {}, capacity {capacity}", items.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Regular-expression match (Leap-20 Thompson NFA; regular
+    /// core only, no backreferences): full match of `text`, or
+    /// with `search` the leftmost-longest match as a byte range
+    /// (`None` inside `Ok` when there is no match; `Err` only
+    /// for an invalid/oversized pattern or text).
+    pub fn regex_match(
+        &mut self,
+        pattern: &str,
+        text: &str,
+        search: bool,
+        now: i64,
+    ) -> Result<Option<(usize, usize)>, String> {
+        self.read_gate("regex_match", now)?;
+        let result = (|| {
+            if pattern.len() > 4096 || text.len() > 100_000 {
+                return Err("pattern or text too long".to_string());
+            }
+            if search {
+                crate::leap20::regex_search(pattern, text)
+                    .ok_or_else(|| "invalid pattern or text".to_string())
+            } else {
+                let matched = crate::leap20::regex_full_match(pattern, text)
+                    .ok_or_else(|| "invalid pattern or text".to_string())?;
+                Ok(matched.then_some((0, text.len())))
+            }
+        })();
+        self.log(
+            now,
+            "regex_match",
+            format!(
+                "pattern text len {}, text len {}, search {search}",
+                pattern.len(),
+                text.len()
+            ),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Divisor apportionment (Leap-20): `votes` comma list,
+    /// `seats` total, method one of `jefferson`, `webster`,
+    /// `huntington_hill`, `adams`, `hamilton`. The returned
+    /// seats always sum to `seats`.
+    pub fn apportion(
+        &mut self,
+        votes: &str,
+        seats: usize,
+        method: &str,
+        now: i64,
+    ) -> Result<Vec<usize>, String> {
+        self.read_gate("apportion", now)?;
+        let result = (|| {
+            let counts = parse_u64_list(votes)?;
+            let method = match method {
+                "jefferson" => crate::leap20::ApportionmentMethod::Jefferson,
+                "webster" => crate::leap20::ApportionmentMethod::Webster,
+                "huntington_hill" => crate::leap20::ApportionmentMethod::HuntingtonHill,
+                "adams" => crate::leap20::ApportionmentMethod::Adams,
+                "hamilton" => crate::leap20::ApportionmentMethod::Hamilton,
+                _ => return Err("unknown apportionment method".to_string()),
+            };
+            crate::leap20::apportion(&counts, seats, method)
+                .ok_or_else(|| "invalid votes or seat count".to_string())
+        })();
+        self.log(
+            now,
+            "apportion",
+            format!("votes text len {}, seats {seats}", votes.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Gauss–Legendre quadrature rule (Leap-20 Golub–Welsch)
+    /// of order `n` on `[-1, 1]`: `(nodes, weights)`, weights
+    /// summing to 2.
+    pub fn gauss_legendre_rule(
+        &mut self,
+        n: usize,
+        now: i64,
+    ) -> Result<(Vec<f64>, Vec<f64>), String> {
+        self.read_gate("gauss_legendre_rule", now)?;
+        let result = crate::leap20::gauss_legendre(n)
+            .ok_or_else(|| "order outside the supported range".to_string());
+        self.log(
+            now,
+            "gauss_legendre_rule",
+            format!("order {n}"),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Elliptic Kepler equation (Leap-20): eccentric anomaly
+    /// for mean anomaly (radians) and eccentricity in `[0, 1)`.
+    pub fn kepler(
+        &mut self,
+        mean_anomaly: f64,
+        eccentricity: f64,
+        now: i64,
+    ) -> Result<f64, String> {
+        self.read_gate("kepler", now)?;
+        let result = crate::leap20::kepler_solve_elliptic(mean_anomaly, eccentricity)
+            .ok_or_else(|| "need finite mean anomaly and eccentricity in [0, 1)".to_string());
+        self.log(
+            now,
+            "kepler",
+            format!("mean {mean_anomaly}, ecc {eccentricity}"),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// SHA-256 hex digest (Leap-21 from-scratch reference
+    /// implementation; not constant-time, so not for secret
+    /// comparison). The audit entry records only the input
+    /// length, never the content or the digest.
+    pub fn sha256_hex(&mut self, text: &str, now: i64) -> Result<String, String> {
+        self.read_gate("sha256_hex", now)?;
+        let result = if text.len() > 1_000_000 {
+            Err("input too long".to_string())
+        } else {
+            crate::leap21::sha256_hex(text.as_bytes()).ok_or_else(|| "input too long".to_string())
+        };
+        self.log(
+            now,
+            "sha256_hex",
+            format!("text len {}", text.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Suffix array (Leap-21) of the text's bytes.
+    pub fn suffix_array(&mut self, text: &str, now: i64) -> Result<Vec<usize>, String> {
+        self.read_gate("suffix_array", now)?;
+        let result = if text.len() > 100_000 {
+            Err("input too long".to_string())
+        } else {
+            crate::leap21::suffix_array(text.as_bytes()).ok_or_else(|| "input too long".to_string())
+        };
+        self.log(
+            now,
+            "suffix_array",
+            format!("text len {}", text.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Permutation sign and order (Leap-21) for a permutation
+    /// typed as a comma list of `0..n-1` in some order. A
+    /// non-permutation (duplicate/missing index) is refused.
+    pub fn permutation_info(&mut self, permutation: &str, now: i64) -> Result<(i32, u128), String> {
+        self.read_gate("permutation_info", now)?;
+        let result = (|| {
+            let perm = parse_usize_list(permutation)?;
+            let sign = crate::leap21::perm_sign(&perm)
+                .ok_or_else(|| "not a permutation of 0..n-1".to_string())?;
+            let order = crate::leap21::perm_order(&perm)
+                .ok_or_else(|| "permutation order overflowed".to_string())?;
+            Ok((sign, order))
+        })();
+        self.log(
+            now,
+            "permutation_info",
+            format!("permutation text len {}", permutation.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Exact binary knapsack (Leap-21 branch-and-bound):
+    /// integer `weights`/`values` comma lists and `capacity`.
+    /// Returns `(best_value, chosen_indices)`; the value is
+    /// exact (`i128`), and exhausting the node budget is an
+    /// error, never a suboptimal answer labelled exact.
+    pub fn binary_knapsack(
+        &mut self,
+        weights: &str,
+        values: &str,
+        capacity: i64,
+        now: i64,
+    ) -> Result<(i128, Vec<usize>), String> {
+        self.read_gate("binary_knapsack", now)?;
+        let result = (|| {
+            let weights = parse_i64_list(weights)?;
+            let values = parse_i64_list(values)?;
+            let (best, chosen, _nodes) =
+                crate::leap21::binary_knapsack_bb(&weights, &values, capacity, 200_000)
+                    .ok_or_else(|| "invalid items/capacity or node budget exhausted".to_string())?;
+            Ok((best, chosen))
+        })();
+        self.log(
+            now,
+            "binary_knapsack",
+            format!(
+                "weights text len {}, values text len {}, capacity {capacity}",
+                weights.len(),
+                values.len()
+            ),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Economic order quantity (Leap-22): returns
+    /// `(order_quantity, orders_per_year, cycle_years,
+    /// annual_relevant_cost, reorder_point)`.
+    pub fn eoq(
+        &mut self,
+        annual_demand: f64,
+        order_cost: f64,
+        holding_cost: f64,
+        lead_time_years: f64,
+        now: i64,
+    ) -> Result<(f64, f64, f64, f64, f64), String> {
+        self.read_gate("eoq", now)?;
+        let result = crate::leap22::eoq(annual_demand, order_cost, holding_cost, lead_time_years)
+            .map(|r| {
+                (
+                    r.order_quantity,
+                    r.orders_per_year,
+                    r.cycle_years,
+                    r.annual_relevant_cost,
+                    r.reorder_point,
+                )
+            })
+            .ok_or_else(|| "EOQ inputs must be positive and finite".to_string());
+        self.log(
+            now,
+            "eoq",
+            format!("demand {annual_demand}, order {order_cost}, holding {holding_cost}"),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Newsvendor optimum (Leap-22, normal demand): returns
+    /// `(critical_fractile, order_quantity, expected_sales,
+    /// expected_leftover, expected_shortage, expected_profit)`.
+    pub fn newsvendor(
+        &mut self,
+        mean: f64,
+        sd: f64,
+        price: f64,
+        cost: f64,
+        salvage: f64,
+        now: i64,
+    ) -> Result<(f64, f64, f64, f64, f64, f64), String> {
+        self.read_gate("newsvendor", now)?;
+        let result = crate::leap22::newsvendor_normal(mean, sd, price, cost, salvage)
+            .map(|r| {
+                (
+                    r.critical_fractile,
+                    r.order_quantity,
+                    r.expected_sales,
+                    r.expected_leftover,
+                    r.expected_shortage,
+                    r.expected_profit,
+                )
+            })
+            .ok_or_else(|| "invalid newsvendor inputs".to_string());
+        self.log(
+            now,
+            "newsvendor",
+            format!("mean {mean}, sd {sd}, price {price}, cost {cost}"),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// SIR final attack rate (Leap-22): fraction ever infected
+    /// for basic reproduction number `r0`, initial susceptible
+    /// fraction `s0`, and initial removed fraction.
+    pub fn sir_final_size(
+        &mut self,
+        r0: f64,
+        s0: f64,
+        removed0: f64,
+        now: i64,
+    ) -> Result<f64, String> {
+        self.read_gate("sir_final_size", now)?;
+        let result = crate::leap22::sir_final_attack_rate(r0, s0, removed0)
+            .ok_or_else(|| "invalid SIR parameters".to_string());
+        self.log(
+            now,
+            "sir_final_size",
+            format!("r0 {r0}, s0 {s0}, removed0 {removed0}"),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Welch PSD peak (Leap-22): dominant frequency and its
+    /// power spectral density for a comma-list signal sampled
+    /// at `sample_rate`, Hann window, segment length
+    /// `segment_len`, 50% overlap. The DC bin is skipped so a
+    /// mean offset is never reported as the signal peak.
+    pub fn welch_peak(
+        &mut self,
+        signal: &str,
+        sample_rate: f64,
+        segment_len: usize,
+        now: i64,
+    ) -> Result<(f64, f64), String> {
+        self.read_gate("welch_peak", now)?;
+        let result = (|| {
+            let samples = parse_f64_list(signal)?;
+            let (freqs, psd) = crate::leap22::welch_psd(
+                &samples,
+                sample_rate,
+                segment_len,
+                0.5,
+                crate::leap9::Window::Hann,
+            )
+            .ok_or_else(|| "invalid signal, sample rate, or segment length".to_string())?;
+            let mut best: Option<(f64, f64)> = None;
+            for (f, p) in freqs.iter().zip(psd.iter()).skip(1) {
+                if best.map(|(_, bp)| *p > bp).unwrap_or(true) {
+                    best = Some((*f, *p));
+                }
+            }
+            best.ok_or_else(|| "signal too short for a spectrum".to_string())
+        })();
+        self.log(
+            now,
+            "welch_peak",
+            format!("signal text len {}, rate {sample_rate}", signal.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Monotone cubic (PCHIP, Leap-23) value and derivative at
+    /// `x` for nodes `xs`/`ys` comma lists. Extrapolation
+    /// outside the node range is refused.
+    pub fn pchip_eval(
+        &mut self,
+        xs: &str,
+        ys: &str,
+        x: f64,
+        now: i64,
+    ) -> Result<(f64, f64), String> {
+        self.read_gate("pchip_eval", now)?;
+        let result = (|| {
+            let xs = parse_f64_list(xs)?;
+            let ys = parse_f64_list(ys)?;
+            let curve = crate::leap23::Pchip::new(&xs, &ys).ok_or_else(|| {
+                "nodes must be strictly increasing with matching values".to_string()
+            })?;
+            let value = curve
+                .eval(x)
+                .ok_or_else(|| "x outside the node range".to_string())?;
+            let slope = curve
+                .derivative(x)
+                .ok_or_else(|| "x outside the node range".to_string())?;
+            Ok((value, slope))
+        })();
+        self.log(
+            now,
+            "pchip_eval",
+            format!("xs text len {}, ys text len {}, x {x}", xs.len(), ys.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Mohr's circle (Leap-23 plane stress): returns `(center,
+    /// radius, sigma1, sigma2, tau_max_in_plane,
+    /// tau_max_absolute, theta_p_rad)`.
+    pub fn mohr_circle(
+        &mut self,
+        sigma_x: f64,
+        sigma_y: f64,
+        tau_xy: f64,
+        now: i64,
+    ) -> Result<(f64, f64, f64, f64, f64, f64, f64), String> {
+        self.read_gate("mohr_circle", now)?;
+        let result = crate::leap23::mohr_circle(sigma_x, sigma_y, tau_xy)
+            .map(|m| {
+                (
+                    m.center,
+                    m.radius,
+                    m.sigma1,
+                    m.sigma2,
+                    m.tau_max_in_plane,
+                    m.tau_max_absolute,
+                    m.theta_p_rad,
+                )
+            })
+            .ok_or_else(|| "stresses must be finite and in range".to_string());
+        self.log(
+            now,
+            "mohr_circle",
+            format!("sigma_x {sigma_x}, sigma_y {sigma_y}, tau {tau_xy}"),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Dew point (Leap-23 Magnus psychrometrics) in °C for air
+    /// temperature °C and relative humidity as a fraction in
+    /// `(0, 1]`.
+    pub fn dew_point(
+        &mut self,
+        temp_c: f64,
+        relative_humidity: f64,
+        now: i64,
+    ) -> Result<f64, String> {
+        self.read_gate("dew_point", now)?;
+        let result = crate::leap23::psychro_dew_point_c(temp_c, relative_humidity)
+            .ok_or_else(|| "need temp in [-60, 80] C and humidity in (0, 1]".to_string());
+        self.log(
+            now,
+            "dew_point",
+            format!("temp {temp_c}, rh {relative_humidity}"),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Colebrook pipe friction factor (Leap-23) for Reynolds
+    /// number, roughness and diameter (same length units). The
+    /// transitional Reynolds band is refused rather than
+    /// interpolated, matching the library.
+    pub fn pipe_friction(
+        &mut self,
+        reynolds: f64,
+        roughness: f64,
+        diameter: f64,
+        now: i64,
+    ) -> Result<f64, String> {
+        self.read_gate("pipe_friction", now)?;
+        let result = crate::leap23::pipe_friction_factor_colebrook(reynolds, roughness, diameter)
+            .ok_or_else(|| "invalid or transitional-regime flow inputs".to_string());
+        self.log(
+            now,
+            "pipe_friction",
+            format!("re {reynolds}, roughness {roughness}, diameter {diameter}"),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
     /// Read-only health summary: counts, caps and policy flags
     /// only — never expression/history content — so a readonly
     /// caller can tell the facade is alive and bounded without
@@ -2965,6 +3781,325 @@ impl AgentApi {
                 },
             ),
             ActionInfo::new(
+                "modular",
+                "Modular arithmetic helper (inverse/power/root)",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "string_metric",
+                "String distance/similarity metric",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "coin_change",
+                "Optimal coin change",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "sat_solve",
+                "Solve a DIMACS CNF formula (DPLL)",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "sat_count",
+                "Count DIMACS CNF models up to a cap",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "kmeans",
+                "Seeded k-means clustering",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "persistence_betti",
+                "Vietoris-Rips Betti numbers and H1 persistence",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "clenshaw_curtis",
+                "Clenshaw-Curtis integral of an expression",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "bivariate_normal",
+                "Bivariate normal CDF",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "polygon_triangulate",
+                "Ear-clipping polygon triangulation",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "special_function",
+                "Leap-19 special function by name",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "nnls",
+                "Non-negative least squares",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "bin_packing",
+                "Bin packing (FFD plus exact optimum when capped-in)",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "regex_match",
+                "Regular-expression full match or search",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "apportion",
+                "Divisor apportionment of seats",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "gauss_legendre_rule",
+                "Gauss-Legendre quadrature rule",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "kepler",
+                "Elliptic Kepler equation",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "sha256_hex",
+                "SHA-256 hex digest (reference, not constant-time)",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "suffix_array",
+                "Suffix array of text bytes",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "permutation_info",
+                "Permutation sign and order",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "binary_knapsack",
+                "Exact binary knapsack",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "eoq",
+                "Economic order quantity",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "newsvendor",
+                "Newsvendor optimum (normal demand)",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "sir_final_size",
+                "SIR final attack rate",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "welch_peak",
+                "Welch PSD dominant frequency",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "pchip_eval",
+                "Monotone cubic (PCHIP) value and derivative",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "mohr_circle",
+                "Mohr's circle plane stress",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "dew_point",
+                "Dew point from temperature and humidity",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "pipe_friction",
+                "Colebrook pipe friction factor",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
                 "clear_history",
                 "Clear the calculation history tape",
                 self.permissions.can_control,
@@ -3055,6 +4190,80 @@ impl AgentApi {
     pub fn audit(&self) -> &[AuditEntry] {
         &self.audit
     }
+}
+
+/// Bounded typed-list parsing for the Leap-17..23 agent verbs.
+/// Length is capped before splitting, empty entries (including
+/// trailing separators) are refused rather than skipped, and
+/// non-finite floats are refused even though `f64::from_str`
+/// accepts `inf`/`NaN` — a silently dropped or infinite entry
+/// would change the problem being solved.
+const MAX_AGENT_LIST_BYTES: usize = 64 * 1024;
+
+fn parse_f64_list(text: &str) -> Result<Vec<f64>, String> {
+    if text.len() > MAX_AGENT_LIST_BYTES || text.trim().is_empty() {
+        return Err("expected a comma-separated number list".to_string());
+    }
+    let mut out = Vec::new();
+    for part in text.split(',') {
+        let value: f64 = part
+            .trim()
+            .parse()
+            .map_err(|_| "entries must be numbers".to_string())?;
+        if !value.is_finite() {
+            return Err("entries must be finite numbers".to_string());
+        }
+        out.push(value);
+    }
+    Ok(out)
+}
+
+fn parse_i64_list(text: &str) -> Result<Vec<i64>, String> {
+    if text.len() > MAX_AGENT_LIST_BYTES || text.trim().is_empty() {
+        return Err("expected a comma-separated integer list".to_string());
+    }
+    text.split(',')
+        .map(|part| {
+            part.trim()
+                .parse::<i64>()
+                .map_err(|_| "entries must be integers".to_string())
+        })
+        .collect()
+}
+
+fn parse_u64_list(text: &str) -> Result<Vec<u64>, String> {
+    if text.len() > MAX_AGENT_LIST_BYTES || text.trim().is_empty() {
+        return Err("expected a comma-separated count list".to_string());
+    }
+    text.split(',')
+        .map(|part| {
+            part.trim()
+                .parse::<u64>()
+                .map_err(|_| "entries must be non-negative integers".to_string())
+        })
+        .collect()
+}
+
+fn parse_usize_list(text: &str) -> Result<Vec<usize>, String> {
+    if text.len() > MAX_AGENT_LIST_BYTES || text.trim().is_empty() {
+        return Err("expected a comma-separated index list".to_string());
+    }
+    text.split(',')
+        .map(|part| {
+            part.trim()
+                .parse::<usize>()
+                .map_err(|_| "entries must be non-negative integers".to_string())
+        })
+        .collect()
+}
+
+/// Rows of finite numbers: `a,b;c,d;...`. Ragged rows are left
+/// for the library entry point to refuse with its own caps.
+fn parse_point_rows(text: &str) -> Result<Vec<Vec<f64>>, String> {
+    if text.len() > MAX_AGENT_LIST_BYTES || text.trim().is_empty() {
+        return Err("expected rows typed a,b;c,d;...".to_string());
+    }
+    text.split(';').map(parse_f64_list).collect()
 }
 
 /// Replace control characters with spaces and truncate to
@@ -3922,5 +5131,207 @@ mod tests {
         assert!(denied.complex_roots("1,0,1", 1).is_err());
         assert!(denied.bspline_eval("0,0;1,1", 1, 0.5, 2).is_err());
         assert!(denied.gp_predict("0,1", "0,1", 1.0, 0.5, 3).is_err());
+    }
+    #[test]
+    fn leap17_18_agent_verbs() {
+        let mut api = AgentApi::new(Calculator::new(), AgentPermissions::read_only());
+        let (status, model, _) = api
+            .sat_solve("p cnf 2 2\n1 2 0\n-1 0\n", 10_000, 1)
+            .unwrap();
+        assert_eq!(status, "satisfiable");
+        assert_eq!(model, vec![false, true]);
+        let (status, model, _) = api.sat_solve("p cnf 1 2\n1 0\n-1 0\n", 10_000, 2).unwrap();
+        assert_eq!(status, "unsatisfiable");
+        assert!(model.is_empty());
+        assert!(api.sat_solve("not dimacs", 10, 3).is_err());
+        let (count, exact, _) = api
+            .sat_count("p cnf 2 2\n1 2 0\n-1 0\n", 100, 10_000, 4)
+            .unwrap();
+        assert_eq!((count, exact), (1, true));
+        // A cap of 1 on a 4-model formula reports inexact.
+        let (count, exact, _) = api.sat_count("p cnf 2 0\n", 1, 10_000, 5).unwrap();
+        assert_eq!(count, 1);
+        assert!(!exact);
+        let (labels, sizes, inertia, converged) =
+            api.kmeans("0,0;0.1,0;10,10;10.1,10", 2, 42, 6).unwrap();
+        assert_eq!(labels.len(), 4);
+        let mut sorted = sizes.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, vec![2, 2]);
+        assert!(inertia < 0.1 && converged);
+        assert!(api.kmeans("0,0;1", 2, 1, 7).is_err());
+        assert!(api.kmeans("0,0;inf,1", 1, 1, 8).is_err());
+        let (betti, bars, h1) = api.persistence_betti("0,0;1,0;1,1;0,1", 1.1, 9).unwrap();
+        assert_eq!(betti.first(), Some(&1));
+        assert_eq!(betti.get(1), Some(&1));
+        assert!(bars > 0 && h1 > 0.0);
+        assert!(api.persistence_betti("0,0;1,0", -1.0, 10).is_err());
+        let integral = api.clenshaw_curtis("exp(x)", 0.0, 1.0, 16, 11).unwrap();
+        assert!((integral - (std::f64::consts::E - 1.0)).abs() < 1e-10);
+        assert!(api.clenshaw_curtis("1/x", -1.0, 1.0, 16, 12).is_err());
+        assert!(api.clenshaw_curtis("exp(x)", 1.0, 0.0, 16, 13).is_err());
+        assert!((api.bivariate_normal(0.0, 0.0, 0.0, 14).unwrap() - 0.25).abs() < 1e-6);
+        assert!(api.bivariate_normal(0.0, 0.0, 1.0, 15).is_err());
+        let tris = api.polygon_triangulate("0,0;2,0;2,2;0,2", 16).unwrap();
+        assert_eq!(tris.len(), 2);
+        assert!(api.polygon_triangulate("0,0;2,2;2,0;0,2", 17).is_err());
+    }
+
+    #[test]
+    fn leap19_20_agent_verbs() {
+        let mut api = AgentApi::new(Calculator::new(), AgentPermissions::read_only());
+        let ai0 = api.special_function("airy_ai", 0.0, 1).unwrap();
+        assert!((ai0 - 0.355_028_053_887_817).abs() < 1e-12);
+        let k0 = api.special_function("elliptic_k", 0.0, 2).unwrap();
+        assert!((k0 - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
+        assert!(api.special_function("airy_ai", 100.0, 3).is_err());
+        assert!(api.special_function("nope", 0.0, 4).is_err());
+        let (x, residual) = api.nnls("1,0;0,1", "-1,2", 5).unwrap();
+        assert_eq!(x, vec![0.0, 2.0]);
+        assert!((residual - 1.0).abs() < 1e-12);
+        assert!(api.nnls("1,0;0,1", "1", 6).is_err());
+        let (bins, exact) = api.bin_packing("5,5,6,4", 10.0, 7).unwrap();
+        assert_eq!(bins.len(), 2);
+        assert_eq!(exact, Some(2));
+        assert!(api.bin_packing("11", 10.0, 8).is_err());
+        assert_eq!(
+            api.regex_match("a+b", "aaab", false, 9).unwrap(),
+            Some((0, 4))
+        );
+        assert_eq!(api.regex_match("a+b", "aaac", false, 10).unwrap(), None);
+        assert_eq!(
+            api.regex_match("b+", "aabbb", true, 11).unwrap(),
+            Some((2, 5))
+        );
+        assert!(api.regex_match("(", "x", false, 12).is_err());
+        assert_eq!(
+            api.apportion("60,40", 10, "jefferson", 13).unwrap(),
+            vec![6, 4]
+        );
+        let hamilton = api.apportion("53,33,14", 10, "hamilton", 14).unwrap();
+        assert_eq!(hamilton.iter().sum::<usize>(), 10);
+        assert!(api.apportion("60,40", 10, "nope", 15).is_err());
+        let (nodes, weights) = api.gauss_legendre_rule(2, 16).unwrap();
+        assert!((nodes[0] + 0.577_350_269_189_625_8).abs() < 1e-12);
+        assert!((weights.iter().sum::<f64>() - 2.0).abs() < 1e-12);
+        assert!(api.gauss_legendre_rule(0, 17).is_err());
+        assert_eq!(api.kepler(0.0, 0.5, 18).unwrap(), 0.0);
+        let ecc_anom = api.kepler(1.0, 0.5, 19).unwrap();
+        assert!((ecc_anom - 0.5 * ecc_anom.sin() - 1.0).abs() < 1e-10);
+        assert!(api.kepler(1.0, 1.0, 20).is_err());
+    }
+
+    #[test]
+    fn leap21_22_23_agent_verbs() {
+        let mut api = AgentApi::new(Calculator::new(), AgentPermissions::read_only());
+        assert_eq!(
+            api.sha256_hex("abc", 1).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        // Audit records length only, never the hashed content.
+        assert!(!api.audit()[0].detail.contains("abc"));
+        assert_eq!(
+            api.suffix_array("banana", 2).unwrap(),
+            vec![5, 3, 1, 0, 4, 2]
+        );
+        assert_eq!(api.permutation_info("1,0,2", 3).unwrap(), (-1, 2));
+        assert!(api.permutation_info("1,1,2", 4).is_err());
+        let (best, chosen) = api.binary_knapsack("2,3,4", "3,4,5", 5, 5).unwrap();
+        assert_eq!(best, 7);
+        assert_eq!(chosen, vec![0, 1]);
+        assert!(api.binary_knapsack("2,3", "3", 5, 6).is_err());
+        let (qty, _orders, _cycle, _cost, reorder) = api.eoq(1000.0, 50.0, 2.0, 0.1, 7).unwrap();
+        assert!((qty - 223.606_797_749_979).abs() < 1e-9);
+        assert!((reorder - 100.0).abs() < 1e-9);
+        assert!(api.eoq(-1.0, 50.0, 2.0, 0.1, 8).is_err());
+        let (fractile, order, ..) = api.newsvendor(100.0, 10.0, 10.0, 6.0, 2.0, 9).unwrap();
+        assert!((fractile - 0.5).abs() < 1e-12);
+        assert!((order - 100.0).abs() < 1e-9);
+        let attack = api.sir_final_size(2.0, 0.99, 0.0, 10).unwrap();
+        assert!(attack > 0.7 && attack < 0.9, "{attack}");
+        assert!(api.sir_final_size(2.0, 1.5, 0.0, 11).is_err());
+        let signal: Vec<String> = (0..256)
+            .map(|i| {
+                format!(
+                    "{}",
+                    (2.0 * std::f64::consts::PI * 8.0 * i as f64 / 256.0).sin()
+                )
+            })
+            .collect();
+        let (freq, power) = api.welch_peak(&signal.join(","), 256.0, 64, 12).unwrap();
+        assert!((freq - 8.0).abs() < 1e-9 && power > 0.0);
+        assert!(api.welch_peak("1,2,3", 256.0, 64, 13).is_err());
+        let (value, slope) = api.pchip_eval("0,1,2", "0,1,1", 0.5, 14).unwrap();
+        assert!(value > 0.0 && value < 1.0 && slope >= 0.0);
+        assert!(api.pchip_eval("0,1,2", "0,1,1", 3.0, 15).is_err());
+        let (center, radius, s1, s2, ..) = api.mohr_circle(10.0, 0.0, 0.0, 16).unwrap();
+        assert_eq!((center, radius, s1, s2), (5.0, 5.0, 10.0, 0.0));
+        assert!((api.dew_point(20.0, 1.0, 17).unwrap() - 20.0).abs() < 1e-9);
+        let dew = api.dew_point(20.0, 0.5, 18).unwrap();
+        assert!(dew > 9.0 && dew < 9.6, "{dew}");
+        assert!(api.dew_point(20.0, 0.0, 19).is_err());
+        let friction = api.pipe_friction(100_000.0, 0.0, 0.1, 20).unwrap();
+        assert!(friction > 0.015 && friction < 0.022, "{friction}");
+        // Transitional band is refused, not interpolated.
+        assert!(api.pipe_friction(3000.0, 0.0, 0.1, 21).is_err());
+    }
+
+    #[test]
+    fn leap17_23_actions_advertised_and_read_gated() {
+        let api = AgentApi::new(Calculator::new(), AgentPermissions::read_only());
+        let actions = api.actions();
+        for name in [
+            "modular",
+            "string_metric",
+            "coin_change",
+            "sat_solve",
+            "sat_count",
+            "kmeans",
+            "persistence_betti",
+            "clenshaw_curtis",
+            "bivariate_normal",
+            "polygon_triangulate",
+            "special_function",
+            "nnls",
+            "bin_packing",
+            "regex_match",
+            "apportion",
+            "gauss_legendre_rule",
+            "kepler",
+            "sha256_hex",
+            "suffix_array",
+            "permutation_info",
+            "binary_knapsack",
+            "eoq",
+            "newsvendor",
+            "sir_final_size",
+            "welch_peak",
+            "pchip_eval",
+            "mohr_circle",
+            "dew_point",
+            "pipe_friction",
+        ] {
+            assert!(
+                actions.iter().any(|a| a.name == name && a.allowed),
+                "{name} missing from actions()"
+            );
+        }
+        // No duplicate action names.
+        let mut names: Vec<&str> = actions.iter().map(|a| a.name).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), actions.len());
+        let mut denied = AgentApi::new(Calculator::new(), AgentPermissions::denied());
+        assert!(denied.sat_solve("p cnf 1 1\n1 0\n", 10, 1).is_err());
+        assert!(denied.kmeans("0,0;1,1", 1, 1, 2).is_err());
+        assert!(denied.bivariate_normal(0.0, 0.0, 0.0, 3).is_err());
+        assert!(denied.special_function("airy_ai", 0.0, 4).is_err());
+        assert!(denied.regex_match("a", "a", false, 5).is_err());
+        assert!(denied.sha256_hex("abc", 6).is_err());
+        assert!(denied.eoq(1000.0, 50.0, 2.0, 0.1, 7).is_err());
+        assert!(denied.dew_point(20.0, 0.5, 8).is_err());
+        // Every refusal was audited.
+        assert_eq!(denied.audit().len(), 8);
+        assert!(denied.audit().iter().all(|entry| !entry.ok));
     }
 }

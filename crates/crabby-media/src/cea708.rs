@@ -65,6 +65,9 @@ const WINDOWS: usize = 8;
 /// so no window grid ever needs to grow past these.
 const MAX_ROWS: usize = 16;
 const MAX_COLS: usize = 64;
+/// Retained-cue cap per service (see cea608): excess cues
+/// are dropped (first wins) and counted.
+pub(crate) const MAX_CAPTION_CUES: usize = 200_000;
 /// Per-service pending-stream cap. The standard's minimum
 /// service input buffer is 128 bytes; this bound only stops
 /// a corrupt or endlessly delayed stream from buffering
@@ -83,6 +86,8 @@ pub(crate) struct Cea708Result {
     pub(crate) service: Option<u8>,
     pub(crate) cues: Vec<Cea708Cue>,
     pub(crate) other_services: Vec<u8>,
+    /// Cues dropped past [`MAX_CAPTION_CUES`], all services.
+    pub(crate) dropped_cues: usize,
 }
 
 #[derive(Clone, Default)]
@@ -282,6 +287,7 @@ struct Service {
     displayed: String,
     displayed_since: Option<f64>,
     cues: Vec<Cea708Cue>,
+    dropped_cues: usize,
 }
 
 impl Service {
@@ -345,7 +351,7 @@ impl Service {
         }
         let previous = std::mem::replace(&mut self.displayed, now);
         if !previous.is_empty() {
-            self.cues.push((since, Some(time), previous));
+            self.push_cue((since, Some(time), previous));
         }
         self.displayed_since = if self.displayed.is_empty() {
             None
@@ -354,11 +360,19 @@ impl Service {
         };
     }
 
+    fn push_cue(&mut self, cue: Cea708Cue) {
+        if self.cues.len() >= MAX_CAPTION_CUES {
+            self.dropped_cues += 1;
+            return;
+        }
+        self.cues.push(cue);
+    }
+
     fn finish(&mut self) {
         if !self.displayed.is_empty() {
             if let Some(since) = self.displayed_since {
                 let text = std::mem::take(&mut self.displayed);
-                self.cues.push((since, None, text));
+                self.push_cue((since, None, text));
             }
         }
         self.displayed_since = None;
@@ -693,6 +707,11 @@ impl Cea708Decoder {
             .into_iter()
             .filter(|number| Some(*number) != selected)
             .collect();
+        let dropped_cues: usize = self
+            .services
+            .values()
+            .map(|service| service.dropped_cues)
+            .sum();
         let cues = selected
             .and_then(|number| self.services.remove(&number))
             .map(|service| service.cues)
@@ -701,6 +720,7 @@ impl Cea708Decoder {
             service: selected,
             cues,
             other_services,
+            dropped_cues,
         }
     }
 }
@@ -1598,5 +1618,34 @@ mod proof2_tests {
         assert_eq!(result.cues.len(), 1, "{:?}", result.cues);
         assert!(result.cues[0].0.is_finite() && result.cues[0].0 >= 0.0);
         assert_eq!(result.cues[0].1, Some(5.0));
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+
+    #[test]
+    fn proof3_caption_cue_flood_is_capped_and_counted() {
+        // Toggle one visible window: one cue per hide. The
+        // service must cap retained cues and count excess.
+        let mut decoder = Cea708Decoder::new();
+        {
+            let service = decoder.services.entry(1).or_default();
+            let mut window = Window::new(1, 4);
+            window.visible = true;
+            window.rows[0][0] = 'A';
+            service.windows[0] = Some(window);
+            service.current = Some(0);
+            for i in 0..=MAX_CAPTION_CUES {
+                service.windows[0].as_mut().unwrap().visible = true;
+                service.snapshot((2 * i) as f64);
+                service.windows[0].as_mut().unwrap().visible = false;
+                service.snapshot((2 * i + 1) as f64);
+            }
+        }
+        let result = decoder.finish();
+        assert_eq!(result.cues.len(), MAX_CAPTION_CUES);
+        assert!(result.dropped_cues > 0, "excess cues counted");
     }
 }

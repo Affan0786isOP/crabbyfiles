@@ -2580,7 +2580,10 @@ mod tests {
             &parsed,
             &PlanOptions::new(MergePolicy::PreferIncoming),
         );
-        assert!(plan.warnings.iter().any(|w| w.contains("mystery.deep.value")));
+        assert!(plan
+            .warnings
+            .iter()
+            .any(|w| w.contains("mystery.deep.value")));
         let lines = plan.summary_lines();
         assert!(lines[0].contains("1 to set"));
         assert!(lines.iter().any(|l| l.contains("set mystery.deep.value")));
