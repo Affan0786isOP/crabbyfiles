@@ -245,6 +245,28 @@ timer timeline, pace plan) reads, add/update/enable/snooze/delete alarm, timer
   daylight-year and DST-year analytics, offset timelines,
   alarm DST gap/fold impact, timer finish timeline and
   stopwatch pace plans. Pure, capped, hostile-input safe.
+- `leap8` — Leap-8 depth (core + agent facade; no new GUI
+  surface yet): world-calendar conversion (Julian, Coptic,
+  Ethiopic, tabular Islamic, Hebrew with postponement
+  rules, 33-year-cycle arithmetic Jalali, Maya Long Count /
+  Calendar Round, Chinese sexagenary years — tabular and
+  arithmetic variants are labelled as such and can differ
+  a day from observed/official calendars), computing-epoch
+  interchange (FILETIME, .NET ticks, WebKit microseconds,
+  Cocoa, Excel 1900/1904 serials with the fictitious
+  1900-02-29 refused, OLE Automation dates, classic Mac
+  seconds with era wrap, checked Unix sub-second scales),
+  a quiet-hours alarm policy (wrap-midnight windows with
+  start-day masks, defer/suppress/exempt, batch staggering
+  so deferred alarms do not pile up, snooze-through-quiet,
+  overlap minutes), analog hand geometry (angles, next
+  coincidence/opposition/right-angle, mirror readings,
+  swapped-hand validity) and SMPTE timecode (29.97/59.94
+  drop-frame labelling, strict parsing), and ISO 8601
+  time-interval / repeating-interval parsing and bounded
+  expansion. Pure, capped, hostile-input safe; read-gated
+  in the agent facade (`world_calendar`, `epoch_readings`,
+  `quiet_check`, `timecode`).
 - `leap6` — Leap-6 calendar/speech depth: Easter computus
   (Western and Orthodox) and movable feasts, fiscal and
   4-4-5 retail calendars, an RFC 5545 RRULE subset
