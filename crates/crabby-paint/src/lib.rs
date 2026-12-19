@@ -122,6 +122,25 @@
 //! detection and notch filtering for periodic noise,
 //! `frequency`). All library/agent-API only; GUI wiring is
 //! owed integration.
+//!
+//! Leap-11 depth: drawing-primitive rasterisation
+//! (Bresenham/supercover/Wu lines, midpoint conics, arcs,
+//! thick strokes with caps, dashed polylines, scanline
+//! spans under even-odd and non-zero rules, `raster`),
+//! image registration (template matching SSD/SAD/NCC,
+//! sub-pixel refinement, translation alignment, shift/
+//! overlay, PSNR/SSIM difference metrics, Harris corners,
+//! `register`), palette-extraction depth (deterministic
+//! k-means++, octree and popularity quantisers, ΔE2000
+//! palette quality, index maps, `quantize`), text layout
+//! planning (metric-agnostic measurement, greedy and
+//! optimal Knuth-Plass-style wrapping, justification,
+//! tabs/truncation/hyphenation hints/hit-testing,
+//! `text_layout`), and superpixels/segmentation primitives
+//! (SLIC, region adjacency and similarity merging, marker
+//! watershed, adaptive region growing, `superpixels`).
+//! All library/agent-API only; GUI wiring is owed
+//! integration.
 
 pub mod access;
 pub mod agent;
@@ -145,13 +164,18 @@ pub mod pro_tools;
 pub mod procedural;
 pub mod project;
 pub mod pyramid;
+pub mod quantize;
+pub mod raster;
+pub mod register;
 pub mod seam_carve;
 pub mod segment;
 pub mod selection_mask;
 pub mod strings;
 pub mod studio;
+pub mod superpixels;
 pub mod surface_maps;
 pub mod svg;
+pub mod text_layout;
 pub mod text_tool;
 pub mod vector_path;
 pub mod warp_mesh;
@@ -323,4 +347,35 @@ pub use surface_maps::{
 pub use warp_mesh::{
     displacement_map, liquify, pinch_bulge, spherize, swirl, wave, LiquifyBrush, MeshWarp,
     MAX_DISPLACEMENT, MAX_MESH_POINTS, MAX_MESH_TEXT_BYTES, MAX_WARP_PIXELS,
+};
+
+pub use quantize::{
+    compare_quantizers, index_map, kmeans_palette, merge_close_colors, octree_palette,
+    palette_quality, popularity_palette, sort_palette, KMeansResult, PaletteQuality, PaletteSort,
+    QuantizerComparison, MAX_KMEANS_ITERATIONS, MAX_QUANT_COLORS, MAX_QUANT_PIXELS,
+    MAX_QUANT_SAMPLES,
+};
+pub use raster::{
+    arc_points, bresenham_line, dashed_polyline, draw_circle, draw_coverage, draw_ellipse,
+    draw_line_aa, fill_polygon, fill_spans, midpoint_circle, midpoint_ellipse, polygon_spans,
+    rounded_rect_spans, spans_area, supercover_line, thick_line, wu_line, CoveragePoint, LineCap,
+    RasterFillRule, Span, MAX_RASTER_COORD, MAX_RASTER_POINTS, MAX_RASTER_RADIUS,
+    MAX_RASTER_VERTICES,
+};
+pub use register::{
+    align_translation, difference_canvas, difference_stats, harris_corners, match_score_map,
+    overlay_shifted, shift_canvas, subpixel_offset, template_match, Alignment, Corner, DiffStats,
+    MatchMetric, ShiftFill, TemplateMatch, MAX_CORNERS, MAX_REGISTER_PIXELS, MAX_REGISTER_WORK,
+    MAX_SHIFT,
+};
+pub use superpixels::{
+    merge_similar, region_adjacency, region_grow, slic, superpixel_boundaries,
+    superpixel_mean_canvas, watershed, Adjacency, GrownRegion, SuperpixelCenter, SuperpixelMap,
+    MAX_SLIC_ITERATIONS, MAX_SUPERPIXELS, MAX_SUPERPIXEL_PIXELS, MAX_WATERSHED_SEEDS,
+};
+pub use text_layout::{
+    expand_tabs, hit_test, hyphenation_points, justify_line, layout_block, measure_text,
+    measure_word, monospace_advance, raggedness, truncate_to_width, wrap_greedy, wrap_optimal,
+    BlockLayout, BlockSpec, LineBox, PlacedLine, TextAlign, WrapOptions, MAX_LAYOUT_CHARS,
+    MAX_LAYOUT_LINES, MAX_LAYOUT_SIZE, MAX_LAYOUT_WORDS,
 };

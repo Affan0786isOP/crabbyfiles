@@ -26,9 +26,13 @@ use crate::pro_tools::{
     self, DitherMethod, DitherPreview, MeasureUnit, Measurement, PathStats, SeamScore,
 };
 use crate::procedural::{self, FieldStats, PatternKind, PatternSpec};
+use crate::quantize::{self, KMeansResult};
+use crate::register::{self, Corner};
 use crate::segment::{self, ComponentMap, Connectivity};
 use crate::studio::{self, ArrowHeads, SymmetryMode, TrimMode};
+use crate::superpixels;
 use crate::surface_maps::{self, HeightSource, SurfaceReport};
+use crate::text_layout::{self, BlockSpec};
 use crate::warp_mesh::MeshWarp;
 
 /// Audit trail bound: refusal spam must not grow memory
@@ -575,6 +579,75 @@ impl AgentApi {
         ))
     }
 
+    /// Harris corners of the canvas (read-only; Leap-11
+    /// registration anchors), strongest first.
+    pub fn corners(&self, threshold: f32, max_corners: usize) -> Result<Vec<Corner>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        Ok(register::harris_corners(
+            &self.canvas,
+            threshold,
+            max_corners,
+        ))
+    }
+
+    /// Deterministic k-means palette of the canvas
+    /// (read-only; Leap-11): centres, counts and inertia at
+    /// palette size `k` for `seed`.
+    pub fn kmeans_palette(&self, k: usize, seed: u64) -> Result<KMeansResult, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        quantize::kmeans_palette(&self.canvas, k, seed, 32)
+            .ok_or_else(|| "canvas has no sufficiently opaque pixels".into())
+    }
+
+    /// SLIC superpixel summary (read-only; Leap-11):
+    /// `(regions, adjacency edges, regions after merging
+    /// similar neighbours at distance 30)`.
+    pub fn superpixel_report(&self, k: usize) -> Result<(usize, usize, usize), String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        // Bound the work: report on at most a 512x512 view by
+        // refusing larger canvases rather than downscaling
+        // silently (labels would not map back).
+        if self.canvas.width > 512 || self.canvas.height > 512 {
+            return Err("canvas too large for superpixel report".into());
+        }
+        let map = superpixels::slic(&self.canvas, k, 10.0, 10)
+            .ok_or_else(|| String::from("canvas dimensions do not match its pixel buffer"))?;
+        let edges = superpixels::region_adjacency(&map).len();
+        let merged = superpixels::merge_similar(&map, 30.0).region_count();
+        Ok((map.region_count(), edges, merged))
+    }
+
+    /// Text block layout plan for caller text under a
+    /// monospace metric estimate (read-only; Leap-11):
+    /// `(line count, widest line, block height)`.
+    pub fn text_layout_report(
+        &self,
+        text: &str,
+        max_width: f32,
+        font_size: f32,
+    ) -> Result<(usize, f32, f32), String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        if text.len() > 10_000 {
+            return Err("text is too long".into());
+        }
+        let advance = text_layout::monospace_advance(font_size);
+        let layout =
+            text_layout::layout_block(text, BlockSpec::new(max_width, font_size), &advance);
+        Ok((layout.lines.len(), layout.width, layout.height))
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read_reason = if self.permissions.can_read {
             "allowed".to_string()
@@ -737,6 +810,34 @@ impl AgentApi {
             ActionInfo {
                 name: "mesh_report",
                 description: "Mesh-warp energy and fold count (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "corners",
+                description: "Harris corner anchors of the canvas (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "kmeans_palette",
+                description: "Deterministic k-means palette and inertia (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "superpixel_report",
+                description: "SLIC superpixel region/adjacency/merge counts (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "text_layout_report",
+                description: "Wrapped text block line count and size plan (read-only)",
                 allowed: self.permissions.can_read,
                 requires_confirmation: false,
                 reason: read_reason.clone(),
@@ -2272,5 +2373,51 @@ mod tests {
         assert!(denied.surface_report(1.0).is_err());
         assert!(denied.pattern_stats("clouds", 1, 4.0).is_err());
         assert!(denied.mesh_report(2, 2, vec![(0.0, 0.0); 4]).is_err());
+    }
+    #[test]
+    fn leap11_read_verbs_gated_and_listed() {
+        let mut canvas = Canvas::new(48, 48, 0xff00_0000);
+        for y in 24..48usize {
+            for x in 24..48usize {
+                canvas.pixels[y * 48 + x] = 0xffff_ffff;
+            }
+        }
+        let api = AgentApi::new(canvas, AgentPermissions::default());
+        let corners = api.corners(0.01, 8).unwrap();
+        assert!(!corners.is_empty());
+        let palette = api.kmeans_palette(2, 42).unwrap();
+        assert_eq!(palette.palette.len(), 2);
+        let (regions, edges, merged) = api.superpixel_report(16).unwrap();
+        assert!(regions >= 4 && edges >= 1 && merged <= regions);
+        let (lines, width, height) = api
+            .text_layout_report("hello world from paint", 60.0, 10.0)
+            .unwrap();
+        assert!(lines >= 2 && width <= 60.0 && height > 0.0);
+        assert!(api
+            .text_layout_report(&"x".repeat(10_001), 60.0, 10.0)
+            .is_err());
+        for name in [
+            "corners",
+            "kmeans_palette",
+            "superpixel_report",
+            "text_layout_report",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        let denied = AgentApi::new(
+            Canvas::new(8, 8, 0),
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.corners(0.01, 4).is_err());
+        assert!(denied.kmeans_palette(2, 1).is_err());
+        assert!(denied.superpixel_report(4).is_err());
+        assert!(denied.text_layout_report("hi", 60.0, 10.0).is_err());
     }
 }
