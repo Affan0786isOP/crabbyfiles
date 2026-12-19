@@ -156,6 +156,23 @@ fn is_login_shell(shell: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
 }
 
+/// Canonical passwd uid/gid spelling: plain decimal, no sign,
+/// whitespace, leading zeros or overflow, and never the
+/// `(uid_t)-1` sentinel. `"+1000"`/`"01000"` parse to 1000 in
+/// Rust but are not the spelling other passwd readers resolve,
+/// so accepting them could list/sign-in an identity the auth
+/// stack sees differently (or not at all).
+fn parse_canonical_id(s: &str) -> Option<u32> {
+    if s.is_empty()
+        || s.len() > 10
+        || !s.bytes().all(|b| b.is_ascii_digit())
+        || (s.len() > 1 && s.starts_with('0'))
+    {
+        return None;
+    }
+    s.parse::<u32>().ok().filter(|v| *v != u32::MAX)
+}
+
 /// Parse `/etc/passwd` into lock-screen users: uid 1000..=59999
 /// with a real login shell, capped, deduplicated, display names
 /// sanitised. The current uid (when known) is marked signed in
@@ -166,9 +183,11 @@ pub fn parse_passwd_users(content: &str, current: Option<u32>) -> Vec<UserAccoun
     }
     let mut rows: Vec<(u32, UserAccount)> = Vec::new();
     for line in content.lines() {
-        if rows.len() >= MAX_USERS {
-            break;
-        }
+        // No trimming: passwd fields are exact, and a
+        // whitespace-padded username/uid/shell is a different
+        // (unresolvable) identity, not this user. The cap is
+        // applied after sorting so filler rows cannot push
+        // the current user out of the list.
         if line.is_empty() || line.starts_with('#') || line.chars().count() > 4096 {
             continue;
         }
@@ -177,20 +196,18 @@ pub fn parse_passwd_users(content: &str, current: Option<u32>) -> Vec<UserAccoun
             continue;
         }
         // No trim-canonicalisation: " alice :x:+1000:...:/bin/bash "
-        // is a malformed row, not alice. Fields are exact.
+        // is a malformed row, not alice. Fields are exact, and
+        // uid/gid must be canonical decimal spellings.
         let username = f[0];
-        if f[2].is_empty()
-            || !f[2].bytes().all(|c| c.is_ascii_digit())
-            || (f[2].len() > 1 && f[2].starts_with('0'))
-        {
-            continue;
-        }
-        let Ok(uid) = f[2].parse::<u32>() else {
+        let (Some(uid), Some(_gid)) = (parse_canonical_id(f[2]), parse_canonical_id(f[3])) else {
             continue;
         };
         let shell = f[6];
         if !is_valid_username(username) || !(1000..=59999).contains(&uid) || !is_login_shell(shell)
         {
+            continue;
+        }
+        if rows.len() >= MAX_USERS && current != Some(uid) {
             continue;
         }
         // One row per username *and* per uid: a second row/name
@@ -229,6 +246,7 @@ pub fn parse_passwd_users(content: &str, current: Option<u32>) -> Vec<UserAccoun
             .then(a.0.cmp(&b.0))
             .then(a.1.id.cmp(&b.1.id))
     });
+    rows.truncate(MAX_USERS);
     rows.into_iter().map(|(_, u)| u).collect()
 }
 
@@ -240,30 +258,44 @@ pub fn username_for_uid(content: &str, uid: u32) -> Option<String> {
     }
     // Canonical resolution, shared with parse_passwd_users: for
     // a login-range uid the row must be the one the user list
-    // would show (valid username, real login shell, first such
-    // row) — otherwise the signed-in list and the auth identity
-    // can name different accounts for the same uid.
-    if (1000..=59999).contains(&uid) {
-        return parse_passwd_users(content, Some(uid))
-            .into_iter()
-            .find(|u| u.signed_in)
-            .map(|u| u.id);
-    }
-    for line in content.lines().take(8192) {
-        if line.len() > 4096 {
+    // would show (valid username, real login shell) — otherwise
+    // the signed-in list and the auth identity can name
+    // different accounts for the same uid. Two distinct such
+    // names for one uid is ambiguous identity evidence: fail
+    // closed, no first-wins. (A nologin alias is not a login
+    // identity and does not create that ambiguity; for
+    // non-login uids like root there is no shell requirement.)
+    // Scan every line (content is byte-bounded above): an
+    // alias row past any line cap would otherwise hide the
+    // ambiguity.
+    let login_range = (1000..=59999).contains(&uid);
+    let mut found: Option<&str> = None;
+    for line in content.lines() {
+        if line.len() > 4096 || line.chars().count() > 4096 {
             continue;
         }
         let f: Vec<&str> = line.split(':').collect();
         if f.len() == 7
-            && f[2].bytes().all(|c| c.is_ascii_digit())
-            && !f[2].is_empty()
-            && f[2].parse::<u32>() == Ok(uid)
+            && parse_canonical_id(f[2]) == Some(uid)
+            && parse_canonical_id(f[3]).is_some()
             && is_valid_username(f[0])
+            && (!login_range || is_login_shell(f[6]))
         {
-            return Some(f[0].to_string());
+            match found {
+                Some(prev) if prev != f[0] => return None,
+                _ => found = Some(f[0]),
+            }
         }
     }
-    None
+    let found = found?;
+    if login_range {
+        // Must agree with the signed-in row the user list shows.
+        return parse_passwd_users(content, Some(uid))
+            .into_iter()
+            .find(|u| u.signed_in && u.id == found)
+            .map(|u| u.id);
+    }
+    Some(found.to_string())
 }
 
 /// Current username for auth identity: passwd resolution for
@@ -1374,6 +1406,114 @@ roshan:x:1000:1000:Dup:/home/roshan:/bin/bash
         );
         assert_eq!(alias.len(), 1);
         assert_eq!(alias[0].id, "roshan");
+    }
+
+    #[test]
+    fn passwd_uid_spelling_must_be_canonical() {
+        // Non-canonical uid/gid spellings are not the identity
+        // other passwd readers resolve: they must not list,
+        // must not claim signed-in, and must not shadow the
+        // canonical entry for the same uid.
+        for bad in [
+            "+1000",
+            "01000",
+            " 1000",
+            "1000 ",
+            "0001000",
+            "4294967296",
+            "99999999999999999999",
+            "4294967295",
+            "10_00",
+            "0x3e8",
+        ] {
+            let text = format!("evil:x:{bad}:1000:E:/home/e:/bin/bash\n");
+            assert!(
+                parse_passwd_users(&text, Some(1000)).is_empty(),
+                "uid {bad:?}"
+            );
+            assert_eq!(username_for_uid(&text, 1000), None, "uid {bad:?}");
+        }
+        for bad in ["+0", "00", " 0", "0 "] {
+            let text = format!("evil:x:{bad}:0:E:/root:/bin/bash\n");
+            assert_eq!(username_for_uid(&text, 0), None, "uid {bad:?}");
+        }
+        // Gid is part of the identity record: malformed gid
+        // rejects the row instead of being ignored.
+        for bad_gid in ["+1000", "01000", "garbage", "", "4294967295"] {
+            let text = format!("roshan:x:1000:{bad_gid}:R:/home/r:/bin/bash\n");
+            assert!(
+                parse_passwd_users(&text, Some(1000)).is_empty(),
+                "gid {bad_gid:?}"
+            );
+            assert_eq!(username_for_uid(&text, 1000), None, "gid {bad_gid:?}");
+        }
+        // Whitespace-trimmed username/shell are not canonical
+        // passwd fields either.
+        assert!(
+            parse_passwd_users(" roshan:x:1000:1000:R:/home/r:/bin/bash\n", Some(1000)).is_empty()
+        );
+        assert!(
+            parse_passwd_users("roshan:x:1000:1000:R:/home/r: /bin/bash\n", Some(1000)).is_empty()
+        );
+        // A non-canonical first row must not shadow the real
+        // canonical row for the current uid.
+        let text = "evil:x:+1000:1000:E:/home/e:/bin/bash\n\
+                    roshan:x:1000:1000:R:/home/r:/bin/bash\n";
+        let users = parse_passwd_users(text, Some(1000));
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].id, "roshan");
+        assert!(users[0].signed_in);
+        assert_eq!(username_for_uid(text, 1000).as_deref(), Some("roshan"));
+        // Canonical edge uids still resolve.
+        assert_eq!(username_for_uid(PASSWD, 0).as_deref(), Some("root"));
+        assert_eq!(username_for_uid(PASSWD, 65534).as_deref(), Some("nobody"));
+    }
+
+    #[test]
+    fn username_for_uid_ambiguous_or_oversize_fails_closed() {
+        // Two distinct names claiming one uid: no first-wins
+        // identity guess. The same name repeated is unambiguous.
+        assert_eq!(
+            username_for_uid(
+                "evil:x:1000:1000:E:/home/e:/bin/bash\nroshan:x:1000:1000:R:/home/r:/bin/bash\n",
+                1000
+            ),
+            None
+        );
+        assert_eq!(
+            username_for_uid(
+                "roshan:x:1000:1000:R:/home/r:/bin/bash\nroshan:x:1000:1000:R:/home/r:/bin/bash\n",
+                1000
+            )
+            .as_deref(),
+            Some("roshan")
+        );
+        // Oversize passwd text is refused, not scanned.
+        let mut big = String::from("roshan:x:1000:1000:R:/home/r:/bin/bash\n");
+        while big.len() <= 1024 * 1024 {
+            big.push_str("# padding padding padding padding\n");
+        }
+        assert_eq!(username_for_uid(&big, 1000), None);
+    }
+
+    #[test]
+    fn passwd_current_user_survives_user_cap() {
+        // Filler rows must not push the current user out of
+        // the capped list.
+        let mut text = String::new();
+        for i in 0..512u32 {
+            text.push_str(&format!(
+                "u{}:x:{}:{}:U:/home/u:/bin/bash\n",
+                1000 + i,
+                1000 + i,
+                1000 + i
+            ));
+        }
+        text.push_str("roshan:x:2000:2000:R:/home/r:/bin/bash\n");
+        let users = parse_passwd_users(&text, Some(2000));
+        assert_eq!(users.len(), 512);
+        assert_eq!(users[0].id, "roshan");
+        assert!(users[0].signed_in);
     }
 
     #[test]
