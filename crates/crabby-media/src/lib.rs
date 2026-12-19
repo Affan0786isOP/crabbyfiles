@@ -201,7 +201,10 @@ pub use celt::{
     CeltHeader, RangeDecoder,
 };
 pub use celt_synth::CeltDecoder;
-pub use decoder::{open_decoder, probe_audio, waveform_peaks, AudioFormat, AudioInfo, Decoder};
+pub use decoder::{
+    open_decoder, probe_audio, waveform_peaks, AudioFormat, AudioInfo, DecodeError,
+    DecodeResult, Decoder,
+};
 pub use dsp::{
     crossfade_gains, crossfade_mix, normalize_gain, sleep_fade_gain, varispeed, Equalizer,
     EQ_BANDS_HZ,

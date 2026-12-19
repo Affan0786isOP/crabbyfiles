@@ -253,8 +253,30 @@ pub fn open_decoder(path: &Path) -> DecodeResult<Box<dyn Decoder>> {
         let bytes = read_whole_audio(&mut file, path)?;
         return Ok(Box::new(AiffDecoder::new(bytes)?));
     }
+    if crate::matroska::looks_like_ebml(head) {
+        // Matroska/WebM: play the audio track when its codec
+        // decodes (PCM/MPEG/AAC/FLAC/Vorbis); frames are the
+        // UI's job (crate::video). Otherwise name the codec.
+        let video = crate::video::open_video(path)?;
+        return match video.audio_decoder() {
+            Some(dec) => Ok(dec),
+            None => Err(DecodeError::Unsupported(match &video.info().audio {
+                Some(a) => format!(
+                    "{} {} video with {} audio (audio codec not decoded yet)",
+                    video.info().container,
+                    video.info().codec,
+                    a.codec
+                ),
+                None => format!(
+                    "{} {} video has no audio track",
+                    video.info().container,
+                    video.info().codec
+                ),
+            })),
+        };
+    }
     Err(DecodeError::Unsupported(format!(
-        "no decoder for {} (WAV incl. ADPCM, AIFF, FLAC, Ogg FLAC/Vorbis, MPEG Layers I/II/III, AAC-LC ADTS and MP4/M4A AAC-LC/explicit HE-AAC SBR decode; Ogg Opus, HE-AAC v2 (PS) and other AAC profiles/layouts and inter-frame video are indexed only)",
+        "no decoder for {} (WAV incl. ADPCM, AIFF, FLAC, Ogg FLAC/Vorbis, MPEG Layers I/II/III, AAC-LC ADTS, MP4/M4A AAC-LC/explicit HE-AAC SBR, ALAC, and Matroska PCM/MPEG/AAC/FLAC/Vorbis audio decode; Ogg Opus, HE-AAC v2 (PS) and other AAC profiles/layouts and inter-frame video are indexed only)",
         path.display()
     )))
 }

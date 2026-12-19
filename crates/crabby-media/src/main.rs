@@ -3426,13 +3426,9 @@ fn probe(
                             );
                         }
                     }
-                    println!(
-                        "indexed only: {}",
-                        info.unsupported_reason
-                            .as_deref()
-                            .unwrap_or("frame decoding not implemented")
-                    );
-                    return 0;
+                    // Fall through to the generic video report:
+                    // frames are indexed and MJPEG/H.264-I
+                    // decode, audio may be decodable.
                 }
                 println!(
                     "{}: {} {} ({}), {}x{}, {:.2} fps, {} frames, duration {}",
@@ -3461,13 +3457,9 @@ fn probe(
                     None => println!("audio: none"),
                 }
                 if !info.decodable {
-                    println!(
-                        "indexed only: {}",
-                        info.unsupported_reason
-                            .as_deref()
-                            .unwrap_or("frame decoding not implemented")
-                    );
-                    return 0;
+                    // Fall through to the generic video report:
+                    // frames are indexed and MJPEG/H.264-I
+                    // decode, audio may be decodable.
                 }
                 if info.frame_count == 0 {
                     println!("indexed only: container has no video frames");
@@ -3506,6 +3498,12 @@ fn probe(
                                     }
                                 }
                             }
+                        }
+                        Err(crabby_media::DecodeError::Unsupported(m)) => {
+                            // Inter frames in a partially
+                            // decodable stream are named, not
+                            // a probe failure.
+                            println!("frame {idx} not decoded: {m}");
                         }
                         Err(e) => {
                             eprintln!("frame {idx} decode error: {e}");
