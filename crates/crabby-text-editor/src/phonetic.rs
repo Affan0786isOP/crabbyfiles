@@ -758,12 +758,22 @@ pub fn rank_suggestions<'a>(
         }
         if score > 0 {
             out.push(Suggestion {
-                word: word.to_string(),
+                // Scoring only ever sees MAX_WORD_CHARS chars;
+                // never clone an unbounded candidate word.
+                word: word.chars().take(MAX_WORD_CHARS).collect(),
                 score,
                 edit_distance: edit,
                 keyboard_distance: kbd,
                 reasons,
             });
+        }
+        // Bound memory: periodically prune to the final limit
+        // using the same ordering as the final sort, so the
+        // result is unchanged but `out` never holds every
+        // candidate (up to MAX_RANK_WORDS) at once.
+        if out.len() >= 8_192 {
+            out.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.word.cmp(&b.word)));
+            out.truncate(limit.min(MAX_RANKED).max(1));
         }
     }
     out.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.word.cmp(&b.word)));
