@@ -134,6 +134,9 @@ impl<const N: usize> Scheduler<N> {
     }
 
     pub fn spawn(&mut self, name: &'static str, priority: u8) -> Result<TaskId, SchedError> {
+        if name.is_empty() {
+            return Err(SchedError::InvalidTask);
+        }
         if priority >= PRIORITY_LEVELS {
             return Err(SchedError::InvalidPriority);
         }
@@ -156,11 +159,26 @@ impl<const N: usize> Scheduler<N> {
     /// Bootstrap: declare `id` the currently running task (the
     /// idle/boot context that exists before the first pick).
     pub fn set_current(&mut self, id: TaskId) -> Result<(), SchedError> {
-        let t = self
-            .tasks
-            .get_mut(id)
-            .and_then(|t| t.as_mut())
-            .ok_or(SchedError::InvalidTask)?;
+        match self.task(id) {
+            None => return Err(SchedError::InvalidTask),
+            // Bootstrap only: a sleeping/blocked/exited task must
+            // go through wake/pick, not be declared running.
+            Some(t) if !matches!(t.state, TaskState::Ready | TaskState::Running) => {
+                return Err(SchedError::InvalidTask)
+            }
+            _ => {}
+        }
+        // Demote any previous runner: exactly one Running task.
+        if let Some(cur) = self.current {
+            if cur != id {
+                if let Some(t) = self.tasks[cur].as_mut() {
+                    if t.state == TaskState::Running {
+                        t.state = TaskState::Ready;
+                    }
+                }
+            }
+        }
+        let t = self.tasks[id].as_mut().unwrap();
         t.state = TaskState::Running;
         self.current = Some(id);
         self.last_picked = Some(id);
@@ -172,11 +190,11 @@ impl<const N: usize> Scheduler<N> {
     /// path (shell) or the idle loop; must stay O(N) and
     /// allocation-free so it is IRQ-context safe in principle.
     pub fn tick(&mut self) {
-        self.ticks += 1;
+        self.ticks = self.ticks.saturating_add(1);
         if let Some(cur) = self.current {
             if let Some(t) = self.tasks[cur].as_mut() {
                 if t.state == TaskState::Running {
-                    t.runtime_ticks += 1;
+                    t.runtime_ticks = t.runtime_ticks.saturating_add(1);
                     t.slice_remaining = t.slice_remaining.saturating_sub(1);
                 }
             }
@@ -188,7 +206,7 @@ impl<const N: usize> Scheduler<N> {
                     slot.wait_ticks = 0;
                 }
                 TaskState::Ready => {
-                    slot.wait_ticks += 1;
+                    slot.wait_ticks = slot.wait_ticks.saturating_add(1);
                     if slot.wait_ticks % AGING_INTERVAL_TICKS == 0 && slot.effective_priority > 0 {
                         slot.effective_priority -= 1;
                     }
@@ -236,7 +254,12 @@ impl<const N: usize> Scheduler<N> {
                 });
             }
         }
-        let best = best?;
+        let Some(best) = best else {
+            // Nothing runnable: no current task (a stale exited/
+            // blocked current would let sleep/block resurrect it).
+            self.current = None;
+            return None;
+        };
         let start = self.last_picked.map(|id| id + 1).unwrap_or(0);
         let mut chosen = None;
         for k in 0..N {
@@ -268,9 +291,9 @@ impl<const N: usize> Scheduler<N> {
         t.state = TaskState::Running;
         t.effective_priority = t.base_priority;
         t.wait_ticks = 0;
-        t.switches_in += 1;
+        t.switches_in = t.switches_in.saturating_add(1);
         if self.current != Some(chosen) {
-            self.total_switches += 1;
+            self.total_switches = self.total_switches.saturating_add(1);
         }
         self.current = Some(chosen);
         self.last_picked = Some(chosen);
@@ -290,8 +313,11 @@ impl<const N: usize> Scheduler<N> {
     /// Current task sleeps for `ticks` ticks (at least 1).
     pub fn sleep_current(&mut self, ticks: u64) -> Result<Option<TaskId>, SchedError> {
         let cur = self.current.ok_or(SchedError::NoCurrentTask)?;
-        let until = self.ticks + ticks.max(1);
+        let until = self.ticks.saturating_add(ticks.max(1));
         let t = self.tasks[cur].as_mut().ok_or(SchedError::InvalidTask)?;
+        if t.state != TaskState::Running {
+            return Err(SchedError::InvalidTask);
+        }
         t.state = TaskState::Sleeping;
         t.sleep_until_tick = until;
         Ok(self.pick_next())
@@ -300,6 +326,9 @@ impl<const N: usize> Scheduler<N> {
     pub fn block_current(&mut self) -> Result<Option<TaskId>, SchedError> {
         let cur = self.current.ok_or(SchedError::NoCurrentTask)?;
         let t = self.tasks[cur].as_mut().ok_or(SchedError::InvalidTask)?;
+        if t.state != TaskState::Running {
+            return Err(SchedError::InvalidTask);
+        }
         t.state = TaskState::Blocked;
         Ok(self.pick_next())
     }
@@ -310,16 +339,24 @@ impl<const N: usize> Scheduler<N> {
             .get_mut(id)
             .and_then(|t| t.as_mut())
             .ok_or(SchedError::InvalidTask)?;
-        if matches!(t.state, TaskState::Blocked | TaskState::Sleeping) {
-            t.state = TaskState::Ready;
-            t.wait_ticks = 0;
+        match t.state {
+            TaskState::Blocked | TaskState::Sleeping => {
+                t.state = TaskState::Ready;
+                t.wait_ticks = 0;
+                Ok(())
+            }
+            TaskState::Ready | TaskState::Running => Ok(()),
+            // Waking an exited task must not report success.
+            TaskState::Exited => Err(SchedError::InvalidTask),
         }
-        Ok(())
     }
 
     pub fn exit_current(&mut self) -> Result<Option<TaskId>, SchedError> {
         let cur = self.current.ok_or(SchedError::NoCurrentTask)?;
         let t = self.tasks[cur].as_mut().ok_or(SchedError::InvalidTask)?;
+        if t.state != TaskState::Running {
+            return Err(SchedError::InvalidTask);
+        }
         t.state = TaskState::Exited;
         Ok(self.pick_next())
     }
@@ -334,6 +371,9 @@ impl<const N: usize> Scheduler<N> {
             .get_mut(id)
             .and_then(|t| t.as_mut())
             .ok_or(SchedError::InvalidTask)?;
+        if t.state == TaskState::Exited {
+            return Err(SchedError::InvalidTask);
+        }
         let was_current = self.current == Some(id);
         t.state = TaskState::Exited;
         if was_current {
@@ -492,5 +532,57 @@ mod tests {
         assert_eq!(s.kill(cur).unwrap(), Some(other));
         assert_eq!(s.kill(other).unwrap(), Some(idle));
         assert!(s.all_exited_except(idle));
+    }
+}
+
+#[cfg(test)]
+mod hostile_tests {
+    use super::*;
+    #[test]
+    fn sleep_huge_ticks_saturates_not_wraps() {
+        let mut s = Scheduler::<4>::new();
+        let idle = s.spawn("idle", PRIORITY_IDLE).unwrap();
+        let a = s.spawn("a", 2).unwrap();
+        assert_eq!(s.pick_next(), Some(a));
+        s.tick();
+        assert_eq!(s.sleep_current(u64::MAX).unwrap(), Some(idle));
+        s.tick();
+        assert_eq!(s.task(a).unwrap().state, TaskState::Sleeping);
+    }
+    #[test]
+    fn exited_current_cleared_and_not_resurrected() {
+        let mut s = Scheduler::<4>::new();
+        let a = s.spawn("a", 2).unwrap();
+        assert_eq!(s.pick_next(), Some(a));
+        assert_eq!(s.exit_current().unwrap(), None);
+        assert_eq!(s.current(), None);
+        assert!(s.sleep_current(5).is_err());
+        assert_eq!(s.task(a).unwrap().state, TaskState::Exited);
+    }
+    #[test]
+    fn set_current_demotes_previous_and_rejects_exited() {
+        let mut s = Scheduler::<4>::new();
+        let a = s.spawn("a", 2).unwrap();
+        let b = s.spawn("b", 2).unwrap();
+        s.set_current(a).unwrap();
+        s.set_current(b).unwrap();
+        assert_eq!(s.task(a).unwrap().state, TaskState::Ready);
+        assert_eq!(s.runnable_count(), 2);
+        s.kill(b).unwrap();
+        assert!(s.set_current(b).is_err());
+        // Double-kill / wake-exited are errors, not silent success.
+        assert!(s.kill(b).is_err());
+        assert!(s.wake(b).is_err());
+    }
+    #[test]
+    fn set_current_rejects_sleeping_and_blocked() {
+        let mut s = Scheduler::<4>::new();
+        let idle = s.spawn("idle", PRIORITY_IDLE).unwrap();
+        let a = s.spawn("a", 2).unwrap();
+        assert_eq!(s.pick_next(), Some(a));
+        s.sleep_current(100).unwrap();
+        assert!(s.set_current(a).is_err());
+        assert_eq!(s.current(), Some(idle));
+        assert!(s.spawn("", 2).is_err());
     }
 }

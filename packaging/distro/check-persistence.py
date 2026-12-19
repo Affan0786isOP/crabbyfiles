@@ -13,6 +13,8 @@ With no argument, checks the design's shipped template line.
 (exactly '/ union'); each scope rejects the other's conf and
 mixed/multi-entry confs. Exit 1 with one line per problem.
 """
+import os
+import stat
 import sys
 
 TEMPLATE = "/home/crabby union\n"
@@ -93,11 +95,32 @@ def main():
         return 2
     if paths:
         source = paths[0]
+        # Bounded, non-regular-refusing read: O_NONBLOCK + fstat
+        # so a fifo conf refuses instead of hanging the checker
+        # on open; symlinks refuse too (the conf checked must be
+        # the conf spelled). One byte past the limit proves
+        # oversize without loading an unbounded file.
+        if os.path.islink(source):
+            print(f"FAIL: refusing symlinked conf: {source}")
+            return 1
         try:
-            with open(source, "rb") as handle:
-                # One byte past the limit proves oversize without
-                # reading an unbounded file into memory.
-                data = handle.read(4097)
+            fd = os.open(source, os.O_RDONLY
+                         | getattr(os, "O_NONBLOCK", 0)
+                         | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    print(f"FAIL: refusing non-regular conf: {source}")
+                    return 1
+                chunks, total = [], 0
+                while total < 4097:
+                    chunk = os.read(fd, 4097 - total)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+                data = b"".join(chunks)
+            finally:
+                os.close(fd)
         except OSError as error:
             print(f"FAIL: cannot read {source}: {error.strerror or error}")
             return 1

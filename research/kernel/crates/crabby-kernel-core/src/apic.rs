@@ -173,7 +173,12 @@ impl MadtInfo {
     /// base is <= gsi, the standard interpretation.
     pub fn ioapic_for_gsi(&self, gsi: u32) -> Option<IoApicInfo> {
         let mut best: Option<IoApicInfo> = None;
-        for entry in self.ioapics.iter().flatten() {
+        // Only the first ioapic_count slots are live; a hand-built
+        // info with stale entries past the count must not match.
+        for entry in self.ioapics[..self.ioapic_count.min(self.ioapics.len())]
+            .iter()
+            .flatten()
+        {
             if entry.gsi_base <= gsi && best.is_none_or(|b| entry.gsi_base >= b.gsi_base) {
                 best = Some(*entry);
             }
@@ -186,7 +191,10 @@ impl MadtInfo {
     /// MADT interrupt-source overrides replace any of the three
     /// (the classic case is IRQ0 -> GSI2 on many boards).
     pub fn gsi_for_isa_irq(&self, irq: u8) -> (u32, Polarity, Trigger) {
-        for entry in self.overrides.iter().flatten() {
+        for entry in self.overrides[..self.override_count.min(self.overrides.len())]
+            .iter()
+            .flatten()
+        {
             if entry.source_irq == irq {
                 return (entry.gsi, entry.polarity, entry.trigger);
             }
@@ -248,10 +256,23 @@ pub fn parse_madt(bytes: &[u8]) -> Result<MadtInfo, MadtError> {
             return Err(MadtError::BadEntry);
         }
         let e = &bytes[off..off + entry_len];
+        // A known entry type with a truncated body is a broken
+        // table, not an entry to silently skip: skipping an
+        // IOAPIC entry would leave the caller on guessed defaults.
+        let min_len = match entry_type {
+            0 => 8,
+            1 => 12,
+            2 => 10,
+            5 => 12,
+            _ => 2,
+        };
+        if entry_len < min_len {
+            return Err(MadtError::BadEntry);
+        }
         match entry_type {
             0 => {
                 // Processor Local APIC: uid, apic id, flags u32.
-                if entry_len >= 8 {
+                {
                     let apic_id = e[3];
                     let eflags = u32::from_le_bytes(e[4..8].try_into().unwrap());
                     if info.lapic_count < info.lapic_ids.len() {
@@ -265,10 +286,14 @@ pub fn parse_madt(bytes: &[u8]) -> Result<MadtInfo, MadtError> {
             }
             1 => {
                 // IOAPIC: id, reserved, address u32, gsi base u32.
-                if entry_len >= 12 && info.ioapic_count < info.ioapics.len() {
+                let address = u32::from_le_bytes(e[4..8].try_into().unwrap()) as u64;
+                if address == 0 || address % 4096 != 0 {
+                    return Err(MadtError::BadEntry);
+                }
+                if info.ioapic_count < info.ioapics.len() {
                     info.ioapics[info.ioapic_count] = Some(IoApicInfo {
                         id: e[2],
-                        address: u32::from_le_bytes(e[4..8].try_into().unwrap()) as u64,
+                        address,
                         gsi_base: u32::from_le_bytes(e[8..12].try_into().unwrap()),
                     });
                     info.ioapic_count += 1;
@@ -276,7 +301,7 @@ pub fn parse_madt(bytes: &[u8]) -> Result<MadtInfo, MadtError> {
             }
             2 => {
                 // Interrupt Source Override: bus, source, gsi, flags.
-                if entry_len >= 10 && info.override_count < info.overrides.len() {
+                if info.override_count < info.overrides.len() {
                     let iflags = u16::from_le_bytes(e[8..10].try_into().unwrap());
                     info.overrides[info.override_count] = Some(IrqOverride {
                         source_irq: e[3],
@@ -295,13 +320,17 @@ pub fn parse_madt(bytes: &[u8]) -> Result<MadtInfo, MadtError> {
             }
             5 => {
                 // Local APIC Address Override: reserved u16, addr u64.
-                if entry_len >= 12 {
-                    info.lapic_address = u64::from_le_bytes(e[4..12].try_into().unwrap());
-                }
+                info.lapic_address = u64::from_le_bytes(e[4..12].try_into().unwrap());
             }
             _ => {} // NMI sources, x2APIC, etc.: not needed yet.
         }
         off += entry_len;
+    }
+    if off != length {
+        return Err(MadtError::BadEntry); // trailing partial entry
+    }
+    if info.lapic_address == 0 || info.lapic_address % 4096 != 0 {
+        return Err(MadtError::BadEntry);
     }
     Ok(info)
 }
@@ -412,5 +441,32 @@ mod tests {
         b[9] = 0u8.wrapping_sub(sum);
         assert_eq!(parse_madt(&b), Err(MadtError::BadSignature));
         assert_eq!(parse_madt(&make_madt()[..20]), Err(MadtError::TooShort));
+    }
+
+    #[test]
+    fn forged_counts_and_truncated_entries() {
+        // Entries past the live count are stale, not routable.
+        let mut info = MadtInfo::new();
+        info.ioapics[0] = Some(IoApicInfo {
+            id: 2,
+            address: 0xFEC0_0000,
+            gsi_base: 0,
+        });
+        info.ioapic_count = 0;
+        assert_eq!(info.ioapic_for_gsi(0), None);
+        info.overrides[0] = Some(IrqOverride {
+            source_irq: 0,
+            gsi: 99,
+            polarity: Polarity::ActiveLow,
+            trigger: Trigger::Level,
+        });
+        assert_eq!(info.gsi_for_isa_irq(0).0, 0);
+        // Truncated IOAPIC entry (len 8 < 12) is an error.
+        let mut b = make_madt();
+        b[53] = 8; // IOAPIC entry length
+        b[9] = 0;
+        let sum: u8 = b.iter().fold(0u8, |a, &x| a.wrapping_add(x));
+        b[9] = 0u8.wrapping_sub(sum);
+        assert_eq!(parse_madt(&b), Err(MadtError::BadEntry));
     }
 }

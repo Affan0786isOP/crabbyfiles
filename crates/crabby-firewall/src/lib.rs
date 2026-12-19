@@ -23,7 +23,6 @@ use std::collections::BTreeSet;
 pub mod analysis;
 pub mod bundle;
 mod winmac;
-use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 pub use winmac::{
     parse_netsh_profiles, parse_netsh_rules, parse_pfctl_info, parse_socketfilterfw_apps,
@@ -444,6 +443,8 @@ impl FirewallStatus {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Snapshot {
+    /// Unix seconds when this snapshot was captured (0 = unknown).
+    pub captured_at: i64,
     pub status: FirewallStatus,
     pub rules: Vec<Rule>,
     /// Non-fatal notes (e.g. "ufw present but needs root; fell back to nft").
@@ -451,6 +452,9 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    pub fn freshness_label(&self, now: i64, max_age_secs: i64) -> String {
+        freshness_label(self.captured_at, now, max_age_secs)
+    }
     pub fn search<'a>(&'a self, query: &str) -> Vec<&'a Rule> {
         self.rules.iter().filter(|r| r.matches(query)).collect()
     }
@@ -968,7 +972,7 @@ pub fn is_privileged() -> bool {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         // Effective uid from /proc (Linux) — no libc dependency needed.
-        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        if let Some(status) = read_bounded_text(std::path::Path::new("/proc/self/status"), 64 * 1024) {
             for line in status.lines() {
                 if let Some(rest) = line.strip_prefix("Uid:") {
                     let fields: Vec<&str> = rest.split_whitespace().collect();
@@ -1014,10 +1018,11 @@ fn which(prog: &str) -> Option<std::path::PathBuf> {
 
 #[cfg(target_os = "linux")]
 fn run_capture(prog: &str, args: &[&str]) -> Result<String, String> {
-    let out = Command::new(prog)
-        .args(args)
-        .output()
+    let out = run_bounded_cmd(prog, args, std::time::Duration::from_secs(10), 4 * 1024 * 1024)
         .map_err(|e| format!("could not run {prog}: {e}"))?;
+    if out.timed_out {
+        return Err(format!("{prog} timed out after 10s"));
+    }
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     if out.status.success() {
         Ok(stdout)
@@ -1046,27 +1051,31 @@ fn first_line(s: &str) -> &str {
 /// warnings, never papered over with invented rules. Windows reads
 /// `netsh advfirewall`; macOS reads `socketfilterfw` + `pfctl`.
 pub fn detect_snapshot() -> Snapshot {
+    let mut snap;
     #[cfg(target_os = "linux")]
     {
-        detect_linux()
+        snap = detect_linux();
     }
     #[cfg(target_os = "windows")]
     {
-        winmac::detect_windows()
+        snap = winmac::detect_windows();
     }
     #[cfg(target_os = "macos")]
     {
-        winmac::detect_macos()
+        snap = winmac::detect_macos();
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
-        stub_snapshot(Backend::None, "No firewall backend for this platform yet.")
+        snap = stub_snapshot(Backend::None, "No firewall backend for this platform yet.");
     }
+    snap.captured_at = now_unix_secs();
+    snap
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 fn stub_snapshot(backend: Backend, detail: &str) -> Snapshot {
     Snapshot {
+        captured_at: now_unix_secs(),
         status: FirewallStatus {
             backend,
             available: false,
@@ -1136,6 +1145,7 @@ fn detect_linux() -> Snapshot {
         )
     };
     Snapshot {
+        captured_at: now_unix_secs(),
         status: FirewallStatus {
             backend: Backend::None,
             available: false,
@@ -1181,6 +1191,7 @@ pub fn demo_snapshot() -> Snapshot {
         raw: String::new(),
     };
     Snapshot {
+        captured_at: now_unix_secs(),
         status: FirewallStatus {
             backend: Backend::Ufw,
             available: true,
@@ -1729,10 +1740,18 @@ pub fn execute_plan(plan: &PlannedCommand, confirmed: bool) -> Result<String, St
         } else {
             (plan.program.clone(), plan.args.clone())
         };
-    let out = Command::new(&program)
-        .args(&args)
-        .output()
-        .map_err(|e| format!("could not run {program}: {e}"))?;
+    // pkexec may wait on an interactive auth prompt: generous
+    // deadline, still bounded output and drained pipes.
+    let out = run_bounded_cmd(
+        &program,
+        &args,
+        std::time::Duration::from_secs(120),
+        1024 * 1024,
+    )
+    .map_err(|e| format!("could not run {program}: {e}"))?;
+    if out.timed_out {
+        return Err(format!("{} timed out after 120s", plan.display()));
+    }
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
     if out.status.success() {
@@ -1827,15 +1846,23 @@ pub struct AgentSession {
     pub actor: String,
     permissions: BTreeSet<Permission>,
     audit: Vec<AuditEntry>,
+    audit_dropped: u64,
+    /// Hash/seq of the newest dropped entry: the checkpoint anchor
+    /// the retained chain verifies against ("genesis"/0 initially).
+    anchor_hash: String,
+    anchor_seq: u64,
     seq: u64,
 }
 
 impl AgentSession {
     pub fn new(actor: &str, permissions: impl IntoIterator<Item = Permission>) -> Self {
         AgentSession {
-            actor: actor.to_string(),
+            actor: cap_audit_field(actor),
             permissions: permissions.into_iter().collect(),
             audit: Vec::new(),
+            audit_dropped: 0,
+            anchor_hash: "genesis".into(),
+            anchor_seq: 0,
             seq: 0,
         }
     }
@@ -1848,6 +1875,59 @@ impl AgentSession {
     pub fn audit_log(&self) -> &[AuditEntry] {
         &self.audit
     }
+    /// Older entries dropped by the retention cap.
+    pub fn audit_dropped(&self) -> u64 {
+        self.audit_dropped
+    }
+    /// Checkpoint anchor: (seq, hash) of the newest dropped entry,
+    /// or (0, "genesis") when nothing has been dropped/restored.
+    pub fn audit_anchor(&self) -> (u64, &str) {
+        (self.anchor_seq, &self.anchor_hash)
+    }
+    /// Record an action performed outside the session API (GUI
+    /// confirm path) into the same hash-chained audit log.
+    pub fn record_external(&mut self, action: &str, target: &str, outcome: &str, detail: &str) {
+        self.log(action, target, outcome, detail);
+    }
+    /// Restore a persisted audit log (see bundle::load_audit_checkpoint).
+    /// The chain is verified against the supplied anchor before
+    /// anything is adopted; on error the session is unchanged.
+    pub fn restore_audit(
+        &mut self,
+        entries: Vec<AuditEntry>,
+        dropped: u64,
+        anchor_seq: u64,
+        anchor_hash: String,
+    ) -> Result<(), String> {
+        let mut prev = anchor_hash.clone();
+        let mut expect = anchor_seq + 1;
+        for e in &entries {
+            if e.seq != expect {
+                return Err(format!("audit seq gap at entry {}", e.seq));
+            }
+            if e.prev_hash != prev {
+                return Err(format!("audit chain broken at seq {}", e.seq));
+            }
+            if audit_hash(e) != e.hash {
+                return Err(format!("audit entry seq {} was modified", e.seq));
+            }
+            prev = e.hash.clone();
+            expect += 1;
+        }
+        self.seq = entries.last().map(|e| e.seq).unwrap_or(anchor_seq);
+        self.audit = entries;
+        self.audit_dropped = dropped;
+        self.anchor_seq = anchor_seq;
+        self.anchor_hash = anchor_hash;
+        // Enforce the cap on restored logs too.
+        while self.audit.len() > AUDIT_CAP {
+            let old = self.audit.remove(0);
+            self.anchor_seq = old.seq;
+            self.anchor_hash = old.hash;
+            self.audit_dropped += 1;
+        }
+        Ok(())
+    }
     fn log(&mut self, action: &str, target: &str, outcome: &str, detail: &str) {
         self.seq += 1;
         let mut entry = AuditEntry {
@@ -1856,20 +1936,28 @@ impl AgentSession {
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0),
-            actor: self.actor.clone(),
-            action: action.into(),
-            target: target.into(),
-            outcome: outcome.into(),
-            detail: detail.into(),
+            actor: cap_audit_field(&self.actor),
+            action: cap_audit_field(action),
+            target: cap_audit_field(target),
+            outcome: cap_audit_field(outcome),
+            detail: cap_audit_field(detail),
             prev_hash: self
                 .audit
                 .last()
                 .map(|e| e.hash.clone())
-                .unwrap_or_else(|| "genesis".into()),
+                .unwrap_or_else(|| self.anchor_hash.clone()),
             hash: String::new(),
         };
         entry.hash = audit_hash(&entry);
         self.audit.push(entry);
+        if self.audit.len() > AUDIT_CAP {
+            let excess = self.audit.len() - AUDIT_CAP;
+            for old in self.audit.drain(..excess) {
+                self.anchor_seq = old.seq;
+                self.anchor_hash = old.hash;
+                self.audit_dropped += 1;
+            }
+        }
     }
 
     /// Verify the hash chain: editing, deleting, or reordering an
@@ -1877,10 +1965,10 @@ impl AgentSession {
     /// an externally anchored head hash; the log is in-memory until
     /// a host persists it.)
     pub fn verify_audit(&self) -> Result<(), String> {
-        let mut prev = "genesis".to_string();
+        let mut prev = self.anchor_hash.clone();
         for (i, e) in self.audit.iter().enumerate() {
-            if e.seq != i as u64 + 1 {
-                return Err(format!("audit seq gap at entry {}", i + 1));
+            if e.seq != self.anchor_seq + i as u64 + 1 {
+                return Err(format!("audit seq gap at entry {}", e.seq));
             }
             if e.prev_hash != prev {
                 return Err(format!("audit chain broken at seq {}", e.seq));
@@ -2159,7 +2247,7 @@ impl AgentSession {
             confirmed,
         )?;
         let Some(rule) = snap.get(rule_id) else {
-            let e = format!("No rule with id '{rule_id}' (refresh first)");
+            let e = format!("No rule with id {rule_id:?} (refresh first)");
             self.log("firewall.delete_rule", rule_id, "denied", &e);
             return Err(e);
         };
@@ -2287,6 +2375,401 @@ pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
     }
 }
 
+
+// ---------- chunk3 hardening helpers (argv/render/audit/subprocess) ----------
+
+/// Collect argv as UTF-8 strings. `std::env::args()` panics on a
+/// non-UTF8 argument; a usage error is the honest refusal.
+pub fn utf8_args<I: Iterator<Item = std::ffi::OsString>>(args: I) -> Result<Vec<String>, String> {
+    args.map(|a| {
+        a.into_string()
+            .map_err(|_| "argument is not valid UTF-8".to_string())
+    })
+    .collect()
+}
+
+/// Refuse a render destination written through a symlink: the file
+/// itself and every existing parent component must be plain
+/// (macOS canonical /tmp, /var, /etc links exempt).
+pub fn check_render_destination(path: &std::path::Path) -> Result<(), String> {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!(
+                "refusing symlinked/non-regular render destination {}",
+                path.display()
+            ));
+        }
+    }
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    let canonical = std::fs::canonicalize(dir).unwrap_or_default();
+                    let exempt = matches!(dir.to_str(), Some("/tmp" | "/var" | "/etc"))
+                        && canonical
+                            .to_str()
+                            .map(|c| c.starts_with("/private/"))
+                            .unwrap_or(false);
+                    if !exempt {
+                        return Err(format!(
+                            "refusing symlinked render parent {}",
+                            dir.display()
+                        ));
+                    }
+                } else if !meta.is_dir() {
+                    return Err(format!(
+                        "render parent is not a directory: {}",
+                        dir.display()
+                    ));
+                }
+            }
+            Err(_) => break,
+        }
+        cur = dir.parent();
+    }
+    Ok(())
+}
+
+/// Write a render PNG through the destination guard; errors, never panics.
+pub fn write_render_png(path: &str, png: &[u8]) -> Result<(), String> {
+    let dest = std::path::Path::new(path);
+    check_render_destination(dest)?;
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create render parent: {e}"))?;
+            check_render_destination(dest)?;
+        }
+    }
+    std::fs::write(dest, png).map_err(|e| format!("write screenshot png: {e}"))
+}
+
+/// In-memory audit retention cap (oldest dropped, counted).
+pub const AUDIT_CAP: usize = 512;
+/// Per-field audit string cap (chars).
+pub const AUDIT_FIELD_CAP: usize = 512;
+
+/// Strip control/bidi-override chars and cap length for untrusted
+/// strings (device names, audit fields, partition names, ...).
+#[allow(dead_code)]
+pub(crate) fn sanitize_untrusted(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}'
+                        | '\u{feff}'
+                )
+        })
+        .take(max_chars)
+        .collect()
+}
+
+#[allow(dead_code)]
+pub(crate) fn cap_audit_field(text: &str) -> String {
+    sanitize_untrusted(text, AUDIT_FIELD_CAP)
+}
+
+/// Current Unix time in seconds (0 before epoch / on clock failure).
+pub fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Age of a snapshot in seconds; `None` when unstamped (0) or future.
+pub fn snapshot_age_secs(captured_at: i64, now: i64) -> Option<i64> {
+    if captured_at <= 0 || now < captured_at {
+        None
+    } else {
+        Some(now - captured_at)
+    }
+}
+
+pub fn snapshot_is_stale(captured_at: i64, now: i64, max_age_secs: i64) -> bool {
+    match snapshot_age_secs(captured_at, now) {
+        Some(age) => age > max_age_secs.max(0),
+        None => true,
+    }
+}
+
+/// Human freshness label, e.g. `captured 5s ago` / `stale (2m old)` /
+/// `capture time unknown`.
+pub fn freshness_label(captured_at: i64, now: i64, max_age_secs: i64) -> String {
+    match snapshot_age_secs(captured_at, now) {
+        None => "capture time unknown".to_string(),
+        Some(age) => {
+            let human = if age < 60 {
+                format!("{age}s")
+            } else if age < 3600 {
+                format!("{}m", age / 60)
+            } else {
+                format!("{}h", age / 3600)
+            };
+            if age > max_age_secs.max(0) {
+                format!("stale ({human} old)")
+            } else {
+                format!("captured {human} ago")
+            }
+        }
+    }
+}
+
+/// Bounded read of a regular file (sysfs/proc/config): opens
+/// nonblocking on unix so a FIFO swap cannot hang us, refuses
+/// non-regular files, retains at most `cap` bytes.
+pub fn read_bounded_bytes(path: &std::path::Path, cap: usize) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(0o4000); // O_NONBLOCK
+    }
+    let mut f = opts.open(path).ok()?;
+    if !f.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    f.by_ref().take(cap as u64).read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+pub fn read_bounded_text(path: &std::path::Path, cap: usize) -> Option<String> {
+    read_bounded_bytes(path, cap).map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+/// Output of a bounded subprocess run.
+#[allow(dead_code)]
+#[derive(Debug)]
+pub(crate) struct BoundedOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub status: std::process::ExitStatus,
+    pub timed_out: bool,
+    pub truncated: bool,
+}
+
+#[allow(dead_code)]
+impl BoundedOutput {
+    pub fn success(&self) -> bool {
+        !self.timed_out && self.status.success()
+    }
+    pub fn stdout_text(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+    pub fn stderr_text(&self) -> String {
+        String::from_utf8_lossy(&self.stderr).into_owned()
+    }
+}
+
+#[allow(dead_code)]
+fn drain_capped<R: std::io::Read + Send + 'static>(
+    mut pipe: R,
+    cap: usize,
+) -> std::thread::JoinHandle<(Vec<u8>, bool)> {
+    std::thread::spawn(move || {
+        let mut kept = Vec::new();
+        let mut truncated = false;
+        let mut chunk = [0u8; 8192];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let room = cap.saturating_sub(kept.len());
+                    if room > 0 {
+                        kept.extend_from_slice(&chunk[..n.min(room)]);
+                    }
+                    if n > room {
+                        truncated = true;
+                    }
+                    // Keep draining past the cap: a spewing child
+                    // must never block on a full pipe (deadlock /
+                    // false timeout).
+                }
+                Err(_) => break,
+            }
+        }
+        (kept, truncated)
+    })
+}
+
+/// Run a tool with pinned PATH, cleared environment (small allowlist
+/// passthrough for session buses / display / Windows system vars),
+/// stdin closed, stdout+stderr drained on threads with byte caps,
+/// and a deadline kill. Never a shell.
+#[allow(dead_code)]
+pub(crate) fn run_bounded_cmd<S: AsRef<std::ffi::OsStr>>(
+    prog: &str,
+    args: &[S],
+    timeout: std::time::Duration,
+    cap: usize,
+) -> std::io::Result<BoundedOutput> {
+    let mut cmd = std::process::Command::new(prog);
+    cmd.args(args)
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    cmd.env("PATH", r"C:\Windows\System32;C:\Windows");
+    #[cfg(not(windows))]
+    cmd.env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin");
+    cmd.env("LANG", "C");
+    for key in [
+        "DBUS_SESSION_BUS_ADDRESS",
+        "XDG_RUNTIME_DIR",
+        "HOME",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "XAUTHORITY",
+        "SystemRoot",
+        "SystemDrive",
+        "TEMP",
+        "TMP",
+    ] {
+        if let Some(v) = std::env::var_os(key) {
+            cmd.env(key, v);
+        }
+    }
+    let mut child = cmd.spawn()?;
+    let out_thread = child.stdout.take().map(|p| drain_capped(p, cap));
+    let err_thread = child.stderr.take().map(|p| drain_capped(p, cap));
+    let deadline = std::time::Instant::now() + timeout;
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    break child.wait()?;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        }
+    };
+    let (stdout, t1) = out_thread
+        .and_then(|t| t.join().ok())
+        .unwrap_or_default();
+    let (stderr, t2) = err_thread
+        .and_then(|t| t.join().ok())
+        .unwrap_or_default();
+    Ok(BoundedOutput {
+        stdout,
+        stderr,
+        status,
+        timed_out,
+        truncated: t1 || t2,
+    })
+}
+
+#[cfg(test)]
+mod chunk3_guard_tests {
+    use super::*;
+    #[test]
+    fn non_utf8_arg_refused_not_panicked() {
+        assert!(utf8_args([std::ffi::OsString::from("--help")].into_iter()).is_ok());
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt as _;
+            let bad = std::ffi::OsString::from_vec(vec![0xff, 0xfe]);
+            assert!(utf8_args([bad].into_iter()).is_err());
+        }
+    }
+    #[test]
+    fn symlinked_render_destination_and_parent_refused_victim_intact() {
+        let base = std::env::temp_dir().join(format!(
+            "crabby-chunk3-render-{}-{}",
+            std::process::id(),
+            module_path!().replace("::", "-")
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("real")).unwrap();
+        std::fs::write(base.join("real/victim.png"), b"keep").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(base.join("real/victim.png"), base.join("link.png"))
+                .unwrap();
+            std::os::unix::fs::symlink(base.join("real"), base.join("linkdir")).unwrap();
+            assert!(write_render_png(base.join("link.png").to_str().unwrap(), b"evil").is_err());
+            assert!(
+                write_render_png(base.join("linkdir/new.png").to_str().unwrap(), b"evil")
+                    .is_err()
+            );
+            assert_eq!(
+                std::fs::read(base.join("real/victim.png")).unwrap(),
+                b"keep"
+            );
+        }
+        assert!(write_render_png(base.join("real/new.png").to_str().unwrap(), b"png").is_ok());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn freshness_labels() {
+        assert_eq!(freshness_label(0, 100, 30), "capture time unknown");
+        assert_eq!(freshness_label(95, 100, 30), "captured 5s ago");
+        assert!(freshness_label(0 + 10, 1000, 30).starts_with("stale"));
+        assert!(snapshot_is_stale(0, 100, 30));
+        assert!(!snapshot_is_stale(95, 100, 30));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn bounded_cmd_drains_stderr_spew_and_caps() {
+        // ~200KB to stderr: must not deadlock/false-timeout.
+        let out = run_bounded_cmd(
+            "sh",
+            &[
+                "-c",
+                "i=0; while [ $i -lt 3000 ]; do echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx >&2; i=$((i+1)); done; echo done",
+            ],
+            std::time::Duration::from_secs(20),
+            4096,
+        )
+        .unwrap();
+        assert!(!out.timed_out, "stderr spew false-timed-out");
+        assert!(out.success());
+        assert!(out.stderr.len() <= 4096 && out.truncated);
+        assert!(out.stdout_text().contains("done"));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn bounded_cmd_deadline_kills() {
+        let out = run_bounded_cmd(
+            "sleep",
+            &["30"],
+            std::time::Duration::from_millis(200),
+            1024,
+        )
+        .unwrap();
+        assert!(out.timed_out && !out.success());
+    }
+}
+
+
+#[cfg(test)]
+mod chunk3_args_tests {
+    #[test]
+    fn duplicate_and_boolean_value_flags_refused() {
+        for bad in [vec!["--once","--once"], vec!["--demo=x"], vec!["--render","a.png","--render=b.png"], vec!["--render","--once"], vec!["--render="]] {
+            let v: Vec<String> = bad.iter().map(|s| s.to_string()).collect();
+            assert!(super::parse_args(v.into_iter()).is_err(), "{bad:?}");
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Args {
     pub theme: Option<ThemeChoice>,
@@ -2319,43 +2802,76 @@ Delete removes the selected rule (asks first, shows the exact
 command), F5 refresh. Mutations always confirm + need root/admin.
 ";
 
-pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String> {
+pub fn parse_args<I: Iterator<Item = String>>(it: I) -> Result<Args, String> {
+
+    fn no_value(inline: &Option<String>, name: &str) -> Result<(), String> {
+        match inline {
+            Some(v) => Err(format!("{name} takes no value, got {v:?}")),
+            None => Ok(()),
+        }
+    }
+    fn take_value<I: Iterator<Item = String>>(
+        inline: Option<String>,
+        it: &mut std::iter::Peekable<I>,
+        name: &str,
+    ) -> Result<String, String> {
+        let v = match inline {
+            Some(v) => v,
+            None => match it.peek() {
+                Some(n) if !n.starts_with("--") => it.next().unwrap(),
+                _ => return Err(format!("{name} needs a value")),
+            },
+        };
+        if v.is_empty() {
+            return Err(format!("{name} needs a non-empty value"));
+        }
+        Ok(v)
+    }
     let mut a = Args::default();
+    let mut seen: Vec<&'static str> = Vec::new();
+    let mut it = it.peekable();
     while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "--help" | "-h" => a.help = true,
-            "--once" => a.once = true,
-            "--json" => a.json = true,
-            "--demo" => a.demo = true,
+        if arg.len() > 8192 {
+            return Err("argument is oversized".into());
+        }
+        let (key, inline) = match arg.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k.to_string(), Some(v.to_string())),
+            _ => (arg.clone(), None),
+        };
+        // Duplicate flags (any spelling) are refused.
+        let canon: &'static str = match key.as_str() {
+            "--help" | "-h" => "--help",
+            "--once" => "--once",
+            "--json" => "--json",
+            "--demo" => "--demo",
+            "--locale" => "--locale",
+            "--log" => "--log",
+            "--theme" => "--theme",
+            "--render" => "--render",
+            _ => "",
+        };
+        if !canon.is_empty() {
+            if seen.contains(&canon) {
+                return Err(format!("{canon} given more than once"));
+            }
+            seen.push(canon);
+        }
+        match key.as_str() {
+            "--help" | "-h" => { no_value(&inline, "--help")?; a.help = true; }
+            "--once" => { no_value(&inline, "--once")?; a.once = true; }
+            "--json" => { no_value(&inline, "--json")?; a.json = true; }
+            "--demo" => { no_value(&inline, "--demo")?; a.demo = true; }
             "--locale" => {
-                let v = it.next().ok_or("--locale needs en|fr|de|es")?;
-                a.locale = Some(bundle::Locale::parse(&v).ok_or(format!("unknown locale '{v}'"))?);
+                let v = take_value(inline, &mut it, "--locale")?;
+                a.locale = Some(bundle::Locale::parse(&v).ok_or(format!("unknown locale {v:?}"))?);
             }
-            "--log" => {
-                a.log = Some(it.next().ok_or("--log needs a path")?);
-            }
+            "--log" => a.log = Some(take_value(inline, &mut it, "--log")?),
             "--theme" => {
-                let v = it.next().ok_or("--theme needs light|dark|glass")?;
-                a.theme = Some(parse_theme(&v).ok_or(format!("unknown theme '{v}'"))?);
+                let v = take_value(inline, &mut it, "--theme")?;
+                a.theme = Some(parse_theme(&v).ok_or(format!("unknown theme {v:?}"))?);
             }
-            "--render" => {
-                a.render = Some(it.next().ok_or("--render needs a .png path")?);
-            }
-            other if other.starts_with("--theme=") => {
-                let v = &other["--theme=".len()..];
-                a.theme = Some(parse_theme(v).ok_or(format!("unknown theme '{v}'"))?);
-            }
-            other if other.starts_with("--locale=") => {
-                let v = &other["--locale=".len()..];
-                a.locale = Some(bundle::Locale::parse(v).ok_or(format!("unknown locale '{v}'"))?);
-            }
-            other if other.starts_with("--log=") => {
-                a.log = Some(other["--log=".len()..].to_string());
-            }
-            other if other.starts_with("--render=") => {
-                a.render = Some(other["--render=".len()..].to_string());
-            }
-            other => return Err(format!("unknown argument '{other}' (try --help)")),
+            "--render" => a.render = Some(take_value(inline, &mut it, "--render")?),
+            other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
     }
     Ok(a)
@@ -2870,5 +3386,39 @@ table inet filter {
         .unwrap();
         assert_eq!(a.locale, Some(bundle::Locale::Fr));
         assert_eq!(a.log.as_deref(), Some("/tmp/x.log"));
+    }
+}
+
+#[cfg(test)]
+mod chunk3_audit_tests {
+    use super::*;
+    #[test]
+    fn audit_cap_anchor_and_chain_verifies() {
+        let mut s = AgentSession::read_only("agent-cap");
+        let long = "f".repeat(5000);
+        for _ in 0..(AUDIT_CAP + 9) {
+            s.record_external("act", &long, "read", &long);
+        }
+        assert_eq!(s.audit_log().len(), AUDIT_CAP);
+        assert_eq!(s.audit_dropped(), 9);
+        let (anchor_seq, anchor_hash) = s.audit_anchor();
+        assert_eq!(anchor_seq, 9);
+        assert_ne!(anchor_hash, "genesis");
+        assert_eq!(s.audit_log()[0].seq, 10);
+        assert_eq!(s.audit_log()[0].prev_hash, anchor_hash);
+        assert!(s.audit_log()[0].detail.chars().count() <= AUDIT_FIELD_CAP);
+        s.verify_audit().unwrap();
+        // Restore round-trip through the checkpoint shape.
+        let mut s2 = AgentSession::read_only("agent-cap2");
+        s2.restore_audit(s.audit_log().to_vec(), s.audit_dropped(), anchor_seq, anchor_hash.to_string()).unwrap();
+        s2.verify_audit().unwrap();
+        s2.record_external("act", "t", "read", "d");
+        assert_eq!(s2.audit_log().last().unwrap().seq, (AUDIT_CAP + 10) as u64);
+        // Tampered restore refused, session unchanged.
+        let mut bad = s.audit_log().to_vec();
+        bad[0].detail = "edited".into();
+        let mut s3 = AgentSession::read_only("agent-cap3");
+        assert!(s3.restore_audit(bad, 9, anchor_seq, anchor_hash.to_string()).is_err());
+        assert!(s3.audit_log().is_empty());
     }
 }

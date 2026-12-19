@@ -67,7 +67,7 @@ power-of-two span of 4 KiB frames, orders 0..=18 (4 KiB..1 GiB):
 
 | Claim | State |
 |---|---|
-| Alloc/free/coalesce, alignment, fragmentation, reserve holes, checked frees, span selection, reclaim policy gating | **Host-tested**: 11 unit tests in `frame_alloc.rs`; `cargo test -p crabby-kernel-core` = 94 passed |
+| Alloc/free/coalesce, alignment, fragmentation, reserve holes, checked frees, span selection, reclaim policy gating | **Host-tested**: 14 unit tests in `frame_alloc.rs`; `cargo test -p crabby-kernel-core` = 161 passed (re-verified 2026-12-19; counts drift as core models land, so trust `cargo test` over these numbers) |
 | Compiles `no_std` as part of `crabby-kernel-core` | Yes, by construction (same crate, `forbid(unsafe_code)`, zero deps) |
 | Wired into the boot path | **No.** `crabby-boot-uefi` still uses the bump allocator. Nothing in this slice changes boot behaviour. |
 | QEMU/OVMF boot-tested | **No** — there is nothing new to boot yet. No bare-metal claim is made for this slice. |

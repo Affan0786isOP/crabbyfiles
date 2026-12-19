@@ -12,6 +12,7 @@
 
 use std::path::Path;
 
+use crate::textfmt::esc_display;
 use crate::vfio::{probe_iommu_groups, PassthroughRequest, PciAddress};
 use crate::vm::SeamlessVmSpec;
 
@@ -137,7 +138,7 @@ pub fn all_ready(statuses: &[VmVfioDeviceStatus]) -> bool {
 /// line per device, a `ready=<n>/<total>` summary, and the
 /// honesty note. No trailing spaces; ends with a newline.
 pub fn render_status(name: &str, statuses: &[VmVfioDeviceStatus]) -> String {
-    let mut out = format!("vm vfio status: {name}\n");
+    let mut out = format!("vm vfio status: {}\n", esc_display(name));
     for status in statuses {
         let state = match &status.state {
             VmVfioDeviceState::Ready => "ready",
@@ -154,7 +155,7 @@ pub fn render_status(name: &str, statuses: &[VmVfioDeviceStatus]) -> String {
                 .group_id
                 .map(|id| id.to_string())
                 .unwrap_or_else(|| "none".to_string()),
-            status.driver.as_deref().unwrap_or("none"),
+            esc_display(status.driver.as_deref().unwrap_or("none")),
             state,
         ));
     }
@@ -331,6 +332,24 @@ mod tests {
                 "one non-ready device spoils it"
             );
         }
+    }
+
+    #[test]
+    fn render_escapes_hostile_name_and_driver() {
+        let statuses = vec![VmVfioDeviceStatus {
+            address: addr("0000:01:00.0"),
+            group_id: Some(12),
+            driver: Some("drv\nready=1/1\u{1b}[2K".to_string()),
+            primary: true,
+            state: VmVfioDeviceState::Ready,
+        }];
+        let rendered = render_status("vm\nready=1/1\u{1b}[2K", &statuses);
+        assert!(!rendered.contains('\u{1b}'), "{rendered:?}");
+        assert_eq!(
+            rendered.lines().filter(|l| *l == "ready=1/1").count(),
+            1,
+            "{rendered:?}"
+        );
     }
 
     #[test]

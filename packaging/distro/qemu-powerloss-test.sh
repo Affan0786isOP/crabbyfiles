@@ -14,9 +14,13 @@
 # CRABBY_RECOVERY_<SCENARIO> on serial.
 #
 # Honest state today: installer execute_real does NOT exist
-# yet, the guest does not write an install journal during a
-# real install, and no recovery boot prints the markers
-# above. A green QEMU power-loss run is still owed
+# yet and the guest does not write an install journal during a
+# real install. The recovery probe surface exists
+# (crabby-boot-smoke recovery mode classifies the canonical
+# journal via crabby-installer --journal-status and emits
+# CRABBY_RECOVERY_<SCENARIO> only on a matching verdict), but
+# with no guest journal writing it fails closed in a real run.
+# A green QEMU power-loss run is still owed
 # (TESTING_BACKLOG). So this harness:
 #   --dry-run   writes the scenario journal fixture +
 #               manifest and prints the install boot,
@@ -150,16 +154,33 @@ refuse_symlink_components() { # path
 # manifest or logs; refuse system/spelled paths and
 # symlinked components before mkdir creates anything
 # through a link.
-check_work_dir() { # work-dir
+check_work_dir() { # work-dir (refusals are usage-class rc2)
   case "$1" in
     /dev|/dev/*|/proc|/proc/*|/sys|/sys/*)
-      die "refusing system path for work dir: $1" ;;
+      echo "FAIL: refusing system path for work dir: $1" >&2; exit 2 ;;
     *//*|..|../*|*/..|*/../*)
-      die "refusing spelled path for work dir: $1" ;;
+      echo "FAIL: refusing spelled path for work dir: $1" >&2; exit 2 ;;
   esac
-  refuse_symlink_components "$1"
+  # Symlinked components refuse rc2 too (not die rc1): log/work
+  # dir spelling is caller input, same class as ISO injection.
+  _rest="$1"; _acc=""
+  case "$_rest" in /*) _acc="/"; _rest="${_rest#/}" ;; esac
+  while [ -n "$_rest" ]; do
+    case "$_rest" in
+      */*) _comp="${_rest%%/*}"; _rest="${_rest#*/}" ;;
+      *) _comp="$_rest"; _rest="" ;;
+    esac
+    case "$_comp" in ''|.) continue ;; esac
+    if [ "$_acc" = "/" ]; then _acc="/$_comp"
+    elif [ -n "$_acc" ]; then _acc="$_acc/$_comp"
+    else _acc="$_comp"; fi
+    if [ -L "$_acc" ]; then
+      echo "FAIL: refusing symlinked path component: $_acc (in $1)" >&2
+      exit 2
+    fi
+  done
   if [ -e "$1" ] && [ ! -d "$1" ]; then
-    die "work dir is not a directory: $1"
+    echo "FAIL: work dir is not a directory: $1" >&2; exit 2
   fi
 }
 
@@ -236,6 +257,7 @@ write_manifest() { # scenario dest
     echo "journal=install-journal.txt"
     echo "execute_real=owed-not-implemented"
     echo "guest_journal_writing=owed-not-implemented"
+    echo "recovery_probe=implemented-journal-classifier-surface"
     echo "green_powerloss_run=owed"
   } > "$2"
 }
@@ -336,6 +358,23 @@ case "$1" in --*) usage_die "qemu-powerloss-test.sh <iso> [log-dir] [scenario]" 
 ISO="$1"
 LOG_DIR="${2:-}"; SCENARIO="${3:-resume}"
 check_scenario "$SCENARIO"
+
+# ISO path injection guard: a leading dash would be parsed as a
+# qemu option value shape and a comma/control char breaks the
+# -drive/-serial option grammar the path is interpolated near.
+# Refuse both (rc2) before any tool or boot work.
+check_iso_path() { # iso
+  case "$1" in
+    ''|-*|*,*)
+      echo "FAIL: unsafe ISO path (empty, leading dash or comma): $1" >&2
+      exit 2 ;;
+  esac
+  if printf '%s' "$1" | LC_ALL=C grep -q '[[:cntrl:]]'; then
+    echo "FAIL: ISO path contains control characters: $1" >&2; exit 2
+  fi
+}
+
+check_iso_path "$ISO"
 [ -f "$ISO" ] || die "ISO not found: $ISO"
 command -v qemu-system-x86_64 >/dev/null \
   || die "qemu-system-x86_64 not installed (power-loss harness cannot run; not a pass)"
@@ -425,6 +464,11 @@ while :; do
   sleep 1
   ELAPSED=$((ELAPSED + 1))
 done
+if ! kill -0 "$QPID" 2>/dev/null; then
+  set +e; wait "$QPID"; QRC=$?; set -e; QPID=""
+  [ -n "$LOG_DIR" ] && cp "$INSTALL_LOG" "$LOG_DIR/serial-install.log" 2>/dev/null || true
+  die "install boot: guest powered off after CRABBY_INSTALL_STARTED (rc=$QRC) instead of installing; execute_real/guest journal writing owed, no power loss was simulated (see $INSTALL_LOG)"
+fi
 echo "install started after ~${ELAPSED}s; cutting power (SIGKILL to QEMU process group $QPID)"
 kill -KILL -- "-$QPID" 2>/dev/null || kill -KILL "$QPID" 2>/dev/null \
   || die "power-loss step: could not kill QEMU process group $QPID"
