@@ -546,6 +546,25 @@ external dependencies, no telemetry):
   against hand-computed values; not recalculated in real
   Excel/LibreOffice for this swoop.
 
+- **Chief 01:41 function family**: thirty pre-2007 names the
+  evaluator previously answered `#NAME?` for — `FACT`,
+  `FACTDOUBLE`, `COMBIN`, `PERMUT`, `MULTINOMIAL`, `FISHER`,
+  `FISHERINV`, `ROMAN` (forms 0-4), `DELTA`, `GESTEP`,
+  `SUMX2MY2`, `SUMX2PY2`, `SUMXMY2`, `SERIESSUM`, `SLN`,
+  `SYD`, `DDB`, `DB`, `VDB`, `IPMT`, `PPMT`, `CUMIPMT`,
+  `CUMPRINC`, `EFFECT`, `NOMINAL`, `DOLLARDE`, `DOLLARFR`,
+  `MIRR`, `XNPV`, `XIRR`. All bare in `.xlsx`, plain
+  OpenFormula in `.ods`. Limits: `ROMAN` forms 1-4 use a
+  greedy widest-subtractive-pair rule matching the
+  documented 499 examples, not verified against Excel for
+  every value; `XNPV`/`XIRR` dates must be serial numbers
+  (imported date cells are ISO text, so those are `#VALUE!`);
+  array constants (`{1,2}`) still do not parse, so paired
+  functions take ranges/scalars; depreciation/loan iteration
+  is capped (periods past 1,000,000 are `#NUM!`). Unit tests
+  against documented Excel examples; not recalculated in
+  real Excel/LibreOffice for this bundle.
+
 - **Leap-19 dynamic-filter clock re-anchor**: date-kind
   dynamic filters can be re-anchored to a host-supplied
   today (`Sheet::reanchor_dynamic_filters`, Data >

@@ -7475,6 +7475,246 @@ impl Sheet {
                 }
                 return Ok(CellValue::Number(v));
             }
+            "SUMX2MY2" | "SUMX2PY2" | "SUMXMY2" => {
+                // SUMX2MY2(x,y)=SUM(x^2-y^2), SUMX2PY2(x,y)=
+                // SUM(x^2+y^2), SUMXMY2(x,y)=SUM((x-y)^2) over
+                // paired positions. Unequal lengths are #N/A;
+                // a pair with a non-numeric side is skipped
+                // (text/logical/empty ignored, as in Excel);
+                // errors propagate.
+                if args.len() != 2 {
+                    return Err("#VALUE!".into());
+                }
+                let xs = self.arg_values(&args[0], visiting)?;
+                let ys = self.arg_values(&args[1], visiting)?;
+                if xs.len() != ys.len() {
+                    return Err("#N/A".into());
+                }
+                let mut total = 0.0f64;
+                for (x, y) in xs.iter().zip(&ys) {
+                    for v in [x, y] {
+                        if let CellValue::Error(e) = v {
+                            return Err(e.clone());
+                        }
+                    }
+                    let (CellValue::Number(x), CellValue::Number(y)) = (x, y) else {
+                        continue;
+                    };
+                    total += match name {
+                        "SUMX2MY2" => x * x - y * y,
+                        "SUMX2PY2" => x * x + y * y,
+                        _ => (x - y) * (x - y),
+                    };
+                }
+                return if total.is_finite() {
+                    Ok(CellValue::Number(total))
+                } else {
+                    Err("#NUM!".into())
+                };
+            }
+            "SERIESSUM" => {
+                // SERIESSUM(x, n, m, coefficients):
+                // a0*x^n + a1*x^(n+m) + a2*x^(n+2m) + ...
+                // Non-numeric coefficients are skipped without
+                // advancing the exponent step for later ones?
+                // No: Excel ignores text/logical/empty in the
+                // array entirely, so the kept coefficients are
+                // consecutive terms. Bounded term count.
+                if args.len() != 4 {
+                    return Err("#VALUE!".into());
+                }
+                let x = self.eval(&args[0], visiting)?.as_number()?;
+                let n = self.eval(&args[1], visiting)?.as_number()?;
+                let m = self.eval(&args[2], visiting)?.as_number()?;
+                let mut total = 0.0f64;
+                let mut terms = 0usize;
+                for v in self.arg_values(&args[3], visiting)? {
+                    match v {
+                        CellValue::Number(a) => {
+                            terms += 1;
+                            if terms > 10_000 {
+                                return Err("#VALUE!".into());
+                            }
+                            total += a * x.powf(n + m * (terms - 1) as f64);
+                        }
+                        CellValue::Error(e) => return Err(e),
+                        _ => {}
+                    }
+                }
+                return if total.is_finite() {
+                    Ok(CellValue::Number(total))
+                } else {
+                    Err("#NUM!".into())
+                };
+            }
+            "MIRR" => {
+                // MIRR(values, finance_rate, reinvest_rate):
+                // negative flows discounted at the finance
+                // rate, positive flows compounded at the
+                // reinvest rate to the final period. Needs at
+                // least one of each sign, else #DIV/0!.
+                if args.len() != 3 {
+                    return Err("#VALUE!".into());
+                }
+                let finance = self.eval(&args[1], visiting)?.as_number()?;
+                let reinvest = self.eval(&args[2], visiting)?.as_number()?;
+                if finance <= -1.0 || reinvest <= -1.0 {
+                    return Err("#NUM!".into());
+                }
+                let mut flows: Vec<f64> = Vec::new();
+                for v in self.arg_values(&args[0], visiting)? {
+                    match v {
+                        CellValue::Number(n) => flows.push(n),
+                        CellValue::Error(e) => return Err(e),
+                        _ => {}
+                    }
+                }
+                let last = flows.len().saturating_sub(1);
+                let (mut pv_neg, mut fv_pos) = (0.0f64, 0.0f64);
+                for (i, flow) in flows.iter().enumerate() {
+                    if *flow < 0.0 {
+                        pv_neg += flow / (1.0 + finance).powi(i as i32);
+                    } else if *flow > 0.0 {
+                        fv_pos += flow * (1.0 + reinvest).powi((last - i) as i32);
+                    }
+                }
+                if pv_neg == 0.0 || fv_pos == 0.0 || last == 0 {
+                    return Err("#DIV/0!".into());
+                }
+                let rate = (fv_pos / -pv_neg).powf(1.0 / last as f64) - 1.0;
+                return if rate.is_finite() {
+                    Ok(CellValue::Number(rate))
+                } else {
+                    Err("#NUM!".into())
+                };
+            }
+            "XNPV" | "XIRR" => {
+                // XNPV(rate, values, dates) discounts each flow
+                // by (date - first date)/365; XIRR(values,
+                // dates[, guess]) solves XNPV = 0. Dates are
+                // Excel serial numbers (imported date cells are
+                // ISO text in this model, so a text date is an
+                // honest #VALUE!, not a guessed parse). A date
+                // before the first date is #NUM!, as in Excel.
+                let (rate_arg, values_arg, dates_arg, guess) = if name == "XNPV" {
+                    if args.len() != 3 {
+                        return Err("#VALUE!".into());
+                    }
+                    (Some(&args[0]), &args[1], &args[2], 0.1)
+                } else {
+                    if args.len() < 2 || args.len() > 3 {
+                        return Err("#VALUE!".into());
+                    }
+                    let guess = match args.get(2) {
+                        Some(e) => self.eval(e, visiting)?.as_number()?,
+                        None => 0.1,
+                    };
+                    (None, &args[0], &args[1], guess)
+                };
+                let values = self.arg_values(values_arg, visiting)?;
+                let dates = self.arg_values(dates_arg, visiting)?;
+                if values.len() != dates.len() || values.is_empty() {
+                    return Err("#VALUE!".into());
+                }
+                let mut flows: Vec<(f64, f64)> = Vec::with_capacity(values.len());
+                for (value, date) in values.iter().zip(&dates) {
+                    for v in [value, date] {
+                        if let CellValue::Error(e) = v {
+                            return Err(e.clone());
+                        }
+                    }
+                    let (CellValue::Number(amount), CellValue::Number(serial)) = (value, date)
+                    else {
+                        return Err("#VALUE!".into());
+                    };
+                    flows.push((*amount, *serial));
+                }
+                let first = flows[0].1;
+                if flows.iter().any(|(_, d)| *d < first) {
+                    return Err("#NUM!".into());
+                }
+                let xnpv = |r: f64| {
+                    flows
+                        .iter()
+                        .map(|(amount, d)| amount / (1.0 + r).powf((d - first) / 365.0))
+                        .sum::<f64>()
+                };
+                if let Some(rate_expr) = rate_arg {
+                    let rate = self.eval(rate_expr, visiting)?.as_number()?;
+                    if rate <= -1.0 {
+                        return Err("#NUM!".into());
+                    }
+                    let total = xnpv(rate);
+                    return if total.is_finite() {
+                        Ok(CellValue::Number(total))
+                    } else {
+                        Err("#NUM!".into())
+                    };
+                }
+                if guess <= -1.0
+                    || !flows.iter().any(|(a, _)| *a > 0.0)
+                    || !flows.iter().any(|(a, _)| *a < 0.0)
+                {
+                    return Err("#NUM!".into());
+                }
+                // Newton from the guess, then a bracket scan
+                // (same discipline as IRR: never invent a rate).
+                let mut found = None;
+                let mut rate = guess;
+                for _ in 0..100 {
+                    let y = xnpv(rate);
+                    if y.abs() < 1e-10 {
+                        found = Some(rate);
+                        break;
+                    }
+                    let h = 1e-6 * (1.0 + rate.abs());
+                    let d = (xnpv(rate + h) - xnpv(rate - h)) / (2.0 * h);
+                    if d == 0.0 || !d.is_finite() {
+                        break;
+                    }
+                    let next = rate - y / d;
+                    if !next.is_finite() || next <= -1.0 {
+                        break;
+                    }
+                    if (next - rate).abs() < 1e-12 {
+                        if xnpv(next).abs() < 1e-7 {
+                            found = Some(next);
+                        }
+                        break;
+                    }
+                    rate = next;
+                }
+                if found.is_none() {
+                    let ladder = [
+                        -0.9999, -0.9, -0.5, -0.1, 0.0, 0.1, 0.5, 1.0, 2.0, 5.0, 10.0,
+                    ];
+                    for pair in ladder.windows(2) {
+                        let (mut lo, mut hi) = (pair[0], pair[1]);
+                        let flo = xnpv(lo);
+                        if flo == 0.0 {
+                            found = Some(lo);
+                            break;
+                        }
+                        if flo.signum() == xnpv(hi).signum() {
+                            continue;
+                        }
+                        for _ in 0..200 {
+                            let mid = (lo + hi) / 2.0;
+                            if xnpv(mid).signum() == flo.signum() {
+                                lo = mid;
+                            } else {
+                                hi = mid;
+                            }
+                        }
+                        found = Some((lo + hi) / 2.0);
+                        break;
+                    }
+                }
+                return match found {
+                    Some(r) if r.is_finite() => Ok(CellValue::Number(r)),
+                    _ => Err("#NUM!".into()),
+                };
+            }
             _ => {}
         }
         let mut values: Vec<CellValue> = Vec::new();
@@ -7486,6 +7726,21 @@ impl Sheet {
             for v in values {
                 match v {
                     CellValue::Number(n) => out.push(*n),
+                    CellValue::Error(e) => return Err(e.clone()),
+                    _ => {}
+                }
+            }
+            Ok(out)
+        };
+        // Like nums, but Bool coerces to 1/0 instead of
+        // being dropped (Excel numeric-argument coercion;
+        // dropping would shift positional arguments).
+        let nums_coerce_bool = |values: &[CellValue]| -> Result<Vec<f64>, String> {
+            let mut out = Vec::new();
+            for v in values {
+                match v {
+                    CellValue::Number(n) => out.push(*n),
+                    CellValue::Bool(b) => out.push(if *b { 1.0 } else { 0.0 }),
                     CellValue::Error(e) => return Err(e.clone()),
                     _ => {}
                 }
@@ -8170,6 +8425,482 @@ impl Sheet {
                     return Err("#VALUE!".into());
                 }
                 Ok(CellValue::Number(acc as f64))
+            }
+            // ---- combinatorics / engineering (pre-2007 names) ----
+            "FACT" | "FACTDOUBLE" => {
+                // Truncates toward zero; negative is #NUM!;
+                // overflow past f64 is #NUM!, never infinity.
+                let n = one_num(&values)?.trunc();
+                if n < 0.0 {
+                    return Err("#NUM!".into());
+                }
+                let step = if name == "FACT" { 1.0 } else { 2.0 };
+                let mut total = 1.0f64;
+                let mut k = n;
+                while k > 1.0 {
+                    total *= k;
+                    if !total.is_finite() {
+                        return Err("#NUM!".into());
+                    }
+                    k -= step;
+                }
+                Ok(CellValue::Number(total))
+            }
+            "COMBIN" | "PERMUT" => {
+                // COMBIN(n,k) / PERMUT(n,k), both truncating;
+                // k > n or a negative argument is #NUM!.
+                // Multiplicative form with the smaller side, so
+                // COMBIN(100,98) never forms 100! first.
+                let ns = nums(&values)?;
+                if ns.len() != 2 {
+                    return Err("#VALUE!".into());
+                }
+                let (n, k) = (ns[0].trunc(), ns[1].trunc());
+                if n < 0.0 || k < 0.0 || k > n {
+                    return Err("#NUM!".into());
+                }
+                let mut total = 1.0f64;
+                if name == "PERMUT" {
+                    let mut i = 0.0;
+                    while i < k {
+                        total *= n - i;
+                        if !total.is_finite() {
+                            return Err("#NUM!".into());
+                        }
+                        i += 1.0;
+                    }
+                } else {
+                    let k = k.min(n - k);
+                    let mut i = 1.0;
+                    while i <= k {
+                        total = total * (n - k + i) / i;
+                        if !total.is_finite() {
+                            return Err("#NUM!".into());
+                        }
+                        i += 1.0;
+                    }
+                }
+                Ok(CellValue::Number(total))
+            }
+            "MULTINOMIAL" => {
+                // (sum n_i)! / prod(n_i!), accumulated as a
+                // product of binomials so no factorial is ever
+                // formed. Negative (truncated) counts #NUM!.
+                let ns = nums(&values)?;
+                if ns.is_empty() || ns.len() > 10_000 {
+                    return Err("#VALUE!".into());
+                }
+                let mut total = 1.0f64;
+                let mut running = 0.0f64;
+                for n in ns {
+                    let n = n.trunc();
+                    if n < 0.0 {
+                        return Err("#NUM!".into());
+                    }
+                    // total *= COMBIN(running + n, n)
+                    let k = n.min(running);
+                    let mut i = 1.0;
+                    while i <= k {
+                        total = total * (running + n - k + i) / i;
+                        if !total.is_finite() {
+                            return Err("#NUM!".into());
+                        }
+                        i += 1.0;
+                    }
+                    running += n;
+                }
+                Ok(CellValue::Number(total))
+            }
+            "FISHER" | "FISHERINV" => {
+                // Fisher z-transform and its inverse:
+                // FISHER(x) = atanh(x), |x| >= 1 is #NUM!;
+                // FISHERINV(y) = tanh(y).
+                let n = one_num(&values)?;
+                if name == "FISHER" {
+                    if n.abs() >= 1.0 {
+                        Err("#NUM!".into())
+                    } else {
+                        Ok(CellValue::Number(n.atanh()))
+                    }
+                } else {
+                    Ok(CellValue::Number(n.tanh()))
+                }
+            }
+            "ROMAN" => {
+                // ROMAN(number[, form]): 0..=3999 (truncated),
+                // outside is #VALUE! as in Excel. Form 0 is the
+                // classic subtractive style; forms 1-4 allow
+                // progressively wider subtractive pairs
+                // (499 -> CDXCIX / LDVLIV / XDIX / VDIV / ID,
+                // the documented Excel examples), chosen
+                // greedily by denomination value.
+                let ns = nums(&values)?;
+                if ns.is_empty() || ns.len() > 2 {
+                    return Err("#VALUE!".into());
+                }
+                let n = ns[0].trunc();
+                let form = ns.get(1).map(|f| f.trunc()).unwrap_or(0.0);
+                if !(0.0..=3999.0).contains(&n) || !(0.0..=4.0).contains(&form) {
+                    return Err("#VALUE!".into());
+                }
+                const SYMBOLS: [(i64, char); 7] = [
+                    (1000, 'M'),
+                    (500, 'D'),
+                    (100, 'C'),
+                    (50, 'L'),
+                    (10, 'X'),
+                    (5, 'V'),
+                    (1, 'I'),
+                ];
+                let max_ratio = [10i64, 10, 50, 100, 1000][form as usize];
+                let mut denominations: Vec<(i64, String)> =
+                    SYMBOLS.iter().map(|(v, c)| (*v, c.to_string())).collect();
+                for (sub_value, sub_char) in SYMBOLS {
+                    // Classic form subtracts only powers of ten.
+                    if form == 0.0 && !matches!(sub_value, 1 | 10 | 100) {
+                        continue;
+                    }
+                    for (big_value, big_char) in SYMBOLS {
+                        if big_value > sub_value
+                            && big_value / sub_value <= max_ratio
+                            && big_value % sub_value == 0
+                        {
+                            denominations
+                                .push((big_value - sub_value, format!("{sub_char}{big_char}")));
+                        }
+                    }
+                }
+                denominations.sort_by(|a, b| b.0.cmp(&a.0));
+                denominations.dedup_by(|a, b| a.0 == b.0);
+                let mut rest = n as i64;
+                let mut out = String::new();
+                for (value, text) in &denominations {
+                    while rest >= *value {
+                        out.push_str(text);
+                        rest -= value;
+                    }
+                }
+                Ok(CellValue::Text(out))
+            }
+            "DELTA" | "GESTEP" => {
+                // DELTA(a[,b]): 1 when a == b (b defaults 0).
+                // GESTEP(a[,step]): 1 when a >= step.
+                let ns = nums(&values)?;
+                if ns.is_empty() || ns.len() > 2 {
+                    return Err("#VALUE!".into());
+                }
+                let other = ns.get(1).copied().unwrap_or(0.0);
+                let hit = if name == "DELTA" {
+                    ns[0] == other
+                } else {
+                    ns[0] >= other
+                };
+                Ok(CellValue::Number(if hit { 1.0 } else { 0.0 }))
+            }
+            // ---- depreciation + loan split (pre-2007 names) ----
+            "SLN" | "SYD" | "DDB" | "DB" | "VDB" => {
+                // SLN(cost,salvage,life) straight line;
+                // SYD(cost,salvage,life,per) sum-of-years;
+                // DDB(cost,salvage,life,period[,factor])
+                // declining balance; DB(cost,salvage,life,
+                // period[,month]) fixed declining balance with
+                // the rate rounded to 3 decimals, as Excel;
+                // VDB(cost,salvage,life,start,end[,factor[,
+                // no_switch]]) variable declining balance,
+                // switching to straight line when that is
+                // larger unless no_switch. Periods/life
+                // truncate where Excel truncates; iteration is
+                // capped so a hostile period cannot hang recalc.
+                // Bool args coerce (VDB no_switch=TRUE);
+                // nums() would silently drop them.
+                let ns = nums_coerce_bool(&values)?;
+                let finite = |v: f64| {
+                    if v.is_finite() {
+                        Ok(CellValue::Number(v))
+                    } else {
+                        Err("#NUM!".to_string())
+                    }
+                };
+                match name {
+                    "SLN" => {
+                        if ns.len() != 3 {
+                            return Err("#VALUE!".into());
+                        }
+                        if ns[2] == 0.0 {
+                            return Err("#DIV/0!".into());
+                        }
+                        finite((ns[0] - ns[1]) / ns[2])
+                    }
+                    "SYD" => {
+                        if ns.len() != 4 {
+                            return Err("#VALUE!".into());
+                        }
+                        let (life, per) = (ns[2].trunc(), ns[3].trunc());
+                        if life <= 0.0 || per < 1.0 || per > life {
+                            return Err("#NUM!".into());
+                        }
+                        finite((ns[0] - ns[1]) * (life - per + 1.0) * 2.0 / (life * (life + 1.0)))
+                    }
+                    "DDB" => {
+                        if ns.len() < 4 || ns.len() > 5 {
+                            return Err("#VALUE!".into());
+                        }
+                        let (cost, salvage, life, period) = (ns[0], ns[1], ns[2], ns[3].trunc());
+                        let factor = ns.get(4).copied().unwrap_or(2.0);
+                        if cost < 0.0 || life <= 0.0 || period < 1.0 || factor <= 0.0 {
+                            return Err("#NUM!".into());
+                        }
+                        if period > 1_000_000.0 {
+                            return Err("#NUM!".into());
+                        }
+                        let mut book = cost;
+                        let mut amount = 0.0;
+                        for p in 1..=period as u64 {
+                            amount = (book * factor / life).min((book - salvage).max(0.0));
+                            book -= amount;
+                            if book <= salvage && p < period as u64 {
+                                // Salvage reached early: the
+                                // requested later period is 0.
+                                amount = 0.0;
+                                break;
+                            }
+                        }
+                        finite(amount)
+                    }
+                    "DB" => {
+                        if ns.len() < 4 || ns.len() > 5 {
+                            return Err("#VALUE!".into());
+                        }
+                        let (cost, salvage, life, period) =
+                            (ns[0], ns[1], ns[2].trunc(), ns[3].trunc());
+                        let month = ns.get(4).map(|m| m.trunc()).unwrap_or(12.0);
+                        if cost <= 0.0
+                            || salvage < 0.0
+                            || life <= 0.0
+                            || period < 1.0
+                            || !(1.0..=12.0).contains(&month)
+                        {
+                            return Err("#NUM!".into());
+                        }
+                        if period > life + 1.0 {
+                            return Err("#NUM!".into());
+                        }
+                        // Excel rounds the rate to 3 decimals.
+                        let rate =
+                            ((1.0 - (salvage / cost).powf(1.0 / life)) * 1000.0).round() / 1000.0;
+                        let mut accumulated = 0.0;
+                        let mut amount = 0.0;
+                        for p in 1..=period as u64 {
+                            amount = if p == 1 {
+                                cost * rate * month / 12.0
+                            } else if (p as f64) <= life {
+                                (cost - accumulated) * rate
+                            } else {
+                                (cost - accumulated) * rate * (12.0 - month) / 12.0
+                            };
+                            accumulated += amount;
+                        }
+                        finite(amount)
+                    }
+                    _ => {
+                        // VDB
+                        if ns.len() < 5 || ns.len() > 7 {
+                            return Err("#VALUE!".into());
+                        }
+                        let (cost, salvage, life, start, end) = (ns[0], ns[1], ns[2], ns[3], ns[4]);
+                        let factor = ns.get(5).copied().unwrap_or(2.0);
+                        let no_switch = ns.get(6).map(|v| *v != 0.0).unwrap_or(false);
+                        if cost < 0.0
+                            || life <= 0.0
+                            || start < 0.0
+                            || end < start
+                            || factor <= 0.0
+                            || end > 1_000_000.0
+                        {
+                            return Err("#NUM!".into());
+                        }
+                        // Depreciation accumulated over [0, t],
+                        // prorating a fractional final period;
+                        // VDB is the difference of two such.
+                        let accumulated = |t: f64| -> f64 {
+                            let mut book = cost;
+                            let mut total = 0.0;
+                            let mut period = 1.0f64;
+                            while period <= t.ceil() && period <= life.ceil() {
+                                let frac = (t - (period - 1.0)).clamp(0.0, 1.0);
+                                if frac <= 0.0 {
+                                    break;
+                                }
+                                let declining = book * factor / life;
+                                let straight = if period <= life {
+                                    (book - salvage).max(0.0) / (life - period + 1.0)
+                                } else {
+                                    0.0
+                                };
+                                let full = if no_switch {
+                                    declining
+                                } else {
+                                    declining.max(straight)
+                                };
+                                let amount = (full * frac).min((book - salvage).max(0.0));
+                                book -= amount;
+                                total += amount;
+                                if book <= salvage {
+                                    break;
+                                }
+                                period += 1.0;
+                            }
+                            total
+                        };
+                        finite(accumulated(end) - accumulated(start))
+                    }
+                }
+            }
+            "IPMT" | "PPMT" | "CUMIPMT" | "CUMPRINC" => {
+                // IPMT/PPMT(rate, per, nper, pv[, fv[, type]])
+                // split one payment; CUMIPMT/CUMPRINC(rate,
+                // nper, pv, start, end, type) sum the split
+                // over a period range. Same sign/type
+                // conventions as PMT. Bool type coerces.
+                let ns = nums_coerce_bool(&values)?;
+                let cumulative = name.starts_with("CUM");
+                if ns.len() < if cumulative { 6 } else { 4 }
+                    || ns.len() > if cumulative { 6 } else { 6 }
+                {
+                    return Err("#VALUE!".into());
+                }
+                let (rate, nper, pv) = if cumulative {
+                    (ns[0], ns[1].trunc(), ns[2])
+                } else {
+                    (ns[0], ns[2].trunc(), ns[3])
+                };
+                if rate <= -1.0 || nper < 1.0 || nper > 1_000_000.0 {
+                    return Err("#NUM!".into());
+                }
+                if cumulative && (rate <= 0.0 || pv <= 0.0) {
+                    return Err("#NUM!".into());
+                }
+                let (fv, ty) = if cumulative {
+                    (0.0, ns[5])
+                } else {
+                    (
+                        ns.get(4).copied().unwrap_or(0.0),
+                        ns.get(5).copied().unwrap_or(0.0),
+                    )
+                };
+                let due = ty != 0.0;
+                let growth = (1.0 + rate).powf(nper);
+                let annuity = if rate == 0.0 {
+                    nper
+                } else {
+                    (growth - 1.0) / rate * if due { 1.0 + rate } else { 1.0 }
+                };
+                if annuity == 0.0 {
+                    return Err("#DIV/0!".into());
+                }
+                let pmt = -(pv * growth + fv) / annuity;
+                // Balance after k payments (k from 0).
+                let balance = |k: f64| -> f64 {
+                    if rate == 0.0 {
+                        pv + pmt * k
+                    } else if due {
+                        // Payments at the start of periods
+                        // 1..=k; balance just after the k-th.
+                        if k == 0.0 {
+                            pv
+                        } else {
+                            pv * (1.0 + rate).powf(k - 1.0)
+                                + pmt * ((1.0 + rate).powf(k) - 1.0) / rate
+                        }
+                    } else {
+                        pv * (1.0 + rate).powf(k) + pmt * ((1.0 + rate).powf(k) - 1.0) / rate
+                    }
+                };
+                let interest = |per: f64| -> f64 {
+                    if rate == 0.0 || (due && per == 1.0) {
+                        0.0
+                    } else {
+                        -balance(per - 1.0) * rate
+                    }
+                };
+                let (start, end) = if cumulative {
+                    (ns[3].trunc(), ns[4].trunc())
+                } else {
+                    (ns[1].trunc(), ns[1].trunc())
+                };
+                if start < 1.0 || end < start || end > nper {
+                    return Err("#NUM!".into());
+                }
+                let mut total = 0.0;
+                let mut per = start;
+                while per <= end {
+                    let ipmt = interest(per);
+                    total += if name == "IPMT" || name == "CUMIPMT" {
+                        ipmt
+                    } else {
+                        pmt - ipmt
+                    };
+                    per += 1.0;
+                }
+                if total.is_finite() {
+                    Ok(CellValue::Number(total))
+                } else {
+                    Err("#NUM!".into())
+                }
+            }
+            "EFFECT" | "NOMINAL" => {
+                // EFFECT(nominal, npery) effective annual rate;
+                // NOMINAL(effect, npery) its inverse. npery
+                // truncates; non-positive inputs are #NUM!.
+                let ns = nums(&values)?;
+                if ns.len() != 2 {
+                    return Err("#VALUE!".into());
+                }
+                let npery = ns[1].trunc();
+                if ns[0] <= 0.0 || npery < 1.0 {
+                    return Err("#NUM!".into());
+                }
+                let v = if name == "EFFECT" {
+                    (1.0 + ns[0] / npery).powf(npery) - 1.0
+                } else {
+                    npery * ((1.0 + ns[0]).powf(1.0 / npery) - 1.0)
+                };
+                if v.is_finite() {
+                    Ok(CellValue::Number(v))
+                } else {
+                    Err("#NUM!".into())
+                }
+            }
+            "DOLLARDE" | "DOLLARFR" => {
+                // Fractional-dollar conversions: DOLLARDE(1.02,
+                // 16) = 1.125 (2/16), DOLLARFR(1.125, 16) =
+                // 1.02. The fraction's digit count sets the
+                // decimal scale, as in Excel.
+                let ns = nums(&values)?;
+                if ns.len() != 2 {
+                    return Err("#VALUE!".into());
+                }
+                let fraction = ns[1].trunc();
+                if fraction == 0.0 {
+                    return Err("#DIV/0!".into());
+                }
+                if fraction < 0.0 {
+                    return Err("#NUM!".into());
+                }
+                let digits = format!("{}", fraction as i64).len() as i32;
+                let scale = 10f64.powi(digits);
+                let whole = ns[0].trunc();
+                let part = ns[0] - whole;
+                let v = if name == "DOLLARDE" {
+                    whole + part * scale / fraction
+                } else {
+                    whole + part * fraction / scale
+                };
+                if v.is_finite() {
+                    Ok(CellValue::Number(v))
+                } else {
+                    Err("#NUM!".into())
+                }
             }
             "COUNTBLANK" => Ok(CellValue::Number(
                 values
@@ -12747,6 +13478,171 @@ mod tests {
         assert_eq!(val(&s, "I7"), CellValue::Error("#DIV/0!".into()));
         s.set(CellAddr::parse("I9").unwrap(), "=CORREL(B1:B3,J1:J3)");
         assert_eq!(val(&s, "I9"), CellValue::Error("#DIV/0!".into()));
+    }
+
+    #[test]
+    fn combinatorics_engineering_and_roman() {
+        let mut s = Sheet::new("t");
+        let cases = [
+            ("A1", "=FACT(5)", 120.0),
+            ("A2", "=FACTDOUBLE(7)", 105.0),
+            ("A3", "=FACTDOUBLE(8)", 384.0),
+            ("A4", "=COMBIN(10,3)", 120.0),
+            ("A5", "=COMBIN(100,98)", 4950.0),
+            ("A6", "=PERMUT(10,3)", 720.0),
+            ("A7", "=MULTINOMIAL(2,3,4)", 1260.0),
+            ("A8", "=DELTA(5,5)+GESTEP(5,5)+DELTA(5)", 2.0),
+            ("A9", "=FISHERINV(FISHER(0.5))", 0.5),
+            ("B1", "=SUMX2MY2(2,3)", -5.0),
+        ];
+        for (addr, formula, want) in cases {
+            s.set(CellAddr::parse(addr).unwrap(), formula);
+            let got = num(&s, addr);
+            assert!((got - want).abs() < 1e-9, "{formula}: {got} != {want}");
+        }
+        // Paired-array forms over ranges, text pair skipped.
+        s.set(CellAddr::parse("C1").unwrap(), "1");
+        s.set(CellAddr::parse("C2").unwrap(), "2");
+        s.set(CellAddr::parse("D1").unwrap(), "3");
+        s.set(CellAddr::parse("D2").unwrap(), "x");
+        s.set(CellAddr::parse("E1").unwrap(), "=SUMXMY2(C1:C2,D1:D2)");
+        assert_eq!(num(&s, "E1"), 4.0);
+        s.set(CellAddr::parse("E2").unwrap(), "=SUMX2PY2(C1:C2,D1:D1)");
+        assert_eq!(val(&s, "E2"), CellValue::Error("#N/A".into()));
+        s.set(CellAddr::parse("C3").unwrap(), "3");
+        s.set(CellAddr::parse("E3").unwrap(), "=SERIESSUM(2,0,1,C1:C3)");
+        assert_eq!(num(&s, "E3"), 17.0);
+        for (formula, want) in [
+            ("=ROMAN(499)", "CDXCIX"),
+            ("=ROMAN(499,1)", "LDVLIV"),
+            ("=ROMAN(499,2)", "XDIX"),
+            ("=ROMAN(499,3)", "VDIV"),
+            ("=ROMAN(499,4)", "ID"),
+            ("=ROMAN(2026)", "MMXXVI"),
+            ("=ROMAN(0)", ""),
+        ] {
+            s.set(CellAddr::parse("F1").unwrap(), formula);
+            assert_eq!(val(&s, "F1"), CellValue::Text(want.into()), "{formula}");
+        }
+        for (formula, err) in [
+            ("=FACT(-1)", "#NUM!"),
+            ("=FACT(171)", "#NUM!"),
+            ("=COMBIN(3,5)", "#NUM!"),
+            ("=FISHER(1)", "#NUM!"),
+            ("=ROMAN(4000)", "#VALUE!"),
+            ("=ROMAN(10,5)", "#VALUE!"),
+        ] {
+            s.set(CellAddr::parse("F2").unwrap(), formula);
+            assert_eq!(val(&s, "F2"), CellValue::Error(err.into()), "{formula}");
+        }
+    }
+
+    #[test]
+    fn depreciation_and_loan_split_family() {
+        let mut s = Sheet::new("t");
+        // Documented Excel examples.
+        let cases = [
+            ("A1", "=SLN(30000,7500,10)", 2250.0),
+            ("A2", "=SYD(30000,7500,10,1)", 4090.909090909091),
+            ("A3", "=DDB(2400,300,10,1)", 480.0),
+            ("A4", "=DDB(2400,300,10,2)", 384.0),
+            ("A5", "=DB(1000000,100000,6,1,7)", 186083.33333333334),
+            ("A6", "=DB(1000000,100000,6,2,7)", 259639.41666666666),
+            ("A7", "=VDB(2400,300,10,0,1)", 480.0),
+            ("A8", "=EFFECT(0.0525,4)", 0.0535426673708241),
+            ("A9", "=NOMINAL(0.0535426673708241,4)", 0.0525),
+            ("B1", "=DOLLARDE(1.02,16)", 1.125),
+            ("B2", "=DOLLARFR(1.125,16)", 1.02),
+            ("B3", "=IPMT(0.1,1,2,1000)", -100.0),
+            ("B4", "=PPMT(0.1,1,2,1000)", -476.1904761904762),
+            ("B5", "=IPMT(0.1,1,2,1000,0,1)", 0.0),
+            ("B6", "=CUMIPMT(0.1,2,1000,1,2,0)", -152.38095238095238),
+            ("B7", "=CUMPRINC(0.1,2,1000,1,2,0)", -1000.0),
+            // Bool type coerces to 1, not dropped/shifted.
+            ("B8", "=IPMT(0.1,1,2,1000,0,TRUE)", 0.0),
+        ];
+        for (addr, formula, want) in cases {
+            s.set(CellAddr::parse(addr).unwrap(), formula);
+            let got = num(&s, addr);
+            assert!((got - want).abs() < 1e-6, "{formula}: {got} != {want}");
+        }
+        // IPMT + PPMT is PMT in every period, both types.
+        for ty in [0, 1] {
+            for per in 1..=12 {
+                s.set(
+                    CellAddr::parse("C1").unwrap(),
+                    &format!("=IPMT(0.01,{per},12,10000,0,{ty})+PPMT(0.01,{per},12,10000,0,{ty})-PMT(0.01,12,10000,0,{ty})"),
+                );
+                assert!(num(&s, "C1").abs() < 1e-9, "type {ty} per {per}");
+            }
+        }
+        // VDB over the whole life reaches salvage exactly
+        // (switch to straight line).
+        s.set(CellAddr::parse("C2").unwrap(), "=VDB(2400,300,10,0,10)");
+        assert!((num(&s, "C2") - 2100.0).abs() < 1e-9);
+        // No-switch still caps each period at book-salvage
+        // (Excel/Calc semantics): pure declining would end
+        // at 2400*0.8^10 = 257.7, below the 300 salvage, so
+        // the cap bites in year 10 and the total is also
+        // exactly 2100 here.
+        s.set(
+            CellAddr::parse("C3").unwrap(),
+            "=VDB(2400,300,10,0,10,2,TRUE)",
+        );
+        assert!((num(&s, "C3") - 2100.0).abs() < 1e-9);
+        // With salvage below the declining end book value,
+        // no-switch genuinely falls short of cost-salvage:
+        // total is 2400 - 2400*0.8^10, not 2300.
+        s.set(
+            CellAddr::parse("C5").unwrap(),
+            "=VDB(2400,100,10,0,10,2,TRUE)",
+        );
+        assert!((num(&s, "C5") - (2400.0 - 2400.0 * 0.8f64.powi(10))).abs() < 1e-9);
+        assert!(num(&s, "C5") < 2300.0);
+        for (formula, err) in [
+            ("=SLN(100,10,0)", "#DIV/0!"),
+            ("=SYD(100,10,5,6)", "#NUM!"),
+            ("=DDB(100,10,5,1000000000)", "#NUM!"),
+            ("=IPMT(0.1,3,2,1000)", "#NUM!"),
+            ("=CUMIPMT(0,12,1000,1,2,0)", "#NUM!"),
+            ("=EFFECT(0,4)", "#NUM!"),
+            ("=DOLLARDE(1.02,0)", "#DIV/0!"),
+        ] {
+            s.set(CellAddr::parse("C4").unwrap(), formula);
+            assert_eq!(val(&s, "C4"), CellValue::Error(err.into()), "{formula}");
+        }
+    }
+
+    #[test]
+    fn mirr_xnpv_xirr_family() {
+        let mut s = Sheet::new("t");
+        // MIRR documented example: -120000, 39000, 30000,
+        // 21000, 37000, 46000 at 10% / 12% = 12.61%.
+        for (i, amount) in [-120000, 39000, 30000, 21000, 37000, 46000]
+            .iter()
+            .enumerate()
+        {
+            s.set(CellAddr::new(0, i as u32), &amount.to_string());
+        }
+        s.set(CellAddr::parse("B1").unwrap(), "=MIRR(A1:A6,0.1,0.12)");
+        assert!((num(&s, "B1") - 0.12609413036590516).abs() < 1e-9);
+        // XNPV/XIRR over serial dates one year apart.
+        s.set(CellAddr::parse("C1").unwrap(), "-1000");
+        s.set(CellAddr::parse("C2").unwrap(), "1100");
+        s.set(CellAddr::parse("D1").unwrap(), "45000");
+        s.set(CellAddr::parse("D2").unwrap(), "45365");
+        s.set(CellAddr::parse("E1").unwrap(), "=XNPV(0.1,C1:C2,D1:D2)");
+        assert!(num(&s, "E1").abs() < 1e-9);
+        s.set(CellAddr::parse("E2").unwrap(), "=XIRR(C1:C2,D1:D2)");
+        assert!((num(&s, "E2") - 0.1).abs() < 1e-9);
+        // A date before the first date is #NUM! (explicit
+        // cells, since a reversed range normalises).
+        s.set(CellAddr::parse("F1").unwrap(), "45365");
+        s.set(CellAddr::parse("F2").unwrap(), "45000");
+        s.set(CellAddr::parse("E3").unwrap(), "=XNPV(0.1,C1:C2,F1:F2)");
+        assert_eq!(val(&s, "E3"), CellValue::Error("#NUM!".into()));
+        s.set(CellAddr::parse("E4").unwrap(), "=MIRR(C2:C2,0.1,0.12)");
+        assert_eq!(val(&s, "E4"), CellValue::Error("#DIV/0!".into()));
     }
 
     #[test]
