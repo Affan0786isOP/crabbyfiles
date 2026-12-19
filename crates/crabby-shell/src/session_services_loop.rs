@@ -1708,8 +1708,10 @@ mod tests {
     #[test]
     fn loop_counts_family_gate_publishes_with_dedup() {
         // Jo with no cap: every tick renders the same
-        // allowed/none snapshot within the hour, so three
-        // ticks publish once and dedup twice.
+        // allowed/none snapshot within the hour. Ticks at
+        // +0/+60/+120s: publish, dedup, then stamp refresh
+        // at GATE_REFRESH_SECS so readers never see the
+        // verdict age out under a live loop.
         let temp = TempDir::new("gate-publishes");
         let roots = temp.roots();
         let mut svc = family_services(roots.clone(), None);
@@ -1727,14 +1729,18 @@ mod tests {
             &mut |report| published_flags.push(report.family_gate_published),
         );
         assert_eq!(summary.ticks, 3);
-        assert_eq!(published_flags, vec![true, false, false]);
-        assert_eq!(summary.family_gate_publishes, 1);
+        assert_eq!(published_flags, vec![true, false, true]);
+        assert_eq!(summary.family_gate_publishes, 2);
         assert_eq!(summary.family_gate_errors, 0);
         let gate = crate::family_gate::family_gate_file(&roots);
         let text = std::fs::read_to_string(&gate).unwrap();
         assert!(text.contains("child\tJo\n"), "{text:?}");
         assert!(text.contains("decision\tallowed\n"), "{text:?}");
         assert!(text.contains("remaining-mins\tnone\n"), "{text:?}");
+        assert!(
+            text.contains("updated-epoch-secs\t1797595320\n"),
+            "{text:?}"
+        );
     }
 
     #[cfg(unix)]
