@@ -37,8 +37,8 @@ use std::path::PathBuf;
 
 use crate::dedup;
 use crate::{
-    hash_file, invalid, list_snapshots, verify_snapshot, BackupJob, ChunkRef, Result, SnapshotInfo,
-    SymlinkEntry,
+    create_unique_temp, ensure_real_dir, ensure_rel_dirs, hash_file, invalid, list_snapshots,
+    rename_replace, verify_snapshot, BackupJob, ChunkRef, Result, SnapshotInfo, SymlinkEntry,
 };
 
 // ---------------------------------------------------------------- chain
@@ -534,12 +534,12 @@ impl RepairReport {
 
 fn write_atomic_bytes(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    // Refuse to write through a symlink at the target or any
-    // existing parent component below the snapshot files/ root
-    // is the caller's check; the final component is checked here.
+    // Parent components below the caller's root (chunk store
+    // fanout, snapshot files/) are component-checked by the
+    // caller via ensure_real_dir/ensure_rel_dirs before this
+    // runs; creating them here with create_dir_all would
+    // follow a planted symlink instead. The final component
+    // is checked here.
     if fs::symlink_metadata(path)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false)
@@ -549,13 +549,19 @@ fn write_atomic_bytes(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
             path.display()
         ));
     }
-    let tmp = path.with_extension("crabrepair-tmp");
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let (tmp, mut f) = create_unique_temp(parent, "crabrepair")?;
     {
-        let mut f = crate::create_temp_file(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
     }
-    fs::rename(&tmp, path)?;
+    if let Err(e) = rename_replace(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -593,6 +599,9 @@ pub fn execute_repair(job: &BackupJob, plan: &RepairPlan) -> Result<RepairReport
         ..Default::default()
     };
     let store = job.chunk_store_dir();
+    // The files/ root itself must be real before any legacy
+    // rewrite / empty-dir / symlink recreation below it.
+    ensure_real_dir(&target.dir.join("files"))?;
     for action in &plan.actions {
         let Some(fresh_action) = fresh.actions.iter().find(|a| {
             a.rel_path == action.rel_path
@@ -682,6 +691,11 @@ pub fn execute_repair(job: &BackupJob, plan: &RepairPlan) -> Result<RepairReport
                             .map(|(_, h)| h == chunk.sha256_hex)
                             .unwrap_or(false);
                     if !healthy {
+                        let fanout = path.parent().expect("chunk path has a fanout parent");
+                        if let Some(store_parent) = fanout.parent() {
+                            ensure_real_dir(store_parent)?;
+                        }
+                        ensure_real_dir(fanout)?;
                         write_atomic_bytes(&path, slice)?;
                         restored += 1;
                     }
@@ -694,6 +708,9 @@ pub fn execute_repair(job: &BackupJob, plan: &RepairPlan) -> Result<RepairReport
                 }
             }
             Some(_) => {
+                if let Some((parent_rel, _)) = fresh_action.rel_path.rsplit_once('/') {
+                    ensure_rel_dirs(&target.dir.join("files"), parent_rel)?;
+                }
                 write_atomic_bytes(&fresh_action.target_path, &bytes)?;
                 report.files_repaired += 1;
             }
@@ -707,7 +724,9 @@ pub fn execute_repair(job: &BackupJob, plan: &RepairPlan) -> Result<RepairReport
         }
         let path = target.dir.join("files").join(dir);
         if fs::symlink_metadata(&path).is_err() {
-            fs::create_dir_all(&path)?;
+            // Component-checked: a planted symlink above the
+            // missing dir must not redirect its creation.
+            ensure_rel_dirs(&target.dir.join("files"), dir)?;
             report.empty_dirs_recreated += 1;
         }
     }
@@ -725,8 +744,8 @@ pub fn execute_repair(job: &BackupJob, plan: &RepairPlan) -> Result<RepairReport
             let path = target.dir.join("files").join(&link.rel_path);
             match fs::symlink_metadata(&path) {
                 Err(_) => {
-                    if let Some(parent) = path.parent() {
-                        fs::create_dir_all(parent)?;
+                    if let Some((parent_rel, _)) = link.rel_path.rsplit_once('/') {
+                        ensure_rel_dirs(&target.dir.join("files"), parent_rel)?;
                     }
                     std::os::unix::fs::symlink(&link.target, &path)?;
                     report.symlinks_recreated += 1;
