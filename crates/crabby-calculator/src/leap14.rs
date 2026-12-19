@@ -86,6 +86,13 @@ pub const MAX_ISOLATION_STEPS: usize = 20_000;
 pub const MAX_FACTOR_BOUND: u64 = 1_000_000;
 /// Most ECM curves tried in one call.
 pub const MAX_ECM_CURVES: usize = 256;
+/// Combined ECM work budget for one call, in
+/// curve×prime steps (`curves` times the number of primes
+/// up to `bound`); each step is a scalar multiplication.
+/// Requests whose combined work exceeds this refuse, so
+/// maxing both `bound` and `curves` at once cannot turn
+/// one call into hundreds of millions of point operations.
+pub const MAX_ECM_WORK: usize = 1_000_000;
 /// Most panels in adaptive Gauss–Kronrod.
 pub const MAX_KRONROD_PANELS: usize = 10_000;
 /// Most tanh–sinh levels (each doubles the node count).
@@ -145,6 +152,28 @@ fn check_prec(prec: usize) -> Option<usize> {
     }
 }
 
+/// Extra bits series functions (`ln`/`exp`/`pi`/`e`) compute
+/// at internally so the final rounding to the requested
+/// precision is right in practice.
+const GUARD_BITS: usize = 40;
+/// Internal working-precision cap: guard precision above
+/// the public [`MAX_FLOAT_PRECISION`], so series functions
+/// support the full advertised public range instead of
+/// refusing its top `GUARD_BITS` precisions. Only private
+/// constructors/rounding may use precisions above the
+/// public cap; every public entry point still gates on
+/// [`check_prec`], and series results are rounded back to
+/// the requested public precision before returning.
+const MAX_INTERNAL_PRECISION: usize = MAX_FLOAT_PRECISION + GUARD_BITS;
+
+fn check_internal_prec(prec: usize) -> Option<usize> {
+    if (MIN_FLOAT_PRECISION..=MAX_INTERNAL_PRECISION).contains(&prec) {
+        Some(prec)
+    } else {
+        None
+    }
+}
+
 /// Round `mant · 2^exp` to `prec` bits. `sticky` says the
 /// exact magnitude is slightly more (`1`) or less (`-1`) than
 /// `mant · 2^exp` by less than one unit in `mant`'s last
@@ -157,7 +186,7 @@ fn normalise(
     mode: FloatRounding,
     sticky: i8,
 ) -> Option<BigFloat> {
-    check_prec(prec)?;
+    check_internal_prec(prec)?;
     if mant.is_zero() {
         return Some(BigFloat {
             mant: BigInt::zero(),
@@ -220,10 +249,16 @@ fn normalise(
 impl BigFloat {
     /// Exact zero at `prec` bits.
     pub fn zero(prec: usize) -> Option<BigFloat> {
+        Self::zero_at(check_prec(prec)?)
+    }
+
+    /// Zero at a working precision, which may be guard
+    /// precision above the public cap (internal use only).
+    fn zero_at(prec: usize) -> Option<BigFloat> {
         Some(BigFloat {
             mant: BigInt::zero(),
             exp: 0,
-            prec: check_prec(prec)?,
+            prec: check_internal_prec(prec)?,
         })
     }
 
@@ -232,19 +267,32 @@ impl BigFloat {
         Self::from_i64(1, prec)
     }
 
+    fn one_at(prec: usize) -> Option<BigFloat> {
+        Self::from_i64_at(1, prec)
+    }
+
     /// Integer value, correctly rounded to `prec` bits.
     pub fn from_i64(v: i64, prec: usize) -> Option<BigFloat> {
+        Self::from_i64_at(v, check_prec(prec)?)
+    }
+
+    fn from_i64_at(v: i64, prec: usize) -> Option<BigFloat> {
         normalise(BigInt::from_i64(v), 0, prec, FloatRounding::NearestEven, 0)
     }
 
     /// Integer value, correctly rounded to `prec` bits.
     pub fn from_i128(v: i128, prec: usize) -> Option<BigFloat> {
+        Self::from_i128_at(v, check_prec(prec)?)
+    }
+
+    fn from_i128_at(v: i128, prec: usize) -> Option<BigFloat> {
         normalise(BigInt::from_i128(v), 0, prec, FloatRounding::NearestEven, 0)
     }
 
     /// Exact `f64` value (every finite `f64` is a binary
     /// float), rounded to `prec` bits; `None` if non-finite.
     pub fn from_f64(v: f64, prec: usize) -> Option<BigFloat> {
+        check_prec(prec)?;
         if !v.is_finite() {
             return None;
         }
@@ -372,6 +420,12 @@ impl BigFloat {
 
     /// Re-round to a different precision.
     pub fn round_to(&self, prec: usize, mode: FloatRounding) -> Option<BigFloat> {
+        self.round_to_at(check_prec(prec)?, mode)
+    }
+
+    /// Re-round to a working precision, which may be guard
+    /// precision above the public cap (internal use only).
+    fn round_to_at(&self, prec: usize, mode: FloatRounding) -> Option<BigFloat> {
         normalise(self.mant.clone(), self.exp, prec, mode, 0)
     }
 
@@ -383,10 +437,10 @@ impl BigFloat {
     pub fn add_r(&self, other: &BigFloat, mode: FloatRounding) -> Option<BigFloat> {
         let prec = self.result_prec(other);
         if self.is_zero() {
-            return other.round_to(prec, mode);
+            return other.round_to_at(prec, mode);
         }
         if other.is_zero() {
-            return self.round_to(prec, mode);
+            return self.round_to_at(prec, mode);
         }
         // Order by exponent; a much smaller addend can only
         // set the sticky flag (with sign), never a kept bit.
@@ -431,7 +485,7 @@ impl BigFloat {
             return None;
         }
         if self.is_zero() {
-            return Self::zero(prec);
+            return Self::zero_at(prec);
         }
         let sign = self.signum() * other.signum();
         let num = self.mant.abs();
@@ -462,7 +516,7 @@ impl BigFloat {
             return None;
         }
         if self.is_zero() {
-            return Self::zero(self.prec);
+            return Self::zero_at(self.prec);
         }
         // radicand = mant << s with s ≡ exp (mod 2), s large
         // enough that the root has prec+2 bits.
@@ -505,7 +559,7 @@ impl BigFloat {
 
     /// `1 / self`, nearest-even.
     pub fn reciprocal(&self) -> Option<BigFloat> {
-        Self::one(self.prec)?.div(self)
+        Self::one_at(self.prec)?.div(self)
     }
 
     /// Integer power by binary exponentiation (each product
@@ -516,10 +570,14 @@ impl BigFloat {
             return None;
         }
         if n == 0 {
-            return Self::one(self.prec);
+            return Self::one_at(self.prec);
         }
         if self.is_zero() {
-            return if n > 0 { Self::zero(self.prec) } else { None };
+            return if n > 0 {
+                Self::zero_at(self.prec)
+            } else {
+                None
+            };
         }
         // Refuse results whose exponent would leave range,
         // estimated before doing the work.
@@ -530,7 +588,7 @@ impl BigFloat {
         }
         let mut e = n.unsigned_abs();
         let mut base = self.clone();
-        let mut acc = Self::one(self.prec)?;
+        let mut acc = Self::one_at(self.prec)?;
         while e > 0 {
             if e & 1 == 1 {
                 acc = acc.mul(&base)?;
@@ -722,16 +780,13 @@ impl BigFloat {
     }
 }
 
-/// Guard precision for series: enough extra bits that the
-/// final rounding is right in practice.
+/// Guard precision for series: `GUARD_BITS` extra bits
+/// above the requested (public, capped) precision. The
+/// working precision may exceed [`MAX_FLOAT_PRECISION`]
+/// internally (see `MAX_INTERNAL_PRECISION`), so the full
+/// advertised range up to `MAX_FLOAT_PRECISION` works.
 fn guard_prec(prec: usize) -> Option<usize> {
-    check_prec(prec)?;
-    let g = prec + 40;
-    if g > MAX_FLOAT_PRECISION {
-        None
-    } else {
-        Some(g)
-    }
+    Some(check_prec(prec)? + GUARD_BITS)
 }
 
 /// `2·atanh(z) = ln((1+z)/(1-z))` by Taylor series; caller
@@ -743,17 +798,17 @@ fn two_atanh(z: &BigFloat) -> Option<BigFloat> {
     let mut sum = z.clone();
     for k in 1..10_000u32 {
         term = term.mul(&z2)?;
-        let add = term.div(&BigFloat::from_i64(2 * k as i64 + 1, prec)?)?;
+        let add = term.div(&BigFloat::from_i64_at(2 * k as i64 + 1, prec)?)?;
         sum = sum.add(&add)?;
         if add.is_zero() || add.exp < sum.exp - prec as i32 - 8 {
             break;
         }
     }
-    sum.mul(&BigFloat::from_i64(2, prec)?)
+    sum.mul(&BigFloat::from_i64_at(2, prec)?)
 }
 
 fn ln2_at(prec: usize) -> Option<BigFloat> {
-    let third = BigFloat::one(prec)?.div(&BigFloat::from_i64(3, prec)?)?;
+    let third = BigFloat::one_at(prec)?.div(&BigFloat::from_i64_at(3, prec)?)?;
     two_atanh(&third)
 }
 
@@ -764,7 +819,7 @@ pub fn bigfloat_ln(x: &BigFloat) -> Option<BigFloat> {
         return None;
     }
     let g = guard_prec(x.prec)?;
-    let xg = x.round_to(g, FloatRounding::NearestEven)?;
+    let xg = x.round_to_at(g, FloatRounding::NearestEven)?;
     // x = f · 2^k with f in [1, 2).
     let k = xg.exp as i64 + g as i64 - 1;
     let f = BigFloat {
@@ -772,10 +827,10 @@ pub fn bigfloat_ln(x: &BigFloat) -> Option<BigFloat> {
         exp: -(g as i32 - 1),
         prec: g,
     };
-    let one = BigFloat::one(g)?;
+    let one = BigFloat::one_at(g)?;
     let z = f.sub(&one)?.div(&f.add(&one)?)?;
     let ln_f = two_atanh(&z)?;
-    let total = ln_f.add(&ln2_at(g)?.mul(&BigFloat::from_i128(k as i128, g)?)?)?;
+    let total = ln_f.add(&ln2_at(g)?.mul(&BigFloat::from_i128_at(k as i128, g)?)?)?;
     total.round_to(x.prec, FloatRounding::NearestEven)
 }
 
@@ -788,19 +843,19 @@ pub fn bigfloat_exp(x: &BigFloat) -> Option<BigFloat> {
         return None;
     }
     let g = guard_prec(x.prec)?;
-    let xg = x.round_to(g, FloatRounding::NearestEven)?;
+    let xg = x.round_to_at(g, FloatRounding::NearestEven)?;
     let ln2 = ln2_at(g)?;
     let k = (approx / std::f64::consts::LN_2).round();
     if !k.is_finite() || k.abs() > 20_000.0 {
         return None;
     }
     let k = k as i64;
-    let r = xg.sub(&ln2.mul(&BigFloat::from_i128(k as i128, g)?)?)?;
+    let r = xg.sub(&ln2.mul(&BigFloat::from_i128_at(k as i128, g)?)?)?;
     // Taylor for exp(r), |r| <= ln2/2.
-    let mut term = BigFloat::one(g)?;
-    let mut sum = BigFloat::one(g)?;
+    let mut term = BigFloat::one_at(g)?;
+    let mut sum = BigFloat::one_at(g)?;
     for n in 1..10_000u32 {
-        term = term.mul(&r)?.div(&BigFloat::from_i64(n as i64, g)?)?;
+        term = term.mul(&r)?.div(&BigFloat::from_i64_at(n as i64, g)?)?;
         sum = sum.add(&term)?;
         if term.is_zero() || term.exp < sum.exp - g as i32 - 8 {
             break;
@@ -816,13 +871,13 @@ pub fn bigfloat_exp(x: &BigFloat) -> Option<BigFloat> {
 
 /// `arctan(1/n)` by the alternating Taylor series.
 fn arctan_inv(n: i64, prec: usize) -> Option<BigFloat> {
-    let x = BigFloat::one(prec)?.div(&BigFloat::from_i64(n, prec)?)?;
+    let x = BigFloat::one_at(prec)?.div(&BigFloat::from_i64_at(n, prec)?)?;
     let x2 = x.mul(&x)?;
     let mut term = x.clone();
     let mut sum = x;
     for k in 1..100_000u32 {
         term = term.mul(&x2)?;
-        let add = term.div(&BigFloat::from_i64(2 * k as i64 + 1, prec)?)?;
+        let add = term.div(&BigFloat::from_i64_at(2 * k as i64 + 1, prec)?)?;
         sum = if k % 2 == 1 {
             sum.sub(&add)?
         } else {
@@ -839,8 +894,8 @@ fn arctan_inv(n: i64, prec: usize) -> Option<BigFloat> {
 /// `16·arctan(1/5) − 4·arctan(1/239)` at guard precision.
 pub fn bigfloat_pi(prec: usize) -> Option<BigFloat> {
     let g = guard_prec(prec)?;
-    let a = arctan_inv(5, g)?.mul(&BigFloat::from_i64(16, g)?)?;
-    let b = arctan_inv(239, g)?.mul(&BigFloat::from_i64(4, g)?)?;
+    let a = arctan_inv(5, g)?.mul(&BigFloat::from_i64_at(16, g)?)?;
+    let b = arctan_inv(239, g)?.mul(&BigFloat::from_i64_at(4, g)?)?;
     a.sub(&b)?.round_to(prec, FloatRounding::NearestEven)
 }
 
@@ -1736,7 +1791,9 @@ fn ec_mul(n: u64, a: u64, p: (u64, u64), mut k: u64) -> EcOutcome {
 /// invertible mod `n` reveals a factor. Finds a prime factor
 /// `p` when the curve order mod `p` is `bound`-smooth, which
 /// is why ECM's cost depends on the *smallest* factor, not
-/// on `n`. Bounded search: `None` is an honest miss.
+/// on `n`. Bounded search: `None` is an honest miss, and a
+/// request whose combined work (`curves` × primes up to
+/// `bound`) exceeds [`MAX_ECM_WORK`] refuses up front.
 pub fn ecm_factor(n: u64, bound: u64, curves: usize) -> Option<u64> {
     if n < 9 || bound < 2 || bound > MAX_FACTOR_BOUND || curves == 0 || curves > MAX_ECM_CURVES {
         return None;
@@ -1753,6 +1810,12 @@ pub fn ecm_factor(n: u64, bound: u64, curves: usize) -> Option<u64> {
         }
     }
     let primes = primes_up_to(bound);
+    if curves
+        .checked_mul(primes.len())
+        .is_none_or(|w| w > MAX_ECM_WORK)
+    {
+        return None;
+    }
     for curve in 0..curves {
         let s = curve as u64 + 1;
         let a = s % n;
@@ -1856,6 +1919,12 @@ fn pratt_certificate_depth(p: u64, depth: usize) -> Option<PrattCertificate> {
     })
 }
 
+/// Node cap shared by [`PrattCertificate::verify`]'s budget
+/// and [`PrattCertificate::node_count`]'s saturating count,
+/// so a hostile certificate (fields are public) cannot make
+/// either walk unbounded.
+const MAX_PRATT_NODES: usize = 10_000;
+
 impl PrattCertificate {
     /// Verify the certificate arithmetically: the factors
     /// multiply to `prime - 1`, each sub-certificate verifies
@@ -1865,7 +1934,7 @@ impl PrattCertificate {
     /// count is capped so a hostile certificate cannot make
     /// verification unbounded.
     pub fn verify(&self) -> bool {
-        let mut budget = 10_000usize;
+        let mut budget = MAX_PRATT_NODES;
         self.verify_inner(&mut budget, 0)
     }
 
@@ -1920,13 +1989,31 @@ impl PrattCertificate {
             .all(|&(q, _, _)| powmod(g, (p - 1) / q, p) != 1)
     }
 
-    /// Total certificate nodes (for size reporting).
+    /// Total certificate nodes (for size reporting),
+    /// saturating at `MAX_PRATT_NODES`. Iterative with an
+    /// explicit stack bounded by the same cap, so a hostile
+    /// deeply- or widely-nested certificate (fields are
+    /// public) cannot overflow the call stack or make the
+    /// count unbounded — unlike a naive recursion, which
+    /// `verify`'s caps would never get a chance to refuse.
     pub fn node_count(&self) -> usize {
-        1 + self
-            .factors
-            .iter()
-            .map(|(_, _, sub)| sub.as_ref().map(|c| c.node_count()).unwrap_or(0))
-            .sum::<usize>()
+        let mut count = 0usize;
+        let mut stack: Vec<&PrattCertificate> = vec![self];
+        while let Some(cert) = stack.pop() {
+            count += 1;
+            if count >= MAX_PRATT_NODES {
+                return MAX_PRATT_NODES;
+            }
+            for (_, _, sub) in &cert.factors {
+                if let Some(sub) = sub {
+                    if count + stack.len() >= MAX_PRATT_NODES {
+                        return MAX_PRATT_NODES;
+                    }
+                    stack.push(sub);
+                }
+            }
+        }
+        count
     }
 }
 
@@ -2005,6 +2092,30 @@ fn kronrod_panel<F: FnMut(f64) -> f64>(f: &mut F, a: f64, b: f64) -> Option<(f64
     }
 }
 
+/// One adaptive-quadrature panel, ordered by error
+/// estimate for the worst-first max-heap.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Panel {
+    a: f64,
+    b: f64,
+    value: f64,
+    error: f64,
+}
+
+impl Eq for Panel {}
+
+impl PartialOrd for Panel {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Panel {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.error.total_cmp(&other.error)
+    }
+}
+
 /// Adaptive Gauss–Kronrod (G7-K15) integration of `f` over
 /// `[a, b]` to absolute tolerance `tol`: panels are bisected
 /// worst-error-first until the summed embedded-rule error
@@ -2036,30 +2147,46 @@ pub fn gauss_kronrod<F: FnMut(f64) -> f64>(
         evaluations += 1;
         f(x)
     };
-    // Panels as (a, b, value, error); bisect the worst.
+    // Panels in a max-heap by error estimate, so picking
+    // the worst panel to bisect is O(log panels) rather
+    // than a linear scan per bisection (O(panels^2) at the
+    // cap).
     let (value, error) = kronrod_panel(&mut counted, lo, hi)?;
-    let mut panels = vec![(lo, hi, value, error)];
+    let mut panels = std::collections::BinaryHeap::new();
+    panels.push(Panel {
+        a: lo,
+        b: hi,
+        value,
+        error,
+    });
     let mut total_error = error;
     while total_error > tol && panels.len() < MAX_KRONROD_PANELS {
-        let worst = panels
-            .iter()
-            .enumerate()
-            .max_by(|x, y| x.1 .3.partial_cmp(&y.1 .3).unwrap_or(Ordering::Equal))
-            .map(|(i, _)| i)?;
-        let (pa, pb, _, perr) = panels.swap_remove(worst);
-        let mid = 0.5 * (pa + pb);
-        if mid <= pa || mid >= pb {
-            panels.push((pa, pb, 0.0, 0.0));
+        let worst = panels.pop()?;
+        let mid = 0.5 * (worst.a + worst.b);
+        if mid <= worst.a || mid >= worst.b {
+            // Cannot bisect further in f64; keep the panel
+            // (with its value and error) and stop.
+            panels.push(worst);
             break;
         }
-        let (lv, le) = kronrod_panel(&mut counted, pa, mid)?;
-        let (rv, re) = kronrod_panel(&mut counted, mid, pb)?;
-        total_error = total_error - perr + le + re;
-        panels.push((pa, mid, lv, le));
-        panels.push((mid, pb, rv, re));
+        let (lv, le) = kronrod_panel(&mut counted, worst.a, mid)?;
+        let (rv, re) = kronrod_panel(&mut counted, mid, worst.b)?;
+        total_error = total_error - worst.error + le + re;
+        panels.push(Panel {
+            a: worst.a,
+            b: mid,
+            value: lv,
+            error: le,
+        });
+        panels.push(Panel {
+            a: mid,
+            b: worst.b,
+            value: rv,
+            error: re,
+        });
     }
-    let value: f64 = panels.iter().map(|p| p.2).sum();
-    let error_estimate: f64 = panels.iter().map(|p| p.3).sum();
+    let value: f64 = panels.iter().map(|p| p.value).sum();
+    let error_estimate: f64 = panels.iter().map(|p| p.error).sum();
     if !value.is_finite() || !error_estimate.is_finite() {
         return None;
     }
@@ -2077,8 +2204,12 @@ pub fn gauss_kronrod<F: FnMut(f64) -> f64>(
 /// integrable endpoint singularities (`1/√x`, `ln x`) converge
 /// fast where panel rules crawl. Levels halve the step until
 /// successive estimates agree to `tol` or the level cap is
-/// hit. Nodes where `f` is non-finite (exactly at a singular
-/// endpoint, which the substitution never quite reaches) are
+/// hit; on cap-out the best estimate is still returned,
+/// with `error_estimate` set to the last *measured*
+/// successive-level difference (above `tol` — check it),
+/// never a fabricated multiple of `tol`. Nodes where `f`
+/// is non-finite (exactly at a singular endpoint, which
+/// the substitution never quite reaches) are
 /// skipped only if their weight is negligible; a non-finite
 /// value with real weight refuses.
 pub fn tanh_sinh<F: FnMut(f64) -> f64>(
@@ -2102,6 +2233,7 @@ pub fn tanh_sinh<F: FnMut(f64) -> f64>(
     let half = 0.5 * (hi - lo);
     let mut evaluations = 0usize;
     let mut previous: Option<f64> = None;
+    let mut last_difference: Option<f64> = None;
     let mut step = 0.5f64;
     for level in 0..MAX_TANH_SINH_LEVELS {
         // t in [-4, 4]: beyond that weights underflow.
@@ -2140,6 +2272,7 @@ pub fn tanh_sinh<F: FnMut(f64) -> f64>(
         }
         if let Some(prev) = previous {
             let err = (sum - prev).abs();
+            last_difference = Some(err);
             if err <= tol {
                 return Some(QuadratureResult {
                     value: sign * sum,
@@ -2155,7 +2288,11 @@ pub fn tanh_sinh<F: FnMut(f64) -> f64>(
     let value = previous?;
     Some(QuadratureResult {
         value: sign * value,
-        error_estimate: f64::INFINITY.min(tol * 1e6),
+        // Measured, not fabricated: the actual difference
+        // between the last two levels. (The level cap is
+        // > 1, so a difference was always measured; the
+        // fallback is unreachable but honest.)
+        error_estimate: last_difference.unwrap_or(f64::INFINITY),
         panels: MAX_TANH_SINH_LEVELS,
         evaluations,
     })
@@ -2711,6 +2848,48 @@ mod tests {
     }
 
     #[test]
+    fn bigfloat_series_top_of_range_precision() {
+        // Regression: guard precision used to refuse the top
+        // GUARD_BITS precisions of the advertised range, so
+        // pi/e/ln/exp failed at 2009..=MAX_FLOAT_PRECISION
+        // while parse/sqrt/arithmetic accepted them. Series
+        // now compute at internal guard precision above the
+        // public cap and round back.
+        for prec in [MAX_FLOAT_PRECISION - GUARD_BITS + 1, MAX_FLOAT_PRECISION] {
+            let pi = bigfloat_pi(prec).unwrap();
+            assert_eq!(pi.precision(), prec);
+            assert_eq!(
+                pi.to_decimal_string(50).unwrap(),
+                "3.14159265358979323846264338327950288419716939937511"
+            );
+            let e = bigfloat_e(prec).unwrap();
+            assert_eq!(e.precision(), prec);
+            assert!((e.to_f64().unwrap() - std::f64::consts::E).abs() < 1e-15);
+            let ln2 = bigfloat_ln(&bf("2", prec)).unwrap();
+            assert_eq!(ln2.precision(), prec);
+            assert!((ln2.to_f64().unwrap() - std::f64::consts::LN_2).abs() < 1e-15);
+            let exp1 = bigfloat_exp(&BigFloat::one(prec).unwrap()).unwrap();
+            assert_eq!(exp1.precision(), prec);
+            assert!((exp1.to_f64().unwrap() - std::f64::consts::E).abs() < 1e-15);
+        }
+        // The public cap itself is unchanged: no public entry
+        // point constructs or rounds to above it, guard
+        // precision included.
+        let over = MAX_FLOAT_PRECISION + 1;
+        assert!(BigFloat::zero(over).is_none());
+        assert!(BigFloat::one(over).is_none());
+        assert!(BigFloat::from_i64(1, over).is_none());
+        assert!(BigFloat::from_i128(1, over).is_none());
+        assert!(BigFloat::from_f64(1.0, over).is_none());
+        assert!(BigFloat::parse("1", over, FloatRounding::NearestEven).is_none());
+        assert!(bf("1", 64)
+            .round_to(over, FloatRounding::NearestEven)
+            .is_none());
+        assert!(bigfloat_pi(over).is_none());
+        assert!(bigfloat_e(over).is_none());
+    }
+
+    #[test]
     fn bigfloat_hostile_inputs() {
         assert!(BigFloat::parse("", 64, FloatRounding::NearestEven).is_none());
         assert!(BigFloat::parse("abc", 64, FloatRounding::NearestEven).is_none());
@@ -2951,6 +3130,15 @@ mod tests {
         assert!(ecm_factor(m, 1, 8).is_none());
         assert!(ecm_factor(m, 100, 0).is_none());
         assert!(ecm_factor(m, 100, MAX_ECM_CURVES + 1).is_none());
+        // Combined work budget: maxing bound and curves at
+        // once (78,498 primes x 256 curves) refuses up front
+        // instead of running hundreds of millions of point
+        // operations; so does any curves x primes product
+        // over MAX_ECM_WORK, even with each dimension
+        // individually in range.
+        assert!(ecm_factor(m, MAX_FACTOR_BOUND, MAX_ECM_CURVES).is_none());
+        assert!(ecm_factor(m, MAX_FACTOR_BOUND, 13).is_none()); // 13 x 78,498 > budget
+        assert!(ecm_factor(m, 100_000, MAX_ECM_CURVES).is_none()); // 256 x 9,592 > budget
     }
 
     #[test]
@@ -2982,6 +3170,45 @@ mod tests {
     }
 
     #[test]
+    fn pratt_node_count_hostile_depth_and_width() {
+        // Fields are public, so a hostile certificate can be
+        // nested far deeper than verify's depth cap.
+        // node_count must saturate iteratively, not recurse
+        // into a stack overflow.
+        let leaf = PrattCertificate {
+            prime: 3,
+            primitive_root: 2,
+            factors: vec![(2, 1, None)],
+        };
+        assert_eq!(leaf.node_count(), 1);
+        let mut deep = leaf.clone();
+        for _ in 0..20_000 {
+            deep = PrattCertificate {
+                prime: 3,
+                primitive_root: 2,
+                factors: vec![(3, 1, Some(Box::new(deep)))],
+            };
+        }
+        assert_eq!(deep.node_count(), MAX_PRATT_NODES);
+        assert!(!deep.verify());
+        // Dropping a 20k-deep Box chain recurses in drop;
+        // leak it in the test rather than overflow there.
+        std::mem::forget(deep);
+        // Wide hostile certificate saturates the same way.
+        let wide = PrattCertificate {
+            prime: 3,
+            primitive_root: 2,
+            factors: (0..20_000)
+                .map(|_| (3, 1, Some(Box::new(leaf.clone()))))
+                .collect(),
+        };
+        assert_eq!(wide.node_count(), MAX_PRATT_NODES);
+        // Honest certificates count exactly.
+        let cert = pratt_certificate(97).unwrap();
+        assert!(cert.node_count() > 1 && cert.node_count() < MAX_PRATT_NODES);
+    }
+
+    #[test]
     fn gauss_kronrod_accuracy() {
         // ∫0^1 e^x = e - 1.
         let r = gauss_kronrod(|x| x.exp(), 0.0, 1.0, 1e-12).unwrap();
@@ -3006,6 +3233,19 @@ mod tests {
         assert!(gauss_kronrod(|x| x, 0.0, 1.0, 0.0).is_none());
         assert!(gauss_kronrod(|_| f64::NAN, 0.0, 1.0, 1e-9).is_none());
         assert!(gauss_kronrod(|x| x, f64::INFINITY, 1.0, 1e-9).is_none());
+        // Sharply peaked integrand forcing many panels
+        // (worst-panel selection is heap-based, not a scan):
+        // int_0^1 dx/(1+10000(x-0.3)^2) in closed form.
+        let r = gauss_kronrod(
+            |x| 1.0 / (1.0 + 10_000.0 * (x - 0.3).powi(2)),
+            0.0,
+            1.0,
+            1e-12,
+        )
+        .unwrap();
+        let exact = 70.0f64.atan() / 100.0 + 30.0f64.atan() / 100.0;
+        assert!((r.value - exact).abs() < 1e-10, "{} vs {exact}", r.value);
+        assert!(r.panels > 10, "panels {}", r.panels);
     }
 
     #[test]
@@ -3021,6 +3261,17 @@ mod tests {
         assert!((r.value - (std::f64::consts::E - 1.0)).abs() < 1e-10);
         assert!(tanh_sinh(|x| x, 0.0, 1.0, -1.0).is_none());
         assert_eq!(tanh_sinh(|x| x, 2.0, 2.0, 1e-9).unwrap().value, 0.0);
+        // Cap-out honesty: a wildly oscillatory integrand
+        // never meets tol within the level cap, so the
+        // returned error estimate must be the measured last
+        // successive difference — finite, above tol, and not
+        // the old fabricated tol * 1e6.
+        let tol = 1e-12;
+        let r = tanh_sinh(|x| (1.0e6 * x).sin(), 0.0, 1.0, tol).unwrap();
+        assert_eq!(r.panels, MAX_TANH_SINH_LEVELS);
+        assert!(r.error_estimate.is_finite(), "{}", r.error_estimate);
+        assert!(r.error_estimate > tol, "{}", r.error_estimate);
+        assert_ne!(r.error_estimate, tol * 1e6);
     }
 
     #[test]
