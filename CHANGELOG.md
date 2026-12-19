@@ -7,6 +7,124 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Integrator union: chief lane 5 onto main bad4bee4 (2026-12-19)
+- **Lane 5 (Shell+Settings+Search) merged with
+  `origin/main` `bad4bee4`** (merge, not rebase): journal
+  undo/redo (GUI/Search/CLI), hostile-input hardening and
+  search caps unioned onto main's depth wiring. Main's
+  fold-in truth kept everywhere: catalog **761 typed
+  actions**, gallery **2,163 screenshots**; the lane's
+  stale 691 recount entries were dropped, not merged.
+  Main already carried the round-2 host-executor dispatch
+  (17 registry surfaces + 3 applet surfaces), the bounded
+  checked settings loader and colon-row deep links, so
+  those lane duplicates yielded to main's versions; lane
+  payload kept: change-journal wiring, case-insensitive
+  deep-link schemes, hostile bare-id refusal, core-key
+  batch mapping + double-apply guard, search/journal
+  hardening. No new agent verbs. Offline targeted
+  crabby-shell tests only; full suite + real-host proof
+  owed in `docs/TESTING_BACKLOG.md` (CI stays
+  disabled_manually).
+
+### Shell/Settings/Search: hostile-input hardening (2026-12-19, chief lane 5)
+- **Planted settings journal cannot rewrite history**:
+  lines with duplicate/reordered/zero sequence numbers, a
+  malformed redacted flag, a no-op transition, or a present
+  value that fails validation are now dropped whole —
+  previously an invalid value silently became "unset", so
+  undo could clear a key the entry never cleared. Journal
+  and search-history loads accept regular files only
+  (bounded), so a planted FIFO/oversized file cannot block
+  or slurp startup. `peek_undo`/`peek_redo` replace the
+  clone-probe in journal status, skipping redacted entries
+  exactly as undo/redo do.
+- **Search corpus honesty**: duplicate result ids collapse
+  to their best-ranked copy (score-separated duplicates
+  previously survived `dedup_by`, leaving two Enter
+  targets with one id) in both search and the empty-query
+  home; recent subtitles are cleaned like titles (control
+  characters/escapes degrade to a plain label); frecency
+  age saturates instead of overflowing on planted extreme
+  timestamps; keyword/subtitle/title folding and history
+  parsing are capped. A history query starting with `#`
+  now round-trips instead of being read back as a comment.
+- **Settings search bounds**: caller-supplied row scans cap
+  at 16,384 rows with per-field folding capped at 512
+  chars (tail matches past the cap are an honest limit),
+  and ranking tie-breaks are fully deterministic
+  (score/label/category/id). Ranked settings hits
+  materialized as Search overlay rows cap at 512 with
+  labels cleaned like every other title (a control-char
+  label drops its row). No new agent verbs; catalog
+  unchanged (761 typed actions, 2,163 screenshots).
+
+### Shell/Settings/Search: journal undo/redo affordances (2026-12-19)
+- **Undo/redo reachable**: the Settings change journal now
+  has user surfaces, not just library functions —
+  Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y in Settings (hint line
+  updated), "Undo last settings change" / "Redo settings
+  change" Search actions offered only when the live journal
+  can actually step, and `crabby-shell settings
+  undo|redo|journal` on the CLI. Every path shares
+  `settings_registry::undo_last_ext_write` /
+  `redo_last_ext_write`, so host pages re-apply through
+  their executor and backend rows still say stored-only;
+  the GUI refreshes settings/theme/density/snapshot and
+  Alt-Tab prefs after a restore. `journal_status` labels
+  skip redacted entries exactly as undo/redo do, so no
+  sensitive value can surface in a label. The builtin
+  (agent) Search corpus offers no journal action — a
+  labels-only corpus must not promise a host write.
+
+### Shell/Settings/Search depth: journal undo, deep-link hardening (2026-12-19)
+- **Settings change journal wired**: confirmed extension
+  writes and override clears now journal their old-to-new
+  transition to `settings-journal.txt` (sensitive values
+  dropped, owner-only atomic save, bounded load), and
+  `undo_last_ext_write` / `redo_last_ext_write` restore the
+  previous override — host-module pages re-apply through
+  their executor, applet-backend pages resync backend state
+  (plus host executor where one exists), and other
+  backend-write rows restore stored-only and say so. A planted journal naming a core key is
+  refused; undo can only touch extension overrides. The
+  journal model previously had no writer.
+- **Batch double-apply fixed**: a config key with a precise
+  core plan (`power.sleep_min`, `bluetooth.discoverable`,
+  `sound.system_sounds`, ...) no longer also triggers the
+  whole-page host executor in profile/bundle batches
+  (round-2 mapping had introduced the overlap; the failing
+  `config_change_batch_dry_run_and_journal` test caught it).
+- **Deep links unified and hardened**: registry
+  `deep_link` uses the canonical slug table
+  `--open-settings` resolves; both parsers accept
+  `settings://`, `crabby-settings://` and `settings:` in
+  any scheme case, and reject over-long, whitespace/control,
+  query/fragment/userinfo, extra-segment and
+  non-identifier row-id links instead of guessing.
+- **Bounded settings load**: the lenient config loader now
+  shares the checked loader's 2 MiB cap instead of slurping
+  an arbitrarily large planted file.
+
+### Settings round-2 host-executor registry wiring (2026-12-19)
+- **All twenty host surfaces wired end to end**: main's
+  depth wiring already dispatched the nine round-2 non-applet
+  pages through `settings_applet_backends::
+  non_applet_host_outcome` (fail-closed reconstruction) and
+  explorer options / speech / advanced through the
+  applet-backend dispatch after state sync; this lane's
+  duplicate registry builders were dropped at union in
+  favour of that single dispatch (no double-apply). What
+  the lane adds on top: core-key batch mapping for the
+  round-2 surfaces (power plan/timeouts, bluetooth/printer,
+  game mode/capture, auto-login, taskbar clock,
+  volume/mute/system sounds, update channel) with the
+  batch double-apply guard (a key with a precise core plan
+  does not also trigger the whole-page executor), stable
+  `host.<module>` step ids, and journal undo/redo resync
+  for applet-backend pages. MockRunner/fixture evidence
+  only; real-host proof owed.
+
 ### Integrator landing: chief chunks 1-5 + Remy Leap-13 (2026-12-19)
 - **One push-at-last landing** onto `b1c42fc2`: Remy Leap-13
   Paint/Text Editor/Terminal/Calculator/Clock/Clipboard
@@ -214,7 +332,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   loss without live persistence — reported, not
   claimed; real-execution journaling and QEMU/hardware
   recovery proof stay owed.
-### Installer recovery identity re-probe (2026-12-18)
+
 - **Recovery identity is re-probed, not trusted from the
   journal**: `--recovery-notice PATH` and the installer GUI
   launch now probe live disks read-only and classify the
@@ -1255,7 +1373,7 @@ version (currently 0.2.0, pre-release; packaging prep on
 - Inline embedded-filespec resolution, cross-run
   glyph-weighted search rectangles, en/fr/de/es chrome
   i18n (`--locale`), manifest copy/limits finalized.
-### Tasks Leap-1 finalization (2026-12-17)
+
 - **Task Manager i18n depth**: actions, confirmations, column
   headers, search prompts, startup enable/disable and short
   status labels now translated En/Fr/De/Es (was tabs/labels
@@ -1265,7 +1383,7 @@ version (currently 0.2.0, pre-release; packaging prep on
   confirmed, long copy hand-written in the crate README,
   honest Windows/macOS/i18n limits recorded.
 
-### Disk Management bundle (2026-12-17)
+
 - Read-only GPT/MBR/hybrid partition-table parser with CRC32
   verification (`--table`), `/etc/fstab` model (`--fstab`),
   persisted theme/locale/selected-disk prefs, En/Fr/De/Es label

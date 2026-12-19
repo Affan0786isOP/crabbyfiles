@@ -463,5 +463,39 @@ launchctl, each runtime-restricted to its unprivileged settings verbs
 before spawn. GNOME legs read back and verify; Windows/macOS legs
 trust tool exit code per precedent; legs with no honest stock command
 are refused by name in a Partial/Refused outcome. MockRunner/fixture
-evidence only; no real Windows/Mac/GNOME run yet, and registry wiring
-of the new entry points is integrator work.
+evidence only; no real Windows/Mac/GNOME run yet.
+
+## Round-2 registry wiring (all twenty host surfaces)
+
+All twenty host surfaces apply on confirmed write. Seventeen
+go through the single `settings_registry::host_apply_outcome`
+entry point: the original eight plus the nine round-2
+non-applet pages (notifications, power, devices, gaming,
+accounts, personalization, sound, display, system & update),
+whose reconstruction from persisted overrides (with core
+Settings overlays where the core page owns the preference:
+power plan/timeouts, bluetooth/default printer, game
+mode/capture, auto-login/wake sign-in, taskbar clock,
+volume/mute/system sounds, update channel) lives in
+`settings_applet_backends::non_applet_host_outcome` and is
+fail-closed — a corrupt override refuses by name and no host
+command runs. Explorer options, speech and
+advanced/environment are applet-backend pages: the write
+syncs backend state first, then
+`settings_applet_backends::applet_host_outcome` runs the
+executor against that state (the environment variable set
+lives there; the Advanced page rows carry only editor
+toggles), and the status line reports both outcomes. The
+status line carries the Applied/Partial/Refused/Unavailable
+outcome with per-leg reasons. Registry host pages carry the
+localized "Apply to host now" button. Rows that already had
+a backend leg (game mode, sound mono/spatial/EQ/mic
+enhancements, power profile, bluetooth discoverable) keep
+that leg; batch profile/bundle apply gains one
+confirmation-gated `host.<module>` step per changed host
+surface (extension keys and the mapped core keys), and a key
+with a precise core plan does not also trigger the
+whole-page executor. Journal undo/redo restores the stored
+override, resyncs applet backend state where one exists,
+and re-runs the page executor. MockRunner/fixture evidence
+only; real-host proof stays owed.

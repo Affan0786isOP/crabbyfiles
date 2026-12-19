@@ -462,23 +462,30 @@ impl Element {
         out
     }
     pub(crate) fn find_first<'a>(&'a self, tag: &str) -> Option<&'a Element> {
-        if self.tag == tag {
-            return Some(self);
-        }
-        for child in &self.children {
-            if let Node::Element(el) = child {
-                if let Some(found) = el.find_first(tag) {
-                    return Some(found);
+        // Iterative pre-order (explicit stack): DOM walks
+        // must not recurse on hostile tree depth.
+        let mut stack: Vec<&Element> = vec![self];
+        while let Some(el) = stack.pop() {
+            if el.tag == tag {
+                return Some(el);
+            }
+            for child in el.children.iter().rev() {
+                if let Node::Element(child_el) = child {
+                    stack.push(child_el);
                 }
             }
         }
         None
     }
     pub(crate) fn count_tag(&self, tag: &str) -> usize {
-        let mut n = usize::from(self.tag == tag);
-        for child in &self.children {
-            if let Node::Element(el) = child {
-                n += el.count_tag(tag);
+        let mut n = 0usize;
+        let mut stack: Vec<&Element> = vec![self];
+        while let Some(el) = stack.pop() {
+            n += usize::from(el.tag == tag);
+            for child in &el.children {
+                if let Node::Element(child_el) = child {
+                    stack.push(child_el);
+                }
             }
         }
         n
@@ -486,12 +493,14 @@ impl Element {
 }
 
 fn collect_text(el: &Element, out: &mut String) {
-    for child in &el.children {
-        match child {
+    // Iterative pre-order; script/style subtrees excluded.
+    let mut stack: Vec<&Node> = el.children.iter().rev().collect();
+    while let Some(node) = stack.pop() {
+        match node {
             Node::Text(t) => out.push_str(t),
             Node::Element(e) => {
                 if !matches!(e.tag.as_str(), "script" | "style") {
-                    collect_text(e, out);
+                    stack.extend(e.children.iter().rev());
                 }
             }
         }
@@ -1197,6 +1206,34 @@ fn implied_close(tag: &str) -> &'static [&'static str] {
     }
 }
 
+/// Byte index of the `</tag` that closes a raw-text element
+/// starting the search at `from`, ASCII case-insensitive.
+/// Scans bytes directly: lowercasing the rest of the
+/// document per raw-text element (the previous approach)
+/// is quadratic on script-heavy pages.
+fn find_raw_text_close(html: &str, from: usize, tag: &str) -> Option<usize> {
+    let bytes = html.as_bytes();
+    let tag = tag.as_bytes();
+    let mut i = from;
+    while i + 2 + tag.len() <= bytes.len() {
+        if bytes[i] == b'<'
+            && bytes[i + 1] == b'/'
+            && bytes[i + 2..i + 2 + tag.len()].eq_ignore_ascii_case(tag)
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Element-count cap for one document (hostile-page bound):
+/// a 2 MiB body of `<p>` repeats would otherwise build
+/// ~700k elements for layout/paint/cascade to walk. Past
+/// the cap, tags are dropped and text still flows into the
+/// current parent (labeled subset limit).
+pub const MAX_HTML_ELEMENTS: usize = 250_000;
+
 /// Tokenize + build a DOM. Recovery: unmatched end tags are
 /// ignored, an end tag closes everything opened inside it, EOF
 /// closes the rest. Depth is capped so hostile markup cannot
@@ -1210,6 +1247,7 @@ pub fn parse_html(html: &str, source_url: &str) -> Document {
         children: Vec::new(),
     }];
     let mut i = 0usize;
+    let mut element_count = 0usize;
     let push_text = |stack: &mut Vec<Element>, raw: &str| {
         if raw.is_empty() {
             return;
@@ -1283,6 +1321,24 @@ pub fn parse_html(html: &str, source_url: &str) -> Document {
         if tag.is_empty() {
             continue;
         }
+        element_count += 1;
+        if element_count > MAX_HTML_ELEMENTS {
+            // Past the cap tags drop, but raw-text content
+            // (script/style) must still be consumed as raw
+            // text, not reparsed as page content.
+            if RAW_TEXT_TAGS.contains(&tag.as_str()) && !self_closing {
+                let end = find_raw_text_close(html, i, &tag).unwrap_or(bytes.len());
+                i = if end < bytes.len() {
+                    html[end..]
+                        .find('>')
+                        .map(|p| end + p + 1)
+                        .unwrap_or(bytes.len())
+                } else {
+                    end
+                };
+            }
+            continue;
+        }
         for close in implied_close(&tag) {
             if stack.last().map(|el| el.tag.as_str()) == Some(close) {
                 let done = stack.pop().unwrap();
@@ -1303,9 +1359,9 @@ pub fn parse_html(html: &str, source_url: &str) -> Document {
             continue;
         }
         if RAW_TEXT_TAGS.contains(&tag.as_str()) {
-            let close = format!("</{tag}");
-            let lower = html[i..].to_ascii_lowercase();
-            let end = lower.find(&close).unwrap_or(bytes.len() - i);
+            let end = find_raw_text_close(html, i, &tag)
+                .map(|at| at - i)
+                .unwrap_or(bytes.len() - i);
             let raw = &html[i..i + end];
             let mut element = element;
             let text = if tag == "title" || tag == "textarea" {
@@ -2086,6 +2142,7 @@ fn media_length_px(value: &str, env: &MediaEnv) -> Option<f32> {
     let mut parser = MediaCalc {
         chars: v.chars().peekable(),
         env,
+        depth: 0,
     };
     let (amount, is_length) = parser.parse_sum()?;
     parser.skip_ws();
@@ -2107,6 +2164,10 @@ fn media_length_px(value: &str, env: &MediaEnv) -> Option<f32> {
 struct MediaCalc<'a> {
     chars: std::iter::Peekable<std::str::Chars<'a>>,
     env: &'a MediaEnv,
+    /// Factor nesting (parens, unary signs, calc/min/max/
+    /// clamp calls), capped like the main calc parser so a
+    /// hostile media query cannot overflow the stack.
+    depth: usize,
 }
 
 impl MediaCalc<'_> {
@@ -2174,6 +2235,17 @@ impl MediaCalc<'_> {
     }
 
     fn parse_factor(&mut self) -> Option<(f32, bool)> {
+        self.depth += 1;
+        if self.depth > 32 {
+            self.depth -= 1;
+            return None;
+        }
+        let value = self.parse_factor_inner();
+        self.depth -= 1;
+        value
+    }
+
+    fn parse_factor_inner(&mut self) -> Option<(f32, bool)> {
         self.skip_ws();
         match self.chars.peek()? {
             '(' => {
@@ -2566,6 +2638,11 @@ const MEDIA_INVALID: (&str, &str) = ("__invalid__", "");
 /// never-match instead of exploding combinatorially.
 const MEDIA_MAX_ALTERNATIVES: usize = 64;
 const MEDIA_MAX_LEAVES: usize = 512;
+/// Condition nesting cap (`not not not ...`, `((((...))))`):
+/// the condition parser recurses per level, so a hostile
+/// stylesheet could overflow the stack; past the cap the
+/// condition degrades to never-match like the DNF caps.
+const MEDIA_MAX_DEPTH: usize = 32;
 
 fn media_dnf_capped(alternatives: Vec<MediaAlternative>) -> Vec<MediaAlternative> {
     let leaves: usize = alternatives.iter().map(|a| a.len()).sum();
@@ -2662,33 +2739,37 @@ fn media_tokenize(text: &str) -> Vec<MediaToken> {
 /// than `or`; the spec forbids mixing them unparenthesized,
 /// this parser accepts it with that precedence rather than
 /// dropping a rule a site clearly meant).
-fn media_parse_condition(tokens: &[MediaToken]) -> Vec<MediaAlternative> {
-    fn parse_or(tokens: &[MediaToken], pos: &mut usize) -> Vec<MediaAlternative> {
-        let mut alternatives = parse_and(tokens, pos);
+fn media_parse_condition(tokens: &[MediaToken], depth: usize) -> Vec<MediaAlternative> {
+    fn parse_or(tokens: &[MediaToken], pos: &mut usize, depth: usize) -> Vec<MediaAlternative> {
+        let mut alternatives = parse_and(tokens, pos, depth);
         while matches!(tokens.get(*pos), Some(MediaToken::Word(w)) if w == "or") {
             *pos += 1;
-            alternatives.extend(parse_and(tokens, pos));
+            alternatives.extend(parse_and(tokens, pos, depth));
             alternatives = media_dnf_capped(alternatives);
         }
         alternatives
     }
-    fn parse_and(tokens: &[MediaToken], pos: &mut usize) -> Vec<MediaAlternative> {
-        let mut alternatives = parse_unary(tokens, pos);
+    fn parse_and(tokens: &[MediaToken], pos: &mut usize, depth: usize) -> Vec<MediaAlternative> {
+        let mut alternatives = parse_unary(tokens, pos, depth);
         while matches!(tokens.get(*pos), Some(MediaToken::Word(w)) if w == "and") {
             *pos += 1;
-            alternatives = media_dnf_and(alternatives, parse_unary(tokens, pos));
+            alternatives = media_dnf_and(alternatives, parse_unary(tokens, pos, depth));
         }
         alternatives
     }
-    fn parse_unary(tokens: &[MediaToken], pos: &mut usize) -> Vec<MediaAlternative> {
+    fn parse_unary(tokens: &[MediaToken], pos: &mut usize, depth: usize) -> Vec<MediaAlternative> {
+        if depth > MEDIA_MAX_DEPTH {
+            *pos = tokens.len();
+            return vec![vec![(MEDIA_INVALID.0.into(), MEDIA_INVALID.1.into())]];
+        }
         match tokens.get(*pos) {
             Some(MediaToken::Word(w)) if w == "not" => {
                 *pos += 1;
-                media_dnf_not(parse_unary(tokens, pos))
+                media_dnf_not(parse_unary(tokens, pos, depth + 1))
             }
             Some(MediaToken::Group(inner)) => {
                 *pos += 1;
-                media_parse_group(inner)
+                media_parse_group(inner, depth + 1)
             }
             _ => {
                 // Stray word / missing operand: never matches,
@@ -2701,7 +2782,7 @@ fn media_parse_condition(tokens: &[MediaToken]) -> Vec<MediaAlternative> {
         }
     }
     let mut pos = 0;
-    let alternatives = parse_or(tokens, &mut pos);
+    let alternatives = parse_or(tokens, &mut pos, depth);
     if pos != tokens.len() {
         // Trailing junk the grammar did not consume.
         return vec![vec![(MEDIA_INVALID.0.into(), MEDIA_INVALID.1.into())]];
@@ -2713,7 +2794,7 @@ fn media_parse_condition(tokens: &[MediaToken]) -> Vec<MediaAlternative> {
 /// (`(min-width: 600px)`, `(hover)`, `(400px <= width)`) or a
 /// nested condition (`((hover) or (pointer: coarse))`,
 /// `(not (color))`).
-fn media_parse_group(inner: &str) -> Vec<MediaAlternative> {
+fn media_parse_group(inner: &str, depth: usize) -> Vec<MediaAlternative> {
     let inner = inner.trim();
     if inner.is_empty() {
         return vec![vec![(MEDIA_INVALID.0.into(), MEDIA_INVALID.1.into())]];
@@ -2738,7 +2819,7 @@ fn media_parse_group(inner: &str) -> Vec<MediaAlternative> {
         // Boolean-context feature: `(hover)`, `(width)`.
         return vec![vec![(inner.to_string(), String::new())]];
     }
-    media_parse_condition(&media_tokenize(inner))
+    media_parse_condition(&media_tokenize(inner), depth)
 }
 
 /// Range leaves for `(width >= 600px)`, `(600px < width)`,
@@ -2912,7 +2993,7 @@ pub fn parse_media_query_list(text: &str) -> MediaQueryList {
             pos += 1;
         }
         let alternatives = if pos < tokens.len() {
-            media_parse_condition(&tokens[pos..])
+            media_parse_condition(&tokens[pos..], 0)
         } else {
             vec![Vec::new()]
         };
@@ -3025,6 +3106,17 @@ impl StyleRule {
     }
 }
 
+/// Stylesheet size caps (hostile-page bounds): cascade cost
+/// is rules x elements, and each selector in a list clones
+/// the declaration block, so an uncapped sheet from a 2 MiB
+/// body could hold ~100k rules. Past the caps, later rules
+/// are dropped (labeled subset limit).
+pub const MAX_CSS_RULES: usize = 32_768;
+pub const MAX_FONT_FACES: usize = 256;
+pub const MAX_CSS_IMPORTS: usize = 256;
+/// Declaration-block cap, same reasoning (inline styles too).
+pub const MAX_DECLARATIONS: usize = 4_096;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StyleSheet {
     pub rules: Vec<StyleRule>,
@@ -3114,6 +3206,9 @@ fn parse_css_block(css: &str, media: Option<MediaQueryList>, sheet: &mut StyleSh
     }
     let mut rest = css;
     loop {
+        if sheet.rules.len() >= MAX_CSS_RULES {
+            return;
+        }
         rest = rest.trim_start();
         if rest.is_empty() {
             return;
@@ -3147,8 +3242,10 @@ fn parse_css_block(css: &str, media: Option<MediaQueryList>, sheet: &mut StyleSh
         let Some((idx, kind)) = end else { return };
         let prelude = rest[..idx].trim();
         if kind == ';' {
-            if let Some(import) = parse_import(prelude) {
-                sheet.imports.push(import);
+            if sheet.imports.len() < MAX_CSS_IMPORTS {
+                if let Some(import) = parse_import(prelude) {
+                    sheet.imports.push(import);
+                }
             }
             rest = &rest[idx + 1..];
             continue;
@@ -3185,10 +3282,12 @@ fn parse_css_block(css: &str, media: Option<MediaQueryList>, sheet: &mut StyleSh
 
         let lower = prelude.to_ascii_lowercase();
         if lower == "@font-face" {
-            if let Some(face) =
-                crate::webfonts::font_face_from_declarations(&parse_declarations(body))
-            {
-                sheet.font_faces.push(face);
+            if sheet.font_faces.len() < MAX_FONT_FACES {
+                if let Some(face) =
+                    crate::webfonts::font_face_from_declarations(&parse_declarations(body))
+                {
+                    sheet.font_faces.push(face);
+                }
             }
         } else if let Some(query) = lower.strip_prefix("@media") {
             let inner = parse_media_query_list(query.trim());
@@ -3251,6 +3350,9 @@ fn parse_css_block(css: &str, media: Option<MediaQueryList>, sheet: &mut StyleSh
                 continue;
             }
             for one in split_top_level(prelude, ',') {
+                if sheet.rules.len() >= MAX_CSS_RULES {
+                    break;
+                }
                 if let Some(selector) = parse_selector(one.trim()) {
                     sheet.rules.push(StyleRule {
                         selector,
@@ -3499,47 +3601,122 @@ fn balanced_css_value(value: &str) -> bool {
     depth == 0 && quote.is_none()
 }
 
-fn supports_condition(cond: &str) -> bool {
-    let cond = cond.trim();
-    if let Some(inner) = cond.strip_prefix("not ") {
-        return !supports_condition(inner.trim());
+/// Split `cond` on a top-level (paren depth 0) word
+/// operator (`" or "` / `" and "`), iteratively so long
+/// operator chains do not recurse.
+fn split_supports_word<'a>(cond: &'a str, word: &str) -> Vec<&'a str> {
+    let bytes = cond.as_bytes();
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i + word.len() <= cond.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0 && cond[i..].starts_with(word) {
+            parts.push(&cond[start..i]);
+            i += word.len();
+            start = i;
+            continue;
+        }
+        i += 1;
     }
-    // Top-level `or` / `and` (word-boundary, depth 0).
-    for (word, is_or) in [(" or ", true), (" and ", false)] {
-        let mut depth = 0i32;
-        let bytes = cond.as_bytes();
-        let mut i = 0;
-        while i + word.len() <= cond.len() {
-            match bytes[i] {
-                b'(' => depth += 1,
-                b')' => depth -= 1,
-                _ => {}
+    parts.push(&cond[start..]);
+    parts
+}
+
+/// True when `cond` is one fully parenthesized group:
+/// the opening paren's match is the final character.
+fn supports_fully_parenthesized(cond: &str) -> bool {
+    if !(cond.starts_with('(') && cond.ends_with(')')) {
+        return false;
+    }
+    let mut depth = 0i32;
+    for (i, b) in cond.bytes().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i == cond.len() - 1;
+                }
             }
-            if depth == 0 && cond[i..].starts_with(word) {
-                let left = supports_condition(&cond[..i]);
-                let right = supports_condition(&cond[i + word.len()..]);
-                return if is_or { left || right } else { left && right };
-            }
-            i += 1;
+            _ => {}
         }
     }
-    if let Some(inner) = cond
-        .strip_prefix("selector(")
-        .and_then(|s| s.strip_suffix(')'))
-    {
-        return parse_selector(inner.trim()).is_some();
+    false
+}
+
+fn supports_condition(cond: &str) -> bool {
+    supports_condition_depth(cond, 0)
+}
+
+/// `@supports` evaluation with hostile-input bounds:
+/// `not` chains and `and`/`or` chains are iterative, and
+/// parenthesized-group nesting past 32 levels degrades to
+/// false (never-match) instead of recursing to the
+/// stylesheet size cap and overflowing the stack. The
+/// same bound covers `CSS.supports()`, which shares this
+/// evaluator.
+fn supports_condition_depth(cond: &str, mut depth: usize) -> bool {
+    let mut cond = cond.trim();
+    let mut negated = false;
+    loop {
+        // `not` parity, iteratively (`not not not ...`).
+        while let Some(inner) = cond.strip_prefix("not ") {
+            negated = !negated;
+            cond = inner.trim();
+        }
+        // Top-level `or` / `and` (`and` binds tighter, as
+        // before): split iteratively, evaluate each operand
+        // one level down.
+        let ors = split_supports_word(cond, " or ");
+        if ors.len() > 1 {
+            return negated
+                ^ ors
+                    .iter()
+                    .any(|part| supports_condition_depth(part, depth + 1));
+        }
+        let ands = split_supports_word(cond, " and ");
+        if ands.len() > 1 {
+            return negated
+                ^ ands
+                    .iter()
+                    .all(|part| supports_condition_depth(part, depth + 1));
+        }
+        if let Some(inner) = cond
+            .strip_prefix("selector(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            return negated ^ parse_selector(inner.trim()).is_some();
+        }
+        if supports_fully_parenthesized(cond) {
+            // Fully parenthesized sub-condition, e.g.
+            // ((display: flex)) or ((a) and (b)). A value
+            // containing parens, e.g. (transform:
+            // rotate(1deg)), is not fully parenthesized
+            // around a condition and falls through to the
+            // property test below once unwrapped.
+            let inner = cond[1..cond.len() - 1].trim();
+            if inner.starts_with('(') || inner.starts_with("not ") {
+                depth += 1;
+                if depth > 32 {
+                    return false;
+                }
+                cond = inner;
+                continue;
+            }
+            return negated ^ supports_property_test(inner);
+        }
+        return negated ^ supports_property_test(cond);
     }
-    let inner = cond
-        .strip_prefix('(')
-        .and_then(|s| s.strip_suffix(')'))
-        .unwrap_or(cond)
-        .trim();
-    if inner.starts_with('(') && inner.ends_with(')') {
-        // Fully parenthesized sub-condition: ((display: flex)).
-        // A value containing parens, e.g. (transform: rotate(1deg)),
-        // falls through to the property test below.
-        return supports_condition(inner);
-    }
+}
+
+/// The `(property: value)` / `(property)` leaf test.
+fn supports_property_test(inner: &str) -> bool {
     let property = inner
         .split(':')
         .next()
@@ -3559,6 +3736,12 @@ fn supports_condition(cond: &str) -> bool {
 /// so hostile stylesheets cannot overflow the parser/matcher
 /// stack. Past the cap the selector is dropped, never guessed.
 const MAX_SELECTOR_DEPTH: usize = 32;
+/// Compound-selector (combinator chain) cap: matching
+/// recurses once per compound with descendant backtracking,
+/// so `div div div ...` to the stylesheet size cap would
+/// overflow the stack and worse. Past the cap the selector
+/// is invalid (rule dropped), like a parse error.
+const MAX_SELECTOR_PARTS: usize = 64;
 
 pub(crate) fn parse_selector(text: &str) -> Option<Selector> {
     parse_selector_inner(text, false, 0)
@@ -3649,6 +3832,14 @@ fn parse_selector_inner(text: &str, in_has: bool, depth: usize) -> Option<Select
     flush(&mut current, &mut toks);
     if matches!(toks.last(), Some(Tok::Combinator(Combinator::Descendant))) {
         toks.pop();
+    }
+    if toks
+        .iter()
+        .filter(|tok| matches!(tok, Tok::Compound(_)))
+        .count()
+        > MAX_SELECTOR_PARTS
+    {
+        return None;
     }
     // Validate alternation compound (combinator compound)*.
     let mut parts = Vec::new();
@@ -4145,6 +4336,7 @@ pub fn parse_declarations_full(text: &str) -> Vec<Declaration> {
                 })
             }
         })
+        .take(MAX_DECLARATIONS)
         .collect()
 }
 
@@ -18887,6 +19079,83 @@ mod tests {
         assert_eq!(text_color(&layout, "NestedQ"), CssColor::rgb(12, 0, 0));
         assert_eq!(text_color(&layout, "AttrCite"), CssColor::rgb(13, 0, 0));
         assert_ne!(text_color(&layout, "RangeEm"), CssColor::rgb(6, 0, 0));
+    }
+
+    #[test]
+    fn hostile_css_and_html_are_capped_not_crashes() {
+        let env = MediaEnv {
+            width: 1000.0,
+            height: 500.0,
+            dark: false,
+            reduced_motion: false,
+            resolution_dppx: 1.0,
+        };
+        // Media condition nesting recursed per `not`/group.
+        let nots = format!("{} (width: 1000px)", "not ".repeat(5000));
+        assert!(!parse_media_query_list(&nots).matches(&env));
+        let groups = format!("{}(width: 1000px){}", "(".repeat(5000), ")".repeat(5000));
+        assert!(!parse_media_query_list(&groups).matches(&env));
+        assert!(parse_media_query_list("((width: 1000px))").matches(&env));
+        // @supports condition nesting/chains recursed per
+        // `not`, group, and operator.
+        assert!(!supports_condition(&format!(
+            "{} (display: flex)",
+            "not ".repeat(5001)
+        )));
+        assert!(supports_condition(&format!(
+            "{} (display: flex)",
+            "not ".repeat(5000)
+        )));
+        assert!(!supports_condition(&format!(
+            "{}(display: flex){}",
+            "(".repeat(5000),
+            ")".repeat(5000)
+        )));
+        assert!(supports_condition("((display: flex))"));
+        assert!(supports_condition(
+            &vec!["(display: flex)"; 5000].join(" and ")
+        ));
+        assert!(supports_condition(
+            &vec!["(bogus-prop: x)"; 5000]
+                .join(" or ")
+                .replace("(bogus-prop: x)", "(display: flex)")
+        ));
+        assert!(!supports_condition("(display: flex) and (bogus-prop: x)"));
+        // Media calc factor nesting recursed per paren/sign/call.
+        let deep_calc = format!(
+            "(width: {}1000px{})",
+            "calc(".repeat(5000),
+            ")".repeat(5000)
+        );
+        assert!(!parse_media_query_list(&deep_calc).matches(&env));
+        let deep_signs = format!("(width: {}1000px)", "-".repeat(5000));
+        assert!(!parse_media_query_list(&deep_signs).matches(&env));
+        assert!(parse_media_query_list("(width: calc(calc(1000px)))").matches(&env));
+        // Combinator chains recurse in matching.
+        assert!(parse_selector(&vec!["div"; 5000].join(" ")).is_none());
+        assert!(parse_selector(&vec!["div"; 40].join(" > ")).is_some());
+        // Rule/declaration/import/font-face floods.
+        let sheet = parse_css(&"p{color:red}".repeat(100_000));
+        assert_eq!(sheet.rules.len(), MAX_CSS_RULES);
+        let sheet = parse_css(&format!("{} {{color:red}}", vec!["p"; 100_000].join(",")));
+        assert_eq!(sheet.rules.len(), MAX_CSS_RULES);
+        assert_eq!(
+            parse_declarations_full(&"color:red;".repeat(100_000)).len(),
+            MAX_DECLARATIONS
+        );
+        let sheet = parse_css(&"@import \"x.css\";".repeat(10_000));
+        assert_eq!(sheet.imports.len(), MAX_CSS_IMPORTS);
+        // Element flood: tags past the cap drop, text remains,
+        // raw-text content past the cap is not reparsed.
+        let html = format!(
+            "<body>{}<script>var leaked = 1;</script>tail</body>",
+            "<p>x</p>".repeat(MAX_HTML_ELEMENTS + 10_000)
+        );
+        let doc = parse_html(&html, "https://example.com/");
+        assert!(doc.root.count_tag("p") <= MAX_HTML_ELEMENTS);
+        assert_eq!(doc.root.count_tag("script"), 0);
+        assert!(doc.plain_text().contains("tail"));
+        assert!(!doc.plain_text().contains("leaked"));
     }
 
     #[test]

@@ -548,6 +548,72 @@ external dependencies, no telemetry):
   against hand-computed values; not recalculated in real
   Excel/LibreOffice for this swoop.
 
+- **Chief 01:41 function family**: thirty pre-2007 names the
+  evaluator previously answered `#NAME?` for — `FACT`,
+  `FACTDOUBLE`, `COMBIN`, `PERMUT`, `MULTINOMIAL`, `FISHER`,
+  `FISHERINV`, `ROMAN` (forms 0-4), `DELTA`, `GESTEP`,
+  `SUMX2MY2`, `SUMX2PY2`, `SUMXMY2`, `SERIESSUM`, `SLN`,
+  `SYD`, `DDB`, `DB`, `VDB`, `IPMT`, `PPMT`, `CUMIPMT`,
+  `CUMPRINC`, `EFFECT`, `NOMINAL`, `DOLLARDE`, `DOLLARFR`,
+  `MIRR`, `XNPV`, `XIRR`. All bare in `.xlsx`, plain
+  OpenFormula in `.ods`. Limits: `ROMAN` forms 1-4 use a
+  greedy widest-subtractive-pair rule matching the
+  documented 499 examples, not verified against Excel for
+  every value; `XNPV`/`XIRR` dates must be serial numbers
+  (imported date cells are ISO text, so those are `#VALUE!`);
+  depreciation/loan iteration
+  is capped (periods past 1,000,000 are `#NUM!`). Unit tests
+  against documented Excel examples; not recalculated in
+  real Excel/LibreOffice for this bundle.
+- **Database function family**: `DSUM`, `DAVERAGE`, `DCOUNT`,
+  `DCOUNTA`, `DMAX`, `DMIN`, `DPRODUCT`, `DSTDEV`, `DSTDEVP`,
+  `DVAR`, `DVARP`, `DGET` over a header-row database range
+  with a label-or-index field and a criteria range (repeated
+  criteria headers AND, criteria rows OR, blank criteria
+  cells unconstrained, a blank condition row matching every
+  record). Plain text criteria match by prefix with
+  wildcards (Excel's database rule); `="=text"` demands exact
+  text; comparison criteria reuse the COUNTIF engine.
+  `DGET` is `#VALUE!` on no match and `#NUM!` on several;
+  no-match aggregates follow Excel (sum/count/extremes/
+  product 0, average/variance `#DIV/0!`). All pre-2007
+  names, bare in `.xlsx`, plain OpenFormula in `.ods`.
+  Limits: computed criteria (a criteria header naming no
+  database column) are `#VALUE!`, not evaluated; an error
+  cell in a tested column or in the aggregated field
+  propagates (except `DCOUNTA`, which counts it); the
+  record x criteria scan is capped. Unit tests only; not
+  recalculated in real Excel/LibreOffice for this bundle.
+
+- **Array constants**: `{1,2;3,4}` (comma = column,
+  semicolon = row) parse as a first-class array value —
+  bare `={1,2;3,4}` spills through the Leap-25 engine
+  (`#SPILL!` on obstruction), aggregates and paired/matrix
+  functions take them (`SUM`, `SUMPRODUCT`, `SUMXMY2`,
+  `MMULT`, `MDETERM`, database criteria), broadcast
+  arithmetic/comparisons and the elementwise whitelist
+  apply, and `INDEX`/`MATCH`/`XMATCH`/`XLOOKUP`/`VLOOKUP`/
+  `HLOOKUP`/`ROWS`/`COLUMNS`/`COUNTIFS`-family shapes read
+  them (including scalar-nested `INDEX` and the classic
+  `VLOOKUP(x,{0,"low";5,"mid"},2,TRUE)` banding table).
+  Elements are constants only — signed/percent numbers,
+  text, `TRUE`/`FALSE`, error literals; a ref, name, call,
+  nested array, empty element or ragged row is `#VALUE!`,
+  and total elements are capped at the 100,000 spill cap.
+  `;` still separates function arguments outside braces.
+  Copy/fill translation, insert/delete-row shifting and
+  defined-name rename leave constants verbatim (including
+  ref-shaped string elements). `.xlsx` carries the Excel
+  spelling verbatim both ways; `.ods` converts to/from the
+  OpenFormula `{1|2;3|4}` spelling (TRUE/FALSE bare inside
+  the braces; `TRUE()` on import normalises), and a
+  malformed ODS array refuses to the cached value with a
+  warning. Limits: scalar context is `#VALUE!` (no implicit
+  intersection, as for ranges); scalar functions outside
+  the elementwise whitelist flatten their arguments as they
+  already did for ranges, so e.g. `SIN({0,1})` does not
+  spill; LibreOffice recalculation of the ODS spelling is
+  unverified for this bundle (unit round-trips only).
 - **Leap-19 dynamic-filter clock re-anchor**: date-kind
   dynamic filters can be re-anchored to a host-supplied
   today (`Sheet::reanchor_dynamic_filters`, Data >

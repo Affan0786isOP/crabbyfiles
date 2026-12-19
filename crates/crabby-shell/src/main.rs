@@ -75,7 +75,7 @@
 //!     set <id> <value> [--confirm] |
 //!     reset [id|category:Name] [--confirm] | --json
 //!   crabby-shell settings export [path] | import <path> [--confirm] |
-//!     history [n] | reset-all [--confirm] | applets [query] |
+//!     history [n] | undo | redo | journal | reset-all [--confirm] | applets [query] |
 //!     profile list|capture <name>|apply <name> [--confirm]|
 //!     delete <name> [--confirm]
 //!
@@ -1008,6 +1008,10 @@ impl Shell {
             recents,
             include_suite_apps: true,
             include_actions: true,
+            settings_journal: {
+                let s = settings_registry::journal_status();
+                Some((s.can_undo, s.can_redo))
+            },
         }
     }
     fn open_search(&mut self, query: &str) {
@@ -1459,6 +1463,10 @@ impl Shell {
                     self.view = View::Desktop;
                 }
             },
+            SearchIntent::SettingsJournal { undo } => {
+                self.view = View::Control;
+                self.settings_journal_step(undo);
+            }
             SearchIntent::RunQuery { query } => {
                 // Re-open with the past query; activation closed
                 // the overlay, so rebuild corpus + state.
@@ -1986,6 +1994,36 @@ impl Shell {
                 true
             }
             None => false,
+        }
+    }
+
+    /// Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y and the Search journal
+    /// actions land here: restore the journaled override (host
+    /// pages re-apply inside the registry; backend rows say
+    /// stored-only), then refresh every live mirror so the
+    /// restored value is what the GUI shows.
+    fn settings_journal_step(&mut self, undo: bool) {
+        let result = if undo {
+            settings_registry::undo_last_ext_write()
+        } else {
+            settings_registry::redo_last_ext_write()
+        };
+        match result {
+            Ok(message) => {
+                self.settings = Settings::load();
+                self.theme = theme_for(&self.settings.theme);
+                self.settings.publish_density();
+                self.snapshot = settings::snapshot();
+                self.refresh_alt_tab_prefs();
+                self.status = message;
+            }
+            Err(e) => {
+                self.status = if undo {
+                    format!("Undo: {e}")
+                } else {
+                    format!("Redo: {e}")
+                };
+            }
         }
     }
 
@@ -8507,7 +8545,7 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
         }
     }
     let hint = if shell.status.is_empty() {
-        "Type to search - scroll or PgUp/PgDn - Up/Down category - R resets - saved locally"
+        "Type to search - PgUp/PgDn scroll - Up/Down category - Ctrl+Z undo - Ctrl+Shift+Z redo - R resets"
             .to_string()
     } else {
         shell.status.clone()
@@ -11123,6 +11161,40 @@ fn settings_cli(args: &[String]) -> i32 {
                 2
             }
         },
+        Some("undo") | Some("redo") => {
+            // Journal undo/redo of confirmed extension writes.
+            // No --confirm: the step is itself reversible (the
+            // opposite step re-applies), and host pages re-apply
+            // through their executor inside the registry.
+            let undo = args.first().copied() == Some("undo");
+            match if undo {
+                settings_registry::undo_last_ext_write()
+            } else {
+                settings_registry::redo_last_ext_write()
+            } {
+                Ok(message) => {
+                    println!("{message}");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    1
+                }
+            }
+        }
+        Some("journal") => {
+            let s = settings_registry::journal_status();
+            println!("applied\t{}", s.applied);
+            println!(
+                "undo\t{}",
+                s.undo_label.as_deref().unwrap_or("(nothing to undo)")
+            );
+            println!(
+                "redo\t{}",
+                s.redo_label.as_deref().unwrap_or("(nothing to redo)")
+            );
+            0
+        }
         Some("history") => {
             let n: usize = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(20);
             for e in settings_bundle::recent_history(n.min(200)) {
@@ -11229,7 +11301,7 @@ fn settings_cli(args: &[String]) -> i32 {
         },
         _ => {
             eprintln!(
-                "usage: crabby-shell settings list [category] | get <id> | set <id> <value> [--confirm] | reset [id|category:Name] [--confirm] | export [path] | import <path> [--confirm] | history [n] | reset-all [--confirm] | applets [query] | applet-plan <module> | pages [--ext] | search <query> | profile ... | shortcuts ... | clear-history [--confirm] | --json"
+                "usage: crabby-shell settings list [category] | get <id> | set <id> <value> [--confirm] | reset [id|category:Name] [--confirm] | export [path] | import <path> [--confirm] | history [n] | undo | redo | journal | reset-all [--confirm] | applets [query] | applet-plan <module> | pages [--ext] | search <query> | profile ... | shortcuts ... | clear-history [--confirm] | --json"
             );
             2
         }
@@ -13824,6 +13896,25 @@ fn main() {
                 Key::Backspace if shell.view == View::Control => {
                     shell.settings_query.pop();
                     shell.settings_scroll = 0;
+                }
+                Key::Char('z' | 'Z')
+                    if shell.view == View::Control
+                        && shell.pending_confirm.is_none()
+                        && modifiers.ctrl
+                        && !modifiers.alt
+                        && !modifiers.meta =>
+                {
+                    shell.settings_journal_step(!modifiers.shift);
+                }
+                Key::Char('y' | 'Y')
+                    if shell.view == View::Control
+                        && shell.pending_confirm.is_none()
+                        && modifiers.ctrl
+                        && !modifiers.shift
+                        && !modifiers.alt
+                        && !modifiers.meta =>
+                {
+                    shell.settings_journal_step(false);
                 }
                 Key::Char('r' | 'R')
                     if shell.view == View::Control && shell.settings_query.is_empty() =>

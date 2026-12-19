@@ -1038,7 +1038,12 @@ pub fn preview_handler_for(name: &str, data: &[u8]) -> PreviewHandlerKind {
             _ => H::Archive,
         };
     }
-    if crate::archive::detect_format(data).is_some() {
+    if crate::archive::detect_format(data).is_some()
+        || crate::cab::is_cab(data)
+        || crate::lz4::is_lz4(data)
+        || crate::rpm::is_rpm(data)
+        || crate::deb::is_deb(data)
+    {
         return H::Archive;
     }
     // Extension dispatch, but only when the bytes do not contradict it:
@@ -1061,7 +1066,8 @@ pub fn preview_handler_for(name: &str, data: &[u8]) -> PreviewHandlerKind {
         "mp4" | "mkv" | "avi" | "mov" | "webm" | "wmv" | "m4v" => return H::Video,
         "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "ppm" | "pgm" | "pnm" | "tif"
         | "tiff" | "avif" | "heic" | "ico" => return H::Image,
-        "zip" | "7z" | "rar" | "tar" | "gz" | "bz2" | "xz" | "zst" | "iso" => return H::Archive,
+        "zip" | "7z" | "rar" | "tar" | "gz" | "bz2" | "xz" | "zst" | "iso" | "cab" | "lz4"
+        | "deb" | "cpio" | "ar" | "rpm" => return H::Archive,
         "docx" | "xlsx" | "pptx" | "odt" | "ods" | "odp" | "epub" => return H::Office,
         _ => {}
     }
@@ -1247,9 +1253,32 @@ pub fn preview_document_file(path: &Path, max_lines: usize) -> Option<PreviewDoc
 }
 
 fn archive_preview(data: &[u8], max_lines: usize, doc: &mut PreviewDocument) {
+    // Package metadata first when the archive is a package:
+    // name/version/architecture are what a user previewing a
+    // .deb/.rpm actually wants, ahead of the payload listing.
+    if crate::deb::is_deb(data) {
+        if let Ok(info) = crate::deb::deb_info(data) {
+            doc.field("Package", info.file_stem());
+            if let Some(maintainer) = &info.maintainer {
+                doc.field("Maintainer", maintainer.clone());
+            }
+            if let Some(description) = &info.description {
+                doc.field("Description", description.clone());
+            }
+        }
+    } else if crate::rpm::is_rpm(data) {
+        if let Ok(info) = crate::rpm::rpm_info(data) {
+            doc.field("Package", info.nevra());
+            if let Some(summary) = &info.summary {
+                doc.field("Summary", summary.clone());
+            }
+        }
+    }
     match crate::archive::list_archive(data) {
         Ok(entries) => {
-            let total: u64 = entries.iter().map(|e| e.size).sum();
+            let total: u64 = entries
+                .iter()
+                .fold(0u64, |acc, e| acc.saturating_add(e.size));
             doc.field("Entries", entries.len().to_string());
             doc.field("Uncompressed size", format!("{total} bytes"));
             let lines = entries
@@ -3859,6 +3888,36 @@ mod tests {
         assert!(doc.fields.iter().any(|(l, v)| l == "Entries" && v == "3"));
         assert_eq!(doc.lines.len(), 2);
         assert!(doc.truncated);
+    }
+
+    #[test]
+    fn cab_and_lz4_previews() {
+        let hex = |text: &str| -> Vec<u8> {
+            let text: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+            (0..text.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+                .collect()
+        };
+        let cab = hex(include_str!("cab_fixture_stored.hex"));
+        // Magic wins over a misleading name; extension also routes.
+        assert_eq!(
+            preview_handler_for("setup.bin", &cab),
+            PreviewHandlerKind::Archive
+        );
+        assert_eq!(
+            preview_handler_for("setup.cab", b"not a cabinet"),
+            PreviewHandlerKind::Archive
+        );
+        let doc = preview_document("setup.cab", &cab, 10);
+        assert!(doc.fields.iter().any(|(l, v)| l == "Entries" && v == "2"));
+        assert!(doc.lines.iter().any(|l| l.contains("readme.txt")));
+
+        let tar_lz4 = hex(include_str!("lz4_fixture_tar.hex"));
+        let doc = preview_document("backup.tar.lz4", &tar_lz4, 10);
+        assert_eq!(doc.handler, PreviewHandlerKind::Archive);
+        assert!(doc.fields.iter().any(|(l, v)| l == "Entries" && v == "2"));
+        assert!(doc.lines.iter().any(|l| l.contains("docs/readme.txt")));
     }
 
     #[test]

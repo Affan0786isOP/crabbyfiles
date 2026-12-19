@@ -1582,6 +1582,16 @@ pub fn host_module_for_config_key(key: &str) -> Option<&'static str> {
         "storage.sense" | "storage.cleanup_schedule" => "storage",
         "accessibility.high_contrast" | "accessibility.text_scale_pct" => "accessibility",
         "time.time_format" | "time.date_format" | "time.first_day" => "time_language",
+        // Round-2 surfaces: core keys the reconstruction overlays.
+        "power.plan" | "power.battery_saver" | "power.screen_off_min" | "power.sleep_min" => {
+            "power"
+        }
+        "bluetooth.enabled" | "bluetooth.discoverable" | "printers.default" => "devices",
+        "gaming.game_mode" | "gaming.capture" => "gaming",
+        "accounts.auto_login" => "accounts",
+        "personalization.taskbar_clock" => "personalization",
+        "sound.volume_pct" | "sound.muted" | "sound.system_sounds" => "sound",
+        "update.channel" | "update.auto" => "system_update",
         _ => return None,
     })
 }
@@ -1596,15 +1606,18 @@ pub(crate) fn host_step_id(module: &str) -> &'static str {
         "search" => "host.search",
         "storage" => "host.storage",
         "apps" => "host.apps",
-        "accounts" => "host.accounts",
-        "devices" => "host.devices",
-        "display" => "host.display",
-        "gaming" => "host.gaming",
         "notifications" => "host.notifications",
-        "personalization" => "host.personalization",
         "power" => "host.power",
+        "devices" => "host.devices",
+        "gaming" => "host.gaming",
+        "accounts" => "host.accounts",
+        "personalization" => "host.personalization",
         "sound" => "host.sound",
+        "display" => "host.display",
         "system_update" => "host.system_update",
+        "explorer_options" => "host.explorer_options",
+        "speech" => "host.speech",
+        "advanced" => "host.advanced",
         _ => "host.unknown",
     }
 }
@@ -1661,8 +1674,19 @@ pub fn run_config_change_batch_with_cfg(
     // Host-executor surfaces: one step per surface whose keys
     // changed. Confirmation-gated like every host write; a
     // partial outcome is reported as partial, never upgraded.
+    // A key with a precise core plan above (power.sleep_min,
+    // bluetooth.discoverable, sound.system_sounds, ...) must
+    // not ALSO trigger the whole-page host executor: that
+    // would double-apply the same preference, re-apply
+    // unrelated stored page preferences the document never
+    // asked to change, and bypass the core step's inverse.
+    // The host step still runs when another key of the same
+    // surface without a core plan changed.
     let mut host_modules: Vec<&'static str> = Vec::new();
     for key in changed_keys {
+        if row_id_for_config_key(key).is_some() {
+            continue;
+        }
         if let Some(module) = host_module_for_config_key(key) {
             if !host_modules.contains(&module) {
                 host_modules.push(module);
@@ -2443,6 +2467,35 @@ mod tests {
         )
         .unwrap();
         assert_eq!(report.steps.len(), 2);
+        // power.sleep_min has a precise core plan, so it must
+        // not also trigger the whole-page host.power executor.
+        assert!(
+            report.steps.iter().all(|s| s.id != "host.power"),
+            "core-planned key double-applied via host page: {:?}",
+            report.steps.iter().map(|s| s.id).collect::<Vec<_>>()
+        );
+        // A same-surface key without a core plan still runs
+        // the host executor exactly once.
+        let report = run_config_change_batch(
+            &runner,
+            &snap,
+            &old,
+            &new,
+            &[
+                "power.sleep_min".to_string(),
+                "power.plan".to_string(),
+                "power.plan".to_string(),
+            ],
+            BatchOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            report.steps.iter().filter(|s| s.id == "host.power").count(),
+            1
+        );
         assert!(report.summary().contains("Dry run"));
         assert!(runner.calls().is_empty(), "dry run executes nothing");
         // Journal round-trips through disk shape.
@@ -2676,6 +2729,33 @@ mod tests {
             Some("privacy_security")
         );
         assert_eq!(host_module_for_config_key("personalization.theme"), None);
+        // Round-2 surfaces: extension keys and mapped core keys.
+        assert_eq!(
+            host_module_for_config_key("ext.notifications.global.banners_enabled"),
+            Some("notifications")
+        );
+        // Applet host surfaces (advanced / explorer_options /
+        // speech) apply through the applet-backend sync, not a
+        // batch host step: mapping them here would double-apply.
+        assert_eq!(
+            host_module_for_config_key("ext.advanced.env.expand_preview"),
+            None
+        );
+        assert_eq!(
+            host_module_for_config_key("ext.explorer_options.explorer.show_hidden"),
+            None
+        );
+        assert_eq!(
+            host_module_for_config_key("ext.speech.speech.enabled"),
+            None
+        );
+        assert_eq!(host_module_for_config_key("power.plan"), Some("power"));
+        assert_eq!(
+            host_module_for_config_key("update.channel"),
+            Some("system_update")
+        );
+        assert_eq!(host_step_id("notifications"), "host.notifications");
+        assert_eq!(host_step_id("advanced"), "host.advanced");
         // Round-2 non-applet pages are batch host surfaces too,
         // each with its own step id (never host.unknown).
         for module in crate::settings_applet_backends::NON_APPLET_HOST_EXECUTOR_MODULES {

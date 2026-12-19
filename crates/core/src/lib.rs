@@ -59,6 +59,17 @@
 //! - [`xz`]: xz container reader (blocks, index, CRC32/64/SHA-256 checks)
 //! - [`bzip2`]: bzip2 decoder (Huffman, inverse BWT, RLE stages, CRC)
 //! - [`zstd`]: zstd decoder (frames, Huffman literals, FSE sequences)
+//! - [`lz4`]: LZ4 frame decoder (standard/legacy/skippable frames,
+//!   xxHash-32 header/block/content checksums, linked blocks)
+//! - [`cab`]: Microsoft Cabinet reader (stored/MSZIP folders,
+//!   Quantum/LZX and multi-cabinet files list and refuse by name)
+//! - [`rpm`]: RPM package reader (lead/signature/main headers,
+//!   header SHA-256/SHA-1 verified, cpio payload in any codec
+//!   this crate decodes; OpenPGP blobs reported, not verified)
+//! - [`deb`]: Debian package reader (ar members, deb822 control
+//!   metadata, md5sums verification, tar payload in any codec
+//!   this crate decodes; maintainer scripts listed, never run,
+//!   `_gpg*` signatures reported, not verified)
 //! - [`sevenzip`]: 7z reader (copy/LZMA/LZMA2/deflate/bzip2/delta coders) + writer (solid Copy/Deflate/LZMA)
 //! - [`rar`]: RAR5 + RAR4 reader (RAR5 stored + compressed and
 //!   RAR4 stored + unpack-version-29 compressed entries
@@ -140,10 +151,12 @@
 pub mod agent;
 pub mod archive;
 pub mod bzip2;
+pub mod cab;
 pub mod checksum;
 pub mod cleanup;
 pub mod clipboard_formats;
 pub mod containers;
+pub mod deb;
 pub mod detail_columns;
 pub mod drag_drop;
 pub mod dup_detect;
@@ -157,6 +170,7 @@ pub mod index;
 pub mod library;
 pub mod links;
 pub mod loader;
+pub mod lz4;
 pub mod lzma;
 pub mod namecheck;
 pub mod nearby;
@@ -175,6 +189,7 @@ pub mod properties;
 pub mod qr;
 pub mod rar;
 pub mod rename;
+pub mod rpm;
 pub mod saved_search;
 pub mod search;
 pub mod sevenzip;
@@ -216,6 +231,7 @@ pub use archive::{
     ZipWriter,
 };
 pub use bzip2::{decode_bzip2, is_bzip2};
+pub use cab::{is_cab, list_cab, read_cab_entry, CabCompression, CabEntry};
 pub use checksum::{
     build_manifest, find_manifest, format_manifest, is_manifest_name, parse_manifest,
     verify_manifest, ManifestBuild, ManifestEntry, ManifestError, ManifestOptions, ManifestParse,
@@ -280,6 +296,7 @@ pub use index::{
     INDEX_MEMORY_BUDGET_BYTES,
 };
 pub use loader::{spawn_loader, LoadEvent, LoadRequest, LoadResult, Loader, LOAD_BATCH_SIZE};
+pub use lz4::{decode_lz4, decode_lz4_capped, is_lz4};
 pub use lzma::{
     decode_lzma, decode_lzma2, decode_lzma_alone, decode_lzma_consumed, encode_lzma,
     encode_lzma_alone, lzma2_dict_size, LzmaProps,

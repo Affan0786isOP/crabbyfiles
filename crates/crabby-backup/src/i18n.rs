@@ -851,7 +851,7 @@ const DE: &[(&str, &str)] = &[
         "editor.orchestration_hint",
         "after:job-a,job-b group:name priority:5 cpu:2 io:1 (leer = Standard)",
     ),
-    ("editor.signing_key", "Datei für automatischen Signierschlüssel"),
+    ("editor.signing_key", "Schlüsseldatei für Auto-Signatur"),
     (
         "editor.signing_key_hint",
         "Pfad zur Seed-Datei; leer = Snapshots werden nicht automatisch signiert",

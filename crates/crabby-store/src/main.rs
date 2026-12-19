@@ -2543,7 +2543,7 @@ impl App {
             });
         match result {
             Ok(merged) => {
-                self.channel = merged.channel;
+                self.channel = merged.channel.clone();
                 self.state = merged;
                 self.persisted = true;
                 let note = format!(
