@@ -2,20 +2,22 @@
 //! password/PIN entry, lockout/backoff, power-action planning,
 //! language/keyboard selection and accessibility settings.
 //!
-//! SECURITY BOUNDARY (read before integrating): this module does
-//! NOT handle, store or verify real passwords or PINs, and it does
-//! not log anyone in. [`CredentialEntry`] deliberately tracks only
-//! the *length* of what was typed so the preview can draw masked
-//! dots; characters are validated for class and discarded at the
-//! input boundary. There is no password buffer, hash, file or log
-//! anywhere in this crate. Authentication sits behind the
-//! shared [`Authenticator`] trait whose only implementations are a
-//! fail-closed unavailable stub and a labelled demo stub
-//! ("Preview only: does not log you in"). Power actions are
-//! *planned and confirmed* here, never executed. Real login
-//! belongs to greetd/PAM on Linux, Winlogon credential providers
-//! on Windows and loginwindow on macOS — see
-//! `docs/LOGIN_SCREEN.md`.
+//! SECURITY BOUNDARY (read before integrating): by default this
+//! module does NOT handle, store or verify real passwords or PINs,
+//! and it does not log anyone in. [`CredentialEntry`] deliberately
+//! tracks only the *length* of what was typed so the preview can
+//! draw masked dots; characters are validated for class and
+//! discarded at the input boundary. The single exception is the
+//! binary's explicit `--greetd` mode: only then does the
+//! controller keep typed characters, in a capped [`SecureEntry`]
+//! wiped on clear/switch/cancel/submit/drop, relayed as PAM
+//! answers to greetd (which owns verification). Authentication
+//! otherwise sits behind the shared [`Authenticator`] trait whose
+//! only implementations are a fail-closed unavailable stub and a
+//! labelled demo stub. Power actions are planned/confirmed here;
+//! execution (logind, greetd mode only) lives in the binary. Real
+//! login on other platforms belongs to Winlogon credential
+//! providers and loginwindow — see `docs/LOGIN_SCREEN.md`.
 //!
 //! All state machines take `now` (Unix seconds) so lockout timing
 //! is deterministic in tests.
@@ -130,8 +132,9 @@ pub struct DesktopSession {
     pub id: String,
     pub name: String,
     pub kind: SessionKind,
-    /// `Exec=` line from the desktop file. Model data only: this
-    /// crate never executes it.
+    /// `Exec=` line from the desktop file. Parsed to argv (never
+    /// a shell) and handed to greetd `start_session` only in
+    /// `--greetd` mode after PAM success; never executed here.
     pub exec: String,
     /// Source path of the desktop file, or "sample" for fallback.
     pub source: String,
@@ -219,6 +222,14 @@ impl PowerAction {
             }
         }
     }
+    /// logind Manager method for this action (greetd mode).
+    pub fn logind_method(self) -> &'static str {
+        match self {
+            PowerAction::Sleep => "Suspend",
+            PowerAction::Restart => "Reboot",
+            PowerAction::ShutDown => "PowerOff",
+        }
+    }
     pub fn destructive(self) -> bool {
         matches!(self, PowerAction::Restart | PowerAction::ShutDown)
     }
@@ -233,8 +244,9 @@ pub enum PowerPhase {
     PlannedNotExecuted(PowerAction),
 }
 
-/// Power menu state machine. Confirmation produces a *plan*, not
-/// an action: there is no execution path in this crate at all.
+/// Power menu state machine. Confirmation produces a *plan*;
+/// the binary executes it via logind only in `--greetd` mode,
+/// and only records the plan in preview/demo.
 /// Seconds a power confirmation stays valid. A stale dialog
 /// must not be confirmable minutes later by a stray Enter.
 pub const POWER_CONFIRM_TIMEOUT_SECS: i64 = 30;
@@ -532,6 +544,130 @@ impl AccessibilitySettings {
     }
 }
 
+// ---------- secure entry (greetd mode only) ----------
+
+/// Best-effort wipe the compiler may not elide.
+pub(crate) fn wipe_bytes(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
+        // SAFETY: b is a valid, uniquely borrowed byte.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::hint::black_box(bytes);
+}
+
+fn wipe_spare(bytes: &mut Vec<u8>) {
+    for slot in bytes.spare_capacity_mut() {
+        // SAFETY: slot is valid, uniquely borrowed memory.
+        unsafe { std::ptr::write_volatile(slot.as_mut_ptr(), 0) };
+    }
+    std::hint::black_box(bytes);
+}
+
+/// Capped answer buffer used ONLY in `--greetd` mode, where typed
+/// characters must reach greetd as PAM answers. In every other
+/// mode the controller never constructs one. Wiped on clear,
+/// backspace (spare capacity included), kind switch, user/session
+/// switch, cancel, submit and drop. No `Clone`/`Display`,
+/// redacted `Debug`. Not `mlock`ed — an honest limit.
+pub struct SecureEntry {
+    bytes: Vec<u8>,
+    chars: usize,
+}
+
+impl SecureEntry {
+    pub fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            chars: 0,
+        }
+    }
+    pub fn char_len(&self) -> usize {
+        self.chars
+    }
+    pub fn is_empty(&self) -> bool {
+        self.chars == 0
+    }
+    pub fn push(&mut self, kind: CredentialKind, c: char) -> bool {
+        let ok = match kind {
+            CredentialKind::Pin => c.is_ascii_digit(),
+            CredentialKind::Password => {
+                !c.is_control()
+                    && !matches!(c,
+                        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                        | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{2069}'
+                        | '\u{feff}')
+            }
+        };
+        if !ok || self.chars >= kind.max_len() {
+            return false;
+        }
+        let mut buf = [0u8; 4];
+        self.bytes
+            .extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+        self.chars += 1;
+        true
+    }
+    pub fn backspace(&mut self) -> bool {
+        if self.chars == 0 {
+            return false;
+        }
+        while let Some(b) = self.bytes.pop() {
+            if b & 0xC0 != 0x80 {
+                break;
+            }
+        }
+        wipe_spare(&mut self.bytes);
+        self.chars -= 1;
+        true
+    }
+    pub fn clear(&mut self) {
+        wipe_bytes(&mut self.bytes);
+        self.bytes.clear();
+        wipe_spare(&mut self.bytes);
+        self.chars = 0;
+    }
+    /// The answer text, for a *visible* PAM prompt only (the UI
+    /// shows what was typed, by definition of that prompt kind)
+    /// and for handing the answer to greetd. Callers must not
+    /// retain it beyond the prompt.
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.bytes).unwrap_or("")
+    }
+    /// Take the answer out (visible prompt), wiping the buffer.
+    pub fn take_string(&mut self) -> String {
+        let out = self.as_str().to_string();
+        self.clear();
+        out
+    }
+    #[cfg(test)]
+    pub(crate) fn spare_is_zeroed(&self) -> bool {
+        let spare = self.bytes.capacity() - self.bytes.len();
+        // SAFETY: spare capacity is allocated and uniquely owned.
+        let slice =
+            unsafe { std::slice::from_raw_parts(self.bytes.as_ptr().add(self.bytes.len()), spare) };
+        slice.iter().all(|b| *b == 0)
+    }
+}
+
+impl Default for SecureEntry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for SecureEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SecureEntry(<redacted, {} chars>)", self.chars)
+    }
+}
+
+impl Drop for SecureEntry {
+    fn drop(&mut self) {
+        wipe_bytes(&mut self.bytes);
+        wipe_spare(&mut self.bytes);
+    }
+}
+
 // ---------- greeter controller ----------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -626,6 +762,9 @@ pub struct GreeterController {
     pub selected_user: usize,
     pub selected_session: usize,
     pub entry: CredentialEntry,
+    /// Present only in `--greetd` mode; `entry` is the
+    /// length-only mirror the UI draws.
+    secure_entry: Option<SecureEntry>,
     pub policy: LockoutPolicy,
     pub phase: GreeterPhase,
     lockouts: Vec<(String, LockoutState)>,
@@ -659,6 +798,7 @@ impl GreeterController {
             selected_user: 0,
             selected_session: 0,
             entry: CredentialEntry::new(CredentialKind::Password),
+            secure_entry: None,
             policy: LockoutPolicy::default(),
             phase: GreeterPhase::Greeter,
             lockouts: Vec::new(),
@@ -669,6 +809,78 @@ impl GreeterController {
             family_gate_error: None,
             family_offset_min: 0,
         }
+    }
+
+    /// Enable the secure buffer (`--greetd` mode only).
+    pub fn enable_secure_entry(&mut self) {
+        self.entry.clear();
+        self.secure_entry = Some(SecureEntry::new());
+    }
+    pub fn secure_entry_enabled(&self) -> bool {
+        self.secure_entry.is_some()
+    }
+    pub fn secure_entry(&self) -> Option<&SecureEntry> {
+        self.secure_entry.as_ref()
+    }
+    pub fn secure_entry_mut(&mut self) -> Option<&mut SecureEntry> {
+        self.secure_entry.as_mut()
+    }
+    /// Route one typed character: counted-and-discarded normally,
+    /// into the secure buffer (length mirror only) in greetd mode.
+    pub fn entry_push(&mut self, c: char) -> bool {
+        match &mut self.secure_entry {
+            Some(secure) => {
+                if !secure.push(self.entry.kind, c) {
+                    return false;
+                }
+                if !self.entry.push(c) {
+                    secure.backspace();
+                    return false;
+                }
+                true
+            }
+            None => self.entry.push(c),
+        }
+    }
+    pub fn entry_backspace(&mut self) -> bool {
+        if let Some(secure) = &mut self.secure_entry {
+            secure.backspace();
+        }
+        self.entry.backspace()
+    }
+    pub fn entry_clear(&mut self) {
+        if let Some(secure) = &mut self.secure_entry {
+            secure.clear();
+        }
+        self.entry.clear();
+    }
+    pub fn entry_set_kind(&mut self, kind: CredentialKind) {
+        if let Some(secure) = &mut self.secure_entry {
+            secure.clear();
+        }
+        self.entry.set_kind(kind);
+    }
+    /// Record a greetd/PAM rejection in the per-user lockout
+    /// counters. Returns (failures, lockout_secs).
+    pub fn note_auth_failure(&mut self, username: &str, now_unix: i64) -> (u32, i64) {
+        let policy = self.policy;
+        let state = self.lockout_mut(username);
+        let lockout_secs = state.record_failure(&policy, now_unix);
+        (state.consecutive_failures, lockout_secs)
+    }
+    pub fn note_auth_success(&mut self, username: &str) {
+        self.lockout_mut(username).record_success();
+    }
+    /// Family-limits refusal for starting a greetd conversation
+    /// for the selected user/session, if any.
+    pub fn greetd_blocked_reason(&self, now_unix: i64) -> Option<&'static str> {
+        if let Some(reason) = self.family_blocked_reason(now_unix) {
+            return Some(reason);
+        }
+        if self.family_session_launch_verdict(now_unix) == Some(GateVerdict::AppNotAllowed) {
+            return GateVerdict::AppNotAllowed.reason();
+        }
+        None
     }
 
     /// Install (or clear) the family-limits gate. `offset_min`
@@ -784,7 +996,7 @@ impl GreeterController {
             return false;
         }
         self.selected_user = index;
-        self.entry.clear();
+        self.entry_clear();
         self.phase = GreeterPhase::Greeter;
         if let Some(u) = self.current_user() {
             self.announcement = format!("Signing in as {}. Enter your password.", u.display_name);
@@ -799,7 +1011,7 @@ impl GreeterController {
         self.selected_session = index;
         // A session change must not carry a typed entry across,
         // and (like a user change) ends any demo signed-in state.
-        self.entry.clear();
+        self.entry_clear();
         self.phase = GreeterPhase::Greeter;
         if let Some(s) = self.current_session() {
             self.announcement = format!("Session: {} ({}).", s.name, s.kind.label());
@@ -855,20 +1067,27 @@ impl GreeterController {
     }
 
     pub fn submit(&mut self, auth: &mut dyn LoginAuthenticator, now_unix: i64) -> SubmitResult {
+        if self.secure_entry.is_some() {
+            // greetd mode relays answers itself; the length-only
+            // path must never see (or keep) a real secret.
+            self.entry_clear();
+            self.announcement = "Sign-in is handled by greetd in this mode.".into();
+            return SubmitResult::BackendUnavailable;
+        }
         let Some(username) = self.current_user().map(|u| u.username.clone()) else {
             // Nothing may stay entered with nobody to submit to.
-            self.entry.clear();
+            self.entry_clear();
             return SubmitResult::NoUserSelected;
         };
         if self.phase == GreeterPhase::SignedInDemo {
-            self.entry.clear();
+            self.entry_clear();
             return SubmitResult::AlreadySignedInDemo;
         }
         // Family limits refuse before lockout/authenticator:
         // not a wrong credential, so no penalty, and the entry
         // is cleared rather than left sitting in the field.
         if let Some(reason) = self.family_blocked_reason(now_unix) {
-            self.entry.clear();
+            self.entry_clear();
             self.announcement = format!("{reason} Preview only: does not log you in.");
             return SubmitResult::FamilyBlocked { reason };
         }
@@ -881,7 +1100,7 @@ impl GreeterController {
             let reason = GateVerdict::AppNotAllowed
                 .reason()
                 .expect("app refusal has a reason");
-            self.entry.clear();
+            self.entry_clear();
             self.announcement = format!("{reason} Preview only: does not log you in.");
             return SubmitResult::FamilyBlocked { reason };
         }
@@ -893,7 +1112,7 @@ impl GreeterController {
         if remaining > 0 {
             // A credential typed during lockout must not sit
             // in the field until the lockout expires.
-            self.entry.clear();
+            self.entry_clear();
             self.announcement = format!(
                 "Too many attempts. Try again in {}.",
                 crate::time::format_countdown(remaining)
@@ -912,7 +1131,7 @@ impl GreeterController {
             kind: self.entry.kind,
             entry_len: self.entry.len(),
         });
-        self.entry.clear(); // cleared on every submit path
+        self.entry_clear(); // cleared on every submit path
         match outcome {
             AuthOutcome::Accepted => {
                 self.lockout_mut(&username).record_success();
@@ -952,7 +1171,7 @@ impl GreeterController {
     /// Back to the greeter (demo flow only).
     pub fn sign_out_demo(&mut self) {
         self.phase = GreeterPhase::Greeter;
-        self.entry.clear();
+        self.entry_clear();
         self.announcement = "Sign in. Choose a user and enter your password.".into();
     }
 }
@@ -1531,12 +1750,8 @@ mod hostile_submit_tests {
 
     #[test]
     fn locked_out_and_no_user_submits_clear_entry() {
-        let mut c = GreeterController::new(
-            sample_users(),
-            sample_sessions(),
-            "s".into(),
-            "s".into(),
-        );
+        let mut c =
+            GreeterController::new(sample_users(), sample_sessions(), "s".into(), "s".into());
         let mut reject = DemoAuthenticator::new(true, "demo");
         for i in 0..4 {
             for ch in "secret".chars() {
@@ -1559,7 +1774,58 @@ mod hostile_submit_tests {
         for ch in "secret".chars() {
             empty.entry.push(ch);
         }
-        assert_eq!(empty.submit(&mut reject, 1_000), SubmitResult::NoUserSelected);
+        assert_eq!(
+            empty.submit(&mut reject, 1_000),
+            SubmitResult::NoUserSelected
+        );
         assert_eq!(empty.entry.len(), 0);
+    }
+
+    #[test]
+    fn secure_entry_wipe_cap_and_greetd_routing() {
+        let mut e = SecureEntry::new();
+        for c in "hunter2".chars() {
+            assert!(e.push(CredentialKind::Password, c));
+        }
+        assert!(!format!("{e:?}").contains("hunter"));
+        assert!(e.backspace());
+        assert!(e.spare_is_zeroed());
+        assert_eq!(e.take_string(), "hunter");
+        assert!(e.is_empty() && e.spare_is_zeroed());
+        let mut pin = SecureEntry::new();
+        assert!(!pin.push(CredentialKind::Pin, 'x'));
+        for _ in 0..12 {
+            assert!(pin.push(CredentialKind::Pin, '9'));
+        }
+        assert!(!pin.push(CredentialKind::Pin, '9'), "cap enforced");
+
+        let mut c = GreeterController::new(
+            sample_users(),
+            sample_sessions(),
+            "sample".into(),
+            "sample".into(),
+        );
+        assert!(!c.secure_entry_enabled());
+        c.enable_secure_entry();
+        for ch in "hunter2".chars() {
+            assert!(c.entry_push(ch));
+        }
+        assert_eq!(c.entry.len(), 7);
+        assert_eq!(c.secure_entry().unwrap().as_str(), "hunter2");
+        // User switch wipes; length-only submit refuses + wipes.
+        assert!(c.select_user(1));
+        assert_eq!(c.entry.len(), 0);
+        assert!(c.secure_entry().unwrap().is_empty());
+        for ch in "hunter2".chars() {
+            c.entry_push(ch);
+        }
+        let mut demo = DemoAuthenticator::new(false, "demo");
+        assert_eq!(c.submit(&mut demo, 0), SubmitResult::BackendUnavailable);
+        assert!(c.secure_entry().unwrap().is_empty());
+        // Lockout recording for greetd outcomes.
+        let (failures, _) = c.note_auth_failure("family", 100);
+        assert_eq!(failures, 1);
+        c.note_auth_success("family");
+        assert_eq!(c.lockout_state("family").consecutive_failures, 0);
     }
 }

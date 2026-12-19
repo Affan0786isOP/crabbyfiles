@@ -434,6 +434,13 @@ const STRINGS: &[(&str, &str, &str, &str, &str)] = &[
         "Auswahl erweitern",
     ),
     (
+        "cmd_shrink_selection",
+        "Shrink selection",
+        "Reducir selección",
+        "Réduire la sélection",
+        "Auswahl verkleinern",
+    ),
+    (
         "cmd_transpose_chars",
         "Transpose characters",
         "Transponer caracteres",

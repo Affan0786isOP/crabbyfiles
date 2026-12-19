@@ -410,6 +410,7 @@ pub fn enumerate_and_probe(rsdp_addr: u64, serial: &mut Serial) -> PciSummary {
         stats.buses_dropped += w.buses_dropped;
         stats.header_anomalies += w.header_anomalies;
         stats.bar_overlaps += w.bar_overlaps;
+        stats.bar_overlaps_incomplete |= w.bar_overlaps_incomplete;
         stats.restore_mismatches += w.restore_mismatches;
         for dev in &window_devices[..w.devices] {
             if devices[..stats.devices]
@@ -437,9 +438,14 @@ pub fn enumerate_and_probe(rsdp_addr: u64, serial: &mut Serial) -> PciSummary {
     };
     let _ = writeln!(
         serial,
-        "pci: {} devices on {} buses ({} bridges, {} truncated, {} buses dropped, {} header anomalies, {} BAR overlaps, {} restore mismatches)",
+        "pci: {} devices on {} buses ({} bridges, {} truncated, {} buses dropped, {} header anomalies, {} BAR overlaps{}, {} restore mismatches)",
         stats.devices, stats.buses_scanned, stats.bridges, stats.truncated,
         stats.buses_dropped, stats.header_anomalies, stats.bar_overlaps,
+        if stats.bar_overlaps_incomplete {
+            " (incomplete: inventory past overlap-pass cap)"
+        } else {
+            ""
+        },
         stats.restore_mismatches
     );
 

@@ -328,14 +328,56 @@ mod tests {
     use crate::vmimage::SnapshotKind;
     use std::path::Path;
 
-    /// Minimal valid qcow2 header (version 3), same shape the
-    /// vmimage tests build.
+    /// Structurally valid qcow2 (version 3, 64 KiB clusters):
+    /// header, refcount table + block (every cluster
+    /// refcounted once), L1 table covering the virtual size,
+    /// snapshot table with a private L1 table per snapshot.
     fn qcow2_bytes(virtual_gib: u64) -> Vec<u8> {
-        let mut b = vec![0u8; 1024];
+        let cluster = 65536u64;
+        let virtual_bytes = virtual_gib * 1024 * 1024 * 1024;
+        let snapshots = 0u32;
+        let l1_size = ((virtual_bytes + (1 << 29) - 1) / (1 << 29)).max(1) as u32;
+        let l1_clusters = (l1_size as u64 * 8 + cluster - 1) / cluster;
+        let snap_off = if snapshots > 0 {
+            (3 + l1_clusters) * cluster
+        } else {
+            0
+        };
+        let total = 3
+            + l1_clusters
+            + if snapshots > 0 {
+                1 + snapshots as u64 * l1_clusters
+            } else {
+                0
+            };
+        let mut b = vec![0u8; (total * cluster) as usize];
         b[0..4].copy_from_slice(b"QFI\xfb");
         b[4..8].copy_from_slice(&3u32.to_be_bytes());
         b[20..24].copy_from_slice(&16u32.to_be_bytes()); // cluster_bits
-        b[24..32].copy_from_slice(&(virtual_gib * 1024 * 1024 * 1024).to_be_bytes());
+        b[24..32].copy_from_slice(&virtual_bytes.to_be_bytes());
+        b[36..40].copy_from_slice(&l1_size.to_be_bytes());
+        b[40..48].copy_from_slice(&(3 * cluster).to_be_bytes()); // l1_table_offset
+        b[48..56].copy_from_slice(&cluster.to_be_bytes()); // refcount_table_offset
+        b[56..60].copy_from_slice(&1u32.to_be_bytes()); // refcount_table_clusters
+        b[60..64].copy_from_slice(&snapshots.to_be_bytes()); // nb_snapshots
+        b[64..72].copy_from_slice(&snap_off.to_be_bytes()); // snapshots_offset
+        b[96..100].copy_from_slice(&4u32.to_be_bytes()); // refcount_order
+        b[100..104].copy_from_slice(&104u32.to_be_bytes()); // header_length
+        b[cluster as usize..cluster as usize + 8].copy_from_slice(&(2 * cluster).to_be_bytes()); // refcount block
+        for c in 0..total as usize {
+            let at = 2 * cluster as usize + c * 2;
+            b[at..at + 2].copy_from_slice(&1u16.to_be_bytes());
+        }
+        for s in 0..snapshots as u64 {
+            let e = (snap_off + s * 48) as usize;
+            let snap_l1 = snap_off + cluster + s * l1_clusters * cluster;
+            b[e..e + 8].copy_from_slice(&snap_l1.to_be_bytes());
+            b[e + 8..e + 12].copy_from_slice(&l1_size.to_be_bytes());
+            b[e + 12..e + 14].copy_from_slice(&2u16.to_be_bytes()); // id size
+            b[e + 14..e + 16].copy_from_slice(&4u16.to_be_bytes()); // name size
+            b[e + 40..e + 42].copy_from_slice(format!("s{s}").as_bytes());
+            b[e + 42..e + 46].copy_from_slice(b"snap");
+        }
         b
     }
 
@@ -377,7 +419,7 @@ mod tests {
         assert_eq!(report.name, "win-apps");
         assert_eq!(report.disk_path, disk);
         assert_eq!(report.disk_gib, 64);
-        assert_eq!(report.size_bytes, Some(1024));
+        assert_eq!(report.size_bytes, Some(4 * 65536));
         let inspection = report.inspection.expect("ready disk is inspected");
         assert!(inspection.exists);
         assert!(inspection.format_verified);
@@ -539,7 +581,7 @@ mod tests {
         assert!(status.contains("win-apps"), "{status}");
         assert!(status.contains(&disk.display().to_string()), "{status}");
         assert!(status.contains("state: ready"), "{status}");
-        assert!(status.contains("size on disk: 1024 bytes"), "{status}");
+        assert!(status.contains("size on disk: 262144 bytes"), "{status}");
         assert!(status.contains("64 GiB"), "{status}");
         assert!(status.contains("not proof"), "{status}");
         assert!(status.contains("stopped"), "{status}");

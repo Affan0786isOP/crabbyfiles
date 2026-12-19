@@ -334,18 +334,35 @@ pub fn normalize_windows_path(path: &[u16]) -> Result<NormalizedName, KernelErro
     // before a drive path. UNC (\\server\share), device
     // (\Device\...), and pipe paths are refused, not aliased
     // into the local namespace.
-    if rest.starts_with(b"\\\\?\\") || rest.starts_with(b"\\??\\") {
+    // Separator- and case-agnostic: Windows treats '/' as a
+    // separator and the device namespace case-insensitively, so
+    // `//server/share`, `/device/...`, and `\DEVICE\...` are the
+    // same escapes as their backslash spellings.
+    let sep = |b: u8| b == b'\\' || b == b'/';
+    let starts_ci = |rest: &[u8], prefix: &[u8]| {
+        rest.len() >= prefix.len()
+            && rest[..prefix.len()]
+                .iter()
+                .zip(prefix)
+                .all(|(&a, &b)| a.eq_ignore_ascii_case(&b) || (sep(a) && sep(b)))
+    };
+    let extended = rest.len() >= 4
+        && sep(rest[0])
+        && ((sep(rest[1]) && rest[2] == b'?' && sep(rest[3]))
+            || (rest[1] == b'?' && rest[2] == b'?' && sep(rest[3])));
+    if extended {
         rest = &rest[4..];
-        if !(rest.len() >= 3
-            && rest[0].is_ascii_alphabetic()
-            && rest[1] == b':'
-            && (rest[2] == b'\\' || rest[2] == b'/'))
-        {
+        if !(rest.len() >= 3 && rest[0].is_ascii_alphabetic() && rest[1] == b':' && sep(rest[2])) {
             return Err(KernelError::InvalidArgument);
         }
-    } else if rest.starts_with(b"\\\\")
-        || rest.starts_with(b"\\Device\\")
-        || rest.starts_with(b"\\.\\")
+    } else if (rest.len() >= 2 && sep(rest[0]) && sep(rest[1]))
+        || starts_ci(rest, br"\device\")
+        || starts_ci(rest, br"\dosdevices\")
+        || starts_ci(rest, br"\global??\")
+        || (rest.len() > 1
+            && sep(rest[0])
+            && (rest[1..].eq_ignore_ascii_case(b"device")
+                || rest[1..].eq_ignore_ascii_case(b"dosdevices")))
     {
         return Err(KernelError::InvalidArgument);
     }
@@ -3700,5 +3717,37 @@ mod directory_scope_tests {
         assert!(kernel
             .dispatch(linux, Some(cap_b), spawn, &mut sink)
             .is_ok());
+    }
+}
+
+#[cfg(test)]
+mod proof2_tests {
+    use super::*;
+    fn win(s: &str) -> Result<NormalizedName, KernelError> {
+        let mut units = [0u16; 64];
+        let mut n = 0;
+        for u in s.encode_utf16() {
+            units[n] = u;
+            n += 1;
+        }
+        normalize_windows_path(&units[..n])
+    }
+    #[test]
+    fn windows_device_and_unc_aliases_refused_any_case_or_separator() {
+        for bad in [
+            r"\device\harddisk0\notes.txt",
+            r"\DEVICE\notes.txt",
+            r"/device/notes.txt",
+            r"\DosDevices\C:\notes.txt",
+            r"\global??\C:\notes.txt",
+            r"//server/share/notes.txt",
+            r"\/server/share/notes.txt",
+            r"//./pipe/notes",
+            r"\\?\UNC\server\share\notes.txt",
+        ] {
+            assert!(win(bad).is_err(), "{bad} must be refused");
+        }
+        assert!(win(r"\??\C:\notes.txt").is_ok());
+        assert!(win(r"C:\notes.txt").is_ok());
     }
 }

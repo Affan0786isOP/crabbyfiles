@@ -2008,7 +2008,7 @@ where
     }
 }
 
-fn build_input(cfg: &Config) -> settings_input::InputSettings {
+pub fn build_input(cfg: &Config) -> settings_input::InputSettings {
     let text = text_overlay(
         &settings_input::InputSettings::default().to_config_text(),
         &module_overrides(cfg, "input"),
@@ -2016,7 +2016,7 @@ fn build_input(cfg: &Config) -> settings_input::InputSettings {
     settings_input::InputSettings::from_config_text(&text).0
 }
 
-fn build_accessibility(cfg: &Config) -> settings_accessibility::AccessibilitySettings {
+pub fn build_accessibility(cfg: &Config) -> settings_accessibility::AccessibilitySettings {
     let overrides = module_overrides(cfg, "accessibility");
     let mut s = settings_accessibility::AccessibilitySettings::default();
     let set = |native: &str, slot: &mut bool| {

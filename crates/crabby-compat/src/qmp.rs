@@ -385,6 +385,9 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                     let val = self.value(depth + 1)?;
                     pairs.push((key, val));
+                    if pairs.len() > 1024 {
+                        return Err("JSON object too large".into());
+                    }
                     self.ws();
                     match self.peek()? {
                         b',' => self.pos += 1,
@@ -542,13 +545,29 @@ impl<'a> Parser<'a> {
                 }
                 0x00..=0x1f => return Err("raw control character in JSON string".into()),
                 _ => {
-                    // Copy one UTF-8 scalar; the line was already
-                    // validated as UTF-8 by the caller.
-                    let rest = std::str::from_utf8(&self.bytes[self.pos..])
-                        .map_err(|_| "invalid UTF-8 in JSON string")?;
-                    let c = rest.chars().next().ok_or("unexpected end of JSON")?;
+                    // Copy one UTF-8 scalar, validating only its
+                    // own bytes: validating the whole remainder
+                    // per character made long non-ASCII strings
+                    // quadratic.
+                    let width = match byte {
+                        0x00..=0x7f => 1,
+                        0xc0..=0xdf => 2,
+                        0xe0..=0xef => 3,
+                        0xf0..=0xf7 => 4,
+                        _ => return Err("invalid UTF-8 in JSON string".into()),
+                    };
+                    let slice = self
+                        .bytes
+                        .get(self.pos..self.pos + width)
+                        .ok_or("invalid UTF-8 in JSON string")?;
+                    let text =
+                        std::str::from_utf8(slice).map_err(|_| "invalid UTF-8 in JSON string")?;
+                    let c = text.chars().next().ok_or("unexpected end of JSON")?;
+                    if c.len_utf8() != width {
+                        return Err("invalid UTF-8 in JSON string".into());
+                    }
                     out.push(c);
-                    self.pos += c.len_utf8();
+                    self.pos += width;
                 }
             }
             if out.len() > MAX_QMP_LINE_BYTES {
@@ -619,6 +638,30 @@ pub fn parse_message(line: &str) -> Result<QmpMessage, String> {
             "QMP message must carry exactly one of QMP/return/error/event, found {kinds}"
         ));
     }
+    // Exact top-level shape per kind: an id on a greeting/event
+    // or stray keys on a response mean the stream is not the
+    // QMP conversation it claims to be.
+    if let Json::Object(pairs) = &value {
+        let mut keys: Vec<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
+        keys.sort_unstable();
+        let allowed: &[&[&str]] = if value.get("QMP").is_some() {
+            &[&["QMP"]]
+        } else if value.get("event").is_some() {
+            &[
+                &["event"],
+                &["data", "event"],
+                &["event", "timestamp"],
+                &["data", "event", "timestamp"],
+            ]
+        } else if value.get("return").is_some() {
+            &[&["return"], &["id", "return"]]
+        } else {
+            &[&["error"], &["error", "id"]]
+        };
+        if !allowed.iter().any(|a| *a == keys.as_slice()) {
+            return Err(format!("QMP message has unexpected keys {keys:?}"));
+        }
+    }
     let id = match value.get("id") {
         Some(v) => Some(v.as_u64().ok_or("QMP id is not a non-negative integer")?),
         None => None,
@@ -634,14 +677,22 @@ pub fn parse_message(line: &str) -> Result<QmpMessage, String> {
             })
             .ok_or("QMP greeting lacks a numeric version")?;
         let capabilities = match greeting.get("capabilities") {
-            Some(Json::Array(items)) => items
-                .iter()
-                .map(|i| {
-                    i.as_str()
-                        .map(str::to_string)
-                        .ok_or_else(|| "QMP capability is not a string".to_string())
-                })
-                .collect::<Result<Vec<_>, _>>()?,
+            Some(Json::Array(items)) => {
+                let caps = items
+                    .iter()
+                    .map(|i| {
+                        i.as_str()
+                            .map(str::to_string)
+                            .ok_or_else(|| "QMP capability is not a string".to_string())
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                if caps.iter().any(|c| c.is_empty())
+                    || caps.iter().enumerate().any(|(i, c)| caps[..i].contains(c))
+                {
+                    return Err("QMP capabilities are empty or duplicated".into());
+                }
+                caps
+            }
             _ => return Err("QMP greeting lacks a capabilities array".into()),
         };
         return Ok(QmpMessage::Greeting {
@@ -666,6 +717,9 @@ pub fn parse_message(line: &str) -> Result<QmpMessage, String> {
             .and_then(Json::as_str)
             .ok_or("QMP error lacks a desc")?
             .to_string();
+        if class.is_empty() || desc.is_empty() {
+            return Err("QMP error class/desc must not be empty".into());
+        }
         return Ok(QmpMessage::Error { id, class, desc });
     }
     let name = value
@@ -680,10 +734,26 @@ pub fn parse_message(line: &str) -> Result<QmpMessage, String> {
     {
         return Err(format!("invalid QMP event name {name:?}"));
     }
-    let seconds = value
-        .get("timestamp")
-        .and_then(|t| t.get("seconds"))
-        .and_then(Json::as_u64);
+    // A present timestamp must be a real one: silently dropping
+    // a malformed timestamp would present a corrupt event as
+    // merely undated.
+    let seconds = match value.get("timestamp") {
+        None => None,
+        Some(t) => {
+            let seconds = t
+                .get("seconds")
+                .and_then(Json::as_u64)
+                .ok_or("QMP event timestamp lacks numeric seconds")?;
+            let micros = t
+                .get("microseconds")
+                .and_then(Json::as_u64)
+                .ok_or("QMP event timestamp lacks numeric microseconds")?;
+            if micros >= 1_000_000 {
+                return Err("QMP event timestamp microseconds out of range".into());
+            }
+            Some(seconds)
+        }
+    };
     Ok(QmpMessage::Event { name, seconds })
 }
 
@@ -819,6 +889,18 @@ impl QmpSession {
 /// a capture cannot claim a command Crabby would never send.
 pub fn parse_outbound(line: &str) -> Result<(QmpCommand, u64), String> {
     let value = parse_json(line.trim())?;
+    // Exact shape Crabby sends: execute/id[/arguments]. Extra
+    // keys (notably "oob", which changes execution semantics)
+    // mean the capture is not the planned command.
+    if let Json::Object(pairs) = &value {
+        let mut keys: Vec<&str> = pairs.iter().map(|(k, _)| k.as_str()).collect();
+        keys.sort_unstable();
+        if keys != ["execute", "id"] && keys != ["arguments", "execute", "id"] {
+            return Err(format!("outbound QMP line has unexpected keys {keys:?}"));
+        }
+    } else {
+        return Err("outbound QMP line is not a JSON object".into());
+    }
     let execute = value
         .get("execute")
         .and_then(Json::as_str)
@@ -1169,5 +1251,49 @@ mod tests {
             .unwrap_err();
             assert!(!err.contains("newline"), "{err}");
         }
+    }
+}
+
+#[cfg(test)]
+mod proof2_tests {
+    use super::*;
+    #[test]
+    fn object_pair_count_capped_like_arrays() {
+        let mut line = String::from("{");
+        for i in 0..2000 {
+            if i > 0 {
+                line.push(',');
+            }
+            line.push_str(&format!("\"k{i}\":0"));
+        }
+        line.push('}');
+        assert!(parse_json(&line).is_err());
+    }
+    #[test]
+    fn long_non_ascii_string_parses() {
+        let line = format!("{{\"return\":\"{}\",\"id\":1}}", "é".repeat(20000));
+        assert!(parse_message(&line).is_ok());
+    }
+    #[test]
+    fn outbound_and_message_exact_shapes() {
+        // oob changes execution semantics; a capture carrying it
+        // is not the command Crabby planned.
+        assert!(parse_outbound(r#"{"execute":"quit","id":1,"oob":true}"#).is_err());
+        assert!(parse_outbound(r#"{"execute":"quit","id":1,"x":1}"#).is_err());
+        assert!(parse_message(
+            r#"{"QMP":{"version":{"major":9,"minor":1,"micro":0},"capabilities":[]},"id":1}"#
+        )
+        .is_err());
+        assert!(parse_message(r#"{"event":"STOP","id":1}"#).is_err());
+        assert!(
+            parse_message(r#"{"event":"STOP","timestamp":{"seconds":"10","microseconds":0}}"#)
+                .is_err()
+        );
+        assert!(parse_message(
+            r#"{"event":"STOP","timestamp":{"seconds":10,"microseconds":1000000}}"#
+        )
+        .is_err());
+        assert!(parse_message(r#"{"return":{},"id":1,"extra":2}"#).is_err());
+        assert!(parse_message(r#"{"error":{"class":"","desc":"x"},"id":1}"#).is_err());
     }
 }

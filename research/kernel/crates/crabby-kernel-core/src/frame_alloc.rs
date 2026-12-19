@@ -45,6 +45,14 @@ use crate::memmap::{align_up, MemoryKind, MemoryRegion, LOW_MEMORY_RESERVE_END, 
 /// Larger spans need a forest of allocators, not a bigger tree.
 pub const MAX_ORDER: u32 = 18;
 
+/// Cap on memory-map regions [`BuddyFrameAllocator::from_regions`]
+/// will scan. Span selection is O(orders x regions); a hostile
+/// or unsanitized map past this is refused (`NoSuitableRegion`)
+/// rather than scanned unboundedly. Sanitized firmware maps
+/// merge to far fewer entries; callers with more must merge
+/// first (see [`crate::memmap::sanitize`]).
+pub const MAX_MEMORY_REGIONS: usize = 4096;
+
 /// Number of `u64` storage words needed to manage a span of
 /// `2^order` frames. Returns 0 for `order > MAX_ORDER`.
 pub const fn storage_words(order: u32) -> usize {
@@ -129,6 +137,14 @@ pub struct BuddyFrameAllocator<'a> {
     /// 2 bits per tree node, heap indexing: node 0 is the root,
     /// children of `i` are `2i+1` and `2i+2`.
     bits: &'a mut [u64],
+    /// Maximal free blocks per order, maintained on every state
+    /// transition. This is what bounds the scans: feasibility,
+    /// `largest_free_order`, and accounting are O(MAX_ORDER),
+    /// not O(tree nodes) per call — a failing `allocate` retry
+    /// loop or an accounting poll cannot be made to walk
+    /// 524k nodes a time at MAX_ORDER.
+    free_blocks: [u32; (MAX_ORDER + 1) as usize],
+    allocated: u64,
 }
 
 impl<'a> BuddyFrameAllocator<'a> {
@@ -157,7 +173,15 @@ impl<'a> BuddyFrameAllocator<'a> {
         }
         let bits = &mut storage[..needed];
         bits.fill(0); // every node FREE
-        Ok(BuddyFrameAllocator { base, order, bits })
+        let mut free_blocks = [0u32; (MAX_ORDER + 1) as usize];
+        free_blocks[order as usize] = 1; // the root block
+        Ok(BuddyFrameAllocator {
+            base,
+            order,
+            bits,
+            free_blocks,
+            allocated: 0,
+        })
     }
 
     /// Carve the largest aligned span (up to `max_order`) out of the
@@ -190,6 +214,9 @@ impl<'a> BuddyFrameAllocator<'a> {
         }
         if storage.is_empty() {
             return Err(BuddyError::StorageTooSmall { needed_words: 1 });
+        }
+        if regions.len() > MAX_MEMORY_REGIONS {
+            return Err(BuddyError::NoSuitableRegion);
         }
         // Enforce the sanitized precondition cheaply: sorted by
         // start, no wrapping region, and no included region
@@ -284,9 +311,70 @@ impl<'a> BuddyFrameAllocator<'a> {
         (self.bits[node / 32] >> ((node % 32) * 2)) & 0b11
     }
 
+    /// Is `node` a maximal free block (counted in
+    /// `free_blocks`)? Descendants of a FREE/RESERVED/ALLOCATED
+    /// node hold stale states and never count.
+    fn is_counted_free(&self, node: usize) -> bool {
+        self.state(node) == FREE && (node == 0 || self.state((node - 1) / 2) == SPLIT)
+    }
+
+    fn adjust_free(&mut self, node: usize, delta: i64) {
+        let slot = &mut self.free_blocks[self.node_order(node) as usize];
+        *slot = slot.saturating_add_signed(delta as i32);
+    }
+
+    /// Subtract every counted free block strictly below `node`
+    /// (used when a SPLIT node collapses to FREE/RESERVED and
+    /// its whole subtree becomes stale at once).
+    fn subtract_subtree_free(&mut self, node: usize) {
+        if self.node_order(node) == 0 {
+            return;
+        }
+        for child in [2 * node + 1, 2 * node + 2] {
+            match self.state(child) {
+                FREE => self.adjust_free(child, -1),
+                SPLIT => self.subtract_subtree_free(child),
+                _ => {}
+            }
+        }
+    }
+
     fn set_state(&mut self, node: usize, state: u64) {
+        let old = self.state(node);
+        if old == state {
+            return;
+        }
+        // Maintain free_blocks/allocated around the transition.
+        // Only `node` and (when it enters/leaves SPLIT) its
+        // counted descendants can change maximality.
+        if old == SPLIT && state != SPLIT {
+            self.subtract_subtree_free(node);
+        } else {
+            if self.is_counted_free(node) {
+                self.adjust_free(node, -1);
+            }
+            if state == SPLIT && self.node_order(node) > 0 {
+                // Children become maximal if FREE (they were
+                // stale under the old non-SPLIT state).
+                for child in [2 * node + 1, 2 * node + 2] {
+                    if self.state(child) == FREE {
+                        self.adjust_free(child, 1);
+                    }
+                }
+            }
+        }
+        let frames = 1u64 << self.node_order(node);
+        if old == ALLOCATED {
+            self.allocated = self.allocated.saturating_sub(frames);
+        }
+        if state == ALLOCATED {
+            self.allocated = self.allocated.saturating_add(frames);
+        }
         let shift = (node % 32) * 2;
         self.bits[node / 32] = (self.bits[node / 32] & !(0b11u64 << shift)) | (state << shift);
+        if self.is_counted_free(node) {
+            self.adjust_free(node, 1);
+        }
     }
 
     /// Node index for the block starting at frame offset `offset`
@@ -307,9 +395,11 @@ impl<'a> BuddyFrameAllocator<'a> {
         if order > self.order {
             return None;
         }
-        // Read-only feasibility check first, so a doomed allocation
-        // does not split free blocks on its way down.
-        if !self.has_free_block(0, order) {
+        // O(MAX_ORDER) feasibility from the maintained counts:
+        // a doomed allocation (exhaustion/fragmentation) must
+        // not walk the tree, so retrying it is cheap and it
+        // splits nothing on its way down.
+        if self.free_blocks[order as usize..].iter().all(|&n| n == 0) {
             return None;
         }
         let node = self.alloc_from(0, order)?;
@@ -326,18 +416,6 @@ impl<'a> BuddyFrameAllocator<'a> {
         // checked: next_power_of_two panics above 2^63.
         let order = frames.checked_next_power_of_two()?.trailing_zeros();
         self.allocate(order).map(|addr| (addr, order))
-    }
-
-    fn has_free_block(&self, node: usize, order: u32) -> bool {
-        match self.state(node) {
-            FREE => self.node_order(node) >= order,
-            SPLIT => {
-                self.node_order(node) > order
-                    && (self.has_free_block(2 * node + 1, order)
-                        || self.has_free_block(2 * node + 2, order))
-            }
-            _ => false,
-        }
     }
 
     fn alloc_from(&mut self, node: usize, order: u32) -> Option<usize> {
@@ -500,33 +578,35 @@ impl<'a> BuddyFrameAllocator<'a> {
 
     // --- accounting ---------------------------------------------------
 
-    fn count_frames(&self, node: usize, wanted: u64) -> u64 {
-        match self.state(node) {
-            SPLIT => {
-                self.count_frames(2 * node + 1, wanted) + self.count_frames(2 * node + 2, wanted)
-            }
-            s if s == wanted => 1u64 << self.node_order(node),
-            _ => 0,
-        }
-    }
-
+    // Accounting reads the maintained counters: O(MAX_ORDER)
+    // per call, safe to poll. (The tree walk this replaced was
+    // O(nodes) — 524k at MAX_ORDER — per call.)
     pub fn free_frames(&self) -> u64 {
-        self.count_frames(0, FREE)
+        self.free_blocks
+            .iter()
+            .enumerate()
+            .map(|(order, &n)| (n as u64) << order)
+            .sum()
     }
 
     pub fn allocated_frames(&self) -> u64 {
-        self.count_frames(0, ALLOCATED)
+        self.allocated
     }
 
     pub fn reserved_frames(&self) -> u64 {
-        self.count_frames(0, RESERVED)
+        // Every frame is exactly one of free/allocated/reserved.
+        self.total_frames()
+            .saturating_sub(self.free_frames())
+            .saturating_sub(self.allocated)
     }
 
     /// Largest order that could currently be allocated, if any.
     /// This is the fragmentation gauge: free frames can be plentiful
     /// while this is `Some(0)`.
     pub fn largest_free_order(&self) -> Option<u32> {
-        (0..=self.order).rev().find(|&o| self.has_free_block(0, o))
+        (0..=self.order)
+            .rev()
+            .find(|&o| self.free_blocks[o as usize] > 0)
     }
 }
 
@@ -868,6 +948,56 @@ mod hostile_tests {
 mod hostile_round4_tests {
     extern crate std;
     use super::*;
+    fn region(start: u64, len: u64, kind: MemoryKind) -> MemoryRegion {
+        MemoryRegion { start, len, kind }
+    }
+
+    #[test]
+    fn from_regions_refuses_unbounded_region_list() {
+        // A hostile/unsanitized map with thousands of regions
+        // must not make span selection scan (orders x regions)
+        // unboundedly: refuse honestly past the cap even though
+        // a usable span exists in the list.
+        let mut regions = std::vec::Vec::new();
+        for i in 0..5000u64 {
+            regions.push(region(
+                0x10_0000 + i * 0x10_0000,
+                0x10_0000,
+                MemoryKind::Usable,
+            ));
+        }
+        let mut buf = [0u64; 64];
+        assert!(BuddyFrameAllocator::from_regions(
+            &mut buf,
+            &regions,
+            MAX_ORDER,
+            ReclaimPolicy::default()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn reserve_whole_fragmented_span_zeroes_free_counts() {
+        // SPLIT subtree collapsing to RESERVED must retire every
+        // counted free block below it, not just its children:
+        // stale counts would report free frames that allocate()
+        // then cannot find (false-ready accounting).
+        let base = 0x40_0000u64;
+        let mut buf = [0u64; 8];
+        let mut a = BuddyFrameAllocator::new(&mut buf, base, 6).unwrap();
+        let x = a.allocate(0).unwrap();
+        let y = a.allocate(2).unwrap();
+        a.reserve_range(base + 32 * PAGE_SIZE, PAGE_SIZE).unwrap();
+        a.free(x, 0).unwrap();
+        a.free(y, 2).unwrap();
+        assert!(a.free_frames() > 0 && a.free_frames() < 64);
+        a.reserve_range(base, 64 * PAGE_SIZE).unwrap();
+        assert_eq!(a.free_frames(), 0);
+        assert_eq!(a.reserved_frames(), 64);
+        assert_eq!(a.allocated_frames(), 0);
+        assert_eq!(a.largest_free_order(), None);
+        assert_eq!(a.allocate(0), None);
+    }
 
     #[test]
     fn seeded_alloc_free_reserve_model() {
@@ -962,6 +1092,21 @@ mod hostile_round4_tests {
             assert_eq!(a.allocated_frames(), alloc);
             assert_eq!(a.reserved_frames(), reserved);
             assert_eq!(free + alloc + reserved, 64);
+            // largest_free_order from the maintained counts must
+            // match a brute-force scan of the model: the largest
+            // aligned all-free block.
+            let mut want: Option<u32> = None;
+            for order in (0..=6u32).rev() {
+                let n = 1usize << order;
+                if (0..64)
+                    .step_by(n)
+                    .any(|f| model[f..f + n].iter().all(|&s| s == 0))
+                {
+                    want = Some(order);
+                    break;
+                }
+            }
+            assert_eq!(a.largest_free_order(), want);
         }
     }
 }
