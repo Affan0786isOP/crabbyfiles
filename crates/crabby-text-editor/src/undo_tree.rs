@@ -23,6 +23,10 @@ pub const MAX_NODES: usize = 100_000;
 pub const MAX_TEXT_BYTES: usize = 4_000_000;
 pub const MAX_LABEL_CHARS: usize = 200;
 pub const MAX_SERIALIZED_BYTES: usize = 16_000_000;
+/// Aggregate cap on text materialised by [`UndoTree::squash`]:
+/// without it, squashing could hold up to `MAX_NODES` full texts
+/// (each up to `MAX_TEXT_BYTES`) in memory at once.
+pub const MAX_SQUASH_TEXT_BYTES: usize = 32_000_000;
 
 pub type NodeId = usize;
 pub const ROOT: NodeId = 0;
@@ -183,34 +187,58 @@ impl UndoTree {
         label: &str,
         now: i64,
     ) -> Result<NodeId, String> {
-        if start > end || end > self.current_text.len() {
+        if start > end
+            || end > self.current_text.len()
+            || !self.current_text.is_char_boundary(start)
+            || !self.current_text.is_char_boundary(end)
+        {
             return Err("range outside current text".to_string());
         }
         let removed = self.current_text[start..end].to_string();
         self.commit(start, &removed, inserted, label, now)
     }
 
-    fn apply_forward(&self, text: &mut String, node: &HistoryNode) -> Result<(), String> {
-        let end = node
-            .pos
-            .checked_add(node.removed.len())
-            .ok_or("corrupt node")?;
-        if end > text.len() || &text[node.pos..end] != node.removed.as_str() {
-            return Err(format!("history node {} does not apply forward", node.id));
+    /// Apply one node's delta with full validation *before* slicing:
+    /// a forged/deserialised node may carry a `pos` inside a
+    /// multi-byte char or a delta that blows the text cap, and
+    /// neither may panic or allocate unboundedly during `goto`.
+    fn apply_delta(
+        text: &mut String,
+        node: &HistoryNode,
+        from: &str,
+        to: &str,
+        direction: &str,
+    ) -> Result<(), String> {
+        let end = node.pos.checked_add(from.len()).ok_or("corrupt node")?;
+        if end > text.len()
+            || !text.is_char_boundary(node.pos)
+            || !text.is_char_boundary(end)
+            || &text[node.pos..end] != from
+        {
+            return Err(format!(
+                "history node {} does not apply {direction}",
+                node.id
+            ));
         }
-        text.replace_range(node.pos..end, &node.inserted);
+        let new_len = text
+            .len()
+            .checked_sub(from.len())
+            .and_then(|n| n.checked_add(to.len()))
+            .ok_or("corrupt node")?;
+        if new_len > MAX_TEXT_BYTES {
+            return Err(format!(
+                "history node {} exceeds text cap {direction}",
+                node.id
+            ));
+        }
+        text.replace_range(node.pos..end, to);
         Ok(())
     }
+    fn apply_forward(&self, text: &mut String, node: &HistoryNode) -> Result<(), String> {
+        Self::apply_delta(text, node, &node.removed, &node.inserted, "forward")
+    }
     fn apply_inverse(&self, text: &mut String, node: &HistoryNode) -> Result<(), String> {
-        let end = node
-            .pos
-            .checked_add(node.inserted.len())
-            .ok_or("corrupt node")?;
-        if end > text.len() || &text[node.pos..end] != node.inserted.as_str() {
-            return Err(format!("history node {} does not apply inverse", node.id));
-        }
-        text.replace_range(node.pos..end, &node.removed);
-        Ok(())
+        Self::apply_delta(text, node, &node.inserted, &node.removed, "inverse")
     }
 
     /// Path from root to `id`, root first.
@@ -243,7 +271,13 @@ impl UndoTree {
     pub fn lowest_common_ancestor(&self, a: NodeId, b: NodeId) -> Option<NodeId> {
         let pa = self.path_to(a)?;
         let pb = self.path_to(b)?;
-        let mut lca = ROOT;
+        // Paths must share the root; otherwise there is no LCA
+        // (silently returning ROOT would make `goto` apply the
+        // wrong deltas on a multi-root forged graph).
+        if pa.first() != pb.first() {
+            return None;
+        }
+        let mut lca = *pa.first()?;
         for (x, y) in pa.iter().zip(pb.iter()) {
             if x == y {
                 lca = *x;
@@ -266,26 +300,42 @@ impl UndoTree {
         let lca = self
             .lowest_common_ancestor(self.current, target)
             .ok_or("no common ancestor")?;
+        if self.current_text.len() > MAX_TEXT_BYTES {
+            return Err("current text exceeds cap".to_string());
+        }
         let mut text = self.current_text.clone();
         let mut steps = 0usize;
-        // Up from current to (excluding) lca.
+        // Up from current to (excluding) lca. Steps are bounded by
+        // node count; each apply re-checks boundaries and text cap.
         let mut cursor = self.current;
         while cursor != lca {
+            if steps > self.nodes.len() {
+                return Err("corrupt parent chain".to_string());
+            }
             let node = self.nodes[cursor].clone();
             self.apply_inverse(&mut text, &node)?;
             cursor = node.parent.ok_or("corrupt parent chain")?;
             steps += 1;
         }
-        // Down from lca to target.
+        // Down from lca to target: take the path suffix after the
+        // LCA itself (not `depth`, which a forged graph could lie
+        // about). Preferred-child pointers are only updated once
+        // every delta has applied, so a failed goto mutates nothing.
         let down_path = self.path_to(target).ok_or("unknown node")?;
-        let lca_depth = self.nodes[lca].depth;
-        let mut prev = lca;
-        for &node_id in down_path.iter().skip(lca_depth + 1) {
+        let lca_at = down_path
+            .iter()
+            .position(|&id| id == lca)
+            .ok_or("no common ancestor")?;
+        let down: Vec<NodeId> = down_path[lca_at + 1..].to_vec();
+        for &node_id in &down {
             let node = self.nodes[node_id].clone();
             self.apply_forward(&mut text, &node)?;
+            steps += 1;
+        }
+        let mut prev = lca;
+        for &node_id in &down {
             self.nodes[prev].preferred_child = Some(node_id);
             prev = node_id;
-            steps += 1;
         }
         self.current_text = text;
         self.current = target;
@@ -404,10 +454,21 @@ impl UndoTree {
         if kept.len() == self.nodes.len() {
             return Ok(0);
         }
-        // Text at every kept node, from the old tree.
+        // Text at every kept node, from the old tree. Aggregate cap:
+        // kept could be ~MAX_NODES nodes each holding a near-cap
+        // text, so refuse (leaving the tree untouched) rather than
+        // materialising unbounded memory.
         let mut texts: Vec<String> = Vec::with_capacity(kept.len());
+        let mut materialised = 0usize;
         for &id in &kept {
-            texts.push(self.text_at(id)?);
+            let text = self.text_at(id)?;
+            materialised = materialised
+                .checked_add(text.len())
+                .ok_or("squash text overflow")?;
+            if materialised > MAX_SQUASH_TEXT_BYTES {
+                return Err("squash would materialise too much text; prune first".to_string());
+            }
+            texts.push(text);
         }
         let mut remap = vec![usize::MAX; self.nodes.len()];
         for (new_id, &old_id) in kept.iter().enumerate() {
@@ -605,7 +666,14 @@ impl UndoTree {
             let fields: Vec<&str> = line.split('\t').collect();
             match fields.first().copied() {
                 Some("root") if fields.len() == 2 => {
-                    root_text = Some(unescape(fields[1])?);
+                    if root_text.is_some() {
+                        return Err("duplicate root line in history".to_string());
+                    }
+                    let text = unescape(fields[1])?;
+                    if text.len() > MAX_TEXT_BYTES {
+                        return Err("history root text exceeds cap".to_string());
+                    }
+                    root_text = Some(text);
                 }
                 Some("node") if fields.len() == 8 => {
                     if raw_nodes.len() >= MAX_NODES {
@@ -622,8 +690,10 @@ impl UndoTree {
                     let parent_raw: i64 = fields[2]
                         .parse()
                         .map_err(|_| "bad parent in history".to_string())?;
-                    let parent = if parent_raw < 0 {
+                    let parent = if parent_raw == -1 {
                         None
+                    } else if parent_raw < 0 {
+                        return Err("bad parent in history".to_string());
                     } else {
                         let p = parent_raw as usize;
                         if p >= id {
@@ -631,20 +701,37 @@ impl UndoTree {
                         }
                         Some(p)
                     };
+                    let pos = parse_usize(fields[4])?;
+                    let label = unescape(fields[5])?;
+                    let removed = unescape(fields[6])?;
+                    let inserted = unescape(fields[7])?;
+                    // Per-node caps: a forged node must not carry a
+                    // delta/position beyond anything `commit` could
+                    // have produced.
+                    if pos > MAX_TEXT_BYTES
+                        || removed.len() > MAX_TEXT_BYTES
+                        || inserted.len() > MAX_TEXT_BYTES
+                        || label.chars().count() > MAX_LABEL_CHARS
+                    {
+                        return Err("history node exceeds caps".to_string());
+                    }
                     raw_nodes.push(HistoryNode {
                         id,
                         parent,
                         children: Vec::new(),
                         preferred_child: None,
                         timestamp: fields[3].parse().map_err(|_| "bad timestamp".to_string())?,
-                        pos: parse_usize(fields[4])?,
-                        label: unescape(fields[5])?,
-                        removed: unescape(fields[6])?,
-                        inserted: unescape(fields[7])?,
+                        pos,
+                        label,
+                        removed,
+                        inserted,
                         depth: 0,
                     });
                 }
                 Some("current") if fields.len() == 2 => {
+                    if current.is_some() {
+                        return Err("duplicate current line in history".to_string());
+                    }
                     current = Some(
                         fields[1]
                             .parse()
@@ -660,6 +747,24 @@ impl UndoTree {
         }
         if raw_nodes[0].parent.is_some() {
             return Err("first node must be the root".to_string());
+        }
+        // Exactly one root, and it carries no delta. Every other
+        // node has a parent that precedes it (checked above), so
+        // chains are acyclic and all terminate at the root — a
+        // second root would make LCA/goto silently wrong.
+        if raw_nodes[1..].iter().any(|n| n.parent.is_none()) {
+            return Err("history must have exactly one root".to_string());
+        }
+        let root = &raw_nodes[0];
+        if root.pos != 0 || !root.removed.is_empty() || !root.inserted.is_empty() {
+            return Err("history root must not carry a delta".to_string());
+        }
+        let stored: usize = raw_nodes
+            .iter()
+            .map(|n| n.removed.len() + n.inserted.len() + n.label.len())
+            .sum();
+        if stored > MAX_SERIALIZED_BYTES {
+            return Err("history stored deltas exceed cap".to_string());
         }
         for i in 0..raw_nodes.len() {
             if let Some(p) = raw_nodes[i].parent {
@@ -985,6 +1090,89 @@ mod tests {
         let mut t = tree();
         assert!(t.goto(99).is_err());
         assert_eq!(t.goto(ROOT).unwrap(), 0);
+    }
+
+    #[test]
+    fn commit_range_non_boundary_errors_not_panics() {
+        // Regression: range was sliced before any boundary check.
+        let mut t = UndoTree::new("é", 0).unwrap();
+        assert!(t.commit_range(1, 2, "x", "bad", 1).is_err());
+        assert!(t.commit_range(0, 1, "x", "bad", 1).is_err());
+        assert_eq!(t.text(), "é");
+        t.commit_range(0, 2, "x", "ok", 1).unwrap();
+        assert_eq!(t.text(), "x");
+    }
+
+    #[test]
+    fn deserialize_rejects_multiple_roots_and_bad_graph() {
+        // Second root: LCA/goto would silently apply wrong deltas.
+        assert!(UndoTree::deserialize(
+            "crabby-undo-tree/1\nroot\tx\nnode\t0\t-1\t0\t0\tinitial\t\t\nnode\t1\t-1\t0\t0\tother\t\t\ncurrent\t1\n"
+        )
+        .is_err());
+        // Root carrying a delta.
+        assert!(UndoTree::deserialize(
+            "crabby-undo-tree/1\nroot\tx\nnode\t0\t-1\t0\t0\tinitial\t\ty\ncurrent\t0\n"
+        )
+        .is_err());
+        // Duplicate root/current lines.
+        assert!(UndoTree::deserialize(
+            "crabby-undo-tree/1\nroot\tx\nroot\ty\nnode\t0\t-1\t0\t0\tinitial\t\t\ncurrent\t0\n"
+        )
+        .is_err());
+        assert!(UndoTree::deserialize(
+            "crabby-undo-tree/1\nroot\tx\nnode\t0\t-1\t0\t0\tinitial\t\t\ncurrent\t0\ncurrent\t0\n"
+        )
+        .is_err());
+        // Per-node caps: pos beyond text cap, oversized label.
+        assert!(UndoTree::deserialize(&format!(
+            "crabby-undo-tree/1\nroot\tx\nnode\t0\t-1\t0\t0\tinitial\t\t\nnode\t1\t0\t0\t{}\ta\t\tb\ncurrent\t1\n",
+            MAX_TEXT_BYTES + 1
+        ))
+        .is_err());
+        assert!(UndoTree::deserialize(&format!(
+            "crabby-undo-tree/1\nroot\tx\nnode\t0\t-1\t0\t0\t{}\t\t\ncurrent\t0\n",
+            "a".repeat(MAX_LABEL_CHARS + 1)
+        ))
+        .is_err());
+    }
+
+    #[test]
+    fn deserialize_non_boundary_delta_errors_not_panics() {
+        // Node 1 inserts at byte 1, inside 'é' (2 bytes).
+        assert!(UndoTree::deserialize(
+            "crabby-undo-tree/1\nroot\té\nnode\t0\t-1\t0\t0\tinitial\t\t\nnode\t1\t0\t0\t1\ta\t\tx\ncurrent\t1\n"
+        )
+        .is_err());
+        // Same forged node on a non-current branch: deserialize
+        // succeeds, but goto to it errors and mutates nothing.
+        let mut t = UndoTree::deserialize(
+            "crabby-undo-tree/1\nroot\té\nnode\t0\t-1\t0\t0\tinitial\t\t\nnode\t1\t0\t0\t1\ta\t\tx\nnode\t2\t0\t0\t0\tb\t\ty\ncurrent\t2\n",
+        )
+        .unwrap();
+        assert_eq!(t.text(), "yé");
+        assert!(t.goto(1).is_err());
+        assert_eq!(t.text(), "yé");
+        assert_eq!(t.current(), 2);
+        assert!(t.text_at(1).is_err());
+    }
+
+    #[test]
+    fn squash_aggregate_text_cap() {
+        // 8 branches over a near-cap text: kept nodes' texts would
+        // aggregate far past MAX_SQUASH_TEXT_BYTES.
+        let big = "a".repeat(MAX_TEXT_BYTES - 1);
+        let mut t = UndoTree::new(&big, 0).unwrap();
+        for _ in 0..8 {
+            t.goto(ROOT).unwrap();
+            t.commit(big.len(), "", "b", "branch", 1).unwrap();
+            t.commit(big.len(), "b", "c", "mid1", 2).unwrap();
+            t.commit(big.len(), "c", "d", "mid2", 3).unwrap();
+            t.commit(big.len(), "d", "e", "leaf", 4).unwrap();
+        }
+        let before = t.node_count();
+        assert!(t.squash().is_err());
+        assert_eq!(t.node_count(), before, "failed squash mutates nothing");
     }
 
     #[test]

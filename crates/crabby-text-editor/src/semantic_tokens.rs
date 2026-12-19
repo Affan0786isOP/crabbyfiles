@@ -234,55 +234,74 @@ pub fn classify_capped(text: &str, cap: usize) -> (Vec<SemanticToken>, bool) {
         return (Vec::new(), true);
     }
     let mut tokens: Vec<SemanticToken> = Vec::new();
-    let mut truncated = false;
+    // Cell so the push closure and the cap checks can both set it.
+    let truncated = std::cell::Cell::new(false);
     let mut push = |tokens: &mut Vec<SemanticToken>, t: SemanticToken| {
         if tokens.len() < cap {
             tokens.push(t);
         } else {
-            truncated = true;
+            truncated.set(true);
         }
     };
 
     let bytes = text.as_bytes();
     let mut line: u32 = 0;
     let mut line_start = 0usize; // byte offset
+                                 // UTF-16 column of byte `i`, tracked incrementally: rescanning
+                                 // from `line_start` per token is quadratic on long lines.
+    let mut col: u32 = 0;
     let mut i = 0usize;
     let mut prev_word = String::new();
     let mut prev_non_ws: u8 = 0;
 
-    let col_of =
-        |text: &str, line_start: usize, at: usize| -> u32 { utf16_len(&text[line_start..at]) };
-
     while i < bytes.len() {
+        if tokens.len() >= cap {
+            // Stop scanning at the cap; only determine whether any
+            // further token exists (for the truncated flag).
+            truncated.set(
+                truncated.get()
+                    || text[i..].chars().any(|c| {
+                        c.is_alphanumeric()
+                            || matches!(c, '_' | '$' | '"' | '\'' | '`' | '#')
+                            || "+-*/%=<>!&|^~?:".contains(c)
+                    }),
+            );
+            break;
+        }
         let b = bytes[i];
         let start = i;
+        let start_col = col;
         if b == b'\n' {
             line = line.saturating_add(1);
             i += 1;
             line_start = i;
+            col = 0;
             prev_word.clear();
             prev_non_ws = 0;
             continue;
         }
         if b.is_ascii_whitespace() {
             i += 1;
+            col = col.saturating_add(1);
             continue;
         }
         // Comments.
         if text[i..].starts_with("//") || b == b'#' {
             let end = text[i..].find('\n').map(|o| i + o).unwrap_or(bytes.len());
             let doc = text[i..end].starts_with("///") || text[i..end].starts_with("#!");
+            let len = utf16_len(&text[start..end]);
             push(
                 &mut tokens,
                 SemanticToken {
                     line,
-                    col: col_of(text, line_start, start),
-                    len: utf16_len(&text[start..end]),
+                    col: start_col,
+                    len,
                     token_type: type_index("comment").unwrap_or(0),
                     modifiers: if doc { modifier::DOCUMENTATION } else { 0 },
                     byte_start: start,
                 },
             );
+            col = col.saturating_add(len);
             i = end;
             prev_word.clear();
             continue;
@@ -292,11 +311,15 @@ pub fn classify_capped(text: &str, cap: usize) -> (Vec<SemanticToken>, bool) {
             let mut nest = 1usize;
             let mut j = i + 2;
             let (mut l, mut ls) = (line, line_start);
+            // Compare bytes, never `&text[j..j + 2]`: `j` advances
+            // bytewise through multi-byte chars, where slicing
+            // panics on a non-char-boundary. `/*`/`*/` bytes cannot
+            // occur inside a multi-byte UTF-8 sequence.
             while j + 1 < bytes.len() && nest > 0 {
-                if &text[j..j + 2] == "/*" {
+                if bytes[j] == b'/' && bytes[j + 1] == b'*' {
                     nest += 1;
                     j += 2;
-                } else if &text[j..j + 2] == "*/" {
+                } else if bytes[j] == b'*' && bytes[j + 1] == b'/' {
                     nest -= 1;
                     j += 2;
                 } else {
@@ -311,10 +334,18 @@ pub fn classify_capped(text: &str, cap: usize) -> (Vec<SemanticToken>, bool) {
                 j = bytes.len();
             }
             // LSP tokens cannot span lines: emit one per line segment.
+            // First segment starts at `start_col`; later segments
+            // start at their line start, so column 0.
             let mut seg_start = start;
             let mut seg_line = line;
-            let mut seg_ls = line_start;
+            let mut seg_col = start_col;
             for (off, ch) in text[start..j].char_indices() {
+                if tokens.len() >= cap {
+                    if text[seg_start..j].chars().any(|c| c != '\n') {
+                        truncated.set(true);
+                    }
+                    break;
+                }
                 if ch == '\n' {
                     let seg_end = start + off;
                     if seg_end > seg_start {
@@ -322,7 +353,7 @@ pub fn classify_capped(text: &str, cap: usize) -> (Vec<SemanticToken>, bool) {
                             &mut tokens,
                             SemanticToken {
                                 line: seg_line,
-                                col: col_of(text, seg_ls, seg_start),
+                                col: seg_col,
                                 len: utf16_len(&text[seg_start..seg_end]),
                                 token_type: type_index("comment").unwrap_or(0),
                                 modifiers: if doc { modifier::DOCUMENTATION } else { 0 },
@@ -331,25 +362,32 @@ pub fn classify_capped(text: &str, cap: usize) -> (Vec<SemanticToken>, bool) {
                         );
                     }
                     seg_line = seg_line.saturating_add(1);
-                    seg_ls = start + off + 1;
-                    seg_start = seg_ls;
+                    seg_start = start + off + 1;
+                    seg_col = 0;
                 }
             }
             if j > seg_start {
-                push(
-                    &mut tokens,
-                    SemanticToken {
-                        line: seg_line,
-                        col: col_of(text, seg_ls, seg_start),
-                        len: utf16_len(&text[seg_start..j]),
-                        token_type: type_index("comment").unwrap_or(0),
-                        modifiers: if doc { modifier::DOCUMENTATION } else { 0 },
-                        byte_start: seg_start,
-                    },
-                );
+                if tokens.len() >= cap {
+                    if text[seg_start..j].chars().any(|c| c != '\n') {
+                        truncated.set(true);
+                    }
+                } else {
+                    push(
+                        &mut tokens,
+                        SemanticToken {
+                            line: seg_line,
+                            col: seg_col,
+                            len: utf16_len(&text[seg_start..j]),
+                            token_type: type_index("comment").unwrap_or(0),
+                            modifiers: if doc { modifier::DOCUMENTATION } else { 0 },
+                            byte_start: seg_start,
+                        },
+                    );
+                }
             }
             line = l;
             line_start = ls;
+            col = utf16_len(&text[ls..j]);
             i = j;
             prev_word.clear();
             continue;
@@ -369,17 +407,28 @@ pub fn classify_capped(text: &str, cap: usize) -> (Vec<SemanticToken>, bool) {
                     _ => j += 1,
                 }
             }
+            let len = utf16_len(&text[start..j]);
             push(
                 &mut tokens,
                 SemanticToken {
                     line,
-                    col: col_of(text, line_start, start),
-                    len: utf16_len(&text[start..j]),
+                    col: start_col,
+                    len,
                     token_type: type_index("string").unwrap_or(0),
                     modifiers: 0,
                     byte_start: start,
                 },
             );
+            // A backtick (or escaped-newline) string may span lines:
+            // resync line/column from the segment just consumed.
+            if let Some(nl) = text[start..j].rfind('\n') {
+                line = line
+                    .saturating_add(text[start..j].bytes().filter(|&c| c == b'\n').count() as u32);
+                line_start = start + nl + 1;
+                col = utf16_len(&text[line_start..j]);
+            } else {
+                col = col.saturating_add(len);
+            }
             i = j;
             prev_word.clear();
             prev_non_ws = quote;
@@ -405,13 +454,14 @@ pub fn classify_capped(text: &str, cap: usize) -> (Vec<SemanticToken>, bool) {
                 &mut tokens,
                 SemanticToken {
                     line,
-                    col: col_of(text, line_start, start),
-                    len: utf16_len(&text[start..j]),
+                    col: start_col,
+                    len: (j - start) as u32,
                     token_type: type_index("number").unwrap_or(0),
                     modifiers: 0,
                     byte_start: start,
                 },
             );
+            col = col.saturating_add((j - start) as u32);
             i = j;
             prev_word.clear();
             prev_non_ws = b'0';
@@ -490,17 +540,19 @@ pub fn classify_capped(text: &str, cap: usize) -> (Vec<SemanticToken>, bool) {
             if prev_word == "async" {
                 mods |= modifier::ASYNC;
             }
+            let len = utf16_len(word);
             push(
                 &mut tokens,
                 SemanticToken {
                     line,
-                    col: col_of(text, line_start, start),
-                    len: utf16_len(word),
+                    col: start_col,
+                    len,
                     token_type: type_index(type_name).unwrap_or(0),
                     modifiers: mods,
                     byte_start: start,
                 },
             );
+            col = col.saturating_add(len);
             prev_word = word.to_string();
             prev_non_ws = bytes[j - 1];
             i = j;
@@ -516,13 +568,14 @@ pub fn classify_capped(text: &str, cap: usize) -> (Vec<SemanticToken>, bool) {
                 &mut tokens,
                 SemanticToken {
                     line,
-                    col: col_of(text, line_start, start),
-                    len: utf16_len(&text[start..j]),
+                    col: start_col,
+                    len: (j - start) as u32,
                     token_type: type_index("operator").unwrap_or(0),
                     modifiers: 0,
                     byte_start: start,
                 },
             );
+            col = col.saturating_add((j - start) as u32);
             prev_non_ws = bytes[j - 1];
             prev_word.clear();
             i = j;
@@ -535,9 +588,10 @@ pub fn classify_capped(text: &str, cap: usize) -> (Vec<SemanticToken>, bool) {
         ) {
             prev_word.clear();
         }
+        col = col.saturating_add(ch.len_utf16() as u32);
         i += ch.len_utf8().max(1);
     }
-    (tokens, truncated)
+    (tokens, truncated.get())
 }
 
 pub fn report(text: &str) -> TokenReport {
@@ -969,5 +1023,53 @@ mod tests {
         };
         assert_eq!(t.modifier_names(), vec!["readonly", "static"]);
         assert_eq!(t.type_name(), "variable");
+    }
+
+    #[test]
+    fn block_comment_non_ascii_does_not_panic() {
+        // Regression: bytewise scan sliced `&text[j..j + 2]`, which
+        // panics inside 2-byte (é) and 3-byte (€) chars.
+        for text in ["/* é */ let x = 1;", "/* € */ let x = 1;", "/* 🎉€é */ x"] {
+            let toks = classify(text);
+            assert_eq!(
+                toks.iter().filter(|t| t.type_name() == "comment").count(),
+                1,
+                "{text}"
+            );
+            encode(&toks).unwrap();
+        }
+        // Nested comment with non-ASCII in both levels, then code
+        // whose column must account for the comment's UTF-16 width.
+        let toks = classify("/* é /* € */ still */ let y = 2;");
+        let let_tok = toks.iter().find(|t| t.byte_start == 25).unwrap();
+        assert_eq!(let_tok.col, 22);
+    }
+
+    #[test]
+    fn long_line_columns_incremental_and_correct() {
+        // One very long line: columns must stay exact (and, with
+        // incremental tracking, linear) far into the line.
+        let text = "a ".repeat(50_000) + "🎉 target";
+        let toks = classify(&text);
+        let target = toks.last().unwrap();
+        assert_eq!(target.line, 0);
+        // 50_000 * "a " = 100_000 cols, 🎉 is 2 UTF-16 units, + space.
+        assert_eq!(target.col, 100_003);
+        encode(&toks).unwrap();
+    }
+
+    #[test]
+    fn cap_exact_fit_not_truncated() {
+        let (toks, truncated) = classify_capped("let x", 2);
+        assert_eq!(toks.len(), 2);
+        assert!(!truncated);
+        let (toks, truncated) = classify_capped("let x;", 2);
+        assert_eq!(toks.len(), 2);
+        assert!(!truncated, "trailing punctuation is not a token");
+        let (_, truncated) = classify_capped("let x y", 2);
+        assert!(truncated);
+        let (toks, truncated) = classify_capped("let x", 0);
+        assert!(toks.is_empty());
+        assert!(truncated);
     }
 }
