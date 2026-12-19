@@ -128,6 +128,7 @@ pub struct BoundedLineReader<R> {
     inner: R,
     max_line_bytes: usize,
     since_newline: usize,
+    handed_len: usize,
 }
 
 impl<R> BoundedLineReader<R> {
@@ -136,12 +137,16 @@ impl<R> BoundedLineReader<R> {
             inner,
             max_line_bytes: max_line_bytes.max(1),
             since_newline: 0,
+            handed_len: 0,
         }
     }
 }
 
 impl<R: std::io::BufRead> std::io::Read for BoundedLineReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         use std::io::BufRead as _;
         let available = self.fill_buf()?;
         let n = available.len().min(buf.len());
@@ -156,11 +161,13 @@ impl<R: std::io::BufRead> std::io::BufRead for BoundedLineReader<R> {
         let remaining = self.max_line_bytes.saturating_sub(self.since_newline);
         let buf = self.inner.fill_buf()?;
         if buf.is_empty() {
+            self.handed_len = 0;
             return Ok(buf);
         }
         if remaining == 0 {
             if buf[0] == b'\n' {
                 // Line of exactly the cap, properly terminated.
+                self.handed_len = 1;
                 return Ok(&buf[..1]);
             }
             // Budget spent and the line still has not ended.
@@ -173,13 +180,19 @@ impl<R: std::io::BufRead> std::io::BufRead for BoundedLineReader<R> {
         // boundary confusion: cap the slice at the budget, and
         // if the budget ends mid-line the next fill errors.
         let cap = remaining.min(buf.len());
+        self.handed_len = cap;
         Ok(&buf[..cap])
     }
 
     fn consume(&mut self, amt: usize) {
-        // Inspect the consumed bytes to reset the line counter.
-        // fill_buf was just called by read_line/read, so the
-        // inner buffer still holds them.
+        // Clamp to what fill_buf actually handed out; a caller
+        // consuming without fill_buf must not make us refill
+        // (blocking) or discard freshly read bytes.
+        let amt = amt.min(self.handed_len);
+        self.handed_len = 0;
+        if amt == 0 {
+            return;
+        }
         if let Ok(buf) = self.inner.fill_buf() {
             let consumed = &buf[..amt.min(buf.len())];
             match consumed.iter().rposition(|b| *b == b'\n') {
@@ -326,6 +339,16 @@ impl RequestView {
         let mut blockers = Vec::new();
         if now_unix >= self.expires_at {
             blockers.push("request expired");
+        }
+        if now_unix > i64::MIN / 2 && self.expires_at > now_unix.saturating_add(600) {
+            blockers.push("request expiry beyond confirmation TTL");
+        }
+        if self.actor.trim().is_empty()
+            || self.action_id.trim().is_empty()
+            || self.description.trim().is_empty()
+            || self.plan.trim().is_empty()
+        {
+            blockers.push("request fields empty");
         }
         if self.arguments_truncated {
             blockers.push("arguments truncated");
@@ -835,7 +858,7 @@ impl OutcomeFilter {
 
 /// Audit viewer state: search text + outcome chip + selection.
 /// Pure data; the window owns rendering and input.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct AuditViewState {
     pub query: String,
     pub outcome: OutcomeFilter,
@@ -920,7 +943,7 @@ impl AuditViewState {
 }
 
 /// One audit row flattened + sanitized for rendering.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AuditRow {
     pub seq: u64,
     pub unix_time: i64,
@@ -938,6 +961,27 @@ pub struct AuditRow {
 pub const MAX_AUDIT_QUERY_CHARS: usize = 256;
 pub const MAX_AUDIT_ROWS: usize = 5_000;
 pub const AUDIT_DETAIL_DISPLAY_LIMIT: usize = 512;
+
+impl std::fmt::Debug for AuditViewState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditViewState")
+            .field("query_len", &self.query.len())
+            .field("selected", &self.selected)
+            .field("newest_first", &self.newest_first)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for AuditRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditRow")
+            .field("seq", &self.seq)
+            .field("unix_time", &self.unix_time)
+            .field("action_id", &self.action_id)
+            .field("outcome", &self.outcome)
+            .finish_non_exhaustive()
+    }
+}
 
 impl AuditRow {
     pub fn from_entry(entry: &AuditEntry) -> AuditRow {

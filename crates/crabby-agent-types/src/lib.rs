@@ -126,7 +126,7 @@ impl AgentPermissions {
 
 /// One catalog entry: what an action is and whether this caller may
 /// run it right now.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ActionInfo {
     pub name: &'static str,
     pub description: &'static str,
@@ -136,6 +136,99 @@ pub struct ActionInfo {
     pub reason: String,
     pub mutates: bool,
     pub level: PermissionLevel,
+}
+
+// Debug must never leak secrets/paths into logs: description,
+// reason, detail, undo note and raw paths are omitted/redacted.
+impl std::fmt::Debug for ActionInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActionInfo")
+            .field("name", &self.name)
+            .field("allowed", &self.allowed)
+            .field("requires_confirmation", &self.requires_confirmation)
+            .field("mutates", &self.mutates)
+            .field("level", &self.level)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for Plan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Plan")
+            .field("action", &self.action)
+            .field("mutates", &self.mutates)
+            .field("requires_confirmation", &self.requires_confirmation)
+            .field("paths", &self.paths.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for AuditEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuditEntry")
+            .field("seq", &self.seq)
+            .field("at_unix", &self.at_unix)
+            .field("action", &self.action)
+            .field("paths", &self.paths.len())
+            .field("outcome", &self.outcome)
+            .field("ok", &self.ok)
+            .field("detail", &security::redact_secrets(&self.detail))
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for AgentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AgentError::OutsideRoot { .. } => write!(f, "OutsideRoot {{ path: [redacted] }}"),
+            AgentError::NotFound { .. } => write!(f, "NotFound {{ path: [redacted] }}"),
+            AgentError::Conflict { .. } => write!(f, "Conflict {{ path: [redacted] }}"),
+            AgentError::PermissionDenied { reason } => {
+                write!(
+                    f,
+                    "PermissionDenied {{ reason: {:?} }}",
+                    security::redact_secrets(reason)
+                )
+            }
+            AgentError::ConfirmationRequired { action } => {
+                write!(f, "ConfirmationRequired {{ action: {action:?} }}")
+            }
+            AgentError::InvalidInput { reason } => {
+                write!(
+                    f,
+                    "InvalidInput {{ reason: {:?} }}",
+                    security::redact_secrets(reason)
+                )
+            }
+            AgentError::LimitExceeded { reason } => {
+                write!(
+                    f,
+                    "LimitExceeded {{ reason: {:?} }}",
+                    security::redact_secrets(reason)
+                )
+            }
+            AgentError::QuotaExceeded { reason } => {
+                write!(
+                    f,
+                    "QuotaExceeded {{ reason: {:?} }}",
+                    security::redact_secrets(reason)
+                )
+            }
+            AgentError::Expired => write!(f, "Expired"),
+            AgentError::NotImplemented { reason } => {
+                write!(
+                    f,
+                    "NotImplemented {{ reason: {:?} }}",
+                    security::redact_secrets(reason)
+                )
+            }
+            AgentError::NothingToUndo => write!(f, "NothingToUndo"),
+            AgentError::NothingToRedo => write!(f, "NothingToRedo"),
+            AgentError::Io { reason } => {
+                write!(f, "Io {{ reason: {:?} }}", security::redact_secrets(reason))
+            }
+        }
+    }
 }
 
 impl ActionInfo {
@@ -186,6 +279,14 @@ impl ActionInfo {
                     "mutating action {} has level {}",
                     self.name,
                     self.level.label()
+                ),
+            });
+        }
+        if self.mutates && self.allowed && !self.requires_confirmation {
+            return Err(AgentError::InvalidInput {
+                reason: format!(
+                    "mutating action {} is allowed without confirmation",
+                    self.name
                 ),
             });
         }
@@ -253,7 +354,7 @@ impl Confirmation {
 /// `description` is for the human approver; audit trails should record
 /// `action` + `paths`, not free-text descriptions that may embed
 /// user query text.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Plan {
     pub action: String,
     pub description: String,
@@ -285,7 +386,7 @@ impl AuditOutcome {
 /// One append-only audit record. Superset of the shapes the facades
 /// historically defined locally; fields a facade does not use stay at
 /// their empty defaults (`seq` 0, no paths, empty actor/target).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AuditEntry {
     /// Monotonic sequence within the owning session, starting at 1
     /// where the facade sequences entries; 0 when it does not.
@@ -384,7 +485,7 @@ pub(crate) fn json_escape(s: &str) -> String {
 /// `ConfirmationRequired` / `QuotaExceeded` / `Expired` mean policy
 /// said no and nothing was touched; hosts can surface these to the
 /// agent so it adjusts instead of retrying blindly.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum AgentError {
     /// Canonical path is not inside any granted root.
     OutsideRoot {
@@ -594,7 +695,16 @@ pub fn is_sensitive_file_name(name: &str) -> bool {
     let base = name.split(':').next().unwrap_or(name);
     let base = base.trim_start_matches(' ').trim_end_matches(['.', ' ']);
     let lower = base.to_ascii_lowercase();
-    if lower == ".env" || lower.starts_with(".env.") || lower.ends_with(".env") {
+    if lower == ".env"
+        || lower.starts_with(".env.")
+        || lower.starts_with(".env-")
+        || lower.starts_with(".env_")
+        || matches!(
+            lower.as_str(),
+            "env.production" | "env.staging" | "env.development" | "env.local" | "env.test"
+        )
+        || lower.ends_with(".env")
+    {
         return true;
     }
     const EXACT: &[&str] = &[
@@ -646,6 +756,30 @@ pub fn is_sensitive_file_name(name: &str) -> bool {
         "secrets.yml",
         ".yarnrc.yml",
         "pip.conf",
+        "client_secret.json",
+        "client_secrets.json",
+        "service_account.json",
+        "private_key.json",
+        "secret.json",
+        "secrets",
+        "aws-credentials",
+        "token.txt",
+        "access_token.txt",
+        "refresh_token.json",
+        "session.json",
+        "cookies.txt",
+        "wallet.json",
+        "keystore.json",
+        "kubeconfig.yaml",
+        "logins.json",
+        "key4.db",
+        "login data",
+        "cookies",
+        "web data",
+        ".bash_history",
+        ".zsh_history",
+        ".mysql_history",
+        ".psql_history",
     ];
     if EXACT.contains(&lower.as_str()) {
         return true;
@@ -653,7 +787,22 @@ pub fn is_sensitive_file_name(name: &str) -> bool {
     // Private-key / credential-store extensions and key-file prefixes
     // (id_rsa.pub is the public half and stays readable).
     if lower.ends_with(".pub") {
-        return false;
+        let stem = &lower[..lower.len() - 4];
+        if [
+            "id_rsa",
+            "id_dsa",
+            "id_ecdsa",
+            "id_ed25519",
+            "id_ecdsa_sk",
+            "id_ed25519_sk",
+        ]
+        .contains(&stem)
+            || stem.ends_with("_key")
+            || stem.ends_with("-key")
+        {
+            return false;
+        }
+        // credentials.json.pub is not a public key.
     }
     const PREFIXES: &[&str] = &[
         "id_rsa",

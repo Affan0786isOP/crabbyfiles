@@ -484,6 +484,16 @@ impl TotpAccount {
             if seen_keys.contains(&key) {
                 return Err(TotpError::InvalidUri("duplicate otpauth parameter".into()));
             }
+            // Case variants of known keys must not be silently
+            // ignored while defaults enroll instead.
+            if ["secret", "issuer", "algorithm", "digits", "period"]
+                .iter()
+                .any(|k| k.eq_ignore_ascii_case(key) && *k != key)
+            {
+                return Err(TotpError::InvalidUri(
+                    "otpauth parameter name has wrong case".into(),
+                ));
+            }
             seen_keys.push(key);
             let value = percent_decode(value)?;
             match key {
@@ -525,9 +535,16 @@ impl TotpAccount {
                 ));
             }
         }
-        let secret_b32 =
+        let mut secret_b32 =
             secret_b32.ok_or_else(|| TotpError::InvalidUri("missing secret parameter".into()))?;
-        let secret = base32_decode(&secret_b32)?;
+        let secret = base32_decode(&secret_b32);
+        // Best-effort wipe of the printed-secret copy.
+        unsafe {
+            for b in secret_b32.as_bytes_mut() {
+                std::ptr::write_volatile(b, 0);
+            }
+        }
+        let secret = secret?;
         Self::new(
             issuer.as_deref().or(label_issuer.as_deref()).unwrap_or(""),
             &account,
@@ -584,9 +601,20 @@ impl TotpAccount {
         if code.len() > 64 {
             return VerifyOutcome::Rejected;
         }
+        if validate_digits(self.digits).is_err()
+            || self.period_secs == 0
+            || self.period_secs > 3600
+            || !(10..=MAX_SECRET_LEN).contains(&self.secret.len())
+        {
+            return VerifyOutcome::Rejected;
+        }
         // An unbounded window is a CPU denial of service and a
-        // guessing oracle; clamp to the documented maximum.
-        let window = window.min(MAX_VERIFY_WINDOW);
+        // guessing oracle; clamp counters and total drift
+        // (window * period) so a long period cannot make one
+        // code valid for hours.
+        let window = window
+            .min(MAX_VERIFY_WINDOW)
+            .min(300 / self.period_secs.max(1));
         let cleaned: String = code.chars().filter(|c| !c.is_whitespace()).collect();
         if cleaned.len() != self.digits as usize || !cleaned.bytes().all(|b| b.is_ascii_digit()) {
             return VerifyOutcome::Rejected;

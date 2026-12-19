@@ -299,11 +299,11 @@ pub fn pbkdf2_hmac_sha256(
 /// acceptable here (lengths are not the secret), unlike an
 /// early-exit `==` which leaks the matching prefix.
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    let mut diff: u32 = (a.len() ^ b.len()) as u32;
+    let mut diff: usize = a.len() ^ b.len();
     for i in 0..a.len().max(b.len()) {
         let x = a.get(i).copied().unwrap_or(0);
         let y = b.get(i).copied().unwrap_or(0);
-        diff |= u32::from(x ^ y);
+        diff |= usize::from(x ^ y);
     }
     diff == 0
 }
@@ -496,7 +496,7 @@ impl VaultEntry {
         if let Some(totp) = &self.totp_secret_base32 {
             if totp.len() > 512
                 || crate::totp::base32_decode(totp)
-                    .map(|s| s.len() < 10)
+                    .map(|s| !(10..=crate::totp::MAX_SECRET_LEN).contains(&s.len()))
                     .unwrap_or(true)
             {
                 return Err(VaultError::Validation(
@@ -859,7 +859,7 @@ pub struct UnlockedVault {
     kdf: KdfParams,
     last_activity_unix: u64,
     pub auto_lock_secs: u64,
-    last_nonce: Option<[u8; NONCE_LEN]>,
+    used_nonces: Vec<[u8; NONCE_LEN]>,
 }
 
 impl std::fmt::Debug for UnlockedVault {
@@ -938,7 +938,7 @@ impl UnlockedVault {
             kdf,
             last_activity_unix: now_unix,
             auto_lock_secs: DEFAULT_AUTO_LOCK_SECS,
-            last_nonce: None,
+            used_nonces: Vec::new(),
         })
     }
 
@@ -975,7 +975,9 @@ impl UnlockedVault {
             kdf: header.kdf_params(),
             last_activity_unix: now_unix,
             auto_lock_secs: DEFAULT_AUTO_LOCK_SECS,
-            last_nonce: None,
+            // The unlocked file's nonce was used under this key;
+            // re-sealing with it would reuse the AEAD nonce.
+            used_nonces: vec![header.nonce],
         })
     }
 
@@ -1010,10 +1012,15 @@ impl UnlockedVault {
         let mut nonce = [0u8; NONCE_LEN];
         // AEAD nonce reuse under one key is catastrophic: refuse
         // a repeated nonce from a broken RNG instead of sealing.
+        if self.used_nonces.len() >= 4096 {
+            return Err(VaultError::Validation(
+                "nonce history bound reached; change the master password to rekey".into(),
+            ));
+        }
         let mut attempts = 0;
         loop {
             fill_nonzero(rng, &mut nonce)?;
-            if self.last_nonce != Some(nonce) {
+            if !self.used_nonces.contains(&nonce) {
                 break;
             }
             attempts += 1;
@@ -1021,7 +1028,7 @@ impl UnlockedVault {
                 return Err(VaultError::NoRandomness);
             }
         }
-        self.last_nonce = Some(nonce);
+        self.used_nonces.push(nonce);
         let (format_version, iterations, m_cost_kib, p_cost, header_len) = match self.kdf {
             KdfParams::Pbkdf2 { iterations } => {
                 (VAULT_FORMAT_VERSION_PBKDF2, iterations, 0, 0, HEADER_LEN_V1)
@@ -1046,6 +1053,32 @@ impl UnlockedVault {
             file_len: 0,
         };
         let header_bytes = header.to_bytes();
+        // Precompute serialized size with checked arithmetic so
+        // an oversized vault errors before allocating plaintext.
+        let mut plain_len: usize = 1 + 8 + 4;
+        for e in &self.entries {
+            plain_len = plain_len
+                .checked_add(8 + 1 + 1 + 8 + 8 + 1)
+                .and_then(|n| {
+                    [&e.title, &e.username, &e.secret, &e.url, &e.notes]
+                        .iter()
+                        .try_fold(n, |acc, f| acc.checked_add(4 + f.len()))
+                })
+                .and_then(|n| match &e.totp_secret_base32 {
+                    Some(t) => n.checked_add(4 + t.len()),
+                    None => Some(n),
+                })
+                .ok_or_else(|| {
+                    VaultError::Validation(
+                        "vault contents exceed the maximum sealed file size".into(),
+                    )
+                })?;
+        }
+        if plain_len + header_bytes.len() + 16 > MAX_VAULT_FILE_LEN {
+            return Err(VaultError::Validation(
+                "vault contents exceed the maximum sealed file size".into(),
+            ));
+        }
         let mut plaintext = serialize_entries(&self.entries, self.next_id);
         if plaintext.len() + header_bytes.len() + 16 > MAX_VAULT_FILE_LEN {
             wipe(&mut plaintext);
@@ -1124,6 +1157,7 @@ impl UnlockedVault {
         let new_key = derive_key(password, &salt, kdf)?;
         wipe(&mut self.key);
         self.key = new_key;
+        self.used_nonces.clear();
         self.salt = salt;
         self.kdf = kdf;
         self.touch(now_unix);
@@ -1347,6 +1381,14 @@ pub struct VaultHealth {
 /// followed (the temp name is unpredictable and `create_new`
 /// refuses pre-existing paths).
 pub fn save_sealed(path: &Path, sealed: &[u8]) -> VaultResult<()> {
+    // Never atomically replace a good vault with bytes this
+    // build could not even parse/load back.
+    if sealed.len() > MAX_VAULT_FILE_LEN {
+        return Err(VaultError::Validation(
+            "sealed vault exceeds the maximum file size; refusing to save".into(),
+        ));
+    }
+    parse_header(sealed)?;
     crate::write_atomic_private(path, sealed).map_err(VaultError::Io)
 }
 
@@ -1472,8 +1514,9 @@ pub fn generate_password(
 /// `length * log2(alphabet size)`. Slightly optimistic because of
 /// the per-class guarantee; labeled approximate wherever shown.
 pub fn generator_entropy_bits(opts: &GeneratorOptions) -> f64 {
-    let alphabet_len: usize = classes(opts).iter().map(|c| c.len()).sum();
-    if alphabet_len <= 1 || opts.length > 256 {
+    let cls = classes(opts);
+    let alphabet_len: usize = cls.iter().map(|c| c.len()).sum();
+    if alphabet_len <= 1 || opts.length > 256 || opts.length < cls.len() {
         return 0.0;
     }
     opts.length as f64 * (alphabet_len as f64).log2()
@@ -1527,7 +1570,7 @@ pub fn estimate_strength(password: &str) -> StrengthEstimate {
     let mut lower = password.to_lowercase();
     // Leet-normalized copy for common-password matching
     // (p@ssw0rd is still "password").
-    let leet: String = lower
+    let mut leet: String = lower
         .chars()
         .map(|c| match c {
             '@' | '4' => 'a',
@@ -1544,6 +1587,7 @@ pub fn estimate_strength(password: &str) -> StrengthEstimate {
         .any(|c| lower == *c || lower.starts_with(c) || leet == *c || leet.starts_with(c))
     {
         wipe_string(&mut lower);
+        wipe_string(&mut leet);
         return StrengthEstimate {
             score: 0,
             label: "Very weak (common password)",
@@ -1576,17 +1620,30 @@ pub fn estimate_strength(password: &str) -> StrengthEstimate {
         points += 1;
     }
     // Repetition / sequence penalties.
-    let chars: Vec<char> = password.chars().collect();
+    let mut chars: Vec<char> = password.chars().collect();
     wipe_string(&mut lower);
+    wipe_string(&mut leet);
     let repeated = chars.windows(3).any(|w| w[0] == w[1] && w[1] == w[2]);
     let sequential = chars.windows(4).any(|w| {
-        let v: Vec<i32> = w.iter().map(|c| *c as i32).collect();
+        let v = [w[0] as i32, w[1] as i32, w[2] as i32, w[3] as i32];
         (v[1] == v[0] + 1 && v[2] == v[1] + 1 && v[3] == v[2] + 1)
             || (v[1] == v[0] - 1 && v[2] == v[1] - 1 && v[3] == v[2] - 1)
     });
+    // A short pattern repeated to length is not strong:
+    // "abcabcabcabc" has length points but ~3 chars of entropy.
+    let repeated_pattern = (1..=8).any(|period| {
+        chars.len() >= period * 3
+            && chars
+                .iter()
+                .enumerate()
+                .all(|(i, c)| *c == chars[i % period])
+    });
     // A long string of one repeated character is not "fair".
     let unique: std::collections::HashSet<char> = chars.iter().copied().collect();
-    if len >= 8 && unique.len() <= 2 {
+    if len >= 8 && (unique.len() <= 2 || repeated_pattern) {
+        for c in chars.iter_mut() {
+            *c = '\0';
+        }
         return StrengthEstimate {
             score: 0,
             label: "Very weak (repeated characters)",
@@ -1712,6 +1769,55 @@ pub fn import_csv(text: &str, now_unix: u64) -> VaultResult<CsvImportReport> {
             ));
         }
     }
+    // Alias duplicates (password+secret, name+title, ...) are
+    // ambiguous: silently taking the first imports the wrong
+    // credential. Reject any logical field claimed twice.
+    for aliases in [
+        &["name", "title", "account"][..],
+        &["password", "pass", "secret"][..],
+        &["username", "user", "login", "email"][..],
+        &["url", "website", "site", "web site"][..],
+        &["notes", "note", "comments"][..],
+    ] {
+        if columns
+            .iter()
+            .filter(|c| aliases.contains(&c.as_str()))
+            .count()
+            > 1
+        {
+            return Err(VaultError::Validation(
+                "CSV header maps multiple columns to the same field".into(),
+            ));
+        }
+    }
+    // A quoted field spanning lines cannot be parsed line-wise
+    // without risking a continuation line importing as its own
+    // entry; refuse the file rather than guess.
+    let all_lines: Vec<&str> = text.lines().collect();
+    if all_lines.iter().enumerate().any(|(idx, l)| {
+        // An unterminated quote on the final line is just a
+        // malformed row (skipped below); with lines after it,
+        // a continuation could import as its own entry.
+        if !all_lines[idx + 1..].iter().any(|n| !n.trim().is_empty()) {
+            return false;
+        }
+        let mut in_q = false;
+        let mut chars = l.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '"' {
+                if in_q && chars.peek() == Some(&'"') {
+                    chars.next();
+                } else {
+                    in_q = !in_q;
+                }
+            }
+        }
+        in_q
+    }) {
+        return Err(VaultError::Validation(
+            "CSV contains a multiline quoted field; refusing line-based import".into(),
+        ));
+    }
     let find = |names: &[&str]| columns.iter().position(|c| names.contains(&c.as_str()));
     let title_col = find(&["name", "title", "account"])
         .ok_or_else(|| VaultError::Validation("CSV has no name/title column".into()))?;
@@ -1736,6 +1842,12 @@ pub fn import_csv(text: &str, now_unix: u64) -> VaultResult<CsvImportReport> {
             report.skipped_rows += 1;
             continue;
         };
+        if fields.len() != columns.len() {
+            // Extra/missing fields shift which value is the
+            // password; never import a truncated guess.
+            report.skipped_rows += 1;
+            continue;
+        }
         let title = get(&fields, Some(title_col));
         // Passwords are never trimmed: leading/trailing spaces
         // can be part of the secret, and silently altering it
@@ -1760,6 +1872,38 @@ pub fn import_csv(text: &str, now_unix: u64) -> VaultResult<CsvImportReport> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn csv_alias_duplicates_extra_fields_and_multiline_rejected() {
+        assert!(import_csv("name,password,secret\nsite,pw1,pw2\n", 1000).is_err());
+        let report = import_csv("name,password\nsite,p@ss,word\n", 1000).unwrap();
+        assert_eq!(report.entries.len(), 0);
+        assert_eq!(report.skipped_rows, 1);
+        assert!(import_csv(
+            "name,password,notes\nsite,pw,\"line1\nname,password\n\"\n",
+            1000
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn save_sealed_refuses_garbage_and_strength_caps_repeats() {
+        let dir = std::env::temp_dir().join(format!("crabby-vault-save-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("v.bin");
+        std::fs::write(&path, b"original").unwrap();
+        assert!(save_sealed(&path, b"garbage").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(estimate_strength("abcabcabcabcabcabc").score <= 1);
+        assert_eq!(
+            generator_entropy_bits(&GeneratorOptions {
+                length: 3,
+                ..GeneratorOptions::default()
+            }),
+            0.0
+        );
+    }
+
     use super::*;
 
     /// Deterministic RNG for reproducible seals (tests only).
