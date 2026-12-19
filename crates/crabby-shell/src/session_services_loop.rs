@@ -59,6 +59,17 @@
 //!   `/etc/localtime` on its own. Evidence so far is
 //!   synthetic TZif fixtures; proof against real system
 //!   tzdata in a live session is still owed.
+//! - When `status_file` is configured, each lifecycle
+//!   transition publishes a counts-only snapshot to the
+//!   session-services status seam
+//!   ([`crate::session_services_status`]): `starting`
+//!   before the first tick, `running` after each tick,
+//!   `finished` when the loop returns. Publishing is
+//!   best-effort — a failure counts into
+//!   [`LoopSummary::status_errors`] and the loop continues;
+//!   the seam is a snapshot for readers, not liveness
+//!   proof, and a crashed run leaves a stale `running`
+//!   file behind.
 //! - A family block is counted and reported, and each tick's
 //!   family decision is published to the family-gate seam
 //!   (`applets/family-gate.txt`) by the tick itself, unless
@@ -76,6 +87,7 @@
 use crate::family_session::SessionEvent;
 use crate::idle_actuators::{ActuatorExecutor, ActuatorPlan};
 use crate::session_services::{SessionServices, SessionTickReport, TickInput};
+use crate::session_services_status::{publish_status, SessionServicesState, SessionServicesStatus};
 use crate::tz_database::TzDatabase;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -100,13 +112,23 @@ const MAX_ATTRIBUTE_BYTES: u64 = 64;
 /// [`TzDatabase::offset_at`] for the tick's epoch wins (so
 /// DST transitions in the loaded TZif data are followed);
 /// otherwise the fixed `tz_offset_secs` is used for every
-/// tick. See the module docs for the honest limits.
+/// tick. When `status_file` is set, the loop publishes a
+/// counts-only snapshot there at each lifecycle transition
+/// (see [`crate::session_services_status`]); its parent
+/// directory must already exist. `status_dry_run` and
+/// `status_family_child_configured` are the flags recorded
+/// in that snapshot — the caller states them because the
+/// executor and family config live outside the loop. See
+/// the module docs for the honest limits.
 #[derive(Clone, Debug)]
 pub struct LoopOptions {
     pub max_ticks: Option<u64>,
     pub wake_cap_secs: i64,
     pub tz_offset_secs: i64,
     pub tz_database: Option<Arc<TzDatabase>>,
+    pub status_file: Option<PathBuf>,
+    pub status_dry_run: bool,
+    pub status_family_child_configured: bool,
 }
 
 impl LoopOptions {
@@ -128,6 +150,9 @@ impl Default for LoopOptions {
             wake_cap_secs: 60,
             tz_offset_secs: 0,
             tz_database: None,
+            status_file: None,
+            status_dry_run: false,
+            status_family_child_configured: false,
         }
     }
 }
@@ -141,7 +166,10 @@ impl Default for LoopOptions {
 /// family-gate seam (unchanged snapshots are deduped by the
 /// tick and do not count) and `family_gate_errors` counts
 /// ticks whose gate publish failed; `audit_errors` counts
-/// failed policy-audit writes.
+/// failed policy-audit writes; `status_errors` counts
+/// failed status-seam publishes (always zero when no
+/// `status_file` is configured, and a failed publish only
+/// appears in the seam itself on the next successful one).
 /// `last_next_wake_delay_secs` is the final tick's reported
 /// delay, or `None` when no tick ran (or the final tick
 /// reported nothing pending and no cap applied — the loop
@@ -156,6 +184,7 @@ pub struct LoopSummary {
     pub family_gate_publishes: u64,
     pub family_gate_errors: u64,
     pub audit_errors: u64,
+    pub status_errors: u64,
     pub last_next_wake_delay_secs: Option<i64>,
 }
 
@@ -399,6 +428,45 @@ impl ActuatorExecutor for DryRunExecutor {
     }
 }
 
+/// Publish one lifecycle snapshot to `options.status_file`
+/// (a no-op when unset), counting a failure into
+/// `summary.status_errors` instead of propagating it: the
+/// seam must never stop the loop. The snapshot carries the
+/// counts as they stand before this publish, so a failure
+/// here is recorded by the next successful publish.
+fn publish_loop_status(
+    options: &LoopOptions,
+    summary: &mut LoopSummary,
+    state: SessionServicesState,
+    started_epoch_secs: i64,
+    updated_epoch_secs: i64,
+    next_wake_delay_secs: Option<i64>,
+) {
+    let Some(status_file) = &options.status_file else {
+        return;
+    };
+    let status = SessionServicesStatus {
+        state,
+        started_epoch_secs,
+        updated_epoch_secs,
+        ticks: summary.ticks,
+        executed: summary.executed,
+        refusals: summary.refusals,
+        failures: summary.failures,
+        family_blocks: summary.family_blocks,
+        family_gate_publishes: summary.family_gate_publishes,
+        family_gate_errors: summary.family_gate_errors,
+        audit_errors: summary.audit_errors,
+        status_errors: summary.status_errors,
+        next_wake_delay_secs,
+        dry_run: options.status_dry_run,
+        family_child_configured: options.status_family_child_configured,
+    };
+    if publish_status(status_file, &status).is_err() {
+        summary.status_errors = summary.status_errors.saturating_add(1);
+    }
+}
+
 /// Run the session services loop: tick `services` through
 /// `executor`, observing time from `clock` and power/activity
 /// from `probe`, until `options.max_ticks` ticks have run
@@ -426,6 +494,20 @@ impl ActuatorExecutor for DryRunExecutor {
 /// 1 means a report asking to tick again immediately still
 /// yields a one-second sleep, so a stuck deadline cannot
 /// busy-spin the loop.
+///
+/// When `options.status_file` is set, a counts-only
+/// snapshot is published there (see
+/// [`crate::session_services_status`]): `starting` before
+/// the first tick (zero counts, started and updated both
+/// the clock's now), `running` after each tick (cumulative
+/// counts, updated at that tick's now, the report's next
+/// wake delay), and `finished` when the loop returns
+/// (updated at the last tick's now, or the start when no
+/// tick ran; no next wake). Publish failures increment
+/// [`LoopSummary::status_errors`] and never stop the loop;
+/// a failed publish cannot record itself in the file, so
+/// the next successful publish carries the count. With no
+/// `status_file`, behavior is exactly as before.
 pub fn run_loop<E: ActuatorExecutor, C: LoopClock, P: InputProbe>(
     services: &mut SessionServices,
     executor: &mut E,
@@ -437,6 +519,22 @@ pub fn run_loop<E: ActuatorExecutor, C: LoopClock, P: InputProbe>(
     let wake_cap_secs = options.wake_cap_secs.max(1);
     let mut summary = LoopSummary::default();
     let mut previous_now: Option<i64> = None;
+    // The status seam's start stamp; read only when a
+    // status file is configured, so an unconfigured loop
+    // observes the clock exactly as before.
+    let started_epoch_secs = if options.status_file.is_some() {
+        clock.now_secs()
+    } else {
+        0
+    };
+    publish_loop_status(
+        options,
+        &mut summary,
+        SessionServicesState::Starting,
+        started_epoch_secs,
+        started_epoch_secs,
+        None,
+    );
     loop {
         if let Some(max_ticks) = options.max_ticks {
             if summary.ticks >= max_ticks {
@@ -482,6 +580,14 @@ pub fn run_loop<E: ActuatorExecutor, C: LoopClock, P: InputProbe>(
             .audit_errors
             .saturating_add(report.audit_errors.len() as u64);
         summary.last_next_wake_delay_secs = report.next_wake_delay_secs;
+        publish_loop_status(
+            options,
+            &mut summary,
+            SessionServicesState::Running,
+            started_epoch_secs,
+            now_secs,
+            report.next_wake_delay_secs,
+        );
         on_report(&report);
         previous_now = Some(now_secs);
         if let Some(max_ticks) = options.max_ticks {
@@ -495,6 +601,14 @@ pub fn run_loop<E: ActuatorExecutor, C: LoopClock, P: InputProbe>(
             .clamp(1, wake_cap_secs);
         clock.sleep_secs(delay);
     }
+    publish_loop_status(
+        options,
+        &mut summary,
+        SessionServicesState::Finished,
+        started_epoch_secs,
+        previous_now.unwrap_or(started_epoch_secs),
+        None,
+    );
     summary
 }
 
@@ -504,6 +618,7 @@ mod tests {
     use crate::idle_actuators::SessionKind;
     use crate::idle_watcher::IdleAction;
     use crate::session_services::{FamilyConfig, SessionServicesConfig};
+    use crate::session_services_status::load_status;
     use crate::settings_applet_backends::BackendRoots;
     use crate::settings_power_plans::EffectiveTimeouts;
     use std::cell::{Cell, RefCell};
@@ -843,6 +958,9 @@ mod tests {
             wake_cap_secs,
             tz_offset_secs: 0,
             tz_database: None,
+            status_file: None,
+            status_dry_run: false,
+            status_family_child_configured: false,
         }
     }
 
@@ -853,6 +971,9 @@ mod tests {
         assert_eq!(defaults.wake_cap_secs, 60);
         assert_eq!(defaults.tz_offset_secs, 0);
         assert!(defaults.tz_database.is_none());
+        assert!(defaults.status_file.is_none());
+        assert!(!defaults.status_dry_run);
+        assert!(!defaults.status_family_child_configured);
         // No database: the fixed offset answers for every epoch.
         assert_eq!(defaults.tz_offset_at(0), 0);
         assert_eq!(defaults.tz_offset_at(1_772_928_000), 0);
@@ -1308,5 +1429,251 @@ mod tests {
             .iter()
             .all(|decision| *decision
                 != Some(crate::settings_applet_consumers::FamilyDecision::Bedtime)));
+    }
+
+    // --- status seam -------------------------------------
+
+    /// Probe that snapshots the status file on every
+    /// activity check (which happens before each tick, so
+    /// the first snapshot is the `starting` publish) and
+    /// reports activity only on the first check.
+    struct StatusProbe {
+        status_file: PathBuf,
+        seen: Vec<Option<SessionServicesStatus>>,
+    }
+
+    impl InputProbe for StatusProbe {
+        fn on_ac(&self) -> bool {
+            true
+        }
+
+        fn activity_since(&mut self, _since_secs: i64) -> bool {
+            let first = self.seen.is_empty();
+            self.seen.push(load_status(&self.status_file).ok());
+            first
+        }
+    }
+
+    fn expected_status(
+        state: SessionServicesState,
+        updated_epoch_secs: i64,
+        ticks: u64,
+        executed: u64,
+        next_wake_delay_secs: Option<i64>,
+    ) -> SessionServicesStatus {
+        SessionServicesStatus {
+            state,
+            started_epoch_secs: 1_000,
+            updated_epoch_secs,
+            ticks,
+            executed,
+            refusals: 0,
+            failures: 0,
+            family_blocks: 0,
+            family_gate_publishes: 0,
+            family_gate_errors: 0,
+            audit_errors: 0,
+            status_errors: 0,
+            next_wake_delay_secs,
+            dry_run: true,
+            family_child_configured: true,
+        }
+    }
+
+    #[test]
+    fn loop_status_lifecycle_starting_running_finished() {
+        let temp = TempDir::new("status-lifecycle");
+        let status_file = temp.base.join("session-services-status.txt");
+        // Lock after 120s idle, as in the deadline test, so
+        // the counts move between ticks.
+        let mut svc = services(timeouts(0, 0, 0), 120, SessionKind::X11);
+        let mut executor = DryRunExecutor::default();
+        let clock = FakeClock::new(1_000);
+        let mut probe = StatusProbe {
+            status_file: status_file.clone(),
+            seen: Vec::new(),
+        };
+        let mut opts = options(Some(2), 3_600);
+        opts.status_file = Some(status_file.clone());
+        opts.status_dry_run = true;
+        opts.status_family_child_configured = true;
+        // The running snapshot is published before the
+        // report callback, so the callback reads it back.
+        let mut running = Vec::new();
+        let summary = run_loop(
+            &mut svc,
+            &mut executor,
+            &clock,
+            &mut probe,
+            &opts,
+            &mut |_| running.push(load_status(&status_file).unwrap()),
+        );
+        assert_eq!(summary.ticks, 2);
+        assert_eq!(summary.executed, 1);
+        assert_eq!(summary.status_errors, 0);
+        // Before tick one the seam said `starting` with zero
+        // counts; before tick two, tick one's `running`.
+        assert_eq!(
+            probe.seen,
+            vec![
+                Some(expected_status(
+                    SessionServicesState::Starting,
+                    1_000,
+                    0,
+                    0,
+                    None
+                )),
+                Some(expected_status(
+                    SessionServicesState::Running,
+                    1_000,
+                    1,
+                    0,
+                    Some(120)
+                )),
+            ]
+        );
+        assert_eq!(
+            running,
+            vec![
+                expected_status(SessionServicesState::Running, 1_000, 1, 0, Some(120)),
+                expected_status(SessionServicesState::Running, 1_120, 2, 1, Some(3_600)),
+            ]
+        );
+        assert_eq!(
+            load_status(&status_file).unwrap(),
+            expected_status(SessionServicesState::Finished, 1_120, 2, 1, None)
+        );
+    }
+
+    #[test]
+    fn loop_status_zero_ticks_still_finishes() {
+        let temp = TempDir::new("status-zero-ticks");
+        let status_file = temp.base.join("status.txt");
+        let mut svc = services(timeouts(0, 0, 0), 0, SessionKind::X11);
+        let mut executor = DryRunExecutor::default();
+        let clock = FakeClock::new(500);
+        let mut probe = FakeProbe::new(true, &[]);
+        let mut opts = options(Some(0), 60);
+        opts.status_file = Some(status_file.clone());
+        let summary = run_loop(
+            &mut svc,
+            &mut executor,
+            &clock,
+            &mut probe,
+            &opts,
+            &mut |_| {},
+        );
+        assert_eq!(summary, LoopSummary::default());
+        let finished = load_status(&status_file).unwrap();
+        assert_eq!(finished.state, SessionServicesState::Finished);
+        assert_eq!(finished.started_epoch_secs, 500);
+        // No tick ran, so updated is the start stamp.
+        assert_eq!(finished.updated_epoch_secs, 500);
+        assert_eq!(finished.ticks, 0);
+        assert_eq!(finished.next_wake_delay_secs, None);
+    }
+
+    #[test]
+    fn loop_status_errors_counted_and_loop_completes() {
+        // Missing parent: every publish fails (starting,
+        // two running, finished), the loop still completes,
+        // and the parent is never created.
+        let temp = TempDir::new("status-missing-parent");
+        let status_file = temp.base.join("nope").join("status.txt");
+        let mut svc = services(timeouts(0, 0, 0), 0, SessionKind::X11);
+        let mut executor = DryRunExecutor::default();
+        let clock = FakeClock::new(0);
+        let mut probe = FakeProbe::new(true, &[]);
+        let mut opts = options(Some(2), 60);
+        opts.status_file = Some(status_file);
+        let summary = run_loop(
+            &mut svc,
+            &mut executor,
+            &clock,
+            &mut probe,
+            &opts,
+            &mut |_| {},
+        );
+        assert_eq!(summary.ticks, 2);
+        assert_eq!(summary.status_errors, 4);
+        assert!(!temp.base.join("nope").exists());
+
+        // Symlinked status path: same counting, victim
+        // intact, loop completes.
+        #[cfg(unix)]
+        {
+            let temp = TempDir::new("status-symlink");
+            let victim = temp.base.join("victim.txt");
+            std::fs::write(&victim, "victim\n").unwrap();
+            let status_file = temp.base.join("status.txt");
+            std::os::unix::fs::symlink(&victim, &status_file).unwrap();
+            let mut svc = services(timeouts(0, 0, 0), 0, SessionKind::X11);
+            let mut executor = DryRunExecutor::default();
+            let clock = FakeClock::new(0);
+            let mut probe = FakeProbe::new(true, &[]);
+            let mut opts = options(Some(2), 60);
+            opts.status_file = Some(status_file);
+            let summary = run_loop(
+                &mut svc,
+                &mut executor,
+                &clock,
+                &mut probe,
+                &opts,
+                &mut |_| {},
+            );
+            assert_eq!(summary.ticks, 2);
+            assert_eq!(summary.status_errors, 4);
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "victim\n");
+        }
+    }
+
+    #[test]
+    fn loop_status_error_carried_by_next_successful_publish() {
+        // The parent appears only once the first tick is
+        // being prepared, so the `starting` publish fails
+        // and the first `running` publish must carry the
+        // failure in its status_errors count.
+        struct ParentCreatingProbe {
+            parent: PathBuf,
+        }
+        impl InputProbe for ParentCreatingProbe {
+            fn on_ac(&self) -> bool {
+                true
+            }
+            fn activity_since(&mut self, _since_secs: i64) -> bool {
+                std::fs::create_dir_all(&self.parent).unwrap();
+                false
+            }
+        }
+        let temp = TempDir::new("status-error-carried");
+        let parent = temp.base.join("appears");
+        let status_file = parent.join("status.txt");
+        let mut svc = services(timeouts(0, 0, 0), 0, SessionKind::X11);
+        let mut executor = DryRunExecutor::default();
+        let clock = FakeClock::new(42);
+        let mut probe = ParentCreatingProbe {
+            parent: parent.clone(),
+        };
+        let mut opts = options(Some(1), 60);
+        opts.status_file = Some(status_file.clone());
+        let mut running = Vec::new();
+        let summary = run_loop(
+            &mut svc,
+            &mut executor,
+            &clock,
+            &mut probe,
+            &opts,
+            &mut |_| running.push(load_status(&status_file).unwrap()),
+        );
+        assert_eq!(summary.ticks, 1);
+        assert_eq!(summary.status_errors, 1);
+        assert_eq!(running.len(), 1);
+        assert_eq!(running[0].state, SessionServicesState::Running);
+        assert_eq!(running[0].status_errors, 1);
+        let finished = load_status(&status_file).unwrap();
+        assert_eq!(finished.state, SessionServicesState::Finished);
+        assert_eq!(finished.status_errors, 1);
+        assert_eq!(finished.started_epoch_secs, 42);
+        assert_eq!(finished.updated_epoch_secs, 42);
     }
 }
