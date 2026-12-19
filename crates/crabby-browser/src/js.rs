@@ -3677,8 +3677,6 @@ impl<'d> Interp<'d> {
             home_stack: Vec::new(),
             modules: runtime.modules,
             current_module_url: None,
-            scroll_pos: runtime.scroll_pos,
-            scroll_request: None,
             scroll_pos: Rc::new(RefCell::new((0.0, 0.0))),
             scroll_request: None,
         }
@@ -3729,6 +3727,8 @@ impl<'d> Interp<'d> {
             home_stack: Vec::new(),
             modules: runtime.modules,
             current_module_url: None,
+            scroll_pos: runtime.scroll_pos,
+            scroll_request: None,
         }
     }
 
