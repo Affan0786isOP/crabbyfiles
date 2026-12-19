@@ -267,3 +267,22 @@ facade reaches ext rows through the existing
 write needs host confirmation, sensitive ext ids are classified
 by id shape, and dispatched writes refuse when system writes are
 disabled for the agent.
+
+## Network next-depth (`settings_network_backend.rs`)
+
+On top of the in-model Network executor
+(`apply_agent_action_with`), a plan-based layer covers what it
+deliberately refuses: transient-passphrase Wi-Fi connect and
+secured hotspot (password exists only in one argv, redacted in
+plan summary/Debug, never stored/audited), single-family IP mode
+and metered marking on a named connection profile with read-back
+(whole-profile plans would reset the other family), read-only
+firewall status probe (ufw/firewalld; enforcement still refuses
+at the privilege boundary), and connection-profile/property plus
+resolvectl/gsettings readout parsers. Registry: Wi-Fi scan and
+VPN-check are backend buttons; IP-mode/metered/hotspot writes
+apply through this layer after storing. `scan_wifi_networks()`
+now runs the real scan (explicit error, never a fake empty list,
+when no tool answers) and nmcli SIGNAL percent is carried
+natively on `WifiNetwork`. Fixture/MockRunner evidence only;
+live NetworkManager proof stays owed (no nmcli/iw on this VM).

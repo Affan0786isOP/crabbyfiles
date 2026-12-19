@@ -96,11 +96,11 @@ pub fn capabilities() -> Vec<CapabilityInfo> {
         c("DNS configuration application", Backend, "resolvectl dns/domain/dnsovertls with NetworkManager fallback; DoH has no backend and refuses"),
         c("IP address/gateway readout", LiveReadout, "/proc/net/route, /proc/net/if_inet6, /proc/net/fib_trie (v4 unattributed)"),
         c("Static IP / DHCP application", Backend, "nmcli connection modify ipv4/ipv6 method/addresses/gateway + device reapply"),
-        c("Firewall status", Unknown, "no nftables/iptables probe yet; ip_forward is reported separately"),
+        c("Firewall status", Backend, "read-only ufw status / firewall-cmd --state probe (settings_network_backend); ip_forward reported separately"),
         c("Firewall rule enforcement", Unsupported, "privileged nftables/ufw helper needed; Crabby never sudo-es from Settings, profile stays stored"),
         c("Data usage counters", LiveReadout, "/sys/class/net statistics + /proc/net/dev; counters are since boot/interface reset"),
         c("Data limit enforcement", StoredOnly, "limit/warning preference stored; nothing throttles traffic yet"),
-        c("Mobile hotspot broadcast", Backend, "nmcli device wifi hotspot for open networks; secured hotspot refuses (password never stored/collected)"),
+        c("Mobile hotspot broadcast", Backend, "nmcli device wifi hotspot; secured hotspot needs a transient password (settings_network_backend), never stored"),
         c("Airplane mode readout", LiveReadout, "rfkill soft/hard block state when present"),
         c("Airplane / radio switching", Backend, "nmcli radio with rfkill fallback and read-back"),
         c("Metered connection marking", Backend, "nmcli connection.metered on the active connection; enforcement is NetworkManager/apps"),
@@ -2110,6 +2110,10 @@ pub struct WifiNetwork {
     pub ssid: String,
     pub bssid: Option<String>,
     pub signal_dbm: Option<i32>,
+    /// Signal percent when the backend reports percent natively
+    /// (nmcli SIGNAL); `signal_percent()` prefers it over the
+    /// dBm-derived estimate.
+    pub signal_percent: Option<u8>,
     pub channel: Option<u16>,
     pub band: Option<HotspotBand>,
     pub security: WifiSecurity,
@@ -2119,17 +2123,22 @@ pub struct WifiNetwork {
 
 impl WifiNetwork {
     pub fn signal_percent(&self) -> Option<u8> {
-        self.signal_dbm.map(signal_percent)
+        self.signal_percent
+            .or_else(|| self.signal_dbm.map(signal_percent))
     }
 }
 
-/// Model-only entry point (no runner): explicit unsupported error
-/// instead of an empty list that would look like "no networks
-/// nearby". The real scan is [`scan_wifi_networks_with`].
+/// Live Wi-Fi scan through [`scan_wifi_networks_with`] with the
+/// system runner. Explicit unsupported error — never a fake empty
+/// list that would look like "no networks nearby" — when no scan
+/// tool answers on this machine.
 pub fn scan_wifi_networks() -> Result<Vec<WifiNetwork>, Unsupported> {
-    Err(Unsupported {
+    let runner = crate::settings_backends::SystemRunner {
+        timeout: std::time::Duration::from_secs(15),
+    };
+    scan_wifi_networks_with(&runner).map_err(|_| Unsupported {
         feature: "Wi-Fi scan",
-        backend_needed: "nl80211 or NetworkManager",
+        backend_needed: "nmcli or iw",
     })
 }
 
@@ -2210,6 +2219,10 @@ pub enum RowKind {
         options: Vec<String>,
         selected: usize,
     },
+    /// Confirmation-gated backend action button (scan, VPN check).
+    Action {
+        button: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -2255,6 +2268,18 @@ fn choice(
         kind: RowKind::Choice {
             options: options.iter().map(|s| s.to_string()).collect(),
             selected: options.iter().position(|o| *o == selected).unwrap_or(0),
+        },
+        capability: cap,
+    }
+}
+
+fn action(id: &'static str, label: &str, desc: &str, button: &str, cap: Capability) -> Row {
+    Row {
+        id,
+        label: label.into(),
+        desc: desc.into(),
+        kind: RowKind::Action {
+            button: button.into(),
         },
         capability: cap,
     }
@@ -2360,11 +2385,11 @@ pub fn rows(section: Section, s: &NetworkSettings, snap: &NetworkSnapshot) -> Ve
                     },
                     LiveReadout,
                 ),
-                info(
+                action(
                     "network.wifi.scan",
                     "Available networks",
-                    "Scans via nmcli (rescan) with iw fallback when the backend runs",
-                    "Backend scan".into(),
+                    "Scan via nmcli (rescan) with iw fallback; reports strongest networks, never a fake empty list",
+                    "Scan",
                     Backend,
                 ),
                 info(
@@ -2511,11 +2536,11 @@ pub fn rows(section: Section, s: &NetworkSettings, snap: &NetworkSnapshot) -> Ve
                 s.desired_vpn.clone().unwrap_or_else(|| "None".into()),
                 StoredOnly,
             ),
-            info(
+            action(
                 "network.vpn.connect",
                 "Connect / disconnect",
-                "NetworkManager VPN/WireGuard profiles via nmcli",
-                "Backend".into(),
+                "Report active/available NetworkManager VPN/WireGuard profiles via nmcli; secrets stay in NetworkManager",
+                "Check",
                 Backend,
             ),
         ],
@@ -2667,7 +2692,7 @@ pub fn rows(section: Section, s: &NetworkSettings, snap: &NetworkSnapshot) -> Ve
                 "Applies via resolvectl/NetworkManager backend",
                 &["dhcp", "static", "link-local", "disabled"],
                 s.ip.v4_mode.as_str(),
-                StoredOnly,
+                Backend,
             ),
             choice(
                 "network.ip.v6_mode",
@@ -2675,7 +2700,7 @@ pub fn rows(section: Section, s: &NetworkSettings, snap: &NetworkSnapshot) -> Ve
                 "Applies via resolvectl/NetworkManager backend",
                 &["dhcp", "static", "link-local", "disabled"],
                 s.ip.v6_mode.as_str(),
-                StoredOnly,
+                Backend,
             ),
             info(
                 "network.ip.ipv6_disabled",
@@ -2822,9 +2847,9 @@ pub fn rows(section: Section, s: &NetworkSettings, snap: &NetworkSnapshot) -> Ve
             toggle(
                 "network.hotspot.enabled",
                 "Mobile hotspot",
-                "Open hotspot via nmcli; secured hotspot needs a passphrase Crabby never collects",
+                "Hotspot via nmcli; secured hotspot needs a transient password, never stored",
                 s.hotspot.enabled,
-                StoredOnly,
+                Backend,
             ),
             info(
                 "network.hotspot.ssid",
@@ -2906,9 +2931,9 @@ pub fn rows(section: Section, s: &NetworkSettings, snap: &NetworkSnapshot) -> Ve
             toggle(
                 "network.metered_default",
                 "Metered by default",
-                "Stored; no consumer enforces metered limits yet",
+                "Applied to the active connection (connection.metered) via nmcli",
                 s.metered_default,
-                StoredOnly,
+                Backend,
             ),
             info(
                 "network.metered_interfaces",
@@ -3673,6 +3698,7 @@ pub fn parse_nmcli_wifi_list(stdout: &str) -> Vec<WifiNetwork> {
             ssid: f[1].clone(),
             bssid: (!f[2].is_empty()).then(|| f[2].clone()),
             signal_dbm: pct.map(|p| p.clamp(0, 100) / 2 - 100),
+            signal_percent: pct.map(|p| p.clamp(0, 100) as u8),
             channel: f[4].trim().parse().ok(),
             band: band_from_freq_mhz(freq),
             security: security_from_nmcli(&f[6]),
@@ -3743,6 +3769,7 @@ pub fn parse_iw_scan(stdout: &str) -> Vec<WifiNetwork> {
                 ssid: String::new(),
                 bssid: (!mac.is_empty()).then(|| mac.to_string()),
                 signal_dbm: None,
+                signal_percent: None,
                 channel: None,
                 band: None,
                 security: WifiSecurity::Open,
@@ -5155,7 +5182,11 @@ mod tests {
         assert_eq!(snap.firewall.capability, Capability::Unknown);
         assert_eq!(snap.firewall.enabled, None);
         let _ = snap.connectivity_summary();
-        assert!(scan_wifi_networks().is_err());
+        // Real scan now: without nmcli/iw it errors honestly; with
+        // one it may list networks. Either way rows are well-formed.
+        if let Ok(nets) = scan_wifi_networks() {
+            assert!(nets.iter().all(|n| valid_ssid(&n.ssid)));
+        }
 
         let totals = DataUsageTotals {
             rx_bytes: 900,
