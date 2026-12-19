@@ -169,6 +169,23 @@
 //! and climate indices, and Julian Period chronology with
 //! Assyrian/Amazigh/Kurdish eras and Doomsday weekdays.
 //!
+//! Leap-21 adds `leap21`: pulsar and variable-star timing
+//! (spin-down age/field/luminosity, braking index, glitch
+//! recovery, binary Roemer/Shapiro/Einstein delays, Cepheid
+//! and RR Lyrae distances), Lambda-CDM cosmological time
+//! (age, lookback, comoving/luminosity/angular distances,
+//! horizons, redshift drift), queueing waiting times
+//! (M/M/1, M/M/c Erlang B/C, Pollaczek-Khinchine, Kingman,
+//! finite capacity, priorities, staffing), reliability
+//! lifetimes (Weibull hazard/quantiles, FIT/availability,
+//! k-out-of-n, bathtub hazard, age replacement, spares),
+//! embedded/media clock timing (UART/I2C/SPI/CAN, LoRa
+//! airtime and duty cycle, PWM/servo, audio sample-clock
+//! drift, video pacing/pulldown, 5G NR slots), and traffic-
+//! signal timing (Webster cycle/greens, HCM delay/LOS,
+//! yellow/all-red/pedestrian intervals, dilemma zone,
+//! gap-acceptance capacity).
+//!
 //! Honest limits: DST is a current-rules engine, not a full
 //! timezone database (see `dst`), alarms ring only while the
 //! app runs, a focus phase that ends while the app is closed
@@ -189,6 +206,7 @@ pub mod leap17;
 pub mod leap18;
 pub mod leap19;
 pub mod leap20;
+pub mod leap21;
 pub mod leap6;
 pub mod leap7;
 pub mod leap8;
@@ -616,4 +634,54 @@ pub use leap20::{
     JULIAN_YEAR_SECS20, MAX_AGE_MA20, MAX_CHAIN_MEMBERS20, MAX_INSOLATION_SAMPLES20,
     MAX_ISOCHRON_POINTS20, MAX_KEPLER_ECC20, MAX_TEMP_DAYS20, POLARITY_CHRONS20, SOLAR_CONSTANT20,
     SPEED_OF_LIGHT20, STANDARD_GRAVITY20, SUN_MU20, U238_U23520,
+};
+
+pub use leap21::{
+    acceleration_transition_redshift21, age_at_redshift_gyr21, age_fraction_at_redshift21,
+    age_of_universe_gyr21, age_replacement_cost_rate21, all_red_interval_secs21,
+    allen_cunneen_mean_wait21, angular_diameter_distance_mpc21, angular_scale_kpc_per_arcsec21,
+    audio_buffer_latency_ms21, audio_frames_for_ms21, availability21, availability_from_downtime21,
+    availability_nines21, baud_error_ppm21, baud_error_tolerable21, binary_roemer_delay_secs21,
+    burn_in_benefit21, can_bus_load21, can_frame_bits21, cepheid_abs_mag21, cepheid_distance_pc21,
+    cmb_temperature_k21, comoving_distance_mpc21, coordination_offset_secs21,
+    cosmology_distance_modulus21, critical_density_kg_m3_21, deceleration_parameter21,
+    degree_of_saturation21, density_ratio_from_pulsation21, dilemma_zone_m21,
+    distance_from_modulus_pc21, distance_modulus21, downtime_secs_per_year21,
+    duty_cycle_messages_per_hour21, duty_cycle_min_interval_ms21, effective_fps21,
+    einstein_delay_secs21, erlang_b21, erlang_c21, event_horizon_mpc21, expansion_rate_e21,
+    expected_shortage21, fit_from_mtbf_hours21, foreground_background_response21,
+    frame_duration_ms21, frame_intervals_spanned21, gamma21, gap_acceptance_capacity_veh_h21,
+    glitch_recovery21, green_splits_secs21, hubble_at_redshift21, hubble_distance_mpc21,
+    hubble_time_gyr21, i2c_max_pullup_ohms21, i2c_rise_time_ns21, i2c_transfer_secs21,
+    incremental_delay_secs21, input_lag_total_ms21, k_out_of_n_reliability21, kingman_mean_wait21,
+    lane_capacity_veh_h21, level_of_service21, littles_law_number21, littles_law_time21,
+    ln_gamma21, lookback_time_gyr21, lora_max_payload_for_budget21, luminosity_distance_mpc21,
+    main_sequence_lifetime_years21, matter_radiation_equality_redshift21, md1_mean_wait21,
+    mg1_mean_wait21, mm1_metrics21, mm1_prob_wait_over21, mm1_wait_quantile21, mm1k_metrics21,
+    mmc_metrics21, mmc_service_level21, mmc_wait_quantile21, ms_until_vsync21, mtbf_estimate21,
+    mtbf_hours_from_fit21, nr_slot_duration_ms21, nr_subcarrier_spacing_khz21,
+    nr_symbol_duration_us21, nyquist_hz21, offered_load_erlangs21, omega_m_at_redshift21,
+    operational_availability21, optimal_replacement_age21, parallel_reliability21,
+    parallel_units_needed21, particle_horizon_mpc21, pcm_bitrate21, pedestrian_clearance_secs21,
+    pedestrian_phase_secs21, poisson_cdf21, priority_mean_waits21, processor_sharing_response21,
+    pulldown_video_fps21, pulsar_age_for_braking21, pulsar_braking_index21, pulsar_by_name21,
+    pulsar_characteristic_age_years21, pulsar_death_parameter21, pulsar_light_cylinder_m21,
+    pulsar_next_pulse_unix21, pulsar_pdot_after_years21, pulsar_period_after_years21,
+    pulsar_phase21, pulsar_rotational_energy_j21, pulsar_spindown_luminosity_w21, pulsar_state21,
+    pulsar_surface_field_gauss21, pulsation_constant_days21, pulse_toa_residual_secs21, pwm_duty21,
+    pwm_resolution_bits21, queue_at_end_of_red21, queue_clearance_secs21,
+    redshift_drift_cm_s_per_decade21, redshift_of_cmb_temperature21, redshift_of_scale_factor21,
+    renewal_expected21, resampled_frames21, residual_queue_veh21, roche_lobe_fraction21,
+    rr_lyrae_abs_mag21, run_to_failure_cost_rate21, sample_clock_drift_samples21, scale_factor21,
+    secs_per_sample_slip21, series_reliability21, servers_for_service_level21, servo_angle_deg21,
+    servo_pulse_us21, shapiro_delay_secs21, shutter_angle_deg21, shutter_exposure_ms21,
+    signal_plan21, spares_needed21, spi_transfer_secs21, sqrt_staffing21, startup_lost_time_secs21,
+    stellar_luminosity_solar21, transverse_comoving_distance_mpc21, trunks_for_blocking21,
+    tx_charge_mah21, uart_actual_baud21, uart_best_divider21, uniform_delay_secs21,
+    webster_cycle_secs21, yellow_interval_secs21, Bathtub21, BathtubPhase21, Cosmology21,
+    FiniteQueue21, I2cMode21, LevelOfService21, LoraConfig21, PriorityClass21,
+    PulsarCatalogueEntry21, PulsarState21, QueueMetrics21, SignalPhase21, SignalPlan21,
+    UartConfig21, Weibull21, JULIAN_YEAR_SECS21, MAX_ITEMS21, MAX_REDSHIFT21, MAX_SERVERS21,
+    MAX_TEXT21, MAX_UNIX_MAGNITUDE21, PARSEC_M21, PULLDOWN_FIELDS21, PULSAR_CATALOGUE21,
+    PULSAR_INERTIA21, SOLAR_GM_OVER_C3_SECS21, SPEED_OF_LIGHT21,
 };
