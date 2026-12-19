@@ -80,6 +80,12 @@ impl Grid {
     }
 }
 
+/// Retained-cue cap for one caption decoder: a flip-flop
+/// caption stream (write/erase per frame) must not
+/// accumulate cues without bound. Excess cues are dropped
+/// (first wins) and counted in `dropped_cues`.
+pub(crate) const MAX_CAPTION_CUES: usize = 200_000;
+
 /// Stateful CEA-608 decoder for one caption channel.
 /// Feed byte pairs with their presentation times via
 /// [`Cea608Decoder::feed_pair`], then
@@ -113,6 +119,8 @@ pub(crate) struct Cea608Decoder {
     /// Pairs skipped as XDS / text-mode / unrecognised
     /// control data.
     pub(crate) skipped_other: usize,
+    /// Cues dropped past [`MAX_CAPTION_CUES`].
+    pub(crate) dropped_cues: usize,
 }
 
 impl Default for Cea608Decoder {
@@ -137,6 +145,7 @@ impl Cea608Decoder {
             last_time: 0.0,
             skipped_channel2: 0,
             skipped_other: 0,
+            dropped_cues: 0,
         }
     }
 
@@ -289,6 +298,10 @@ impl Cea608Decoder {
         // An erase stamped no later than the display start
         // (zero-duration sample) states no usable end.
         let end = end.filter(|end| *end > start);
+        if self.cues.len() >= MAX_CAPTION_CUES {
+            self.dropped_cues += 1;
+            return;
+        }
         self.cues.push((start, end, text));
     }
 
@@ -657,5 +670,27 @@ mod proof2_tests {
             .1
             .map(|e| e.is_finite() && e > cues[0].0)
             .unwrap_or(true));
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+
+    #[test]
+    fn proof3_caption_cue_flood_is_capped_and_counted() {
+        // Paint-on flip-flop: one cue per write+erase pair.
+        // The decoder must cap retained cues and count the
+        // excess instead of accumulating without bound.
+        let mut d = Cea608Decoder::new();
+        d.feed_pair(0x14, 0x29, 0.0); // RDC paint-on
+        d.feed_pair(0x14, 0x70, 0.0); // PAC row 15
+        for i in 0..=MAX_CAPTION_CUES {
+            d.feed_pair(b'A', 0, (2 * i) as f64);
+            d.feed_pair(0x14, 0x2C, (2 * i + 1) as f64); // EDM
+        }
+        assert!(d.dropped_cues > 0, "excess cues counted");
+        let cues = d.finish();
+        assert_eq!(cues.len(), MAX_CAPTION_CUES);
     }
 }

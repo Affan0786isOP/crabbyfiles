@@ -3437,6 +3437,19 @@ fn probe(
                                     path.display()
                                 );
                             }
+                            if extraction.cues_truncated {
+                                println!(
+                                    "{}: embedded subtitle cues truncated at cap ({} dropped)",
+                                    path.display(),
+                                    extraction.dropped_cues
+                                );
+                            }
+                            for warning in &extraction.warnings {
+                                println!(
+                                    "{}: embedded subtitle warning: {warning}",
+                                    path.display()
+                                );
+                            }
                         }
                         Err(e) => {
                             println!(
