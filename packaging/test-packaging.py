@@ -10,7 +10,8 @@ where:
   draft-notes re-measure + every stacked gallery header) pass
   on a matching fixture and fail on mutated counts;
 - check-suite-catalog.py passes, and fails on a mutated fixture
-  (catalog row removed, stale exe added to the .iss) so the
+  (catalog row removed, stale exe added to the .iss, dropped
+  OpenWithProgids association, seized default handler) so the
   drift guard itself is tested, not just trusted;
 - app_manifest.py check + check-generated pass (19 manifests,
   generated pair per app byte-diffed, suite-catalog/entry-point
@@ -704,6 +705,22 @@ def test_checker(rows, tmp):
     check(proc.returncode == 1 and "Traceback" not in proc.stderr,
           "checker lists missing [Components] cleanly")
     iss.write_text(iss_original)
+    # Association drift: dropping one OpenWithProgids entry, or
+    # seizing a default handler, must fail the catalog checker.
+    iss.write_text("\n".join(
+        line for line in iss_original.splitlines()
+        if ".pdf\\OpenWithProgids" not in line) + "\n")
+    proc = checker_on_fixture()
+    check(proc.returncode == 1 and "pdf association missing" in proc.stdout,
+          "checker fails when an .iss OpenWithProgids entry drops")
+    iss.write_text(iss_original + '\nRoot: HKCU; Subkey: '
+                   '"Software\\Classes\\.pdf"; ValueType: string; '
+                   'ValueName: ""; ValueData: "CrabbyFiles.Pdf"\n')
+    proc = checker_on_fixture()
+    check(proc.returncode == 1
+          and "default handler must not" in proc.stdout,
+          "checker fails when .iss seizes a default handler")
+    iss.write_text(iss_original)
     pdf_desktop.unlink()
     os.mkfifo(pdf_desktop)
     try:
@@ -1056,6 +1073,43 @@ def test_macos(rows, tmp):
             text = plist.read_text()
             check(binary in text and display in text,
                   f"macos: {display} Info.plist names binary/display")
+
+    # Handler types generated from the catalog: document types
+    # (Alternate role) + URL schemes + category per row; rows
+    # claiming no MIME type get neither key. Parsed as real
+    # plists, not substring-matched.
+    import plistlib
+    def bundle_plist(display):
+        return plistlib.loads(
+            (out / f"{display}.app/Contents/Info.plist").read_bytes())
+    pdf = bundle_plist("Crabby PDF")
+    check([d["LSItemContentTypes"] for d in
+           pdf.get("CFBundleDocumentTypes", [])] == [["com.adobe.pdf"]]
+          and all(d["CFBundleTypeRole"] == "Alternate"
+                  for d in pdf["CFBundleDocumentTypes"])
+          and pdf["LSApplicationCategoryType"]
+          == "public.app-category.productivity",
+          "macos: PDF bundle declares Alternate pdf document type")
+    mail = bundle_plist("Crabby Mail")
+    check([u["CFBundleURLSchemes"] for u in
+           mail.get("CFBundleURLTypes", [])] == [["mailto"]]
+          and "CFBundleDocumentTypes" not in mail,
+          "macos: Mail bundle declares mailto URL scheme only")
+    browser = bundle_plist("Crabby Browser")
+    check([u["CFBundleURLSchemes"] for u in
+           browser.get("CFBundleURLTypes", [])] == [["http", "https"]]
+          and [d["LSItemContentTypes"] for d in
+               browser.get("CFBundleDocumentTypes", [])]
+          == [["public.html"]],
+          "macos: Browser bundle declares html + http/https")
+    calc = bundle_plist("Crabby Calculator")
+    check("CFBundleDocumentTypes" not in calc
+          and "CFBundleURLTypes" not in calc
+          and calc["NSPrincipalClass"] == "NSApplication",
+          "macos: no-MIME row gets no handler keys, plist intact")
+    archive = bundle_plist("Crabby Archive")
+    check(len(archive.get("CFBundleDocumentTypes", [])) == 8,
+          "macos: Archive bundle declares all 8 catalog types")
 
     # Missing binary: preflight fails, no bundles written.
     (bins / "crabby-login").unlink()
