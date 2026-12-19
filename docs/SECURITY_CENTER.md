@@ -120,7 +120,7 @@ DEPENDENCY_AUDIT.md for the honest audit status of each):
 | Key derivation | Argon2id (RFC 9106 v0x13) via RustCrypto `argon2 =0.6.0`, OWASP defaults 19 MiB / t=2 / p=1, 128-bit random salt; verified against vectors cross-checked with the reference implementation. Legacy PBKDF2-HMAC-SHA256 vaults (600,000 iterations) still unlock and migrate to Argon2id on unlock/password change, with the password verified in constant time before re-keying |
 | Encryption | ChaCha20-Poly1305 AEAD (RFC 8439, RustCrypto `chacha20poly1305`), fresh 96-bit nonce per save, full file header (magic, version, KDF id, KDF parameters, salt, nonce) as AEAD additional data so KDF-parameter tampering fails authentication; header KDF parameters are also range-capped before derivation so a hostile file cannot force unbounded CPU/memory work |
 | Randomness | OS RNG (`/dev/urandom`, `BCryptGenRandom` on Windows) via `foundation::tls::fill_random`; generation refuses to proceed without it |
-| Entries | Logins, secure notes, passkey references (no secret — the private key stays on the authenticator), optional TOTP secret, favorites, timestamps; strict length-prefixed payload parser with caps |
+| Entries | Logins, secure notes, passkey references (no secret — the private key stays on the authenticator), optional TOTP secret with explicit parameters (algorithm/digits/period; versioned payload-v2 block, strict parsing, payload-v1 secret-only entries mean the otpauth defaults SHA-1/6/30s and stay byte-compatible), favorites, timestamps; strict length-prefixed payload parser with caps |
 | Behavior | Lock/auto-lock model (5 min default), master-password change re-salts and upgrades the work factor, `needs_rehash` flags below-default vaults, reuse/weak/stale/no-TOTP health counts, case-insensitive search (never over secrets), CSV import (browser/manager shape), atomic `0600` save, header readable without the password for the locked UI |
 | Generator | OS-RNG passwords with rejection sampling (no modulo bias), per-class guarantee + shuffle, approximate entropy readout; heuristic strength estimator labeled as an estimate |
 
@@ -141,28 +141,35 @@ Honest limits:
 - Wrong password and corrupted/tampered file are
   indistinguishable (single AEAD failure) and reported as such.
 - The GUI page shows locked-vault header metadata, a live TOTP
-  demo and the real generator, but **master-password entry in
-  the window is not wired yet** — Create/Unlock explain this
-  instead of simulating a flow.
+  demo and the real generator. **Creating a vault or browsing
+  its entries in the window is not wired yet** — Create/Unlock
+  explain this instead of simulating a flow. TOTP enroll/verify
+  entry *is* wired (masked fields, cleared after every attempt)
+  over the same core as the headless path.
 
 ### Authenticator codes (`crates/crabby-security/src/totp.rs`)
 
-HOTP (RFC 4226) and TOTP (RFC 6238) with HMAC-SHA-256
-(RustCrypto) and HMAC-SHA-512 (RFC 2104 construction over the
-audited SHA-512, verified against RFC 4231). The generator is
-verified against the **RFC 6238 Appendix B** SHA-256/SHA-512
-vectors. Base32 (RFC 4648) secrets, `otpauth://` URI
-parse/build, 6–8 digits, configurable period, constant-time
-verification with ±window drift tolerance and a replay guard
-(an accepted counter is never accepted twice).
+HOTP (RFC 4226) and TOTP (RFC 6238) with HMAC-SHA-1 (the
+otpauth default most services issue; HMAC is not broken by
+SHA-1 collisions), HMAC-SHA-256 (RustCrypto) and HMAC-SHA-512
+(RFC 2104 construction over the audited SHA-512, verified
+against RFC 4231). The generator is verified against the
+**RFC 6238 Appendix B** vectors. Base32 (RFC 4648) secrets,
+`otpauth://` URI parse/build, 6–8 digits, configurable period,
+constant-time verification with ±window drift tolerance and a
+replay guard (an accepted counter is never accepted twice).
 
-**SHA-1 TOTP is not supported yet**: most consumer services
-still issue SHA-1 secrets. `algorithm=SHA1` URIs are refused
-with a clear error. RustCrypto `sha1` entered the tree on
-2026-12-16 for WinZip AES decryption, so wiring SHA-1 TOTP
-over `foundation::crypto::hmac_sha1` is now a small follow-up
-(HMAC is not broken by SHA-1 collisions; this is unfinished
-work, not a security claim).
+Production verification over the real vault is wired both
+headlessly (`--totp-enroll ID` / `--totp-verify ID`, master
+password and code on stdin only) and in the window (Enroll
+TOTP / Verify code on the Vault page, masked fields cleared
+after every attempt). Both call the same core
+(`totp_verify.rs`): MAC-bound replay state persisted before
+acceptance is reported, persisted throttling, fail-closed on
+missing/corrupt/foreign state. Entries carry explicit TOTP
+parameters (see the vault entry row above); legacy
+secret-only entries verify with the otpauth defaults they
+were enrolled under.
 
 ### Passkeys (`crates/crabby-auth/src/passkey.rs`)
 

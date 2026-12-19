@@ -29,6 +29,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 mod depth;
 pub mod i18n;
 pub mod totp;
+pub mod totp_gui;
 pub mod totp_verify;
 pub mod vault;
 mod winmac;

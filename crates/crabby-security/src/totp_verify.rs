@@ -49,12 +49,15 @@
 //!   limit as the replay lock in [`crate::totp`]).
 //!
 //! Honest limits:
-//! - A vault entry stores only the base32 TOTP secret — no
-//!   algorithm/digits/period — so verification uses the
-//!   otpauth defaults (SHA-1, 6 digits, 30s). An entry enrolled
-//!   with other parameters cannot be represented in the vault
-//!   schema yet and will simply never verify here; extending
-//!   the vault schema is owed work, not silently guessed.
+//! - A vault entry stores the base32 TOTP secret plus explicit
+//!   parameters ([`crate::vault::TotpParams`]: algorithm,
+//!   digits, period) in the versioned payload-v2 schema.
+//!   Legacy secret-only (payload-v1) entries mean the otpauth
+//!   defaults (SHA-1, 6 digits, 30s) — exactly what this path
+//!   verified with before the schema existed — so their
+//!   replay/throttle state (bound to algorithm/digits/period)
+//!   keeps validating. Changing an entry's parameters makes
+//!   existing state foreign and fails closed, like a rename.
 //! - The account binding is the entry title (issuer) and
 //!   username (account): renaming either makes existing state
 //!   foreign and verification fails closed until re-enrollment
@@ -62,8 +65,9 @@
 //!   rebinding replay state is how replay protection gets lost.
 //! - stdin echo is not disabled (no terminal backend in this
 //!   crate yet): run it in a trusted terminal or pipe from a
-//!   password manager. The GUI vault-unlock + code-entry flow
-//!   is still owed; this module is the caller it will reuse.
+//!   password manager. The in-window entry flow
+//!   ([`crate::totp_gui`]) reuses this module unchanged and
+//!   masks/clears its fields; it adds no second verifier.
 //! - State rollback by someone who can snapshot/restore the
 //!   whole state directory (or disk) can restore an older
 //!   counter/throttle; there is no hardware monotonic counter.
@@ -71,7 +75,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::totp::{TotpAccount, TotpAlgorithm, VerifyOutcome};
+use crate::totp::{TotpAccount, VerifyOutcome};
 use crate::vault::{self, UnlockedVault, VaultEntry};
 
 /// Drift window for verification: one step either side, the
@@ -110,8 +114,9 @@ fn throttle_state_path(state_dir: &Path, entry_id: u64) -> PathBuf {
     state_dir.join(format!("totp-throttle-{entry_id}.state"))
 }
 
-/// Build the TOTP account for a vault entry. Errors never echo
-/// the secret. See module docs for the parameter defaults.
+/// Build the TOTP account for a vault entry, using its stored
+/// parameters (otpauth defaults for legacy secret-only
+/// entries). Errors never echo the secret.
 fn account_for_entry(entry: &VaultEntry) -> Result<TotpAccount, String> {
     let mut secret_b32 = entry
         .totp_secret_base32
@@ -130,13 +135,16 @@ fn account_for_entry(entry: &VaultEntry) -> Result<TotpAccount, String> {
     } else {
         entry.username.as_str()
     };
+    let params = entry
+        .effective_totp_params()
+        .ok_or_else(|| "vault entry has no TOTP secret enrolled".to_string())?;
     TotpAccount::new(
         entry.title.trim(),
         account.trim(),
         secret,
-        TotpAlgorithm::Sha1,
-        6,
-        30,
+        params.algorithm,
+        params.digits,
+        params.period_secs,
     )
     .map_err(|e| e.to_string())
 }
@@ -492,6 +500,7 @@ fn parse_canonical_u64(value: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::totp::TotpAlgorithm;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     // 20-byte secret; base32 computed through the crate encoder
@@ -771,6 +780,39 @@ mod tests {
             NOW + 30
         )
         .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_default_params_verify_and_param_change_fails_closed() {
+        let dir = temp_dir("params");
+        let mut e = entry();
+        e.totp_params = Some(crate::vault::TotpParams {
+            algorithm: TotpAlgorithm::Sha256,
+            digits: 8,
+            period_secs: 60,
+        });
+        enroll_entry(&dir, &e).unwrap();
+        let code = crate::totp::totp_at(SECRET, NOW, 60, 8, TotpAlgorithm::Sha256).unwrap();
+        assert_eq!(
+            verify_entry(&dir, &e, &code, NOW).unwrap(),
+            TotpVerifyOutcome::Accepted
+        );
+        assert_eq!(
+            verify_entry(&dir, &e, &code, NOW).unwrap(),
+            TotpVerifyOutcome::Replay
+        );
+        // The otpauth-default code for the same secret must not
+        // verify against non-default parameters.
+        assert_eq!(
+            verify_entry(&dir, &e, &code_at(NOW + 60), NOW + 60).unwrap(),
+            TotpVerifyOutcome::Rejected
+        );
+        // Changing parameters after enrollment makes the
+        // MAC-bound state foreign: fail closed, never rebind.
+        let mut changed = e.clone();
+        changed.totp_params = Some(crate::vault::TotpParams::DEFAULT);
+        assert!(verify_entry(&dir, &changed, &code_at(NOW + 60), NOW + 60).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

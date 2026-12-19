@@ -29,7 +29,7 @@ use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
-use ui::{LiveRegion, Theme, ThemeKind};
+use ui::{LiveRegion, Role, Theme, ThemeKind};
 
 const BRAND: Color = Color::rgb(0xf0, 0x64, 0x23);
 const GREEN: Color = Color::rgb(0x16, 0xa3, 0x4a);
@@ -196,8 +196,15 @@ impl Page {
 }
 
 enum Dialog {
-    Info { title: String, body: String },
+    Info {
+        title: String,
+        body: String,
+    },
     ConfirmGrant(AgentScope),
+    /// In-window TOTP enroll/verify entry (see `totp_gui`):
+    /// masked fields, wiped on submit/cancel/drop, verified
+    /// through the same core as the headless path.
+    Totp(totp_gui::TotpEntryForm),
 }
 
 struct App {
@@ -447,6 +454,35 @@ impl App {
             }
         }
     }
+    /// Submit the open TOTP form through the landed core and
+    /// report the outcome. Success closes the dialog; failure
+    /// keeps it open with the message (secret fields are
+    /// already wiped by the form on every outcome). The audit
+    /// entry carries only the entry id and a fixed label.
+    fn submit_totp_form(&mut self) {
+        let Some(Dialog::Totp(form)) = &mut self.dialog else {
+            return;
+        };
+        let mode = form.mode();
+        let message = form.submit(self.state_dir.as_deref(), now_unix());
+        let entry_label = message
+            .entry_id()
+            .map(|id| format!("entry {id}"))
+            .unwrap_or_else(|| "entry unknown".into());
+        self.audit.append_local(
+            match mode {
+                totp_gui::TotpFormMode::Enroll => "security.totp.enroll",
+                totp_gui::TotpFormMode::Verify => "security.totp.verify",
+            },
+            &entry_label,
+            message.audit_label(),
+        );
+        self.persist();
+        self.status = totp_message_text(&message);
+        if message.is_success() {
+            self.dialog = None;
+        }
+    }
     fn confirm_dialog(&mut self) {
         if let Some(Dialog::ConfirmGrant(scope)) = self.dialog.take() {
             match self.policy.set_granted(scope, true) {
@@ -468,6 +504,34 @@ impl App {
         } else {
             self.dialog = None;
         }
+    }
+}
+
+/// Display text for a TOTP form outcome. Detail text stays
+/// English like the probe evidence (see `i18n`); it never
+/// contains the password, code, or secret.
+fn totp_message_text(message: &totp_gui::TotpFormMessage) -> String {
+    use totp_gui::TotpFormMessage as M;
+    match message {
+        M::Enrolled(id) => format!("TOTP verification enrolled for vault entry {id}."),
+        M::Accepted(id) => format!("TOTP code accepted for vault entry {id}."),
+        M::Rejected(id) => format!("TOTP code rejected for vault entry {id}."),
+        M::Replay(id) => {
+            format!("TOTP code already used for vault entry {id}; replay refused.")
+        }
+        M::LockedOut {
+            entry_id,
+            retry_after_secs,
+        } => format!(
+            "Too many failed TOTP attempts for vault entry {entry_id}; try again in {retry_after_secs}s."
+        ),
+        M::InvalidEntryId => "Enter the numeric vault entry ID.".into(),
+        M::PasswordRequired => "Enter the master password.".into(),
+        M::InvalidCode => "Enter the 6 to 8 digit code from your authenticator.".into(),
+        M::NoStateDir => {
+            "No private state directory is available, so the vault cannot be opened here.".into()
+        }
+        M::Failed(e) => format!("TOTP refused: {e}"),
     }
 }
 
@@ -839,6 +903,48 @@ fn toggle_switch(
 fn register_a11y(app: &mut App, w: f32, h: f32) {
     app.hits.clear();
     if app.dialog.is_some() {
+        if let Some(Dialog::Totp(form)) = &app.dialog {
+            let d = totp_dialog_rect(form.mode(), w, h);
+            for (field, rect) in totp_field_rects(form.mode(), d) {
+                let (id, label) = match field {
+                    totp_gui::TotpFormField::EntryId => {
+                        ("totp:entry-id", tr(app.locale, "totp.entry_id"))
+                    }
+                    totp_gui::TotpFormField::Password => {
+                        ("totp:password", tr(app.locale, "totp.master_password"))
+                    }
+                    totp_gui::TotpFormField::Code => ("totp:code", tr(app.locale, "totp.code")),
+                };
+                // Label only: field values (above all the
+                // secrets) never enter the accessibility tree.
+                app.hits.push_semantic(
+                    rect,
+                    id,
+                    HitMeta::button(label)
+                        .role(Role::TextField)
+                        .selected(form.focus() == field),
+                );
+            }
+            let (cancel, confirm) = buttons_for(d);
+            app.hits.push_semantic(
+                cancel,
+                "dialog:cancel",
+                HitMeta::button(tr(app.locale, "totp.cancel")),
+            );
+            app.hits.push_semantic(
+                confirm,
+                "dialog:confirm",
+                HitMeta::button(tr(
+                    app.locale,
+                    match form.mode() {
+                        totp_gui::TotpFormMode::Enroll => "totp.enroll",
+                        totp_gui::TotpFormMode::Verify => "totp.verify",
+                    },
+                )),
+            );
+            app.a11y.sync_hits(&app.hits);
+            return;
+        }
         let (cancel, confirm) = dialog_buttons(w, h);
         app.hits
             .push_semantic(cancel, "dialog:cancel", HitMeta::button("Cancel"));
@@ -923,6 +1029,16 @@ fn register_a11y(app: &mut App, w: f32, h: f32) {
                 vl.unlock_btn,
                 "vault:unlock",
                 HitMeta::button("Unlock vault"),
+            );
+            app.hits.push_semantic(
+                vl.totp_enroll_btn,
+                "vault:totp-enroll",
+                HitMeta::button(tr(app.locale, "totp.enroll")),
+            );
+            app.hits.push_semantic(
+                vl.totp_verify_btn,
+                "vault:totp-verify",
+                HitMeta::button(tr(app.locale, "totp.verify")),
             );
             app.hits.push_semantic(
                 vl.passkey_btn,
@@ -1781,11 +1897,47 @@ fn dialog_rect(w: f32, h: f32) -> Rect {
     Rect::new(w / 2.0 - 280.0, h / 2.0 - 150.0, 560.0, 300.0)
 }
 fn dialog_buttons(w: f32, h: f32) -> (Rect, Rect) {
-    let d = dialog_rect(w, h);
+    buttons_for(dialog_rect(w, h))
+}
+fn buttons_for(d: Rect) -> (Rect, Rect) {
     (
         Rect::new(d.right() - 292.0, d.bottom() - 64.0, 132.0, 42.0),
         Rect::new(d.right() - 148.0, d.bottom() - 64.0, 132.0, 42.0),
     )
+}
+
+/// TOTP entry dialog geometry: taller than the info dialog to
+/// fit labeled fields (entry id, master password, and for
+/// verify the code), a message line, and the buttons.
+fn totp_dialog_rect(mode: totp_gui::TotpFormMode, w: f32, h: f32) -> Rect {
+    let height = match mode {
+        totp_gui::TotpFormMode::Enroll => 396.0,
+        totp_gui::TotpFormMode::Verify => 474.0,
+    };
+    Rect::new(w / 2.0 - 280.0, h / 2.0 - height / 2.0, 560.0, height)
+}
+
+fn totp_field_rects(mode: totp_gui::TotpFormMode, d: Rect) -> Vec<(totp_gui::TotpFormField, Rect)> {
+    use totp_gui::TotpFormField as F;
+    let fields: &[F] = match mode {
+        totp_gui::TotpFormMode::Enroll => &[F::EntryId, F::Password],
+        totp_gui::TotpFormMode::Verify => &[F::EntryId, F::Password, F::Code],
+    };
+    fields
+        .iter()
+        .enumerate()
+        .map(|(i, field)| {
+            (
+                *field,
+                Rect::new(
+                    d.x() + 28.0,
+                    d.y() + 144.0 + i as f32 * 78.0,
+                    d.width() - 56.0,
+                    42.0,
+                ),
+            )
+        })
+        .collect()
 }
 
 // ---------- vault & sign-in page ----------
@@ -1795,6 +1947,8 @@ struct VaultLayout {
     create_btn: Rect,
     unlock_btn: Rect,
     totp_card: Rect,
+    totp_enroll_btn: Rect,
+    totp_verify_btn: Rect,
     passkey_card: Rect,
     passkey_btn: Rect,
     generator_card: Rect,
@@ -1831,6 +1985,18 @@ fn vault_layout(l: &Layout) -> VaultLayout {
             generator_card.right() - 24.0 - 220.0,
             generator_card.bottom() - 64.0,
             220.0,
+            44.0,
+        ),
+        totp_enroll_btn: Rect::new(
+            totp_card.x() + 24.0,
+            totp_card.bottom() - 64.0,
+            (half - 48.0 - 12.0) / 2.0,
+            44.0,
+        ),
+        totp_verify_btn: Rect::new(
+            totp_card.x() + 24.0 + (half - 48.0 - 12.0) / 2.0 + 12.0,
+            totp_card.bottom() - 64.0,
+            (half - 48.0 - 12.0) / 2.0,
             44.0,
         ),
         vault_card,
@@ -1923,7 +2089,7 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     text.draw(
         p,
         &text.fit(
-            "Password entry in this window is not wired yet.",
+            "Vault browsing is not wired yet; TOTP entry below is.",
             12.5,
             card.right() - 24.0 - (vl.unlock_btn.right() + 20.0),
         ),
@@ -1964,9 +2130,9 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     )
     .unwrap_or_else(|_| "--------".into());
     let grouped = format!("{} {}", &code[..4], &code[4..]);
-    text.draw(p, &grouped, card.x() + 24.0, card.y() + 92.0, 38.0, t.text);
+    text.draw(p, &grouped, card.x() + 24.0, card.y() + 84.0, 38.0, t.text);
     let remaining = totp::seconds_remaining(now, 30);
-    let bar = Rect::new(card.x() + 24.0, card.y() + 108.0, card.width() - 48.0, 8.0);
+    let bar = Rect::new(card.x() + 24.0, card.y() + 98.0, card.width() - 48.0, 8.0);
     p.rounded_rect(bar, 4.0, t.control);
     let frac = remaining as f32 / 30.0;
     p.rounded_rect(
@@ -1978,22 +2144,40 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         p,
         &format!("New code in {remaining}s · SHA-256, 8 digits, 30s period"),
         card.x() + 24.0,
-        card.y() + 140.0,
+        card.y() + 126.0,
         12.5,
         t.text_muted,
     );
     for (i, line) in text
         .wrap(
-            "Live code from the published RFC 6238 test secret (demo only, not your account). Real vault entries verify headlessly today: crabby-security --totp-enroll ID, then --totp-verify ID (password and code on stdin, replay-protected and throttled). In-window code entry is not offered yet.",
+            "Demo code from the published RFC 6238 test secret. Enroll a real entry once, then verify here or headlessly.",
             12.5,
             card.width() - 48.0,
-            4,
+            2,
         )
         .iter()
         .enumerate()
     {
-        text.draw(p, line, card.x() + 24.0, card.y() + 164.0 + i as f32 * 18.0, 12.5, t.text_faint);
+        text.draw(p, line, card.x() + 24.0, card.y() + 146.0 + i as f32 * 17.0, 12.5, t.text_faint);
     }
+    button(
+        app,
+        text,
+        p,
+        vl.totp_enroll_btn,
+        tr(app.locale, "totp.enroll"),
+        false,
+        true,
+    );
+    button(
+        app,
+        text,
+        p,
+        vl.totp_verify_btn,
+        tr(app.locale, "totp.verify"),
+        true,
+        true,
+    );
 
     // ---- passkeys card (honest stub) ----
     let card = vl.passkey_card;
@@ -2118,7 +2302,130 @@ fn draw_vault(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
 }
 
+/// TOTP entry dialog: labeled masked fields over the same
+/// opaque dialog surface. Secret fields render only their
+/// mask; the entry id is shown as typed.
+fn draw_totp_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let Some(Dialog::Totp(form)) = &app.dialog else {
+        return;
+    };
+    let t = &app.theme;
+    let accent = if t.is_glass() { BRAND } else { t.accent };
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(120));
+    let d = totp_dialog_rect(form.mode(), w, h);
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(140),
+    );
+    p.rounded_rect(d, 16.0, t.dialog_surface());
+    p.border(d, 16.0, 1.0, t.border);
+    icon_shield(p, d.x() + 44.0, d.y() + 44.0, 17.0, BRAND);
+    icon_check(p, d.x() + 44.0, d.y() + 44.0, 10.0, Color::WHITE);
+    let title = tr(
+        app.locale,
+        match form.mode() {
+            totp_gui::TotpFormMode::Enroll => "totp.enroll",
+            totp_gui::TotpFormMode::Verify => "totp.verify",
+        },
+    );
+    text.draw(p, title, d.x() + 76.0, d.y() + 51.0, 19.0, t.text);
+    let intro = match form.mode() {
+        totp_gui::TotpFormMode::Enroll => {
+            "Create replay and throttle protection for a vault entry that already stores a TOTP secret. The vault is unlocked only to read that entry; nothing is re-sealed."
+        }
+        totp_gui::TotpFormMode::Verify => {
+            "Check a code against a vault entry. Accepted codes cannot be replayed, guessing is throttled, and the password and code fields are cleared after every attempt."
+        }
+    };
+    for (i, line) in text
+        .wrap(intro, 13.0, d.width() - 56.0, 2)
+        .iter()
+        .enumerate()
+    {
+        text.draw(
+            p,
+            line,
+            d.x() + 28.0,
+            d.y() + 88.0 + i as f32 * 19.0,
+            13.0,
+            t.text_muted,
+        );
+    }
+    for (field, rect) in totp_field_rects(form.mode(), d) {
+        let (label, value, placeholder) = match field {
+            totp_gui::TotpFormField::EntryId => (
+                tr(app.locale, "totp.entry_id"),
+                form.entry_id_text().to_string(),
+                "1",
+            ),
+            totp_gui::TotpFormField::Password => (
+                tr(app.locale, "totp.master_password"),
+                form.masked_password(),
+                "",
+            ),
+            totp_gui::TotpFormField::Code => (tr(app.locale, "totp.code"), form.masked_code(), ""),
+        };
+        text.draw(p, label, rect.x(), rect.y() - 8.0, 12.5, t.text_muted);
+        p.rounded_rect(rect, 10.0, t.control);
+        let focused = form.focus() == field;
+        p.border(
+            rect,
+            10.0,
+            if focused { 2.0 } else { 1.0 },
+            if focused { accent } else { t.border },
+        );
+        let (shown, color) = if value.is_empty() {
+            (placeholder.to_string(), t.text_faint)
+        } else {
+            (value, t.text)
+        };
+        text.draw(
+            p,
+            &text.fit(&shown, 15.0, rect.width() - 32.0),
+            rect.x() + 16.0,
+            rect.center().y + 5.5,
+            15.0,
+            color,
+        );
+    }
+    if let Some(message) = form.message() {
+        let color = if message.is_success() { GREEN } else { RED };
+        for (i, line) in text
+            .wrap(&totp_message_text(message), 12.5, d.width() - 56.0, 2)
+            .iter()
+            .enumerate()
+        {
+            text.draw(
+                p,
+                line,
+                d.x() + 28.0,
+                d.bottom() - 92.0 + i as f32 * 18.0,
+                12.5,
+                color,
+            );
+        }
+    }
+    let (cancel, confirm) = buttons_for(d);
+    button(
+        app,
+        text,
+        p,
+        cancel,
+        tr(app.locale, "totp.cancel"),
+        false,
+        true,
+    );
+    button(app, text, p, confirm, title, true, true);
+}
+
 fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    if matches!(app.dialog, Some(Dialog::Totp(_))) {
+        draw_totp_dialog(app, text, p, w, h);
+        return;
+    }
     let t = &app.theme;
     // Scrim + fully opaque dialog (never glass-translucent: text
     // over a busy page must stay readable).
@@ -2143,6 +2450,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             ),
             "Grant scope",
         ),
+        Some(Dialog::Totp(_)) => return, // drawn by draw_totp_dialog
         None => return,
     };
     icon_shield(p, d.x() + 44.0, d.y() + 44.0, 17.0, BRAND);
@@ -2180,6 +2488,26 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
 fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     let pt = Point::new(x, y);
     if app.dialog.is_some() {
+        if let Some(Dialog::Totp(form)) = &app.dialog {
+            let d = totp_dialog_rect(form.mode(), w, h);
+            let (cancel, confirm) = buttons_for(d);
+            if confirm.contains(pt) {
+                app.submit_totp_form();
+            } else if cancel.contains(pt) || !d.contains(pt) {
+                // Dropping the form wipes its secret fields.
+                app.dialog = None;
+            } else {
+                for (field, rect) in totp_field_rects(form.mode(), d) {
+                    if rect.contains(pt) {
+                        if let Some(Dialog::Totp(form)) = &mut app.dialog {
+                            form.set_focus(field);
+                        }
+                        break;
+                    }
+                }
+            }
+            return;
+        }
         let (cancel, confirm) = dialog_buttons(w, h);
         if confirm.contains(pt) {
             app.confirm_dialog();
@@ -2314,9 +2642,17 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                 }
             } else if vl.create_btn.contains(pt) || vl.unlock_btn.contains(pt) {
                 app.dialog = Some(Dialog::Info {
-                    title: "Vault password entry not wired yet".into(),
-                    body: "The encrypted vault format and model are implemented and tested (ChaCha20-Poly1305, Argon2id at 19 MiB/t=2/p=1 with legacy PBKDF2 vaults migrating on unlock, fresh salt and nonce, auto-lock, health checks). What is missing is the master-password entry UI in this window, so creating or unlocking a vault from here is not offered yet rather than simulated.".into(),
+                    title: "Vault browsing not wired yet".into(),
+                    body: "The encrypted vault format and model are implemented and tested (ChaCha20-Poly1305, Argon2id at 19 MiB/t=2/p=1 with legacy PBKDF2 vaults migrating on unlock, fresh salt and nonce, auto-lock, health checks). Creating a vault or browsing its entries from this window is not offered yet rather than simulated; the TOTP enroll/verify entry below does unlock the vault, only to read the one entry it checks.".into(),
                 });
+            } else if vl.totp_enroll_btn.contains(pt) {
+                app.dialog = Some(Dialog::Totp(totp_gui::TotpEntryForm::new(
+                    totp_gui::TotpFormMode::Enroll,
+                )));
+            } else if vl.totp_verify_btn.contains(pt) {
+                app.dialog = Some(Dialog::Totp(totp_gui::TotpEntryForm::new(
+                    totp_gui::TotpFormMode::Verify,
+                )));
             } else if vl.passkey_btn.contains(pt) {
                 app.dialog = Some(Dialog::Info {
                     title: "Passkeys not available yet".into(),
@@ -2670,44 +3006,80 @@ fn main() {
                 modifiers,
                 ..
             }) => {
-                // Accessibility keyboard first: Tab/arrows move
-                // focus, Enter/Space activate the focused control
-                // through the pointer click path.
-                let a11y_key = match key {
-                    Key::Tab if modifiers.shift => Some(A11yKey::ShiftTab),
-                    Key::Tab => Some(A11yKey::Tab),
-                    Key::Left => Some(A11yKey::Left),
-                    Key::Right => Some(A11yKey::Right),
-                    Key::Up => Some(A11yKey::Up),
-                    Key::Down => Some(A11yKey::Down),
-                    Key::Home => Some(A11yKey::Home),
-                    Key::End => Some(A11yKey::End),
-                    Key::Enter => Some(A11yKey::Enter),
-                    Key::Space => Some(A11yKey::Space),
-                    Key::Char(c) if modifiers.alt => Some(A11yKey::AccessKey(c)),
-                    _ => None,
-                };
-                let mut handled = false;
-                if let Some(k) = a11y_key {
-                    match app.a11y.handle_key(k) {
-                        A11yKeyOutcome::Activate(id) => {
-                            activate_a11y(&mut app, &id, w as f32, h as f32);
-                            handled = true;
-                        }
-                        A11yKeyOutcome::Focused(_) | A11yKeyOutcome::Trapped => handled = true,
-                        A11yKeyOutcome::Unhandled => {}
-                    }
-                }
-                if !handled {
+                // TOTP entry dialog owns the keyboard while open:
+                // typed characters go to the focused field (never
+                // to page shortcuts like 1-5 or r), Tab cycles
+                // fields, Enter submits, Escape cancels and wipes.
+                if matches!(app.dialog, Some(Dialog::Totp(_))) {
                     match key {
                         Key::Escape => app.dialog = None,
-                        Key::Char('1') => app.page = Page::Overview,
-                        Key::Char('2') => app.page = Page::Scan,
-                        Key::Char('3') => app.page = Page::Privacy,
-                        Key::Char('4') => app.page = Page::Agent,
-                        Key::Char('5') => app.page = Page::Vault,
-                        Key::Char('r') | Key::F(5) => app.refresh(),
-                        _ => dirty = false,
+                        Key::Enter => app.submit_totp_form(),
+                        Key::Tab => {
+                            if let Some(Dialog::Totp(form)) = &mut app.dialog {
+                                if modifiers.shift {
+                                    form.focus_prev();
+                                } else {
+                                    form.focus_next();
+                                }
+                            }
+                        }
+                        Key::Backspace => {
+                            if let Some(Dialog::Totp(form)) = &mut app.dialog {
+                                form.backspace();
+                            }
+                        }
+                        Key::Space => {
+                            if let Some(Dialog::Totp(form)) = &mut app.dialog {
+                                form.push_char(' ');
+                            }
+                        }
+                        Key::Char(c) if !modifiers.ctrl && !modifiers.alt && !modifiers.meta => {
+                            if let Some(Dialog::Totp(form)) = &mut app.dialog {
+                                form.push_char(c);
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    // Accessibility keyboard first: Tab/arrows move
+                    // focus, Enter/Space activate the focused control
+                    // through the pointer click path.
+                    let a11y_key = match key {
+                        Key::Tab if modifiers.shift => Some(A11yKey::ShiftTab),
+                        Key::Tab => Some(A11yKey::Tab),
+                        Key::Left => Some(A11yKey::Left),
+                        Key::Right => Some(A11yKey::Right),
+                        Key::Up => Some(A11yKey::Up),
+                        Key::Down => Some(A11yKey::Down),
+                        Key::Home => Some(A11yKey::Home),
+                        Key::End => Some(A11yKey::End),
+                        Key::Enter => Some(A11yKey::Enter),
+                        Key::Space => Some(A11yKey::Space),
+                        Key::Char(c) if modifiers.alt => Some(A11yKey::AccessKey(c)),
+                        _ => None,
+                    };
+                    let mut handled = false;
+                    if let Some(k) = a11y_key {
+                        match app.a11y.handle_key(k) {
+                            A11yKeyOutcome::Activate(id) => {
+                                activate_a11y(&mut app, &id, w as f32, h as f32);
+                                handled = true;
+                            }
+                            A11yKeyOutcome::Focused(_) | A11yKeyOutcome::Trapped => handled = true,
+                            A11yKeyOutcome::Unhandled => {}
+                        }
+                    }
+                    if !handled {
+                        match key {
+                            Key::Escape => app.dialog = None,
+                            Key::Char('1') => app.page = Page::Overview,
+                            Key::Char('2') => app.page = Page::Scan,
+                            Key::Char('3') => app.page = Page::Privacy,
+                            Key::Char('4') => app.page = Page::Agent,
+                            Key::Char('5') => app.page = Page::Vault,
+                            Key::Char('r') | Key::F(5) => app.refresh(),
+                            _ => dirty = false,
+                        }
                     }
                 }
             }
