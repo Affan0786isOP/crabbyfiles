@@ -21,7 +21,7 @@
 use crate::exec::{
     execute, CommandPlan, ExecError, ExecMode, ExecOutcome, PlanKind, DEFAULT_CAPTURE_CAP,
 };
-use crate::textfmt::{esc, open_store_file, refuse_symlinked_store_parent, unesc};
+use crate::textfmt::{esc, esc_display, open_store_file, refuse_symlinked_store_parent, unesc};
 use crate::vm::{GuestOs, VmState};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -98,13 +98,28 @@ pub fn parse_qcow2_header(bytes: &[u8]) -> Option<Qcow2Header> {
     if version != 2 && version != 3 {
         return None;
     }
-    let backing_offset = be_u64(bytes, 8)? as usize;
-    let backing_size = be_u32(bytes, 16)? as usize;
-    let backing_file = if backing_offset > 0 && backing_size > 0 {
-        let raw = bytes.get(backing_offset..backing_offset.checked_add(backing_size)?)?;
-        Some(String::from_utf8_lossy(raw).into_owned())
-    } else {
-        None
+    let backing_offset = be_u64(bytes, 8)?;
+    let backing_size = be_u32(bytes, 16)?;
+    // Strict backing reference: offset and size are either both
+    // zero (no backing file) or both set, the name sits after
+    // the fixed 72-byte header, within the bytes read, at most
+    // the qcow2-spec 1023 bytes, and is strict UTF-8 with no
+    // control/NUL bytes. Anything else is an unparseable header,
+    // never a lossy-mangled path or a silently dropped backing
+    // reference (which would make a chain look standalone).
+    let backing_file = match (backing_offset, backing_size) {
+        (0, 0) => None,
+        (offset, size) if offset > 72 && size > 0 && size <= 1023 => {
+            let start = usize::try_from(offset).ok()?;
+            let end = start.checked_add(size as usize)?;
+            let raw = bytes.get(start..end)?;
+            let name = std::str::from_utf8(raw).ok()?;
+            if name.is_empty() || name.chars().any(|c| c.is_control()) {
+                return None;
+            }
+            Some(name.to_string())
+        }
+        _ => return None,
     };
     Some(Qcow2Header {
         version,
@@ -132,7 +147,7 @@ pub struct ImageInspection {
 pub fn inspect_image(path: &Path) -> ImageInspection {
     let mut warnings = Vec::new();
     let ext_format = ImageFormat::from_extension(path);
-    let Ok(meta) = path.metadata() else {
+    let Ok(meta) = path.symlink_metadata() else {
         return ImageInspection {
             path: path.to_path_buf(),
             exists: false,
@@ -143,13 +158,46 @@ pub fn inspect_image(path: &Path) -> ImageInspection {
             warnings: vec![format!("image {} does not exist", path.display())],
         };
     };
-    // Read enough to cover the header + backing-file name.
-    let head = crate::textfmt::open_regular_file(path)
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        warnings.push(format!(
+            "image {} is {}; refusing to follow or open it",
+            path.display(),
+            if meta.file_type().is_symlink() {
+                "a symlink"
+            } else {
+                "not a regular file"
+            }
+        ));
+        return ImageInspection {
+            path: path.to_path_buf(),
+            exists: true,
+            format: ext_format,
+            format_verified: false,
+            size_on_disk_bytes: meta.len(),
+            qcow2: None,
+            warnings,
+        };
+    }
+    // Read enough to cover the header + backing-file name, in a
+    // bounded loop: a single read() may return short (pipe-like
+    // filesystems, signals), which would truncate the backing
+    // name and misparse the header. open_store_file is
+    // O_NOFOLLOW, so a symlink swapped in after the probe above
+    // is refused rather than followed.
+    let head = crate::textfmt::open_store_file(path, "disk image")
         .and_then(|mut f| {
             use std::io::Read;
             let mut buf = vec![0u8; 64 * 1024];
-            let n = f.read(&mut buf)?;
-            buf.truncate(n);
+            let mut filled = 0usize;
+            while filled < buf.len() {
+                match f.read(&mut buf[filled..]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            buf.truncate(filled);
             Ok(buf)
         })
         .unwrap_or_default();
@@ -209,9 +257,44 @@ pub fn validate_backing_chain(path: &Path) -> Result<Vec<PathBuf>, String> {
                 "backing chain deeper than {MAX_DEPTH} images; flatten with qemu-img convert"
             ));
         }
+        // Every chain element must itself be a regular,
+        // non-empty, non-symlink file: a symlinked, directory,
+        // fifo, or empty backing element is refused, never
+        // followed or treated as a standalone image.
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "backing image {} is a symlink; refusing to follow it",
+                    current.display()
+                ));
+            }
+            Ok(meta) if !meta.is_file() => {
+                return Err(format!(
+                    "backing image {} is not a regular file",
+                    current.display()
+                ));
+            }
+            Ok(meta) if meta.len() == 0 => {
+                return Err(format!("backing image {} is empty", current.display()));
+            }
+            Ok(_) => {}
+            Err(_) => {
+                return Err(format!("backing image {} is missing", current.display()));
+            }
+        }
         let inspection = inspect_image(&current);
         if !inspection.exists {
             return Err(format!("backing image {} is missing", current.display()));
+        }
+        // A file claiming qcow2 (extension) whose header does
+        // not parse — including a strict-backing refusal above —
+        // breaks the chain; it does not end it as if standalone.
+        if ImageFormat::from_extension(&current) == ImageFormat::Qcow2 && inspection.qcow2.is_none()
+        {
+            return Err(format!(
+                "backing image {} has an unparseable qcow2 header",
+                current.display()
+            ));
         }
         chain.push(canonical);
         match inspection.qcow2.and_then(|h| h.backing_file) {
@@ -290,12 +373,27 @@ pub struct Snapshot {
 
 /// Snapshot names become qemu-img tags: keep them conservative.
 pub fn valid_snapshot_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
+    // Must start alphanumeric: a leading `-` would parse as a
+    // qemu-img option, and a leading `.`/`..` reads as a path
+    // component in every tool that echoes the tag.
+    name.len() <= 64
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        && !name.contains("..")
 }
+
+/// Registry entry caps: `add_*` duplicate checks and
+/// `validate_tree` are linear/quadratic in entry count, so an
+/// uncapped hand-edited registry (up to the 1 MiB file cap,
+/// tens of thousands of tiny lines) could hang every load.
+/// These bounds are far beyond plausible use.
+pub const MAX_REGISTERED_IMAGES: usize = 256;
+pub const MAX_REGISTERED_SNAPSHOTS: usize = 1024;
 
 #[derive(Clone, Debug, Default)]
 pub struct VmImageRegistry {
@@ -333,6 +431,11 @@ impl VmImageRegistry {
     }
 
     pub fn add_image(&mut self, image: VmImage) -> Result<(), String> {
+        if self.images.len() >= MAX_REGISTERED_IMAGES {
+            return Err(format!(
+                "image registry is full ({MAX_REGISTERED_IMAGES} images); remove one first"
+            ));
+        }
         if image.id.is_empty() {
             return Err("image id is empty".into());
         }
@@ -350,6 +453,11 @@ impl VmImageRegistry {
     }
 
     pub fn add_snapshot(&mut self, snapshot: Snapshot) -> Result<(), String> {
+        if self.snapshots.len() >= MAX_REGISTERED_SNAPSHOTS {
+            return Err(format!(
+                "snapshot registry is full ({MAX_REGISTERED_SNAPSHOTS} snapshots); remove one first"
+            ));
+        }
         if !valid_snapshot_name(&snapshot.name) {
             return Err(format!(
                 "snapshot name {:?} must be [A-Za-z0-9._-], max 64 chars",
@@ -588,7 +696,7 @@ impl VmImageRegistry {
                 out.push(format!(
                     "image {:?} ({}) is missing",
                     image.id,
-                    image.path.display()
+                    esc_display(&image.path.to_string_lossy())
                 ));
             }
         }
@@ -598,7 +706,7 @@ impl VmImageRegistry {
                     out.push(format!(
                         "snapshot {:?} overlay {} is missing",
                         snap.id,
-                        overlay.display()
+                        esc_display(&overlay.to_string_lossy())
                     ));
                 }
             }
@@ -648,7 +756,103 @@ pub fn load_image_registry_file(path: &Path) -> std::io::Result<(VmImageRegistry
 /// mirroring the prefix registry: writing through a symlink
 /// could clobber an unrelated file, and the registry records
 /// local paths.
+/// Re-validate a registry about to be saved. The fields are
+/// reachable through `parse`/hand construction, so save is the
+/// last gate: entry caps, duplicate ids/paths, snapshot tree
+/// validity, snapshot-name rules, and non-UTF-8 paths (which
+/// `to_text` would lossy-mangle into a different path) are all
+/// refused, as is a serialized form over the load cap (saving
+/// a file the loader then refuses would strand the registry).
+fn validate_image_registry_for_save(registry: &VmImageRegistry) -> std::io::Result<String> {
+    let invalid = |msg: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg);
+    if registry.images.len() > MAX_REGISTERED_IMAGES {
+        return Err(invalid(format!(
+            "image registry holds {} images (max {MAX_REGISTERED_IMAGES}); refusing to save",
+            registry.images.len()
+        )));
+    }
+    if registry.snapshots.len() > MAX_REGISTERED_SNAPSHOTS {
+        return Err(invalid(format!(
+            "image registry holds {} snapshots (max {MAX_REGISTERED_SNAPSHOTS}); refusing to save",
+            registry.snapshots.len()
+        )));
+    }
+    for (i, image) in registry.images.iter().enumerate() {
+        if image.id.is_empty() {
+            return Err(invalid("image id is empty; refusing to save".into()));
+        }
+        if image.path.to_str().is_none() {
+            return Err(invalid(format!(
+                "image {:?} path is not valid UTF-8; refusing to save it lossy",
+                image.id
+            )));
+        }
+        if registry.images[..i]
+            .iter()
+            .any(|other| other.id == image.id || other.path == image.path)
+        {
+            return Err(invalid(format!(
+                "image {:?} duplicates an earlier id or path; refusing to save",
+                image.id
+            )));
+        }
+    }
+    for (i, snap) in registry.snapshots.iter().enumerate() {
+        if !valid_snapshot_name(&snap.name) {
+            return Err(invalid(format!(
+                "snapshot {:?} has invalid name {:?}; refusing to save",
+                snap.id, snap.name
+            )));
+        }
+        if registry.image(&snap.image_id).is_none() {
+            return Err(invalid(format!(
+                "snapshot {:?} references unregistered image {:?}; refusing to save",
+                snap.id, snap.image_id
+            )));
+        }
+        if registry.snapshots[..i]
+            .iter()
+            .any(|other| other.id == snap.id)
+        {
+            return Err(invalid(format!(
+                "snapshot {:?} duplicates an earlier id; refusing to save",
+                snap.id
+            )));
+        }
+        if snap.kind == SnapshotKind::ExternalOverlay && snap.overlay_path.is_none() {
+            return Err(invalid(format!(
+                "external overlay snapshot {:?} has no overlay path; refusing to save",
+                snap.id
+            )));
+        }
+        if let Some(overlay) = &snap.overlay_path {
+            if overlay.to_str().is_none() {
+                return Err(invalid(format!(
+                    "snapshot {:?} overlay path is not valid UTF-8; refusing to save it lossy",
+                    snap.id
+                )));
+            }
+        }
+    }
+    let tree_errors = registry.validate_tree();
+    if !tree_errors.is_empty() {
+        return Err(invalid(format!(
+            "snapshot tree is invalid ({}); refusing to save",
+            tree_errors.join("; ")
+        )));
+    }
+    let text = registry.to_text();
+    if text.len() as u64 > MAX_IMAGE_REGISTRY_BYTES {
+        return Err(invalid(format!(
+            "serialized image registry is {} bytes, over the {MAX_IMAGE_REGISTRY_BYTES}-byte load cap; refusing to save",
+            text.len()
+        )));
+    }
+    Ok(text)
+}
+
 pub fn save_image_registry_file(path: &Path, registry: &VmImageRegistry) -> std::io::Result<()> {
+    let text = validate_image_registry_for_save(registry)?;
     refuse_symlinked_store_parent(path, "image registry")?;
     if let Ok(meta) = std::fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
@@ -671,6 +875,11 @@ pub fn save_image_registry_file(path: &Path, registry: &VmImageRegistry) -> std:
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "registry".to_string());
     let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    // Cleanup removes only the temp file this call created
+    // (identity-pinned at creation): a pre-existing temp path
+    // (planted, or another process's) makes create_new fail and
+    // must survive untouched.
+    let mut created: Option<(u64, u64)> = None;
     let write = (|| -> std::io::Result<()> {
         use std::io::Write;
         let mut opts = std::fs::OpenOptions::new();
@@ -681,13 +890,40 @@ pub fn save_image_registry_file(path: &Path, registry: &VmImageRegistry) -> std:
             opts.mode(0o600);
         }
         let mut file = opts.open(&tmp)?;
-        file.write_all(registry.to_text().as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let Ok(meta) = file.metadata() {
+                created = Some((meta.dev(), meta.ino()));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            created = Some((0, 0));
+        }
+        file.write_all(text.as_bytes())?;
         file.sync_all()?;
         drop(file);
         std::fs::rename(&tmp, path)
     })();
     if write.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+        if let Some(identity) = created {
+            #[cfg(unix)]
+            let still_ours = {
+                use std::os::unix::fs::MetadataExt;
+                std::fs::symlink_metadata(&tmp)
+                    .map(|m| !m.file_type().is_symlink() && (m.dev(), m.ino()) == identity)
+                    .unwrap_or(false)
+            };
+            #[cfg(not(unix))]
+            let still_ours = {
+                let _ = identity;
+                true
+            };
+            if still_ours {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        }
     }
     write
 }
@@ -738,8 +974,20 @@ pub fn register_image_path(
             .map_err(|e| format!("cannot resolve relative image path: {e}"))?
             .join(path)
     };
-    match std::fs::metadata(&absolute) {
-        Ok(meta) if meta.is_file() => {}
+    match std::fs::symlink_metadata(&absolute) {
+        Ok(meta) if meta.is_file() && meta.len() > 0 => {}
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "refusing to register {}: it is a symlink; register the real file",
+                absolute.display()
+            ));
+        }
+        Ok(meta) if meta.is_file() => {
+            return Err(format!(
+                "refusing to register {}: file is empty",
+                absolute.display()
+            ));
+        }
         Ok(_) => {
             return Err(format!(
                 "refusing to register {}: not a regular file",
@@ -1052,18 +1300,29 @@ pub fn plan_resize_image(
     qemu_img: &str,
 ) -> Result<ImagePlan, Vec<String>> {
     require_stopped(state, "resize an image")?;
+    // Compare in u64 bytes: casting the current size to u32 GiB
+    // wraps past 4 TiB, which would let a shrink pose as a grow.
+    let new_bytes = u64::from(new_size_gib) * 1024 * 1024 * 1024;
+    if new_bytes > MAX_IMAGE_BYTES {
+        return Err(vec![format!(
+            "refusing to resize to {new_size_gib} GiB: over the {} TiB maximum (unit mistake?)",
+            MAX_IMAGE_BYTES / (1024 * 1024 * 1024 * 1024)
+        )]);
+    }
     let inspection = inspect_image(&image.path);
-    let current_gib = inspection
-        .qcow2
-        .as_ref()
-        .map(|h| (h.virtual_size_bytes / (1024 * 1024 * 1024)) as u32);
-    if let Some(current) = current_gib {
-        if new_size_gib <= current {
-            return Err(vec![format!(
-                "refusing to shrink (or keep) image at {new_size_gib} GiB \
-                 from {current} GiB; shrinking can destroy the guest filesystem"
-            )]);
-        }
+    let Some(header) = &inspection.qcow2 else {
+        return Err(vec![format!(
+            "refusing to resize {}: qcow2 header does not parse, so the \
+             current virtual size is unknown and grow-only cannot be proven",
+            image.path.display()
+        )]);
+    };
+    if new_bytes <= header.virtual_size_bytes {
+        return Err(vec![format!(
+            "refusing to shrink (or keep) image at {new_size_gib} GiB \
+             from {} bytes; shrinking can destroy the guest filesystem",
+            header.virtual_size_bytes
+        )]);
     }
     Ok(ImagePlan {
         argv: Some(vec![
@@ -1076,11 +1335,7 @@ pub fn plan_resize_image(
             "qemu-img argv plan; runs only on explicit confirmation".into(),
             "After resizing, extend the partition inside the guest".into(),
         ],
-        warnings: if current_gib.is_none() {
-            vec!["current virtual size unknown (header unreadable); grow-only check skipped".into()]
-        } else {
-            Vec::new()
-        },
+        warnings: Vec::new(),
     })
 }
 
@@ -1260,13 +1515,31 @@ pub fn image_command_plan(plan: &ImagePlan) -> Result<CommandPlan, ExecError> {
             "qemu-img argv does not match the planned {want} shape: {argv:?}"
         ))
     };
+    // Spawn gate for every image qemu-img will operate on
+    // (snapshot/overlay-backing/convert-source/resize target):
+    // symlink_metadata, regular, non-empty, non-symlink. A
+    // symlinked or empty image is refused, never followed into
+    // an unrelated file.
     let require_image = |path: &str| -> Result<(), ExecError> {
-        if Path::new(path).is_file() {
-            Ok(())
-        } else {
-            Err(ExecError::Unavailable(format!(
+        if path.is_empty() || path.chars().any(|c| c.is_control()) {
+            return Err(ExecError::InvalidPlan(format!(
+                "image path {path:?} is empty or contains control characters"
+            )));
+        }
+        match Path::new(path).symlink_metadata() {
+            Ok(meta) if meta.file_type().is_symlink() => Err(ExecError::InvalidPlan(format!(
+                "image {path} is a symlink; refusing to run qemu-img through it"
+            ))),
+            Ok(meta) if !meta.is_file() => Err(ExecError::InvalidPlan(format!(
+                "image {path} is not a regular file; refusing to run qemu-img against it"
+            ))),
+            Ok(meta) if meta.len() == 0 => Err(ExecError::InvalidPlan(format!(
+                "image {path} is empty; refusing to run qemu-img against it"
+            ))),
+            Ok(_) => Ok(()),
+            Err(_) => Err(ExecError::Unavailable(format!(
                 "image {path} does not exist; not running qemu-img against a guess"
-            )))
+            ))),
         }
     };
     let require_fresh_dest = |path: &str| -> Result<(), ExecError> {
@@ -1360,8 +1633,35 @@ pub fn image_command_plan(plan: &ImagePlan) -> Result<CommandPlan, ExecError> {
                 .and_then(|n| n.parse::<u64>().ok())
                 .filter(|n| *n > 0)
                 .ok_or_else(|| bad_shape("resize <image> <n>G"))?;
-            let _ = gib;
             require_image(&argv[2])?;
+            // Re-inspect at spawn: grow-only is proven against
+            // the header as it is now, in u64 bytes (a u32 GiB
+            // cast wraps past 4 TiB), under the maximum cap, and
+            // refused when the header does not parse.
+            let new_bytes = gib
+                .checked_mul(1024 * 1024 * 1024)
+                .ok_or_else(|| bad_shape("resize <image> <n>G"))?;
+            if new_bytes > MAX_IMAGE_BYTES {
+                return Err(ExecError::InvalidPlan(format!(
+                    "refusing to resize to {gib} GiB: over the {} TiB maximum",
+                    MAX_IMAGE_BYTES / (1024 * 1024 * 1024 * 1024)
+                )));
+            }
+            let inspection = inspect_image(Path::new(&argv[2]));
+            let Some(header) = &inspection.qcow2 else {
+                return Err(ExecError::InvalidPlan(format!(
+                    "refusing to resize {}: qcow2 header does not parse, so \
+                     grow-only cannot be proven",
+                    argv[2]
+                )));
+            };
+            if new_bytes <= header.virtual_size_bytes {
+                return Err(ExecError::InvalidPlan(format!(
+                    "refusing to shrink (or keep) image at {gib} GiB from {} bytes; \
+                     shrinking can destroy the guest filesystem",
+                    header.virtual_size_bytes
+                )));
+            }
         }
         other => {
             return Err(ExecError::InvalidPlan(format!(
@@ -2192,6 +2492,286 @@ mod tests {
         assert_eq!(removed.id, "windows-apps-2");
         assert!(reg.remove_image("windows-apps-2").is_err());
         assert!(dir.join("win.qcow2").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn spawn_gate_and_chain_refuse_symlink_empty_and_bad_backing() {
+        let dir = fixture_dir("vmimage-gate");
+        std::fs::write(dir.join("base.qcow2"), qcow2_bytes(64, None)).unwrap();
+        std::fs::write(dir.join("win.qcow2"), qcow2_bytes(64, Some("base.qcow2"))).unwrap();
+        assert_eq!(
+            validate_backing_chain(&dir.join("win.qcow2"))
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // Symlinked / empty / directory backing elements refuse.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("base.qcow2"), dir.join("link.qcow2")).unwrap();
+            std::fs::write(
+                dir.join("via-link.qcow2"),
+                qcow2_bytes(64, Some("link.qcow2")),
+            )
+            .unwrap();
+            let err = validate_backing_chain(&dir.join("via-link.qcow2")).unwrap_err();
+            assert!(err.contains("symlink"), "{err}");
+            // Symlinked image itself: chain and spawn gate refuse.
+            assert!(validate_backing_chain(&dir.join("link.qcow2")).is_err());
+            let plan = ImagePlan {
+                argv: Some(vec![
+                    "/usr/bin/qemu-img".into(),
+                    "snapshot".into(),
+                    "-c".into(),
+                    "snap1".into(),
+                    dir.join("link.qcow2").display().to_string(),
+                ]),
+                steps: Vec::new(),
+                warnings: Vec::new(),
+            };
+            assert!(image_command_plan(&plan).is_err());
+            // FIFO backing refuses instead of blocking.
+            let fifo = dir.join("fifo.qcow2");
+            let made = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .map(|st| st.success())
+                .unwrap_or(false);
+            if made {
+                std::fs::write(
+                    dir.join("via-fifo.qcow2"),
+                    qcow2_bytes(64, Some("fifo.qcow2")),
+                )
+                .unwrap();
+                assert!(validate_backing_chain(&dir.join("via-fifo.qcow2")).is_err());
+            }
+        }
+        std::fs::write(dir.join("empty.qcow2"), b"").unwrap();
+        std::fs::write(
+            dir.join("via-empty.qcow2"),
+            qcow2_bytes(64, Some("empty.qcow2")),
+        )
+        .unwrap();
+        assert!(validate_backing_chain(&dir.join("via-empty.qcow2")).is_err());
+        std::fs::create_dir_all(dir.join("dir.qcow2")).unwrap();
+        std::fs::write(
+            dir.join("via-dir.qcow2"),
+            qcow2_bytes(64, Some("dir.qcow2")),
+        )
+        .unwrap();
+        assert!(validate_backing_chain(&dir.join("via-dir.qcow2")).is_err());
+        // Empty image at the spawn gate (convert source).
+        let plan = ImagePlan {
+            argv: Some(vec![
+                "/usr/bin/qemu-img".into(),
+                "convert".into(),
+                "-O".into(),
+                "qcow2".into(),
+                dir.join("empty.qcow2").display().to_string(),
+                dir.join("clone.qcow2").display().to_string(),
+            ]),
+            steps: Vec::new(),
+            warnings: Vec::new(),
+        };
+        assert!(image_command_plan(&plan).is_err());
+
+        // Strict backing header: offset inside the fixed header,
+        // size without offset, non-UTF-8, and control bytes all
+        // make the header unparseable (not lossy / not dropped).
+        let mut bad = qcow2_bytes(64, Some("base.qcow2"));
+        bad[8..16].copy_from_slice(&40u64.to_be_bytes());
+        assert!(parse_qcow2_header(&bad).is_none());
+        let mut bad = qcow2_bytes(64, Some("base.qcow2"));
+        bad[8..16].copy_from_slice(&0u64.to_be_bytes());
+        assert!(parse_qcow2_header(&bad).is_none());
+        let mut bad = qcow2_bytes(64, Some("base.qcow2"));
+        bad[512] = 0xff;
+        assert!(parse_qcow2_header(&bad).is_none());
+        let mut bad = qcow2_bytes(64, Some("base.qcow2"));
+        bad[513] = 0;
+        assert!(parse_qcow2_header(&bad).is_none());
+        let mut bad = qcow2_bytes(64, Some("base.qcow2"));
+        bad[16..20].copy_from_slice(&4096u32.to_be_bytes());
+        assert!(parse_qcow2_header(&bad).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resize_gate_u64_cap_and_unparseable_and_snapshot_names() {
+        let dir = fixture_dir("vmimage-resize");
+        // 5 TiB current: a u32-GiB cast wraps to 1024, so 2048 GiB
+        // must still refuse as a shrink.
+        std::fs::write(dir.join("big.qcow2"), qcow2_bytes(5 * 1024, None)).unwrap();
+        // Fake qemu-img binary: the exec harness requires an
+        // existing absolute program.
+        let fake = dir.join("qemu-img");
+        std::fs::write(&fake, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let resize_plan = |path: &Path, gib: u64| ImagePlan {
+            argv: Some(vec![
+                fake.display().to_string(),
+                "resize".into(),
+                path.display().to_string(),
+                format!("{gib}G"),
+            ]),
+            steps: Vec::new(),
+            warnings: Vec::new(),
+        };
+        assert!(image_command_plan(&resize_plan(&dir.join("big.qcow2"), 2048)).is_err());
+        image_command_plan(&resize_plan(&dir.join("big.qcow2"), 6 * 1024))
+            .unwrap_or_else(|e| panic!("6 TiB grow must pass the gate: {e}"));
+        // Over the 16 TiB cap refuses even though it grows.
+        assert!(image_command_plan(&resize_plan(&dir.join("big.qcow2"), 17 * 1024)).is_err());
+        // Unparseable header refuses at the gate and in the planner.
+        std::fs::write(dir.join("text.qcow2"), b"not a qcow2 image at all......").unwrap();
+        assert!(image_command_plan(&resize_plan(&dir.join("text.qcow2"), 128)).is_err());
+        let image = VmImage {
+            id: "text".into(),
+            name: "Text".into(),
+            path: dir.join("text.qcow2"),
+            guest: GuestOs::Linux,
+            created_unix: 1,
+            notes: String::new(),
+        };
+        assert!(plan_resize_image(&image, 128, VmState::Stopped, "qemu-img").is_err());
+        let big = VmImage {
+            path: dir.join("big.qcow2"),
+            ..image.clone()
+        };
+        assert!(plan_resize_image(&big, 2048, VmState::Stopped, "qemu-img").is_err());
+        assert!(plan_resize_image(&big, 17 * 1024, VmState::Stopped, "qemu-img").is_err());
+
+        for bad in ["-evil", ".hidden", "..", ".", "-"] {
+            assert!(!valid_snapshot_name(bad), "{bad}");
+        }
+        for good in ["snap1", "a.b-c_d", "9lives"] {
+            assert!(valid_snapshot_name(good), "{good}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn registry_caps_and_save_revalidation_and_tmp_cleanup() {
+        let dir = fixture_dir("vmimage-caps");
+        let mut reg = VmImageRegistry::new();
+        for n in 0..MAX_REGISTERED_IMAGES {
+            reg.add_image(VmImage {
+                id: format!("img{n}"),
+                name: format!("Image {n}"),
+                path: dir.join(format!("img{n}.qcow2")),
+                guest: GuestOs::Linux,
+                created_unix: 1,
+                notes: String::new(),
+            })
+            .unwrap();
+        }
+        assert!(reg
+            .add_image(VmImage {
+                id: "one-too-many".into(),
+                name: "Overflow".into(),
+                path: dir.join("overflow.qcow2"),
+                guest: GuestOs::Linux,
+                created_unix: 1,
+                notes: String::new(),
+            })
+            .is_err());
+        // Parse of an over-cap text stops at the cap (skipped
+        // counted) instead of materializing unbounded entries.
+        let (parsed, skipped) = VmImageRegistry::parse(&reg.to_text());
+        assert_eq!(parsed.images().len(), MAX_REGISTERED_IMAGES);
+        assert_eq!(skipped, 0);
+
+        // Snapshot cap likewise.
+        let mut snaps = VmImageRegistry::new();
+        snaps
+            .add_image(VmImage {
+                id: "win".into(),
+                name: "Win".into(),
+                path: dir.join("win.qcow2"),
+                guest: GuestOs::Windows,
+                created_unix: 1,
+                notes: String::new(),
+            })
+            .unwrap();
+        for n in 0..MAX_REGISTERED_SNAPSHOTS {
+            snaps
+                .add_snapshot(Snapshot {
+                    id: format!("s{n}"),
+                    image_id: "win".into(),
+                    name: format!("snap{n}"),
+                    parent: None,
+                    kind: SnapshotKind::Internal,
+                    overlay_path: None,
+                    created_unix: 1,
+                    description: String::new(),
+                })
+                .unwrap();
+        }
+        assert!(snaps
+            .add_snapshot(Snapshot {
+                id: "overflow".into(),
+                image_id: "win".into(),
+                name: "overflow".into(),
+                parent: None,
+                kind: SnapshotKind::Internal,
+                overlay_path: None,
+                created_unix: 1,
+                description: String::new(),
+            })
+            .is_err());
+
+        // Save revalidates: non-UTF-8 path refused, not lossy.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let mut bad = VmImageRegistry::new();
+            bad.add_image(VmImage {
+                id: "bad".into(),
+                name: "Bad".into(),
+                path: PathBuf::from(std::ffi::OsString::from_vec(vec![b'/', 0xff, b'.', b'q'])),
+                guest: GuestOs::Linux,
+                created_unix: 1,
+                notes: String::new(),
+            })
+            .unwrap();
+            assert!(save_image_registry_file(&dir.join("reg.txt"), &bad).is_err());
+            assert!(!dir.join("reg.txt").exists());
+        }
+        // Serialized size over the load cap refuses.
+        let mut huge = VmImageRegistry::new();
+        huge.add_image(VmImage {
+            id: "huge".into(),
+            name: "Huge".into(),
+            path: dir.join("huge.qcow2"),
+            guest: GuestOs::Linux,
+            created_unix: 1,
+            notes: "x".repeat(MAX_IMAGE_REGISTRY_BYTES as usize),
+        })
+        .unwrap();
+        assert!(save_image_registry_file(&dir.join("reg.txt"), &huge).is_err());
+
+        // A pre-existing temp path is not removed by a failed save.
+        let target = dir.join("reg2.txt");
+        let tmp = dir.join(format!(".reg2.txt.tmp-{}", std::process::id()));
+        std::fs::write(&tmp, b"planted").unwrap();
+        let mut small = VmImageRegistry::new();
+        small
+            .add_image(VmImage {
+                id: "a".into(),
+                name: "A".into(),
+                path: dir.join("a.qcow2"),
+                guest: GuestOs::Linux,
+                created_unix: 1,
+                notes: String::new(),
+            })
+            .unwrap();
+        assert!(save_image_registry_file(&target, &small).is_err());
+        assert_eq!(std::fs::read(&tmp).unwrap(), b"planted");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

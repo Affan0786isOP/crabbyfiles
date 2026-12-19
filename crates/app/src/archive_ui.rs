@@ -17,11 +17,15 @@
 //! prompt is restored for retry with the destination unchanged.
 //!
 //! Honest limits: the whole archive is read into memory (the core
-//! archive API is slice-based), opening an archive and opening
-//! one entry inside it still decode synchronously, and a single
-//! huge entry (or a solid 7z folder, or the final compression
-//! pass) cannot be interrupted mid-entry — cancellation lands
-//! at the next entry boundary. Extraction overwrites same-named files without
+//! archive API is slice-based). Opening an archive (read +
+//! listing decode, RAR volume-set load included) and opening
+//! one entry inside it run on the same worker behind the same
+//! modal progress dialog; cancellation is checked before and
+//! after the decode, so a single huge entry (or a solid 7z
+//! folder, or the final compression pass) cannot be
+//! interrupted mid-entry — the dialog says so, and a cancel
+//! requested during the decode discards the result instead of
+//! opening it. Extraction overwrites same-named files without
 //! prompting (like `unzip -o`); symlink/device entries are shown but
 //! never created on disk. RAR5 and RAR4 archives browse and extract
 //! stored and compressed entries (RAR4 compressed is unpack
@@ -48,7 +52,9 @@
 //! store exactly are named in the status line, never silently
 //! claimed as restored.
 
-use crate::explorer_depth::{draw_job_progress, spawn_job, JobPoll, JobWorker, ProgressUnit};
+use crate::explorer_depth::{
+    draw_job_progress, spawn_job, wrap_two_lines, JobPoll, JobWorker, ProgressUnit,
+};
 use crate::*;
 use crabby_core::archive::{
     create_contained_dir, detect_format, extract_archive_with_password_progress_and_report,
@@ -804,19 +810,6 @@ fn rar_archive_entries(set: &crabby_core::rar::RarVolumeSet) -> Vec<ArchiveEntry
 }
 
 impl ArchiveSession {
-    fn read_entry(&self, index: usize) -> Result<Vec<u8>, ArchiveError> {
-        self.read_entry_with_password(index, None)
-    }
-    fn read_entry_with_password(
-        &self,
-        index: usize,
-        password: Option<&[u8]>,
-    ) -> Result<Vec<u8>, ArchiveError> {
-        match &self.rar_set {
-            Some(set) => set.read_entry_with_password(index, password),
-            None => read_archive_entry_with_password(&self.data, index, password),
-        }
-    }
     fn refresh_rows(&mut self) {
         self.rows = rows_for(&self.entries, &self.dir);
         let live: HashSet<&str> = self.rows.iter().map(|r| r.full.as_str()).collect();
@@ -857,11 +850,11 @@ pub(crate) enum ArchivePending {
     Open {
         path: PathBuf,
         display: String,
-        format: ArchiveFormat,
         data: Arc<[u8]>,
     },
-    /// Open a header-encrypted RAR (volume set beside `path`).
-    OpenRar { path: PathBuf, display: String },
+    /// Open an archive file from disk (first attempt, or the
+    /// password retry of one).
+    OpenFile { path: PathBuf, display: String },
     /// Open one entry of the current session.
     OpenEntry { index: usize, name: String },
     /// Extract from the current session into `dest`.
@@ -875,7 +868,7 @@ impl ArchivePending {
     fn archive_name(&self, session: Option<&ArchiveSession>) -> String {
         match self {
             ArchivePending::Open { display, .. } => display.clone(),
-            ArchivePending::OpenRar { display, .. } => display.clone(),
+            ArchivePending::OpenFile { display, .. } => display.clone(),
             ArchivePending::OpenEntry { .. } | ArchivePending::Extract { .. } => {
                 session.map(|s| s.display.clone()).unwrap_or_default()
             }
@@ -936,6 +929,40 @@ pub(crate) enum ArchiveJob {
     /// Extract an archive file without opening it first; the
     /// worker reads and lists it.
     ExtractFile { path: PathBuf, dest: PathBuf },
+    /// Open an archive file for browsing; the worker reads it
+    /// whole and decodes the listing (RAR: loads the volume
+    /// set beside it).
+    Open { path: PathBuf, display: String },
+    /// Open a nested archive whose bytes are already in memory
+    /// (an entry of the current session); `path` is the temp
+    /// copy the worker writes first (RAR volume loading and
+    /// the session's on-disk path need a real file).
+    OpenBytes {
+        path: PathBuf,
+        display: String,
+        data: Arc<[u8]>,
+    },
+    /// Decode one entry of the open session for temp-copy /
+    /// nested-archive handoff on completion.
+    OpenEntry {
+        index: usize,
+        name: String,
+        size: u64,
+        data: Arc<[u8]>,
+        rar_set: Option<crabby_core::rar::RarVolumeSet>,
+    },
+}
+
+/// A decoded archive listing ready to become the browsing
+/// session (built on the worker, applied on the UI thread).
+pub(crate) struct OpenedArchive {
+    pub path: PathBuf,
+    pub display: String,
+    pub format: ArchiveFormat,
+    pub data: Arc<[u8]>,
+    pub entries: Vec<ArchiveEntry>,
+    pub rar_set: Option<crabby_core::rar::RarVolumeSet>,
+    pub header_encrypted: bool,
 }
 
 /// Successful job result, applied on the UI thread.
@@ -945,6 +972,22 @@ pub(crate) struct ArchiveSuccess {
     pub select: Vec<PathBuf>,
     /// Also mirror the status into the browsing session.
     pub session_status: bool,
+    /// Open job: the decoded listing to browse.
+    pub opened: Option<OpenedArchive>,
+    /// Open-entry job: (entry name, decoded bytes) to hand off.
+    pub entry: Option<(String, Vec<u8>)>,
+}
+
+impl ArchiveSuccess {
+    fn plain(status: String, select: Vec<PathBuf>, session_status: bool) -> Self {
+        ArchiveSuccess {
+            status,
+            select,
+            session_status,
+            opened: None,
+            entry: None,
+        }
+    }
 }
 
 /// Typed job failure. Cancellation and the password states are
@@ -970,9 +1013,26 @@ pub(crate) struct ArchiveOutcome {
     pub session_status: bool,
 }
 
+/// Which operation a job dialog is showing (title hint and
+/// cancelled wording only; the outcome carries the facts).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArchiveJobKind {
+    Compress,
+    Extract,
+    Open,
+    OpenEntry,
+}
+
 impl ArchiveJob {
-    fn is_compress(&self) -> bool {
-        matches!(self, ArchiveJob::Compress { .. })
+    fn kind(&self) -> ArchiveJobKind {
+        match self {
+            ArchiveJob::Compress { .. } => ArchiveJobKind::Compress,
+            ArchiveJob::ExtractSession { .. } | ArchiveJob::ExtractFile { .. } => {
+                ArchiveJobKind::Extract
+            }
+            ArchiveJob::Open { .. } | ArchiveJob::OpenBytes { .. } => ArchiveJobKind::Open,
+            ArchiveJob::OpenEntry { .. } => ArchiveJobKind::OpenEntry,
+        }
     }
 
     /// Run the job (worker thread). `password` is used for this
@@ -1011,8 +1071,8 @@ impl ArchiveJob {
                     CompressFormat::SevenZip => compress_7z_progress(&paths, &dest, progress),
                 };
                 match result {
-                    Ok(count) => Ok(ArchiveSuccess {
-                        status: crate::i18n::tf(
+                    Ok(count) => Ok(ArchiveSuccess::plain(
+                        crate::i18n::tf(
                             "archive.compressed",
                             &[
                                 ("count", &crate::i18n::fmt_int(count as i64)),
@@ -1031,9 +1091,9 @@ impl ArchiveJob {
                                 ),
                             ],
                         ),
-                        select: vec![dest],
-                        session_status: false,
-                    }),
+                        vec![dest],
+                        false,
+                    )),
                     Err(CompressError::Cancelled) => {
                         Err(ArchiveFailure::Cancelled { written: 0, dest })
                     }
@@ -1115,8 +1175,169 @@ impl ArchiveJob {
                 })();
                 extract_outcome(result, &dest, Some(&name))
             }
+            ArchiveJob::Open { path, display } => {
+                open_archive_job(path, display, None, password, progress)
+            }
+            ArchiveJob::OpenBytes {
+                path,
+                display,
+                data,
+            } => open_archive_job(path, display, Some(data), password, progress),
+            ArchiveJob::OpenEntry {
+                index,
+                name,
+                size,
+                data,
+                rar_set,
+            } => {
+                // One entry decodes as a unit: cancel is checked
+                // before the decode and again after it (a cancel
+                // requested mid-decode discards the bytes).
+                if !progress(0, size) {
+                    return Err(ArchiveFailure::Cancelled {
+                        written: 0,
+                        dest: PathBuf::new(),
+                    });
+                }
+                let result = match &rar_set {
+                    Some(set) => set.read_entry_with_password(index, password),
+                    None => read_archive_entry_with_password(&data, index, password),
+                };
+                match result {
+                    Ok(bytes) => {
+                        if !progress(size, size) {
+                            return Err(ArchiveFailure::Cancelled {
+                                written: 0,
+                                dest: PathBuf::new(),
+                            });
+                        }
+                        let mut success = ArchiveSuccess::plain(String::new(), Vec::new(), true);
+                        success.entry = Some((name, bytes));
+                        Ok(success)
+                    }
+                    Err(e) if password_required(&e) => Err(ArchiveFailure::PasswordRequired),
+                    Err(e) if wrong_password(&e) => Err(ArchiveFailure::WrongPassword),
+                    Err(e) => Err(ArchiveFailure::Message(crate::i18n::tf(
+                        "common.cannot_read",
+                        &[("name", &name), ("error", &e.to_string())],
+                    ))),
+                }
+            }
         }
     }
+}
+
+/// Worker body for open jobs: read (or write the nested temp
+/// copy), detect, decode the listing. Cancellation is checked
+/// before the read/decode and after it; a listing decode (a
+/// solid 7z folder included) is not interruptible mid-way, and
+/// a cancel requested during it discards the listing.
+fn open_archive_job(
+    path: PathBuf,
+    display: String,
+    bytes: Option<Arc<[u8]>>,
+    password: Option<&[u8]>,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<ArchiveSuccess, ArchiveFailure> {
+    let total = match &bytes {
+        Some(data) => data.len() as u64,
+        None => std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
+    };
+    let cancelled = || ArchiveFailure::Cancelled {
+        written: 0,
+        dest: PathBuf::new(),
+    };
+    if !progress(0, total) {
+        return Err(cancelled());
+    }
+    let result = open_archive_source(&path, &display, bytes, password);
+    match result {
+        Ok(opened) => {
+            if !progress(total, total) {
+                return Err(cancelled());
+            }
+            let mut success = ArchiveSuccess::plain(String::new(), Vec::new(), false);
+            success.opened = Some(opened);
+            Ok(success)
+        }
+        Err(e) if password_required(&e) => Err(ArchiveFailure::PasswordRequired),
+        Err(e) if wrong_password(&e) => Err(ArchiveFailure::WrongPassword),
+        Err(e) => Err(ArchiveFailure::Message(crate::i18n::tf(
+            "common.cannot_open",
+            &[("name", &display), ("error", &e.to_string())],
+        ))),
+    }
+}
+
+/// Read/detect/list one archive (worker thread). `bytes` is a
+/// nested archive already in memory: its temp copy at `path`
+/// is written here so RAR volume loading sees a real file.
+fn open_archive_source(
+    path: &Path,
+    display: &str,
+    bytes: Option<Arc<[u8]>>,
+    password: Option<&[u8]>,
+) -> Result<OpenedArchive, ArchiveError> {
+    let data: Arc<[u8]> = match bytes {
+        Some(data) => {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(path, &data)?;
+            data
+        }
+        None => Arc::from(std::fs::read(path)?),
+    };
+    let Some(format) = detect_format(&data) else {
+        return Err(ArchiveError::Invalid("not an archive"));
+    };
+    if format == ArchiveFormat::Rar {
+        let set = crabby_core::rar::load_rar_volume_set_with_limit_and_password(
+            path,
+            MAX_ARCHIVE_BYTES,
+            password,
+        )?;
+        let entries = rar_archive_entries(&set);
+        // Keep the set when it spans volumes, or when the opened
+        // file is not the set's first volume (entries then belong
+        // to that volume, not the bytes just read).
+        let rar_set = if set.is_multivolume()
+            || set.volume_names().first().map(|n| n.as_str()) != Some(display)
+        {
+            Some(set)
+        } else {
+            None
+        };
+        let data: Arc<[u8]> = if rar_set.is_some() {
+            Arc::from(&[][..])
+        } else {
+            data
+        };
+        return Ok(OpenedArchive {
+            path: path.to_path_buf(),
+            display: display.to_string(),
+            format,
+            data,
+            entries,
+            rar_set,
+            header_encrypted: password.is_some(),
+        });
+    }
+    let mut entries = list_archive_with_password(&data, password)?;
+    // A plain .xz/.zst/... wrapping one unnamed file:
+    // show it under the archive's stem, not "data".
+    if entries.len() == 1 && entries[0].name == "data" {
+        entries[0].name = archive_stem(display);
+    }
+    Ok(OpenedArchive {
+        path: path.to_path_buf(),
+        display: display.to_string(),
+        format,
+        data,
+        entries,
+        rar_set: None,
+        header_encrypted: password.is_some(),
+    })
 }
 
 /// Map an extraction result to the typed job outcome. `from`
@@ -1149,11 +1370,11 @@ fn extract_outcome(
             if let Some(warning) = warning {
                 status = format!("{status} — {warning}");
             }
-            Ok(ArchiveSuccess {
+            Ok(ArchiveSuccess::plain(
                 status,
-                select: report.written,
-                session_status: from.is_none(),
-            })
+                report.written,
+                from.is_none(),
+            ))
         }
         Err(ArchiveError::Cancelled { written }) => Err(ArchiveFailure::Cancelled {
             written,
@@ -1173,10 +1394,9 @@ pub(crate) struct ArchiveJobDlg {
     pub title: String,
     pub detail: String,
     pub worker: JobWorker<ArchiveOutcome>,
-    /// Compress jobs cancel to "nothing written"; extract jobs
-    /// cancel to "written files remain" (wording only — the
-    /// outcome carries the count either way).
-    pub compress: bool,
+    /// Operation kind (hint + cancelled wording only — the
+    /// outcome carries the facts either way).
+    pub kind: ArchiveJobKind,
     /// Retry context for the password flow: the pending
     /// operation (destination fixed) and, when this job is a
     /// password retry, the prompt to restore on rejection.
@@ -1190,6 +1410,10 @@ impl App {
     /// a recognized archive are reported in the status bar, and a
     /// header-encrypted archive raises the password prompt.
     pub(crate) fn try_open_archive(&mut self, path: &Path) -> bool {
+        if self.network.job.is_some() {
+            self.tab().status = crate::i18n::t("net.already_running");
+            return true;
+        }
         if self.archive.job.is_some() {
             // The progress dialog is modal; a second archive
             // operation cannot start under it.
@@ -1217,128 +1441,40 @@ impl App {
             }
             _ => {}
         }
-        let data = match std::fs::read(path) {
-            Ok(data) => data,
-            Err(e) => {
-                self.tab().status = crate::i18n::tf(
-                    "common.cannot_read",
-                    &[("name", &name), ("error", &e.to_string())],
-                );
-                return true;
-            }
-        };
-        let Some(format) = detect_format(&data) else {
-            return false; // named like an archive, isn't one
-        };
-        if format == ArchiveFormat::Rar {
-            match self.open_rar_result(path, &name, &data, None) {
-                Ok(()) => {}
-                Err(e) if password_required(&e) => {
-                    self.show_archive_prompt(ArchivePending::OpenRar {
-                        path: path.to_path_buf(),
-                        display: name.clone(),
-                    });
+        // Cheap magic sniff on the head only (ISO needs its
+        // sector-16 identifier): a file merely named like an
+        // archive still falls back to the caller's handler
+        // policy synchronously, while the full read + listing
+        // decode runs on the worker.
+        let head = {
+            use std::io::Read as _;
+            let mut buf = vec![0u8; 40 * 1024];
+            match std::fs::File::open(path).and_then(|mut f| f.read(&mut buf)) {
+                Ok(n) => {
+                    buf.truncate(n);
+                    buf
                 }
                 Err(e) => {
                     self.tab().status = crate::i18n::tf(
-                        "common.cannot_open",
+                        "common.cannot_read",
                         &[("name", &name), ("error", &e.to_string())],
                     );
+                    return true;
                 }
             }
-            return true;
-        }
-        let data: Arc<[u8]> = Arc::from(data);
-        match self.open_archive_bytes_result(path.to_path_buf(), &name, format, &data, None) {
-            Ok(()) => {}
-            Err(e) if password_required(&e) => {
-                self.show_archive_prompt(ArchivePending::Open {
-                    path: path.to_path_buf(),
-                    display: name.clone(),
-                    format,
-                    data,
-                });
-            }
-            Err(e) => {
-                self.tab().status = crate::i18n::tf(
-                    "common.cannot_open",
-                    &[("name", &name), ("error", &e.to_string())],
-                );
-            }
-        }
-        true
-    }
-
-    /// Open a RAR from disk (sequencing its volume set beside
-    /// it; a missing volume is reported by name), optionally
-    /// with the header password. `data` is the opened file's
-    /// bytes, retained for a single-volume set.
-    fn open_rar_result(
-        &mut self,
-        path: &Path,
-        name: &str,
-        data: &[u8],
-        password: Option<&[u8]>,
-    ) -> Result<(), ArchiveError> {
-        let set = crabby_core::rar::load_rar_volume_set_with_limit_and_password(
-            path,
-            MAX_ARCHIVE_BYTES,
-            password,
-        )?;
-        let entries = rar_archive_entries(&set);
-        // Keep the set when it spans volumes, or when the opened
-        // file is not the set's first volume (entries then belong
-        // to that volume, not the bytes just read).
-        let rar_set = if set.is_multivolume()
-            || set.volume_names().first().map(|n| n.as_str()) != Some(name)
-        {
-            Some(set)
-        } else {
-            None
         };
-        let data: Arc<[u8]> = if rar_set.is_some() {
-            Arc::from(&[][..])
-        } else {
-            Arc::from(data)
-        };
-        self.open_archive_session(
-            path.to_path_buf(),
-            name.to_string(),
-            ArchiveFormat::Rar,
-            data,
-            entries,
-            rar_set,
-            password.is_some(),
-        );
-        Ok(())
-    }
-
-    /// List `data` (optionally with the header password) and
-    /// open it as the browsing session.
-    fn open_archive_bytes_result(
-        &mut self,
-        path: PathBuf,
-        display: &str,
-        format: ArchiveFormat,
-        data: &Arc<[u8]>,
-        password: Option<&[u8]>,
-    ) -> Result<(), ArchiveError> {
-        let mut entries = list_archive_with_password(data, password)?;
-        // A plain .xz/.zst/... wrapping one unnamed file:
-        // show it under the archive's stem, not "data".
-        if entries.len() == 1 && entries[0].name == "data" {
-            entries[0].name = archive_stem(display);
+        if detect_format(&head).is_none() {
+            return false; // named like an archive, isn't one
         }
-        self.open_archive_session(
-            path,
-            display.to_string(),
-            format,
-            data.clone(),
-            entries,
+        self.start_archive_open_pending(
+            ArchivePending::OpenFile {
+                path: path.to_path_buf(),
+                display: name.clone(),
+            },
             None,
-            password.is_some(),
+            None,
         );
-        Ok(())
+        true
     }
 
     fn open_archive_session(
@@ -1421,7 +1557,7 @@ impl App {
     pub(crate) fn show_archive_prompt(&mut self, pending: ArchivePending) {
         let archive = pending.archive_name(self.archive.session.as_ref());
         let detail = match &pending {
-            ArchivePending::Open { .. } | ArchivePending::OpenRar { .. } => {
+            ArchivePending::Open { .. } | ArchivePending::OpenFile { .. } => {
                 crate::i18n::tf("archive.password_open", &[("name", &archive)])
             }
             ArchivePending::OpenEntry { name, .. } => crate::i18n::tf(
@@ -1441,101 +1577,82 @@ impl App {
         self.tab().status = crate::i18n::t("archive.password_status");
     }
 
-    /// Run `pending` with `password` exactly once.
-    fn run_archive_pending(
+    /// Build the open / open-entry job for `pending` and start
+    /// it. `password`/`prompt` are set when this is a prompt
+    /// retry; the first attempt passes neither and a
+    /// password-required outcome raises the prompt.
+    fn start_archive_open_pending(
         &mut self,
-        pending: &ArchivePending,
-        password: &[u8],
-    ) -> Result<(), ArchiveError> {
-        match pending {
+        pending: ArchivePending,
+        password: Option<Vec<u8>>,
+        prompt: Option<PasswordPrompt<ArchivePending>>,
+    ) {
+        let (title, detail, job) = match &pending {
+            ArchivePending::OpenFile { path, display } => (
+                crate::i18n::t("archive.opening_title"),
+                display.clone(),
+                ArchiveJob::Open {
+                    path: path.clone(),
+                    display: display.clone(),
+                },
+            ),
             ArchivePending::Open {
                 path,
                 display,
-                format,
                 data,
-            } => {
-                self.open_archive_bytes_result(path.clone(), display, *format, data, Some(password))
-            }
-            ArchivePending::OpenRar { path, display } => {
-                let data = std::fs::read(path)?;
-                self.open_rar_result(path, display, &data, Some(password))
-            }
+                ..
+            } => (
+                crate::i18n::t("archive.opening_title"),
+                display.clone(),
+                ArchiveJob::OpenBytes {
+                    path: path.clone(),
+                    display: display.clone(),
+                    data: data.clone(),
+                },
+            ),
             ArchivePending::OpenEntry { index, name } => {
-                let bytes = match &self.archive.session {
-                    Some(session) => session.read_entry_with_password(*index, Some(password))?,
-                    None => return Err(ArchiveError::Invalid("archive entry index")),
+                let Some(session) = &self.archive.session else {
+                    return;
                 };
-                self.finish_open_entry(name, bytes);
-                Ok(())
+                let size = session.entries.get(*index).map(|e| e.size).unwrap_or(0);
+                (
+                    crate::i18n::t("archive.opening_entry_title"),
+                    crate::i18n::tf(
+                        "archive.open_entry_detail",
+                        &[("name", name), ("archive", &session.display)],
+                    ),
+                    ArchiveJob::OpenEntry {
+                        index: *index,
+                        name: name.clone(),
+                        size,
+                        data: session.data.clone(),
+                        rar_set: session.rar_set.clone(),
+                    },
+                )
             }
-            // Extract pendings never run synchronously: submit
-            // starts a worker job for them (see
-            // `submit_archive_prompt`).
-            ArchivePending::Extract { .. } | ArchivePending::ExtractFile { .. } => {
-                Err(ArchiveError::Invalid("archive extract is a worker job"))
-            }
-        }
+            _ => return,
+        };
+        self.start_archive_job(title, detail, job, password, Some(pending), prompt);
     }
 
-    /// Enter / Unlock button: run the pending operation with
-    /// the typed password exactly once, scrub our copy, then
-    /// close on success, keep the prompt (error state, empty
-    /// field) on a wrong password, or close and report any
-    /// other failure honestly. A nested archive that itself
-    /// needs a password replaces the prompt during the run;
-    /// that new prompt is kept.
+    /// Enter / Unlock button: run the pending operation on the
+    /// worker with the typed password exactly once. The prompt
+    /// rides along in the job dialog so a wrong password
+    /// restores it (error state, attempt count) instead of
+    /// losing it; the password is moved into the job and
+    /// scrubbed there after use.
     pub(crate) fn submit_archive_prompt(&mut self) {
         let Some(mut prompt) = self.archive.prompt.take() else {
             return;
         };
         let pending = prompt.action().clone();
-        if matches!(
-            pending,
-            ArchivePending::Extract { .. } | ArchivePending::ExtractFile { .. }
-        ) {
-            // Extraction runs on the worker; the prompt rides
-            // along in the dialog so a wrong password restores
-            // it with its attempt count. The typed password is
-            // moved into the job and scrubbed there after use.
-            let password = prompt.take_password();
-            self.start_archive_extract_pending(pending, Some(password), Some(prompt));
-            return;
-        }
-        let mut password = prompt.take_password();
-        let result = self.run_archive_pending(&pending, &password);
-        scrub_password(&mut password);
-        match result {
-            Ok(()) => drop(prompt),
-            Err(e) if wrong_password(&e) => {
-                let attempts = prompt.reject(crate::i18n::t("archive.password_wrong"));
-                self.archive.prompt = Some(prompt);
-                self.tab().status = crate::i18n::tf(
-                    "archive.password_rejected",
-                    &[("count", &crate::i18n::fmt_int(attempts as i64))],
-                );
+        let password = prompt.take_password();
+        match pending {
+            ArchivePending::Extract { .. } | ArchivePending::ExtractFile { .. } => {
+                self.start_archive_extract_pending(pending, Some(password), Some(prompt));
             }
-            Err(e) => {
-                drop(prompt);
-                let archive = pending.archive_name(self.archive.session.as_ref());
-                let msg = match &pending {
-                    ArchivePending::Open { .. } | ArchivePending::OpenRar { .. } => {
-                        crate::i18n::tf(
-                            "common.cannot_open",
-                            &[("name", &archive), ("error", &e.to_string())],
-                        )
-                    }
-                    ArchivePending::OpenEntry { name, .. } => crate::i18n::tf(
-                        "common.cannot_read",
-                        &[("name", name), ("error", &e.to_string())],
-                    ),
-                    ArchivePending::Extract { .. } | ArchivePending::ExtractFile { .. } => {
-                        crate::i18n::tf("archive.extract_failed", &[("error", &e.to_string())])
-                    }
-                };
-                if let Some(s) = &mut self.archive.session {
-                    s.status = msg.clone();
-                }
-                self.tab().status = msg;
+            _ => {
+                self.start_archive_open_pending(pending, Some(password), Some(prompt));
             }
         }
     }
@@ -1548,7 +1665,7 @@ impl App {
         };
         let archive = prompt.action().archive_name(self.archive.session.as_ref());
         let msg = match prompt.cancel() {
-            ArchivePending::Open { .. } | ArchivePending::OpenRar { .. } => {
+            ArchivePending::Open { .. } | ArchivePending::OpenFile { .. } => {
                 crate::i18n::tf("archive.password_cancelled_open", &[("name", &archive)])
             }
             ArchivePending::OpenEntry { name, .. } => {
@@ -1762,23 +1879,22 @@ impl App {
         let Some(index) = row.index else {
             return;
         };
-        match session.read_entry(index) {
-            Ok(bytes) => self.finish_open_entry(&row.name, bytes),
-            Err(e) if password_required(&e) => {
-                self.show_archive_prompt(ArchivePending::OpenEntry {
-                    index,
-                    name: row.name.clone(),
-                });
-            }
-            Err(e) => {
-                if let Some(s) = &mut self.archive.session {
-                    s.status = crate::i18n::tf(
-                        "common.cannot_read",
-                        &[("name", &row.name), ("error", &e.to_string())],
-                    );
-                }
-            }
+        if self.archive.job.is_some() {
+            self.tab().status = crate::i18n::t("archive.already_running");
+            return;
         }
+        // Decode on the worker; completion hands the entry to
+        // the OS handler / nested-archive open, and an encrypted
+        // entry raises the password prompt from the typed
+        // outcome (retry through the worker, like extract).
+        self.start_archive_open_pending(
+            ArchivePending::OpenEntry {
+                index,
+                name: row.name.clone(),
+            },
+            None,
+            None,
+        );
     }
 
     /// Hand a decrypted/read entry to the OS handler via a temp
@@ -1786,51 +1902,21 @@ impl App {
     /// raise the password prompt).
     fn finish_open_entry(&mut self, name: &str, bytes: Vec<u8>) {
         if is_archive_name(name) {
-            if let Some(format) = detect_format(&bytes) {
-                let dir = std::env::temp_dir().join("crabbyfiles-archive");
-                let _ = std::fs::create_dir_all(&dir);
-                let temp = dir.join(name);
-                let _ = std::fs::write(&temp, &bytes);
-                if format == ArchiveFormat::Rar {
-                    match self.open_rar_result(&temp, name, &bytes, None) {
-                        Ok(()) => {}
-                        Err(e) if password_required(&e) => {
-                            self.show_archive_prompt(ArchivePending::OpenRar {
-                                path: temp,
-                                display: name.to_string(),
-                            });
-                        }
-                        Err(e) => {
-                            if let Some(s) = &mut self.archive.session {
-                                s.status = crate::i18n::tf(
-                                    "common.cannot_open",
-                                    &[("name", name), ("error", &e.to_string())],
-                                );
-                            }
-                        }
-                    }
-                    return;
-                }
-                let data: Arc<[u8]> = Arc::from(bytes);
-                match self.open_archive_bytes_result(temp.clone(), name, format, &data, None) {
-                    Ok(()) => {}
-                    Err(e) if password_required(&e) => {
-                        self.show_archive_prompt(ArchivePending::Open {
-                            path: temp,
-                            display: name.to_string(),
-                            format,
-                            data,
-                        });
-                    }
-                    Err(e) => {
-                        if let Some(s) = &mut self.archive.session {
-                            s.status = crate::i18n::tf(
-                                "common.cannot_open",
-                                &[("name", name), ("error", &e.to_string())],
-                            );
-                        }
-                    }
-                }
+            if detect_format(&bytes).is_some() {
+                // Nested archive: listing decode on the worker
+                // (the temp copy is written there); an encrypted
+                // header raises the prompt from the typed
+                // outcome and retries with the same bytes.
+                let temp = std::env::temp_dir().join("crabbyfiles-archive").join(name);
+                self.start_archive_open_pending(
+                    ArchivePending::Open {
+                        path: temp,
+                        display: name.to_string(),
+                        data: Arc::from(bytes),
+                    },
+                    None,
+                    None,
+                );
                 return;
             }
         }
@@ -2067,8 +2153,11 @@ impl App {
             }
             return;
         }
-        let compress = job.is_compress();
-        let session_status = matches!(job, ArchiveJob::ExtractSession { .. });
+        let kind = job.kind();
+        let session_status = matches!(
+            job,
+            ArchiveJob::ExtractSession { .. } | ArchiveJob::OpenEntry { .. }
+        );
         let spawned = spawn_job(
             "crabby-archive",
             move |progress| job.run(password, progress),
@@ -2086,7 +2175,7 @@ impl App {
                     title,
                     detail,
                     worker,
-                    compress,
+                    kind,
                     pending,
                     prompt,
                 });
@@ -2123,10 +2212,12 @@ impl App {
                 result: Err(ArchiveFailure::Message(crate::i18n::t(
                     "tools.worker_failed",
                 ))),
-                session_status: dlg
-                    .pending
-                    .as_ref()
-                    .is_some_and(|p| matches!(p, ArchivePending::Extract { .. })),
+                session_status: dlg.pending.as_ref().is_some_and(|p| {
+                    matches!(
+                        p,
+                        ArchivePending::Extract { .. } | ArchivePending::OpenEntry { .. }
+                    )
+                }),
             },
         };
         let dlg = self.archive.job.take().expect("job present");
@@ -2134,10 +2225,37 @@ impl App {
         true
     }
 
+    /// Block until the running archive job lands (render scenes
+    /// and startup debug hooks only; the interactive loop polls
+    /// instead). Bounded so a stuck worker cannot hang a scene.
+    pub(crate) fn wait_archive_job(&mut self) {
+        let started = Instant::now();
+        while self.archive.job.is_some() && started.elapsed() < Duration::from_secs(15) {
+            self.poll_archive_job();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn apply_archive_outcome(&mut self, dlg: ArchiveJobDlg, outcome: ArchiveOutcome) {
         let session_status = outcome.session_status;
         match outcome.result {
             Ok(success) => {
+                if let Some(opened) = success.opened {
+                    self.open_archive_session(
+                        opened.path,
+                        opened.display,
+                        opened.format,
+                        opened.data,
+                        opened.entries,
+                        opened.rar_set,
+                        opened.header_encrypted,
+                    );
+                    return;
+                }
+                if let Some((name, bytes)) = success.entry {
+                    self.finish_open_entry(&name, bytes);
+                    return;
+                }
                 if session_status || success.session_status {
                     if let Some(s) = &mut self.archive.session {
                         s.status = success.status.clone();
@@ -2150,24 +2268,31 @@ impl App {
                 self.tab().status = success.status;
             }
             Err(ArchiveFailure::Cancelled { written, dest }) => {
-                let msg = if dlg.compress {
-                    crate::i18n::t("archive.cancelled_compress")
-                } else {
-                    crate::i18n::tf(
+                let msg = match dlg.kind {
+                    ArchiveJobKind::Compress => crate::i18n::t("archive.cancelled_compress"),
+                    ArchiveJobKind::Extract => crate::i18n::tf(
                         "archive.cancelled_extract",
                         &[
                             ("count", &crate::i18n::fmt_int(written as i64)),
                             ("path", &dest.display().to_string()),
                         ],
-                    )
+                    ),
+                    ArchiveJobKind::Open => {
+                        crate::i18n::tf("archive.cancelled_open", &[("name", &dlg.detail)])
+                    }
+                    ArchiveJobKind::OpenEntry => {
+                        crate::i18n::tf("archive.cancelled_entry", &[("detail", &dlg.detail)])
+                    }
                 };
                 if session_status {
                     if let Some(s) = &mut self.archive.session {
                         s.status = msg.clone();
                     }
                 }
-                // Partial output stays; the listing must match disk.
-                self.reload();
+                if matches!(dlg.kind, ArchiveJobKind::Compress | ArchiveJobKind::Extract) {
+                    // Partial output stays; the listing must match disk.
+                    self.reload();
+                }
                 self.tab().status = msg;
             }
             Err(ArchiveFailure::PasswordRequired) => {
@@ -2198,7 +2323,9 @@ impl App {
                         s.status = msg.clone();
                     }
                 }
-                self.reload();
+                if matches!(dlg.kind, ArchiveJobKind::Compress | ArchiveJobKind::Extract) {
+                    self.reload();
+                }
                 self.tab().status = msg;
             }
         }
@@ -2273,13 +2400,17 @@ impl App {
         };
         draw_line(p, &dlg.title, r.top() + 42.0, 17.0, t.text);
         draw_line(p, &dlg.detail, r.top() + 70.0, 13.0, t.text_muted);
-        draw_line(
-            p,
-            &crate::i18n::t("archive.job_hint"),
-            r.top() + 92.0,
-            12.5,
-            t.text_muted,
-        );
+        let hint = match dlg.kind {
+            ArchiveJobKind::Compress | ArchiveJobKind::Extract => {
+                crate::i18n::t("archive.job_hint")
+            }
+            ArchiveJobKind::Open | ArchiveJobKind::OpenEntry => crate::i18n::t("archive.open_hint"),
+        };
+        let (hint1, hint2) = wrap_two_lines(text, &hint, 12.5, r.width() - 48.0);
+        draw_line(p, &hint1, r.top() + 92.0, 12.5, t.text_muted);
+        if !hint2.is_empty() {
+            draw_line(p, &hint2, r.top() + 112.0, 12.5, t.text_muted);
+        }
         let bar = Rect::new(r.left() + 24.0, r.top() + 140.0, r.width() - 48.0, 10.0);
         draw_job_progress(
             p,
@@ -3152,6 +3283,70 @@ mod tests {
             std::fs::read(dir.join("secret/secret.txt")).unwrap(),
             b"classified contents"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_open_and_entry_run_on_worker() {
+        let dir = tempdir("worker-open");
+        // Inner archive, then an outer archive containing it:
+        // opening the entry browses the nested archive, so no
+        // OS handler is involved.
+        let inner_src = dir.join("inner.txt");
+        std::fs::write(&inner_src, b"nested contents").unwrap();
+        let inner_zip = dir.join("inner.zip");
+        compress_zip(std::slice::from_ref(&inner_src), &inner_zip).unwrap();
+        let outer_zip = dir.join("outer.zip");
+        compress_zip(std::slice::from_ref(&inner_zip), &outer_zip).unwrap();
+
+        let mut app = App::new();
+        app.navigate(dir.clone());
+        app.wait_for_load(Duration::from_secs(5));
+        assert!(app.try_open_archive(&outer_zip));
+        assert!(app.archive.job.is_some(), "open on worker");
+        assert!(app.archive_job_key(Key::Enter), "modal gating");
+        poll_archive_until_done(&mut app);
+        let session = app.archive.session.as_ref().expect("browsing outer");
+        assert_eq!(session.display, "outer.zip");
+        let idx = session
+            .rows
+            .iter()
+            .position(|r| r.name == "inner.zip")
+            .expect("inner row");
+        app.archive_open_row(idx);
+        assert!(app.archive.job.is_some(), "entry decode on worker");
+        poll_archive_until_done(&mut app);
+        // Entry completion opened the nested archive (second job).
+        poll_archive_until_done(&mut app);
+        let session = app.archive.session.as_ref().expect("browsing inner");
+        assert_eq!(session.display, "inner.zip");
+        assert!(session.rows.iter().any(|r| r.name == "inner.txt"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_open_cancel_discards_listing() {
+        // Deterministic worker-body cancel: progress refuses
+        // before the decode, and after it.
+        let dir = tempdir("worker-open-cancel");
+        let src = dir.join("a.txt");
+        std::fs::write(&src, b"alpha").unwrap();
+        let zip = dir.join("a.zip");
+        compress_zip(std::slice::from_ref(&src), &zip).unwrap();
+        let outcome = open_archive_job(zip.clone(), "a.zip".into(), None, None, &mut |_, _| false);
+        assert!(matches!(
+            outcome,
+            Err(ArchiveFailure::Cancelled { written: 0, .. })
+        ));
+        let mut calls = 0;
+        let outcome = open_archive_job(zip, "a.zip".into(), None, None, &mut |_, _| {
+            calls += 1;
+            calls <= 1
+        });
+        assert!(matches!(
+            outcome,
+            Err(ArchiveFailure::Cancelled { written: 0, .. })
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

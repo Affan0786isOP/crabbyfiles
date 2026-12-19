@@ -95,31 +95,136 @@
 //! (Gaussian/Laplacian, mip chains + trilinear sampling,
 //! multi-scale blending, detail boost, `pyramid`). All
 //! library/agent-API only; GUI wiring is owed integration.
+//!
+//! Leap-9 depth: brush engine (seeded size/opacity/hue
+//! jitter, scatter, procedural texture stamps, preset text
+//! interchange, `brush_engine`), sprite-atlas packing +
+//! manifest + responsive batch-export variants (`atlas`),
+//! colour management (ICC header/tag summary, rendering
+//! intents, intent soft-proof + gamut warning, JPEG segment
+//! and EXIF/TIFF metadata summaries, `color_mgmt`), and an
+//! editable vector path model (anchor/handle nodes, segment
+//! splitting, fill/stroke, convex clip, raster booleans,
+//! `vector_path`). All library/agent-API only; GUI wiring
+//! is owed integration.
+//!
+//! Leap-10 depth: procedural generation (seeded value/
+//! gradient noise, fBm/ridged/domain-warped fields, Worley
+//! cells, marble/wood/checker/brick patterns, tileable
+//! lattices, `procedural`), mesh/liquify warp (Catmull-Rom
+//! control grid with fold detection and text interchange,
+//! liquify brushes, swirl/pinch/wave/spherize/displacement
+//! maps, `warp_mesh`), surface maps (height extraction,
+//! tangent-space normal maps, Blinn-Phong relighting,
+//! horizon ambient occlusion, curvature, `surface_maps`),
+//! and frequency-domain tools (radix-2 FFT, log-magnitude
+//! spectrum view, Butterworth band filters, spectral-peak
+//! detection and notch filtering for periodic noise,
+//! `frequency`). All library/agent-API only; GUI wiring is
+//! owed integration.
+//!
+//! Leap-11 depth: drawing-primitive rasterisation
+//! (Bresenham/supercover/Wu lines, midpoint conics, arcs,
+//! thick strokes with caps, dashed polylines, scanline
+//! spans under even-odd and non-zero rules, `raster`),
+//! image registration (template matching SSD/SAD/NCC,
+//! sub-pixel refinement, translation alignment, shift/
+//! overlay, PSNR/SSIM difference metrics, Harris corners,
+//! `register`), palette-extraction depth (deterministic
+//! k-means++, octree and popularity quantisers, ΔE2000
+//! palette quality, index maps, `quantize`), text layout
+//! planning (metric-agnostic measurement, greedy and
+//! optimal Knuth-Plass-style wrapping, justification,
+//! tabs/truncation/hyphenation hints/hit-testing,
+//! `text_layout`), and superpixels/segmentation primitives
+//! (SLIC, region adjacency and similarity merging, marker
+//! watershed, adaptive region growing, `superpixels`).
+//! All library/agent-API only; GUI wiring is owed
+//! integration.
+//!
+//! Leap-12 depth: 3D colour LUTs (`.cube` parse/export,
+//! trilinear/tetrahedral sampling, composition, strength
+//! blending, pre-flight displacement report, `lut3d`), tone
+//! curves (monotone-cubic Fritsch–Carlson control points,
+//! master/per-channel stacks, histogram matching, grey-
+//! world/white-patch/shades-of-grey white balance, Reinhard
+//! colour transfer, exposure/Reinhard/ACES tone mapping,
+//! `tone_curve`), Poisson blending (seamless clone with
+//! imported/mixed gradients, harmonic membrane fill,
+//! trimap alpha matting with decontaminated compositing,
+//! `poisson`), iso-contours and polygon offsetting
+//! (marching squares with asymptotic decider, chained
+//! polylines, nesting analysis, miter/bevel/round offset
+//! joins, `contour`), and Delaunay/Voronoi geometry
+//! (Bowyer–Watson triangulation, bisector-clipped Voronoi
+//! cells, barycentric gradient-mesh rendering, IDW
+//! scattered interpolation, `triangulate`). All
+//! library/agent-API only; GUI wiring is owed integration.
+//!
+//! Leap-13 depth: dense optical flow (Lucas–Kanade,
+//! Horn–Schunck, block matching, flow warping/frame
+//! interpolation, forward–backward occlusion, divergence/
+//! curl, `optical_flow`), restoration (PSF models,
+//! Richardson–Lucy and Wiener deconvolution, non-local
+//! means, TV denoise, adaptive median, Immerkäer noise
+//! estimation, `restore`), multi-frame fusion (Mertens
+//! exposure fusion, focus stacking with depth map, Debevec
+//! HDR merge/render, median/sigma-clipped stacking,
+//! `fusion`), Hough geometry (line/circle detection,
+//! segment extraction, vanishing point + RANSAC, mirror
+//! symmetry axis, dominant orientations, `hough`), and
+//! patch-based tools (PatchMatch nearest-neighbour fields,
+//! vote reconstruction, texture synthesis, Criminisi
+//! exemplar inpainting, `patchmatch`). All library/agent-
+//! API only; GUI wiring is owed integration.
 
 pub mod access;
 pub mod agent;
 pub mod analyze;
+pub mod atlas;
+pub mod brush_engine;
 pub mod canvas;
 pub mod cmyk;
 pub mod codecs;
+pub mod color_mgmt;
+pub mod contour;
 pub mod document;
 pub mod effects;
 pub mod filters;
 pub mod font_picker;
+pub mod frequency;
+pub mod fusion;
+pub mod hough;
 pub mod imaging;
+pub mod lut3d;
 pub mod morphology;
+pub mod optical_flow;
 pub mod paint_ops;
 pub mod palette;
+pub mod patchmatch;
+pub mod poisson;
 pub mod pro_tools;
+pub mod procedural;
 pub mod project;
 pub mod pyramid;
+pub mod quantize;
+pub mod raster;
+pub mod register;
+pub mod restore;
 pub mod seam_carve;
 pub mod segment;
 pub mod selection_mask;
 pub mod strings;
 pub mod studio;
+pub mod superpixels;
+pub mod surface_maps;
 pub mod svg;
+pub mod text_layout;
 pub mod text_tool;
+pub mod tone_curve;
+pub mod triangulate;
+pub mod vector_path;
+pub mod warp_mesh;
 pub use crabby_suite_ui::png;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, CanvasHealth, CanvasInfo};
@@ -245,4 +350,131 @@ pub use segment::{
 pub use svg::{
     canvas_to_svg, export_svg, parse_svg, rasterize_svg, SvgDocument, SvgShape, MAX_SVG_BYTES,
     MAX_SVG_COORD, MAX_SVG_EXPORT_PIXELS, MAX_SVG_POINTS, MAX_SVG_SHAPES, MAX_SVG_TOTAL_POINTS,
+};
+
+pub use atlas::{
+    manifest_text, next_power_of_two, pack_sprites, parse_manifest, plan_batch_exports,
+    render_atlas, sanitize_sprite_name, standard_batch_variants, AtlasPlan, BatchExportItem,
+    PlacedSprite, SpriteSpec, MAX_ATLAS_DIM, MAX_BATCH_VARIANTS, MAX_MANIFEST_BYTES, MAX_SPRITES,
+    MAX_SPRITE_NAME_CHARS,
+};
+pub use brush_engine::{
+    apply_stamps, paint_textured_stroke, plan_stroke, sanitize_preset_name, BrushPreset, Stamp,
+    TextureKind, MAX_BRUSH_RADIUS, MAX_PATH_POINTS as MAX_BRUSH_PATH_POINTS, MAX_PLANNED_STAMPS,
+    MAX_PRESET_BYTES, MAX_PRESET_NAME_CHARS,
+};
+pub use color_mgmt::{
+    apply_soft_proof, gamut_report, gamut_warning_mask, gamut_warning_overlay, list_jpeg_segments,
+    naive_total_ink, parse_exif_tiff, parse_icc, soft_proof_pixel, ExifSummary, GamutReport,
+    IccSummary, IccTag, JpegSegment, RenderingIntent, MAX_EXIF_ENTRIES, MAX_ICC_BYTES,
+    MAX_ICC_TAGS, MAX_METADATA_BYTES, MAX_METADATA_ITEMS, MAX_METADATA_STRING_CHARS,
+};
+pub use vector_path::{
+    boolean_mask, clip_polygon_convex, fill_path, stroke_path, BoolOp, FillRule, NodeKind,
+    PathNode, VectorPath, MAX_BOOLEAN_PIXELS, MAX_FLATTENED_POINTS, MAX_PATH_COORD, MAX_PATH_NODES,
+};
+
+pub use frequency::{
+    detect_spectral_peaks, fft_1d, frequency_filter, next_pow2, notch_filter, spectrum_canvas,
+    spectrum_of_canvas, spectrum_of_field, spectrum_report, BandKind, BandSpec, SpectralPeak,
+    Spectrum, SpectrumReport, MAX_FFT_PIXELS, MAX_FFT_SIDE, MAX_SPECTRAL_PEAKS,
+};
+pub use procedural::{
+    domain_warped_fbm, fbm, field_stats, gradient_noise, normalize_field, pattern_field,
+    pattern_value, render_pattern, ridged_fbm, threshold_field, value_noise, worley, FbmSpec,
+    FieldStats, NoiseKind, PatternKind, PatternSpec, WorleySample, MAX_OCTAVES, MAX_PROCEDURAL_DIM,
+    MAX_PROCEDURAL_PIXELS, MAX_TILE_PERIOD,
+};
+pub use surface_maps::{
+    ambient_occlusion, canvas_normal_map, curvature_field, curvature_map, decode_normal,
+    encode_normal, height_field, height_to_canvas, normal_at, normal_field, normal_map, relight,
+    surface_report, HeightSource, LightSpec, SurfaceReport, MAX_AO_RADIUS, MAX_SURFACE_PIXELS,
+};
+pub use warp_mesh::{
+    displacement_map, liquify, pinch_bulge, spherize, swirl, wave, LiquifyBrush, MeshWarp,
+    MAX_DISPLACEMENT, MAX_MESH_POINTS, MAX_MESH_TEXT_BYTES, MAX_WARP_PIXELS,
+};
+
+pub use quantize::{
+    compare_quantizers, index_map, kmeans_palette, merge_close_colors, octree_palette,
+    palette_quality, popularity_palette, sort_palette, KMeansResult, PaletteQuality, PaletteSort,
+    QuantizerComparison, MAX_KMEANS_ITERATIONS, MAX_QUANT_COLORS, MAX_QUANT_PIXELS,
+    MAX_QUANT_SAMPLES,
+};
+pub use raster::{
+    arc_points, bresenham_line, dashed_polyline, draw_circle, draw_coverage, draw_ellipse,
+    draw_line_aa, fill_polygon, fill_spans, midpoint_circle, midpoint_ellipse, polygon_spans,
+    rounded_rect_spans, spans_area, supercover_line, thick_line, wu_line, CoveragePoint, LineCap,
+    RasterFillRule, Span, MAX_RASTER_COORD, MAX_RASTER_POINTS, MAX_RASTER_RADIUS,
+    MAX_RASTER_VERTICES,
+};
+pub use register::{
+    align_translation, difference_canvas, difference_stats, harris_corners, match_score_map,
+    overlay_shifted, shift_canvas, subpixel_offset, template_match, Alignment, Corner, DiffStats,
+    MatchMetric, ShiftFill, TemplateMatch, MAX_CORNERS, MAX_REGISTER_PIXELS, MAX_REGISTER_WORK,
+    MAX_SHIFT,
+};
+pub use superpixels::{
+    merge_similar, region_adjacency, region_grow, slic, superpixel_boundaries,
+    superpixel_mean_canvas, watershed, Adjacency, GrownRegion, SuperpixelCenter, SuperpixelMap,
+    MAX_SLIC_ITERATIONS, MAX_SUPERPIXELS, MAX_SUPERPIXEL_PIXELS, MAX_WATERSHED_SEEDS,
+};
+pub use text_layout::{
+    expand_tabs, hit_test, hyphenation_points, justify_line, layout_block, measure_text,
+    measure_word, monospace_advance, raggedness, truncate_to_width, wrap_greedy, wrap_optimal,
+    BlockLayout, BlockSpec, LineBox, PlacedLine, TextAlign, WrapOptions, MAX_LAYOUT_CHARS,
+    MAX_LAYOUT_LINES, MAX_LAYOUT_SIZE, MAX_LAYOUT_WORDS,
+};
+
+pub use contour::{
+    canvas_contours, contour_report, luma_field, marching_squares, marching_squares_segments,
+    polygon_offset, polygon_signed_area as contour_signed_area, Contour, ContourReport, JoinStyle,
+    MAX_CONTOUR_SAMPLES, MAX_CONTOUR_SEGMENTS, MAX_OFFSET_DISTANCE, MAX_OFFSET_POINTS,
+};
+pub use lut3d::{
+    parse_cube, Lut3d, LutMethod, LutReport, MAX_CUBE_BYTES, MAX_LUT_PIXELS, MAX_LUT_SIZE,
+    MAX_LUT_TITLE_CHARS,
+};
+pub use poisson::{
+    alpha_matte, composite_matte, membrane_fill, seamless_clone, PoissonMode, PoissonReport,
+    Trimap, MAX_POISSON_ITERATIONS, MAX_POISSON_PIXELS, MAX_POISSON_WORK,
+};
+pub use tone_curve::{
+    apply_channel_luts, apply_gains, estimate_white_balance, histogram_match_luts, match_histogram,
+    tone_map_canvas, tone_map_rgb, transfer_color, ChannelCurves, ToneCurve, ToneMapOperator,
+    WhiteBalanceMethod, MAX_CURVE_POINTS, MAX_TONE_PIXELS, MAX_WB_GAIN,
+};
+pub use triangulate::{
+    barycentric, delaunay, nearest_point, render_gradient_mesh, sample_barycentric, sample_idw,
+    voronoi_cells, Triangle, Triangulation, VoronoiCell, MAX_MESH_PIXELS, MAX_POINT_COORD,
+    MAX_TRIANGULATION_POINTS,
+};
+
+pub use fusion::{
+    exposure_weight_map, focus_measure, focus_stack, fuse_exposures, mean_stack, median_stack,
+    merge_hdr, render_hdr, sigma_clipped_stack, stack_report, FocusMeasure, FusionWeights,
+    HdrImage, StackReport, MAX_FUSION_FRAMES, MAX_FUSION_FRAME_PIXELS, MAX_FUSION_LEVELS,
+    MAX_FUSION_PIXELS,
+};
+pub use hough::{
+    dominant_orientations, edge_points, hough_circles, hough_lines, hough_lines_from_edges,
+    line_report, line_segments, symmetry_axis, vanishing_point, vanishing_point_ransac, EdgePoint,
+    HoughCircle, HoughLine, LineReport, LineSegment, SymmetryReport, MAX_CIRCLE_RADIUS,
+    MAX_DETECTIONS, MAX_HOUGH_PIXELS, MAX_HOUGH_VOTES, MAX_RADIUS_STEPS, MAX_SYMMETRY_WORK,
+    MAX_THETA_STEPS,
+};
+pub use optical_flow::{
+    block_matching, curl, divergence, flow_to_canvas, forward_backward_error, horn_schunck,
+    interpolate_frames, lucas_kanade, occlusion_mask, smooth_flow, warp_by_flow, FlowField,
+    FlowStats, MotionVector, MAX_BLOCK_SIDE, MAX_FLOW_ITERATIONS, MAX_FLOW_MAGNITUDE,
+    MAX_FLOW_PIXELS, MAX_FLOW_WINDOW, MAX_SEARCH_RADIUS,
+};
+pub use patchmatch::{
+    exemplar_inpaint, nearest_patch, patch_distance, patchmatch, reconstruct, synthesize_texture,
+    Nnf, MAX_PATCH_ITERATIONS, MAX_PATCH_PIXELS, MAX_PATCH_RADIUS,
+};
+pub use restore::{
+    adaptive_median, convolve_psf, estimate_noise_sigma, mean_squared_error, non_local_means,
+    richardson_lucy, sharpness, tv_denoise, wiener_deconvolve, Psf, MAX_NLM_PATCH, MAX_NLM_SEARCH,
+    MAX_PSF_SIDE, MAX_RESTORE_PIXELS, MAX_RL_ITERATIONS, MAX_TV_ITERATIONS,
 };

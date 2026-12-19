@@ -169,10 +169,16 @@ pub fn launchd_state(word: &str) -> ServiceState {
 
 #[cfg(target_os = "macos")]
 fn run_capture(program: &str, args: &[&str]) -> Result<String, String> {
-    let out = std::process::Command::new(program)
-        .args(args)
-        .output()
-        .map_err(|e| format!("could not run {program}: {e}"))?;
+    let out = crate::run_bounded_cmd(
+        program,
+        args,
+        std::time::Duration::from_secs(15),
+        4 * 1024 * 1024,
+    )
+    .map_err(|e| format!("could not run {program}: {e}"))?;
+    if out.timed_out {
+        return Err(format!("{program} timed out after 15s"));
+    }
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {

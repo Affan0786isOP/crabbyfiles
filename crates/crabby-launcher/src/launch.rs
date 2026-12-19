@@ -209,7 +209,19 @@ pub fn running_ids_from_process_names<'a>(
         .filter(|e| match e.program() {
             Some(prog) if !prog.contains("://") => {
                 let base = program_basename(prog);
-                names.contains(&base) || (base.len() > 15 && names.contains(&base[..15]))
+                // Linux comm truncates to 15 *bytes*; slice on a
+                // char boundary so a multibyte basename cannot
+                // panic here.
+                let truncated = if base.len() > 15 {
+                    let mut end = 15;
+                    while !base.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    Some(&base[..end])
+                } else {
+                    None
+                };
+                names.contains(&base) || truncated.map(|t| names.contains(t)).unwrap_or(false)
             }
             _ => false,
         })
@@ -301,6 +313,14 @@ mod tests {
         let long = entry(vec!["crabby-notifications"], true);
         let names = vec!["crabby-notifica".to_string()];
         assert!(running_ids_from_process_names([&long], &names).contains("desktop:test"));
+        // Multibyte basename longer than 15 bytes: no panic,
+        // boundary-truncated comm name still matches.
+        let multi = entry(
+            vec!["\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}"],
+            true,
+        );
+        let names = vec!["\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}".to_string()];
+        assert!(running_ids_from_process_names([&multi], &names).contains("desktop:test"));
         // Settings and Shell share the crabby-shell binary: both
         // light up, which is honest (same process).
         let names = vec!["crabby-shell".to_string()];

@@ -1496,6 +1496,42 @@ impl AgentApi {
         Ok(probe)
     }
 
+    /// Preview importing a portability bundle against the
+    /// persisted state in the host-configured store home.
+    /// Plan only: applying stays with the user/CLI `--apply`,
+    /// so an agent can never silently replace store state.
+    pub fn import_preview(
+        &mut self,
+        bundle_text: &str,
+        policy: crate::ImportPolicy,
+        now: i64,
+    ) -> Result<crate::ImportPreview, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read".into());
+        }
+        let Some(home) = self.store_home.clone() else {
+            self.log(
+                now,
+                "import_preview",
+                "refused: no store home".into(),
+                false,
+                "no state changed",
+            );
+            return Err("refused: no store home configured by host".into());
+        };
+        let current = load_state(&home)?.unwrap_or_default();
+        let bundle = crate::parse_bundle(bundle_text)?;
+        let preview = crate::preview_import(&current, &bundle, policy);
+        self.log(
+            now,
+            "import_preview",
+            preview.summary(),
+            true,
+            "read-only preview; nothing applied",
+        );
+        Ok(preview)
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read_reason = if self.permissions.can_read {
             "allowed".to_string()
@@ -1640,6 +1676,17 @@ impl AgentApi {
                 self.permissions.can_read,
                 false,
                 read_reason.clone(),
+            ),
+            mk(
+                "import_preview",
+                "Preview a state portability bundle import (plan only, never applies)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
             ),
             mk(
                 "resolve_plan",

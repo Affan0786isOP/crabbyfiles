@@ -14,6 +14,7 @@
 //! the network, so non-loopback binds are refused, and ticket
 //! auth is required for TCP.
 
+use crate::exec::shell_escape_posix;
 use crate::vm::{ClipboardPolicy, GuestOs};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -38,7 +39,7 @@ pub enum SpiceDisplay {
     VirtioGpu,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SpiceRequest {
     pub guest: GuestOs,
     pub listen: SpiceListen,
@@ -54,6 +55,22 @@ pub struct SpiceRequest {
     /// loopback is not authentication (any local process could
     /// connect to the guest console).
     pub ticket: Option<String>,
+}
+
+/// Manual `Debug`: the ticket is a password and must never
+/// reach a log line through `{:?}` on the request.
+impl std::fmt::Debug for SpiceRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpiceRequest")
+            .field("guest", &self.guest)
+            .field("listen", &self.listen)
+            .field("display", &self.display)
+            .field("vdagent", &self.vdagent)
+            .field("clipboard", &self.clipboard)
+            .field("image_compression", &self.image_compression)
+            .field("ticket", &self.ticket.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 impl Default for SpiceRequest {
@@ -92,6 +109,74 @@ fn shell_safe(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "-_./:=@+".contains(c))
 }
 
+/// Ticket length bounds: at least 8 characters (loopback is
+/// not authentication), at most 128 (a longer "ticket" is a
+/// pasted file, not a password, and must not ride in argv).
+pub const MIN_TICKET_CHARS: usize = 8;
+pub const MAX_TICKET_CHARS: usize = 128;
+/// Clipboard policy cap ceiling: 16 MiB. A larger cap is a
+/// data-exfiltration channel, not a clipboard.
+pub const MAX_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024;
+
+/// Unix-socket parent hygiene. The socket file's permissions
+/// are the only access control in unix mode, so a parent
+/// others can write (without the sticky bit that protects
+/// `/tmp`) lets them replace the socket — refused. A
+/// symlinked parent component lands the socket in the link
+/// target — refused (macOS canonical `/tmp`/`/var`/`/etc`
+/// links exempt, matching the VM socket guards). A merely
+/// group/world-accessible parent is flagged as a warning.
+fn socket_parent_checks(path: &Path, errors: &mut Vec<String>, warnings: &mut Vec<String>) {
+    let Some(parent) = path.parent() else { return };
+    for component in parent.ancestors() {
+        if component.as_os_str().is_empty() {
+            continue;
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(component) {
+            if meta.file_type().is_symlink() {
+                let canonical_ok = matches!(component.to_str(), Some("/tmp" | "/var" | "/etc"))
+                    && component.file_name().is_some_and(|name| {
+                        std::fs::canonicalize(component)
+                            .map(|c| c == Path::new("/private").join(name))
+                            .unwrap_or(false)
+                    });
+                if !canonical_ok {
+                    errors.push(format!(
+                        "SPICE unix socket parent {} passes through symlinked \
+                         component {}; the socket would bind in the link target \
+                         — use a plain directory",
+                        parent.display(),
+                        component.display()
+                    ));
+                    return;
+                }
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(parent) {
+            let mode = meta.permissions().mode();
+            if mode & 0o022 != 0 && mode & 0o1000 == 0 {
+                errors.push(format!(
+                    "SPICE unix socket parent {} is group/world-writable \
+                     without the sticky bit; another local user could replace \
+                     the socket — use a private runtime dir (e.g. /run/user/$UID)",
+                    parent.display()
+                ));
+            } else if mode & 0o077 != 0 {
+                warnings.push(format!(
+                    "SPICE unix socket parent {} is group/world-accessible; \
+                     socket file permissions are the only access control \
+                     (no ticket on a unix socket)",
+                    parent.display()
+                ));
+            }
+        }
+    }
+}
+
 /// Validate a SPICE request and emit the dry-run plan. Errors are
 /// collected, not first-only, so a caller can fix everything in
 /// one pass.
@@ -114,25 +199,25 @@ pub fn plan_spice(req: &SpiceRequest) -> Result<SpicePlan, Vec<String>> {
                     "SPICE port {port} is privileged; use an unprivileged port (>= 1024)"
                 ));
             }
-            match &req.ticket {
-                None => errors.push(
+            if req.ticket.is_none() {
+                errors.push(
                     "TCP SPICE requires a ticket password: loopback alone lets any local \
                      process connect to the guest console"
                         .into(),
-                ),
-                Some(t) if t.len() < 8 => {
-                    errors.push("SPICE ticket must be at least 8 characters".into())
-                }
-                Some(t) if !shell_safe(t) => errors.push(
-                    "SPICE ticket contains characters that cannot ride in a QEMU argv fragment"
-                        .into(),
-                ),
-                Some(_) => {}
+                );
             }
             format!("port={port},addr=127.0.0.1")
         }
         SpiceListen::UnixSocket { path } => {
-            let s = path.to_string_lossy();
+            // Non-UTF8 must refuse, never lossy-mangle: QEMU
+            // would bind a different path than the spec holds.
+            let s = match path.to_str() {
+                Some(s) => s.to_string(),
+                None => {
+                    errors.push("SPICE unix socket path is not valid UTF-8".into());
+                    String::new()
+                }
+            };
             if !path.is_absolute() {
                 errors.push(format!("SPICE unix socket path {s} must be absolute"));
             }
@@ -140,6 +225,16 @@ pub fn plan_spice(req: &SpiceRequest) -> Result<SpicePlan, Vec<String>> {
                 errors.push(format!(
                     "SPICE unix socket path {s:?} contains a comma, whitespace, or control \
                      character (the fragment must stay shell-unambiguous)"
+                ));
+            }
+            if s.split('/').any(|part| part == "..") {
+                errors.push(format!(
+                    "SPICE unix socket path {s:?} must not contain .. components"
+                ));
+            }
+            if s.ends_with('/') || path.file_name().is_none() {
+                errors.push(format!(
+                    "SPICE unix socket path {s:?} must name a socket file, not a directory"
                 ));
             }
             // sun_path is 108 bytes including the NUL terminator.
@@ -158,6 +253,7 @@ pub fn plan_spice(req: &SpiceRequest) -> Result<SpicePlan, Vec<String>> {
                     ));
                 }
             }
+            socket_parent_checks(path, &mut errors, &mut warnings);
             if path.exists() {
                 warnings.push(
                     "a file already exists at the SPICE socket path; QEMU may refuse to \
@@ -172,10 +268,36 @@ pub fn plan_spice(req: &SpiceRequest) -> Result<SpicePlan, Vec<String>> {
                         .into(),
                 );
             }
-            format!("unix=on,addr={s}")
+            // Shell-escape the interpolated path: the fragment
+            // is printed for an operator to paste, so `;`/`$(...)`
+            // in a stored path must stay one quoted argument.
+            format!("unix=on,addr={}", shell_escape_posix(&s))
         }
     };
 
+    if let Some(t) = &req.ticket {
+        if t.chars().count() < MIN_TICKET_CHARS {
+            errors.push(format!(
+                "SPICE ticket must be at least {MIN_TICKET_CHARS} characters"
+            ));
+        }
+        if t.chars().count() > MAX_TICKET_CHARS {
+            errors.push(format!(
+                "SPICE ticket must be at most {MAX_TICKET_CHARS} characters"
+            ));
+        }
+        if !shell_safe(t) {
+            errors.push(
+                "SPICE ticket contains characters that cannot ride in a QEMU argv fragment".into(),
+            );
+        }
+    }
+    if req.clipboard.max_bytes > MAX_CLIPBOARD_BYTES {
+        errors.push(format!(
+            "clipboard byte cap {} exceeds the {MAX_CLIPBOARD_BYTES}-byte (16 MiB) maximum",
+            req.clipboard.max_bytes
+        ));
+    }
     if req.clipboard.enabled && !req.vdagent {
         errors.push(
             "shared clipboard needs the vdagent channel; enable vdagent or disable clipboard"
@@ -297,6 +419,18 @@ pub fn read_ticket_file(path: &Path) -> Result<String, String> {
             "ticket file {} must be a regular file, not a symlink or special file",
             path.display()
         ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(format!(
+                "ticket file {} is group/world-accessible (mode {:o}); a SPICE \
+                 ticket is a password — chmod 600 it first",
+                path.display(),
+                meta.permissions().mode() & 0o777
+            ));
+        }
     }
     let mut buf = Vec::new();
     open_no_follow(path)
@@ -470,6 +604,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let good = dir.join("ticket");
         std::fs::write(&good, "correct-horse\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
         assert_eq!(read_ticket_file(&good).unwrap(), "correct-horse");
         std::fs::write(&good, "correct-horse\r\n").unwrap();
         assert_eq!(read_ticket_file(&good).unwrap(), "correct-horse");
@@ -502,6 +641,94 @@ mod tests {
                 .unwrap_err()
                 .contains("regular file"));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn debug_redacts_ticket_and_caps_enforced() {
+        let req = tcp_req();
+        let shown = format!("{req:?}");
+        assert!(!shown.contains("correct-horse"), "{shown}");
+        assert!(shown.contains("<redacted>"), "{shown}");
+
+        // Over-long and too-short tickets refused.
+        let mut req = tcp_req();
+        req.ticket = Some("a".repeat(MAX_TICKET_CHARS + 1));
+        assert!(plan_spice(&req)
+            .unwrap_err()
+            .iter()
+            .any(|e| e.contains("at most")));
+        req.ticket = Some("short".into());
+        assert!(plan_spice(&req)
+            .unwrap_err()
+            .iter()
+            .any(|e| e.contains("at least")));
+
+        // Clipboard cap ceiling.
+        let mut req = tcp_req();
+        req.clipboard.max_bytes = MAX_CLIPBOARD_BYTES + 1;
+        assert!(plan_spice(&req)
+            .unwrap_err()
+            .iter()
+            .any(|e| e.contains("16 MiB")));
+        req.clipboard.max_bytes = MAX_CLIPBOARD_BYTES;
+        assert!(plan_spice(&req).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_parent_and_path_hardening() {
+        use std::os::unix::ffi::OsStringExt;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("crabby-spice-parent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let req_at = |path: PathBuf| SpiceRequest {
+            listen: SpiceListen::UnixSocket { path },
+            ..SpiceRequest::default()
+        };
+        // Non-UTF8 socket path refused, not lossy-mangled.
+        let bad = PathBuf::from(std::ffi::OsString::from_vec(b"/tmp/bad\xff.sock".to_vec()));
+        assert!(plan_spice(&req_at(bad))
+            .unwrap_err()
+            .iter()
+            .any(|e| e.contains("UTF-8")));
+        // Hostile-but-valid path is shell-escaped in the fragment.
+        let plan = plan_spice(&req_at(dir.join("a;$(id).sock"))).unwrap();
+        assert!(
+            plan.qemu_fragments[1].contains("addr='"),
+            "{:?}",
+            plan.qemu_fragments
+        );
+        assert!(
+            !plan.qemu_fragments[1].contains("addr=/"),
+            "{:?}",
+            plan.qemu_fragments
+        );
+        // Group/world-writable parent without sticky bit refused.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(plan_spice(&req_at(dir.join("s.sock")))
+            .unwrap_err()
+            .iter()
+            .any(|e| e.contains("writable")));
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Symlinked parent component refused.
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert!(plan_spice(&req_at(link.join("s.sock")))
+            .unwrap_err()
+            .iter()
+            .any(|e| e.contains("symlinked")));
+        // World-readable ticket file refused.
+        let ticket = dir.join("ticket");
+        std::fs::write(&ticket, "correct-horse\n").unwrap();
+        std::fs::set_permissions(&ticket, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(read_ticket_file(&ticket)
+            .unwrap_err()
+            .contains("group/world-accessible"));
+        std::fs::set_permissions(&ticket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_ticket_file(&ticket).unwrap(), "correct-horse");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
