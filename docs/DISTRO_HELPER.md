@@ -27,9 +27,9 @@ validated jobs against a file-backed image and target-root
 directory only — real GPT bytes (protective MBR, primary and
 backup headers/entries, CRC32s) at the manifest geometry,
 mount-point tree, machine-id, fstab, locale, keyboard, a
-a user account whose shadow entry carries the explicit
-`!CRABBY-PASSWORD-PENDING` marker (locked, password NOT
-set — no backend hashes it yet; see "Two-secret protocol"),
+user account whose shadow entry carries a real
+SHA-512-crypt (`$6$`) hash of the fd-transported user
+password (root stays locked; see "Two-secret protocol"),
 display-manager, GRUB and persistence config. It never opens
 a block device, refuses symlinked/non-regular images,
 non-empty target roots and LUKS manifests (no cryptsetup path;
@@ -46,11 +46,12 @@ LUKS passphrase (iff the plan encrypts) arrive only on
 separate inherited fds, held in redacted in-memory
 wrappers, with per-secret presence refusals
 (`user-password-missing`, `luks-passphrase-missing`,
-`*-unexpected`, `*-too-short`). Wiring the helper binary's
-argument parser/read order to the two fds is the remaining
-step (see "Two-secret protocol"); until then the binary
-still speaks the legacy single `--secret-fd` LUKS form and
-must not be treated as enforcing the user password. The GUI-side invocation client
+`*-unexpected`, `*-too-short`). The helper binary's
+argument parser and read order are wired to the two fds
+(`--secret-fd` remains only as the legacy LUKS alias), and
+the sandbox executor consumes the user password: it hashes
+it into the target shadow entry and refuses if hashing
+fails. The GUI-side invocation client
 exists (`helper_client.rs`, `crabby-installer
 --invoke-helper validate|execute`): it preflights the sealed
 manifest locally so a plan that cannot pass never triggers a
@@ -110,37 +111,70 @@ dispatch (`WizardRun::run_execute`):
   mirrors the client write order: request, user password,
   LUKS passphrase, each to EOF, bounded.
 
-**Password hashing is still owed — honestly.** No
-execution backend hashes the user password yet. The
-generated shadow entry is
-`user:!CRABBY-PASSWORD-PENDING:...`: the `!` keeps the
-account locked and the marker makes the pending state
-explicit. That is not a set password and must never be
-described as one. Before any real install can finish, the
-backend must replace the marker with a crypt hash of the
-transported password (or leave the account locked and say
-so at first boot). Decision owed: yescrypt (`$y$`, Debian
-default via libxcrypt — check the live image ships it and
-PAM accepts it) vs argon2id (`$argon2id$`, needs
-libargon2 + PAM support in the target). Whichever is
-chosen, hashing happens helper-side from the fd bytes,
-the plaintext is cleared immediately after, and fixture
-tests must prove the marker is gone and the hash verifies
-before gate 3/5 claims change.
+**Password hashing is implemented in the sandbox
+backend.** The sealed plan text still carries
+`user:!CRABBY-PASSWORD-PENDING:...` — a placeholder, not a
+set password: the hash cannot be sealed into the plan
+because its salt is drawn at execute time. At execute
+dispatch the helper hashes the fd-transported password
+helper-side (`crates/crabby-installer/src/shadow_crypt.rs`)
+and the installed shadow entry is
+`user:$6$rounds=200000$<16-char salt>$<86-char hash>:...`;
+the marker never reaches the installed tree, and a hashing
+failure (too-short password, no OS randomness for the
+salt) refuses the whole run before any write or journal
+creation rather than falling back to the marker or a
+locked account. The plaintext is cleared immediately
+after the executor returns; it never appears in argv, the
+manifest, events, the audit log, or the target tree
+(fixture tests assert the marker is gone from the written
+shadow, the hash verifies against the transported
+password and not a wrong one, and the plaintext is absent
+from the written shadow and install-secrets.conf; the
+manifest's no-password property is pinned in configgen
+tests).
+
+Format decision: SHA-512-crypt (`$6$`, Drepper's spec) is
+the glibc/libxcrypt format every Debian PAM stack
+verifies, including ones too old for yescrypt. Yescrypt
+(`$y$`, the current Debian default) has no audited
+pure-Rust implementation in this workspace, and writing
+one from scratch here would be a far larger primitive to
+trust; argon2id exists in the workspace
+(`crabby-security`'s vault) but `$argon2id$` is not a
+stock Debian shadow format — it needs libargon2 plus PAM
+support in the target, which nothing here establishes.
+`$6$` needs only SHA-512, already exposed by
+`foundation::crypto` from the exact-pinned RustCrypto
+`sha2` crate (ADR 0002), so no dependency was added.
+Known-answer tests pin published Drepper vectors
+(cross-checked against system libxcrypt during
+development), so the output is glibc-verifiable by
+construction. Honest limits: SHA-512-crypt is not
+memory-hard and is GPU-friendly — the 200,000 rounds
+(libxcrypt's legacy default is 5,000; the count is
+recorded explicitly in the entry) are the mitigation, and
+PAM rehash-on-login to yescrypt at first password change
+remains the stronger end state, not claimed here. No live
+Debian login against a written entry has been proven;
+that is gate 3 (QEMU) evidence, still owed, and real
+`--execute` remains gate-refused.
 
 **Binary wiring status:** the core rules, client transport
-(two pipes, fd 3/4), and wizard dispatch above are
-implemented and fixture-tested. The helper binary
-(`src/bin/crabby-installer-helper.rs`) still parses only
-the legacy `--secret-fd`; wiring it to
-`--user-password-fd`/`--luks-passphrase-fd` +
+(two pipes, fd 3/4), wizard dispatch, and the helper
+binary (`src/bin/crabby-installer-helper.rs`) are wired end
+to end: the binary parses `--user-password-fd` /
+`--luks-passphrase-fd` (legacy `--secret-fd` alias for the
+LUKS fd only), reads request then user password then LUKS
+passphrase in protocol order, enforces
 `install_secrets_refusals` (execute and execute-sandbox
-both count as executing) is required before the protocol
-is enforced end to end, and the legacy
-`secret_presence_refusal` must then be deleted. The
-sandbox backend likewise still writes a plain locked
-shadow entry; it must write the password-pending marker
-and, once hashing exists, consume the user-password fd.
+both count as executing), passes the user password to the
+sandbox executor for shadow hashing, and clears both
+secrets immediately afterwards. The LUKS passphrase still
+has no consumer (no cryptsetup path; LUKS manifests refuse
+in sandbox preflight) and real `--execute` is still
+gate-refused, so in those modes the secrets are cleared
+unused.
 
 ## Boot configuration (generated plan text)
 
@@ -561,7 +595,7 @@ re-validation and fresh authorisation above.
 | `fstab` | no | idempotent | resume: rewrite generated config from the sealed plan |
 | `locale` | no | idempotent | resume: rewrite generated config from the sealed plan |
 | `keyboard` | no | idempotent | resume: rewrite generated config from the sealed plan |
-| `users` | no | idempotent | resume: recreate the password-pending locked account from the sealed plan (no secret is in the journal; hashing still owed) |
+| `users` | no | idempotent | resume: recreate the account from the sealed plan, re-hashing the re-transported user password into the shadow entry (no secret or hash is in the journal; a fresh salt is drawn, so the entry differs from the interrupted run's) |
 | `displaymanager` | no | idempotent | resume: rewrite generated config from the sealed plan |
 | `grub` | yes | idempotent | resume: re-running converges to the sealed bootloader state |
 | `persistence` | yes | idempotent | resume: re-running converges to the sealed persistence config |

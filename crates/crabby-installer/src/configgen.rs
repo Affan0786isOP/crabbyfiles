@@ -12,12 +12,15 @@
 //! files carry clearly-marked placeholder UUIDs that a real
 //! helper must replace with the UUIDs read back after format,
 //! and the user password never appears in any generated text:
-//! the shadow entry carries an explicit password-pending
-//! marker (account locked, password NOT set) until the
-//! execution backend hashes the password transported on the
-//! user-password fd — see `helper::InstallSecrets` and
-//! docs/DISTRO_HELPER.md for the two-secret protocol and the
-//! crypt decision still owed.
+//! the shadow entry in this plan text carries an explicit
+//! password-pending marker (a placeholder, not a set
+//! password — the hash cannot be sealed into the plan,
+//! because its salt is drawn at execute time). The
+//! execution backend replaces the marker with a
+//! SHA-512-crypt (`$6$`) hash of the password transported
+//! on the user-password fd — see `crate::shadow_crypt`,
+//! `helper::InstallSecrets` and docs/DISTRO_HELPER.md for
+//! the two-secret protocol.
 
 use crate::model::{
     InstallerState, PartitionMode, RootFs, KEYBOARDS, LANGUAGES, MIN_INSTALL_GIB, TIMEZONES,
@@ -1226,14 +1229,17 @@ fn sanitize_gecos(name: &str) -> String {
 
 pub const FIRST_UID: u32 = 1000;
 
-/// Shadow password-field marker written until the execution
-/// backend hashes the transported user password. The leading
-/// `!` keeps the account locked; the marker text makes the
+/// Shadow password-field placeholder in sealed plan text.
+/// The leading `!` keeps the account locked if this text
+/// were ever materialised as-is; the marker makes the
 /// pending state explicit and greppable instead of dressing
-/// a locked account up as a set password. The backend must
-/// replace the whole field with a crypt hash (decision owed:
-/// yescrypt via libxcrypt vs argon2id — docs/DISTRO_HELPER.md)
-/// before first boot, or leave the account locked and say so.
+/// a locked account up as a set password. The execution
+/// backend replaces the whole field with a SHA-512-crypt
+/// (`$6$`, `crate::shadow_crypt`) hash of the transported
+/// user password before writing the installed shadow, and
+/// refuses rather than writing this marker if hashing
+/// fails — so the marker reaching an installed system is a
+/// bug, not a fallback state.
 pub const PASSWORD_PENDING_MARKER: &str = "!CRABBY-PASSWORD-PENDING";
 
 fn user_files(state: &InstallerState) -> Vec<ConfigFile> {
@@ -1267,14 +1273,14 @@ fn user_files(state: &InstallerState) -> Vec<ConfigFile> {
         ConfigFile {
             path: "etc/shadow (append)".into(),
             mode: "0640",
-            // Explicit password-pending marker: the account
-            // is locked and the password is NOT set by this
-            // plan text. At execute dispatch the password
-            // travels on the user-password fd (never argv,
-            // plan, log); the execution backend must hash it
-            // and replace this marker, or the account stays
-            // locked. No backend hashes yet — see
-            // docs/DISTRO_HELPER.md (crypt decision owed).
+            // Explicit password-pending marker: the password
+            // is NOT set by this plan text (the hash salt is
+            // drawn at execute time, so no hash can be sealed
+            // here). At execute dispatch the password travels
+            // on the user-password fd (never argv, plan, log);
+            // the execution backend hashes it (SHA-512-crypt
+            // `$6$`) and replaces this marker in the installed
+            // shadow, refusing if hashing fails.
             content: format!(
                 "{}:{}:20000:0:99999:7:::\n# password pending: transported on the user-password fd at execute, hashed by the execution backend; not set by this plan\n",
                 u.username, PASSWORD_PENDING_MARKER
@@ -1303,7 +1309,7 @@ fn user_files(state: &InstallerState) -> Vec<ConfigFile> {
                 "# Generated plan text (dry run); presence rules only, never secret values\n\
                  user_password=required-at-execute-fd\n\
                  luks_passphrase={}\n\
-                 password_hashing=pending-backend-crypt-decision\n\
+                 password_hashing=sha512-crypt-$6$-helper-at-execute\n\
                  shadow_marker={PASSWORD_PENDING_MARKER}\n",
                 if state.encrypt_root {
                     "required-at-execute-fd"
@@ -1659,9 +1665,12 @@ mod tests {
         assert!(!manifest.contains("correct-horse"), "password leaked");
         assert!(manifest.contains("LANG=en_US.UTF-8"));
         assert!(manifest.contains("America/New_York"));
-        // Shadow is the explicit password-pending marker
-        // (locked, password NOT set), sudoers present for admin.
+        // Shadow plan text is the explicit password-pending
+        // placeholder (the `$6$` hash is computed by the
+        // backend at execute, never sealed here), sudoers
+        // present for admin.
         assert!(manifest.contains(PASSWORD_PENDING_MARKER));
+        assert!(manifest.contains("password_hashing=sha512-crypt-$6$-helper-at-execute"));
         assert!(!manifest.contains("password set by helper"));
         assert!(paths.contains(&"etc/crabby/install-secrets.conf"));
         assert!(

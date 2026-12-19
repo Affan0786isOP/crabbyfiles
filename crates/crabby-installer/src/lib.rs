@@ -23,6 +23,11 @@
 //!   decides not-started / resume / completed / manual /
 //!   identity-mismatch without ever guessing past an
 //!   interrupted destructive or unknown job.
+//! * [`shadow_crypt`] — SHA-512-crypt (`$6$`) shadow
+//!   password hashing for the helper: the fd-transported
+//!   user password becomes a glibc/libxcrypt-verifiable
+//!   shadow field (fresh random salt, explicit rounds),
+//!   replacing the sealed plan's password-pending marker.
 //! * [`journal_placement`] — canonical install-journal
 //!   placement: explicit/env/canonical discovery with no
 //!   silent fallback, symlinked-parent refusal, 0700 parent
@@ -59,6 +64,7 @@ pub mod persistence;
 pub mod probe;
 pub mod recovery_surface;
 pub mod sandbox;
+pub mod shadow_crypt;
 pub mod wizard_run;
 pub use crabby_suite_ui::png;
 
