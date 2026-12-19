@@ -32,6 +32,7 @@ pub mod totp;
 pub mod totp_gui;
 pub mod totp_verify;
 pub mod vault;
+pub mod vault_gui;
 mod winmac;
 pub use depth::{
     check_from_path_entries, check_from_ssh_key_perms, check_from_sshd_config, check_from_sudoers,

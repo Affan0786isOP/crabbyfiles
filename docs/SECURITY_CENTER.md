@@ -141,11 +141,19 @@ Honest limits:
 - Wrong password and corrupted/tampered file are
   indistinguishable (single AEAD failure) and reported as such.
 - The GUI page shows locked-vault header metadata, a live TOTP
-  demo and the real generator. **Creating a vault or browsing
-  its entries in the window is not wired yet** — Create/Unlock
-  explain this instead of simulating a flow. TOTP enroll/verify
-  entry *is* wired (masked fields, cleared after every attempt)
-  over the same core as the headless path.
+  demo and the real generator. **Creating a vault, unlocking it,
+  browsing entry summaries (id/kind/title/username — never
+  secrets) and adding a login entry in the window are wired**
+  (`vault_gui.rs` form over the same vault core; masked fields
+  wiped after every attempt, create is create-exclusive and
+  refuses to overwrite any existing vault file, add-entry rolls
+  back in memory if the re-seal save fails). Honest limits: no
+  secret reveal/export, no edit/delete UI yet, and idle
+  auto-lock is a model only — the window locks on
+  close/Escape/Lock, it does not yet enforce the 5-minute idle
+  timer. TOTP enroll/verify entry is likewise wired (masked
+  fields, cleared after every attempt) over the same core as
+  the headless path.
 
 ### Authenticator codes (`crates/crabby-security/src/totp.rs`)
 
