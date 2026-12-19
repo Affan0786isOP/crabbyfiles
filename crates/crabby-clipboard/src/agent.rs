@@ -107,6 +107,186 @@ pub struct InsightsBundle {
     pub retention: RetentionForecast,
 }
 
+/// Leap-17..23 report-only inventory subsystems, wired
+/// into the agent facade as `inventory_entry` /
+/// `inventory_census` (plus `inventory_schema_*` for
+/// JSON-Schema validation, which needs a schema text).
+/// Every subsystem excludes effective-sensitive entries
+/// before scanning and its summary lines carry counts
+/// and kinds only, so these verbs cannot reveal or
+/// probe sensitive content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum InventoryKind {
+    Numeric,
+    Identifier,
+    Network,
+    Geo,
+    Env,
+    Sql,
+    Patch,
+    Http,
+    JsonSchema,
+    Path,
+    Css,
+    Regex,
+    Manifest,
+    Ngram,
+    Fence,
+    Shortcut,
+    GitLog,
+    Docker,
+    Semver,
+    Spdx,
+    Svg,
+    Bib,
+    Qr,
+    Systemd,
+    Crontab,
+    Csv,
+    Schema,
+    Email,
+    Ini,
+    Make,
+    Zone,
+    Graphql,
+    Proto,
+    Prom,
+    OpenApi,
+    K8s,
+    Tf,
+    Nginx,
+    Pgn,
+    Subtitle,
+}
+
+impl InventoryKind {
+    pub const ALL: [InventoryKind; 40] = [
+        InventoryKind::Numeric,
+        InventoryKind::Identifier,
+        InventoryKind::Network,
+        InventoryKind::Geo,
+        InventoryKind::Env,
+        InventoryKind::Sql,
+        InventoryKind::Patch,
+        InventoryKind::Http,
+        InventoryKind::JsonSchema,
+        InventoryKind::Path,
+        InventoryKind::Css,
+        InventoryKind::Regex,
+        InventoryKind::Manifest,
+        InventoryKind::Ngram,
+        InventoryKind::Fence,
+        InventoryKind::Shortcut,
+        InventoryKind::GitLog,
+        InventoryKind::Docker,
+        InventoryKind::Semver,
+        InventoryKind::Spdx,
+        InventoryKind::Svg,
+        InventoryKind::Bib,
+        InventoryKind::Qr,
+        InventoryKind::Systemd,
+        InventoryKind::Crontab,
+        InventoryKind::Csv,
+        InventoryKind::Schema,
+        InventoryKind::Email,
+        InventoryKind::Ini,
+        InventoryKind::Make,
+        InventoryKind::Zone,
+        InventoryKind::Graphql,
+        InventoryKind::Proto,
+        InventoryKind::Prom,
+        InventoryKind::OpenApi,
+        InventoryKind::K8s,
+        InventoryKind::Tf,
+        InventoryKind::Nginx,
+        InventoryKind::Pgn,
+        InventoryKind::Subtitle,
+    ];
+    pub fn token(self) -> &'static str {
+        match self {
+            InventoryKind::Numeric => "numeric",
+            InventoryKind::Identifier => "identifier",
+            InventoryKind::Network => "network",
+            InventoryKind::Geo => "geo",
+            InventoryKind::Env => "env",
+            InventoryKind::Sql => "sql",
+            InventoryKind::Patch => "patch",
+            InventoryKind::Http => "http",
+            InventoryKind::JsonSchema => "json-schema",
+            InventoryKind::Path => "path",
+            InventoryKind::Css => "css",
+            InventoryKind::Regex => "regex",
+            InventoryKind::Manifest => "manifest",
+            InventoryKind::Ngram => "ngram",
+            InventoryKind::Fence => "fence",
+            InventoryKind::Shortcut => "shortcut",
+            InventoryKind::GitLog => "git-log",
+            InventoryKind::Docker => "docker",
+            InventoryKind::Semver => "semver",
+            InventoryKind::Spdx => "spdx",
+            InventoryKind::Svg => "svg",
+            InventoryKind::Bib => "bib",
+            InventoryKind::Qr => "qr",
+            InventoryKind::Systemd => "systemd",
+            InventoryKind::Crontab => "crontab",
+            InventoryKind::Csv => "csv",
+            InventoryKind::Schema => "schema",
+            InventoryKind::Email => "email",
+            InventoryKind::Ini => "ini",
+            InventoryKind::Make => "make",
+            InventoryKind::Zone => "zone",
+            InventoryKind::Graphql => "graphql",
+            InventoryKind::Proto => "proto",
+            InventoryKind::Prom => "prom",
+            InventoryKind::OpenApi => "openapi",
+            InventoryKind::K8s => "k8s",
+            InventoryKind::Tf => "tf",
+            InventoryKind::Nginx => "nginx",
+            InventoryKind::Pgn => "pgn",
+            InventoryKind::Subtitle => "subtitle",
+        }
+    }
+    pub fn from_token(token: &str) -> Option<InventoryKind> {
+        InventoryKind::ALL
+            .into_iter()
+            .find(|kind| kind.token() == token)
+    }
+}
+
+/// Normalised census over one inventory subsystem.
+/// `scanned` counts non-sensitive entries examined
+/// (Leap-22/23 censuses report matched documents only,
+/// so there `scanned == matched == documents`),
+/// `matched` entries matched the subsystem shape,
+/// `total` is its headline count, and `hits` lists
+/// (entry id, per-entry headline count). No entry text,
+/// names or values appear here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InventoryCensus {
+    pub kind: InventoryKind,
+    pub scanned: usize,
+    pub matched: usize,
+    pub total: usize,
+    pub hits: Vec<(u64, usize)>,
+}
+
+impl InventoryCensus {
+    /// Content-free summary lines for display/CLI use.
+    pub fn summary_lines(&self) -> Vec<String> {
+        let mut lines = vec![format!(
+            "{}: {} scanned, {} matched, {} total",
+            self.kind.token(),
+            self.scanned,
+            self.matched,
+            self.total
+        )];
+        for (id, count) in &self.hits {
+            lines.push(format!("entry {id}: {count}"));
+        }
+        lines
+    }
+}
+
 /// In-memory audit bound. Repeated refused calls must not
 /// grow memory without limit; when the bound is hit the
 /// oldest entries are dropped and counted in
@@ -770,6 +950,55 @@ impl AgentApi {
                 allowed: self.permissions.can_read,
                 requires_confirmation: false,
                 reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "table_report",
+                description: "Leap-14 extract HTML/RTF tables and lists from one entry as Markdown/CSV/TSV; sensitive entries refused",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "bm25_search",
+                description: "Leap-14 BM25 ranked search with typo expansion and per-term explanations; sensitive entries never searched or counted",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "smart_pipeline",
+                description: "Leap-14 smart-paste cleanup pipeline over one entry with counts-only change report; sensitive entries and sensitive-producing steps refused",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "inventory_entry",
+                description: "Leap-17..23 report-only inventory summary for one entry (numeric/identifier/network/geo/env/sql/patch/http/json-schema/path/css/regex/manifest/ngram/fence/shortcut/git-log/docker/semver/spdx/svg/bib/qr/systemd/crontab/csv/email/ini/make/zone/graphql/proto/prom/openapi/k8s/tf/nginx/pgn/subtitle); sensitive entries refused, summary lines carry counts and kinds only",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "inventory_census",
+                description: "Leap-17..23 inventory census over history (same subsystems as inventory_entry); sensitive entries excluded before scanning, never counted",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "inventory_schema_entry",
+                description: "Leap-21 validate one entry against a caller-supplied JSON Schema, summary lines only; sensitive entries and sensitive-looking schema text refused",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "inventory_schema_census",
+                description: "Leap-21 JSON-Schema validation census over history; sensitive entries excluded, never counted",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason,
             },
             ActionInfo {
                 name: "clear_unpinned",
@@ -2753,6 +2982,115 @@ impl AgentApi {
         })
     }
 
+    /// Leap-17..23 inventory report for one entry, as
+    /// content-free summary lines. Read-gated; sensitive
+    /// entries are refused by every subsystem (and
+    /// re-detected there), refusals are audited without
+    /// content. `Schema` needs a schema text: use
+    /// `inventory_schema_entry`.
+    pub fn inventory_entry(
+        &mut self,
+        id: u64,
+        kind: InventoryKind,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        let entry = self.leap12_entry("inventory_entry", id, now)?;
+        let result = inventory_entry_lines(&entry, kind);
+        if result.is_err() {
+            self.log(
+                now,
+                "inventory_entry",
+                format!("entry {id} {}: refused", kind.token()),
+                false,
+                "no state changed",
+            );
+        }
+        result
+    }
+
+    /// Leap-17..23 inventory census over history.
+    /// Read-gated; sensitive entries are excluded before
+    /// scanning and never counted, so the census cannot
+    /// be used as a secret-presence oracle.
+    pub fn inventory_census(
+        &mut self,
+        kind: InventoryKind,
+        limit: usize,
+        now: i64,
+    ) -> Result<InventoryCensus, String> {
+        self.read_gate("inventory_census", now)?;
+        let result = inventory_census_of(&self.history, kind, limit);
+        if result.is_err() {
+            self.log(
+                now,
+                "inventory_census",
+                format!("{}: refused", kind.token()),
+                false,
+                "no state changed",
+            );
+        }
+        result
+    }
+
+    /// Validate one entry against a caller-supplied JSON
+    /// Schema (Leap-21), summary lines only. The schema
+    /// text is caller input and is itself refused when it
+    /// looks sensitive; the entry is refused when
+    /// effective-sensitive.
+    pub fn inventory_schema_entry(
+        &mut self,
+        id: u64,
+        schema_text: &str,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        let entry = self.leap12_entry("inventory_schema_entry", id, now)?;
+        crate::leap21::schema_validate_entry(schema_text, &entry)
+            .map(|report| crate::leap21::schema_summary_lines(&report))
+            .map_err(|e| {
+                self.log(
+                    now,
+                    "inventory_schema_entry",
+                    format!("entry {id}: refused"),
+                    false,
+                    "no state changed",
+                );
+                e
+            })
+    }
+
+    /// JSON-Schema census over history (Leap-21).
+    pub fn inventory_schema_census(
+        &mut self,
+        schema_text: &str,
+        limit: usize,
+        now: i64,
+    ) -> Result<InventoryCensus, String> {
+        self.read_gate("inventory_schema_census", now)?;
+        let c = crate::leap21::schema_census_history(&self.history, schema_text, limit).map_err(
+            |e| {
+                self.log(
+                    now,
+                    "inventory_schema_census",
+                    "refused".into(),
+                    false,
+                    "no state changed",
+                );
+                e
+            },
+        )?;
+        Ok(InventoryCensus {
+            kind: InventoryKind::Schema,
+            scanned: c.scanned,
+            matched: c.matched,
+            total: c.valid,
+            hits: c
+                .hits
+                .iter()
+                .map(|h| (h.entry_id, usize::from(h.valid)))
+                .collect(),
+        })
+    }
+
     pub fn audit(&self) -> &[AuditEntry] {
         &self.audit
     }
@@ -2763,6 +3101,514 @@ impl AgentApi {
     pub fn audit_dropped(&self) -> usize {
         self.audit_dropped
     }
+}
+
+/// Dispatch one entry to a Leap-17..23 subsystem and
+/// render its content-free summary lines.
+fn inventory_entry_lines(entry: &Entry, kind: InventoryKind) -> Result<Vec<String>, String> {
+    match kind {
+        InventoryKind::Numeric => Ok(crate::leap17::numeric_summary_lines(
+            &crate::leap17::numeric_report_entry(entry, 8)?,
+        )),
+        InventoryKind::Identifier => Ok(crate::leap17::identifier_summary_lines(
+            &crate::leap17::identifier_report_entry(entry)?,
+        )),
+        InventoryKind::Network => Ok(crate::leap17::network_summary_lines(
+            &crate::leap17::network_report_entry(entry)?,
+        )),
+        InventoryKind::Geo => Ok(crate::leap17::geo_summary_lines(
+            &crate::leap17::geo_report_entry(entry)?,
+        )),
+        InventoryKind::Env => Ok(crate::leap17::env_summary_lines(
+            &crate::leap17::env_lint_entry(entry)?,
+        )),
+        InventoryKind::Sql => Ok(crate::leap17::sql_summary_lines(
+            &crate::leap17::sql_report_entry(entry)?,
+        )),
+        InventoryKind::Patch => Ok(crate::leap18::patch_summary_lines(
+            &crate::leap18::patch_report_entry(entry)?,
+        )),
+        InventoryKind::Http => Ok(crate::leap18::http_summary_lines(
+            &crate::leap18::http_report_entry(entry)?,
+        )),
+        InventoryKind::JsonSchema => Ok(crate::leap18::json_schema_summary_lines(
+            &crate::leap18::json_schema_entry(entry, 64)?,
+        )),
+        InventoryKind::Path => Ok(crate::leap18::path_summary_lines(
+            &crate::leap18::path_report_entry(entry)?,
+        )),
+        InventoryKind::Css => Ok(crate::leap18::css_summary_lines(
+            &crate::leap18::css_report_entry(entry)?,
+        )),
+        InventoryKind::Regex => Ok(crate::leap19::regex_summary_lines(
+            &crate::leap19::regex_report_entry(entry)?,
+        )),
+        InventoryKind::Manifest => Ok(crate::leap19::manifest_summary_lines(
+            &crate::leap19::manifest_report_entry(entry)?,
+        )),
+        InventoryKind::Ngram => Ok(crate::leap19::ngram_summary_lines(
+            &crate::leap19::ngram_report_entry(entry, 20)?,
+        )),
+        InventoryKind::Fence => Ok(crate::leap19::fence_summary_lines(
+            &crate::leap19::fence_report_entry(entry)?,
+        )),
+        InventoryKind::Shortcut => Ok(crate::leap19::shortcut_summary_lines(
+            &crate::leap19::shortcut_report_entry(entry)?,
+        )),
+        InventoryKind::GitLog => Ok(crate::leap20::git_log_summary_lines(
+            &crate::leap20::git_log_report_entry(entry)?,
+        )),
+        InventoryKind::Docker => Ok(crate::leap20::docker_summary_lines(
+            &crate::leap20::docker_report_entry(entry)?,
+        )),
+        InventoryKind::Semver => Ok(crate::leap20::semver_summary_lines(
+            &crate::leap20::semver_range_report_entry(entry)?,
+        )),
+        InventoryKind::Spdx => Ok(crate::leap20::spdx_summary_lines(
+            &crate::leap20::spdx_report_entry(entry)?,
+        )),
+        InventoryKind::Svg => Ok(crate::leap20::svg_summary_lines(
+            &crate::leap20::svg_report_entry(entry)?,
+        )),
+        InventoryKind::Bib => Ok(crate::leap20::bib_summary_lines(
+            &crate::leap20::bib_report_entry(entry)?,
+        )),
+        InventoryKind::Qr => Ok(crate::leap21::qr_summary_lines(
+            &crate::leap21::qr_report_entry(entry)?,
+        )),
+        InventoryKind::Systemd => Ok(crate::leap21::systemd_summary_lines(
+            &crate::leap21::systemd_report_entry(entry)?,
+        )),
+        InventoryKind::Crontab => Ok(crate::leap21::crontab_summary_lines(
+            &crate::leap21::crontab_report_entry(entry)?,
+        )),
+        InventoryKind::Csv => Ok(crate::leap21::csv_summary_lines(
+            &crate::leap21::csv_report_entry(entry)?,
+        )),
+        InventoryKind::Schema => {
+            Err("schema inventory needs a schema text; use inventory_schema_entry".into())
+        }
+        InventoryKind::Email => Ok(crate::leap21::email_summary_lines(
+            &crate::leap21::email_report_entry(entry)?,
+        )),
+        InventoryKind::Ini => Ok(crate::leap22::ini_summary_lines(
+            &crate::leap22::ini_report_entry(entry)?,
+        )),
+        InventoryKind::Make => Ok(crate::leap22::make_summary_lines(
+            &crate::leap22::make_report_entry(entry)?,
+        )),
+        InventoryKind::Zone => Ok(crate::leap22::zone_summary_lines(
+            &crate::leap22::zone_report_entry(entry)?,
+        )),
+        InventoryKind::Graphql => Ok(crate::leap22_formats::graphql_summary_lines(
+            &crate::leap22_formats::graphql_report_entry(entry)?,
+        )),
+        InventoryKind::Proto => Ok(crate::leap22_formats::proto_summary_lines(
+            &crate::leap22_formats::proto_report_entry(entry)?,
+        )),
+        InventoryKind::Prom => Ok(crate::leap22_formats::prom_summary_lines(
+            &crate::leap22_formats::prom_report_entry(entry)?,
+        )),
+        InventoryKind::OpenApi => Ok(crate::leap23::openapi_summary_lines(
+            &crate::leap23::openapi_report_entry(entry)?,
+        )),
+        InventoryKind::K8s => Ok(crate::leap23::k8s_summary_lines(
+            &crate::leap23::k8s_report_entry(entry)?,
+        )),
+        InventoryKind::Tf => Ok(crate::leap23::tf_summary_lines(
+            &crate::leap23::tf_report_entry(entry)?,
+        )),
+        InventoryKind::Nginx => Ok(crate::leap23::nginx_summary_lines(
+            &crate::leap23::nginx_report_entry(entry)?,
+        )),
+        InventoryKind::Pgn => Ok(crate::leap23::pgn_summary_lines(
+            &crate::leap23::pgn_report_entry(entry)?,
+        )),
+        InventoryKind::Subtitle => Ok(crate::leap23::subtitle_summary_lines(
+            &crate::leap23::subtitle_report_entry(entry)?,
+        )),
+    }
+}
+
+/// Dispatch a history census to a Leap-17..23 subsystem
+/// and normalise it. Typed censuses remain available
+/// from their modules for callers that need detail.
+fn inventory_census_of(
+    history: &History,
+    kind: InventoryKind,
+    limit: usize,
+) -> Result<InventoryCensus, String> {
+    macro_rules! census {
+        ($c:ident, $call:expr, $scanned:expr, $matched:expr, $total:expr, $hits:expr) => {{
+            let $c = $call?;
+            InventoryCensus {
+                kind,
+                scanned: $scanned,
+                matched: $matched,
+                total: $total,
+                hits: $hits,
+            }
+        }};
+    }
+    Ok(match kind {
+        InventoryKind::Numeric => census!(
+            c,
+            crate::leap17::numeric_census_history(history, limit),
+            c.scanned,
+            c.with_numbers,
+            c.total_numbers,
+            c.hits.iter().map(|h| (h.id, h.count)).collect()
+        ),
+        InventoryKind::Identifier => census!(
+            c,
+            crate::leap17::identifier_census_history(history, limit),
+            c.scanned,
+            c.with_identifiers,
+            c.total_found,
+            c.hits.clone()
+        ),
+        InventoryKind::Network => census!(
+            c,
+            crate::leap17::network_census_history(history, limit),
+            c.scanned,
+            c.with_addresses,
+            c.total_found,
+            c.hits.clone()
+        ),
+        InventoryKind::Geo => census!(
+            c,
+            crate::leap17::geo_census_history(history, limit),
+            c.scanned,
+            c.with_points,
+            c.total_points,
+            c.hits.clone()
+        ),
+        InventoryKind::Env => census!(
+            c,
+            crate::leap17::env_census_history(history, limit),
+            c.scanned,
+            c.env_shaped,
+            c.total_assignments,
+            c.hits.clone()
+        ),
+        InventoryKind::Sql => census!(
+            c,
+            crate::leap17::sql_census_history(history, limit),
+            c.scanned,
+            c.sql_shaped,
+            c.total_statements,
+            c.hits.clone()
+        ),
+        InventoryKind::Patch => census!(
+            c,
+            crate::leap18::patch_census_history(history, limit),
+            c.scanned,
+            c.with_patch,
+            c.total_files,
+            c.hits.iter().map(|h| (h.id, h.files)).collect()
+        ),
+        InventoryKind::Http => census!(
+            c,
+            crate::leap18::http_census_history(history, limit),
+            c.scanned,
+            c.with_http,
+            c.requests + c.responses,
+            c.hits.iter().map(|h| (h.id, h.header_count)).collect()
+        ),
+        InventoryKind::JsonSchema => census!(
+            c,
+            crate::leap18::json_schema_census_history(history, limit),
+            c.scanned,
+            c.with_json,
+            c.merged.total_paths,
+            c.hits.iter().map(|h| (h.id, h.paths)).collect()
+        ),
+        InventoryKind::Path => census!(
+            c,
+            crate::leap18::path_census_history(history, limit),
+            c.scanned,
+            c.with_paths,
+            c.total_paths,
+            c.hits.iter().map(|h| (h.id, h.paths)).collect()
+        ),
+        InventoryKind::Css => census!(
+            c,
+            crate::leap18::css_census_history(history, limit),
+            c.scanned,
+            c.with_css,
+            c.total_rules,
+            c.hits.iter().map(|h| (h.id, h.rules)).collect()
+        ),
+        InventoryKind::Regex => census!(
+            c,
+            crate::leap19::regex_census_history(history, limit),
+            c.scanned,
+            c.with_pattern,
+            c.total_groups,
+            c.hits.iter().map(|h| (h.id, h.groups)).collect()
+        ),
+        InventoryKind::Manifest => census!(
+            c,
+            crate::leap19::manifest_census_history(history, limit),
+            c.scanned,
+            c.with_manifest,
+            c.total_dependencies,
+            c.hits.iter().map(|h| (h.id, h.dependencies)).collect()
+        ),
+        InventoryKind::Ngram => census!(
+            c,
+            crate::leap19::ngram_census_history(history, limit),
+            c.scanned,
+            c.entries_with_tokens,
+            c.tokens,
+            Vec::new()
+        ),
+        InventoryKind::Fence => census!(
+            c,
+            crate::leap19::fence_census_history(history, limit),
+            c.scanned,
+            c.with_fences,
+            c.total_blocks,
+            c.hits.iter().map(|h| (h.id, h.blocks)).collect()
+        ),
+        InventoryKind::Shortcut => census!(
+            c,
+            crate::leap19::shortcut_census_history(history, limit),
+            c.scanned,
+            c.with_shortcuts,
+            c.total_chords,
+            c.hits.iter().map(|h| (h.id, h.chords)).collect()
+        ),
+        InventoryKind::GitLog => census!(
+            c,
+            crate::leap20::git_log_census_history(history, limit),
+            c.scanned,
+            c.matched,
+            c.commits,
+            c.hits.iter().map(|h| (h.entry_id, h.commits)).collect()
+        ),
+        InventoryKind::Docker => census!(
+            c,
+            crate::leap20::docker_census_history(history, limit),
+            c.scanned,
+            c.matched,
+            c.stages,
+            c.hits.iter().map(|h| (h.entry_id, h.stages)).collect()
+        ),
+        InventoryKind::Semver => census!(
+            c,
+            crate::leap20::semver_census_history(history, limit),
+            c.scanned,
+            c.matched,
+            c.matched,
+            c.hits
+                .iter()
+                .map(|h| (h.entry_id, h.alternatives))
+                .collect()
+        ),
+        InventoryKind::Spdx => census!(
+            c,
+            crate::leap20::spdx_census_history(history, limit),
+            c.scanned,
+            c.matched,
+            c.licenses.len(),
+            c.hits.iter().map(|h| (h.entry_id, h.licenses)).collect()
+        ),
+        InventoryKind::Svg => census!(
+            c,
+            crate::leap20::svg_census_history(history, limit),
+            c.scanned,
+            c.matched,
+            c.elements,
+            c.hits.iter().map(|h| (h.entry_id, h.elements)).collect()
+        ),
+        InventoryKind::Bib => census!(
+            c,
+            crate::leap20::bib_census_history(history, limit),
+            c.scanned,
+            c.matched,
+            c.entries,
+            c.hits.iter().map(|h| (h.entry_id, h.entries)).collect()
+        ),
+        InventoryKind::Qr => census!(
+            c,
+            crate::leap21::qr_census_history(history, limit),
+            c.scanned,
+            c.matched,
+            c.matched,
+            c.hits.iter().map(|h| (h.entry_id, 1)).collect()
+        ),
+        InventoryKind::Systemd => census!(
+            c,
+            crate::leap21::systemd_census_history(history, limit),
+            c.scanned,
+            c.matched,
+            c.directives,
+            c.hits.iter().map(|h| (h.entry_id, h.directives)).collect()
+        ),
+        InventoryKind::Crontab => census!(
+            c,
+            crate::leap21::crontab_census_history(history, limit),
+            c.scanned,
+            c.matched,
+            c.jobs,
+            c.hits.iter().map(|h| (h.entry_id, h.jobs)).collect()
+        ),
+        InventoryKind::Csv => census!(
+            c,
+            crate::leap21::csv_census_history(history, limit),
+            c.scanned,
+            c.matched,
+            c.rows,
+            c.hits.iter().map(|h| (h.entry_id, h.rows)).collect()
+        ),
+        InventoryKind::Schema => {
+            return Err("schema census needs a schema text; use inventory_schema_census".into())
+        }
+        InventoryKind::Email => census!(
+            c,
+            crate::leap21::email_census_history(history, limit),
+            c.scanned,
+            c.matched,
+            c.headers,
+            c.hits.iter().map(|h| (h.entry_id, h.headers)).collect()
+        ),
+        InventoryKind::Ini => census!(
+            c,
+            crate::leap22::ini_census_history(history, limit),
+            c.documents,
+            c.documents,
+            c.total_keys,
+            c.hits.iter().map(|h| (h.entry_id, h.key_count)).collect()
+        ),
+        InventoryKind::Make => census!(
+            c,
+            crate::leap22::make_census_history(history, limit),
+            c.documents,
+            c.documents,
+            c.total_targets,
+            c.hits
+                .iter()
+                .map(|h| (h.entry_id, h.target_count))
+                .collect()
+        ),
+        InventoryKind::Zone => census!(
+            c,
+            crate::leap22::zone_census_history(history, limit),
+            c.documents,
+            c.documents,
+            c.total_records,
+            c.hits
+                .iter()
+                .map(|h| (h.entry_id, h.record_count))
+                .collect()
+        ),
+        InventoryKind::Graphql => census!(
+            c,
+            crate::leap22_formats::graphql_census_history(history, limit),
+            c.documents,
+            c.documents,
+            c.total_definitions,
+            c.hits
+                .iter()
+                .map(|h| (h.entry_id, h.definition_count))
+                .collect()
+        ),
+        InventoryKind::Proto => census!(
+            c,
+            crate::leap22_formats::proto_census_history(history, limit),
+            c.documents,
+            c.documents,
+            c.total_types,
+            c.hits.iter().map(|h| (h.entry_id, h.type_count)).collect()
+        ),
+        InventoryKind::Prom => census!(
+            c,
+            crate::leap22_formats::prom_census_history(history, limit),
+            c.documents,
+            c.documents,
+            c.total_metrics,
+            c.hits
+                .iter()
+                .map(|h| (h.entry_id, h.metric_count))
+                .collect()
+        ),
+        InventoryKind::OpenApi => census!(
+            c,
+            crate::leap23::openapi_census_history(history, limit),
+            c.documents,
+            c.documents,
+            c.total_operations,
+            c.hits
+                .iter()
+                .map(|h| (h.entry_id, h.operation_count))
+                .collect()
+        ),
+        InventoryKind::K8s => census!(
+            c,
+            crate::leap23::k8s_census_history(history, limit),
+            c.documents,
+            c.documents,
+            c.total_resources,
+            c.hits
+                .iter()
+                .map(|h| (h.entry_id, h.document_count))
+                .collect()
+        ),
+        InventoryKind::Tf => census!(
+            c,
+            crate::leap23::tf_census_history(history, limit),
+            c.documents,
+            c.documents,
+            c.total_blocks,
+            c.hits.iter().map(|h| (h.entry_id, h.block_count)).collect()
+        ),
+        InventoryKind::Nginx => census!(
+            c,
+            crate::leap23::nginx_census_history(history, limit),
+            c.documents,
+            c.documents,
+            c.total_servers,
+            c.hits
+                .iter()
+                .map(|h| (h.entry_id, h.server_count))
+                .collect()
+        ),
+        InventoryKind::Pgn => census!(
+            c,
+            crate::leap23::pgn_census_history(history, limit),
+            c.documents,
+            c.documents,
+            c.total_games,
+            c.hits.iter().map(|h| (h.entry_id, h.game_count)).collect()
+        ),
+        InventoryKind::Subtitle => census!(
+            c,
+            crate::leap23::subtitle_census_history(history, limit),
+            c.documents,
+            c.documents,
+            c.total_cues,
+            c.hits.iter().map(|h| (h.entry_id, h.cue_count)).collect()
+        ),
+    })
+}
+
+/// Public entry point to the Leap-17..23 inventory dispatch
+/// for local hosts (the CLI `--census` path): same
+/// sensitive-entry refusal as the agent verb.
+pub fn inventory_entry_summary(entry: &Entry, kind: InventoryKind) -> Result<Vec<String>, String> {
+    inventory_entry_lines(entry, kind)
+}
+
+/// Public entry point to the Leap-17..23 census dispatch
+/// for local hosts: sensitive entries are excluded before
+/// scanning and never counted.
+pub fn inventory_census_history(
+    history: &History,
+    kind: InventoryKind,
+    limit: usize,
+) -> Result<InventoryCensus, String> {
+    inventory_census_of(history, kind, limit)
 }
 
 #[cfg(test)]
@@ -4094,5 +4940,105 @@ mod tests {
         assert!(denied.shell_lint(shell_id, base).is_err());
         assert!(denied.link_census(base).is_err());
         assert!(denied.date_agenda(10, base).is_err());
+    }
+
+    #[test]
+    fn inventory_verbs_cover_leap17_to_23_and_refuse_sensitive() {
+        let base = 1_797_372_330;
+        let mut history = History::new(50);
+        let add = |history: &mut History, text: &str, at: i64| match history.add(
+            text,
+            Source::Manual,
+            at,
+        ) {
+            AddOutcome::Added(id) => id,
+            other => panic!("add failed: {other:?}"),
+        };
+        let sql_id = add(&mut history, "SELECT id FROM users WHERE id = ?", base);
+        let json_id = add(&mut history, "{\"name\": \"ada\", \"age\": 36}", base + 60);
+        let secret_id = add(&mut history, "password: hunter2secret", base + 120);
+        let mut api = AgentApi::new(history, AgentPermissions::default());
+        // Every subsystem token round-trips and is unique.
+        let mut tokens: Vec<&str> = InventoryKind::ALL.iter().map(|k| k.token()).collect();
+        tokens.sort_unstable();
+        tokens.dedup();
+        assert_eq!(tokens.len(), InventoryKind::ALL.len());
+        for kind in InventoryKind::ALL {
+            assert_eq!(InventoryKind::from_token(kind.token()), Some(kind));
+            // Census never counts the sensitive entry: at
+            // most the two non-sensitive entries are scanned
+            // (Leap-22/23 report matched documents only).
+            if kind != InventoryKind::Schema {
+                let census = api.inventory_census(kind, 10, base + 3600).unwrap();
+                assert!(
+                    census.scanned <= 2,
+                    "{} scanned {}",
+                    kind.token(),
+                    census.scanned
+                );
+                assert!(census.hits.iter().all(|(id, _)| *id != secret_id));
+            }
+            // Entry report on the sensitive entry refuses for
+            // every subsystem, schema included via its verb.
+            assert!(
+                api.inventory_entry(secret_id, kind, base + 3600).is_err(),
+                "{}",
+                kind.token()
+            );
+        }
+        let lines = api
+            .inventory_entry(sql_id, InventoryKind::Sql, base + 3600)
+            .unwrap();
+        assert!(lines.iter().any(|l| l.contains("statement")), "{lines:?}");
+        assert!(lines.iter().all(|l| !l.contains("users")), "{lines:?}");
+        let census = api
+            .inventory_census(InventoryKind::Sql, 10, base + 3600)
+            .unwrap();
+        assert_eq!(census.scanned, 2);
+        assert_eq!(census.matched, 1);
+        // Schema verbs need (and validate against) a schema.
+        let schema = "{\"type\": \"object\", \"required\": [\"name\"]}";
+        let lines = api
+            .inventory_schema_entry(json_id, schema, base + 3600)
+            .unwrap();
+        assert!(!lines.is_empty());
+        assert!(api
+            .inventory_schema_entry(secret_id, schema, base + 3600)
+            .is_err());
+        let census = api
+            .inventory_schema_census(schema, 10, base + 3600)
+            .unwrap();
+        assert_eq!(census.scanned, 2);
+        // Actions list covers the new verbs and the Leap-14
+        // methods that were missing from it.
+        for name in [
+            "inventory_entry",
+            "inventory_census",
+            "inventory_schema_entry",
+            "inventory_schema_census",
+            "table_report",
+            "bm25_search",
+            "smart_pipeline",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        assert!(api.audit().iter().all(|a| !a.detail.contains("hunter2")));
+        // Read permission gates the new verbs too.
+        let mut denied = AgentApi::new(
+            History::new(10),
+            AgentPermissions {
+                can_read: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(denied
+            .inventory_census(InventoryKind::Sql, 10, base)
+            .is_err());
+        assert!(denied
+            .inventory_entry(sql_id, InventoryKind::Sql, base)
+            .is_err());
     }
 }
