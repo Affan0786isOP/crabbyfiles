@@ -78,12 +78,13 @@ pub mod itip;
 pub mod keychain;
 pub use itip::{
     accept_counter, apply_itip, apply_proposal, build_add, build_cancel, build_cancel_document,
-    build_counter, build_decline_counter, build_imip_body, build_invite_handoffs, build_publish,
-    build_refresh, build_refresh_request, build_reply_handoff, build_request, event_changes,
-    extract_imip, extract_method, handoff_file_name, imip_subject, outcome_status_line, parse_itip,
-    plan_itip, plan_reply_transport, reply_handoff_file_name, serialize_reply_handoff, ItipAction,
-    ItipMessage, ItipMethod, ItipOutcome, ItipProposal, ProposalKind as ItipProposalKind,
-    ReplyTransportPlan, ReplyTransportState, ITIP_HANDOFF_VERSION, MAX_ITIP_BYTES, MAX_ITIP_EVENTS,
+    build_counter, build_decline_counter, build_imip_body, build_invite_handoffs,
+    build_proposal_reply, build_publish, build_refresh, build_refresh_request, build_reply_handoff,
+    build_request, event_changes, extract_imip, extract_method, handoff_file_name, imip_subject,
+    outcome_status_line, parse_itip, plan_itip, plan_reply_transport, reply_handoff_file_name,
+    serialize_reply_handoff, ItipAction, ItipMessage, ItipMethod, ItipOutcome, ItipProposal,
+    ProposalKind as ItipProposalKind, ReplyTransportPlan, ReplyTransportState,
+    ITIP_HANDOFF_VERSION, MAX_ITIP_BYTES, MAX_ITIP_EVENTS,
 };
 pub mod journal;
 pub mod jscalendar;

@@ -90,6 +90,11 @@ nothing else to install.
   empties the Trash, each only after a second confirming
   press. On Windows/macOS deletions go to the system Recycle
   Bin/Trash, which the browser states instead of listing.
+- **This PC (drives)** — command palette → *This PC (drives)* lists
+  every mounted volume with filesystem and a capacity bar (red
+  under 10% free); Enter opens it, E ejects removable/optical
+  media or unmounts other non-system volumes after a second
+  confirming press. The system volume refuses.
 - **New folder** — Ctrl+Shift+N.
 - **Preview** — a details/preview pane for images, text, media metadata
   (EXIF/ID3/FLAC), PDFs, and hex; **Space** opens Quick Look.
