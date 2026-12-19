@@ -56,6 +56,7 @@ mod textfmt;
 pub mod vfio;
 pub mod virtio_serial;
 pub mod vm;
+pub mod vm_resources;
 pub mod vmimage;
 pub mod vmstore;
 pub mod wayland_clipboard;
@@ -166,6 +167,10 @@ pub use vm::{
     virtiofs_socket_path, ClipboardPolicy, FirmwareSpec, GuestOs, GuestWindowState, HostCaps,
     HostOs, HypervisorAvailability, HypervisorCap, HypervisorKind, LookingGlassVm, SeamlessVmSpec,
     SharedFolder, SharedFolderBackend, SnapshotPolicy, VmPlan, VmState,
+};
+pub use vm_resources::{
+    assess_resources, parse_meminfo, probe_host_resources, render_resource_plan,
+    render_resource_status, Fit, HostResources, KvmState, ResourceAssessment,
 };
 pub use vmimage::{
     execute_image_plan, image_command_plan, inspect_image, load_image_registry_file,
