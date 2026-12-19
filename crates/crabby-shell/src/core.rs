@@ -1505,6 +1505,14 @@ pub const CHROME_KEYS: &[&str] = &[
     "logind_session",
     "registry_a11y",
     "ime_kiosk",
+    "persist_index",
+    "introspect_dbus",
+    "surface_wayland",
+    "bulk_wasm",
+    "jobs_ipp",
+    "inhibit_logind",
+    "component_a11y",
+    "policy_kiosk",
     "add_tile",
     "remove_tile",
     "reset",
@@ -1675,6 +1683,14 @@ const EN: &[(&str, &str)] = &[
     ("logind_session", "Logind"),
     ("registry_a11y", "A11y registry"),
     ("ime_kiosk", "Kiosk IME"),
+    ("persist_index", "Persist"),
+    ("introspect_dbus", "D-Bus introspect"),
+    ("surface_wayland", "Wayland surface"),
+    ("bulk_wasm", "WASM bulk"),
+    ("jobs_ipp", "IPP jobs"),
+    ("inhibit_logind", "Inhibitors"),
+    ("component_a11y", "A11y component"),
+    ("policy_kiosk", "Kiosk policy"),
 ];
 
 const FR: &[(&str, &str)] = &[
@@ -1859,6 +1875,14 @@ const FR: &[(&str, &str)] = &[
     ("logind_session", "Logind"),
     ("registry_a11y", "Registre accès"),
     ("ime_kiosk", "Kiosque IME"),
+    ("persist_index", "Persistance"),
+    ("introspect_dbus", "D-Bus introspection"),
+    ("surface_wayland", "Wayland surface"),
+    ("bulk_wasm", "WASM masse"),
+    ("jobs_ipp", "IPP tâches"),
+    ("inhibit_logind", "Inhibiteurs"),
+    ("component_a11y", "Composant accès"),
+    ("policy_kiosk", "Politique kiosque"),
 ];
 
 const ES: &[(&str, &str)] = &[
@@ -2040,6 +2064,14 @@ const ES: &[(&str, &str)] = &[
     ("logind_session", "Logind"),
     ("registry_a11y", "Registro acceso"),
     ("ime_kiosk", "Quiosco IME"),
+    ("persist_index", "Persistencia"),
+    ("introspect_dbus", "D-Bus introspección"),
+    ("surface_wayland", "Wayland superficie"),
+    ("bulk_wasm", "WASM masivo"),
+    ("jobs_ipp", "IPP trabajos"),
+    ("inhibit_logind", "Inhibidores"),
+    ("component_a11y", "Componente acceso"),
+    ("policy_kiosk", "Política quiosco"),
 ];
 
 const DE: &[(&str, &str)] = &[
@@ -2222,6 +2254,14 @@ const DE: &[(&str, &str)] = &[
     ("logind_session", "Logind"),
     ("registry_a11y", "A11y-Register"),
     ("ime_kiosk", "Kiosk-IME"),
+    ("persist_index", "Persistenz"),
+    ("introspect_dbus", "D-Bus-Introspektion"),
+    ("surface_wayland", "Wayland-Oberfläche"),
+    ("bulk_wasm", "WASM-Bulk"),
+    ("jobs_ipp", "IPP-Aufträge"),
+    ("inhibit_logind", "Inhibitoren"),
+    ("component_a11y", "A11y-Komponente"),
+    ("policy_kiosk", "Kiosk-Richtlinie"),
 ];
 
 const AR: &[(&str, &str)] = &[
@@ -2378,6 +2418,14 @@ const AR: &[(&str, &str)] = &[
     ("logind_session", "Logind"),
     ("registry_a11y", "سجل الوصول"),
     ("ime_kiosk", "كشك IME"),
+    ("persist_index", "الثبات"),
+    ("introspect_dbus", "استبطان D-Bus"),
+    ("surface_wayland", "سطح Wayland"),
+    ("bulk_wasm", "WASM الجماعي"),
+    ("jobs_ipp", "مهام IPP"),
+    ("inhibit_logind", "المثبطات العميقة"),
+    ("component_a11y", "مكون الوصول"),
+    ("policy_kiosk", "سياسة الكشك"),
 ];
 
 // ---------- shell accessibility tree ----------

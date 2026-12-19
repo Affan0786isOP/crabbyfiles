@@ -2522,6 +2522,71 @@ app, the testing still owed before the app can be called done.
       i18n, high-DPI; Windows/macOS/Linux real-host
       equivalents for every leg above. Previews and stored
       prefs here claim none of it.
+## Shell host next4-depth legs indexer-persist/D-Bus-introspect/Wayland-surface/WASM-bulk/IPP-jobs/logind-inhibit/a11y-component/kiosk-policy (2026-12-19, chief/shell-next34)
+- [x] Offline scoped tests + CLI smoke + screenshots
+      (2026-12-19): shell lib filtered host_next 37 passed
+      (incl. 10 new shell_next34 tests: persist format
+      v2/migrate/quarantine/compaction/ranked query +
+      rerun determinism; D-Bus validators/introspection/
+      error fixture/GetAll body + fake-bus roundtrip;
+      Wayland surface/configure/input models + fake-
+      compositor roundtrip; WASM multi-value/sign-ext/
+      trunc-sat/bulk/funcref exact results, bulk trap,
+      component + third-party refusals, audit 0600; IPP
+      job plan/send refusal/reasons/negotiation +
+      loopback roundtrip; logind inhibitor timing/hints/
+      seats/power plan; AT-SPI bounds/selection/table/
+      listeners; kiosk policy/IME paging/OSK/exit audit
+      0600 + agent assess7 plan-only with execute-shaped
+      ops refused); shell bin 36 passed; crabby-agent
+      shell 11 + catalog_pin 1 passed (catalog pin
+      measured 859 = 857 + 2 from the pin test, then
+      updated). Re-runs disclosed: shell_next34 first run
+      7 passed / 3 failed (SUN_LEN socket path in test
+      temp dirs, i32.const 111 LEB sign bit), fixed and
+      re-run 10/10. CLI smoke in an isolated HOME only:
+      indexer persist + persist-counts, dbus introspect,
+      wayland surface, wasm bulk, ipp jobs, session
+      inhibit-depth, a11y component, kiosk policy all
+      exit 0 with executed rows; assess *-plan exit 0,
+      assess ipp-print/poweroff exit 1, ipp print/kiosk
+      exit/bogus exit 2 usage; index/audit/state/
+      registry/journal files 0600. What was really
+      executed: everything above inside isolated test
+      HOME / explicitly scoped state dirs, scoped
+      fake-bus/fake-compositor Unix sockets, and the
+      127.0.0.1 ephemeral fake IPP server; what is
+      modelled/fixture: see CORE_SUITE_GAPS shell-next34
+      table (no session bus/compositor/CUPS/AT-SPI
+      service on this VM, no third-party code, no
+      power/print/compositor/session/kiosk execution).
+      24 screenshots (hostnext4 indexer-persist/
+      dbus-introspect/wayland-surface/wasm-bulk/ipp-jobs/
+      logind-inhibit/a11y-component/kiosk-policy x
+      Light/Dark/Glass, real executor results from an
+      isolated HOME via CRABBY_HOSTEXEC_CARD) read
+      visually (full-size samples across themes; opaque
+      Glass, no overlap/tofu beyond the card renderer's
+      standard row ellipsis); gallery header == refs ==
+      disk == 2532 (2517 ### headings, 15 pre-existing
+      grouped entries untouched). Pre-existing
+      warnings/failures documented, not chased: unused
+      imports in host_next2/calendar, dead-code warnings
+      in host_next3/host_exec, one bin warning.
+- [ ] Real-host proof owed (shell-next34 legs): indexer
+      persistence over a real-home corpus with live
+      inotify-to-index wiring; live session-bus
+      introspection/Properties.GetAll and signal
+      delivery; real compositor wl_surface/input/xdg
+      proof; third-party WASM under sandbox enforcement
+      with cryptographic verification; real CUPS
+      Validate-Job/Create-Job/Get-Job-Attributes; real
+      logind inhibitor fds/seat attach/user-switch/
+      display-manager lock; real AT-SPI registry/screen
+      reader; real kiosk lockdown + IME engine + exit
+      gesture. No live enforcement beyond scoped/
+      fixture/loopback/fake-socket execution is claimed.
+
 ## Shell host next3-depth legs recursive-inotify/D-Bus-live/Wayland-live/WASM-control/IPP-attrs/session-logind/a11y-registry/kiosk-IME (2026-12-19, chief/shell-next33)
 - [x] Offline scoped tests + CLI smoke + screenshots
       (2026-12-19): shell lib filtered (shell_panels 35,

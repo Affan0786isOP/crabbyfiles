@@ -2093,6 +2093,54 @@ default-apps registry/xdg-mime, compositor display apply,
 accountsservice/logind), live enforcement and real-host
 proof in TESTING_BACKLOG.
 
+## Closed 2026-12-19 (Shell host next4-depth legs, chief/shell-next34)
+
+Audit of base c725b533 (shell-next33 next3-depth legs
+landed; remaining depth was indexer persistence, D-Bus
+introspection/GetAll, Wayland surface/input, WASM
+multi-value/bulk/funcref, IPP job planning, logind
+inhibitor timing, AT-SPI component/selection/table and
+kiosk policy/IME paging): all eight next4-depth
+candidates built in the new `host_next4` module, no
+substitution, no new dependency (own-code wire subsets
+keep the pure-Rust audited-dep policy), existing panels
+not rebuilt. Executed vs modelled/fixture per leg:
+
+| Leg | Executed for real | Modelled / fixture / owed |
+|---|---|---|
+| Indexer persistence | format v2 write/read/checksum-verify scoped (4 live docs, 14 terms, symlink refused), v1-to-v2 migration (2 docs), corruption detected by checksum and quarantined rename-aside (nothing deleted), compaction (tombstone dropped, 314->256 bytes), ranked query (top score 3, ordering verified; query never logged), watch+index snapshot integration (probe add top score 4, remove tombstoned); names hashed, contents never stored | real-home corpus, inotify-to-index live wiring and index format interop owed |
+| D-Bus introspection | method-return/error fixture parsing (error name retained, sender redacted), introspection XML subset parser (allowlisted interface parsed methods/signals/properties counted, non-allowlisted refused, DOCTYPE/ENTITY refused), object-path (3/3 accept, 5/5 refuse) and bus-name (3/3, 6/6) validators, scoped fake-bus Properties.GetAll roundtrip over Unix socket (a{sv} keys=3 s/u/b counted, values never retained) | live session bus absent on this VM; real-bus introspection/GetAll and signal delivery owed; no mutating call exists |
+| Wayland surface | wl_surface attach/commit machine (damage committed, double-frame and released-buffer reattach refused), frame sequencing (out-of-order refused), xdg_toplevel configure states (maximized/tiled, ack discipline, stale serial refused), pointer/keyboard event models (counts only, unfocused key refused), scoped fake-compositor create/attach/damage/frame/commit roundtrip (frame-done + buffer release) | live compositor absent on this VM; real compositor surface/input proof owed |
+| Extension WASM bulk | multi-value pair sum=42 via block type-index, sign-extension sum=-32896, saturating truncation (1e30->i32::MAX, NaN->0, -inf->i64::MIN), bulk memory fill+copy+load8 sum=342 with out-of-bounds copy trap, funcref call_indirect+ref.is_null+table.size=116, component-model and third-party refusals pre-opcode, audit log 0600; first-party checksum allowlist only | third-party extension execution under sandbox enforcement with cryptographic signature verification owed; FNV-1a checksum, no crypto claim |
+| IPP jobs | Validate-Job/Create-Job plan-only builders (encoded lengths measured, send refusal executed, Print-Job plan and non-loopback URI refused), printer-state-reasons severity model (unknown counted, never retained), document-format negotiation (octet-stream skipped), scoped fake-server Get-Job-Attributes roundtrip on 127.0.0.1 ephemeral (job-state/impressions; text lengths only) | real CUPS/printer proof owed; job creation is plan-only, never sent; nothing prints |
+| Session logind inhibitors | inhibitor block/delay timing in scoped state (delayed inside 5s cap, allowed after cap, block until release, double-release and bad-what refused), idle/lock hint propagation (flip at timeout, activity clears), seat device fixture model (graphical seat detection, sysfs paths hashed), power plan assessment only | real logind inhibitor fds, seat attach, user switching and display-manager lock/unlock owed; no power/lock/switch execution exists |
+| AT-SPI component | component bounds containment/intersection/point-hit, selection model (multi/single, out-of-range refused), table model (cell index arithmetic, row/column selection), event listener registration over allowlisted classes (deliver/deregister, non-allowlisted refused), cache refresh plan; contents/payloads never stored | real AT-SPI registry/screen-reader proof owed; fixture-executed |
+| Kiosk policy/IME | session policy enforcement in scoped registry (allowlist launch plan, denied counted, policy change without confirm token refused; nothing launched), IME candidate paging (11 candidates, 3 pages, lengths only, bad slot refused), on-screen keyboard layout model (33 keys, row widths), exit audit journal append-only 0600 with token-gated plan-only exit | real kiosk lockdown, live IME engine and physical exit gesture owed |
+
+Safety: scoped dirs only (absolute, no parent
+components, symlinks refused), fixed allowlists,
+caps/timeouts, network limited to the 127.0.0.1
+ephemeral fake IPP server and scoped Unix sockets,
+counts-only journal/agent forms, no credential/unlock/
+power/print/extension-execute verb or CLI op exists
+(asserted in tests). Card buttons run the legs
+(Persist / D-Bus introspect / Wayland surface / WASM
+bulk / IPP jobs / Inhibitors / A11y component / Kiosk
+policy; chrome i18n en/es/fr/de/ar). Agent verbs
+`hostlegs7_state` (sensitive, counts/journal tails) and
+`hostlegs7_assess` (host-confirmation-only, plan/assess
+only). Catalog 857 to 859 measured from the pin test.
+Remaining shell backlog: real-host proof of every leg
+in TESTING_BACKLOG (live session-bus introspection/
+GetAll/subscription, compositor surface/input, CUPS/IPP
+job lifecycle, logind inhibitor fds/seats/user-switch/
+display-manager lock, AT-SPI registry/screen reader,
+kiosk lockdown + IME engine, extension runtime with
+cryptographic verification, indexer persistence at
+real-home scale with live inotify wiring). No live
+enforcement beyond the scoped/fixture/loopback/
+fake-socket execution above is claimed.
+
 ## Closed 2026-12-19 (Shell host next3-depth legs, chief/shell-next33)
 
 Audit of base d08093ef (shell-next32 next2-depth legs

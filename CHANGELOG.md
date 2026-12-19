@@ -7,6 +7,74 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Shell host next4-depth legs: indexer persistence/D-Bus introspection/Wayland surface/WASM bulk/IPP jobs/logind inhibitors/a11y component/kiosk policy (2026-12-19)
+- **Sixth depth layer** over the shell-next28..33 host legs
+  (new `host_next4` module, all eight next4-depth
+  candidates built, no substitution, no new dependency):
+  indexer persistence (on-disk index format v2 executed
+  scoped: write/read/checksum-verify, v1-to-v2 migration,
+  corruption quarantine by rename-aside with nothing
+  deleted, tombstone compaction with measured byte
+  shrinkage, ranked query execution with verified ordering,
+  watch+index snapshot integration over a scoped corpus;
+  document names hashed, contents never stored, queries
+  never logged, symlinks refused); D-Bus depth
+  (method-return/error fixture parsing incl. error-name
+  header field with sender redacted, introspection XML
+  subset parser restricted to allowlisted interfaces with
+  DOCTYPE/ENTITY refusal, object-path and bus-name
+  validators, scoped fake-bus Properties.GetAll roundtrip
+  over a Unix socket with a{sv} counts only; no mutating
+  call); Wayland depth (wl_surface attach/commit state
+  machine with released-buffer reattach refusal,
+  damage/frame sequencing with out-of-order refusal,
+  xdg_toplevel configure states with serial ack discipline,
+  pointer/keyboard event models with contents never
+  stored, scoped fake-compositor create/attach/damage/
+  frame/commit roundtrip with frame-done + buffer release);
+  extension runtime depth 5 (multi-value returns via block
+  type-index arity, sign-extension ops, saturating
+  truncation, bulk memory copy/fill with bounds traps,
+  funcref table with call_indirect/ref.null/table.size,
+  component-model refusal distinct from third-party
+  refusal, audit log 0600; first-party generated modules
+  only by checksum allowlist, third-party refused before
+  any opcode); IPP depth (Validate-Job/Create-Job plan-only
+  builders with executed send refusal, Print-Job plan and
+  non-loopback URI refusal, printer-state-reasons severity
+  model with unknown reasons counted never retained,
+  document-format negotiation model with octet-stream
+  auto-sense skipped, scoped fake-server
+  Get-Job-Attributes roundtrip on 127.0.0.1 ephemeral;
+  nothing prints or creates jobs); logind depth (inhibitor
+  block/delay timing execution in scoped state with delay
+  cap, session idle/lock hint propagation, seat device
+  model from fixtures with sysfs paths hashed, power plan
+  assessment only; no power/lock/switch execution);
+  AT-SPI depth (component bounds containment/intersection/
+  point-hit, selection and table interface models with
+  contents never stored, event listener registration model
+  over allowlisted event classes, cache refresh plan;
+  fixture-executed); kiosk/IME depth (session policy
+  enforcement execution in a scoped registry with
+  confirm-token policy changes, IME candidate paging model
+  with lengths only, on-screen keyboard layout model, exit
+  audit journal 0600 with token-gated plan-only exit).
+  Card buttons (Persist / D-Bus introspect / Wayland
+  surface / WASM bulk / IPP jobs / Inhibitors / A11y
+  component / Kiosk policy; chrome i18n en/es/fr/de/ar),
+  CLI `surfaces hostexec indexer persist|persist-counts |
+  dbus introspect | wayland surface | wasm bulk | ipp jobs |
+  session inhibit-depth | a11y component | kiosk policy`,
+  agent verbs `hostlegs7_state` (sensitive, counts/journal
+  tails) and `hostlegs7_assess` (host-confirmation-only,
+  plan/assess only; no credential/unlock/power/print/
+  extension-execute verb or CLI op exists). Catalog 857 to
+  859 measured from the pin test. 24 screenshots
+  (hostnext4 x Light/Dark/Glass). No live enforcement
+  beyond scoped/fixture/loopback/fake-socket execution is
+  claimed; real-host proof owed per TESTING_BACKLOG.
+
 ### Shell host next3-depth legs: recursive inotify/D-Bus live/Wayland live/WASM control/IPP attrs/logind/a11y registry/kiosk IME (2026-12-19)
 - **Fifth depth layer** over the shell-next28/29/30/31/32
   host legs (new `host_next3` module, all eight next3-depth
