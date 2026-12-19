@@ -249,7 +249,10 @@ fn systemd_state(active: &str, sub: &str) -> ServiceState {
         ("deactivating", _) => ServiceState::Stopping,
         ("active", "running") => ServiceState::Running,
         ("active", "exited") => ServiceState::Exited,
-        ("active", _) => ServiceState::Running,
+        // Any other sub-state under `active` is not a shape
+        // systemctl emits for a service; claiming Running
+        // would be a false-ready verdict on hostile output.
+        ("active", _) => ServiceState::Unknown,
         ("inactive", _) => ServiceState::Stopped,
         _ => ServiceState::Unknown,
     }
@@ -299,6 +302,16 @@ pub fn parse_systemctl_list_units(text: &str) -> Vec<Service> {
         svc.active_state = bundle::sanitize_text(fields[2], 64);
         svc.sub_state = bundle::sanitize_text(fields[3], 64);
         svc.state = systemd_state(fields[2], fields[3]);
+        // An unloaded/masked/error unit cannot be running:
+        // contradictory columns are Unknown, never Running.
+        if fields[1] != "loaded"
+            && matches!(
+                svc.state,
+                ServiceState::Running | ServiceState::Exited | ServiceState::Starting
+            )
+        {
+            svc.state = ServiceState::Unknown;
+        }
         svc.description = bundle::sanitize_text(rest.trim(), 300);
         out.push(svc);
     }
@@ -466,9 +479,15 @@ pub fn parse_sc_query(text: &str) -> Vec<Service> {
     let mut out: Vec<Service> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut current_live = false;
+    // First DISPLAY_NAME/STATE per block wins (sc.exe emits
+    // each once); a duplicate must not flip the verdict.
+    let mut seen_display = false;
+    let mut seen_state = false;
     for line in text.lines().take(32768) {
         let line = line.trim();
         if let Some(name) = line.strip_prefix("SERVICE_NAME:") {
+            seen_display = false;
+            seen_state = false;
             let name = bundle::sanitize_text(name.trim(), 255);
             current_live = !name.is_empty()
                 && validate_service_id(&name).is_ok()
@@ -480,12 +499,20 @@ pub fn parse_sc_query(text: &str) -> Vec<Service> {
         } else if !current_live {
             continue;
         } else if let Some(display) = line.strip_prefix("DISPLAY_NAME:") {
+            if seen_display {
+                continue;
+            }
+            seen_display = true;
             if let Some(svc) = out.last_mut() {
                 let display = bundle::sanitize_text(display.trim(), 300);
                 svc.name = display.clone();
                 svc.description = display;
             }
         } else if line.starts_with("STATE") {
+            if seen_state {
+                continue;
+            }
+            seen_state = true;
             if let Some(svc) = out.last_mut() {
                 let mut words = line.split(|c: char| c.is_whitespace() || c == ':');
                 let code = words.find_map(|w| w.parse::<u32>().ok());
@@ -2660,6 +2687,20 @@ mod hostile_tests {
         let win = parse_sc_query("SERVICE_NAME: A\nSTATE : 1 STOPPED (not RUNNING)\nSERVICE_NAME: A\nSTATE : 4 RUNNING\n");
         assert_eq!(win.len(), 1);
         assert_eq!(win[0].state, ServiceState::Stopped);
+        // Unknown sub-state / unloaded unit must not read Running,
+        // and a duplicate STATE line inside one sc block must not
+        // flip the first verdict.
+        let svcs = parse_systemctl_list_units(
+            "a.service loaded active banana A\nb.service not-found active running B\nc.service loaded active running C\n",
+        );
+        assert_eq!(svcs[0].state, ServiceState::Unknown);
+        assert_eq!(svcs[1].state, ServiceState::Unknown);
+        assert_eq!(svcs[2].state, ServiceState::Running);
+        let win = parse_sc_query(
+            "SERVICE_NAME: A\nDISPLAY_NAME: Real\nSTATE : 1 STOPPED\nDISPLAY_NAME: Evil\nSTATE : 4 RUNNING\n",
+        );
+        assert_eq!(win[0].state, ServiceState::Stopped);
+        assert_eq!(win[0].name, "Real");
         assert!(validate_service_id(".service").is_err());
         assert!(validate_service_id("a@b@c.service").is_err());
         assert!(validate_service_id(":").is_err());
