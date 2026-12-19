@@ -23,6 +23,7 @@ use crate::contour::{self, ContourReport};
 use crate::frequency::{self, SpectrumReport};
 use crate::hough::{self, LineReport, SymmetryReport};
 use crate::imaging::{self, FillMetric, ImageStats, WandReport};
+use crate::leap14::{self, DctReport, WaveletKind, WaveletReport};
 use crate::png::encode_png_rgba;
 use crate::pro_tools::{
     self, DitherMethod, DitherPreview, MeasureUnit, Measurement, PathStats, SeamScore,
@@ -750,6 +751,64 @@ impl AgentApi {
             .ok_or_else(|| String::from("canvas too small for symmetry report"))
     }
 
+    /// Wavelet analysis summary (read-only; Leap-14):
+    /// approximation energy fraction, MAD noise sigma,
+    /// universal threshold, significant/total detail counts
+    /// for the luma DWT at `levels`.
+    pub fn wavelet_report(&self, levels: usize) -> Result<WaveletReport, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        if self.canvas.width > 1024 || self.canvas.height > 1024 {
+            return Err("canvas too large for wavelet report".into());
+        }
+        leap14::wavelet_report(&self.canvas, WaveletKind::Daubechies4, levels)
+            .ok_or_else(|| String::from("canvas dimensions do not match its pixel buffer"))
+    }
+
+    /// Block-DCT codec summary at JPEG `quality`
+    /// (read-only; Leap-14): non-zero coefficient count,
+    /// estimated bytes/bits-per-pixel, reconstruction PSNR.
+    pub fn dct_report(&self, quality: u32) -> Result<DctReport, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        if self.canvas.width > 1024 || self.canvas.height > 1024 {
+            return Err("canvas too large for dct report".into());
+        }
+        leap14::dct_report(&self.canvas, quality)
+            .ok_or_else(|| String::from("canvas dimensions do not match its pixel buffer"))
+    }
+
+    /// GrabCut segmentation summary (read-only; Leap-14):
+    /// foreground seeded by the centred half-size rectangle;
+    /// returns `(foreground pixels, total pixels, energy)`.
+    pub fn grabcut_report(&self) -> Result<(usize, usize, f64), String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        if self.canvas.width > 256 || self.canvas.height > 256 {
+            return Err("canvas too large for grabcut report".into());
+        }
+        let (w, h) = (self.canvas.width, self.canvas.height);
+        let rect = (
+            (w / 4) as i32,
+            (h / 4) as i32,
+            (w / 2).max(1),
+            (h / 2).max(1),
+        );
+        let result = leap14::grabcut_rect(&self.canvas, rect, 3, 5)
+            .ok_or_else(|| String::from("canvas dimensions do not match its pixel buffer"))?;
+        Ok((
+            result.foreground_count,
+            result.foreground.len(),
+            result.energy,
+        ))
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read_reason = if self.permissions.can_read {
             "allowed".to_string()
@@ -982,6 +1041,27 @@ impl AgentApi {
             ActionInfo {
                 name: "symmetry_report",
                 description: "Best mirror-symmetry axis and score (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "wavelet_report",
+                description: "Wavelet energy/noise/detail counts (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "dct_report",
+                description: "Block-DCT coefficient/rate/PSNR summary (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "grabcut_report",
+                description: "GrabCut foreground count and energy (read-only)",
                 allowed: self.permissions.can_read,
                 requires_confirmation: false,
                 reason: read_reason.clone(),
