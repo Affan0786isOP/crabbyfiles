@@ -125,6 +125,17 @@
 //! Gaussian-mixture EM with k-means, SAT solving (DPLL,
 //! model counting, 2-SAT, MaxSAT, DIMACS), and persistent
 //! homology (Vietoris-Rips and general filtrations).
+//! Leap-19 adds `leap19`: exact integer network flows (Dinic,
+//! min-cost flow, Hopcroft–Karp, lower-bound circulations,
+//! transportation/assignment reductions), shortest-path depth
+//! (A*, Johnson, Yen k-shortest, Borůvka, Karp minimum mean
+//! cycle), more special functions (Airy, Fresnel, Carlson /
+//! elliptic integrals, Hurwitz zeta, Dirichlet eta, spherical
+//! Bessel, E1/Si/Ci/Dawson), a Mehrotra primal–dual
+//! interior-point LP solver with Lawson–Hanson NNLS, and exact
+//! combinatorics/scheduling (maximum clique, vertex cover,
+//! DSATUR chromatic number, set cover, bin packing,
+//! Moore–Hodgson/Johnson/WSPT, CPM).
 //!
 //! Honest limits: there is no currency conversion (no live
 //! rates without a network service), and the agent API is a
@@ -146,6 +157,7 @@ pub mod leap15;
 pub mod leap16;
 pub mod leap17;
 pub mod leap18;
+pub mod leap19;
 pub mod leap7;
 pub mod leap8;
 pub mod leap9;
@@ -446,4 +458,19 @@ pub use leap18::{
     MAX_EVT_OBSERVATIONS, MAX_FOURIER_LEN, MAX_GEOM_POINTS, MAX_NLOPT_DIM, MAX_NLOPT_ITERATIONS,
     MAX_OPT_WORK, MAX_POLYGON_VERTICES, MAX_SAMPLES, MAX_SDE_PATHS, MAX_SDE_STEPS, MAX_SDE_WORK,
     MAX_VORONOI_POINTS,
+};
+
+pub use leap19::{
+    a_star_search, airy_ai, airy_ai_prime, airy_bi, airy_bi_prime, bin_packing_bfd,
+    bin_packing_exact, bin_packing_ffd, boruvka_mst, carlson_rd, carlson_rf, chromatic_number,
+    cosine_integral, critical_path, dawson_integral, dinic_max_flow, dirichlet_eta, elliptic_e,
+    elliptic_e_incomplete, elliptic_f, elliptic_k, expint_e1, feasible_circulation, fresnel_c,
+    fresnel_s, hopcroft_karp, hurwitz_zeta, interior_point_lp, interior_point_lp_max,
+    johnson_all_pairs, johnson_flow_shop, max_weight_bipartite_matching, maximum_clique,
+    min_cost_flow, minimum_mean_weight_cycle, minimum_set_cover, minimum_vertex_cover,
+    moore_hodgson, nnls, sine_integral, spherical_bessel_j, spherical_bessel_y,
+    transportation_problem, wspt_schedule, yen_k_shortest_paths, InteriorPointResult,
+    MinCostFlowResult, MAX_BESSEL_ORDER, MAX_EXACT_NODES, MAX_EXACT_VERTICES, MAX_FLOW_MAGNITUDE,
+    MAX_GRAPH_WORK, MAX_IP_CONSTRAINTS, MAX_IP_VARIABLES, MAX_IP_WORK, MAX_K_PATHS,
+    MAX_SCHEDULE_ITEMS,
 };
