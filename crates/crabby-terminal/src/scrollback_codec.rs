@@ -529,40 +529,69 @@ impl Archive {
             .block_for_line(line)
             .ok_or(CodecError::LineOutOfRange)?;
         let info = self.blocks[block];
+        if line - info.first_line >= info.line_count {
+            return Err(CodecError::LineOutOfRange);
+        }
         let text = self.block_text(block)?;
         text.lines()
+            .take(info.line_count)
             .nth(line - info.first_line)
             .map(|s| s.to_string())
             .ok_or(CodecError::LineOutOfRange)
     }
 
     /// A bounded range of lines `[start, start+count)`, clamped
-    /// to the archive; decompresses each touched block once.
+    /// to the archive's *absolute* line range (surviving lines
+    /// keep their indexes after [`Archive::evict_before`], so
+    /// clamping against the surviving count would reject valid
+    /// post-eviction ranges); decompresses each touched block
+    /// once. Output is capped twice over, so a crafted archive
+    /// whose payloads contain far more newlines than the block
+    /// table claims cannot amplify into unbounded strings:
+    /// at most `line_count` lines are taken from any block, and
+    /// at most `count` lines are returned in total.
     pub fn lines(&self, start: usize, count: usize) -> Result<Vec<String>, CodecError> {
-        let total = self.line_count();
-        if start >= total {
-            return if count == 0 && total == 0 {
+        let absolute_end = self
+            .blocks
+            .iter()
+            .map(|b| b.first_line.saturating_add(b.line_count))
+            .max()
+            .unwrap_or(0);
+        if count == 0 {
+            return if start < absolute_end || (self.blocks.is_empty() && start == 0) {
                 Ok(Vec::new())
             } else {
                 Err(CodecError::LineOutOfRange)
             };
         }
-        let end = start.saturating_add(count).min(total);
-        let mut out = Vec::with_capacity(end - start);
-        let mut line = start;
-        while line < end {
-            let block = self
-                .block_for_line(line)
-                .ok_or(CodecError::LineOutOfRange)?;
-            let info = self.blocks[block];
+        if start >= absolute_end {
+            return Err(CodecError::LineOutOfRange);
+        }
+        let end = start.saturating_add(count).min(absolute_end);
+        let mut out = Vec::with_capacity((end - start).min(count).min(MAX_LINES));
+        for (block, info) in self.blocks.iter().enumerate() {
+            if out.len() >= count {
+                break;
+            }
+            let block_end = info.first_line.saturating_add(info.line_count);
+            if block_end <= start || info.first_line >= end {
+                continue;
+            }
             let text = self.block_text(block)?;
-            for (k, text_line) in text.lines().enumerate() {
+            // Cap per block at the claimed line_count: extra
+            // newlines in a crafted payload are not lines.
+            for (k, text_line) in text.lines().take(info.line_count).enumerate() {
+                if out.len() >= count {
+                    break;
+                }
                 let absolute = info.first_line + k;
-                if absolute >= line && absolute < end {
+                if absolute >= start && absolute < end {
                     out.push(text_line.to_string());
                 }
             }
-            line = info.first_line + info.line_count;
+        }
+        if out.is_empty() {
+            return Err(CodecError::LineOutOfRange);
         }
         Ok(out)
     }
@@ -616,9 +645,14 @@ impl Archive {
     }
 
     /// Parse a serialized archive. The table is fully validated
-    /// (caps, monotonic line ranges, payload extents) before any
-    /// block is decompressed; block CRCs verify lazily on read,
-    /// so one bad block does not reject the whole archive.
+    /// (caps, monotonic line ranges, payload extents) and every
+    /// block payload is decompressed and checked against its
+    /// table entry — declared/original length, newline count
+    /// versus `line_count`, per-line length cap — before the
+    /// archive is accepted. A table that understates its
+    /// payloads (the decompression-amplification shape: few
+    /// claimed lines, a payload of nothing but newlines) is
+    /// refused here rather than exploding on first read.
     pub fn from_bytes(bytes: &[u8]) -> Result<Archive, CodecError> {
         if bytes.len() > MAX_ENCODED_BYTES {
             return Err(CodecError::TooLarge);
@@ -651,6 +685,15 @@ impl Archive {
                 || encoded_bytes > MAX_BLOCK_BYTES + MAX_BLOCK_BYTES / 2 + 64
             {
                 return Err(CodecError::TooLarge);
+            }
+            // Each stored line is its text (capped at ingest)
+            // plus one '\n': orig_bytes must be consistent with
+            // line_count before the payload is even looked at.
+            let max_orig = line_count
+                .checked_mul(MAX_LINE_BYTES + 1)
+                .ok_or(CodecError::TooLarge)?;
+            if orig_bytes < line_count || orig_bytes > max_orig {
+                return Err(CodecError::LengthMismatch);
             }
             if let Some(end) = prev_end {
                 if first_line < end {
@@ -685,6 +728,36 @@ impl Archive {
         let data = reader.take(data_len)?.to_vec();
         if reader.remaining() != 0 {
             return Err(CodecError::LengthMismatch);
+        }
+        // Validate every payload against its table entry: the
+        // decompressed length must equal orig_bytes, it must
+        // end each of exactly line_count lines with '\n', and
+        // no line may exceed the ingest cap. This is what stops
+        // a small crafted archive from claiming few lines while
+        // its payloads decompress to millions of them.
+        for (info, &offset) in blocks.iter().zip(offsets.iter()) {
+            let end = offset
+                .checked_add(info.encoded_bytes)
+                .ok_or(CodecError::Truncated)?;
+            let payload = data.get(offset..end).ok_or(CodecError::Truncated)?;
+            let raw = decompress_block(payload)?;
+            if raw.len() != info.orig_bytes {
+                return Err(CodecError::LengthMismatch);
+            }
+            let mut lines_seen = 0usize;
+            let mut line_start = 0usize;
+            for (i, &byte) in raw.iter().enumerate() {
+                if byte == b'\n' {
+                    if i - line_start > MAX_LINE_BYTES {
+                        return Err(CodecError::LengthMismatch);
+                    }
+                    lines_seen += 1;
+                    line_start = i + 1;
+                }
+            }
+            if lines_seen != info.line_count || line_start != raw.len() {
+                return Err(CodecError::LengthMismatch);
+            }
         }
         Ok(Archive {
             blocks,
@@ -882,6 +955,90 @@ mod tests {
         assert_eq!(archive.line(0), Err(CodecError::LineOutOfRange));
         let back = Archive::from_bytes(&archive.to_bytes()).unwrap();
         assert_eq!(back.line_count(), 0);
+    }
+
+    #[test]
+    fn crafted_archive_understating_lines_refused() {
+        // Regression (Glint #687.1): blocks claiming few lines
+        // whose payloads are solid newlines must not amplify.
+        // Build a table by hand: 100 blocks, 30 claimed lines
+        // each, payload = 262144 newlines compressed small.
+        let payload = compress_block(&vec![b'\n'; MAX_BLOCK_BYTES]).unwrap();
+        assert!(payload.len() < 1024, "payload {} bytes", payload.len());
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(MAGIC);
+        put_varint(&mut bytes, 100);
+        for b in 0..100usize {
+            put_varint(&mut bytes, (b * 30) as u64);
+            put_varint(&mut bytes, 30);
+            put_varint(&mut bytes, MAX_BLOCK_BYTES as u64);
+            put_varint(&mut bytes, payload.len() as u64);
+        }
+        for _ in 0..100 {
+            bytes.extend_from_slice(&payload);
+        }
+        assert_eq!(Archive::from_bytes(&bytes), Err(CodecError::LengthMismatch));
+        // orig_bytes inconsistent with line_count alone refuses too.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(MAGIC);
+        put_varint(&mut bytes, 1);
+        put_varint(&mut bytes, 0);
+        put_varint(&mut bytes, 1); // one line...
+        put_varint(&mut bytes, (MAX_LINE_BYTES + 2) as u64); // ...too many bytes
+        put_varint(&mut bytes, payload.len() as u64);
+        bytes.extend_from_slice(&payload);
+        assert_eq!(Archive::from_bytes(&bytes), Err(CodecError::LengthMismatch));
+    }
+
+    #[test]
+    fn lines_capped_per_block_and_total() {
+        // Even if an Archive value somehow holds an overstated
+        // payload (constructed directly here, bypassing
+        // from_bytes), lines() takes at most line_count per
+        // block and count overall.
+        let payload = compress_block(&vec![b'\n'; 10_000]).unwrap();
+        let archive = Archive {
+            blocks: vec![BlockInfo {
+                first_line: 0,
+                line_count: 3,
+                orig_bytes: 10_000,
+                encoded_bytes: payload.len(),
+            }],
+            data: payload,
+            offsets: vec![0],
+            truncated_lines: 0,
+            dropped_lines: 0,
+        };
+        assert_eq!(archive.lines(0, 3000).unwrap().len(), 3);
+        assert_eq!(archive.lines(0, 2).unwrap().len(), 2);
+        assert_eq!(archive.line(2).unwrap(), "");
+        assert_eq!(archive.line(3), Err(CodecError::LineOutOfRange));
+    }
+
+    #[test]
+    fn lines_works_after_eviction() {
+        // Regression (Glint #687.5): absolute indexes survive
+        // eviction, so lines() must clamp against the absolute
+        // end, not the surviving count.
+        let owned: Vec<String> = (0..5000)
+            .map(|i| format!("line {i}: some log text here"))
+            .collect();
+        let lines: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
+        let mut archive = Archive::from_lines(&lines);
+        let evicted = archive.evict_before(4000);
+        assert!(evicted > 0);
+        assert_eq!(archive.line(4500).unwrap(), owned[4500]);
+        let range = archive.lines(4500, 2).unwrap();
+        assert_eq!(range, vec![owned[4500].clone(), owned[4501].clone()]);
+        // Range running past the absolute end clamps.
+        assert_eq!(archive.lines(4998, 100).unwrap().len(), 2);
+        // Fully evicted / past-end ranges still error.
+        assert_eq!(archive.lines(5000, 1), Err(CodecError::LineOutOfRange));
+        // A range starting in the evicted prefix returns the
+        // surviving overlap.
+        let overlap = archive.lines(0, 5000).unwrap();
+        assert_eq!(overlap.len(), archive.line_count());
+        assert_eq!(overlap[overlap.len() - 1], owned[4999]);
     }
 
     #[test]

@@ -176,7 +176,21 @@ impl Grid {
                 .unwrap_or(false)
             && self.cursor.0 < self.cols
             && self.cursor.1 < self.rows
+            // Every cell must be one the decoder would accept:
+            // fields are public, so a caller can construct cells
+            // Cell::new would have clamped (style above MAX_STYLE)
+            // or that have no cell representation (control
+            // scalars other than tab). Encoding such a grid used
+            // to succeed and produce a frame decode then refused.
+            && self.cells.iter().all(|cell| cell_is_encodable(*cell))
     }
+}
+
+/// The decoder's cell rules, shared with encoder validation so
+/// the encoder can never emit a frame the decoder refuses:
+/// no control scalars except tab, style within [`MAX_STYLE`].
+fn cell_is_encodable(cell: Cell) -> bool {
+    cell.style <= MAX_STYLE && ((cell.ch as u32) >= 0x20 || cell.ch == '\t')
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -840,6 +854,42 @@ mod tests {
         g.cells.pop();
         assert_eq!(encode_keyframe(&g), Err(CodecError::BadDimensions));
         assert_eq!(estimate_keyframe_bytes(&g), 0);
+    }
+
+    #[test]
+    fn encoder_refuses_cells_decoder_would_refuse() {
+        // Regression (Glint #687.6): pub fields let callers build
+        // cells Cell::new would clamp; encoding must refuse
+        // rather than emit an undecodable frame.
+        let mut g = Grid::blank(4, 1);
+        g.cells[0] = Cell {
+            ch: '\u{1}',
+            style: 0,
+        };
+        assert_eq!(encode_keyframe(&g), Err(CodecError::BadDimensions));
+        assert_eq!(estimate_keyframe_bytes(&g), 0);
+        let mut g = Grid::blank(4, 1);
+        g.cells[0] = Cell {
+            ch: 'x',
+            style: MAX_STYLE + 1,
+        };
+        assert_eq!(encode_keyframe(&g), Err(CodecError::BadDimensions));
+        // Diff against / from such a grid refuses too.
+        let base = Grid::blank(4, 1);
+        assert_eq!(encode_diff(&base, &g), Err(CodecError::BadDimensions));
+        assert_eq!(encode_diff(&g, &base), Err(CodecError::BadDimensions));
+        // Tab is the one encodable control and round-trips.
+        let mut g = Grid::blank(4, 1);
+        g.cells[0] = Cell {
+            ch: '\t',
+            style: MAX_STYLE,
+        };
+        let (bytes, _) = encode_keyframe(&g).unwrap();
+        assert_eq!(decode_frame(&bytes).unwrap(), g);
+        // Control chars arriving via from_lines are refused at
+        // encode time, not silently emitted.
+        let g = Grid::from_lines(&["a\u{7}b"], 4);
+        assert_eq!(encode_keyframe(&g), Err(CodecError::BadDimensions));
     }
 
     #[test]
