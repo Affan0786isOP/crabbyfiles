@@ -10,9 +10,10 @@
 //! chord; a binding that shadows a shell control key like
 //! Ctrl+C), and a parser for user override lines
 //! (`action = chord`, one per line) that reports every bad line
-//! instead of failing on the first. Wiring user overrides into
-//! the event loop is a follow-up; the table here is what that
-//! wiring will consult, and [`default_bindings`] is pinned by
+//! instead of failing on the first. The event loop consults
+//! [`load_overrides`] at startup (config file beside the
+//! session file, or `CRABBY_TERMINAL_KEYBINDINGS`), and
+//! [`default_bindings`] is pinned by
 //! tests so the README, the help text, and this table cannot
 //! drift apart silently.
 //!
@@ -302,6 +303,11 @@ pub enum Action {
     NextPrompt,
     ScrollPageUp,
     ScrollPageDown,
+    SplitRight,
+    SplitDown,
+    ToggleBookmark,
+    NextBookmark,
+    PrevBookmark,
 }
 
 impl Action {
@@ -330,6 +336,11 @@ impl Action {
             Action::NextPrompt => "next-prompt".into(),
             Action::ScrollPageUp => "scroll-page-up".into(),
             Action::ScrollPageDown => "scroll-page-down".into(),
+            Action::SplitRight => "split-right".into(),
+            Action::SplitDown => "split-down".into(),
+            Action::ToggleBookmark => "toggle-bookmark".into(),
+            Action::NextBookmark => "next-bookmark".into(),
+            Action::PrevBookmark => "prev-bookmark".into(),
         }
     }
 
@@ -362,6 +373,11 @@ impl Action {
             "next-prompt" => Action::NextPrompt,
             "scroll-page-up" => Action::ScrollPageUp,
             "scroll-page-down" => Action::ScrollPageDown,
+            "split-right" => Action::SplitRight,
+            "split-down" => Action::SplitDown,
+            "toggle-bookmark" => Action::ToggleBookmark,
+            "next-bookmark" => Action::NextBookmark,
+            "prev-bookmark" | "previous-bookmark" => Action::PrevBookmark,
             _ => return None,
         })
     }
@@ -409,6 +425,27 @@ pub fn default_bindings() -> Vec<Binding> {
         b(NextPrompt, c, Down),
         b(ScrollPageUp, Modifiers::SHIFT, PageUp),
         b(ScrollPageDown, Modifiers::SHIFT, PageDown),
+        b(
+            SplitRight,
+            Modifiers {
+                alt: true,
+                shift: true,
+                ..Modifiers::NONE
+            },
+            Char('='),
+        ),
+        b(
+            SplitDown,
+            Modifiers {
+                alt: true,
+                shift: true,
+                ..Modifiers::NONE
+            },
+            Char('-'),
+        ),
+        b(ToggleBookmark, cs, Char('b')),
+        b(NextBookmark, cs, Char(']')),
+        b(PrevBookmark, cs, Char('[')),
     ];
     for n in 1..=9u8 {
         out.push(b(JumpTab(n), Modifiers::ALT, Char((b'0' + n) as char)));
@@ -603,6 +640,74 @@ pub fn apply_overrides(
     out
 }
 
+/// Load a user override file's text into the live table:
+/// defaults, with overrides applied and unbinds honoured.
+/// An override that would steal a shell key or collide with
+/// another action's chord is dropped (the default it tried
+/// to replace is restored) and reported in the problems
+/// list, so a bad config line can never leave the terminal
+/// with an ambiguous or shell-breaking table. Parse errors
+/// are reported the same way. Problems are capped so a
+/// hostile file cannot flood the status bar.
+pub fn load_overrides(text: &str) -> (Vec<Binding>, Vec<String>) {
+    let (parsed, unbound) = parse_overrides(text);
+    let mut problems: Vec<String> = parsed.errors;
+    // Drop shell-reserved overrides up front.
+    let mut overrides: Vec<Binding> = Vec::new();
+    for binding in parsed.bindings {
+        if binding.chord.is_shell_reserved() {
+            problems.push(format!(
+                "{} = {} steals a key shell programs expect; ignored",
+                binding.action.name(),
+                binding.chord.label()
+            ));
+        } else if overrides
+            .iter()
+            .any(|b: &Binding| b.action == binding.action && b.chord == binding.chord)
+        {
+            problems.push(format!(
+                "{} = {} is listed twice; duplicate ignored",
+                binding.action.name(),
+                binding.chord.label()
+            ));
+        } else {
+            overrides.push(binding);
+        }
+    }
+    // Resolve chord collisions: an override colliding with a
+    // *different* action (default or earlier override) is
+    // dropped and that action keeps its default chords.
+    loop {
+        let table = apply_overrides(&default_bindings(), &overrides, &unbound);
+        let collision = conflicts(&table).into_iter().find_map(|c| match c {
+            Conflict::DuplicateChord { chord, .. } => Some(chord),
+            _ => None,
+        });
+        let Some(chord) = collision else {
+            problems.truncate(8);
+            return (table, problems);
+        };
+        // The later override claiming the chord loses; a
+        // collision between two overrides drops the second.
+        let loser = overrides
+            .iter()
+            .rposition(|b| b.chord == chord)
+            .expect("collision involves an override");
+        let dropped = overrides.remove(loser);
+        problems.push(format!(
+            "{} = {} collides with another action; ignored",
+            dropped.action.name(),
+            dropped.chord.label()
+        ));
+        if problems.len() > 64 {
+            // Pathological config: fall back to defaults
+            // rather than looping over hundreds of lines.
+            problems.truncate(8);
+            return (default_bindings(), problems);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -763,6 +868,49 @@ jump-tab-3 = Alt+3
         assert_eq!(Action::parse("jump-tab-0"), None);
         assert_eq!(Action::parse("jump-tab-10"), None);
         assert_eq!(Action::parse("NEW_TAB"), Some(Action::NewTab));
+    }
+
+    #[test]
+    fn load_overrides_drops_bad_lines_and_keeps_defaults() {
+        let (table, problems) = load_overrides(
+            "find = Ctrl+Alt+F\ncopy = Ctrl+C\nnew-tab = Ctrl+Alt+F\npaste = none\nbogus = Ctrl+T\n",
+        );
+        // Good override applied, old chord gone.
+        assert_eq!(
+            lookup(&table, Chord::parse("Ctrl+Alt+F").unwrap()),
+            Some(Action::Find)
+        );
+        assert_eq!(lookup(&table, Chord::parse("Ctrl+Shift+F").unwrap()), None);
+        // Shell-reserved copy override dropped, default kept.
+        assert_eq!(
+            lookup(&table, Chord::parse("Ctrl+Shift+C").unwrap()),
+            Some(Action::Copy)
+        );
+        assert_eq!(lookup(&table, Chord::parse("Ctrl+C").unwrap()), None);
+        // Colliding new-tab override dropped, default kept.
+        assert_eq!(
+            lookup(&table, Chord::parse("Ctrl+Shift+T").unwrap()),
+            Some(Action::NewTab)
+        );
+        // Unbind honoured.
+        assert_eq!(lookup(&table, Chord::parse("Ctrl+Shift+V").unwrap()), None);
+        assert_eq!(conflicts(&table), Vec::new());
+        assert!(problems.len() >= 3, "{problems:?}");
+        // Empty config = defaults, no problems.
+        let (table, problems) = load_overrides("");
+        assert_eq!(table, default_bindings());
+        assert!(problems.is_empty());
+        // Bookmark/split defaults present and round-trip.
+        for action in [
+            Action::SplitRight,
+            Action::SplitDown,
+            Action::ToggleBookmark,
+            Action::NextBookmark,
+            Action::PrevBookmark,
+        ] {
+            assert_eq!(Action::parse(&action.name()), Some(action));
+            assert!(default_bindings().iter().any(|b| b.action == action));
+        }
     }
 
     #[test]
