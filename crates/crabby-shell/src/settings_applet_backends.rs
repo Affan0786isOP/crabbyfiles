@@ -108,6 +108,12 @@ pub const SURFACE_BACKEND_MODULES: &[&str] = &[
     "remote_casting",
     "storage_maintenance",
     "advanced_system",
+    // Shell-next22 non-Settings panels: widgets board,
+    // clipboard history, emoji picker, snipping tool.
+    "widgets_board",
+    "clipboard_panel",
+    "emoji_picker",
+    "snip_tool",
 ];
 
 pub fn has_surface_backend(module: &str) -> bool {
@@ -372,6 +378,22 @@ fn default_text(module: &str) -> Option<String> {
             crate::shell_surfaces::StorageMaintenanceState::default().to_text()
         }
         "advanced_system" => crate::shell_surfaces::AdvancedSystemState::default().to_text(),
+        "widgets_board" => crate::shell_panels::PanelState::default_for(
+            crate::shell_panels::PanelKind::Widgets,
+        )
+        .to_text_for(crate::shell_panels::PanelKind::Widgets),
+        "clipboard_panel" => crate::shell_panels::PanelState::default_for(
+            crate::shell_panels::PanelKind::Clipboard,
+        )
+        .to_text_for(crate::shell_panels::PanelKind::Clipboard),
+        "emoji_picker" => crate::shell_panels::PanelState::default_for(
+            crate::shell_panels::PanelKind::Emoji,
+        )
+        .to_text_for(crate::shell_panels::PanelKind::Emoji),
+        "snip_tool" => crate::shell_panels::PanelState::default_for(
+            crate::shell_panels::PanelKind::Snip,
+        )
+        .to_text_for(crate::shell_panels::PanelKind::Snip),
         _ => return None,
     })
 }
@@ -558,6 +580,39 @@ fn canonical_text(module: &str, text: &str) -> Result<(String, usize), String> {
         ),
         "advanced_system" => (
             crate::shell_surfaces::AdvancedSystemState::parse_checked(text)?.to_text(),
+            0,
+        ),
+        // Shell-next22 panels: strict shared-state parsers.
+        "widgets_board" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::Widgets,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::Widgets),
+            0,
+        ),
+        "clipboard_panel" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::Clipboard,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::Clipboard),
+            0,
+        ),
+        "emoji_picker" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::Emoji,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::Emoji),
+            0,
+        ),
+        "snip_tool" => (
+            crate::shell_panels::PanelState::parse_checked(
+                crate::shell_panels::PanelKind::Snip,
+                text,
+            )?
+            .to_text_for(crate::shell_panels::PanelKind::Snip),
             0,
         ),
         _ => return Err(format!("{module} has no applet backend")),

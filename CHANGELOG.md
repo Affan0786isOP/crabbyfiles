@@ -7,6 +7,55 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Shell widgets/clipboard/emoji/snip panels (2026-12-19)
+- **Four non-Settings shell panels are shared surfaces**: with
+  the Settings model-only backlog empty (shell-next21), an audit
+  of the non-Settings shell surfaces found Start, tray/overflow,
+  notification center, taskbar progress/pins, quick settings,
+  Alt-Tab switcher, desktop icons, lock policy, window/workspace
+  and search-privacy already wired (shell-next10..15, not
+  rebuilt), standalone crabby-widgets/crabby-clipboard/
+  crabby-lock/crabby-login/crabby-quicksettings apps present,
+  but no shell seam for the widgets board, clipboard history
+  panel, emoji/symbol/GIF picker or snipping tool. They now
+  share one model each (`shell_panels`) across the shell cards
+  "widgets-board" / "clipboard-history" / "emoji-picker" /
+  "snipping-tool" (search deep links, chrome i18n
+  en/es/fr/de/ar), CLI `surfaces widgets|clipboard|emoji|snip
+  state|plan|set|add|remove|move|clear|reset`, and eight agent
+  verbs `shell.widgets_state`/`widgets_apply`,
+  `clipboard_state`/`clipboard_apply`, `emoji_state`/
+  `emoji_apply`, `snip_state`/`snip_apply` (catalog 787 to 795,
+  measured from the pin test; state sensitive,
+  host-confirmation-only, tighten-only). Widgets: catalogue
+  (clock/weather/calendar/tasks/photos/system/news/traffic),
+  add/remove/resize/reorder, per-widget refresh, board layout
+  persistence; weather/news/traffic are seeded local data
+  labelled no-network, precise location refuses (coarse city
+  only, redacted for agents), telemetry refuses. Clipboard:
+  text/image/file entries, pin/delete/clear-all with confirm
+  token, sensitive-content masking (preview never persisted),
+  password-manager entries never stored, caps/retention,
+  history/sync toggles linked to Advanced, keyboard plan;
+  agent rows are counts/metadata only, contents never returned.
+  Emoji: categories, local search, recents/favourites,
+  skin-tone variants, symbols/kaomoji tabs, insert plan, local
+  seeded GIFs (no network fetch); glyphs are picker data, card
+  shows names (no tofu), chrome stays SVG. Snip:
+  rectangle/window/fullscreen/freeform modes, delay timer,
+  annotation toolbar model (pen/highlighter/eraser/crop),
+  save/copy/share and recording preview plans, capture
+  metadata only (no pixels). Persistence is guarded
+  applet-backend state files (canonicalized, atomic 0600,
+  symlink/corrupt refused, strict parsers, bounds refuse with
+  out-of-bounds wording, never clamp). No capture-execute,
+  paste, insert, share-send, credential, PIN or unlock verb
+  exists; agents cannot enable clipboard history/sync, widget
+  news/location, recording audio or cursor capture, unmask
+  sensitive entries, or grow caps/retention. Execution is
+  preview plans with honest host-leg refusals (compositor,
+  clipboard portal, input method, capture pipeline owed).
+
 ### Shell fonts/colour/speech/remote/storage/advanced surfaces (2026-12-19)
 - **The remaining applet/registry models are shared surfaces**:
   a fresh audit of every `settings_*` module found sixteen

@@ -2522,6 +2522,50 @@ app, the testing still owed before the app can be called done.
       i18n, high-DPI; Windows/macOS/Linux real-host
       equivalents for every leg above. Previews and stored
       prefs here claim none of it.
+## Shell widgets/clipboard/emoji/snip panels (2026-12-19, chief/shell-next22)
+- [x] Offline scoped tests + CLI smoke + screenshots
+      (2026-12-19): shell lib filtered (shell_panels, agent::,
+      core::, settings_applet_backends) 66 passed (5 new panel
+      tests: board add/resize/refresh/reorder, precise-location
+      and telemetry refusals, clipboard masking/
+      password-manager refusal/caps/clear token, emoji
+      search/skin-tone/GIF plan, snip modes/delay bounds/
+      plans, 0600 persistence, corrupt and symlinked state
+      refusal, sensitive-preview-in-file refusal); shell bin
+      36 passed; crabby-agent shell/catalog 13 passed (catalog
+      pin measured 795 = 787 + 8 from the pin test's own
+      left/right output, then updated). CLI smoke in an
+      isolated HOME for all four panels incl. unconfirmed
+      refusal, precise-location refusal, out-of-bounds
+      refusals (widget refresh 9999, snip delay 99),
+      password-manager refusal, masked sensitive entry,
+      clear-all without token refusal, emoji search/insert
+      plan, capture op usage refusal; state files 0600.
+      12 screenshots (widgets-board/clipboard-history/
+      emoji-picker/snipping-tool x Light/Dark/Glass, seeded
+      state) read visually (opaque Glass, no
+      overlap/truncation/tofu, seeded state and host-leg
+      notes visible; emoji card shows names because the UI
+      font has no colour-emoji coverage); gallery exact 2304
+      (header == refs == disk == TOC); 3 pre-existing
+      media-aac sha256 duplicate groups noted, untouched.
+- [ ] Real-host proof: compositor widgets-board rendering,
+      hover-open and per-widget refresh with real data
+      providers (weather/news/traffic live sources);
+      clipboard portal capture/paste, cross-device sync,
+      password-manager flag interop and keyboard navigation
+      in a live session; input-method emoji/symbol insert
+      (type and paste modes) and colour-emoji rendering;
+      capture pipeline (rectangle/window/fullscreen/freeform,
+      delay, cursor), annotation editing, save/copy/share
+      execution and screen recording with/without audio;
+      nearby-sharing radio/PIN/QR accept flow; greeter/
+      session and lock-screen interaction; GUI
+      pointer/keyboard interaction with the four cards;
+      screen-reader pass; native-speaker i18n review
+      (en/es/fr/de/ar chrome); high-DPI rendering;
+      Windows/macOS/Linux real-host runs. No live
+      enforcement is claimed until then.
 ## Shell fonts/colour/speech/remote/storage/advanced (2026-12-19, chief/shell-next21)
 - [x] Offline scoped tests + CLI smoke + screenshots
       (2026-12-19): shell lib filtered (shell_surfaces,

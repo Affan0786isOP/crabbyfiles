@@ -2093,6 +2093,60 @@ default-apps registry/xdg-mime, compositor display apply,
 accountsservice/logind), live enforcement and real-host
 proof in TESTING_BACKLOG.
 
+## Closed 2026-12-19 (Shell widgets/clipboard/emoji/snip panels, chief/shell-next22)
+
+Non-Settings shell-surface audit (base ef79a3ff; "surface" =
+shared shell card + surfaces CLI + agent verbs):
+
+| Surface | Before | Disposition |
+|---|---|---|
+| Start menu | StartSurface (shell-next10) | verified, not rebuilt |
+| Taskbar / pins / progress | TaskbarSurface + ProgressSurface | verified, not rebuilt |
+| Tray / overflow / DND | TraySurface | verified, not rebuilt |
+| Notification center / digest | NotificationSurface + digest | verified, not rebuilt |
+| Quick settings flyout | QuickSurface + crabby-quicksettings app | verified, not rebuilt |
+| Alt-Tab / task view / desktops | SwitcherSurface + WindowSurface + multitasking | verified, not rebuilt |
+| Search overlay | search_overlay_model + SearchSurface prefs | verified, not rebuilt |
+| Widgets board | crabby-widgets app only, no shell seam | **widgets-board panel built** |
+| Clipboard history panel | crabby-clipboard app + Advanced toggles only | **clipboard-history panel built** |
+| Emoji/symbol/GIF picker | absent | **emoji-picker panel built** |
+| Snipping/screenshot tool | capture.rs backend only | **snipping-tool panel built** |
+| Lock screen / login greeter | LockSurface policy + crabby-lock/login apps | verified, not rebuilt |
+| First-run/OOBE | installer/first-boot surfaces | verified, not rebuilt |
+| Desktop icons / context menus | DesktopSurface | verified, not rebuilt |
+| Snap layouts/assist | multitasking surface | verified, not rebuilt |
+| On-screen keyboard / pen | accessibility/input surfaces | verified, not rebuilt |
+| Share sheet / nearby sharing | remote-casting surface plans | verified, not rebuilt |
+| Print queue/status | devices surface | verified, not rebuilt |
+| Battery/network/volume flyouts | power/network/sound surfaces + tray | verified, not rebuilt |
+
+The four panels in `shell_panels` are the single shared entry
+points for the shell cards, CLI `surfaces
+widgets|clipboard|emoji|snip ...` and eight agent verbs
+(catalog 787 to 795, measured from the pin test; state
+sensitive, apply host-confirmation-only, tighten-only:
+clipboard history/sync, widget news/location, recording
+audio and cursor capture cannot be enabled by an agent,
+sensitive masking cannot be weakened, caps/retention cannot
+grow; clipboard agent rows are counts/metadata only and
+contents are never returned, asserted in tests; no
+capture-execute/paste/insert/share-send/credential/PIN/
+unlock verb exists). Guarded applet-backend state files
+(`widgets_board`, `clipboard_panel`, `emoji_picker`,
+`snip_tool` join SURFACE_BACKEND_MODULES; canonicalized,
+atomic 0600, symlink/corrupt refused, strict parsers,
+bounds refuse, never clamp). Weather/news/traffic/GIF data
+is seeded local data labelled no-network; precise location
+is never stored; password-manager clipboard entries are
+never stored and sensitive previews are masked and not
+persisted; capture history is metadata only. Remaining
+gaps: compositor board rendering, clipboard portal
+capture/paste/sync, input-method insert, capture/recording
+pipeline and share-sheet execution host legs, plus the
+still-unbuilt share-sheet/nearby UI, task-view overview
+polish, greeter polish and quick-settings tile-edit depth
+as dedicated panels. No live enforcement is claimed.
+
 ## Closed 2026-12-19 (Shell fonts/colour/speech/remote/storage/advanced, chief/shell-next21)
 
 Full remaining-model audit of every `settings_*` module

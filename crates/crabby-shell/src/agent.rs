@@ -42,6 +42,7 @@ use crate::session_restore::{
     assess_session_health, plan_session_restore, RestoreEnvironment, SavedSession, SessionHealth,
     SessionRestorePlan, SessionRestorePolicy,
 };
+use crate::shell_panels::{parse_panel_action, PanelAction, PanelKind, PanelSurface};
 use crate::shell_surfaces::{
     AccessibilityAction, AccessibilitySurface, AccountsAction, AccountsSurface,
     AdvancedSystemSurface, AppsAction, AppsSurface, ColourSurface, DesktopAction, DesktopSurface,
@@ -358,6 +359,14 @@ pub struct AgentApi {
     pub remote_casting: RemoteCastingSurface,
     pub storage_maintenance: StorageMaintenanceSurface,
     pub advanced_system: AdvancedSystemSurface,
+    /// Non-Settings shell panels (shell-next22): widgets
+    /// board, clipboard history, emoji picker, snipping tool.
+    /// Agent writes are tighten-only; clipboard rows are
+    /// counts/metadata only; no capture/paste/insert verb.
+    pub widgets_board: PanelSurface,
+    pub clipboard_panel: PanelSurface,
+    pub emoji_picker: PanelSurface,
+    pub snip_tool: PanelSurface,
     pub permissions: AgentPermissions,
     audit: Vec<AuditEntry>,
     audit_dropped: usize,
@@ -428,6 +437,10 @@ impl AgentApi {
             remote_casting: RemoteCastingSurface::in_memory(),
             storage_maintenance: StorageMaintenanceSurface::in_memory(),
             advanced_system: AdvancedSystemSurface::in_memory(),
+            widgets_board: PanelSurface::in_memory(PanelKind::Widgets),
+            clipboard_panel: PanelSurface::in_memory(PanelKind::Clipboard),
+            emoji_picker: PanelSurface::in_memory(PanelKind::Emoji),
+            snip_tool: PanelSurface::in_memory(PanelKind::Snip),
             permissions,
             audit: Vec::new(),
             audit_dropped: 0,
@@ -479,6 +492,10 @@ impl AgentApi {
         self.remote_casting = RemoteCastingSurface::load();
         self.storage_maintenance = StorageMaintenanceSurface::load();
         self.advanced_system = AdvancedSystemSurface::load();
+        self.widgets_board = PanelSurface::load(PanelKind::Widgets);
+        self.clipboard_panel = PanelSurface::load(PanelKind::Clipboard);
+        self.emoji_picker = PanelSurface::load(PanelKind::Emoji);
+        self.snip_tool = PanelSurface::load(PanelKind::Snip);
     }
 
     /// True when surfaces are attached to persisted stores
@@ -1034,6 +1051,28 @@ impl AgentApi {
                 "remote" => "remote_apply",
                 "storage" => "storage_apply",
                 _ => "advanced_apply",
+            };
+        }
+        // Shell-next22 non-Settings panels.
+        for (name, desc, apply_desc) in [
+            ("widgets", "Widgets board state: board order/sizes/refresh, location mode, weather source, news and hover prefs (sensitive read; city redacted, weather/news seeded local data)", "Apply a widgets board action: set a preference or widget size/refresh (tighten-only for agents; confirmation-gated; cannot enable news/location or add widgets)"),
+            ("clipboard", "Clipboard history panel state: entry/pinned/masked counts and metadata only, history/sync/masking/caps/retention prefs (sensitive read; contents are never returned)", "Apply a clipboard panel action: set a preference, pin, remove or clear entries (tighten-only for agents; confirmation-gated; cannot enable history/sync, unmask, grow caps or add entries; no paste op exists)"),
+            ("emoji", "Emoji picker state: tab, skin tone, recents/favourites, catalogue counts, GIF source and insert mode (sensitive read; GIFs local seeded)", "Apply an emoji picker action: set a preference or favourite (tighten-only for agents; confirmation-gated; cannot grow the recents cap or re-enable GIFs; no insert op exists)"),
+            ("snip", "Snipping tool state: mode, delay, annotation tool/colour/thickness, auto-copy/save, cursor, recording fps/audio, capture metadata (sensitive read; folder redacted, no pixels)", "Apply a snipping tool action: set a preference (tighten-only for agents; confirmation-gated; cannot enable recording audio/cursor capture or add captures; no capture op exists)"),
+        ] {
+            v.push(read(desc));
+            v.last_mut().unwrap().name = match name {
+                "widgets" => "widgets_state",
+                "clipboard" => "clipboard_state",
+                "emoji" => "emoji_state",
+                _ => "snip_state",
+            };
+            v.push(control(apply_desc));
+            v.last_mut().unwrap().name = match name {
+                "widgets" => "widgets_apply",
+                "clipboard" => "clipboard_apply",
+                "emoji" => "emoji_apply",
+                _ => "snip_apply",
             };
         }
         v
@@ -3996,6 +4035,91 @@ impl AgentApi {
         Ok(out)
     }
 
+    // Shell-next22 panels: state is sensitive, apply is
+    // host-confirmation-gated and tighten-only; clipboard
+    // contents never cross this seam (counts/metadata only)
+    // and no capture/paste/insert/share-send op exists.
+    pub fn widgets_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("widgets board state")?;
+        self.widgets_board.reload();
+        Ok(self.widgets_board.agent_rows())
+    }
+    pub fn widgets_apply(
+        &mut self,
+        action: PanelAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("widgets_apply", confirmed, now)?;
+        self.widgets_board.reload();
+        let out = self.widgets_board.apply(action, false);
+        self.log(now, "widgets_apply", out.message.clone(), out.is_applied(), "widgets prefs can be tightened again from the shell panel or this verb (enabling news/location and adding widgets is user-only; nothing was fetched)");
+        Ok(out)
+    }
+    pub fn clipboard_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("clipboard panel state")?;
+        self.clipboard_panel.reload();
+        Ok(self.clipboard_panel.agent_rows())
+    }
+    pub fn clipboard_apply(
+        &mut self,
+        action: PanelAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("clipboard_apply", confirmed, now)?;
+        self.clipboard_panel.reload();
+        let out = self.clipboard_panel.apply(action, false);
+        self.log(now, "clipboard_apply", out.message.clone(), out.is_applied(), "clipboard prefs can be tightened again from the shell panel or this verb (enabling history/sync is user-only; contents were never read or pasted)");
+        Ok(out)
+    }
+    pub fn emoji_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("emoji picker state")?;
+        self.emoji_picker.reload();
+        Ok(self.emoji_picker.agent_rows())
+    }
+    pub fn emoji_apply(
+        &mut self,
+        action: PanelAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("emoji_apply", confirmed, now)?;
+        self.emoji_picker.reload();
+        let out = self.emoji_picker.apply(action, false);
+        self.log(now, "emoji_apply", out.message.clone(), out.is_applied(), "emoji prefs can be changed again from the shell panel or this verb (nothing was typed, pasted or fetched)");
+        Ok(out)
+    }
+    pub fn snip_state(&mut self) -> Result<Vec<String>, String> {
+        self.read_gate("snipping tool state")?;
+        self.snip_tool.reload();
+        Ok(self.snip_tool.agent_rows())
+    }
+    pub fn snip_apply(
+        &mut self,
+        action: PanelAction,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<SurfaceOutcome, String> {
+        self.gate("snip_apply", confirmed, now)?;
+        self.snip_tool.reload();
+        let out = self.snip_tool.apply(action, false);
+        self.log(now, "snip_apply", out.message.clone(), out.is_applied(), "snip prefs can be tightened again from the shell panel or this verb (enabling recording audio is user-only; nothing was captured)");
+        Ok(out)
+    }
+
+    /// Shared panel op parsing for GUI/CLI/agent (one
+    /// grammar). No capture, paste, insert, share-send,
+    /// credential, PIN or unlock op exists.
+    pub fn parse_panel_action(
+        op: &str,
+        name: &str,
+        value: &str,
+        number: i64,
+    ) -> Result<PanelAction, String> {
+        parse_panel_action(op, name, value, number)
+    }
+
     /// Shared grouped-surface op parsing for GUI/CLI/agent (one
     /// grammar): `set` name=`<module>:<canonical-key>` or
     /// `surface.<extra>`, value=canonical value (on/off accepted
@@ -6584,6 +6708,14 @@ mod tests {
             "storage_apply",
             "advanced_state",
             "advanced_apply",
+            "widgets_state",
+            "widgets_apply",
+            "clipboard_state",
+            "clipboard_apply",
+            "emoji_state",
+            "emoji_apply",
+            "snip_state",
+            "snip_apply",
         ] {
             assert!(names.contains(&verb), "missing action {verb}");
         }

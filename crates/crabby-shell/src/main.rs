@@ -205,6 +205,7 @@ use crabby_shell::settings_apply_engine::{self as apply_engine, BatchOptions, Fa
 use crabby_shell::settings_bundle::{self, AppletActivation, Chrome, Lang};
 use crabby_shell::settings_profiles::{self, ProfileStore};
 use crabby_shell::settings_registry;
+use crabby_shell::shell_panels::{parse_panel_action, PanelAction, PanelKind, PanelSurface};
 use crabby_shell::shell_surfaces::{
     desktop_grid, desktop_metas as shared_desktop_metas, AccessibilityAction, AccessibilitySurface,
     AccountsAction, AccountsSurface, AdvancedSystemSurface, AppsAction, AppsSurface, ColourSurface,
@@ -640,6 +641,17 @@ struct Shell {
     remote_lines: Vec<String>,
     storage_lines: Vec<String>,
     advanced_lines: Vec<String>,
+    /// Non-Settings shell panels (shell-next22; Settings
+    /// search "widgets-board" / "clipboard-history" /
+    /// "emoji-picker" / "snipping-tool").
+    widgets_board: PanelSurface,
+    clipboard_panel: PanelSurface,
+    emoji_picker: PanelSurface,
+    snip_tool: PanelSurface,
+    widgets_lines: Vec<String>,
+    clipboard_lines: Vec<String>,
+    emoji_lines: Vec<String>,
+    snip_lines: Vec<String>,
     /// Selected layout row in the Settings layouts card.
     layout_sel: usize,
     /// Layout rename text entry: (old name, draft).
@@ -927,6 +939,14 @@ impl Shell {
             remote_lines: Vec::new(),
             storage_lines: Vec::new(),
             advanced_lines: Vec::new(),
+            widgets_board: PanelSurface::load(PanelKind::Widgets),
+            clipboard_panel: PanelSurface::load(PanelKind::Clipboard),
+            emoji_picker: PanelSurface::load(PanelKind::Emoji),
+            snip_tool: PanelSurface::load(PanelKind::Snip),
+            widgets_lines: Vec::new(),
+            clipboard_lines: Vec::new(),
+            emoji_lines: Vec::new(),
+            snip_lines: Vec::new(),
             layout_sel: 0,
             layout_rename: None,
             last_surface_poll: Instant::now(),
@@ -2666,6 +2686,14 @@ impl Shell {
         self.storage_lines = self.storage_maintenance.state_rows();
         self.advanced_system.reload();
         self.advanced_lines = self.advanced_system.state_rows();
+        self.widgets_board.reload();
+        self.widgets_lines = self.widgets_board.state_rows();
+        self.clipboard_panel.reload();
+        self.clipboard_lines = self.clipboard_panel.state_rows();
+        self.emoji_picker.reload();
+        self.emoji_lines = self.emoji_picker.state_rows();
+        self.snip_tool.reload();
+        self.snip_lines = self.snip_tool.state_rows();
     }
     /// Poll the cross-process seams on the existing tick:
     /// progress reports, snooze wake-ups, tray attention badge.
@@ -10441,6 +10469,44 @@ fn shell_settings_rows(shell: &Shell) -> Vec<settings::Row> {
             ),
         ),
         (
+            "shell.widgets-board.open",
+            shell.locale.t("widgets_board").to_string(),
+            format!(
+                "Widgets: {} on the board, refresh {}; search widgets-board for clock, weather, calendar and system widgets",
+                shell.widgets_board.state.items.len(),
+                shell.widgets_board.state.pref("refresh_policy")
+            ),
+        ),
+        (
+            "shell.clipboard-history.open",
+            shell.locale.t("clipboard_history").to_string(),
+            format!(
+                "Clipboard: {} entr(ies), history {}, sync {}; search clipboard-history for pinned and masked entries",
+                shell.clipboard_panel.state.items.len(),
+                shell.clipboard_panel.state.pref("history_enabled"),
+                shell.clipboard_panel.state.pref("sync_enabled")
+            ),
+        ),
+        (
+            "shell.emoji-picker.open",
+            shell.locale.t("emoji_picker").to_string(),
+            format!(
+                "Emoji: tab {}, skin tone {}; search emoji-picker for emoji, symbols, kaomoji and GIFs",
+                shell.emoji_picker.state.pref("tab"),
+                shell.emoji_picker.state.pref("skin_tone")
+            ),
+        ),
+        (
+            "shell.snipping-tool.open",
+            shell.locale.t("snipping_tool").to_string(),
+            format!(
+                "Snip: mode {}, delay {} s, tool {}; search snipping-tool for screenshot modes and annotation",
+                shell.snip_tool.state.pref("mode"),
+                shell.snip_tool.state.pref("delay_secs"),
+                shell.snip_tool.state.pref("tool")
+            ),
+        ),
+        (
             "shell.privacy-security.open",
             shell.locale.t("privacy_security").to_string(),
             format!(
@@ -11135,9 +11201,11 @@ fn surface_card_term(shell: &Shell) -> Option<&'static str> {
         "storage-maintenance" | "storage sense" | "storage spaces" | "optimize drives" => {
             Some("storage-maintenance")
         }
-        "advanced-system" | "advanced" | "developer options" | "clipboard history" | "about" => {
-            Some("advanced-system")
-        }
+        "advanced-system" | "advanced" | "developer options" | "about" => Some("advanced-system"),
+        "widgets-board" | "widgets" | "widget board" => Some("widgets-board"),
+        "clipboard-history" | "clipboard" | "clipboard panel" => Some("clipboard-history"),
+        "emoji-picker" | "emoji" | "symbols" | "kaomoji" => Some("emoji-picker"),
+        "snipping-tool" | "snip" | "screenshot tool" => Some("snipping-tool"),
         _ => None,
     }
 }
@@ -12815,6 +12883,92 @@ fn surface_card_content(shell: &Shell, term: &str) -> (String, Vec<String>, Vec<
             ],
             "Stored prefs; host legs apply them, no task or fix runs from here.",
             "Advanced state loads on the next surface poll.",
+        ),
+        "widgets-board" => group_card21(
+            &shell.widgets_lines,
+            &[
+                "widgets:",
+                "widget:",
+                "refresh_policy:",
+                "location_mode:",
+                "weather_source:",
+                "privacy:",
+            ],
+            shell.locale.t("widgets_board").into(),
+            vec![
+                "Add weather".into(),
+                "Board plan".into(),
+                "Weather plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Seeded local data; compositor leg renders the board, nothing fetched.",
+            "Widgets state loads on the next surface poll.",
+        ),
+        "clipboard-history" => group_card21(
+            &shell.clipboard_lines,
+            &[
+                "history_enabled:",
+                "sync_enabled:",
+                "entries:",
+                "pinned:",
+                "sensitive_masked:",
+                "entry:",
+                "mask_sensitive:",
+                "privacy:",
+            ],
+            shell.locale.t("clipboard_history").into(),
+            vec![
+                "History off".into(),
+                "Sync plan".into(),
+                "Retention plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Masked previews; clipboard portal leg pastes, nothing captured here.",
+            "Clipboard state loads on the next surface poll.",
+        ),
+        "emoji-picker" => group_card21(
+            &shell.emoji_lines,
+            &[
+                "enabled:",
+                "tab:",
+                "skin_tone:",
+                "recents:",
+                "recent_names:",
+                "favourites:",
+                "favourite_names:",
+                "catalogue_gifs:",
+            ],
+            shell.locale.t("emoji_picker").into(),
+            vec![
+                "Symbols tab".into(),
+                "Search smile".into(),
+                "GIF plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Local catalogue; input-method leg inserts, no network GIF fetch.",
+            "Emoji state loads on the next surface poll.",
+        ),
+        "snipping-tool" => group_card21(
+            &shell.snip_lines,
+            &[
+                "enabled:",
+                "mode:",
+                "delay_secs:",
+                "tool:",
+                "auto_copy:",
+                "capture_count:",
+                "capture:",
+                "annotation_tools:",
+            ],
+            shell.locale.t("snipping_tool").into(),
+            vec![
+                "Window mode".into(),
+                "Capture plan".into(),
+                "Recording plan".into(),
+                shell.locale.t("refresh").into(),
+            ],
+            "Preview plans only; capture pipeline leg takes the screenshot.",
+            "Snip state loads on the next surface poll.",
         ),
         _ => {
             let lines: Vec<String> = if shell.audit_lines.is_empty() {
@@ -15852,6 +16006,96 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                                     shell.refresh_surface_caches();
                                     shell.status = "Advanced refreshed".into();
                                 }
+                                ("widgets-board", 0) => {
+                                    let out = shell.widgets_board.apply(
+                                        PanelAction::Add {
+                                            value: "weather".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("widgets-board", 1) => {
+                                    shell.widgets_lines =
+                                        shell.widgets_board.plan_rows("board-plan", "");
+                                    shell.status = "Widgets board: preview only".into();
+                                }
+                                ("widgets-board", 2) => {
+                                    shell.widgets_lines =
+                                        shell.widgets_board.plan_rows("weather-plan", "");
+                                    shell.status = "Weather: seeded local data".into();
+                                }
+                                ("clipboard-history", 0) => {
+                                    let out = shell.clipboard_panel.apply(
+                                        PanelAction::Set {
+                                            key: "history_enabled".into(),
+                                            value: "false".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("clipboard-history", 1) => {
+                                    shell.clipboard_lines =
+                                        shell.clipboard_panel.plan_rows("sync-plan", "");
+                                    shell.status = "Clipboard sync: preview only".into();
+                                }
+                                ("clipboard-history", 2) => {
+                                    shell.clipboard_lines =
+                                        shell.clipboard_panel.plan_rows("retention-plan", "");
+                                    shell.status = "Clipboard retention: preview only".into();
+                                }
+                                ("emoji-picker", 0) => {
+                                    let out = shell.emoji_picker.apply(
+                                        PanelAction::Set {
+                                            key: "tab".into(),
+                                            value: "symbols".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("emoji-picker", 1) => {
+                                    shell.emoji_lines =
+                                        shell.emoji_picker.plan_rows("search", "smile");
+                                    shell.status = "Emoji search: local catalogue".into();
+                                }
+                                ("emoji-picker", 2) => {
+                                    shell.emoji_lines =
+                                        shell.emoji_picker.plan_rows("gif-plan", "");
+                                    shell.status = "GIFs: local seeded, no fetch".into();
+                                }
+                                ("snipping-tool", 0) => {
+                                    let out = shell.snip_tool.apply(
+                                        PanelAction::Set {
+                                            key: "mode".into(),
+                                            value: "window".into(),
+                                        },
+                                        true,
+                                    );
+                                    shell.status = out.message;
+                                    shell.refresh_surface_caches();
+                                }
+                                ("snipping-tool", 1) => {
+                                    shell.snip_lines =
+                                        shell.snip_tool.plan_rows("capture-plan", "");
+                                    shell.status = "Capture: preview only".into();
+                                }
+                                ("snipping-tool", 2) => {
+                                    shell.snip_lines =
+                                        shell.snip_tool.plan_rows("recording-plan", "");
+                                    shell.status = "Recording: preview only".into();
+                                }
+                                ("widgets-board", _)
+                                | ("clipboard-history", _)
+                                | ("emoji-picker", _)
+                                | ("snipping-tool", _) => {
+                                    shell.refresh_surface_caches();
+                                    shell.status = "Panel refreshed".into();
+                                }
                                 _ => {
                                     shell.refresh_surface_caches();
                                     shell.status = "Policy audit refreshed".into();
@@ -15926,6 +16170,10 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                             "remote-casting",
                             "storage-maintenance",
                             "advanced-system",
+                            "widgets-board",
+                            "clipboard-history",
+                            "emoji-picker",
+                            "snipping-tool",
                         ]
                         .iter()
                         .find(|term| row.id == format!("shell.{term}.open"))
@@ -18698,7 +18946,19 @@ fn surfaces_cli(args: &[String]) -> i32 {
         fonts-text|colour|speech|remote|storage|advanced set <module:canonical-key|surface.extra> <value> --confirm | \
         fonts-text|colour|speech|remote|storage|advanced add-lines <module> <key=value[;key=value]> --confirm | \
         fonts-text|colour|speech|remote|storage|advanced remove-line <module> <key=value> --confirm | \
-        fonts-text|colour|speech|remote|storage|advanced reset --confirm";
+        fonts-text|colour|speech|remote|storage|advanced reset --confirm | \
+        widgets|clipboard|emoji|snip state | \
+        widgets plan <board-plan|refresh-plan|weather-plan|privacy-plan> | \
+        clipboard plan <keyboard-plan|sync-plan|retention-plan|paste-plan> [entry] | \
+        emoji plan <search|insert-plan|gif-plan|categories> [query|glyph] | \
+        snip plan <capture-plan|annotate-plan|recording-plan|share-plan> | \
+        widgets|clipboard|emoji|snip set <key> <value> --confirm | \
+        widgets add <widget> --confirm | clipboard add <kind:bytes:age:source:preview> --confirm | \
+        emoji add <glyph> --confirm | snip add <mode:WxH:age> --confirm | \
+        widgets|clipboard|emoji|snip remove <id|glyph> --confirm | \
+        widgets|clipboard|emoji|snip move <id|glyph> <delta> --confirm | \
+        widgets|emoji|snip clear --confirm | clipboard clear confirm-clear --confirm | \
+        widgets|clipboard|emoji|snip reset --confirm";
     let confirm = args.iter().any(|a| a == "--confirm");
     let args: Vec<&str> = args
         .iter()
@@ -21042,6 +21302,72 @@ fn surfaces_cli(args: &[String]) -> i32 {
                 _ => outcome_code(&AdvancedSystemSurface::load().apply(action, true)),
             }
         }
+        [panel @ ("widgets" | "clipboard" | "emoji" | "snip"), "state"] => {
+            let kind = match *panel {
+                "widgets" => PanelKind::Widgets,
+                "clipboard" => PanelKind::Clipboard,
+                "emoji" => PanelKind::Emoji,
+                _ => PanelKind::Snip,
+            };
+            for row in PanelSurface::load(kind).state_rows() {
+                println!("{row}");
+            }
+            0
+        }
+        [panel @ ("widgets" | "clipboard" | "emoji" | "snip"), "plan", what, rest @ ..] => {
+            let kind = match *panel {
+                "widgets" => PanelKind::Widgets,
+                "clipboard" => PanelKind::Clipboard,
+                "emoji" => PanelKind::Emoji,
+                _ => PanelKind::Snip,
+            };
+            let arg = rest.join(" ");
+            let rows = PanelSurface::load(kind).plan_rows(what, &arg);
+            let refused = rows.iter().any(|r| r.contains("execution:refused"));
+            for row in rows {
+                println!("{row}");
+            }
+            if refused {
+                1
+            } else {
+                0
+            }
+        }
+        [panel @ ("widgets" | "clipboard" | "emoji" | "snip"), op, rest @ ..] => {
+            if let Some(code) = need_confirm(panel) {
+                return code;
+            }
+            let parsed: Option<(&str, &str, &str, i64)> = match (*op, rest) {
+                ("set", [key, value]) => Some(("set", *key, *value, 0)),
+                ("add", [value]) => Some(("add", "", *value, 0)),
+                ("remove", [value]) => Some(("remove", "", *value, 0)),
+                ("move", [value, delta]) => {
+                    delta.parse::<i64>().ok().map(|d| ("move", "", *value, d))
+                }
+                ("clear", []) => Some(("clear", "", "", 0)),
+                ("clear", [token]) => Some(("clear", "", *token, 0)),
+                ("reset", []) => Some(("reset", "", "", 0)),
+                _ => None,
+            };
+            let Some((op2, name, value, number)) = parsed else {
+                eprintln!("{USAGE}");
+                return 2;
+            };
+            let action = match parse_panel_action(op2, name, value, number) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("surfaces {panel}: {e}");
+                    return 2;
+                }
+            };
+            let kind = match *panel {
+                "widgets" => PanelKind::Widgets,
+                "clipboard" => PanelKind::Clipboard,
+                "emoji" => PanelKind::Emoji,
+                _ => PanelKind::Snip,
+            };
+            outcome_code(&PanelSurface::load(kind).apply(action, true))
+        }
         _ => {
             eprintln!("{USAGE}");
             2
@@ -22544,10 +22870,11 @@ mod layout_tests {
         // accessibility-vision/multitasking-windows/
         // input-devices + fonts-text/colour-effects/
         // speech-typing/remote-casting/storage-maintenance/
-        // advanced-system + clear history.
+        // advanced-system + widgets-board/clipboard-history/
+        // emoji-picker/snipping-tool + clear history.
         assert_eq!(
             rows.len(),
-            ShellAction::all().len() + 37 + shell.profiles.len()
+            ShellAction::all().len() + 41 + shell.profiles.len()
         );
         assert!(rows.iter().all(|r| r.id.starts_with("shell.")));
         assert!(rows.iter().any(|r| r.id == "shell.profiles.__header"));

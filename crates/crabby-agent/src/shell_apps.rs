@@ -190,6 +190,13 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "remote_state"
                 | "storage_state"
                 | "advanced_state"
+                // Shell-next22: board layout, clipboard
+                // metadata, picker recents and capture
+                // metadata are personal data.
+                | "widgets_state"
+                | "clipboard_state"
+                | "emoji_state"
+                | "snip_state"
         ) | (
             "notifications",
             // list/search carry titles/bodies; list_schedules
@@ -255,7 +262,8 @@ fn is_host_confirmation_only(app: &str, name: &str) -> bool {
                         | "gaming_apply" | "accessibility_apply" | "multitasking_apply"
                         | "input_apply" | "fonts_text_apply" | "colour_apply"
                         | "speech_apply" | "remote_apply" | "storage_apply"
-                        | "advanced_apply"
+                        | "advanced_apply" | "widgets_apply" | "clipboard_apply"
+                        | "emoji_apply" | "snip_apply"
             )
             | ("launcher", "launch")
             | ("wm", "close")
@@ -1581,7 +1589,11 @@ impl SemanticApp for ShellApp {
                     | "speech_state"
                     | "remote_state"
                     | "storage_state"
-                    | "advanced_state" => (false, schema(&[])),
+                    | "advanced_state"
+                    | "widgets_state"
+                    | "clipboard_state"
+                    | "emoji_state"
+                    | "snip_state" => (false, schema(&[])),
                     "sound_apply"
                     | "power_apply"
                     | "focus_apply"
@@ -1603,7 +1615,11 @@ impl SemanticApp for ShellApp {
                     | "speech_apply"
                     | "remote_apply"
                     | "storage_apply"
-                    | "advanced_apply" => (
+                    | "advanced_apply"
+                    | "widgets_apply"
+                    | "clipboard_apply"
+                    | "emoji_apply"
+                    | "snip_apply" => (
                         true,
                         schema(&[
                             ("op", "string", true),
@@ -3918,6 +3934,90 @@ impl SemanticApp for ShellApp {
                     .advanced_apply(action, confirmed, now)
                     .map_err(err)?;
                 mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "developer mode, discovery, clipboard sync, env/config values and tasks are user-only in Settings; nothing ran")
+            }
+            "widgets_state" => {
+                let rows = self.api.widgets_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "widgets_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .widgets_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling news/location and adding widgets is user-only in the shell panel; nothing was fetched")
+            }
+            "clipboard_state" => {
+                let rows = self.api.clipboard_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "clipboard_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self
+                    .api
+                    .clipboard_apply(action, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling clipboard history/sync is user-only in the shell panel; contents were never read or pasted")
+            }
+            "emoji_state" => {
+                let rows = self.api.emoji_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "emoji_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self.api.emoji_apply(action, confirmed, now).map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        ("status", Json::s(out.status.as_str())),
+                        ("message", Json::s(out.message)),
+                    ]),
+                    "nothing was typed, pasted or fetched; GIFs are local seeded entries",
+                )
+            }
+            "snip_state" => {
+                let rows = self.api.snip_state().map_err(err)?;
+                read(Json::obj(vec![(
+                    "rows",
+                    Json::Arr(rows.into_iter().map(Json::s).collect()),
+                )]))
+            }
+            "snip_apply" => {
+                let action = crabby_shell::agent::AgentApi::parse_panel_action(
+                    arg_str(args, "op")?,
+                    opt_str(args, "name").unwrap_or(""),
+                    opt_str(args, "value").unwrap_or(""),
+                    opt_u64(args, "number").unwrap_or(0) as i64,
+                )
+                .map_err(|reason| BusError::InvalidInput { reason })?;
+                let out = self.api.snip_apply(action, confirmed, now).map_err(err)?;
+                mutated(Json::obj(vec![("status", Json::s(out.status.as_str())), ("message", Json::s(out.message))]), "enabling recording audio is user-only in the shell panel; nothing was captured, saved or shared")
             }
             other => Err(unknown("shell", other)),
         }
