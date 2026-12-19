@@ -176,6 +176,28 @@ pub fn render_family_gate(
     ))
 }
 
+/// Publish an already-computed `decision` for `child` at
+/// `date`/`hour` to [`family_gate_file`] with the guarded
+/// atomic 0600 write, returning the rendered seam text (so a
+/// caller that republishes on change can dedup against it).
+/// Invalid input is an [`io::ErrorKind::InvalidInput`] error
+/// and nothing is written. This is the publish half of
+/// [`publish_family_gate`] for callers that already hold a
+/// decision, such as the session-services tick.
+pub fn publish_family_gate_decision(
+    roots: &BackendRoots,
+    child: &str,
+    date: &str,
+    hour: u8,
+    decision: &FamilyDecision,
+    category: Option<&str>,
+) -> io::Result<String> {
+    let text = render_family_gate(child, date, hour, decision, category)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    write_atomic_0600(&family_gate_file(roots), &text).map_err(io::Error::other)?;
+    Ok(text)
+}
+
 /// Compute the current decision for `child` at `date`/`hour`
 /// (via `family_usage::family_decision_now`, so tracked usage
 /// counts and corrupt usage fails closed) and publish it to
@@ -192,9 +214,7 @@ pub fn publish_family_gate(
     validate_inputs(child, date, hour, category)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     let decision = family_decision_now(roots, child, hour, date, category);
-    let text = render_family_gate(child, date, hour, &decision, category)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    write_atomic_0600(&family_gate_file(roots), &text).map_err(io::Error::other)?;
+    publish_family_gate_decision(roots, child, date, hour, &decision, category)?;
     Ok(decision)
 }
 
@@ -448,5 +468,28 @@ mod tests {
         let long = "x".repeat(65);
         assert!(publish_family_gate(&r, &long, 12, "2026-12-18", None).is_err());
         assert!(!family_gate_file(&r).exists());
+    }
+
+    #[test]
+    fn publish_decision_returns_rendered_text_and_validates() {
+        let r = roots("publish-decision");
+        // No profile seeded: the supplied decision is
+        // published as-is, not recomputed.
+        let decision = FamilyDecision::Allowed {
+            remaining_mins: Some(9),
+        };
+        let text =
+            publish_family_gate_decision(&r, "Kid", "2026-12-18", 12, &decision, Some("school"))
+                .unwrap();
+        assert_eq!(
+            text,
+            render_family_gate("Kid", "2026-12-18", 12, &decision, Some("school")).unwrap()
+        );
+        assert_eq!(std::fs::read_to_string(family_gate_file(&r)).unwrap(), text);
+        // Invalid input: InvalidInput, existing file untouched.
+        let error =
+            publish_family_gate_decision(&r, "Kid", "2026-02-29", 12, &decision, None).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read_to_string(family_gate_file(&r)).unwrap(), text);
     }
 }
