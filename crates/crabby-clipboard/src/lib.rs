@@ -166,6 +166,8 @@ pub mod leap18;
 pub mod leap19;
 pub mod leap20;
 pub mod leap21;
+pub mod leap22;
+pub mod leap22_formats;
 pub mod lineage;
 pub mod markdown;
 pub mod metrics;
@@ -548,4 +550,25 @@ pub use leap21::{
     MAX_CSV_COLUMNS, MAX_CSV_ROWS, MAX_EMAIL_HEADERS, MAX_LEAP21_ENTRIES, MAX_LEAP21_EXAMINED,
     MAX_LEAP21_LISTED, MAX_LEAP21_PARSE_BYTES, MAX_LEAP21_SCAN_BYTES,
     MAX_LEAP21_SENSITIVITY_SCAN_BYTES, MAX_QR_FIELDS, MAX_SCHEMA_ERRORS, MAX_SYSTEMD_DIRECTIVES,
+};
+
+pub use leap22::{
+    ini_census_history, ini_report_entry, ini_report_text, ini_summary_lines, make_census_history,
+    make_report_entry, make_report_text, make_summary_lines, zone_census_history,
+    zone_report_entry, zone_report_text, zone_summary_lines, IniCensus, IniFindingKind, IniHit,
+    IniReport, IniSection, MakeCensus, MakeFindingKind, MakeHit, MakeReport, MakeTarget,
+    ValueShape, ZoneCensus, ZoneFindingKind, ZoneHit, ZoneRecord, ZoneReport, MAX_INI_KEYS,
+    MAX_INI_SECTIONS, MAX_LEAP22_ENTRIES, MAX_LEAP22_EXAMINED, MAX_LEAP22_LISTED,
+    MAX_LEAP22_PARSE_BYTES, MAX_LEAP22_SCAN_BYTES, MAX_LEAP22_SENSITIVITY_SCAN_BYTES,
+    MAX_MAKE_TARGETS, MAX_MAKE_VARIABLES, MAX_ZONE_RECORDS,
+};
+
+pub use leap22_formats::{
+    graphql_census_history, graphql_report_entry, graphql_report_text, graphql_summary_lines,
+    prom_census_history, prom_report_entry, prom_report_text, prom_summary_lines,
+    proto_census_history, proto_report_entry, proto_report_text, proto_summary_lines,
+    GraphqlCensus, GraphqlFindingKind, GraphqlHit, GraphqlOperation, GraphqlReport, PromCensus,
+    PromFindingKind, PromHit, PromMetric, PromReport, ProtoCensus, ProtoFindingKind, ProtoHit,
+    ProtoReport, ProtoType, MAX_FORMAT_TOKENS, MAX_GRAPHQL_DEFINITIONS, MAX_GRAPHQL_DEPTH,
+    MAX_PROM_METRICS, MAX_PROM_SAMPLES, MAX_PROTO_FIELDS, MAX_PROTO_TYPES,
 };
