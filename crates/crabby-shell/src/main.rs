@@ -13012,7 +13012,6 @@ fn main() {
     if args.first().map(String::as_str) == Some("foreground-app-alias") {
         std::process::exit(foreground_app_alias_cli(&args[1..]));
     }
-    }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print_help();
         return;
