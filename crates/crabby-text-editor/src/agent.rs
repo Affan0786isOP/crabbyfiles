@@ -38,7 +38,12 @@
 //!
 //! Library facade only, not a network service or MCP endpoint.
 
+use crate::a11y::{a11y_summary, audit_accessibility, A11yReport};
+use crate::annotations::{
+    annotation_summary, scan_annotations, AnnotationOptions, AnnotationReport,
+};
 use crate::breadcrumbs::{breadcrumb_trail, Crumb};
+use crate::colors::{color_summary, scan_colors, ColorScan, ColorScanOptions};
 use crate::column::ColumnSelection;
 use crate::conflicts::{conflict_report, ConflictReport};
 use crate::diff::{diff_texts, DiffStats};
@@ -51,6 +56,7 @@ use crate::guides::{indent_guides, whitespace_marks, LineGuides, WhitespaceMark,
 use crate::heading_ops::{generate_toc, heading_report, HeadingReport, TocOptions};
 use crate::keymap::{plan_keymap, KeymapPlan};
 use crate::largefile::{index_stats, IndexStats, LargeFilePolicy};
+use crate::links::{audit_links, link_summary, LinkReport};
 use crate::macros::{expand_macro, MacroLibrary, PlaybackPlan};
 use crate::merge3::{merge3, MergeOptions, MergeOutcome};
 use crate::multi_plan::{plan_template, EditPlan, TemplateOptions};
@@ -912,6 +918,34 @@ impl AgentApi {
             info(
                 "multi_plan_tab",
                 "Preview a multi-cursor template edit plan over caller selections in a tab without applying it (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "link_audit_tab",
+                "Link/reference audit for a tab: undefined or unused references, unsafe schemes, missing alt text (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "annotation_report_tab",
+                "TODO/FIXME/HACK/BUG/NOTE/XXX annotation index for a tab with owners, priorities and due dates (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "color_scan_tab",
+                "Colour-literal scan for a tab: hex/rgb/hsl literals with positions (body grant; audited counts only)",
+                p.can_read_body,
+                false,
+                body_reason.clone(),
+            ),
+            info(
+                "a11y_audit_tab",
+                "Accessibility audit for a tab: alt text, vague link text, empty headings, reading-order blocks (body grant; audited counts only)",
                 p.can_read_body,
                 false,
                 body_reason.clone(),
@@ -2777,6 +2811,81 @@ impl AgentApi {
         Ok(plan)
     }
 
+    /// Link/reference audit of a tab (Leap-11). Body grant
+    /// required (the report carries link text and targets);
+    /// audit carries counts only.
+    pub fn link_audit_tab(&mut self, tab: usize, now: i64) -> Result<LinkReport, String> {
+        self.body_gate("link_audit_tab", tab, now)?;
+        self.doc_or_err("link_audit_tab", tab, now)?;
+        let report = audit_links(&self.editor.tabs[tab].text);
+        self.log(
+            now,
+            "link_audit_tab",
+            format!("link-audited tab {tab}: {}", link_summary(&report)),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
+    /// Annotation (TODO/FIXME/…) index of a tab (Leap-11).
+    /// Body grant required (messages quote the document);
+    /// audit carries counts only.
+    pub fn annotation_report_tab(
+        &mut self,
+        tab: usize,
+        now: i64,
+    ) -> Result<AnnotationReport, String> {
+        self.body_gate("annotation_report_tab", tab, now)?;
+        self.doc_or_err("annotation_report_tab", tab, now)?;
+        let report = scan_annotations(&self.editor.tabs[tab].text, &AnnotationOptions::default());
+        self.log(
+            now,
+            "annotation_report_tab",
+            format!(
+                "scanned annotations on tab {tab}: {}",
+                annotation_summary(&report)
+            ),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
+    /// Colour-literal scan of a tab (Leap-11). Body grant
+    /// required (literals are document text); audit counts
+    /// only.
+    pub fn color_scan_tab(&mut self, tab: usize, now: i64) -> Result<ColorScan, String> {
+        self.body_gate("color_scan_tab", tab, now)?;
+        self.doc_or_err("color_scan_tab", tab, now)?;
+        let scan = scan_colors(&self.editor.tabs[tab].text, &ColorScanOptions::default());
+        self.log(
+            now,
+            "color_scan_tab",
+            format!("scanned colours on tab {tab}: {}", color_summary(&scan)),
+            true,
+            "no state changed",
+        );
+        Ok(scan)
+    }
+
+    /// Accessibility audit of a tab (Leap-11). Body grant
+    /// required (issue messages quote link text); audit
+    /// carries counts only.
+    pub fn a11y_audit_tab(&mut self, tab: usize, now: i64) -> Result<A11yReport, String> {
+        self.body_gate("a11y_audit_tab", tab, now)?;
+        self.doc_or_err("a11y_audit_tab", tab, now)?;
+        let report = audit_accessibility(&self.editor.tabs[tab].text);
+        self.log(
+            now,
+            "a11y_audit_tab",
+            format!("accessibility-audited tab {tab}: {}", a11y_summary(&report)),
+            true,
+            "no state changed",
+        );
+        Ok(report)
+    }
+
     /// Rename a file-backed tab's file within its own
     /// directory. `new_name` must be a plain basename (no path
     /// separators, no `.`/`..`, no Windows-illegal characters),
@@ -3887,8 +3996,8 @@ mod leap9_agent_tests {
             assert!(names.contains(&name), "{name}");
         }
         // 46 catalog entries before Leap-9, +3 = 49, +4 in
-        // Leap-10 = 53.
-        assert_eq!(names.len(), 53);
+        // Leap-10 = 53, +4 in Leap-11 = 57.
+        assert_eq!(names.len(), 57);
     }
 }
 
@@ -3955,6 +4064,60 @@ mod leap10_agent_tests {
         ] {
             assert!(names.contains(&name), "{name}");
         }
-        assert_eq!(names.len(), 53);
+        assert_eq!(names.len(), 57);
+    }
+}
+
+#[cfg(test)]
+mod leap11_agent_tests {
+    use super::*;
+
+    fn editor_with(text: &str) -> Editor {
+        let mut e = Editor::new();
+        e.tabs[0] = Document::from_path(PathBuf::from("/tmp/notes.md"), text.to_string());
+        e
+    }
+
+    #[test]
+    fn leap11_verbs_gated_and_audited_without_text() {
+        let now = 1_700_002_000;
+        let text = "# SecretTitle\n\n[click here](/x) ![](i.png) secretword secretword\n\n// TODO(ana): secretword\n\na { color: #ff0000; }\n";
+        // Default grant: every Leap-11 verb refuses (all read
+        // document bodies).
+        let mut api = AgentApi::new(editor_with(text), AgentPermissions::default());
+        assert!(api.link_audit_tab(0, now).is_err());
+        assert!(api.annotation_report_tab(0, now).is_err());
+        assert!(api.color_scan_tab(0, now).is_err());
+        assert!(api.a11y_audit_tab(0, now).is_err());
+
+        // Body grant: verbs work, audit stays counts-only.
+        let perms = AgentPermissions {
+            can_read_body: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(editor_with(text), perms);
+        let links = api.link_audit_tab(0, now).unwrap();
+        assert_eq!(links.stats.links, 2);
+        let annotations = api.annotation_report_tab(0, now).unwrap();
+        assert_eq!(annotations.stats.todo, 1);
+        let colors = api.color_scan_tab(0, now).unwrap();
+        assert_eq!(colors.literals.len(), 1);
+        let a11y = api.a11y_audit_tab(0, now).unwrap();
+        assert!(a11y.total_issues >= 2, "vague link + missing alt");
+        assert!(api.link_audit_tab(99, now).is_err());
+        assert!(api
+            .audit()
+            .iter()
+            .all(|e| !e.detail.contains("secretword") && !e.detail.contains("SecretTitle")));
+        let names: Vec<&str> = api.actions().iter().map(|a| a.name).collect();
+        for name in [
+            "link_audit_tab",
+            "annotation_report_tab",
+            "color_scan_tab",
+            "a11y_audit_tab",
+        ] {
+            assert!(names.contains(&name), "{name}");
+        }
+        assert_eq!(names.len(), 57);
     }
 }
