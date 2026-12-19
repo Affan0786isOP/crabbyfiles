@@ -714,8 +714,7 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         .disks
         .iter()
         .filter(|d| !d.partitions.is_empty())
-        .map(|d| d.unallocated_bytes())
-        .sum();
+        .fold(0u64, |a, d| a.saturating_add(d.unallocated_bytes()));
     text.draw(
         p,
         &format!("{} unallocated on partitioned disks", human_bytes(unalloc)),
@@ -2000,12 +1999,22 @@ fn render_png(app: &mut App, text: &Text, path: &str) {
     let mut fb = Framebuffer::new(w, h);
     draw(app, text, &mut fb, w as f32, h as f32, 1.0);
     let png = encode_png_argb(fb.pixels(), w, h);
-    std::fs::write(path, png).expect("write screenshot png");
+    if let Err(e) = write_render_png(path, &png) {
+        eprintln!("{e}");
+        std::process::exit(1);
+    }
     println!("rendered {path} ({w}x{h})");
 }
 
 fn main() {
-    let args = match parse_args(std::env::args().skip(1)) {
+    let argv = match utf8_args(std::env::args_os().skip(1)) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("crabby-diskmgr: {e}");
+            std::process::exit(2);
+        }
+    };
+    let args = match parse_args(argv.into_iter()) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("crabby-diskmgr: {e}");

@@ -862,6 +862,352 @@ impl AgentApi {
         Ok(crate::leap8::frames_to_timecode(frames, rate).map(|tc| tc.format(rate)))
     }
 
+    /// Offset/DST/abbreviation a POSIX TZ rule gives at an
+    /// instant (Leap-9), read-gated.
+    pub fn posix_tz_offset(
+        &self,
+        tz_text: &str,
+        unix_secs: i64,
+    ) -> Result<Option<(i32, bool, String)>, String> {
+        self.read_gate()?;
+        let tz = crate::leap9::parse_posix_tz(tz_text)?;
+        Ok(crate::leap9::posix_offset_at(&tz, unix_secs))
+    }
+
+    /// Parse iCalendar text into events (Leap-9), read-gated.
+    /// Floating/TZID times are read at the clock's offset.
+    pub fn ics_import(&self, text: &str) -> Result<crate::leap9::IcsCalendar, String> {
+        self.read_gate()?;
+        crate::leap9::parse_ics(text, self.offset_min)
+    }
+
+    /// Maximum-weight non-overlapping interval subset
+    /// (Leap-9), read-gated.
+    pub fn weighted_schedule(
+        &self,
+        intervals: &[crate::leap9::WeightedInterval],
+    ) -> Result<crate::leap9::WeightedSchedule, String> {
+        self.read_gate()?;
+        Ok(crate::leap9::weighted_interval_scheduling(intervals))
+    }
+
+    /// Exponential-decay habit strength over a day log
+    /// (Leap-9), read-gated.
+    pub fn habit_strength(
+        &self,
+        days: &[crate::leap9::HabitDay],
+        half_life_days: f64,
+    ) -> Result<Option<f64>, String> {
+        self.read_gate()?;
+        Ok(crate::leap9::habit_strength(days, half_life_days))
+    }
+
+    /// Prayer times for a named city on a local date under a
+    /// named calculation method (Leap-10), read-gated. The
+    /// offset is the city's effective offset at `now_unix`;
+    /// the date is the city's local date at that instant.
+    pub fn prayer_times(
+        &self,
+        city_name: &str,
+        method_name: &str,
+        now_unix: i64,
+    ) -> Result<Option<crate::leap10::PrayerTimes>, String> {
+        self.read_gate()?;
+        let Some(city) = WORLD_CITIES.iter().find(|c| c.name == city_name) else {
+            return Ok(None);
+        };
+        let Some(method) = crate::leap10::PrayerMethod::from_name(method_name) else {
+            return Ok(None);
+        };
+        let (offset_min, _) = effective_offset(city, now_unix);
+        let local = civil_from_unix(now_unix, offset_min);
+        let Some(date) = CivilDate::new(local.year, local.month, local.day) else {
+            return Ok(None);
+        };
+        let options = crate::leap10::PrayerOptions {
+            method,
+            ..Default::default()
+        };
+        Ok(crate::leap10::prayer_times(
+            city, date, offset_min, &options,
+        ))
+    }
+
+    /// Qibla bearing/distance for a named city (Leap-10),
+    /// read-gated: (bearing degrees, distance km, compass).
+    pub fn qibla(&self, city_name: &str) -> Result<Option<(f64, f64, &'static str)>, String> {
+        self.read_gate()?;
+        let Some(city) = WORLD_CITIES.iter().find(|c| c.name == city_name) else {
+            return Ok(None);
+        };
+        let Some(bearing) = crate::leap10::qibla_bearing_deg(city.lat_deg, city.lon_deg) else {
+            return Ok(None);
+        };
+        let Some(distance) = crate::leap10::qibla_distance_km(city.lat_deg, city.lon_deg) else {
+            return Ok(None);
+        };
+        let Some(point) = crate::leap10::compass_point(bearing) else {
+            return Ok(None);
+        };
+        Ok(Some((bearing, distance, point)))
+    }
+
+    /// Every catalogue meaning of a time-zone abbreviation
+    /// (Leap-10), read-gated — ambiguity stays explicit.
+    pub fn tz_abbrev(
+        &self,
+        abbrev: &str,
+    ) -> Result<Vec<&'static crate::leap10::AbbrevMeaning>, String> {
+        self.read_gate()?;
+        Ok(crate::leap10::abbrev_meanings(abbrev))
+    }
+
+    /// Curated sample offset history for a named zone
+    /// (Leap-10), read-gated.
+    pub fn zone_history(
+        &self,
+        zone_name: &str,
+    ) -> Result<Option<crate::leap10::ZoneHistory>, String> {
+        self.read_gate()?;
+        Ok(crate::leap10::sample_zone_history(zone_name))
+    }
+
+    /// Fatigue evaluation of caller-supplied shifts against
+    /// the default rules (Leap-10), read-gated.
+    pub fn roster_fatigue(
+        &self,
+        shifts: &[crate::leap10::ShiftSpan],
+    ) -> Result<Option<crate::leap10::RosterFatigue>, String> {
+        self.read_gate()?;
+        Ok(crate::leap10::evaluate_roster(
+            shifts,
+            &crate::leap10::FatigueRules::default(),
+        ))
+    }
+
+    /// Deep analytics over the stopwatch's recorded laps
+    /// (Leap-10), read-gated.
+    pub fn lap_analytics(&self) -> Result<Option<crate::leap10::LapAnalytics>, String> {
+        self.read_gate()?;
+        let laps: Vec<i64> = self.stopwatch.laps.iter().map(|l| l.lap_ms).collect();
+        Ok(crate::leap10::lap_analytics(&laps))
+    }
+
+    /// Countdown parts to a target instant (Leap-10),
+    /// read-gated.
+    pub fn countdown(
+        &self,
+        target_unix: i64,
+        now_unix: i64,
+    ) -> Result<crate::leap10::CountdownParts, String> {
+        self.read_gate()?;
+        Ok(crate::leap10::countdown_parts(target_unix, now_unix))
+    }
+
+    /// Historical date resolution under a jurisdiction's
+    /// Julian/Gregorian cutover (Leap-11), read-gated:
+    /// (side, proleptic Gregorian date if it exists).
+    pub fn historical_date(
+        &self,
+        jurisdiction: &str,
+        date: CivilDate,
+    ) -> Result<Option<(crate::leap11::CutoverSide, Option<CivilDate>)>, String> {
+        self.read_gate()?;
+        let Some(cutover) = crate::leap11::cutover_for(jurisdiction) else {
+            return Ok(None);
+        };
+        let Some(side) = crate::leap11::cutover_side(cutover, date) else {
+            return Ok(None);
+        };
+        Ok(Some((
+            side,
+            crate::leap11::historical_to_gregorian(cutover, date),
+        )))
+    }
+
+    /// Computus elements (golden number, epact, dominical
+    /// letter, indiction) for a year (Leap-11), read-gated.
+    pub fn computus(&self, year: i64) -> Result<Option<crate::leap11::ComputusElements>, String> {
+        self.read_gate()?;
+        Ok(crate::leap11::computus_elements(year))
+    }
+
+    /// Focus-protocol day plan fitted into one availability
+    /// window (Leap-11), read-gated.
+    pub fn focus_protocol_plan(
+        &self,
+        protocol_name: &str,
+        window_start_min: u32,
+        window_end_min: u32,
+        target_focus_min: u32,
+    ) -> Result<Option<crate::leap11::FocusDayPlan>, String> {
+        self.read_gate()?;
+        let Some(protocol) = crate::leap11::focus_protocol(protocol_name) else {
+            return Ok(None);
+        };
+        Ok(crate::leap11::plan_focus_day(
+            &[(window_start_min, window_end_min)],
+            protocol,
+            target_focus_min,
+        ))
+    }
+
+    /// Accessibility time announcement at a verbosity level
+    /// ("brief", "standard", "detailed") (Leap-11),
+    /// read-gated.
+    pub fn announce_time(
+        &self,
+        hour: u32,
+        minute: u32,
+        verbosity: &str,
+    ) -> Result<Option<String>, String> {
+        self.read_gate()?;
+        let verbosity = match verbosity {
+            "brief" => crate::leap11::AnnounceVerbosity::Brief,
+            "standard" => crate::leap11::AnnounceVerbosity::Standard,
+            "detailed" => crate::leap11::AnnounceVerbosity::Detailed,
+            _ => return Ok(None),
+        };
+        Ok(crate::leap11::announce_time(
+            hour, minute, 0, verbosity, false,
+        ))
+    }
+
+    /// Full-depth RRULE expansion at the clock's offset
+    /// (Leap-12), read-gated.
+    pub fn rrule2_occurrences(
+        &self,
+        rule_text: &str,
+        dtstart_unix: i64,
+    ) -> Result<Option<Vec<i64>>, String> {
+        self.read_gate()?;
+        let rule = crate::leap12::parse_rrule2(rule_text)?;
+        Ok(crate::leap12::expand_rrule2(
+            &rule,
+            dtstart_unix,
+            self.offset_min,
+        ))
+    }
+
+    /// Plain-English description of an RRULE (Leap-12),
+    /// read-gated.
+    pub fn describe_rrule(&self, rule_text: &str) -> Result<String, String> {
+        self.read_gate()?;
+        let rule = crate::leap12::parse_rrule2(rule_text)?;
+        Ok(crate::leap12::describe_rrule2(&rule))
+    }
+
+    /// Minimum-cost assignment for a cost matrix (Leap-12),
+    /// read-gated.
+    pub fn assignment(
+        &self,
+        cost: &[Vec<i64>],
+    ) -> Result<Option<crate::leap12::Assignment>, String> {
+        self.read_gate()?;
+        Ok(crate::leap12::hungarian_assignment(cost))
+    }
+
+    /// Approximate planetary position by name (Leap-12),
+    /// read-gated.
+    pub fn planet_position(
+        &self,
+        planet_name: &str,
+        now_unix: i64,
+    ) -> Result<Option<crate::leap12::PlanetPosition>, String> {
+        self.read_gate()?;
+        let Some(planet) = crate::leap12::Planet::from_name(planet_name) else {
+            return Ok(None);
+        };
+        Ok(crate::leap12::planet_position(planet, now_unix))
+    }
+
+    /// Eclipse-possibility outlook for the nearest syzygy
+    /// (Leap-12), read-gated. Mean-motion possibility, not
+    /// a visibility prediction.
+    pub fn eclipse_outlook(
+        &self,
+        now_unix: i64,
+    ) -> Result<Option<crate::leap12::EclipseOutlook>, String> {
+        self.read_gate()?;
+        Ok(crate::leap12::eclipse_outlook(now_unix))
+    }
+
+    /// Weekly meeting anchored in one named city, reported
+    /// in another's local time across DST changes (Leap-12),
+    /// read-gated.
+    pub fn meeting_drift(
+        &self,
+        anchor_city: &str,
+        other_city: &str,
+        first_date: CivilDate,
+        anchor_minute_of_day: u32,
+        weeks: usize,
+    ) -> Result<Option<Vec<crate::leap12::DriftOccurrence>>, String> {
+        self.read_gate()?;
+        let Some(anchor) = WORLD_CITIES.iter().find(|c| c.name == anchor_city) else {
+            return Ok(None);
+        };
+        let Some(other) = WORLD_CITIES.iter().find(|c| c.name == other_city) else {
+            return Ok(None);
+        };
+        Ok(crate::leap12::meeting_drift(
+            anchor,
+            other,
+            first_date,
+            anchor_minute_of_day,
+            weeks,
+        ))
+    }
+
+    /// Holt trend forecast over a daily series (Leap-12),
+    /// read-gated.
+    pub fn series_forecast(
+        &self,
+        series: &[f64],
+        horizon: usize,
+    ) -> Result<Option<crate::leap12::HoltForecast>, String> {
+        self.read_gate()?;
+        Ok(crate::leap12::holt_forecast(series, horizon))
+    }
+
+    /// Bright stars above the horizon at a location
+    /// (Leap-13), read-gated.
+    pub fn visible_stars(
+        &self,
+        lat_deg: f64,
+        lon_deg: f64,
+        now_unix: i64,
+    ) -> Result<Option<Vec<crate::leap13::StarVisibility>>, String> {
+        self.read_gate()?;
+        Ok(crate::leap13::visible_stars(
+            lat_deg, lon_deg, now_unix, 0.0, 0.2,
+        ))
+    }
+
+    /// Holidays of a bundled set ("us-federal", "england")
+    /// in a year (Leap-13), read-gated.
+    pub fn holiday_calendar(
+        &self,
+        set_name: &str,
+        year: i64,
+    ) -> Result<Option<Vec<crate::leap13::Holiday>>, String> {
+        self.read_gate()?;
+        let Some(defs) = crate::leap13::holiday_set(set_name) else {
+            return Ok(None);
+        };
+        Ok(crate::leap13::holidays_in_year(defs, year))
+    }
+
+    /// Marzullo intersection of peer offset intervals,
+    /// with falseticker detection (Leap-13), read-gated.
+    pub fn sync_estimate(
+        &self,
+        peers: &[crate::leap13::PeerInterval],
+    ) -> Result<Option<crate::leap13::MarzulloResult>, String> {
+        self.read_gate()?;
+        Ok(crate::leap13::marzullo_intersection(peers))
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read = |name, description| ActionInfo {
             name,
@@ -1058,6 +1404,101 @@ impl AgentApi {
             read(
                 "timecode",
                 "SMPTE timecode label for a frame count at a named frame rate",
+            ),
+            read(
+                "posix_tz_offset",
+                "Offset, DST flag and abbreviation from a POSIX TZ rule at an instant",
+            ),
+            read(
+                "ics_import",
+                "Parse iCalendar text into events (floating times at the clock offset)",
+            ),
+            read(
+                "weighted_schedule",
+                "Maximum-weight non-overlapping subset of weighted intervals",
+            ),
+            read(
+                "habit_strength",
+                "Exponential-decay habit strength over a caller-supplied day log",
+            ),
+            read(
+                "prayer_times",
+                "Prayer times for a named city under a named calculation method",
+            ),
+            read(
+                "qibla",
+                "Qibla bearing, distance and compass point for a named city",
+            ),
+            read(
+                "tz_abbrev",
+                "Every catalogue meaning of a time-zone abbreviation (ambiguity explicit)",
+            ),
+            read(
+                "zone_history",
+                "Curated sample offset history for a named zone",
+            ),
+            read(
+                "roster_fatigue",
+                "Shift-roster fatigue evaluation against the default rules",
+            ),
+            read(
+                "lap_analytics",
+                "Deep stopwatch lap analytics (regression, segments, outliers)",
+            ),
+            read("countdown", "Countdown parts to a target instant"),
+            read(
+                "historical_date",
+                "Resolve a historical date under a Julian/Gregorian cutover",
+            ),
+            read(
+                "computus",
+                "Golden number, epact, dominical letter and indiction for a year",
+            ),
+            read(
+                "focus_protocol_plan",
+                "Named focus-protocol day plan fitted into an availability window",
+            ),
+            read(
+                "announce_time",
+                "Accessibility time announcement at a verbosity level",
+            ),
+
+            read(
+                "rrule2_occurrences",
+                "Full-depth RRULE expansion (sub-daily, BYHOUR/BYWEEKNO/BYYEARDAY) at the clock offset",
+            ),
+            read("describe_rrule", "Plain-English description of an RRULE"),
+            read(
+                "assignment",
+                "Minimum-cost bipartite assignment for a cost matrix",
+            ),
+            read(
+                "planet_position",
+                "Approximate Keplerian planetary position, elongation and zodiac",
+            ),
+            read(
+                "eclipse_outlook",
+                "Eclipse-possibility outlook for the nearest syzygy (mean motion)",
+            ),
+            read(
+                "meeting_drift",
+                "Weekly meeting local-time drift in another city across DST changes",
+            ),
+            read(
+                "series_forecast",
+                "Holt linear-trend forecast over a daily series",
+            ),
+            read(
+                "visible_stars",
+                "Bright catalogue stars above the horizon at a location",
+            ),
+            read(
+                "holiday_calendar",
+                "Holidays of a bundled rule set (us-federal, england) in a year",
+            ),
+            read(
+                "sync_estimate",
+                "Marzullo clock-sync intersection with falseticker detection",
             ),
             control("add_alarm", "Create an alarm (label, HH:MM, repeat days)"),
             control(
@@ -1953,6 +2394,31 @@ mod tests {
                     "epoch_readings",
                     "quiet_check",
                     "timecode",
+                    "posix_tz_offset",
+                    "ics_import",
+                    "weighted_schedule",
+                    "habit_strength",
+                    "prayer_times",
+                    "qibla",
+                    "tz_abbrev",
+                    "zone_history",
+                    "roster_fatigue",
+                    "lap_analytics",
+                    "countdown",
+                    "historical_date",
+                    "computus",
+                    "focus_protocol_plan",
+                    "announce_time",
+                    "rrule2_occurrences",
+                    "describe_rrule",
+                    "assignment",
+                    "planet_position",
+                    "eclipse_outlook",
+                    "meeting_drift",
+                    "series_forecast",
+                    "visible_stars",
+                    "holiday_calendar",
+                    "sync_estimate",
                 ]
                 .contains(&a.name)
             {
@@ -2582,5 +3048,311 @@ mod leap3_tests {
             .quiet_check(late, 22 * 60, 7 * 60, 0x7f, true, false)
             .is_err());
         assert!(denied.timecode(0, "25").is_err());
+    }
+
+    #[test]
+    fn leap9_reads_are_read_gated() {
+        let api = api();
+        let (offset, is_dst, abbrev) = api
+            .posix_tz_offset("EST5EDT,M3.2.0,M11.1.0", DEMO_NOW)
+            .unwrap()
+            .unwrap();
+        assert_eq!((offset, is_dst, abbrev.as_str()), (-5 * 3600, false, "EST"));
+        assert!(api.posix_tz_offset("bogus", DEMO_NOW).is_err());
+        let cal = api
+            .ics_import(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nSUMMARY:X\r\nDTSTART:20261220T140000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+            )
+            .unwrap();
+        assert_eq!(cal.events.len(), 1);
+        let plan = api
+            .weighted_schedule(&[crate::leap9::WeightedInterval {
+                id: 1,
+                start_min: 0,
+                end_min: 60,
+                weight: 3,
+            }])
+            .unwrap();
+        assert_eq!(plan.chosen_ids, vec![1]);
+        let day = crate::planner::CivilDate::new(2026, 12, 18).unwrap();
+        let strength = api
+            .habit_strength(
+                &[crate::leap9::HabitDay {
+                    date: day,
+                    value: 1.0,
+                }],
+                13.0,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(strength > 0.0 && strength < 0.2);
+        let names: Vec<_> = api.actions().iter().map(|a| a.name).collect();
+        for expected in [
+            "posix_tz_offset",
+            "ics_import",
+            "weighted_schedule",
+            "habit_strength",
+        ] {
+            assert!(names.contains(&expected), "{expected}");
+        }
+        let denied = AgentApi::new(
+            vec![],
+            vec![],
+            -300,
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.posix_tz_offset("EST5", DEMO_NOW).is_err());
+        assert!(denied.ics_import("BEGIN:VCALENDAR").is_err());
+        assert!(denied.weighted_schedule(&[]).is_err());
+        assert!(denied.habit_strength(&[], 13.0).is_err());
+    }
+
+    #[test]
+    fn leap10_read_verbs_are_read_gated() {
+        let api = AgentApi::new(vec![], vec![], -300, AgentPermissions::default());
+        // Prayer times + qibla for a catalogue city.
+        let times = api
+            .prayer_times("New York", "isna", DEMO_NOW)
+            .unwrap()
+            .unwrap();
+        assert!(times.fajr_min.is_some() && times.maghrib_min.is_some());
+        assert!(api
+            .prayer_times("Nowhere", "isna", DEMO_NOW)
+            .unwrap()
+            .is_none());
+        assert!(api
+            .prayer_times("New York", "bogus", DEMO_NOW)
+            .unwrap()
+            .is_none());
+        let (bearing, distance, _point) = api.qibla("New York").unwrap().unwrap();
+        assert!((bearing - 58.5).abs() < 2.0 && distance > 10_000.0);
+        // Abbreviation ambiguity stays explicit.
+        assert_eq!(api.tz_abbrev("IST").unwrap().len(), 3);
+        assert!(api.zone_history("Pacific/Apia").unwrap().is_some());
+        assert!(api.zone_history("Nowhere/Special").unwrap().is_none());
+        // Roster fatigue + countdown.
+        let shifts = [crate::leap10::ShiftSpan {
+            start_min: 9 * 60,
+            end_min: 17 * 60,
+            night: false,
+        }];
+        assert!(api.roster_fatigue(&shifts).unwrap().unwrap().is_compliant());
+        let parts = api.countdown(DEMO_NOW + 90_061, DEMO_NOW).unwrap();
+        assert_eq!(
+            (parts.days, parts.hours, parts.minutes, parts.seconds),
+            (1, 1, 1, 1)
+        );
+        // No laps recorded yet.
+        assert!(api.lap_analytics().unwrap().is_none());
+        let names: Vec<_> = api.actions().iter().map(|a| a.name).collect();
+        for expected in [
+            "prayer_times",
+            "qibla",
+            "tz_abbrev",
+            "zone_history",
+            "roster_fatigue",
+            "lap_analytics",
+            "countdown",
+        ] {
+            assert!(names.contains(&expected), "{expected}");
+        }
+        let denied = AgentApi::new(
+            vec![],
+            vec![],
+            -300,
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.prayer_times("New York", "isna", DEMO_NOW).is_err());
+        assert!(denied.qibla("New York").is_err());
+        assert!(denied.tz_abbrev("EST").is_err());
+        assert!(denied.zone_history("Pacific/Apia").is_err());
+        assert!(denied.roster_fatigue(&shifts).is_err());
+        assert!(denied.lap_analytics().is_err());
+        assert!(denied.countdown(DEMO_NOW, DEMO_NOW).is_err());
+    }
+    #[test]
+    fn leap11_read_verbs_are_read_gated() {
+        let api = AgentApi::new(vec![], vec![], -300, AgentPermissions::default());
+        let (side, gregorian) = api
+            .historical_date(
+                "Britain and its colonies",
+                CivilDate::new(1752, 9, 2).unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(side, crate::leap11::CutoverSide::Julian);
+        assert_eq!(gregorian, CivilDate::new(1752, 9, 13));
+        assert!(api
+            .historical_date("Atlantis", CivilDate::new(1752, 9, 2).unwrap())
+            .unwrap()
+            .is_none());
+        assert_eq!(api.computus(2024).unwrap().unwrap().golden_number, 11);
+        let plan = api
+            .focus_protocol_plan("classic-pomodoro", 540, 720, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.focus_min, 100);
+        assert_eq!(
+            api.announce_time(9, 41, "standard").unwrap().as_deref(),
+            Some("nine forty-one in the morning")
+        );
+        assert!(api.announce_time(9, 41, "shouty").unwrap().is_none());
+        let names: Vec<_> = api.actions().iter().map(|a| a.name).collect();
+        for expected in [
+            "historical_date",
+            "computus",
+            "focus_protocol_plan",
+            "announce_time",
+        ] {
+            assert!(names.contains(&expected), "{expected}");
+        }
+        let denied = AgentApi::new(
+            vec![],
+            vec![],
+            -300,
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.computus(2024).is_err());
+        assert!(denied.announce_time(9, 41, "brief").is_err());
+        assert!(denied
+            .focus_protocol_plan("classic-pomodoro", 540, 720, 100)
+            .is_err());
+        assert!(denied
+            .historical_date("Russia", CivilDate::new(1918, 1, 31).unwrap())
+            .is_err());
+    }
+
+    #[test]
+    fn leap12_read_verbs_are_read_gated() {
+        let api = AgentApi::new(vec![], vec![], 0, AgentPermissions::default());
+        let occurrences = api
+            .rrule2_occurrences("FREQ=DAILY;BYHOUR=9,17;COUNT=3", DEMO_NOW)
+            .unwrap()
+            .unwrap();
+        assert_eq!(occurrences.len(), 3);
+        assert_eq!(
+            api.describe_rrule("FREQ=MONTHLY;BYDAY=-1FR").unwrap(),
+            "every month on the last Friday"
+        );
+        let assignment = api.assignment(&[vec![1, 9], vec![9, 1]]).unwrap().unwrap();
+        assert_eq!(assignment.total_cost, 2);
+        assert!(api.planet_position("Mars", DEMO_NOW).unwrap().is_some());
+        assert!(api.planet_position("Vulcan", DEMO_NOW).unwrap().is_none());
+        assert!(api.eclipse_outlook(DEMO_NOW).unwrap().is_some());
+        let drift = api
+            .meeting_drift(
+                "London",
+                "New York",
+                CivilDate::new(2026, 3, 2).unwrap(),
+                540,
+                4,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(drift.len(), 4);
+        let forecast = api
+            .series_forecast(&[60.0, 62.0, 64.0, 66.0, 68.0], 3)
+            .unwrap()
+            .unwrap();
+        assert_eq!(forecast.points.len(), 3);
+        let names: Vec<_> = api.actions().iter().map(|a| a.name).collect();
+        for expected in [
+            "rrule2_occurrences",
+            "describe_rrule",
+            "assignment",
+            "planet_position",
+            "eclipse_outlook",
+            "meeting_drift",
+            "series_forecast",
+        ] {
+            assert!(names.contains(&expected), "{expected}");
+        }
+        let denied = AgentApi::new(
+            vec![],
+            vec![],
+            0,
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied
+            .rrule2_occurrences("FREQ=DAILY;COUNT=1", DEMO_NOW)
+            .is_err());
+        assert!(denied.describe_rrule("FREQ=DAILY").is_err());
+        assert!(denied.assignment(&[vec![1]]).is_err());
+        assert!(denied.planet_position("Mars", DEMO_NOW).is_err());
+        assert!(denied.eclipse_outlook(DEMO_NOW).is_err());
+        assert!(denied
+            .meeting_drift(
+                "London",
+                "New York",
+                CivilDate::new(2026, 3, 2).unwrap(),
+                540,
+                4
+            )
+            .is_err());
+        assert!(denied.series_forecast(&[1.0; 8], 2).is_err());
+    }
+
+    #[test]
+    fn leap13_read_verbs_are_read_gated() {
+        let api = AgentApi::new(vec![], vec![], 0, AgentPermissions::default());
+        let stars = api
+            .visible_stars(51.5, 0.0, 1_767_225_600)
+            .unwrap()
+            .unwrap();
+        assert!(stars.iter().any(|s| s.star.name == "Sirius"));
+        let holidays = api.holiday_calendar("us-federal", 2026).unwrap().unwrap();
+        assert_eq!(holidays.len(), 11);
+        assert!(api.holiday_calendar("atlantis", 2026).unwrap().is_none());
+        let sync = api
+            .sync_estimate(&[
+                crate::leap13::PeerInterval {
+                    offset_secs: 10.0,
+                    dispersion_secs: 1.0,
+                },
+                crate::leap13::PeerInterval {
+                    offset_secs: 11.0,
+                    dispersion_secs: 1.0,
+                },
+                crate::leap13::PeerInterval {
+                    offset_secs: 20.0,
+                    dispersion_secs: 1.0,
+                },
+            ])
+            .unwrap()
+            .unwrap();
+        assert_eq!(sync.falsetickers, vec![2]);
+        let names: Vec<_> = api.actions().iter().map(|a| a.name).collect();
+        for expected in ["visible_stars", "holiday_calendar", "sync_estimate"] {
+            assert!(names.contains(&expected), "{expected}");
+        }
+        let denied = AgentApi::new(
+            vec![],
+            vec![],
+            0,
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.visible_stars(51.5, 0.0, DEMO_NOW).is_err());
+        assert!(denied.holiday_calendar("england", 2026).is_err());
+        assert!(denied.sync_estimate(&[]).is_err());
     }
 }

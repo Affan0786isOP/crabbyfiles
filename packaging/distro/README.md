@@ -27,10 +27,14 @@ dry-run Calamares-style prototype (see
   Login/Lock/WM are previews only — not the greeter, not a secure
   lock, not the session WM (Openbox still is) — and the validator
   fails if anything wires them up as such.
-- **Session**: LightDM autologins the live user into the registered
-  `Crabby` xsessions entry (`openbox-session`; Openbox is only the WM
-  underneath). The skel Openbox autostart starts `crabby-shell`
-  (double-start guarded) with suite-pinned taskbar defaults in
+- **Session**: LightDM (with `lightdm-gtk-greeter` pinned) autologins
+  the live user into the registered `Crabby` xsessions entry
+  (`openbox-session`; Openbox is only the WM underneath). The skel
+  Openbox autostart starts `crabby-shell` and the `lxpolkit` polkit
+  authentication agent (both double-start guarded; without an agent
+  `auth_admin` prompts could never appear), with a system-wide
+  `/etc/xdg/openbox/autostart` fallback mirroring it for homes
+  created without skel. Suite-pinned taskbar defaults live in
   `~/.config/crabby-shell/config` (Files/Terminal/Browser/Editor/
   Tasks/Settings — no xterm/Firefox pins; neither is in the image).
 - **Default apps**: checked-in skel `mimeapps.list`, mirrored to
@@ -62,7 +66,10 @@ dry-run Calamares-style prototype (see
   boot.
 - **Boot smoke (CI)**: `crabby-boot-smoke.service` runs only when
   the kernel command line carries `crabby.smoke=1` (never on a
-  normal boot), verifies the staged suite/session payload, writes
+  normal boot), verifies the staged suite/session payload against
+  the suite manifest `stage-suite.sh` writes into the image
+  (`/usr/share/crabby/suite-manifest`: every binary, desktop entry,
+  helper, policy and wrapper), writes
   `CRABBY_BOOT_OK`/`CRABBY_BOOT_FAIL` to the serial console, and
   powers off. `qemu-boot-test.sh` boots the ISO headless in QEMU
   (direct kernel boot, ISO as CD-ROM) and asserts the marker;
@@ -95,7 +102,10 @@ packaging/distro/qemu-persistence-test.sh --dry-run
                                       # no ISO boot
 packaging/distro/qemu-install-test.sh --dry-run
                                       # plan + virtual disk only,
-                                      # guest probe/green run owed
+                                      # execute_real/green run owed
+packaging/distro/qemu-install-test.sh --fixture-verify
+                                      # guest verify-probe/token
+                                      # contract on a fixture root
 apt install live-build xorriso squashfs-tools debootstrap
 sudo packaging/distro/build-iso.sh    # ISO in target/distro-build/*.iso
 qemu-system-x86_64 -m 2048 -cdrom target/distro-build/*.iso
@@ -123,8 +133,9 @@ qemu-system-x86_64 + xorriso + e2fsprogs).
   image. Login/lock/WM ship as NoDisplay previews only: live
   autologin via LightDM is still the only login path, there is no
   secure session lock, and Openbox is still the session WM.
-- Per-app icons do not exist yet: every desktop entry uses the shared
-  CrabbyFiles icon.
+- Per-app icons ship where a suite SVG exists in
+  `assets/icons/suite/` (staged under the binary name); entries
+  without one use the shared CrabbyFiles icon.
 - Crabby Browser is a browser shell (own web engine is long-term) and
   Crabby Mail sync is stubbed, yet they are the http/mailto defaults
   for suite coherence — expect limits there.

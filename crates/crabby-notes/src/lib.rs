@@ -49,8 +49,9 @@ pub use links::{
 pub use markdown::{parse_inline, parse_markdown, Align, Block, Span};
 pub use model::{
     demo_store, diff_bodies, valid_reminder_at, Attachment, Id, LibraryStats, Note, NoteRevision,
-    NoteTemplate, Notebook, Reminder, ReminderState, RevisionDiff, SortOrder, Store,
-    TagChangeReport, View, MAX_REMINDER_AT, MAX_REVISIONS_PER_NOTE, REVISION_COALESCE_SECONDS,
+    NoteTemplate, Notebook, Reminder, ReminderFreq, ReminderRepeat, ReminderState, RevisionDiff,
+    SortOrder, Store, TagChangeReport, View, MAX_REMINDER_AT, MAX_REVISIONS_PER_NOTE,
+    REVISION_COALESCE_SECONDS,
 };
 pub use persist::{
     deserialize_store, export_all_markdown, export_all_markdown_with_attachments,
