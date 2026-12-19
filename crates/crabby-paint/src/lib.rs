@@ -56,13 +56,12 @@
 //! brush/eraser paint beneath text objects and destructive
 //! adjustments do not affect them (adjustment layers above a
 //! text layer do adjust its flattened glyphs, non-destructively),
-//! blur/sharpen/emboss/edge-detect/pixelate/Gaussian-blur/
-//! median/noise/vignette and
-//! histogram-driven auto-levels are destructive-only, selection
+//! seeded noise is destructive-only (every other Adjust
+//! kind, neighbourhood and histogram-driven included, also
+//! works as a non-destructive adjustment layer), selection
 //! masks act on one canvas's pixels (not text/layer masks),
 //! `.gpl` palettes are opaque RGB, and palette extraction
-//! ignores under-half-alpha pixels, an adjustment layer's blend
-//! mode is ignored, PNG
+//! ignores under-half-alpha pixels, PNG
 //! export uses the shared suite-ui encoder (filtered,
 //! compressed), studio/pro tools are library/agent-API only (no
 //! GUI toolbar tools yet; clone is fixed-offset per stamp and

@@ -561,31 +561,89 @@ pub fn punycode_decode(label: &str) -> Result<String, String> {
     Ok(out.into_iter().collect())
 }
 
-/// Encode one DNS label IDNA-style: ASCII labels pass
-/// through lowercased, non-ASCII become `xn--<punycode>`.
-/// This is *not* full UTS-46 processing (no nameprep /
-/// bidi rules); it is a clipboard convenience.
-pub fn idna_label_encode(label: &str) -> Result<String, String> {
-    if label.is_ascii() {
-        if label.is_empty() || label.len() > MAX_PUNYCODE_LABEL_BYTES {
-            return Err("label length out of range".into());
-        }
-        if !label
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        {
-            return Err("label contains characters invalid in DNS".into());
-        }
-        return Ok(label.to_ascii_lowercase());
+fn validate_ldh_label(label: &str) -> Result<(), String> {
+    if label.is_empty() || label.len() > MAX_PUNYCODE_LABEL_BYTES {
+        return Err("label length out of range".into());
     }
-    Ok(format!("xn--{}", punycode_encode(&label.to_lowercase())?))
+    if !label
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err("label contains characters invalid in DNS".into());
+    }
+    if label.starts_with('-') || label.ends_with('-') {
+        return Err("label must not start or end with a hyphen".into());
+    }
+    Ok(())
 }
 
-/// Decode an `xn--` label; plain labels pass through.
+/// Encode one DNS label IDNA-style: ASCII labels pass
+/// through lowercased, non-ASCII become `xn--<punycode>`.
+/// LDH rules are enforced (letters/digits/hyphen, no
+/// leading/trailing hyphen, 63-byte cap), an input already
+/// carrying `xn--` must be a canonical A-label, and
+/// non-ASCII labels must not contain controls, spaces or
+/// label delimiters. This is still *not* full UTS-46
+/// processing (no nameprep mapping tables / bidi rules);
+/// it is a clipboard convenience that fails closed on the
+/// shapes that spoof or break resolvers.
+pub fn idna_label_encode(label: &str) -> Result<String, String> {
+    if label.is_ascii() {
+        validate_ldh_label(label)?;
+        let lower = label.to_ascii_lowercase();
+        if lower.starts_with("xn--") {
+            // Already an A-label: only accept the canonical
+            // form, so a fake `xn--` label cannot ride
+            // through as if it were validated.
+            let decoded = idna_label_decode(&lower)?;
+            if idna_label_encode(&decoded)? != lower {
+                return Err("xn-- label is not in canonical form".into());
+            }
+        }
+        return Ok(lower);
+    }
+    if label.starts_with('-') || label.ends_with('-') {
+        return Err("label must not start or end with a hyphen".into());
+    }
+    if label.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(c, '.' | '/' | '\\' | ':' | '@' | '#' | '?' | '[' | ']')
+    }) {
+        return Err("label contains characters invalid in DNS".into());
+    }
+    let encoded = format!("xn--{}", punycode_encode(&label.to_lowercase())?);
+    if encoded.len() > MAX_PUNYCODE_LABEL_BYTES {
+        return Err("encoded label exceeds 63 bytes".into());
+    }
+    Ok(encoded)
+}
+
+/// Decode an `xn--` label; plain labels are validated as
+/// LDH and pass through lowercased. A fake A-label (one
+/// decoding to pure ASCII, or not re-encoding to itself)
+/// is refused.
 pub fn idna_label_decode(label: &str) -> Result<String, String> {
-    match label.strip_prefix("xn--") {
-        Some(rest) => punycode_decode(rest),
-        None => Ok(label.to_string()),
+    let lower = label.to_ascii_lowercase();
+    match lower.strip_prefix("xn--") {
+        Some(rest) => {
+            validate_ldh_label(&lower)?;
+            let decoded = punycode_decode(rest)?;
+            if decoded.is_ascii() {
+                return Err("xn-- label decodes to plain ASCII".into());
+            }
+            if idna_label_encode(&decoded)? != lower {
+                return Err("xn-- label is not in canonical form".into());
+            }
+            Ok(decoded)
+        }
+        None => {
+            if !label.is_ascii() {
+                return Err("non-ASCII label is not an A-label".into());
+            }
+            validate_ldh_label(label)?;
+            Ok(lower)
+        }
     }
 }
 
@@ -719,6 +777,104 @@ const NAMED_ENTITIES: &[(&str, char)] = &[
     ("clubs", '♣'),
     ("diams", '♦'),
     ("hearts", '♥'),
+    // Remaining Greek letters and symbol variants.
+    ("zeta", 'ζ'),
+    ("eta", 'η'),
+    ("theta", 'θ'),
+    ("iota", 'ι'),
+    ("kappa", 'κ'),
+    ("nu", 'ν'),
+    ("xi", 'ξ'),
+    ("omicron", 'ο'),
+    ("rho", 'ρ'),
+    ("sigmaf", 'ς'),
+    ("upsilon", 'υ'),
+    ("chi", 'χ'),
+    ("psi", 'ψ'),
+    ("thetasym", 'ϑ'),
+    ("upsih", 'ϒ'),
+    ("piv", 'ϖ'),
+    ("Epsilon", 'Ε'),
+    ("Zeta", 'Ζ'),
+    ("Eta", 'Η'),
+    ("Theta", 'Θ'),
+    ("Iota", 'Ι'),
+    ("Kappa", 'Κ'),
+    ("Mu", 'Μ'),
+    ("Nu", 'Ν'),
+    ("Xi", 'Ξ'),
+    ("Omicron", 'Ο'),
+    ("Rho", 'Ρ'),
+    ("Tau", 'Τ'),
+    ("Upsilon", 'Υ'),
+    ("Chi", 'Χ'),
+    ("Psi", 'Ψ'),
+    // Maths and technical symbols.
+    ("forall", '∀'),
+    ("exist", '∃'),
+    ("empty", '∅'),
+    ("nabla", '∇'),
+    ("isin", '∈'),
+    ("notin", '∉'),
+    ("ni", '∋'),
+    ("prod", '∏'),
+    ("sum", '∑'),
+    ("micro", 'µ'),
+    ("part", '∂'),
+    ("int", '∫'),
+    ("asymp", '≈'),
+    ("equiv", '≡'),
+    ("oplus", '⊕'),
+    ("otimes", '⊗'),
+    ("perp", '⊥'),
+    ("sdot", '⋅'),
+    ("lang", '〈'),
+    ("rang", '〉'),
+    ("loz", '◊'),
+    ("crarr", '↵'),
+    ("lArr", '⇐'),
+    ("uArr", '⇑'),
+    ("rArr", '⇒'),
+    ("dArr", '⇓'),
+    ("hArr", '⇔'),
+    // Punctuation, currency and Latin-1 remainder.
+    ("iexcl", '¡'),
+    ("iquest", '¿'),
+    ("curren", '¤'),
+    ("brvbar", '¦'),
+    ("uml", '¨'),
+    ("ordf", 'ª'),
+    ("ordm", 'º'),
+    ("shy", '\u{00ad}'),
+    ("macr", '¯'),
+    ("acute", '´'),
+    ("cedil", '¸'),
+    ("sup1", '¹'),
+    ("sup2", '²'),
+    ("sup3", '³'),
+    ("fnof", 'ƒ'),
+    ("OElig", 'Œ'),
+    ("oelig", 'œ'),
+    ("Scaron", 'Š'),
+    ("scaron", 'š'),
+    ("Yuml", 'Ÿ'),
+    ("circ", 'ˆ'),
+    ("tilde", '˜'),
+    ("ensp", '\u{2002}'),
+    ("emsp", '\u{2003}'),
+    ("thinsp", '\u{2009}'),
+    ("zwnj", '\u{200c}'),
+    ("zwj", '\u{200d}'),
+    ("lrm", '\u{200e}'),
+    ("rlm", '\u{200f}'),
+    ("sbquo", '‚'),
+    ("bdquo", '„'),
+    ("oline", '‾'),
+    ("frasl", '⁄'),
+    ("weierp", '℘'),
+    ("image", 'ℑ'),
+    ("real", 'ℜ'),
+    ("alefsym", 'ℵ'),
 ];
 
 /// Encode text as HTML entities: markup characters and
@@ -893,6 +1049,19 @@ mod tests {
         assert!(punycode_decode("bcher-kv!").is_err());
         assert!(punycode_encode("").is_err());
         assert!(idna_label_encode("bad_label").is_err());
+        // LDH rules and fake A-labels fail closed.
+        assert!(idna_label_encode("-bad").is_err());
+        assert!(idna_label_encode("bad-").is_err());
+        assert!(idna_label_encode("").is_err());
+        assert!(idna_label_encode("xn--bcher-kva").is_ok());
+        assert!(idna_label_encode("xn--example").is_err());
+        assert!(idna_label_decode("xn--example").is_err());
+        assert!(idna_label_decode("").is_err());
+        assert!(idna_label_decode("bad_label").is_err());
+        assert!(idna_label_decode("bücher").is_err());
+        assert_eq!(idna_label_decode("EXAMPLE").unwrap(), "example");
+        assert!(idna_label_encode("bad label").is_err());
+        assert!(idna_label_encode("bad/label").is_err());
         // Round-trip a mixed label.
         let label = "日本語テスト";
         assert_eq!(

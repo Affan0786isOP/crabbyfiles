@@ -3,19 +3,25 @@
 //! dependencies, no emojis: icons are drawn vector shapes).
 //!
 //!   crabby-lock [--theme light|dark|glass] [--demo]
+//!               [--auth=unix-chkpwd]
 //!               [--state locked|pin|password|error|lockout|unlocked]
 //!               [--offset-min N] [--now UNIX]
 //!   crabby-lock --render out.png   (headless screenshot, demo)
 //! Env equivalents: CRABBY_LOCK_THEME / CRABBY_LOCK_RENDER.
 //!
-//! SECURITY: this is a preview window. It does not lock the
-//! session, grab input, or verify any real credential. Without
-//! `--demo` the authenticator is the unavailable-backend stub and
-//! unlock always fails closed; with `--demo` a labelled demo stub
-//! accepts any entry so the flow (including lockout, via the
-//! "Simulate reject" toggle) can be previewed. Typed characters
-//! are discarded at the input boundary; only entry length is
-//! tracked for the masked dots. See docs/LOCK_SCREEN.md.
+//! SECURITY: this window does not lock the session or grab
+//! input. Live mode (the default) shows real feeds — `/etc/passwd`
+//! users, sysfs battery, /proc network, Crabby Shell notification
+//! history, MPRIS media — each labelled with its source; sample
+//! data appears only in `--demo`/`--render`, labelled as sample.
+//! Without `--auth`, the authenticator is the unavailable-backend
+//! stub and unlock fails closed; typed characters are discarded
+//! and only entry length is tracked. With the explicit
+//! `--auth=unix-chkpwd` opt-in, typed characters enter a capped
+//! secure buffer (wiped on clear/switch/submit) and are verified
+//! for the current user only via `/usr/sbin/unix_chkpwd`. The
+//! "Request system lock" action asks logind to lock; the system
+//! owns the real lock surface. See docs/LOCK_SCREEN.md.
 
 use crabby_suite_ui::chrome;
 
@@ -23,6 +29,10 @@ use std::time::{Duration, Instant};
 
 use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_lock::encode_png_argb;
+use crabby_lock::live::{
+    discover_users, mpris_control, mpris_refresh, mpris_set_volume, read_battery, read_network,
+    read_notifications, request_system_lock, session_bus, UnixChkpwdAuthenticator,
+};
 use crabby_lock::model::{
     caps_lock_hint, format_media_time, load_family_gate, preview_notification, relative_age,
     shake_offset_ms, AccessibilitySettings, AutoLockPolicy, BatteryState, BatteryStatus,
@@ -31,6 +41,7 @@ use crabby_lock::model::{
     SubmitResult, UnavailableAuthenticator, UserAccount,
 };
 use crabby_lock::persist::{default_path, LockPrefs};
+use platform::dbus_client::Connection;
 
 /// Family-limits gate from `CRABBY_FAMILY_GATE_FILE`, when set:
 /// `(gate, load_error)`. An explicitly configured file that
@@ -121,13 +132,25 @@ struct App {
     hits: Hits,
     status: String,
     demo: bool,
+    /// Opt-in `--auth=unix-chkpwd` real verification (live only).
+    auth_chkpwd: bool,
+    current_user: Option<String>,
+    users_source: String,
+    notifications_source: String,
+    media_source: String,
+    battery_source: String,
+    network_source: String,
     time: TimeSource,
     offset_min: i32,
     offset_source: OffsetSource,
     hour12: bool,
     controller: LockController,
     notifications: Vec<LockNotification>,
-    media: MediaSession,
+    media: Option<MediaSession>,
+    mpris_bus: Option<String>,
+    dbus: Option<Connection>,
+    last_feed_refresh: Instant,
+    last_media_refresh: Instant,
     battery: BatteryStatus,
     network: NetworkStatus,
     policy: AutoLockPolicy,
@@ -146,6 +169,7 @@ impl App {
     fn new(
         kind: ThemeKind,
         demo: bool,
+        auth_chkpwd: bool,
         offset_min: i32,
         offset_source: OffsetSource,
         frozen_now: Option<i64>,
@@ -158,75 +182,161 @@ impl App {
             None => TimeSource::real(),
         };
         let now = time.now_unix();
-        let users = vec![
-            UserAccount::new(
-                "roshan",
-                "Roshan Kumar Singh",
-                "Signed in · 3 apps running",
-                true,
-            ),
-            UserAccount::new("guest", "Guest", "Not signed in", false),
-            UserAccount::new("family", "Family", "Signed in · paused", true),
-        ];
+        // Demo/render: labelled sample data. Live: real feeds,
+        // honest empty states when a source is absent.
+        let sample_user = |id: &str, name: &str, hint: &str, signed: bool| {
+            let mut u = UserAccount::new(id, name, hint, signed);
+            u.sample = true;
+            u
+        };
+        let (
+            users,
+            users_source,
+            current_user,
+            notifications,
+            notifications_source,
+            media,
+            media_source,
+            battery,
+            battery_source,
+            network,
+            network_source,
+        ) = if demo {
+            (
+                vec![
+                    sample_user(
+                        "roshan",
+                        "Roshan Kumar Singh",
+                        "Signed in · 3 apps running",
+                        true,
+                    ),
+                    sample_user("guest", "Guest", "Not signed in", false),
+                    sample_user("family", "Family", "Signed in · paused", true),
+                ],
+                "Sample users (demo)".to_string(),
+                None,
+                vec![
+                    LockNotification {
+                        id: 1,
+                        app: "Mail".into(),
+                        title: "Design review moved to Thursday".into(),
+                        body: "The review now starts at 10:30 in room 4.".into(),
+                        at_unix: now - 12 * 60,
+                        sensitive: false,
+                    },
+                    LockNotification {
+                        id: 2,
+                        app: "Messages".into(),
+                        title: "Alex".into(),
+                        body: "Running 10 minutes late, start without me.".into(),
+                        at_unix: now - 47 * 60,
+                        sensitive: false,
+                    },
+                    LockNotification {
+                        id: 3,
+                        app: "Calendar".into(),
+                        title: "Dentist appointment tomorrow".into(),
+                        body: "9:00 AM, bring your insurance card.".into(),
+                        at_unix: now - 3 * 3600,
+                        sensitive: false,
+                    },
+                ],
+                "Sample notifications (demo)".to_string(),
+                Some(MediaSession {
+                    title: "Midnight City Lights".into(),
+                    artist: "The Paper Cranes".into(),
+                    album: "Northbound".into(),
+                    state: PlaybackState::Playing,
+                    position_secs: 84,
+                    duration_secs: 214,
+                    volume: Some(60),
+                    can_next: true,
+                    can_previous: true,
+                    can_play_pause: true,
+                }),
+                "Sample media (demo)".to_string(),
+                BatteryStatus::new(82, BatteryState::Discharging, Some(215)),
+                "Sample battery (demo)".to_string(),
+                NetworkStatus {
+                    kind: NetworkKind::Wifi,
+                    ssid: Some("HomeNet".into()),
+                    signal_bars: 3,
+                    vpn_active: true,
+                },
+                "Sample network (demo)".to_string(),
+            )
+        } else {
+            let (users, users_source, current_user) = discover_users();
+            let (notifications, notifications_source) = read_notifications();
+            let (battery, battery_source) = read_battery();
+            let (network, network_source) = read_network();
+            (
+                users,
+                users_source,
+                current_user,
+                notifications,
+                notifications_source,
+                None,
+                "MPRIS: checking session bus".to_string(),
+                battery,
+                battery_source,
+                network,
+                network_source,
+            )
+        };
+        let mut controller = LockController::new(
+            users,
+            if auth_chkpwd && !demo {
+                CredentialKind::Password
+            } else {
+                CredentialKind::Pin
+            },
+        );
+        if auth_chkpwd && !demo {
+            controller.enable_secure_entry();
+        }
+        let status = if demo {
+            "Demo auth stub: any entry is accepted. This does not lock your session.".into()
+        } else if auth_chkpwd {
+            match &current_user {
+                Some(user) => format!(
+                    "unix_chkpwd auth for current user {user} only. This window did not lock your session."
+                ),
+                None => "unix_chkpwd auth requested but the current user is unknown; unlock fails closed.".into(),
+            }
+        } else if controller.users.is_empty() {
+            "Live feeds: no login users found in /etc/passwd. No auth backend; unlock fails closed."
+                .into()
+        } else {
+            "Live feeds. No auth backend wired; unlock fails closed (see --auth=unix-chkpwd)."
+                .into()
+        };
         let mut app = Self {
             kind,
             hover: Point::new(-10.0, -10.0),
             hits: Hits::default(),
-            status: if demo {
-                "Demo auth stub: any entry is accepted. This does not lock your session.".into()
-            } else {
-                "Preview only: no auth backend wired, unlock fails closed.".into()
-            },
+            status,
             demo,
+            auth_chkpwd: auth_chkpwd && !demo,
+            current_user,
+            users_source,
+            notifications_source,
+            media_source,
+            battery_source,
+            network_source,
             time,
             offset_min,
             offset_source,
             hour12: true,
-            controller: LockController::new(users, CredentialKind::Pin),
-            notifications: vec![
-                LockNotification {
-                    id: 1,
-                    app: "Mail".into(),
-                    title: "Design review moved to Thursday".into(),
-                    body: "The review now starts at 10:30 in room 4.".into(),
-                    at_unix: now - 12 * 60,
-                    sensitive: false,
-                },
-                LockNotification {
-                    id: 2,
-                    app: "Messages".into(),
-                    title: "Alex".into(),
-                    body: "Running 10 minutes late, start without me.".into(),
-                    at_unix: now - 47 * 60,
-                    sensitive: false,
-                },
-                LockNotification {
-                    id: 3,
-                    app: "Calendar".into(),
-                    title: "Dentist appointment tomorrow".into(),
-                    body: "9:00 AM, bring your insurance card.".into(),
-                    at_unix: now - 3 * 3600,
-                    sensitive: false,
-                },
-            ],
-            media: MediaSession {
-                title: "Midnight City Lights".into(),
-                artist: "The Paper Cranes".into(),
-                album: "Northbound".into(),
-                state: PlaybackState::Playing,
-                position_secs: 84,
-                duration_secs: 214,
-                volume: 60,
-                can_next: true,
-                can_previous: true,
-            },
-            battery: BatteryStatus::new(82, BatteryState::Discharging, Some(215)),
-            network: NetworkStatus {
-                kind: NetworkKind::Wifi,
-                ssid: Some("HomeNet".into()),
-                signal_bars: 3,
-                vpn_active: true,
-            },
+            controller,
+            notifications,
+            media,
+            mpris_bus: None,
+            dbus: None,
+            last_feed_refresh: Instant::now(),
+            last_media_refresh: Instant::now(),
+            battery,
+            network,
             policy: AutoLockPolicy::default(),
             a11y: AccessibilitySettings::default(),
             reject_demo: false,
@@ -236,6 +346,9 @@ impl App {
             prefs_path: if demo { None } else { prefs_path },
             prefs_dirty: false,
         };
+        if !app.demo {
+            app.refresh_media();
+        }
         app.apply_prefs();
         let (family_gate, family_gate_error) = family_gate_from_env();
         match family_gate_error {
@@ -247,7 +360,7 @@ impl App {
         if let Some(reason) = app.controller.family_blocked_reason(now) {
             app.status = format!("Family limits: {reason}");
             app.controller.announcement =
-                format!("{reason} This preview does not lock your session.");
+                format!("{reason} This window does not lock your session.");
         }
         app.seed(seed, now);
         app
@@ -343,8 +456,146 @@ impl App {
     fn tick(&mut self) {
         let now = self.time.now_unix();
         if now > self.last_media_tick {
-            self.media.tick(now - self.last_media_tick);
+            if let Some(media) = &mut self.media {
+                media.tick(now - self.last_media_tick);
+            }
             self.last_media_tick = now;
+        }
+        if !self.demo {
+            if self.last_media_refresh.elapsed() >= Duration::from_secs(2) {
+                self.refresh_media();
+            }
+            if self.last_feed_refresh.elapsed() >= Duration::from_secs(5) {
+                self.refresh_feeds();
+            }
+        }
+    }
+
+    /// Re-read the file-based live feeds, preserving the selected
+    /// user by id. Demo data is never refreshed from the OS.
+    fn refresh_feeds(&mut self) {
+        self.last_feed_refresh = Instant::now();
+        let selected_id = self.controller.current_user().map(|u| u.id.clone());
+        let (users, users_source, current_user) = discover_users();
+        self.users_source = users_source;
+        self.current_user = current_user;
+        if users.iter().map(|u| &u.id).collect::<Vec<_>>()
+            != self
+                .controller
+                .users
+                .iter()
+                .map(|u| &u.id)
+                .collect::<Vec<_>>()
+        {
+            self.controller.users = users;
+            self.controller.selected = selected_id
+                .and_then(|id| self.controller.users.iter().position(|u| u.id == id))
+                .unwrap_or(0);
+        }
+        let (notifications, source) = read_notifications();
+        self.notifications = notifications;
+        self.notifications_source = source;
+        let (battery, source) = read_battery();
+        self.battery = battery;
+        self.battery_source = source;
+        let (network, source) = read_network();
+        self.network = network;
+        self.network_source = source;
+    }
+
+    /// Re-read the MPRIS player on the session bus. Absence is an
+    /// honest empty state, not sample media.
+    fn refresh_media(&mut self) {
+        self.last_media_refresh = Instant::now();
+        if self.dbus.is_none() {
+            match session_bus() {
+                Ok(conn) => self.dbus = Some(conn),
+                Err(e) => {
+                    self.media = None;
+                    self.mpris_bus = None;
+                    self.media_source = format!("MPRIS unavailable: {e}");
+                    return;
+                }
+            }
+        }
+        let conn = self.dbus.as_mut().expect("just connected");
+        match mpris_refresh(conn) {
+            Ok(Some(player)) => {
+                self.media_source = format!(
+                    "MPRIS: {}",
+                    player
+                        .bus_name
+                        .strip_prefix("org.mpris.MediaPlayer2.")
+                        .unwrap_or(&player.bus_name)
+                );
+                self.mpris_bus = Some(player.bus_name);
+                self.media = Some(player.session);
+            }
+            Ok(None) => {
+                self.media = None;
+                self.mpris_bus = None;
+                self.media_source = "MPRIS: no media player on the session bus".into();
+            }
+            Err(e) => {
+                self.dbus = None;
+                self.media = None;
+                self.mpris_bus = None;
+                self.media_source = format!("MPRIS unavailable: {e}");
+            }
+        }
+    }
+
+    fn media_control(&mut self, method: &str) {
+        if self.demo {
+            if let Some(media) = &mut self.media {
+                match method {
+                    "PlayPause" => media.toggle(),
+                    "Next" => {
+                        media.next();
+                    }
+                    "Previous" => {
+                        media.previous();
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
+        let (Some(conn), Some(bus)) = (&mut self.dbus, self.mpris_bus.clone()) else {
+            self.status = "No MPRIS player to control.".into();
+            return;
+        };
+        match mpris_control(conn, &bus, method) {
+            Ok(()) => {
+                self.status = format!("Sent {method} to the MPRIS player.");
+                self.refresh_media();
+            }
+            Err(e) => self.status = format!("MPRIS {method} failed: {e}"),
+        }
+    }
+
+    fn media_volume(&mut self, delta: i32) {
+        let Some(current) = self.media.as_ref().and_then(|m| m.volume) else {
+            self.status = "This player does not report a volume.".into();
+            return;
+        };
+        let next = (current as i32 + delta).clamp(0, 100) as u8;
+        if self.demo {
+            if let Some(media) = &mut self.media {
+                media.set_volume(next as i32);
+            }
+            return;
+        }
+        let (Some(conn), Some(bus)) = (&mut self.dbus, self.mpris_bus.clone()) else {
+            self.status = "No MPRIS player to control.".into();
+            return;
+        };
+        match mpris_set_volume(conn, &bus, next) {
+            Ok(()) => {
+                self.status = format!("MPRIS volume set to {next}%.");
+                self.refresh_media();
+            }
+            Err(e) => self.status = format!("MPRIS volume failed: {e}"),
         }
     }
 
@@ -362,6 +613,24 @@ impl App {
                 "Demo stub: accepts any entry, verifies nothing",
             );
             self.controller.submit(&mut auth, now)
+        } else if self.auth_chkpwd {
+            // unix_chkpwd can only verify the invoking user.
+            let selected = self.controller.current_user().map(|u| u.id.clone());
+            match (&self.current_user, &selected) {
+                (Some(current), Some(selected)) if current == selected => {
+                    let mut auth = UnixChkpwdAuthenticator::new(current.clone());
+                    self.controller.submit_secure(&mut auth, now)
+                }
+                _ => {
+                    self.controller.entry_clear();
+                    self.status = format!(
+                        "Refused: unix_chkpwd can only verify the current user ({}), not {}. Entry wiped.",
+                        self.current_user.as_deref().unwrap_or("unknown"),
+                        selected.as_deref().unwrap_or("none selected")
+                    );
+                    return;
+                }
+            }
         } else {
             let mut auth = UnavailableAuthenticator::new("No authentication backend wired (stub)");
             self.controller.submit(&mut auth, now)
@@ -372,6 +641,9 @@ impl App {
         self.status = match result {
             SubmitResult::AcceptedDemo => {
                 "Demo unlock accepted. Nothing was verified and no session was locked.".into()
+            }
+            SubmitResult::Accepted => {
+                "Verified by unix_chkpwd for the current user. This window did not lock your session.".into()
             }
             SubmitResult::Rejected {
                 failures,
@@ -387,7 +659,11 @@ impl App {
                 }
             }
             SubmitResult::BackendUnavailable => {
-                "Unlock unavailable: no authentication backend is wired up (stub).".into()
+                if self.auth_chkpwd {
+                    "Unlock unavailable: unix_chkpwd helper missing or failed; failing closed.".into()
+                } else {
+                    "Unlock unavailable: no authentication backend is wired up (stub).".into()
+                }
             }
             SubmitResult::LockedOut { remaining_secs } => {
                 format!(
@@ -401,7 +677,7 @@ impl App {
             ),
             SubmitResult::NoUserSelected => "No user selected.".into(),
             SubmitResult::AlreadyUnlockedDemo => {
-                "Already unlocked (demo). This preview does not lock your session.".into()
+                "Already unlocked. This window does not lock your session.".into()
             }
             SubmitResult::FamilyBlocked { reason } => {
                 format!("Family limits: {reason}")
@@ -446,12 +722,12 @@ impl App {
             }
             match d {
                 "back" => {
-                    self.controller.entry.backspace();
+                    self.controller.entry_backspace();
                 }
-                "clear" => self.controller.entry.clear(),
+                "clear" => self.controller.entry_clear(),
                 _ => {
                     if let Some(c) = d.chars().next() {
-                        self.controller.entry.push(c);
+                        self.controller.entry_push(c);
                     }
                 }
             }
@@ -475,11 +751,27 @@ impl App {
             "unlock" => self.submit(),
             "relock" => {
                 self.controller.relock();
-                self.status = "Locked preview. Demo stub only; no session was locked.".into();
+                self.status = if self.demo {
+                    "Locked preview. Demo stub only; no session was locked.".into()
+                } else {
+                    "Locked. This window does not lock your session.".into()
+                };
+            }
+            "lock-request" => {
+                if self.demo {
+                    self.status =
+                        "Demo: logind lock request not sent. Run live to request a system lock."
+                            .into();
+                } else {
+                    self.status = match request_system_lock() {
+                        Ok(msg) => msg,
+                        Err(e) => e,
+                    };
+                }
             }
             "kind-toggle" => {
                 let next = self.controller.entry.kind.other();
-                self.controller.entry.set_kind(next);
+                self.controller.entry_set_kind(next);
                 self.controller.announcement = format!("{} entry. Type to enter.", next.label());
             }
             "hour12" => self.hour12 = !self.hour12,
@@ -503,15 +795,11 @@ impl App {
                 self.policy.privacy = self.policy.privacy.next();
                 self.status = format!("Notifications: {}.", self.policy.privacy.label());
             }
-            "media-prev" => {
-                self.media.previous();
-            }
-            "media-play" => self.media.toggle(),
-            "media-next" => {
-                self.media.next();
-            }
-            "vol-down" => self.media.set_volume(self.media.volume as i32 - 10),
-            "vol-up" => self.media.set_volume(self.media.volume as i32 + 10),
+            "media-prev" => self.media_control("Previous"),
+            "media-play" => self.media_control("PlayPause"),
+            "media-next" => self.media_control("Next"),
+            "vol-down" => self.media_volume(-10),
+            "vol-up" => self.media_volume(10),
             "idle-prev" => self.policy.cycle_idle(false),
             "idle-next" => self.policy.cycle_idle(true),
             "toggle-suspend" => self.policy.lock_on_suspend = !self.policy.lock_on_suspend,
@@ -647,7 +935,13 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         &mut p,
         w,
         "Crabby Lock",
-        "Lock screen preview - not a secure session lock",
+        if app.demo {
+            "Lock screen demo - sample data, not a secure session lock"
+        } else if app.auth_chkpwd {
+            "Live feeds - unix_chkpwd auth, not a secure session lock"
+        } else {
+            "Live feeds - not a secure session lock"
+        },
         app.kind,
         &pal,
         &mut app.hits,
@@ -659,7 +953,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     let rx = 20.0 + left_w + 16.0;
     let rw = w - rx - 20.0;
     draw_side_cards(app, text, &mut p, rx, cy, rw, ch, &pal, glass);
-    if app.controller.phase == LockPhase::UnlockedDemo {
+    if app.controller.phase != LockPhase::Locked {
         draw_unlocked_dialog(app, text, &mut p, w, h, &pal);
     }
     chrome::draw_statusbar(
@@ -668,7 +962,11 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         w,
         h,
         &app.status.clone(),
-        "Preview only: does not lock your session",
+        if app.demo {
+            "Demo: sample data, does not lock your session"
+        } else {
+            "Does not lock your session (logind request available)"
+        },
         app.kind,
         &pal,
     );
@@ -694,8 +992,10 @@ fn draw_lock_panel(
     // Preview chip, top-left.
     let chip_label = if app.demo {
         "DEMO AUTH STUB"
+    } else if app.auth_chkpwd {
+        "UNIX_CHKPWD AUTH"
     } else {
-        "PREVIEW"
+        "LIVE FEEDS"
     };
     let cw = text.width(chip_label, 11.5) + 24.0;
     let chip = Rect::new(x + 18.0, y + 14.0, cw, 24.0);
@@ -867,7 +1167,11 @@ fn draw_lock_panel(
     } else {
         text.draw(
             p,
-            "Auth backend: none (stub)",
+            if app.auth_chkpwd {
+                "Auth: unix_chkpwd (current user)"
+            } else {
+                "Auth backend: none (fails closed)"
+            },
             cx + 12.0,
             y + 340.0,
             12.5,
@@ -919,15 +1223,27 @@ fn draw_lock_panel(
         let panel = Rect::new(cx - 164.0, pad_y, 328.0, 188.0);
         p.rounded_rect(panel, 10.0, pal.chip);
         p.border(panel, 10.0, 1.0, pal.border);
-        let lines = [
-            "Type your password on the keyboard.",
-            "Characters are masked and, in this",
-            "preview, discarded immediately:",
-            "only the entry length is tracked.",
-            "",
-            "Backspace corrects, Enter submits,",
-            "Escape clears the entry.",
-        ];
+        let lines: [&str; 7] = if app.auth_chkpwd {
+            [
+                "Type your password on the keyboard.",
+                "Characters are masked and held in a",
+                "secure buffer, wiped on submit,",
+                "clear, user switch and exit.",
+                "",
+                "Verified by unix_chkpwd (current",
+                "user only). Escape clears.",
+            ]
+        } else {
+            [
+                "Type your password on the keyboard.",
+                "Characters are masked and",
+                "discarded immediately:",
+                "only the entry length is tracked.",
+                "",
+                "Backspace corrects, Enter submits,",
+                "Escape clears the entry.",
+            ]
+        };
         for (i, line) in lines.iter().enumerate() {
             text.draw_center(
                 p,
@@ -978,8 +1294,14 @@ fn draw_lock_panel(
     let uy = y + h - 68.0;
     text.draw(p, "Switch user", x + 28.0, uy + 22.0, 13.0, pal.muted);
     let mut ux = x + 120.0;
-    for (i, u) in app.controller.users.iter().enumerate() {
-        let label = u.display_name.split_whitespace().next().unwrap_or("");
+    for (i, u) in app.controller.users.iter().take(4).enumerate() {
+        let first = u.display_name.split_whitespace().next().unwrap_or("");
+        let label_owned = if u.sample {
+            format!("{first} (sample)")
+        } else {
+            first.to_string()
+        };
+        let label = label_owned.as_str();
         let bw = text.width(label, 13.0) + 42.0;
         let r = Rect::new(ux, uy, bw, 34.0);
         let selected = i == app.controller.selected;
@@ -1030,7 +1352,19 @@ fn draw_lock_panel(
     }
     text.draw_center(
         p,
-        "Typed characters are never stored in this preview.",
+        &text.fit(
+            &format!(
+                "{} · {}",
+                app.users_source,
+                if app.auth_chkpwd {
+                    "secure buffer wiped on submit/clear"
+                } else {
+                    "typed characters are never stored"
+                }
+            ),
+            11.5,
+            w - 32.0,
+        ),
         cx,
         y + h - 14.0,
         11.5,
@@ -1059,7 +1393,15 @@ fn draw_side_cards(
     chrome::heading(text, p, "Notifications", x + 20.0, y + 30.0, pal);
     text.draw(
         p,
-        &format!("{} waiting · sample data", app.notifications.len()),
+        &text.fit(
+            &format!(
+                "{} waiting · {}",
+                app.notifications.len(),
+                app.notifications_source
+            ),
+            12.0,
+            w - 340.0,
+        ),
         x + 156.0,
         y + 30.0,
         12.0,
@@ -1101,9 +1443,23 @@ fn draw_side_cards(
             pal.faint,
             false,
         );
+    } else if app.notifications.is_empty() {
+        text.draw_center(
+            p,
+            if app.demo {
+                "No sample notifications."
+            } else {
+                "No unread notifications in Crabby Shell history."
+            },
+            x + w / 2.0,
+            y + 112.0,
+            14.0,
+            pal.muted,
+            false,
+        );
     } else {
         let mut ry = y + 54.0;
-        for n in &app.notifications {
+        for n in app.notifications.iter().take(3) {
             let preview = preview_notification(n, app.policy.privacy);
             let row = Rect::new(x + 16.0, ry, w - 32.0, 44.0);
             p.rounded_rect(row, 8.0, pal.chip);
@@ -1176,6 +1532,15 @@ fn draw_side_cards(
     let card = Rect::new(x, media_y, w, media_h);
     chrome::card(p, card, pal, glass);
     chrome::heading(text, p, "Media", x + 20.0, media_y + 28.0, pal);
+    text.draw_right(
+        p,
+        &text.fit(&app.media_source, 11.5, w - 160.0),
+        x + w - 20.0,
+        media_y + 28.0,
+        11.5,
+        pal.faint,
+        false,
+    );
     if !app.policy.show_media_controls {
         text.draw(
             p,
@@ -1185,7 +1550,16 @@ fn draw_side_cards(
             13.5,
             pal.muted,
         );
-    } else {
+    } else if app.media.is_none() {
+        text.draw(
+            p,
+            "No media player found. Start a player and it will appear here (MPRIS).",
+            x + 20.0,
+            media_y + 68.0,
+            13.5,
+            pal.muted,
+        );
+    } else if let Some(media) = app.media.clone() {
         // Album tile with drawn note.
         let tile = Rect::new(x + 20.0, media_y + 42.0, 62.0, 62.0);
         p.rounded_rect(tile, 10.0, chrome::hex(0x10243e));
@@ -1204,7 +1578,7 @@ fn draw_side_cards(
         );
         text.draw_bold(
             p,
-            &text.fit(&app.media.title, 16.0, w - 360.0),
+            &text.fit(&media.title, 16.0, w - 360.0),
             x + 100.0,
             media_y + 62.0,
             16.0,
@@ -1213,7 +1587,7 @@ fn draw_side_cards(
         text.draw(
             p,
             &text.fit(
-                &format!("{} · {}", app.media.artist, app.media.album),
+                &format!("{} · {}", media.artist, media.album),
                 13.0,
                 w - 360.0,
             ),
@@ -1225,7 +1599,7 @@ fn draw_side_cards(
         // Progress.
         let bar = Rect::new(x + 100.0, media_y + 94.0, w - 100.0 - 190.0, 7.0);
         p.rounded_rect(bar, 3.5, pal.chip);
-        let frac = app.media.progress();
+        let frac = media.progress();
         if frac > 0.0 {
             p.rounded_rect(
                 Rect::new(bar.x(), bar.y(), (bar.width() * frac).max(7.0), 7.0),
@@ -1237,8 +1611,8 @@ fn draw_side_cards(
             p,
             &format!(
                 "{} / {}",
-                format_media_time(app.media.position_secs),
-                format_media_time(app.media.duration_secs)
+                format_media_time(media.position_secs),
+                format_media_time(media.duration_secs)
             ),
             x + 100.0,
             media_y + 120.0,
@@ -1271,7 +1645,7 @@ fn draw_side_cards(
                     p.fill_rect(Rect::new(c.x + 10.0, c.y - 9.0, 3.5, 18.0), pal.ink);
                 }
                 _ => {
-                    if app.media.state == PlaybackState::Playing {
+                    if media.state == PlaybackState::Playing {
                         p.fill_rect(Rect::new(c.x - 9.0, c.y - 10.0, 6.0, 20.0), CRAB);
                         p.fill_rect(Rect::new(c.x + 3.0, c.y - 10.0, 6.0, 20.0), CRAB);
                     } else {
@@ -1324,7 +1698,10 @@ fn draw_side_cards(
         app.hits.push(plus, "vol-up");
         text.draw_center(
             p,
-            &format!("{}%", app.media.volume),
+            &match media.volume {
+                Some(v) => format!("{v}%"),
+                None => "--".into(),
+            },
             x + w - 83.0,
             vy + 21.0,
             13.0,
@@ -1354,7 +1731,7 @@ fn draw_side_cards(
     let batt = Rect::new(x + 20.0, by, 64.0, 26.0);
     p.border(batt, 5.0, 1.6, pal.muted);
     p.fill_rect(Rect::new(batt.x() + 66.0, by + 7.0, 4.0, 12.0), pal.muted);
-    let fill_w = (60.0 * app.battery.percent as f32 / 100.0).max(2.0);
+    let fill_w = 60.0 * app.battery.percent.unwrap_or(0) as f32 / 100.0;
     let fill_color = if app.battery.is_low() {
         pal.danger
     } else if app.battery.state == BatteryState::Charging {
@@ -1362,11 +1739,13 @@ fn draw_side_cards(
     } else {
         CRAB
     };
-    p.rounded_rect(
-        Rect::new(batt.x() + 2.0, by + 2.0, fill_w, 22.0),
-        4.0,
-        fill_color,
-    );
+    if fill_w > 0.0 {
+        p.rounded_rect(
+            Rect::new(batt.x() + 2.0, by + 2.0, fill_w.max(2.0), 22.0),
+            4.0,
+            fill_color,
+        );
+    }
     text.draw(
         p,
         &text.fit(&app.battery.label(), 13.0, col_w - 90.0),
@@ -1379,7 +1758,7 @@ fn draw_side_cards(
     let ny = by + 52.0;
     for i in 0..4 {
         let bh = 6.0 + i as f32 * 5.0;
-        let on = i < app.network.signal_bars;
+        let on = app.network.kind == NetworkKind::Wifi && i < app.network.signal_bars;
         p.rounded_rect(
             Rect::new(x + 20.0 + i as f32 * 11.0, ny + 24.0 - bh, 7.0, bh),
             2.0,
@@ -1396,26 +1775,52 @@ fn draw_side_cards(
     );
     text.draw(
         p,
-        "Status feeds are sample data;",
+        &text.fit(
+            &format!("Battery: {}", app.battery_source),
+            11.5,
+            col_w - 8.0,
+        ),
         x + 20.0,
-        ny + 58.0,
-        12.0,
+        ny + 54.0,
+        11.5,
         pal.faint,
     );
     text.draw(
         p,
-        "no OS status source is wired yet.",
+        &text.fit(
+            &format!("Network: {}", app.network_source),
+            11.5,
+            col_w - 8.0,
+        ),
         x + 20.0,
-        ny + 78.0,
-        12.0,
+        ny + 72.0,
+        11.5,
         pal.faint,
     );
+    // Explicit logind lock request (request-only; the system
+    // owns the real lock surface).
+    let lock_btn = Rect::new(x + 20.0, ny + 84.0, col_w - 8.0, 34.0);
+    chrome::button(
+        text,
+        p,
+        lock_btn,
+        if app.demo {
+            "Request system lock (demo: not sent)"
+        } else {
+            "Request system lock (logind)"
+        },
+        Btn::Normal,
+        pal,
+        lock_btn.contains(app.hover),
+        12.5,
+    );
+    app.hits.push(lock_btn, "lock-request");
     text.draw(
         p,
         "Agent API: read-only, no unlock action.",
         x + 20.0,
-        ny + 108.0,
-        12.0,
+        ny + 136.0,
+        11.5,
         pal.faint,
     );
 
@@ -1605,23 +2010,40 @@ fn draw_unlocked_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: 
     p.rounded_rect(r, 14.0, chrome::hex(0x10243e));
     p.border(r, 14.0, 1.6, CRAB);
     chrome::crab_mark(p, Point::new(r.x() + 52.0, r.y() + 58.0), 22.0, CRAB);
+    let verified = app.controller.phase == LockPhase::UnlockedVerified;
     text.draw_bold(
         p,
-        "Demo unlock accepted",
+        if verified {
+            "Verified by unix_chkpwd"
+        } else {
+            "Demo unlock accepted"
+        },
         r.x() + 96.0,
         r.y() + 52.0,
         20.0,
         Color::WHITE,
     );
-    let lines = [
-        "The demo stub accepted the entry without verifying",
-        "anything. No session was locked, no credential was",
-        "checked, and nothing was stored.",
-        "",
-        "A real unlock must come from the OS authentication",
-        "stack (PAM, Winlogon, loginwindow). See",
-        "docs/LOCK_SCREEN.md.",
-    ];
+    let lines: [&str; 7] = if verified {
+        [
+            "The system unix_chkpwd helper verified the",
+            "current user. The secure buffer was wiped.",
+            "This window did not lock your session, so",
+            "there is no compositor lock to release.",
+            "",
+            "Use Request system lock for a real logind",
+            "lock. See docs/LOCK_SCREEN.md.",
+        ]
+    } else {
+        [
+            "The demo stub accepted the entry without verifying",
+            "anything. No session was locked, no credential was",
+            "checked, and nothing was stored.",
+            "",
+            "A real unlock must come from the OS authentication",
+            "stack (PAM, Winlogon, loginwindow). See",
+            "docs/LOCK_SCREEN.md.",
+        ]
+    };
     for (i, line) in lines.iter().enumerate() {
         text.draw(
             p,
@@ -1653,6 +2075,7 @@ struct Args {
     theme: Option<ThemeKind>,
     render: Option<String>,
     demo: bool,
+    auth_chkpwd: bool,
     help: bool,
     state: SeedState,
     offset_min: Option<i32>,
@@ -1665,6 +2088,7 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         theme: None,
         render: None,
         demo: false,
+        auth_chkpwd: false,
         help: false,
         state: SeedState::Locked,
         offset_min: None,
@@ -1733,6 +2157,14 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                 seen_demo = true;
                 a.demo = true;
             }
+            "--auth" => {
+                dup(a.auth_chkpwd, "--auth")?;
+                let v = value(&mut it, "--auth", false)?;
+                if v != "unix-chkpwd" {
+                    return Err(format!("unknown auth backend {v:?} (only unix-chkpwd)"));
+                }
+                a.auth_chkpwd = true;
+            }
             "--theme" => {
                 dup(a.theme.is_some(), "--theme")?;
                 let v = value(&mut it, "--theme", false)?;
@@ -1785,9 +2217,7 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                 // arithmetic stay in range: an i64::MAX freeze
                 // time is a panic path, not a QA clock.
                 if !(0..=253_402_300_799).contains(&n) {
-                    return Err(format!(
-                        "--now out of range 0..=253402300799, got {n}"
-                    ));
+                    return Err(format!("--now out of range 0..=253402300799, got {n}"));
                 }
                 a.now = Some(n);
             }
@@ -1797,22 +2227,33 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
     if a.help && count > 1 {
         return Err("--help cannot be combined with other arguments".into());
     }
+    if a.auth_chkpwd && (a.demo || a.render.is_some()) {
+        return Err("--auth=unix-chkpwd cannot be combined with --demo/--state/--render".into());
+    }
     Ok(a)
 }
 
 const HELP: &str = "\
-Crabby Lock — lock screen preview (not a secure session lock)
+Crabby Lock — live lock-screen feeds (not a secure session lock)
 
 Usage: crabby-lock [--theme light|dark|glass] [--demo]
+                   [--auth=unix-chkpwd]
                    [--state locked|pin|password|error|lockout|unlocked]
                    [--offset-min N] [--now UNIX]
                    [--render out.png]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;
                    env CRABBY_LOCK_THEME works too)
-  --demo           Frozen clock and labelled demo auth stub
-                   (accepts any entry, verifies nothing; the
-                   Simulate reject toggle previews lockout)
+  --demo           Frozen clock, labelled sample data and demo
+                   auth stub (accepts any entry, verifies
+                   nothing; Simulate reject previews lockout)
+  --auth=unix-chkpwd
+                   Opt-in real verification of the CURRENT user
+                   only via /usr/sbin/unix_chkpwd. Typed
+                   characters enter a capped secure buffer,
+                   wiped on submit/clear/switch/exit. Refused
+                   for any other selected user. Cannot combine
+                   with --demo/--state/--render.
   --state <name>   Seed a preview state (implies --demo)
   --offset-min <n> Local UTC offset in minutes (default: env
                    CRABBY_TZ_OFFSET_SECS, else system date, else UTC)
@@ -1824,11 +2265,14 @@ Usage: crabby-lock [--theme light|dark|glass] [--demo]
                    (demo state; env CRABBY_LOCK_RENDER too)
   --help           This text
 
-Security: this window does not lock your session, grab input,
-or verify any real credential. Typed characters are discarded;
-only entry length is tracked for the masked dots. Without
---demo, unlock always fails closed (no auth backend wired).
-See docs/LOCK_SCREEN.md for the real platform paths.
+Live mode shows real feeds with source labels: /etc/passwd
+users, /sys/class/power_supply battery, /proc network, Crabby
+Shell notification history and MPRIS media. Sample data appears
+only in demo/render. The Request system lock button asks logind
+to lock (request-only; the system owns the lock surface).
+Security: this window does not lock your session or grab input.
+Without --auth, unlock fails closed and typed characters are
+discarded (length only). See docs/LOCK_SCREEN.md.
 ";
 
 /// Refuse a render destination that would be written through a symlink:
@@ -1940,11 +2384,16 @@ fn main() {
                 .and_then(|v| chrome::theme_from_str(&v))
         })
         .unwrap_or(ThemeKind::Light);
-    let render = args
-        .render
-        .clone()
-        .or_else(|| std::env::var("CRABBY_LOCK_RENDER").ok().filter(|v| !v.is_empty()));
+    let render = args.render.clone().or_else(|| {
+        std::env::var("CRABBY_LOCK_RENDER")
+            .ok()
+            .filter(|v| !v.is_empty())
+    });
     let demo = args.demo || render.is_some();
+    if args.auth_chkpwd && demo {
+        eprintln!("crabby-lock: --auth=unix-chkpwd cannot be combined with --demo/--render");
+        std::process::exit(2);
+    }
     let (offset_min, offset_source) = match args.offset_min {
         Some(n) => (n, OffsetSource::Explicit),
         None if demo => (-300, OffsetSource::Explicit),
@@ -1967,6 +2416,7 @@ fn main() {
     let mut app = App::new(
         kind,
         demo,
+        args.auth_chkpwd,
         offset_min,
         offset_source,
         args.now,
@@ -1989,7 +2439,7 @@ fn main() {
     }
 
     let config = WindowConfig {
-        title: "Crabby Lock (preview)".into(),
+        title: "Crabby Lock".into(),
         width: 1280,
         height: 820,
     };
@@ -2023,11 +2473,11 @@ fn main() {
                 app.click(Point::new(x as f32, y as f32));
             }
             Some(Event::Text(s)) => {
-                // Characters are validated for class, counted for
-                // the masked dots, and discarded. Never stored.
+                // Counted for the masked dots; stored only in the
+                // secure buffer in --auth=unix-chkpwd mode.
                 if app.controller.phase == LockPhase::Locked {
                     for c in s.chars().take(256) {
-                        app.controller.entry.push(c);
+                        app.controller.entry_push(c);
                     }
                 }
             }
@@ -2035,14 +2485,14 @@ fn main() {
                 key, pressed: true, ..
             }) => match key {
                 PKey::Backspace => {
-                    app.controller.entry.backspace();
+                    app.controller.entry_backspace();
                 }
                 PKey::Enter => app.submit(),
                 PKey::Escape => {
-                    if app.controller.phase == LockPhase::UnlockedDemo {
+                    if app.controller.phase != LockPhase::Locked {
                         app.activate("relock");
                     } else {
-                        app.controller.entry.clear();
+                        app.controller.entry_clear();
                     }
                 }
                 PKey::Tab => {
@@ -2078,6 +2528,8 @@ mod args_tests {
         assert!(p(&[]).is_ok());
         assert!(p(&["--demo", "--theme", "dark", "--render", "x.png"]).is_ok());
         assert!(p(&["--state", "pin"]).is_ok());
+        assert!(p(&["--auth=unix-chkpwd"]).is_ok());
+        assert!(p(&["--auth", "unix-chkpwd"]).is_ok());
         assert!(p(&["--offset-min", "-300", "--now", "0"]).is_ok());
         for bad in [
             vec!["--theme", "dark", "--theme", "light"],
@@ -2096,6 +2548,10 @@ mod args_tests {
             vec!["--state", "locked", "--demo", "--demo"],
             vec!["--bogus"],
             vec!["--prefs", "a", "--prefs", "b"],
+            vec!["--auth=pam"],
+            vec!["--auth=unix-chkpwd", "--demo"],
+            vec!["--auth=unix-chkpwd", "--render", "x.png"],
+            vec!["--auth=unix-chkpwd", "--auth=unix-chkpwd"],
         ] {
             assert!(p(&bad).is_err(), "{bad:?}");
         }
@@ -2136,6 +2592,7 @@ mod args_tests {
         let mut app = App::new(
             ui::ThemeKind::Light,
             true,
+            false,
             -300,
             OffsetSource::Explicit,
             None,
@@ -2177,6 +2634,7 @@ mod args_tests {
         let mut app = App::new(
             ui::ThemeKind::Light,
             false,
+            false,
             0,
             OffsetSource::Explicit,
             Some(DEMO_NOW_UNIX),
@@ -2193,6 +2651,7 @@ mod args_tests {
         let demo_app = App::new(
             ui::ThemeKind::Light,
             true,
+            false,
             -300,
             OffsetSource::Explicit,
             None,

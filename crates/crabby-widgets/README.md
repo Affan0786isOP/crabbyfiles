@@ -45,38 +45,55 @@ the layout control and cards never overlap. **Edit board**
 reveals per-card move/size/edit/remove controls (remove asks
 for confirmation in an opaque dialog); **Add widget** opens
 the catalog picker. Clicking a card selects it; to-do
-checkboxes toggle in place; the calendar navigates by month.
-Keys: `e` edit mode, `a` add widget, `Esc` closes dialogs.
+checkboxes toggle in place; the calendar navigates by month;
+the weather card has units/place/refresh chips; the media
+card has transport controls (previous, -10s, play/pause,
++10s, next, stop) and a click-to-seek progress bar, enabled
+per the player's advertised MPRIS capabilities.
+Keys: `e` edit mode, `a` add widget, `Esc` closes dialogs;
+with the media card selected, `Space` play/pause,
+`Left`/`Right` seek 10s, `n` next, `p` previous, `s` stop.
 
 Local offset discovery follows the Crabby Shell precedent:
 `--offset-min`, else `CRABBY_TZ_OFFSET_SECS`, else
 `date +%z` on Unix, else UTC — and the clock card labels
 which source was used.
 
-## Real data, honest stubs
+## Real data, honest labels
 
 | Widget | Source today |
 |---|---|
 | Clock | Live local time at a fixed UTC offset (labelled); next Crabby Clock alarm with `--clock-store` |
 | Calendar | Live local date, mini month grid; next events with `--calendar-ics` (recurring counted, not expanded) |
-| Weather | **No provider connected** — place/units stored, no forecast invented |
+| Weather | **Open-Meteo** current conditions (no API key): place geocoded, then temperature/condition/humidity/wind every 30m; failed refresh serves the cached reading labelled stale |
 | System | Live Linux `/proc/stat`, `/proc/meminfo`, `/proc/loadavg`, `/proc/uptime` |
 | Notes | Board note + to-dos; recent Crabby Notes titles with `--notes-store` (read-only) |
-| Media | **No media session connected** — not-connected state, disabled controls |
+| Media | **MPRIS** players on the D-Bus session bus (Linux), polled every 2s; Playing > Paused > Stopped; transport controls gated on `Can*` capabilities |
 | Battery | Live Linux `/sys/class/power_supply/*`; absent battery labelled |
 | Network | Live Linux `/proc/net/dev` totals since boot (not a rate) |
 
-Every card footer names its data source. On Windows/macOS
-the system/battery/network cards label the readout
-unavailable (Linux backend only) instead of showing numbers.
+Every card footer names its data source and its scheduler
+freshness (up to date / stale / update failed / reading
+age). Weather and media refresh on worker threads via the
+refresh scheduler, so network/D-Bus latency never blocks
+the window. Demo/render never fetches weather or touches
+the session bus; both cards label themselves not-fetched /
+not-read. On Windows/macOS the system/battery/network
+cards label the readout unavailable (Linux backend only)
+instead of showing numbers.
 
 ## Honest limits
 
-- Weather has no provider yet (no API key, no network call).
-  The model requires source attribution and staleness
-  labelling for any future reading.
-- Media has no session backend yet (MPRIS / SMTC /
-  MediaRemote). Transport controls are visibly disabled.
+- Weather is current conditions only: hourly forecast and
+  severe-weather alerts are not fetched, and the card says
+  so. An empty place makes no network call; a failed fetch
+  shows the reason (or the stale-labelled cache, up to 24h
+  old), never invented numbers. Redirects are followed
+  only to the same Open-Meteo host.
+- Media is MPRIS on Linux only. Windows SMTC and macOS
+  MediaRemote are not implemented and the card labels that
+  instead of showing a session. Album art URLs are not
+  fetched (drawn disc placeholder).
 - No timezone database: fixed offsets, DST not applied.
 - The agent API is a library facade with deny-by-default
   permissions, confirmation and audit; it is not a network
@@ -89,8 +106,14 @@ unavailable (Linux backend only) instead of showing numbers.
   configure, first-fit grid packing.
 - `system` — pure `/proc` + `/sys` parsers (fixture-tested)
   plus the live Linux snapshot reader.
-- `weather` / `media` — provider seams with honest stub
-  providers; readings/sessions require attribution.
+- `weather` — Open-Meteo provider: bounded hand-written
+  HTTP/1.1 (content-length + chunked, size caps, same-host
+  redirects) over the foundation TLS client, bounded JSON
+  parsers, WMO condition mapping, stale-labelled cache.
+- `media` — MPRIS provider over `platform::dbus_client`:
+  ListNames, per-player `Properties.GetAll`, Identity
+  attribution, capability-gated PlayPause/Next/Previous/
+  Stop/Seek/SetPosition; hostile metadata sanitized/capped.
 - `persist` — hand-written JSON serializer + strict parser
   (no serde; duplicate keys, non-JSON numbers, wrong-typed
   known fields and out-of-range ids are rejected, never

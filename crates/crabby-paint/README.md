@@ -16,7 +16,9 @@ premultiplied-alpha bilinear resampling, arrow-key nudge
 modes/merge/rename (Image panel, with canvas resize and
 recent files), colour palette with hex entry, harmonies and
 recent colours, adjustments (invert/grayscale/sepia/blur/
-sharpen/brightness/contrast/saturation), flip/rotate,
+sharpen/emboss/edge/pixelate/auto-levels/brightness/
+contrast/saturation/hue/posterize/threshold, destructive
+or as non-destructive adjustment layers), flip/rotate,
 studio tools in the library/agent API (symmetry painting,
 arrow/Bézier shapes, clone stamp, smudge, trim/border,
 grid/guide snap, export-preset sizing) and pro tools in the
@@ -138,8 +140,12 @@ tool shortcuts.
   French and German via --locale >
   CRABBY_PAINT_LOCALE/CRABBY_LOCALE > CRABBY_LANG > LC_ALL >
   LANG (an invalid --locale exits 2); status messages
-  remain English. Adjustments
-  apply destructively to the active layer (undoable). Mouse pressure is 1.0 (the platform layer
+  remain English. Adjustments apply destructively to the
+  active layer or, with the Adjust panel's As layer toggle,
+  as non-destructive adjustment layers over everything
+  beneath (blend mode, opacity and mask gate the effect;
+  neighbourhood and auto-levels kinds recompute over the
+  composite beneath; undoable either way). Mouse pressure is 1.0 (the platform layer
   reports no stylus pressure), so pressure dynamics are not
   claimed — velocity thinning, taper and stabilizer are live.
 - Selection transforms act on the active layer as a unit:

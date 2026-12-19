@@ -319,7 +319,15 @@ impl PagePlan {
                 dropped += 1;
             }
         }
-        (AnnotationStore::from_items(items), dropped)
+        {
+            let produced = items.len();
+            let remapped = AnnotationStore::from_items(items);
+            // Copies the store cap/dedupe dropped are dropped
+            // annotations too; count them, not just removed
+            // pages, so the report never understates the loss.
+            dropped += produced - remapped.items.len();
+            (remapped, dropped)
+        }
     }
 }
 

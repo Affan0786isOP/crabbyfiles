@@ -257,6 +257,25 @@ impl<'a> Heap<'a> {
         }
     }
 
+    /// Is `block` a real block boundary in the chain? The header
+    /// shape checks alone cannot tell: payload bytes are
+    /// driver-controlled, so a forged header planted inside a live
+    /// payload passes every shape check. Only the chain walk
+    /// distinguishes a boundary from interior bytes.
+    fn is_block_boundary(&self, block: usize) -> bool {
+        let mut cur = 0usize;
+        while cur < self.arena_len() {
+            if cur == block {
+                return true;
+            }
+            match self.header(cur) {
+                Ok((_, total, _)) => cur += total,
+                Err(_) => return false,
+            }
+        }
+        false
+    }
+
     /// Free a payload offset previously returned by `alloc`.
     /// Double-free and wild offsets are errors and leave the heap
     /// unchanged (validation happens before any mutation).
@@ -269,13 +288,18 @@ impl<'a> Heap<'a> {
             return Err(HeapError::InvalidFree);
         }
         let block = payload - delta;
+        if !self.is_block_boundary(block) {
+            return Err(HeapError::InvalidFree);
+        }
         let (state, total, requested) = self.header(block).map_err(|_| HeapError::InvalidFree)?;
         if state != STATE_USED {
             return Err(HeapError::InvalidFree); // double free
         }
         // The payload must be exactly where alloc put it, per
         // the header's own delta word — any interior offset,
-        // even with a forged pre-payload delta, is rejected.
+        // even with a forged pre-payload delta and a forged
+        // header inside the payload, is rejected (boundary walk
+        // above).
         if usize::try_from(self.read_u64(block + 24)).unwrap_or(usize::MAX) != delta
             || payload >= block + total
             || payload
@@ -360,6 +384,9 @@ impl<'a> Heap<'a> {
             return None;
         }
         let block = payload - delta;
+        if !self.is_block_boundary(block) {
+            return None;
+        }
         let (state, total, requested) = self.header(block).ok()?;
         if state != STATE_USED
             || usize::try_from(self.read_u64(block + 24)).unwrap_or(usize::MAX) != delta
@@ -591,5 +618,43 @@ mod hostile_round3_tests {
         assert_eq!((arena_addr + page) % 4096, 0);
         heap.free(page).unwrap();
         heap.validate().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod proof3_tests {
+    use super::*;
+
+    #[test]
+    fn forged_header_inside_payload_cannot_free_or_expose_interior() {
+        // Payload bytes are driver-controlled: a fake block header
+        // planted inside a live payload plus a forged pre-payload
+        // delta must not turn an interior offset into a freeable /
+        // readable allocation spanning the arena.
+        let mut arena = [0u8; 4096];
+        let mut heap = Heap::new(&mut arena).unwrap();
+        let p = heap.alloc(512, 16).unwrap().unwrap();
+        let q = p + 128; // interior offset, claimed payload
+        let delta = p; // block 0, so payload delta == p
+        {
+            let buf = heap.payload_mut(p, 512).unwrap();
+            // Fake header at q - delta == 128 (absolute), i.e.
+            // payload offset 128 - p.
+            let h = 128 - p;
+            buf[h..h + 4].copy_from_slice(&MAGIC.to_le_bytes());
+            buf[h + 4..h + 8].copy_from_slice(&STATE_USED.to_le_bytes());
+            buf[h + 8..h + 16].copy_from_slice(&3968u64.to_le_bytes());
+            buf[h + 16..h + 24].copy_from_slice(&3900u64.to_le_bytes());
+            buf[h + 24..h + 32].copy_from_slice(&(delta as u64).to_le_bytes());
+            // Forged pre-payload delta word at q - 8.
+            let d = q - 8 - p;
+            buf[d..d + 8].copy_from_slice(&(delta as u64).to_le_bytes());
+        }
+        assert!(heap.payload_mut(q, 3900).is_none());
+        assert_eq!(heap.free(q), Err(HeapError::InvalidFree));
+        // The real allocation is untouched and still freeable once.
+        heap.validate().unwrap();
+        heap.free(p).unwrap();
+        assert_eq!(heap.free(p), Err(HeapError::InvalidFree));
     }
 }

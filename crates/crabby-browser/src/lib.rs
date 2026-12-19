@@ -63,6 +63,12 @@
 //! (structuredClone/BroadcastChannel share it); dispatch
 //! itself stays synchronous until the interpreter value
 //! model is `Send`.
+//! [`transport_security`] adds HSTS (known-host https pinning,
+//! persisted beside the cookie jar, cleared with site data),
+//! Referrer-Policy/`Referer` (document header+meta, element
+//! `referrerpolicy`/`rel="noreferrer"`, fetch() init,
+//! `document.referrer`), and `nosniff` MIME blocking for
+//! script/stylesheet loads; no HSTS preload list ships.
 //! [`web_anim`] adds the Leap-22 Web Animations API model
 //! (effect timing, keyframe normalization, composite
 //! sampling, the Animation state machine) that the JS
@@ -132,6 +138,7 @@ pub mod site_data;
 pub mod storage;
 pub mod strip;
 pub mod tools;
+pub mod transport_security;
 pub mod url;
 pub mod urlpattern;
 pub mod web_anim;
@@ -182,8 +189,10 @@ pub use engine::{
     approx_measure, cache_bytes, clear_cache, clear_cookies, computed_style_at,
     computed_style_detached, cookie_count, css_escape, css_supports, decode_entities,
     document_cookie, effective_overflow, element_at_path, fetch, fetch_api, fetch_binary,
-    fetch_binary_from, fetch_download, fetch_from, fetch_request, fetch_subresource,
-    fetch_subresource_from, fetch_worker_script, host_address_space, image_url_for,
+    fetch_binary_from, fetch_binary_with_referrer, fetch_download, fetch_from,
+    fetch_from_with_policy, fetch_request, fetch_subresource,
+    fetch_subresource_from, fetch_subresource_with_referrer, fetch_worker_script,
+    hsts_pinned_count, hsts_upgraded_url, host_address_space, image_url_for,
     is_blocked_link, layout_document, layout_document_animated, layout_document_viewport,
     layout_document_viewport_with_scroll, layout_document_with_state, open_net_state, parse_css,
     parse_declarations, parse_declarations_full, parse_html, parse_media_query_list, parse_tracks,
@@ -324,6 +333,10 @@ pub use webapi::{
     MAX_RANDOM_VALUES_BYTES, MAX_WEBAPI_BYTES,
 };
 
+pub use transport_security::{
+    content_type_essence, has_nosniff, nosniff_block, referrer_header, HstsStore,
+    NosniffKind, ReferrerPolicy,
+};
 pub use web_security::{
     check_actual_response, check_preflight_response, filter_exposed_headers,
     is_cross_origin, mixed_content_verdict, needs_preflight, origin_of,

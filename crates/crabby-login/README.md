@@ -1,28 +1,22 @@
 # Crabby Login
 
-Greeter / login-screen **preview** for the Crabby suite: user
-list, desktop-session picker, masked password/PIN entry with
-lockout/backoff, power menu (plan + confirm), language/keyboard
-picker model and accessibility options — on the shared Crabby UI
-engine (own platform/render/text/theme crates, pure Rust, no
-frameworks, no webview, no new dependencies, no emojis).
+Greeter / login screen for the Crabby suite: user list,
+desktop-session picker, masked password/PIN entry with
+lockout/backoff, power menu, language/keyboard picker and
+accessibility options — on the shared Crabby UI engine (own
+platform/render/text/theme crates, pure Rust, no frameworks, no
+webview, no new dependencies, no emojis).
 
-> **Preview only: does not log you in.** It is a normal window.
-> It does not start a session, verify any real credential, or
-> execute power actions. Typed characters are discarded at the
-> input boundary; only the entry length is tracked so masked
-> dots can be drawn. Without `--demo`, sign-in always fails
-> closed (no authentication backend is wired). With `--demo`, a
-> labelled demo stub accepts any entry so the flow can be
-> previewed, and its "Simulate reject" toggle previews lockout.
-> Real login belongs to greetd/PAM, Winlogon credential
-> providers and loginwindow — see
+> **Preview by default; `--greetd` is the real greeter.** Without
+> `--greetd` this is a normal window that does not log you in:
+> sign-in fails closed (unavailable-backend stub), typed
+> characters are discarded (length only), and power actions are
+> planned/confirmed only. `--demo` uses a labelled stub that
+> accepts any entry. With `--greetd` (requires `GREETD_SOCK`,
+> refused honestly when absent) PAM prompts are relayed from
+> greetd, answers come from a wiped secure buffer, and on
+> success the selected session is started via greetd. See
 > [`docs/LOGIN_SCREEN.md`](../../docs/LOGIN_SCREEN.md).
-
-Integrated into the suite: workspace member, shared model in
-`crates/crabby-auth`, chrome/PNG from `crates/crabby-suite-ui`,
-registered in the shell/launcher registries and packaging as an
-honest preview. See `docs/LOGIN_LOCK_INTEGRATION.md`.
 
 ## Real readout, honest fallback
 
@@ -32,16 +26,66 @@ real login shell; `/etc/shadow` is never read, home paths are
 not retained). Sessions are discovered from
 `/usr/local/share/{wayland-sessions,xsessions}` and
 `/usr/share/{wayland-sessions,xsessions}` (`Name`/`Exec`/
-`NoDisplay`/`Hidden` parsed; `Exec` is model text, never run).
-When a readout finds nothing — or in `--demo` — labelled sample
-data is shown and the window's source line says so. `--real`
-forces the real readout even for screenshots.
+`NoDisplay`/`Hidden` parsed). When a readout finds nothing — or
+in `--demo` — labelled sample data is shown and the window's
+source line says so; **greetd mode refuses to log in sample
+users or start sample sessions**. `--real` forces the real
+readout even for screenshots.
+
+## greetd mode (`--greetd`)
+
+- Enables `crabby-auth`'s `greetd-ipc` feature from this crate's
+  `Cargo.toml`. `GREETD_SOCK` must be set (greetd sets it);
+  absent/empty is an honest refusal, never a fake greeter.
+  Cannot combine with `--demo`/`--state`/`--render`.
+- Pressing Sign in validates the user/session (real, parseable
+  `Exec`), family limits and lockout first, then
+  `create_session(selected user)`. PAM `auth_message` prompts
+  are relayed into the announcement line and entry kind:
+  `secret` (masked), `visible` (shown, by definition), and
+  `info`/`error` (shown, then acknowledged). Answers are posted
+  from the secure buffer, which is wiped on submit, clear,
+  user/session switch, cancel and drop (capped, not `mlock`ed).
+- On PAM success, `start_session` is sent with the selected
+  session's `Exec` parsed to argv — Desktop Entry field codes
+  (`%f %F %u %U %i %c %k`, unknown codes) stripped, `%%` kept
+  literal, quoting honoured, empty/hostile commands refused,
+  never a shell — plus a minimal environment (`LANG` from the
+  language picker, `XDG_SESSION_TYPE`). The greeter then exits.
+- `cancel_session` is sent on user/session switch, Escape
+  during a prompt, and window close. Auth failures feed the
+  per-user lockout counters; protocol failures drop the
+  connection so a retry reconnects cleanly.
+- Power actions, after the existing deadline-bound
+  confirmation, call logind `PowerOff`/`Reboot`/`Suspend` with
+  `interactive=false`; refusals are reported honestly. In
+  preview/demo they remain plan-only.
+
+## Accessibility and keyboard (live mode)
+
+Demo keeps these model-only. In live mode (preview or greetd),
+explicit user changes attempt the real thing with fixed-argv
+allowlists and honest status:
+
+- Screen reader: launches `orca --replace`; toggling off stops
+  the child Crabby started.
+- On-screen keyboard: launches `onboard`, falling back to
+  `squeekboard`; off stops Crabby's child.
+- Magnifier: `gsettings set
+  org.gnome.desktop.a11y.applications
+  screen-magnifier-enabled true/false`.
+- Keyboard picker: applies via `setxkbmap` and reads back with
+  `setxkbmap -query` (honest failure on pure Wayland or when
+  the tool is missing). Language selection is passed as `LANG`
+  to the session greetd starts; in preview it is stored for the
+  next session, not applied to the running process.
 
 ## Run
 
 ```sh
 cargo run --manifest-path crates/crabby-login/Cargo.toml
 cargo run --manifest-path crates/crabby-login/Cargo.toml -- --demo
+cargo run --manifest-path crates/crabby-login/Cargo.toml -- --greetd   # under greetd
 cargo run --manifest-path crates/crabby-login/Cargo.toml -- --theme glass --state power --render out.png
 ```
 
@@ -54,32 +98,27 @@ Light, Dark and Glass themes (credential field and dialogs stay
 opaque in Glass). Left: clock/date, avatar initials, masked
 entry, PIN pad or keyboard hint, announcement line, Sign in
 button with lockout countdown. Right: user list, session
-picker, language/keyboard steppers (model only, not applied),
-accessibility toggles (large text and high contrast affect the
-preview; screen reader / on-screen keyboard / magnifier are
-labelled model toggles), and the power menu — Sleep / Restart /
-Shut down open an opaque confirmation that records a plan and
-executes nothing. Tab switches user, Enter signs in, Escape
-clears or cancels.
-
-Local offset discovery follows the suite precedent:
-`--offset-min`, else `CRABBY_TZ_OFFSET_SECS`, else `date +%z`
-on Unix, else UTC — and the window labels which source was used.
+picker, language/keyboard steppers, accessibility toggles, and
+the power menu — Sleep / Restart / Shut down open an opaque
+confirmation (plan-only in preview, logind in greetd mode).
+Tab switches user, Enter signs in/answers, Escape clears or
+cancels the greetd conversation.
 
 ## Honest limits
 
-- **Does not log you in.** No PAM conversation, no session
-  start, no credential verification or storage. The default
-  authenticator is an unavailable-backend stub; the demo
-  authenticator verifies nothing. Both are labelled in the
-  window.
+- Preview/demo do not log you in; only `--greetd` under a real
+  greetd does. There is no direct PAM conversation in this
+  crate (PAM lives inside greetd), and no Winlogon credential
+  provider / loginwindow path yet.
+- The secure buffer is wiped but not `mlock`ed; the greeter
+  session setup (compositor, seat, recovery path) is greetd's
+  and the deployment's responsibility.
 - Lockout counters are in-memory and per user; production
   counters must live in the OS stack (PAM `faillock`, Windows
-  account lockout) so they survive restart and user switching.
-- Power actions are planned and confirmed only; there is no
-  execution path in the crate.
-- Language/keyboard selection changes the model and labels
-  only; applying them is compositor/OS work.
+  account lockout).
+- Language applies to the started session, not retroactively
+  to the greeter process; keyboard application is X11
+  (`setxkbmap`) and will honestly fail on pure Wayland.
 - The agent API is read-only by construction: privacy-filtered
   snapshot only, no login/unlock/credential/switch/power
   action. It is a library facade, not a network endpoint.
@@ -87,13 +126,19 @@ on Unix, else UTC — and the window labels which source was used.
 
 ## Core (`src/lib.rs`)
 
-- `model` — users, sessions, length-only credential entry,
-  lockout/backoff, authenticator trait with unavailable + demo
-  stubs, greeter controller, power plan/confirm state machine,
-  locale/keyboard picker, accessibility settings. All state
-  machines take `now` for deterministic tests.
+- `model` — users, sessions, length-only credential entry plus
+  the greetd-only `SecureEntry`, lockout/backoff, authenticator
+  trait with unavailable + demo stubs, greeter controller,
+  power plan/confirm state machine, locale/keyboard picker,
+  accessibility settings. All state machines take `now` for
+  deterministic tests.
 - `discover` — `/etc/passwd` parsing/filtering and XDG
   session-directory discovery (pure parsers, unit-tested).
+- `live` — greetd conversation driver over `crabby-auth`'s
+  `greetd-ipc` client (fixture-tested over a socketpair),
+  Desktop Entry `Exec` argv parsing, session environment,
+  logind power, accessibility tool launching (allowlist), and
+  `setxkbmap` apply/read-back.
 - `agent` — read-only semantic facade with action catalogue
   and bounded, audited refusals; there is no login action.
   Read verbs: snapshot, accessibility tree, diagnostics.
@@ -112,10 +157,13 @@ on Unix, else UTC — and the window labels which source was used.
 ## Tests
 
 ```sh
-cargo test --manifest-path crates/crabby-login/Cargo.toml
+cargo test --offline -p crabby-login
 ```
 
 Includes passwd filtering, desktop-session parsing/discovery,
-lockout timing and per-user isolation, entry masking rules,
-power plan/confirm, locale cycling, and the agent API's
-no-login guarantee.
+Exec argv parsing (quotes/field codes/hostile), greetd
+conversation handling against a fixture greetd (secret/visible/
+info prompts, auth failure, cancel, start), secure-buffer
+wipe/cap/routing, lockout timing and per-user isolation, entry
+masking, power plan/confirm, locale cycling, a11y/xkb
+allowlists, and the agent API's no-login guarantee.

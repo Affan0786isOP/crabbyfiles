@@ -551,6 +551,7 @@ enum Action {
     Link {
         url: String,
         download: Option<String>,
+        referrer_policy: Option<ReferrerPolicy>,
         path: Vec<usize>,
     },
     PrintOpen,
@@ -627,7 +628,12 @@ struct App {
     /// Last page canvas size (CSS px), for `@media`/`matchMedia`
     /// before the first draw of a freshly loaded page.
     viewport: (f32, f32),
-    pending_initiator: Option<String>,
+    /// (initiator URL, effective referrer policy) for the
+    /// navigation being started; consumed by load_url.
+    pending_initiator: Option<(String, ReferrerPolicy)>,
+    /// Referer value the in-flight navigation sent, handed
+    /// to the loaded document as `document.referrer`.
+    pending_document_referrer: String,
     /// `download` attribute of the link being followed.
     pending_download_attr: Option<String>,
     /// Queued `alert()` dialogs from page scripts.
@@ -869,6 +875,7 @@ impl App {
             pending_anchor: None,
             viewport: (1180.0, 600.0),
             pending_initiator: None,
+            pending_document_referrer: String::new(),
             pending_download_attr: None,
             script_dialogs: std::collections::VecDeque::new(),
             pending_script_navigation: None,
@@ -1176,8 +1183,15 @@ impl App {
     /// Synchronous: the UI blocks during fetch (labeled limit).
     fn load_url(&mut self, url: &str, fallback_title: &str) -> Option<(String, String)> {
         let fetched = match self.pending_initiator.take() {
-            Some(initiator) => fetch_from(url, &initiator),
-            None => fetch(url),
+            Some((initiator, policy)) => {
+                self.pending_document_referrer =
+                    referrer_header(policy, &initiator, url).unwrap_or_default();
+                fetch_from_with_policy(url, &initiator, policy)
+            }
+            None => {
+                self.pending_document_referrer = String::new();
+                fetch(url)
+            }
         };
         self.load_fetched(fetched, url, fallback_title)
     }
@@ -1309,7 +1323,8 @@ impl App {
                     // Header CSP before any subresource/script:
                     // meta policies were collected at parse,
                     // header policies intersect with them.
-                    doc.apply_csp_headers(&fetched.headers);
+                    doc.referrer = std::mem::take(&mut self.pending_document_referrer);
+                    doc.apply_response_security_headers(&fetched.headers);
                     // External CSS first (document order), then
                     // webfonts, scripts, then images.
                     doc.load_external_stylesheets();
@@ -1703,7 +1718,7 @@ impl App {
                     && typed.contains('#')
                     && strip_frag(&typed) == strip_frag(&current)
                 {
-                    self.navigate_link(&typed, None, &[]);
+                    self.navigate_link(&typed, None, None, &[]);
                     self.address_focused = false;
                     self.sync_address();
                     return;
@@ -1762,7 +1777,13 @@ impl App {
                 return;
             }
             self.script_nav_chain.push(target.clone());
-            self.pending_initiator = Some(self.session.active().current.url.clone());
+            let policy = self
+                .page
+                .as_ref()
+                .map(|page| page.doc.referrer_policy)
+                .unwrap_or_default();
+            self.pending_initiator =
+                Some((self.session.active().current.url.clone(), policy));
             self.following_script_nav = true;
             self.navigate_input(&target);
             self.following_script_nav = false;
@@ -2031,7 +2052,13 @@ impl App {
 
     /// Link click from a rendered page. Script/data links and
     /// other non-navigable schemes are refused, never run.
-    fn navigate_link(&mut self, url: &str, download: Option<String>, path: &[usize]) {
+    fn navigate_link(
+        &mut self,
+        url: &str,
+        download: Option<String>,
+        element_policy: Option<ReferrerPolicy>,
+        path: &[usize],
+    ) {
         // Page click handlers run first; preventDefault (or
         // `return false`) stops the navigation.
         if !path.is_empty() {
@@ -2066,7 +2093,14 @@ impl App {
             self.sync_address();
             return;
         }
-        self.pending_initiator = Some(self.session.active().current.url.clone());
+        let policy = element_policy.unwrap_or_else(|| {
+            self.page
+                .as_ref()
+                .map(|page| page.doc.referrer_policy)
+                .unwrap_or_default()
+        });
+        self.pending_initiator =
+            Some((self.session.active().current.url.clone(), policy));
         self.pending_download_attr = download;
         self.navigate_input(url);
         self.pending_initiator = None;
@@ -2795,10 +2829,11 @@ impl App {
         // CSP form-action / sandbox allow-forms gate, with
         // upgrade-insecure-requests rewriting http actions.
         let document_url = page.doc.source_url.clone();
+        let document_policy = page.doc.referrer_policy;
         match page
             .doc
             .csp
-            .check_form_action(&document_url, &submission.url)
+            .check_form_action(&document_url, &hsts_upgraded_url(&submission.url))
         {
             Ok(url) => submission.url = url,
             Err(e) => {
@@ -2808,7 +2843,10 @@ impl App {
         }
         match submission.method {
             FormMethod::Get => {
+                self.pending_initiator =
+                    Some((document_url.clone(), document_policy));
                 self.navigate_input(&submission.url);
+                self.pending_initiator = None;
             }
             FormMethod::Post => {
                 let mut request = HttpRequest::post(
@@ -2821,6 +2859,14 @@ impl App {
                 // Browsers send Origin on form POSTs.
                 request.origin = origin_of(&document_url);
                 request.credentials = CredentialsMode::Include;
+                request.referrer_url = Some(document_url.clone());
+                request.referrer_policy = Some(document_policy);
+                self.pending_document_referrer = referrer_header(
+                    document_policy,
+                    &document_url,
+                    &submission.url,
+                )
+                .unwrap_or_default();
                 let fetched = fetch_request(&submission.url, &request);
                 if let Some((final_url, title)) =
                     self.load_fetched(fetched, &submission.url, "Form submission")
@@ -3079,8 +3125,9 @@ impl App {
             Action::Link {
                 url,
                 download,
+                referrer_policy,
                 path,
-            } => self.navigate_link(&url, download, &path),
+            } => self.navigate_link(&url, download, referrer_policy, &path),
             Action::Home => self.navigate_input(InternalPage::Start.url()),
             Action::AddressFocus => {
                 self.address_focused = true;
@@ -7135,6 +7182,7 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
             Action::Link {
                 url: link.url.clone(),
                 download: link.download.clone(),
+                referrer_policy: link.referrer_policy,
                 path: link.path.clone(),
             },
         );

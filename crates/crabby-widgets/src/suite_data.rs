@@ -25,8 +25,8 @@
 //! with the error, never silently replaced by sample data.
 //!
 //! Media has no equivalent: crabby-media keeps no session
-//! store on disk, so the media card stays honestly
-//! not-connected (see `media.rs`).
+//! store on disk; the media card reads MPRIS players over
+//! the D-Bus session bus instead (see `media.rs`).
 
 use std::path::{Path, PathBuf};
 
