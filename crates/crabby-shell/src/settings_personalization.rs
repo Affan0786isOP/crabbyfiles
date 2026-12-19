@@ -7,10 +7,13 @@
 //! or imported configuration as a whole, collecting every problem
 //! instead of failing on the first, and carries the WCAG 2.x contrast
 //! maths the UI needs to warn about an illegible accent before applying
-//! it. Applying any of this (compositor wallpaper, cursor theme, font
-//! rendering, Start/taskbar layout) belongs to the shell/platform layer;
-//! [`wallpaper_apply_plan`] states honestly, per OS, what a backend
-//! would have to do — this module never executes it.
+//! it. Applying it is the executor at the bottom of this file
+//! ([`apply_personalization_with`]): host theme/accent/wallpaper/
+//! cursor/font through stock unprivileged tools with read-back,
+//! honest refusal where the host has no such command (macOS
+//! cursor/font, Glass/System host mapping). Start/taskbar layout
+//! remains Crabby chrome. [`wallpaper_apply_plan`] still describes
+//! the mechanism per OS.
 //!
 //! Honesty rules, mirroring `settings.rs`:
 //! * A field existing here does not claim a backend applies it yet.
@@ -2050,7 +2053,7 @@ fn detect_system_preference(os: OsKind) -> (Option<SystemPreference>, String) {
 }
 
 // ---------------------------------------------------------------------
-// Honest apply plans (stubs: described, never executed here)
+// Honest apply plans (mechanism description; executor below runs it)
 // ---------------------------------------------------------------------
 
 /// What a platform backend would have to do to make a setting real.
@@ -2740,11 +2743,27 @@ pub fn rows(s: &PersonalizationSettings, env: &EnvironmentSnapshot) -> Vec<Row> 
                 ),
             },
         },
-        info(
+        choice(
             "personalization.wallpaper",
             "Wallpaper",
-            wallpaper_apply_plan(env.os, env.desktop.as_deref(), &s.wallpaper.source).status_line,
-            s.wallpaper.source.describe(),
+            format!(
+                "{}; picture/solid/slideshow sources apply through the personalization backend",
+                wallpaper_apply_plan(env.os, env.desktop.as_deref(), &s.wallpaper.source)
+                    .status_line
+            ),
+            // The four names the core row offers (dispatch target);
+            // dawn/midnight stay model-only built-ins.
+            ["deep-sea", "sunset", "forest", "mono"]
+                .iter()
+                .map(|n| n.to_string())
+                .collect(),
+            match &s.wallpaper.source {
+                WallpaperSource::Builtin(name) => ["deep-sea", "sunset", "forest", "mono"]
+                    .iter()
+                    .position(|n| n == name)
+                    .unwrap_or(0),
+                _ => 0,
+            },
         ),
         choice(
             "personalization.wallpaper.fit",
@@ -4493,6 +4512,1129 @@ fn mutate(
 }
 
 // ---------------------------------------------------------------------
+// Backend executor: personalization apply (real, allowlisted argv)
+// ---------------------------------------------------------------------
+//
+// The model above stores choices; this section applies them to the
+// host desktop through stock unprivileged tools only, mirroring the
+// network/power/sound executors: argv arrays (never a shell), values
+// validated before they enter an argv, read-back verification where
+// the tool reports state, and honest Unavailable/Refused outcomes
+// instead of a fake "applied". Crabby's own Light/Dark/Glass chrome
+// is painted by the shell itself; what runs here is the *host*
+// desktop (GNOME/KDE/sway/Hyprland/feh on Linux, HKCU registry +
+// rundll32 refresh on Windows, `defaults`/`osascript` on macOS).
+// Glass has no host equivalent: it maps to the host dark preference
+// and the message says so. System leaves the host preference alone.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecStatus {
+    Applied,
+    Unavailable,
+    Failed,
+    Refused,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecOutcome {
+    pub status: ExecStatus,
+    pub message: String,
+    pub attempted: Vec<Vec<String>>,
+}
+
+impl ExecOutcome {
+    fn new(status: ExecStatus, message: String, attempted: Vec<Vec<String>>) -> Self {
+        Self {
+            status,
+            message,
+            attempted,
+        }
+    }
+    pub fn applied(&self) -> bool {
+        self.status == ExecStatus::Applied
+    }
+}
+
+pub const PERSONALIZATION_BACKEND_PROGRAMS: &[&str] = &[
+    "gsettings",
+    "plasma-apply-wallpaperimage",
+    "plasma-apply-colorscheme",
+    "kwriteconfig6",
+    "kwriteconfig5",
+    "swaymsg",
+    "hyprctl",
+    "feh",
+    "nitrogen",
+    "reg",
+    "rundll32",
+    "defaults",
+    "osascript",
+];
+
+type Runner<'a> = &'a dyn crate::settings_backends::CommandRunner;
+
+fn run_argv(
+    runner: Runner<'_>,
+    attempted: &mut Vec<Vec<String>>,
+    argv: &[&str],
+) -> Result<crate::settings_backends::CommandOutput, String> {
+    debug_assert!(PERSONALIZATION_BACKEND_PROGRAMS.contains(&argv[0]));
+    let owned: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+    attempted.push(owned.clone());
+    runner.run(&owned)
+}
+
+fn last_line(text: &str) -> String {
+    text.trim()
+        .lines()
+        .last()
+        .unwrap_or("no output")
+        .trim()
+        .to_string()
+}
+
+/// A path safe to hand to a desktop tool: absolute, bounded, no
+/// control characters or quote/backslash (the last two would break
+/// the fixed AppleScript template on macOS; argv tools do not need
+/// them either, and refusing beats escaping guesswork).
+fn valid_apply_path(path: &str) -> bool {
+    (path.starts_with('/') || (path.len() > 3 && path.as_bytes()[1] == b':'))
+        && path.len() <= 1024
+        && !path
+            .chars()
+            .any(|c| c.is_control() || c == '"' || c == '\\' && path.starts_with('/'))
+        && !path.contains('\n')
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b' ' | b'+'))
+}
+
+/// `file://` URI with percent-encoding for everything outside the
+/// unreserved set plus `/` (GNOME picture-uri wants a URI, and a
+/// raw space/`#` in a filename would silently point elsewhere).
+pub fn file_uri(path: &str) -> String {
+    let mut out = String::from("file://");
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// GNOME `accent-color` is a named enum, not a hex value: map to
+/// the nearest named accent and report the substitution honestly.
+pub fn gnome_accent_name(color: Rgb) -> &'static str {
+    const NAMED: &[(&str, Rgb)] = &[
+        ("blue", Rgb::new(0x35, 0x84, 0xe4)),
+        ("teal", Rgb::new(0x21, 0x90, 0xa4)),
+        ("green", Rgb::new(0x3a, 0x94, 0x4a)),
+        ("yellow", Rgb::new(0xc8, 0x88, 0x00)),
+        ("orange", Rgb::new(0xed, 0x5b, 0x00)),
+        ("red", Rgb::new(0xe6, 0x2d, 0x42)),
+        ("pink", Rgb::new(0xd5, 0x61, 0x99)),
+        ("purple", Rgb::new(0x91, 0x41, 0xac)),
+        ("slate", Rgb::new(0x6f, 0x83, 0x96)),
+    ];
+    NAMED
+        .iter()
+        .min_by_key(|(_, c)| {
+            let d = |a: u8, b: u8| (i32::from(a) - i32::from(b)).pow(2);
+            d(color.r, c.r) + d(color.g, c.g) + d(color.b, c.b)
+        })
+        .map(|(n, _)| *n)
+        .unwrap_or("blue")
+}
+
+/// macOS `AppleAccentColor` integer for the nearest system accent
+/// (-1 graphite, 0 red, 1 orange, 2 yellow, 3 green, 4 blue,
+/// 5 purple, 6 pink).
+pub fn macos_accent_code(color: Rgb) -> i32 {
+    const NAMED: &[(i32, Rgb)] = &[
+        (-1, Rgb::new(0x8e, 0x8e, 0x93)),
+        (0, Rgb::new(0xff, 0x3b, 0x30)),
+        (1, Rgb::new(0xff, 0x95, 0x00)),
+        (2, Rgb::new(0xff, 0xcc, 0x00)),
+        (3, Rgb::new(0x28, 0xcd, 0x41)),
+        (4, Rgb::new(0x00, 0x7a, 0xff)),
+        (5, Rgb::new(0xaf, 0x52, 0xde)),
+        (6, Rgb::new(0xff, 0x2d, 0x55)),
+    ];
+    NAMED
+        .iter()
+        .min_by_key(|(_, c)| {
+            let d = |a: u8, b: u8| (i32::from(a) - i32::from(b)).pow(2);
+            d(color.r, c.r) + d(color.g, c.g) + d(color.b, c.b)
+        })
+        .map(|(n, _)| *n)
+        .unwrap_or(4)
+}
+
+/// Windows `AccentColor` DWORD is ABGR with an opaque alpha byte.
+pub fn windows_accent_dword(color: Rgb) -> u32 {
+    0xFF00_0000 | (u32::from(color.b) << 16) | (u32::from(color.g) << 8) | u32::from(color.r)
+}
+
+fn gsettings_set(
+    runner: Runner<'_>,
+    attempted: &mut Vec<Vec<String>>,
+    schema: &str,
+    key: &str,
+    value: &str,
+) -> Result<(), String> {
+    match run_argv(runner, attempted, &["gsettings", "set", schema, key, value]) {
+        Ok(out) if out.success => Ok(()),
+        Ok(out) => Err(last_line(&out.stderr)),
+        Err(e) => Err(e),
+    }
+}
+
+fn gsettings_get(
+    runner: Runner<'_>,
+    attempted: &mut Vec<Vec<String>>,
+    schema: &str,
+    key: &str,
+) -> Option<String> {
+    match run_argv(runner, attempted, &["gsettings", "get", schema, key]) {
+        Ok(out) if out.success => Some(out.stdout.trim().trim_matches('\'').to_string()),
+        _ => None,
+    }
+}
+
+/// Apply the host light/dark preference. Glass maps to host dark
+/// (Crabby paints Glass itself); System is a deliberate no-op
+/// success only in the sense that nothing was asked of the host.
+pub fn apply_theme_with(runner: Runner<'_>, os: OsKind, theme: ThemeMode) -> ExecOutcome {
+    let mut attempted = Vec::new();
+    let dark = match theme {
+        ThemeMode::Dark | ThemeMode::Glass => true,
+        ThemeMode::Light => false,
+        ThemeMode::System => {
+            return ExecOutcome::new(
+                ExecStatus::Applied,
+                "Theme follows the system; host preference left unchanged".into(),
+                attempted,
+            )
+        }
+    };
+    let note = if theme == ThemeMode::Glass {
+        " (Glass is Crabby chrome; host set to dark)"
+    } else {
+        ""
+    };
+    match os {
+        OsKind::Linux => {
+            let scheme = if dark { "prefer-dark" } else { "prefer-light" };
+            // KDE first when its tool answers, else GNOME-family.
+            let kde_scheme = if dark { "BreezeDark" } else { "BreezeLight" };
+            if let Ok(out) = run_argv(
+                runner,
+                &mut attempted,
+                &["plasma-apply-colorscheme", kde_scheme],
+            ) {
+                if out.success {
+                    return ExecOutcome::new(
+                        ExecStatus::Applied,
+                        format!(
+                            "Host theme set to {kde_scheme} via plasma-apply-colorscheme{note}"
+                        ),
+                        attempted,
+                    );
+                }
+            }
+            match gsettings_set(
+                runner,
+                &mut attempted,
+                "org.gnome.desktop.interface",
+                "color-scheme",
+                scheme,
+            ) {
+                Ok(()) => {
+                    let back = gsettings_get(
+                        runner,
+                        &mut attempted,
+                        "org.gnome.desktop.interface",
+                        "color-scheme",
+                    );
+                    if back.as_deref() == Some(scheme) {
+                        ExecOutcome::new(
+                            ExecStatus::Applied,
+                            format!("Host theme set to {scheme} via gsettings (read back){note}"),
+                            attempted,
+                        )
+                    } else {
+                        ExecOutcome::new(
+                            ExecStatus::Failed,
+                            format!(
+                                "gsettings color-scheme read-back mismatch: wanted {scheme}, got {}",
+                                back.as_deref().unwrap_or("no answer")
+                            ),
+                            attempted,
+                        )
+                    }
+                }
+                Err(e) => ExecOutcome::new(
+                    ExecStatus::Unavailable,
+                    format!("no KDE/GNOME theme backend answered ({e}); host theme unchanged"),
+                    attempted,
+                ),
+            }
+        }
+        OsKind::Windows => {
+            let value = if dark { "0" } else { "1" };
+            for name in ["AppsUseLightTheme", "SystemUsesLightTheme"] {
+                match run_argv(
+                    runner,
+                    &mut attempted,
+                    &[
+                        "reg",
+                        "add",
+                        r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+                        "/v",
+                        name,
+                        "/t",
+                        "REG_DWORD",
+                        "/d",
+                        value,
+                        "/f",
+                    ],
+                ) {
+                    Ok(out) if out.success => {}
+                    Ok(out) => {
+                        return ExecOutcome::new(
+                            ExecStatus::Failed,
+                            format!("reg add {name} failed: {}", last_line(&out.stderr)),
+                            attempted,
+                        )
+                    }
+                    Err(e) => {
+                        return ExecOutcome::new(
+                            ExecStatus::Unavailable,
+                            format!("reg unavailable: {e}; host theme unchanged"),
+                            attempted,
+                        )
+                    }
+                }
+            }
+            ExecOutcome::new(
+                ExecStatus::Applied,
+                format!(
+                    "Windows {} theme written to HKCU Personalize{note}",
+                    if dark { "dark" } else { "light" }
+                ),
+                attempted,
+            )
+        }
+        OsKind::MacOs => {
+            let argv: Vec<&str> = if dark {
+                vec![
+                    "defaults",
+                    "write",
+                    "-g",
+                    "AppleInterfaceStyle",
+                    "-string",
+                    "Dark",
+                ]
+            } else {
+                vec!["defaults", "delete", "-g", "AppleInterfaceStyle"]
+            };
+            match run_argv(runner, &mut attempted, &argv) {
+                Ok(out) if out.success || !dark => ExecOutcome::new(
+                    ExecStatus::Applied,
+                    format!(
+                        "macOS {} appearance written via defaults{note}",
+                        if dark { "dark" } else { "light" }
+                    ),
+                    attempted,
+                ),
+                Ok(out) => ExecOutcome::new(
+                    ExecStatus::Failed,
+                    format!("defaults failed: {}", last_line(&out.stderr)),
+                    attempted,
+                ),
+                Err(e) => ExecOutcome::new(
+                    ExecStatus::Unavailable,
+                    format!("defaults unavailable: {e}; host theme unchanged"),
+                    attempted,
+                ),
+            }
+        }
+        OsKind::Other => ExecOutcome::new(
+            ExecStatus::Refused,
+            "no host theme backend known for this OS; Crabby chrome still follows the setting"
+                .into(),
+            attempted,
+        ),
+    }
+}
+
+/// Apply the accent colour to the host desktop (nearest named
+/// accent where the host only offers named accents).
+pub fn apply_accent_with(runner: Runner<'_>, os: OsKind, accent: Accent) -> ExecOutcome {
+    let mut attempted = Vec::new();
+    let color = accent.color();
+    match os {
+        OsKind::Linux => {
+            let name = gnome_accent_name(color);
+            match gsettings_set(
+                runner,
+                &mut attempted,
+                "org.gnome.desktop.interface",
+                "accent-color",
+                name,
+            ) {
+                Ok(()) => {
+                    let back = gsettings_get(
+                        runner,
+                        &mut attempted,
+                        "org.gnome.desktop.interface",
+                        "accent-color",
+                    );
+                    if back.as_deref() == Some(name) {
+                        ExecOutcome::new(
+                            ExecStatus::Applied,
+                            format!(
+                                "Host accent set to GNOME {name} (nearest to {color}, read back)"
+                            ),
+                            attempted,
+                        )
+                    } else {
+                        ExecOutcome::new(
+                            ExecStatus::Failed,
+                            format!(
+                                "gsettings accent-color read-back mismatch: wanted {name}, got {}",
+                                back.as_deref().unwrap_or("no answer")
+                            ),
+                            attempted,
+                        )
+                    }
+                }
+                Err(e) => ExecOutcome::new(
+                    ExecStatus::Unavailable,
+                    format!("gsettings accent-color unavailable ({e}); host accent unchanged"),
+                    attempted,
+                ),
+            }
+        }
+        OsKind::Windows => {
+            let dword = windows_accent_dword(color).to_string();
+            match run_argv(
+                runner,
+                &mut attempted,
+                &[
+                    "reg",
+                    "add",
+                    r"HKCU\Software\Microsoft\Windows\DWM",
+                    "/v",
+                    "AccentColor",
+                    "/t",
+                    "REG_DWORD",
+                    "/d",
+                    &dword,
+                    "/f",
+                ],
+            ) {
+                Ok(out) if out.success => ExecOutcome::new(
+                    ExecStatus::Applied,
+                    format!("Windows accent {color} written to HKCU DWM AccentColor"),
+                    attempted,
+                ),
+                Ok(out) => ExecOutcome::new(
+                    ExecStatus::Failed,
+                    format!("reg add AccentColor failed: {}", last_line(&out.stderr)),
+                    attempted,
+                ),
+                Err(e) => ExecOutcome::new(
+                    ExecStatus::Unavailable,
+                    format!("reg unavailable: {e}; host accent unchanged"),
+                    attempted,
+                ),
+            }
+        }
+        OsKind::MacOs => {
+            let code = macos_accent_code(color).to_string();
+            match run_argv(
+                runner,
+                &mut attempted,
+                &["defaults", "write", "-g", "AppleAccentColor", "-int", &code],
+            ) {
+                Ok(out) if out.success => ExecOutcome::new(
+                    ExecStatus::Applied,
+                    format!("macOS accent set via defaults AppleAccentColor={code} (nearest to {color})"),
+                    attempted,
+                ),
+                Ok(out) => ExecOutcome::new(
+                    ExecStatus::Failed,
+                    format!("defaults failed: {}", last_line(&out.stderr)),
+                    attempted,
+                ),
+                Err(e) => ExecOutcome::new(
+                    ExecStatus::Unavailable,
+                    format!("defaults unavailable: {e}; host accent unchanged"),
+                    attempted,
+                ),
+            }
+        }
+        OsKind::Other => ExecOutcome::new(
+            ExecStatus::Refused,
+            "no host accent backend known for this OS".into(),
+            attempted,
+        ),
+    }
+}
+
+fn gnome_picture_options(fit: WallpaperFit) -> &'static str {
+    match fit {
+        WallpaperFit::Fill | WallpaperFit::Span => "zoom",
+        WallpaperFit::Fit => "scaled",
+        WallpaperFit::Stretch => "stretched",
+        WallpaperFit::Tile => "wallpaper",
+        WallpaperFit::Center => "centered",
+    }
+}
+
+fn windows_wallpaper_style(fit: WallpaperFit) -> (&'static str, &'static str) {
+    // (WallpaperStyle, TileWallpaper)
+    match fit {
+        WallpaperFit::Fill => ("10", "0"),
+        WallpaperFit::Fit => ("6", "0"),
+        WallpaperFit::Stretch => ("2", "0"),
+        WallpaperFit::Tile => ("0", "1"),
+        WallpaperFit::Center => ("0", "0"),
+        WallpaperFit::Span => ("22", "0"),
+    }
+}
+
+/// Apply a wallpaper to the host desktop. Built-in gradients are
+/// Crabby-painted (Applied with that exact meaning); picture and
+/// solid sources go to the host tool for the detected desktop,
+/// with fallbacks; slideshow applies its first sorted image and
+/// says the rotation itself stays with Crabby.
+pub fn apply_wallpaper_with(
+    runner: Runner<'_>,
+    os: OsKind,
+    desktop: Option<&str>,
+    wallpaper: &WallpaperSettings,
+) -> ExecOutcome {
+    let mut attempted = Vec::new();
+    let (path, slideshow_note) = match &wallpaper.source {
+        WallpaperSource::Builtin(name) => {
+            return ExecOutcome::new(
+                ExecStatus::Applied,
+                format!("Built-in wallpaper {name} is painted by Crabby Shell itself"),
+                attempted,
+            )
+        }
+        WallpaperSource::SolidColor(color) => {
+            return apply_solid_wallpaper(runner, os, *color, attempted)
+        }
+        WallpaperSource::Picture(p) => (p.clone(), ""),
+        WallpaperSource::Slideshow { folder } => {
+            if !valid_apply_path(folder) {
+                return ExecOutcome::new(
+                    ExecStatus::Refused,
+                    "slideshow folder is not a safe absolute path; nothing applied".into(),
+                    attempted,
+                );
+            }
+            let mut images: Vec<String> = std::fs::read_dir(folder)
+                .map(|entries| {
+                    entries
+                        .filter_map(|e| e.ok())
+                        .map(|e| e.path())
+                        .filter(|p| {
+                            p.extension()
+                                .and_then(|x| x.to_str())
+                                .map(|x| {
+                                    matches!(
+                                        x.to_ascii_lowercase().as_str(),
+                                        "png" | "jpg" | "jpeg" | "webp" | "bmp"
+                                    )
+                                })
+                                .unwrap_or(false)
+                        })
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            images.sort();
+            match images.into_iter().next() {
+                Some(first) => (
+                    first,
+                    " (first slideshow image; rotation stays with Crabby)",
+                ),
+                None => {
+                    return ExecOutcome::new(
+                        ExecStatus::Unavailable,
+                        format!("no images found in slideshow folder {folder}; nothing applied"),
+                        attempted,
+                    )
+                }
+            }
+        }
+    };
+    if !valid_apply_path(&path) {
+        return ExecOutcome::new(
+            ExecStatus::Refused,
+            "wallpaper path is not a safe absolute path; nothing applied".into(),
+            attempted,
+        );
+    }
+    if !std::path::Path::new(&path).is_file() {
+        return ExecOutcome::new(
+            ExecStatus::Unavailable,
+            format!("wallpaper file {path} does not exist; nothing applied"),
+            attempted,
+        );
+    }
+    match os {
+        OsKind::Linux => {
+            let de = desktop.unwrap_or("").to_ascii_lowercase();
+            let uri = file_uri(&path);
+            // Ordered by detected desktop, each falling through on
+            // absence/failure so a misdetected session still lands.
+            let chain: Vec<(&str, Vec<String>)>;
+            let gnome = (
+                "gsettings",
+                vec![
+                    "gsettings".into(),
+                    "set".into(),
+                    "org.gnome.desktop.background".into(),
+                    "picture-uri".into(),
+                    uri.clone(),
+                ],
+            );
+            let kde = (
+                "plasma-apply-wallpaperimage",
+                vec!["plasma-apply-wallpaperimage".into(), path.clone()],
+            );
+            let sway_mode = match wallpaper.fit {
+                WallpaperFit::Fill | WallpaperFit::Span => "fill",
+                WallpaperFit::Fit => "fit",
+                WallpaperFit::Stretch => "stretch",
+                WallpaperFit::Tile => "tile",
+                WallpaperFit::Center => "center",
+            };
+            let sway = (
+                "swaymsg",
+                vec![
+                    "swaymsg".into(),
+                    "output".into(),
+                    "*".into(),
+                    "bg".into(),
+                    path.clone(),
+                    sway_mode.into(),
+                ],
+            );
+            let feh_flag = match wallpaper.fit {
+                WallpaperFit::Fill | WallpaperFit::Span => "--bg-fill",
+                WallpaperFit::Fit => "--bg-max",
+                WallpaperFit::Stretch => "--bg-scale",
+                WallpaperFit::Tile => "--bg-tile",
+                WallpaperFit::Center => "--bg-center",
+            };
+            let feh = ("feh", vec!["feh".into(), feh_flag.into(), path.clone()]);
+            if de.contains("kde") || de.contains("plasma") {
+                chain = vec![kde, gnome, feh];
+            } else if de.contains("sway") || de.contains("wlroots") {
+                chain = vec![sway, feh, gnome];
+            } else if de.contains("hyprland") {
+                chain = vec![
+                    (
+                        "hyprctl",
+                        vec![
+                            "hyprctl".into(),
+                            "hyprpaper".into(),
+                            "wallpaper".into(),
+                            format!(",{path}"),
+                        ],
+                    ),
+                    feh,
+                    gnome,
+                ];
+            } else {
+                chain = vec![gnome, kde, sway, feh];
+            }
+            let mut last = String::new();
+            for (tool, argv) in chain {
+                let refs: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
+                match run_argv(runner, &mut attempted, &refs) {
+                    Ok(out) if out.success => {
+                        if tool == "gsettings" {
+                            // Dark variant + fit + read-back.
+                            let _ = gsettings_set(
+                                runner,
+                                &mut attempted,
+                                "org.gnome.desktop.background",
+                                "picture-uri-dark",
+                                &uri,
+                            );
+                            let _ = gsettings_set(
+                                runner,
+                                &mut attempted,
+                                "org.gnome.desktop.background",
+                                "picture-options",
+                                gnome_picture_options(wallpaper.fit),
+                            );
+                            let back = gsettings_get(
+                                runner,
+                                &mut attempted,
+                                "org.gnome.desktop.background",
+                                "picture-uri",
+                            );
+                            if back.as_deref() != Some(uri.as_str()) {
+                                return ExecOutcome::new(
+                                    ExecStatus::Failed,
+                                    format!(
+                                        "gsettings picture-uri read-back mismatch: wanted {uri}, got {}",
+                                        back.as_deref().unwrap_or("no answer")
+                                    ),
+                                    attempted,
+                                );
+                            }
+                        }
+                        return ExecOutcome::new(
+                            ExecStatus::Applied,
+                            format!("Wallpaper applied via {tool}: {path}{slideshow_note}"),
+                            attempted,
+                        );
+                    }
+                    Ok(out) => last = last_line(&out.stderr),
+                    Err(e) => last = e,
+                }
+            }
+            ExecOutcome::new(
+                ExecStatus::Unavailable,
+                format!("no wallpaper backend answered ({last}); host wallpaper unchanged"),
+                attempted,
+            )
+        }
+        OsKind::Windows => {
+            let (style, tile) = windows_wallpaper_style(wallpaper.fit);
+            for (name, value) in [
+                ("Wallpaper", path.as_str()),
+                ("WallpaperStyle", style),
+                ("TileWallpaper", tile),
+            ] {
+                match run_argv(
+                    runner,
+                    &mut attempted,
+                    &[
+                        "reg",
+                        "add",
+                        r"HKCU\Control Panel\Desktop",
+                        "/v",
+                        name,
+                        "/t",
+                        "REG_SZ",
+                        "/d",
+                        value,
+                        "/f",
+                    ],
+                ) {
+                    Ok(out) if out.success => {}
+                    Ok(out) => {
+                        return ExecOutcome::new(
+                            ExecStatus::Failed,
+                            format!("reg add {name} failed: {}", last_line(&out.stderr)),
+                            attempted,
+                        )
+                    }
+                    Err(e) => {
+                        return ExecOutcome::new(
+                            ExecStatus::Unavailable,
+                            format!("reg unavailable: {e}; host wallpaper unchanged"),
+                            attempted,
+                        )
+                    }
+                }
+            }
+            // Refresh the desktop so the change shows without sign-out.
+            let _ = run_argv(
+                runner,
+                &mut attempted,
+                &["rundll32", "user32.dll,UpdatePerUserSystemParameters"],
+            );
+            ExecOutcome::new(
+                ExecStatus::Applied,
+                format!("Windows wallpaper written to HKCU Desktop and refreshed: {path}{slideshow_note}"),
+                attempted,
+            )
+        }
+        OsKind::MacOs => {
+            // Fixed template; path validated quote/backslash-free.
+            let script = format!(
+                "tell application \"System Events\" to tell every desktop to set picture to \"{path}\""
+            );
+            match run_argv(runner, &mut attempted, &["osascript", "-e", &script]) {
+                Ok(out) if out.success => ExecOutcome::new(
+                    ExecStatus::Applied,
+                    format!("macOS wallpaper set on every desktop via osascript: {path}{slideshow_note}"),
+                    attempted,
+                ),
+                Ok(out) => ExecOutcome::new(
+                    ExecStatus::Failed,
+                    format!("osascript failed: {}", last_line(&out.stderr)),
+                    attempted,
+                ),
+                Err(e) => ExecOutcome::new(
+                    ExecStatus::Unavailable,
+                    format!("osascript unavailable: {e}; host wallpaper unchanged"),
+                    attempted,
+                ),
+            }
+        }
+        OsKind::Other => ExecOutcome::new(
+            ExecStatus::Refused,
+            "no host wallpaper backend known for this OS".into(),
+            attempted,
+        ),
+    }
+}
+
+fn apply_solid_wallpaper(
+    runner: Runner<'_>,
+    os: OsKind,
+    color: Rgb,
+    mut attempted: Vec<Vec<String>>,
+) -> ExecOutcome {
+    match os {
+        OsKind::Linux => {
+            let hex = color.to_hex();
+            let set = gsettings_set(
+                runner,
+                &mut attempted,
+                "org.gnome.desktop.background",
+                "primary-color",
+                &hex,
+            )
+            .and_then(|()| {
+                gsettings_set(
+                    runner,
+                    &mut attempted,
+                    "org.gnome.desktop.background",
+                    "picture-options",
+                    "none",
+                )
+            });
+            match set {
+                Ok(()) => ExecOutcome::new(
+                    ExecStatus::Applied,
+                    format!("Solid wallpaper {hex} applied via gsettings"),
+                    attempted,
+                ),
+                Err(e) => ExecOutcome::new(
+                    ExecStatus::Unavailable,
+                    format!(
+                        "gsettings unavailable ({e}); Crabby still paints the solid colour itself"
+                    ),
+                    attempted,
+                ),
+            }
+        }
+        OsKind::Windows => {
+            // Desktop BackgroundColor is "R G B" under HKCU\Control Panel\Colors.
+            let value = format!("{} {} {}", color.r, color.g, color.b);
+            match run_argv(
+                runner,
+                &mut attempted,
+                &[
+                    "reg",
+                    "add",
+                    r"HKCU\Control Panel\Colors",
+                    "/v",
+                    "Background",
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    &value,
+                    "/f",
+                ],
+            ) {
+                Ok(out) if out.success => ExecOutcome::new(
+                    ExecStatus::Applied,
+                    format!("Windows desktop background colour set to {value} (shows where no picture covers it)"),
+                    attempted,
+                ),
+                Ok(out) => ExecOutcome::new(
+                    ExecStatus::Failed,
+                    format!("reg add Background failed: {}", last_line(&out.stderr)),
+                    attempted,
+                ),
+                Err(e) => ExecOutcome::new(
+                    ExecStatus::Unavailable,
+                    format!("reg unavailable: {e}; host background unchanged"),
+                    attempted,
+                ),
+            }
+        }
+        OsKind::MacOs => ExecOutcome::new(
+            ExecStatus::Refused,
+            "macOS has no stock solid-colour desktop command; Crabby paints it on its own surface"
+                .into(),
+            attempted,
+        ),
+        OsKind::Other => ExecOutcome::new(
+            ExecStatus::Refused,
+            "no host wallpaper backend known for this OS".into(),
+            attempted,
+        ),
+    }
+}
+
+/// Apply cursor theme/size (Linux gsettings + KDE config; Windows
+/// base size; macOS refuses — no public cursor-theme API).
+pub fn apply_cursor_with(runner: Runner<'_>, os: OsKind, cursor: &CursorSettings) -> ExecOutcome {
+    let mut attempted = Vec::new();
+    if !valid_name(&cursor.theme) {
+        return ExecOutcome::new(
+            ExecStatus::Refused,
+            "cursor theme name has an unsafe shape; nothing applied".into(),
+            attempted,
+        );
+    }
+    let size = cursor.snapped_size_px().to_string();
+    match os {
+        OsKind::Linux => {
+            let gnome = gsettings_set(
+                runner,
+                &mut attempted,
+                "org.gnome.desktop.interface",
+                "cursor-theme",
+                &cursor.theme,
+            )
+            .and_then(|()| {
+                gsettings_set(
+                    runner,
+                    &mut attempted,
+                    "org.gnome.desktop.interface",
+                    "cursor-size",
+                    &size,
+                )
+            });
+            match gnome {
+                Ok(()) => ExecOutcome::new(
+                    ExecStatus::Applied,
+                    format!(
+                        "Cursor {} at {}px applied via gsettings (new sessions; running apps may keep the old cursor)",
+                        cursor.theme, size
+                    ),
+                    attempted,
+                ),
+                Err(e) => {
+                    // KDE fallback: kcminputrc Mouse cursorTheme/cursorSize.
+                    for tool in ["kwriteconfig6", "kwriteconfig5"] {
+                        let theme_argv = [
+                            tool,
+                            "--file",
+                            "kcminputrc",
+                            "--group",
+                            "Mouse",
+                            "--key",
+                            "cursorTheme",
+                            cursor.theme.as_str(),
+                        ];
+                        if let Ok(out) = run_argv(runner, &mut attempted, &theme_argv) {
+                            if out.success {
+                                let _ = run_argv(
+                                    runner,
+                                    &mut attempted,
+                                    &[
+                                        tool,
+                                        "--file",
+                                        "kcminputrc",
+                                        "--group",
+                                        "Mouse",
+                                        "--key",
+                                        "cursorSize",
+                                        &size,
+                                    ],
+                                );
+                                return ExecOutcome::new(
+                                    ExecStatus::Applied,
+                                    format!(
+                                        "Cursor {} at {}px written to kcminputrc via {tool} (applies on next login)",
+                                        cursor.theme, size
+                                    ),
+                                    attempted,
+                                );
+                            }
+                        }
+                    }
+                    ExecOutcome::new(
+                        ExecStatus::Unavailable,
+                        format!("no cursor backend answered ({e}); host cursor unchanged"),
+                        attempted,
+                    )
+                }
+            }
+        }
+        OsKind::Windows => match run_argv(
+            runner,
+            &mut attempted,
+            &[
+                "reg",
+                "add",
+                r"HKCU\Control Panel\Cursors",
+                "/v",
+                "CursorBaseSize",
+                "/t",
+                "REG_DWORD",
+                "/d",
+                &size,
+                "/f",
+            ],
+        ) {
+            Ok(out) if out.success => ExecOutcome::new(
+                ExecStatus::Applied,
+                format!("Windows cursor base size set to {size}px (theme scheme left to Windows)"),
+                attempted,
+            ),
+            Ok(out) => ExecOutcome::new(
+                ExecStatus::Failed,
+                format!("reg add CursorBaseSize failed: {}", last_line(&out.stderr)),
+                attempted,
+            ),
+            Err(e) => ExecOutcome::new(
+                ExecStatus::Unavailable,
+                format!("reg unavailable: {e}; host cursor unchanged"),
+                attempted,
+            ),
+        },
+        OsKind::MacOs => ExecOutcome::new(
+            ExecStatus::Refused,
+            "macOS has no public cursor theme/size command; setting stored for Crabby surfaces"
+                .into(),
+            attempted,
+        ),
+        OsKind::Other => ExecOutcome::new(
+            ExecStatus::Refused,
+            "no host cursor backend known for this OS".into(),
+            attempted,
+        ),
+    }
+}
+
+/// Apply font family/size + text scaling (GNOME gsettings; other
+/// hosts refuse honestly rather than writing unverifiable keys).
+pub fn apply_font_with(runner: Runner<'_>, os: OsKind, font: &FontSettings) -> ExecOutcome {
+    let mut attempted = Vec::new();
+    if !valid_name(&font.family) || !valid_name(&font.monospace_family) {
+        return ExecOutcome::new(
+            ExecStatus::Refused,
+            "font family name has an unsafe shape; nothing applied".into(),
+            attempted,
+        );
+    }
+    match os {
+        OsKind::Linux => {
+            let size = font.size_pt();
+            let ui_font = format!("{} {}", font.family, trim_float(size));
+            let mono_font = format!("{} {}", font.monospace_family, trim_float(size));
+            let scale = trim_float(f32::from(font.text_scale_pct) / 100.0);
+            let result = gsettings_set(
+                runner,
+                &mut attempted,
+                "org.gnome.desktop.interface",
+                "font-name",
+                &ui_font,
+            )
+            .and_then(|()| {
+                gsettings_set(
+                    runner,
+                    &mut attempted,
+                    "org.gnome.desktop.interface",
+                    "monospace-font-name",
+                    &mono_font,
+                )
+            })
+            .and_then(|()| {
+                gsettings_set(
+                    runner,
+                    &mut attempted,
+                    "org.gnome.desktop.interface",
+                    "text-scaling-factor",
+                    &scale,
+                )
+            });
+            match result {
+                Ok(()) => ExecOutcome::new(
+                    ExecStatus::Applied,
+                    format!("Host font {ui_font}, mono {mono_font}, text scale {scale} applied via gsettings"),
+                    attempted,
+                ),
+                Err(e) => ExecOutcome::new(
+                    ExecStatus::Unavailable,
+                    format!("gsettings font keys unavailable ({e}); host font unchanged"),
+                    attempted,
+                ),
+            }
+        }
+        OsKind::Windows | OsKind::MacOs | OsKind::Other => ExecOutcome::new(
+            ExecStatus::Refused,
+            "no stock host font command on this OS; Crabby chrome uses the setting itself".into(),
+            attempted,
+        ),
+    }
+}
+
+fn trim_float(v: f32) -> String {
+    let s = format!("{v:.2}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// Apply the whole personalization model: theme, accent,
+/// wallpaper, cursor, font. Partial success is reported as such
+/// (Failed only when nothing applied; the message names each leg).
+pub fn apply_personalization_with(
+    runner: Runner<'_>,
+    os: OsKind,
+    desktop: Option<&str>,
+    settings: &PersonalizationSettings,
+) -> ExecOutcome {
+    let legs = [
+        ("theme", apply_theme_with(runner, os, settings.theme)),
+        ("accent", apply_accent_with(runner, os, settings.accent)),
+        (
+            "wallpaper",
+            apply_wallpaper_with(runner, os, desktop, &settings.wallpaper),
+        ),
+        ("cursor", apply_cursor_with(runner, os, &settings.cursor)),
+        ("font", apply_font_with(runner, os, &settings.font)),
+    ];
+    let applied = legs.iter().filter(|(_, o)| o.applied()).count();
+    let attempted: Vec<Vec<String>> = legs.iter().flat_map(|(_, o)| o.attempted.clone()).collect();
+    let detail = legs
+        .iter()
+        .map(|(name, o)| format!("{name}: {}", o.message))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let status = if applied == legs.len() {
+        ExecStatus::Applied
+    } else if applied == 0 {
+        ExecStatus::Unavailable
+    } else {
+        ExecStatus::Failed
+    };
+    ExecOutcome::new(
+        status,
+        format!(
+            "Personalization {applied}/{} applied — {detail}",
+            legs.len()
+        ),
+        attempted,
+    )
+}
+
+// ---------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------
 
@@ -5194,5 +6336,314 @@ mod tests {
         s.reset_section(Section::All);
         assert_eq!(s, PersonalizationSettings::default());
         assert_eq!(Section::parse("layout"), Some(Section::StartAndTaskbar));
+    }
+}
+
+#[cfg(test)]
+mod exec_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, MockRunner};
+
+    #[test]
+    fn file_uri_encodes_and_accent_maps() {
+        assert_eq!(
+            file_uri("/home/a/My Pic #1.png"),
+            "file:///home/a/My%20Pic%20%231.png"
+        );
+        assert_eq!(gnome_accent_name(Rgb::new(0x2f, 0x7d, 0xf6)), "blue");
+        assert_eq!(gnome_accent_name(Rgb::new(0xf0, 0x64, 0x23)), "orange");
+        assert_eq!(macos_accent_code(Rgb::new(0x00, 0x7a, 0xff)), 4);
+        assert_eq!(
+            windows_accent_dword(Rgb::new(0x11, 0x22, 0x33)),
+            0xFF33_2211
+        );
+    }
+
+    #[test]
+    fn theme_gnome_read_back_and_mismatch() {
+        let runner = MockRunner::new()
+            .on(
+                &[
+                    "gsettings",
+                    "set",
+                    "org.gnome.desktop.interface",
+                    "color-scheme",
+                    "prefer-dark",
+                ],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &[
+                    "gsettings",
+                    "get",
+                    "org.gnome.desktop.interface",
+                    "color-scheme",
+                ],
+                CommandOutput::ok("'prefer-dark'\n"),
+            );
+        let out = apply_theme_with(&runner, OsKind::Linux, ThemeMode::Dark);
+        assert!(out.applied(), "{}", out.message);
+        // Glass maps to host dark and says so.
+        let out = apply_theme_with(&runner, OsKind::Linux, ThemeMode::Glass);
+        assert!(out.applied() && out.message.contains("Glass is Crabby chrome"));
+        // System never touches the host.
+        let out = apply_theme_with(&MockRunner::new(), OsKind::Linux, ThemeMode::System);
+        assert!(out.applied() && out.attempted.is_empty());
+        // Read-back mismatch is Failed, not applied.
+        let bad = MockRunner::new()
+            .on(
+                &[
+                    "gsettings",
+                    "set",
+                    "org.gnome.desktop.interface",
+                    "color-scheme",
+                    "prefer-light",
+                ],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &[
+                    "gsettings",
+                    "get",
+                    "org.gnome.desktop.interface",
+                    "color-scheme",
+                ],
+                CommandOutput::ok("'prefer-dark'\n"),
+            );
+        assert_eq!(
+            apply_theme_with(&bad, OsKind::Linux, ThemeMode::Light).status,
+            ExecStatus::Failed
+        );
+        // No backend at all: Unavailable.
+        assert_eq!(
+            apply_theme_with(&MockRunner::new(), OsKind::Linux, ThemeMode::Dark).status,
+            ExecStatus::Unavailable
+        );
+    }
+
+    #[test]
+    fn theme_windows_macos_argv() {
+        let runner = MockRunner::new()
+            .on(
+                &[
+                    "reg",
+                    "add",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+                    "/v",
+                    "AppsUseLightTheme",
+                    "/t",
+                    "REG_DWORD",
+                    "/d",
+                    "0",
+                    "/f",
+                ],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &[
+                    "reg",
+                    "add",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+                    "/v",
+                    "SystemUsesLightTheme",
+                    "/t",
+                    "REG_DWORD",
+                    "/d",
+                    "0",
+                    "/f",
+                ],
+                CommandOutput::ok(""),
+            );
+        assert!(apply_theme_with(&runner, OsKind::Windows, ThemeMode::Dark).applied());
+        let mac = MockRunner::new().on(
+            &[
+                "defaults",
+                "write",
+                "-g",
+                "AppleInterfaceStyle",
+                "-string",
+                "Dark",
+            ],
+            CommandOutput::ok(""),
+        );
+        assert!(apply_theme_with(&mac, OsKind::MacOs, ThemeMode::Dark).applied());
+        assert_eq!(
+            apply_theme_with(&MockRunner::new(), OsKind::Other, ThemeMode::Dark).status,
+            ExecStatus::Refused
+        );
+    }
+
+    #[test]
+    fn wallpaper_picture_gnome_and_refusals() {
+        let dir = std::env::temp_dir().join(format!("crabby-pers-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("wall pic.png");
+        std::fs::write(&img, b"png").unwrap();
+        let path = img.to_string_lossy().into_owned();
+        let uri = file_uri(&path);
+        let runner = MockRunner::new()
+            .on(
+                &[
+                    "gsettings",
+                    "set",
+                    "org.gnome.desktop.background",
+                    "picture-uri",
+                    &uri,
+                ],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &[
+                    "gsettings",
+                    "set",
+                    "org.gnome.desktop.background",
+                    "picture-uri-dark",
+                    &uri,
+                ],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &[
+                    "gsettings",
+                    "set",
+                    "org.gnome.desktop.background",
+                    "picture-options",
+                    "zoom",
+                ],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &[
+                    "gsettings",
+                    "get",
+                    "org.gnome.desktop.background",
+                    "picture-uri",
+                ],
+                CommandOutput::ok(format!("'{uri}'\n")),
+            );
+        let mut wp = WallpaperSettings::default();
+        wp.source = WallpaperSource::Picture(path.clone());
+        let out = apply_wallpaper_with(&runner, OsKind::Linux, Some("GNOME"), &wp);
+        assert!(out.applied(), "{}", out.message);
+        // Missing file / unsafe path never reach a tool.
+        wp.source = WallpaperSource::Picture("/nope/missing.png".into());
+        assert_eq!(
+            apply_wallpaper_with(&MockRunner::new(), OsKind::Linux, None, &wp).status,
+            ExecStatus::Unavailable
+        );
+        wp.source = WallpaperSource::Picture("relative.png".into());
+        assert_eq!(
+            apply_wallpaper_with(&MockRunner::new(), OsKind::Linux, None, &wp).status,
+            ExecStatus::Refused
+        );
+        // Built-in is Crabby-painted; solid goes to gsettings.
+        wp.source = WallpaperSource::Builtin("deep-sea".into());
+        let out = apply_wallpaper_with(&MockRunner::new(), OsKind::Linux, None, &wp);
+        assert!(out.applied() && out.attempted.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn accent_cursor_font_and_whole_apply() {
+        let runner = MockRunner::new()
+            .on(
+                &[
+                    "gsettings",
+                    "set",
+                    "org.gnome.desktop.interface",
+                    "accent-color",
+                    "orange",
+                ],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &[
+                    "gsettings",
+                    "get",
+                    "org.gnome.desktop.interface",
+                    "accent-color",
+                ],
+                CommandOutput::ok("'orange'\n"),
+            )
+            .on(
+                &[
+                    "gsettings",
+                    "set",
+                    "org.gnome.desktop.interface",
+                    "cursor-theme",
+                    "Adwaita",
+                ],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &[
+                    "gsettings",
+                    "set",
+                    "org.gnome.desktop.interface",
+                    "cursor-size",
+                    "32",
+                ],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &[
+                    "gsettings",
+                    "set",
+                    "org.gnome.desktop.interface",
+                    "font-name",
+                    "Inter 11",
+                ],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &[
+                    "gsettings",
+                    "set",
+                    "org.gnome.desktop.interface",
+                    "monospace-font-name",
+                    "JetBrains Mono 11",
+                ],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &[
+                    "gsettings",
+                    "set",
+                    "org.gnome.desktop.interface",
+                    "text-scaling-factor",
+                    "1",
+                ],
+                CommandOutput::ok(""),
+            );
+        assert!(apply_accent_with(&runner, OsKind::Linux, Accent::default()).applied());
+        let mut cursor = CursorSettings::default();
+        cursor.theme = "Adwaita".into();
+        cursor.size_px = 32;
+        assert!(apply_cursor_with(&runner, OsKind::Linux, &cursor).applied());
+        assert!(apply_font_with(&runner, OsKind::Linux, &FontSettings::default()).applied());
+        // Crafted names refuse before any argv.
+        cursor.theme = "--help".into();
+        assert_eq!(
+            apply_cursor_with(&MockRunner::new(), OsKind::Linux, &cursor).status,
+            ExecStatus::Refused
+        );
+        assert_eq!(
+            apply_cursor_with(
+                &MockRunner::new(),
+                OsKind::MacOs,
+                &CursorSettings::default()
+            )
+            .status,
+            ExecStatus::Refused
+        );
+        // Whole-model apply reports partial honestly.
+        let out = apply_personalization_with(
+            &MockRunner::new(),
+            OsKind::Linux,
+            Some("GNOME"),
+            &PersonalizationSettings::default(),
+        );
+        assert_eq!(out.status, ExecStatus::Failed);
+        assert!(out.message.contains("1/5 applied"), "{}", out.message);
     }
 }

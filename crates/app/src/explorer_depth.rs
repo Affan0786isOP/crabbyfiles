@@ -2407,6 +2407,52 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
                 always: true,
             });
         }
+        "trash" => {
+            // Trash browser seeded directly (no filesystem in
+            // the render harness): two items, one whose
+            // original spot is occupied again.
+            let entry = |name: &str, original: &str, bytes: u64, date: &str, occupied: bool| {
+                crabby_core::TrashEntry {
+                    item: crabby_core::TrashItem {
+                        name: name.to_string(),
+                        trashed_path: root.join("Trash/files").join(name),
+                        original_path: PathBuf::from(original),
+                        deletion_date: date.to_string(),
+                        is_dir: false,
+                    },
+                    size: crabby_core::TrashSize {
+                        bytes,
+                        files: 1,
+                        dirs: 0,
+                        truncated: false,
+                    },
+                    deleted_unix: crabby_core::parse_deletion_date(date),
+                    original_occupied: occupied,
+                }
+            };
+            app.trash_dlg = Some(crate::trash_ui::TrashDlg {
+                entries: vec![
+                    entry(
+                        "report.pdf",
+                        "/home/user/Documents/report.pdf",
+                        2_400_000,
+                        "2026-12-18T09:15:00",
+                        true,
+                    ),
+                    entry(
+                        "notes.txt.2",
+                        "/home/user/notes.txt",
+                        3_120,
+                        "2026-12-17T21:40:00",
+                        false,
+                    ),
+                ],
+                selected: 0,
+                scroll: 0,
+                confirm: None,
+                note: String::new(),
+            });
+        }
         _ => return false,
     }
     let mut fb = Framebuffer::new(w as u32, h as u32);
