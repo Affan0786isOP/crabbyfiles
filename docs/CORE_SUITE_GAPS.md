@@ -8,6 +8,43 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Closed 2026-12-19 (Mail/Calendar Leap-30, chief)
+
+- Mail: mailing-list actions (`src/leap30.rs` +
+  `src/leap30_gui.rs`: RFC 2369 List-Post/Help/Subscribe
+  added to existing List-Id/Unsubscribe storage, RFC 8058
+  one-click exact POST plan with explicit exact-host
+  confirmation, mailto drafts, HTTP/exotic refused, never
+  auto-unsubscribe, live POST session-gated/not sent from
+  dialog); Autocrypt Level 1 readiness (header/gossip
+  summaries over existing harvest/peer state, secret
+  keydata refused, unverified, stale/gossip-only flagged);
+  compose crypto readiness/plan (PGP/S-MIME matrix,
+  downgrade blocked until explicit plaintext confirm,
+  subject-protection plan, secret-free draft state; PGP
+  existing verified path, S/MIME compose plan-only).
+  Calendar: scheduling polls (local votes/tally/best slot,
+  timezone display, deadline/reminder plan, JSON
+  export/import, confirmed finalize to real event, no
+  invitations sent); event templates + duplication
+  (library, confirmed apply, single/series duplicate with
+  shift, JSON validation, meta persistence re-validated;
+  template recurrence is simple freq/interval/count);
+  recurring occurrence scope editor (this/following/
+  series, EXDATE+RECURRENCE-ID, split COUNT/UNTIL, fresh
+  UID, exception list/revert, ICS round-trip; GUI edit
+  apply is a location-change demonstration over the full
+  model). Nine agent verbs (Mail 3 assess/plan, Calendar
+  6; poll_finalize always-confirm, scope apply not
+  exposed; sensitive where personal; P1 pin 342 -> 351).
+  Audit note: Autocrypt harvest, PGP compose, exception
+  detach/cancel/restore and series split already existed;
+  Leap-30 built the missing surfaces/plans over them, no
+  wholesale substitution. Still open: live list endpoints,
+  real Autocrypt peers, S/MIME/PGP interop, live poll
+  invitees, provider recurrence interop, real-desktop
+  proof (TESTING_BACKLOG).
+
 ## Closed 2026-12-19 (Mail/Calendar Leap-29, chief)
 
 - Mail: ManageSieve RFC 5804 client

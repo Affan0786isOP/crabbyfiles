@@ -215,6 +215,9 @@ pub struct AgentApi {
     /// keyring file or a passphrase itself, and secret-key
     /// export/generation are deliberately not agent verbs.
     pub keyring: Keyring,
+    /// Autocrypt peer state (Leap-30). Host-loaded; keys unverified, no private material.
+    pub autocrypt_peers: crate::pgp_surface::AutocryptPeers,
+    pub autocrypt_own_prefer_encrypt: bool,
     /// Drafts queued through this API, in queue order. Their
     /// messages also sit in the account Outbox folder, labelled
     /// queued; nothing here has been sent.
@@ -244,6 +247,8 @@ impl AgentApi {
         Self {
             store,
             keyring: Keyring::new(),
+            autocrypt_peers: crate::pgp_surface::AutocryptPeers::new(),
+            autocrypt_own_prefer_encrypt: false,
             outbox: Vec::new(),
             permissions,
             next_draft: 1,
@@ -273,6 +278,16 @@ impl AgentApi {
     /// Attach a host-loaded OpenPGP keyring (builder).
     pub fn with_keyring(mut self, keyring: Keyring) -> Self {
         self.keyring = keyring;
+        self
+    }
+
+    pub fn with_autocrypt(
+        mut self,
+        peers: crate::pgp_surface::AutocryptPeers,
+        own_prefer_encrypt: bool,
+    ) -> Self {
+        self.autocrypt_peers = peers;
+        self.autocrypt_own_prefer_encrypt = own_prefer_encrypt;
         self
     }
 
@@ -2432,6 +2447,149 @@ impl AgentApi {
         Ok(report)
     }
 
+    /// Mailing-list assessment (Leap-30, RFC 2369/2919/8058):
+    /// List-Id/Post/Help/Subscribe/Unsubscribe targets with
+    /// per-action plans and the exact one-click POST plan.
+    /// Assess/plan only: nothing is fetched, followed, posted,
+    /// or unsubscribed by this verb; the GUI confirm dialog
+    /// owns any live send.
+    pub fn mailing_list_assess(
+        &mut self,
+        id: &str,
+        now: i64,
+    ) -> Result<
+        (
+            crate::leap30::MailingListInfo,
+            Vec<crate::leap30::ListActionPlan>,
+            Option<crate::leap30::OneClickPlan>,
+        ),
+        String,
+    > {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "mailing_list_assess",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let msg = self
+            .store
+            .message(id)
+            .cloned()
+            .ok_or_else(|| format!("no message {id}"))?;
+        let info = crate::leap30::assess_mailing_list(&msg);
+        let plans = crate::leap30::list_action_plans(&info);
+        let one_click = crate::leap30::plan_one_click_unsubscribe(&info);
+        self.log(
+            now,
+            "mailing_list_assess",
+            format!(
+                "{} ({} plan(s); nothing fetched or sent)",
+                info.summary(),
+                plans.len()
+            ),
+            true,
+            "read-only assessment",
+        );
+        Ok((info, plans, one_click))
+    }
+
+    /// Autocrypt readiness (Leap-30): per-recipient peer
+    /// state (mutual/nopreference/gossip-only/stale/missing),
+    /// freshness, usable-key check, and the Level 1
+    /// recommendation. Assess only; harvested keys are
+    /// unverified and no private key material is held here.
+    pub fn autocrypt_assess(
+        &mut self,
+        recipients: &[String],
+        now: i64,
+    ) -> Result<crate::leap30::AutocryptReadiness, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "autocrypt_assess",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let readiness = crate::leap30::assess_autocrypt_readiness(
+            recipients,
+            self.autocrypt_own_prefer_encrypt,
+            &self.keyring,
+            &self.autocrypt_peers,
+            now,
+        );
+        self.log(
+            now,
+            "autocrypt_assess",
+            readiness.summary(),
+            true,
+            "read-only assessment",
+        );
+        Ok(readiness)
+    }
+
+    /// Compose crypto plan (Leap-30): per-recipient PGP /
+    /// S/MIME readiness matrix, sign-only vs encrypt+sign
+    /// decision, plaintext-downgrade recipients, and the
+    /// subject-protection header plan. Plan only: any
+    /// send-affecting change is always-confirm in the GUI,
+    /// and S/MIME compose is labelled plan-only.
+    pub fn compose_crypto_plan(
+        &mut self,
+        recipients: &[String],
+        want_sign: bool,
+        want_encrypt: bool,
+        protect_subject: bool,
+        subject: &str,
+        now: i64,
+    ) -> Result<crate::leap30::ComposeCryptoPlan, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "compose_crypto_plan",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let rows = crate::leap30::compose_crypto_inputs(
+            recipients,
+            &self.keyring,
+            &self.autocrypt_peers,
+            &[],
+            now,
+        );
+        let own_signing_ready = self
+            .keyring
+            .keys
+            .iter()
+            .any(|k| k.trust == crate::openpgp::KeyTrust::Own && k.has_secret());
+        let plan = crate::leap30::plan_compose_crypto(
+            rows,
+            want_sign,
+            want_encrypt,
+            own_signing_ready,
+            subject,
+            protect_subject,
+            &[],
+        );
+        self.log(
+            now,
+            "compose_crypto_plan",
+            plan.summary(),
+            true,
+            "read-only plan; nothing signed, encrypted, or sent",
+        );
+        Ok(plan)
+    }
+
     /// CardDAV configuration status (Leap-26). Status only:
     /// this facade holds no password and no transport, so
     /// live sync stays in the GUI Contacts dialog. The
@@ -2925,6 +3083,27 @@ impl AgentApi {
             info(
                 "duplicate_assess",
                 "Assess exact and near-duplicate message groups with a keep recommendation (assess-only; nothing moved or deleted)",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "mailing_list_assess",
+                "Assess RFC 2369/2919/8058 mailing-list headers with per-action plans and exact one-click POST plan; assess/plan only, nothing fetched, followed, posted, or unsubscribed",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "autocrypt_assess",
+                "Assess Autocrypt Level 1 peer readiness per recipient (mutual/nopreference/gossip-only/stale/missing, freshness, usable key); assess only, keys unverified",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "compose_crypto_plan",
+                "Plan compose crypto: per-recipient PGP/S-MIME readiness matrix, sign-only vs encrypt+sign, downgrade recipients, subject-protection header plan; plan only, send-affecting change always-confirm in GUI, S/MIME compose plan-only",
                 p.can_read,
                 false,
                 read_reason.clone(),

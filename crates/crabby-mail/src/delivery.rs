@@ -274,6 +274,9 @@ mod tests {
             report_body: report.map(|s| s.to_string()),
             tnef_summary: None,
             smime_summary: None,
+            list_post: None,
+            list_help: None,
+            list_subscribe: None,
         }
     }
 

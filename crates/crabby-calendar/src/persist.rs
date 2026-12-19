@@ -206,6 +206,13 @@ pub struct StoreMeta {
     /// (`WebCalSubscription::serialize_all`); empty = none.
     /// URLs are credential-free by construction.
     pub webcal_subscriptions: String,
+    /// Leap-30 scheduling polls as JSON
+    /// (`leap30::serialize_polls`); empty = none. Re-validated
+    /// on load; invalid rows are dropped, never fatal.
+    pub polls_json: String,
+    /// Leap-30 event templates as JSON
+    /// (`leap30::serialize_templates`); empty = none.
+    pub templates_json: String,
 }
 
 impl Default for StoreMeta {
@@ -221,6 +228,8 @@ impl Default for StoreMeta {
             journal_ics: String::new(),
             presence_publish: String::new(),
             webcal_subscriptions: String::new(),
+            polls_json: String::new(),
+            templates_json: String::new(),
         }
     }
 }
@@ -309,6 +318,15 @@ pub fn serialize_store_with_meta(store: &CalendarStore, meta: &StoreMeta) -> Str
         out.push_str(&format!(
             "meta-webcal\t{}\n",
             escape(&meta.webcal_subscriptions)
+        ));
+    }
+    if !meta.polls_json.is_empty() {
+        out.push_str(&format!("meta-polls\t{}\n", escape(&meta.polls_json)));
+    }
+    if !meta.templates_json.is_empty() {
+        out.push_str(&format!(
+            "meta-templates\t{}\n",
+            escape(&meta.templates_json)
         ));
     }
     if !meta.reminder_state.is_empty() {
@@ -681,6 +699,18 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                 // credential-bearing or plain-HTTP feed in.
                 let subs = crate::webcal::WebCalSubscription::parse_all(&text);
                 meta.webcal_subscriptions = crate::webcal::WebCalSubscription::serialize_all(&subs);
+            }
+            "meta-polls" if fields.len() == 2 => {
+                let text = unescape(fields[1]).map_err(&at)?;
+                // Re-validated on load: only polls that pass
+                // validation survive a hand-edited store.
+                let polls = crate::leap30::parse_polls(&text);
+                meta.polls_json = crate::leap30::serialize_polls(&polls);
+            }
+            "meta-templates" if fields.len() == 2 => {
+                let text = unescape(fields[1]).map_err(&at)?;
+                let templates = crate::leap30::parse_templates(&text);
+                meta.templates_json = crate::leap30::serialize_templates(&templates);
             }
             "meta-reminders" if fields.len() == 2 => {
                 meta.reminder_state = unescape(fields[1]).map_err(&at)?;
@@ -1727,6 +1757,23 @@ mod tests {
                 "crabby-presence-publish 1\nenabled|1\naudience|team\nlocation|1\nfocus|0\nfocus-labels|0\nooo|0\nooo-message|0\ndelegate|0\nfreebusy|0\nhorizon|14\nexpires|\n".into(),
             webcal_subscriptions:
                 "webcal-1\tHolidays\thttps://example.com/h.ics\t\t\t3600\t\t\t0".into(),
+            polls_json: crate::leap30::serialize_polls(&[crate::leap30::SchedulingPoll {
+                id: "poll-1".into(),
+                title: "Design review".into(),
+                organizer: "me@example.com".into(),
+                invitees: vec!["sam@example.com".into()],
+                slots: vec![crate::leap30::PollSlot {
+                    id: "s1".into(),
+                    start_unix: 1_800_000_000,
+                    end_unix: 1_800_003_600,
+                }],
+                votes: Vec::new(),
+                deadline_unix: None,
+                status: crate::leap30::PollStatus::Open,
+                finalized_event_id: None,
+                finalized_slot_id: None,
+            }]),
+            templates_json: String::new(),
         };
         let (back, back_meta) =
             deserialize_store_with_meta(&serialize_store_with_meta(&store, &meta)).unwrap();

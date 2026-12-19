@@ -379,6 +379,12 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "managesieve_parse"
                 | "thread_grouping"
                 | "duplicate_assess"
+                // Leap-30: list targets/hosts, Autocrypt peer
+                // addresses/fingerprints, compose recipient
+                // readiness are personal metadata.
+                | "mailing_list_assess"
+                | "autocrypt_assess"
+                | "compose_crypto_plan"
         ) | (
             "calendar",
             "get_event"
@@ -455,6 +461,16 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // personal data and stay readonly.)
                 | "conflict_assess"
                 | "import_classify"
+                // Leap-30: poll titles/invitees, template
+                // titles/attendees, series scope are schedule
+                // metadata. poll_finalize mutates (destructive
+                // class, always confirmed).
+                | "poll_list"
+                | "poll_assess"
+                | "poll_finalize"
+                | "template_list"
+                | "template_apply_plan"
+                | "occurrence_scope_plan"
         ) | (
             "notes",
             "read_note"
@@ -3590,6 +3606,20 @@ impl SemanticApp for MailApp {
                 verb("managesieve_parse", false, &[("text", "string", true)]),
                 verb("thread_grouping", false, &[("folder_id", "string", false)]),
                 verb("duplicate_assess", false, &[("folder_id", "string", false)]),
+                // Leap-30 assess/plan only.
+                verb("mailing_list_assess", false, &[("id", "string", true)]),
+                verb("autocrypt_assess", false, &[("recipients", "array", true)]),
+                verb(
+                    "compose_crypto_plan",
+                    false,
+                    &[
+                        ("recipients", "array", true),
+                        ("want_sign", "boolean", false),
+                        ("want_encrypt", "boolean", false),
+                        ("protect_subject", "boolean", false),
+                        ("subject", "string", false),
+                    ],
+                ),
                 verb(
                     "create_rsvp_draft",
                     true,
@@ -6036,6 +6066,98 @@ impl SemanticApp for MailApp {
                     ("note", Json::s("assess-only; nothing moved or deleted")),
                 ]))
             }
+
+            "mailing_list_assess" => {
+                let (info, plans, one_click) = self
+                    .api
+                    .mailing_list_assess(arg_str(args, "id")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&info.summary())),
+                    ("is_mailing_list", Json::Bool(info.is_mailing_list())),
+                    ("list_id", info.list_id.as_deref().map(Json::s).unwrap_or(Json::Null)),
+                    ("one_click_offered", Json::Bool(info.one_click)),
+                    ("warnings", strs_json(&info.warnings)),
+                    ("plans", Json::Arr(plans.iter().map(|pl| Json::obj(vec![
+                        ("kind", Json::s(pl.kind.as_str())),
+                        ("label", Json::s(&pl.label)),
+                        ("target", Json::s(&pl.target)),
+                        ("host_or_address", Json::s(&pl.host_or_address)),
+                        ("actionable", Json::Bool(pl.actionable)),
+                        ("requires_confirm", Json::Bool(pl.requires_confirm)),
+                        ("note", Json::s(&pl.note)),
+                    ])).collect())),
+                    ("one_click_plan", match &one_click {
+                        Some(oc) => Json::obj(vec![
+                            ("url", Json::s(&oc.url)),
+                            ("host", Json::s(&oc.host)),
+                            ("method", Json::s(oc.method)),
+                            ("content_type", Json::s(oc.content_type)),
+                            ("body", Json::s(oc.body)),
+                            ("requires_confirm", Json::Bool(oc.requires_confirm)),
+                            ("state", Json::s(oc.state_label)),
+                            ("summary", Json::s(&oc.summary())),
+                        ]),
+                        None => Json::Null,
+                    }),
+                    ("note", Json::s("assess/plan only; nothing fetched, followed, posted, or unsubscribed; http targets are never actionable")),
+                ]))
+            }
+            "autocrypt_assess" => {
+                let recipients = str_arr(args, "recipients")?;
+                let readiness = self
+                    .api
+                    .autocrypt_assess(&recipients, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&readiness.summary())),
+                    ("own_prefer_encrypt", Json::Bool(readiness.own_prefer_encrypt)),
+                    ("warnings", strs_json(&readiness.warnings)),
+                    ("rows", Json::Arr(readiness.rows.iter().map(|r| Json::obj(vec![
+                        ("addr", Json::s(&r.addr)),
+                        ("state", Json::s(r.state)),
+                        ("fingerprint", r.fingerprint.as_deref().map(Json::s).unwrap_or(Json::Null)),
+                        ("last_seen_unix", r.last_seen_unix.map(|v| Json::Num(v as f64)).unwrap_or(Json::Null)),
+                        ("freshness", Json::s(r.freshness.as_str())),
+                        ("has_usable_key", Json::Bool(r.has_usable_key)),
+                        ("warning", r.warning.as_deref().map(Json::s).unwrap_or(Json::Null)),
+                    ])).collect())),
+                    ("note", Json::s("assess only; harvested Autocrypt keys are unverified, presence is not trust")),
+                ]))
+            }
+            "compose_crypto_plan" => {
+                let recipients = str_arr(args, "recipients")?;
+                let plan = self
+                    .api
+                    .compose_crypto_plan(
+                        &recipients,
+                        opt_bool(args, "want_sign", true),
+                        opt_bool(args, "want_encrypt", true),
+                        opt_bool(args, "protect_subject", false),
+                        opt_str(args, "subject").unwrap_or_default(),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&plan.summary())),
+                    ("decision", Json::s(plan.decision.as_str())),
+                    ("downgrade_recipients", strs_json(&plan.downgrade_recipients)),
+                    ("requires_plaintext_confirm", Json::Bool(plan.requires_plaintext_confirm)),
+                    ("warnings", strs_json(&plan.warnings)),
+                    ("outer_subject", Json::s(&plan.outer_subject)),
+                    ("inner_headers", Json::Arr(plan.inner_headers.iter().map(|(k,v)| Json::obj(vec![("name", Json::s(k)),("value", Json::s(v))])).collect())),
+                    ("execution_label", Json::s(&plan.execution_label)),
+                    ("rows", Json::Arr(plan.rows.iter().map(|r| Json::obj(vec![
+                        ("addr", Json::s(&r.addr)),
+                        ("pgp", Json::s(r.pgp.as_str())),
+                        ("pgp_fingerprint", r.pgp_fingerprint.as_deref().map(Json::s).unwrap_or(Json::Null)),
+                        ("smime", Json::s(r.smime.as_str())),
+                        ("smime_subject", r.smime_subject.as_deref().map(Json::s).unwrap_or(Json::Null)),
+                        ("autocrypt_mutual", r.autocrypt_mutual.map(Json::Bool).unwrap_or(Json::Null)),
+                    ])).collect())),
+                    ("note", Json::s("plan only; nothing signed, encrypted, or sent; S/MIME compose is plan-only; send-affecting change always-confirm in GUI")),
+                ]))
+            }
             "carddav_status" => {
                 let config = self.api.carddav_status(now).map_err(classify)?;
                 ok_read(Json::obj(vec![
@@ -7294,6 +7416,37 @@ impl SemanticApp for CalendarApp {
                     ],
                 ),
                 verb("import_classify", false, &[("ics_text", "string", true)]),
+                // Leap-30 polls/templates/scope.
+                verb("poll_list", false, &[]),
+                verb(
+                    "poll_assess",
+                    false,
+                    &[("id", "string", true), ("zone_id", "string", false)],
+                ),
+                destructive(
+                    "poll_finalize",
+                    &[
+                        ("id", "string", true),
+                        ("slot_id", "string", true),
+                        ("calendar_id", "string", false),
+                    ],
+                ),
+                verb("template_list", false, &[]),
+                verb(
+                    "template_apply_plan",
+                    false,
+                    &[("id", "string", true), ("start_unix", "integer", true)],
+                ),
+                verb(
+                    "occurrence_scope_plan",
+                    false,
+                    &[
+                        ("series_id", "string", true),
+                        ("occurrence_unix", "integer", true),
+                        ("scope", "string", true),
+                        ("delete", "boolean", false),
+                    ],
+                ),
                 // Leap-26 tasks / journal / presence mutations.
                 verb("list_tasks", false, &[("at_unix", "integer", false)]),
                 verb(
@@ -9192,6 +9345,159 @@ impl SemanticApp for CalendarApp {
                         "note",
                         Json::s("classify only; applying stays in the GUI import preview"),
                     ),
+                ]))
+            }
+
+            "poll_list" => {
+                let polls = self.api.poll_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("count", Json::Num(polls.len() as f64)),
+                    (
+                        "polls",
+                        Json::Arr(
+                            polls
+                                .iter()
+                                .map(|pl| {
+                                    Json::obj(vec![
+                                        ("id", Json::s(&pl.id)),
+                                        ("summary", Json::s(&pl.summary())),
+                                        ("status", Json::s(pl.status.as_str())),
+                                        ("slots", Json::Num(pl.slots.len() as f64)),
+                                        ("invitees", Json::Num(pl.invitees.len() as f64)),
+                                        ("votes", Json::Num(pl.votes.len() as f64)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("note", Json::s("local polls only; nothing sent")),
+                ]))
+            }
+            "poll_assess" => {
+                let (poll, tally, slots, reminders) = self
+                    .api
+                    .poll_assess(
+                        arg_str(args, "id")?,
+                        opt_str(args, "zone_id").unwrap_or_default(),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&poll.summary())),
+                    ("status", Json::s(poll.status.as_str())),
+                    (
+                        "best_slot_id",
+                        poll.best_slot()
+                            .map(|s| Json::s(&s.id))
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("slots_display", strs_json(&slots)),
+                    ("reminder_plan", strs_json(&reminders)),
+                    (
+                        "tally",
+                        Json::Arr(
+                            tally
+                                .iter()
+                                .map(|t| {
+                                    Json::obj(vec![
+                                        ("slot_id", Json::s(&t.slot_id)),
+                                        ("rank", Json::Num(t.rank as f64)),
+                                        ("score", Json::Num(t.score as f64)),
+                                        ("yes", Json::Num(t.yes as f64)),
+                                        ("if_needed", Json::Num(t.if_needed as f64)),
+                                        ("no", Json::Num(t.no as f64)),
+                                        ("missing", Json::Num(t.missing as f64)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    ("note", Json::s("assess/plan only; nothing sent")),
+                ]))
+            }
+            "poll_finalize" => {
+                let ev = self
+                    .api
+                    .poll_finalize(
+                        arg_str(args, "id")?,
+                        arg_str(args, "slot_id")?,
+                        opt_str(args, "calendar_id").unwrap_or_default(),
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(Json::obj(vec![
+                    ("event_id", Json::s(&ev.id)),
+                    ("title", Json::s(&ev.title)),
+                    ("start_unix", Json::Num(ev.start.epoch_seconds_as_utc() as f64)),
+                    ("end_unix", Json::Num(ev.end.epoch_seconds_as_utc() as f64)),
+                    ("note", Json::s("poll finalized into a real event; invitations not sent automatically")),
+                ]), "delete the created event and reopen the poll manually to undo")
+            }
+            "template_list" => {
+                let templates = self.api.template_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("count", Json::Num(templates.len() as f64)),
+                    (
+                        "templates",
+                        Json::Arr(
+                            templates
+                                .iter()
+                                .map(|tp| {
+                                    Json::obj(vec![
+                                        ("id", Json::s(&tp.id)),
+                                        ("summary", Json::s(&tp.summary())),
+                                        ("duration_minutes", Json::Num(tp.duration_minutes as f64)),
+                                        (
+                                            "recurrence_freq",
+                                            tp.recurrence_freq
+                                                .as_deref()
+                                                .map(Json::s)
+                                                .unwrap_or(Json::Null),
+                                        ),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                ]))
+            }
+            "template_apply_plan" => {
+                let ev = self
+                    .api
+                    .template_apply_plan(arg_str(args, "id")?, arg_i64(args, "start_unix")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("title", Json::s(&ev.title)),
+                    ("location", Json::s(&ev.location)),
+                    (
+                        "start_unix",
+                        Json::Num(ev.start.epoch_seconds_as_utc() as f64),
+                    ),
+                    ("end_unix", Json::Num(ev.end.epoch_seconds_as_utc() as f64)),
+                    ("attendees", strs_json(&ev.attendees)),
+                    ("categories", strs_json(&ev.categories)),
+                    ("recurring", Json::Bool(ev.recurrence.is_some())),
+                    ("note", Json::s("apply-plan only; nothing created")),
+                ]))
+            }
+            "occurrence_scope_plan" => {
+                let plan = self
+                    .api
+                    .occurrence_scope_plan(
+                        arg_str(args, "series_id")?,
+                        arg_i64(args, "occurrence_unix")?,
+                        arg_str(args, "scope")?,
+                        opt_bool(args, "delete", false),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&plan.summary())),
+                    ("scope", Json::s(plan.scope.as_str())),
+                    ("lines", strs_json(&plan.lines)),
+                    ("requires_confirm", Json::Bool(plan.requires_confirm)),
+                    ("note", Json::s("plan only; apply is always-confirm in the GUI and is not exposed as an agent verb")),
                 ]))
             }
             "presence_focus_audit" => {

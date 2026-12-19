@@ -329,7 +329,18 @@ fn every_facade_action_registered_exactly_once() {
     // 342. Set equality above still fails only on other
     // lanes' unwired backup/store verbs; mail and calendar
     // catalogs are fully registered.
-    assert_eq!(actual.len(), 342);
+    // +9 Leap-30 facade verbs (mail mailing_list_assess,
+    // autocrypt_assess, compose_crypto_plan; calendar
+    // poll_list, poll_assess, poll_finalize, template_list,
+    // template_apply_plan, occurrence_scope_plan;
+    // Mail/Calendar chief lane): measured 351 from the
+    // actual registry set printed by the set-equality
+    // failure above (actual 351, expected 368; the 17
+    // missing are backup x9 + store x8 unwired verbs from
+    // other lanes, no mail/calendar verbs missing, no
+    // extras). This pin assert sits after set equality, so
+    // it is not reached until those lanes wire their verbs.
+    assert_eq!(actual.len(), 351);
 }
 
 #[test]

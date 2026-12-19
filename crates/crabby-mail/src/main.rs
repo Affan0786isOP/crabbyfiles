@@ -13,7 +13,7 @@
 //! data, and composed mail is never shown as sent before the
 //! server accepts it. HTML-only mail shows as safe text.
 //!
-//!   crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de] [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads]
+//!   crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de] [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto]
 //!   crabby-mail --render out.png   (headless screenshot, demo data)
 //!   crabby-mail --once             (text summary, then exit)
 
@@ -27,11 +27,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crabby_mail::*;
 
 mod leap29_gui;
+mod leap30_gui;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, Hits, SuiteA11y};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use leap29_gui::*;
+use leap30_gui::*;
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
 use ui::{LiveRegion, Role, Theme, ThemeKind};
@@ -1017,6 +1019,8 @@ struct App {
     server_scripts: Option<ServerScriptsState>,
     /// Leap-29 duplicate review dialog.
     duplicates: Option<DuplicateReviewState>,
+    /// Leap-30 list / Autocrypt / compose-crypto dialog.
+    leap30: Option<Leap30Dialog>,
     /// Background CardDAV sync result: updated store +
     /// report (the password never comes back).
     carddav_rx: Option<
@@ -1165,6 +1169,7 @@ impl App {
             delivery: None,
             server_scripts: None,
             duplicates: None,
+            leap30: None,
             carddav_rx: None,
         }
     }
@@ -4313,6 +4318,7 @@ fn actions_bottom(app: &App, l: &Layout) -> f32 {
 enum SecondaryAction {
     ExportEml,
     Unsubscribe,
+    ListActions,
     ExportMbox,
 }
 
@@ -4324,6 +4330,12 @@ fn secondary_rects(app: &App, l: &Layout) -> Vec<(SecondaryAction, Rect)> {
     {
         kinds.push(SecondaryAction::Unsubscribe);
     }
+    if app
+        .selected_message()
+        .is_some_and(|m| assess_mailing_list(m).is_mailing_list())
+    {
+        kinds.push(SecondaryAction::ListActions);
+    }
     kinds.push(SecondaryAction::ExportMbox);
     let start_x = l.reading.x() + 28.0;
     let right = l.reading.right() - 28.0;
@@ -4334,6 +4346,7 @@ fn secondary_rects(app: &App, l: &Layout) -> Vec<(SecondaryAction, Rect)> {
         let label = match kind {
             SecondaryAction::ExportEml => app.t("export_eml"),
             SecondaryAction::Unsubscribe => app.t("unsubscribe"),
+            SecondaryAction::ListActions => app.t("list_actions"),
             SecondaryAction::ExportMbox => app.t("export_mbox"),
         };
         let w = 28.0 + label.chars().count() as f32 * 6.2;
@@ -4645,7 +4658,7 @@ fn contacts_btn_rect(app: &App, l: &Layout) -> Rect {
     Rect::new(
         handoff.x(),
         handoff.bottom() + 8.0,
-        (handoff.width() - 8.0) / 2.0,
+        (handoff.width() - 16.0) / 3.0,
         40.0,
     )
 }
@@ -5172,6 +5185,9 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     if app.duplicates.is_some() {
         draw_duplicates_dialog(app, text, &mut p, w, h);
     }
+    if app.leap30.is_some() {
+        draw_leap30_dialog(app, text, &mut p, w, h);
+    }
     // Keyboard focus ring from the shared a11y wiring (only
     // visible for keyboard modality / always-visible setting).
     app.a11y.draw_focus_ring(&mut p, &suite::palette(t.kind));
@@ -5665,26 +5681,28 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             },
         );
         p.border(btn, 11.0, 1.0, Color::WHITE.with_alpha(36));
-        text.draw_bold(
+        text.draw_center(
             p,
-            &text.fit(app.t(key), 13.0, btn.width() - 44.0),
-            btn.x() + 14.0,
-            btn.center().y + 5.0,
-            13.0,
+            &text.fit(app.t(key), 11.5, btn.width() - 10.0),
+            btn.center().x,
+            btn.y() + 17.0,
+            11.5,
             NAVY_TEXT,
         );
-        text.draw_right(
+        text.draw_center(
             p,
             &format!("{count}"),
-            btn.right() - 12.0,
-            btn.center().y + 4.5,
-            11.5,
+            btn.center().x,
+            btn.y() + 33.0,
+            10.5,
             NAVY_MUTED,
         );
     }
 
     // Leap-29: Server Scripts + Duplicates doors.
     draw_leap29_doors(app, text, p, l);
+    // Leap-30: Mailing list + Compose crypto doors.
+    draw_leap30_doors(app, text, p, l);
 
     // Rules + queue summary pinned to the bottom of the
     // pane (one line since Leap-26 added the Contacts /
@@ -6106,6 +6124,7 @@ fn draw_reading(app: &App, text: &Text, p: &mut Painter, l: &Layout, _now: i64) 
         let label = match kind {
             SecondaryAction::ExportEml => app.t("export_eml"),
             SecondaryAction::Unsubscribe => app.t("unsubscribe"),
+            SecondaryAction::ListActions => app.t("list_actions"),
             SecondaryAction::ExportMbox => app.t("export_mbox"),
         };
         let fill = if r.contains(app.hover) {
@@ -6489,6 +6508,10 @@ fn draw_reading(app: &App, text: &Text, p: &mut Painter, l: &Layout, _now: i64) 
             body_top = note.bottom() + 14.0;
         }
     }
+
+    // Leap-30 mailing-list banner (List-Id/Post/Help/
+    // Subscribe/Unsubscribe), when the message is list mail.
+    draw_list_banner(app, text, p, x, content_w, &mut body_top, &msg);
 
     // HTML-only mail: safe extracted text, never rendered HTML.
     if msg.is_html_only() {
@@ -9186,6 +9209,9 @@ fn demo_seed_message(
         report_body: None,
         tnef_summary: None,
         smime_summary: None,
+        list_post: None,
+        list_help: None,
+        list_subscribe: None,
     }
 }
 
@@ -11227,6 +11253,32 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
         );
         return hits;
     }
+    if app.leap30.is_some() {
+        // Modal Leap-30 dialog: footer actions are the
+        // keyboard/AT surface; rows are pointer-selectable.
+        let card = Rect::new(
+            (w - 920.0f32.min(w - 48.0)) / 2.0,
+            (h - 660.0f32.min(h - 48.0)) / 2.0,
+            920.0f32.min(w - 48.0),
+            660.0f32.min(h - 48.0),
+        );
+        let count = match &app.leap30 {
+            Some(Leap30Dialog::Autocrypt(_)) => 3,
+            _ => 4,
+        };
+        let x = card.x() + 28.0;
+        let width = card.width() - 56.0;
+        let bw = (width - (count - 1) as f32 * 10.0) / count as f32;
+        for i in 0..count {
+            btn(
+                &mut hits,
+                Rect::new(x + i as f32 * (bw + 10.0), card.bottom() - 62.0, bw, 38.0),
+                format!("leap30-btn-{i}"),
+                format!("Mailing list / crypto action {}", i + 1),
+            );
+        }
+        return hits;
+    }
     if app.server_scripts.is_some() {
         let card = scripts_card(w, h);
         let count = app
@@ -11579,6 +11631,18 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
         "duplicates".into(),
         app.t("duplicates_title").into(),
     );
+    btn(
+        &mut hits,
+        list_btn_rect(app, &l),
+        "list-actions".into(),
+        app.t("list_actions").into(),
+    );
+    btn(
+        &mut hits,
+        crypto_btn_rect(app, &l),
+        "compose-crypto".into(),
+        app.t("compose_crypto_title").into(),
+    );
     hits.push_semantic(
         thread_toggle_rect(&l),
         "conversation-view",
@@ -11651,6 +11715,7 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
             let (id, key) = match kind {
                 SecondaryAction::ExportEml => ("export-eml", "export_eml"),
                 SecondaryAction::Unsubscribe => ("unsubscribe", "unsubscribe"),
+                SecondaryAction::ListActions => ("list-actions", "list_actions"),
                 SecondaryAction::ExportMbox => ("export-mbox", "export_mbox"),
             };
             btn(&mut hits, r, id.into(), app.t(key).into());
@@ -11747,6 +11812,9 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     let pt = Point::new(x, y);
     let l = layout(w, h);
 
+    if click_leap30(app, pt, w, h) {
+        return;
+    }
     if click_server_scripts(app, pt, w, h) {
         return;
     }
@@ -12592,6 +12660,14 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         app.open_duplicates();
         return;
     }
+    if list_btn_rect(app, &l).contains(pt) {
+        app.open_list_actions();
+        return;
+    }
+    if crypto_btn_rect(app, &l).contains(pt) {
+        app.open_compose_crypto();
+        return;
+    }
     if click_threaded(app, pt, &l) {
         return;
     }
@@ -12671,6 +12747,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                 match kind {
                     SecondaryAction::ExportEml => app.export_selected_eml(),
                     SecondaryAction::Unsubscribe => app.unsubscribe_selected(),
+                    SecondaryAction::ListActions => app.open_list_actions(),
                     SecondaryAction::ExportMbox => app.export_folder_mbox(),
                 }
                 return;
@@ -13114,6 +13191,15 @@ fn main() {
         if args.view == ViewChoice::Duplicates {
             app.seed_demo_duplicates();
         }
+        if args.view == ViewChoice::ListActions {
+            app.seed_demo_list_actions();
+        }
+        if args.view == ViewChoice::Autocrypt {
+            app.seed_demo_autocrypt();
+        }
+        if args.view == ViewChoice::ComposeCrypto {
+            app.seed_demo_compose_crypto();
+        }
         if args.view == ViewChoice::Threads {
             app.store.conversation_view.enabled = true;
             app.status = "Conversation view - threaded message list (screenshot demo)".into();
@@ -13441,7 +13527,9 @@ fn main() {
                 modifiers,
             }) => match key {
                 Key::Escape => {
-                    if app.server_scripts.is_some() {
+                    if app.leap30.is_some() {
+                        app.leap30 = None;
+                    } else if app.server_scripts.is_some() {
                         app.server_scripts = None;
                     } else if app.duplicates.is_some() {
                         app.duplicates = None;

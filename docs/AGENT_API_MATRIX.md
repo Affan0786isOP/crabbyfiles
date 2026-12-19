@@ -368,3 +368,27 @@ P1 registry catalog pin 334 -> 342 (measured: +4 Mail,
 +4 Calendar). Set equality still fails only on other
 lanes' unwired backup/store verbs; mail and calendar
 catalogs are fully registered.
+
+## Update: list/Autocrypt/compose-crypto + polls/templates/scope (2026-12-19)
+
+Nine facade verbs joined the bus (Mail/Calendar
+Leap-30): `mail.mailing_list_assess`,
+`mail.autocrypt_assess`, `mail.compose_crypto_plan`
+(reads, audited, sensitive; assess/plan only, nothing
+fetched, followed, posted, signed, encrypted, or sent;
+S/MIME compose plan-only), `calendar.poll_list`,
+`calendar.poll_assess`, `calendar.template_list`,
+`calendar.template_apply_plan`,
+`calendar.occurrence_scope_plan` (reads, audited,
+sensitive; assess/plan only, scope apply not exposed),
+and `calendar.poll_finalize` (control, sensitive,
+always confirm via the destructive bus class; creates
+the event, sends no invitation).
+P1 registry catalog pin 342 -> 351 (measured from the
+actual registry set in the `p1_registry` set-equality
+failure output: actual 351, expected 368; +3 Mail,
++6 Calendar; the 17 missing are other lanes' unwired
+backup x9 / store x8 verbs, no mail/calendar verbs
+missing and no extras; the pin assert sits after set
+equality and is not reached until those lanes wire
+their verbs).

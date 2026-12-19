@@ -5527,6 +5527,9 @@ BMGQkZWWmmvWzyCOP9HFUVCq1ok+rLJHpz/XcsDm+V+5F3k4rAYt4ph2irbtEtXO
             report_body: None,
             tnef_summary: None,
             smime_summary: None,
+            list_post: None,
+            list_help: None,
+            list_subscribe: None,
         };
         let assessed = assess_message(&msg, &ring, None, NOW);
         assert_eq!(assessed.kind, MessageSecurityKind::Encrypted);

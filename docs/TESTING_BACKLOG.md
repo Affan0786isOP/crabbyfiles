@@ -342,6 +342,28 @@ app, the testing still owed before the app can be called done.
       proof: scripted-transport/unit tests and
       Light/Dark/Glass screenshots only.
 
+- [ ] Mail/Calendar Leap-30 live proof: one-click
+      List-Unsubscribe POST against real list endpoints
+      (Mailman/Google Groups/provider lists, exact-host
+      confirm, session-gated send, mailto unsubscribe
+      delivery), Autocrypt against real peers (mutual/
+      nopreference negotiation, gossip in group mail,
+      stale-key refresh, key rotation/revocation),
+      compose crypto against real S/MIME/PGP recipients
+      (S/MIME signing/encryption is plan-only until a
+      verified compose path and certificate store exist;
+      PGP downgrade/subject-protection interop with
+      Thunderbird/Outlook/Apple Mail), scheduling polls
+      with live invitees (invitation delivery, vote
+      collection, timezone display for remote viewers),
+      template/duplicate fidelity against provider events,
+      recurrence-exception/scope edits against Google/
+      Apple/Outlook/CalDAV providers (EXDATE/RECURRENCE-ID
+      overrides, series split COUNT/UNTIL, revert), and
+      the list/Autocrypt/compose-crypto/poll/templates/
+      scope surfaces on real Windows/macOS incl. high-DPI,
+      screen reader, es/fr/de native review. VM proof:
+      unit tests and Light/Dark/Glass screenshots only.
 - [ ] Mail/Calendar Leap-29 live proof: ManageSieve
       against a real server (Dovecot/Cyrus: capability
       variants, STARTTLS, AUTHENTICATE PLAIN/LOGIN,

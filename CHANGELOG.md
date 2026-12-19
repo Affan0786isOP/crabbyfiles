@@ -7,6 +7,52 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Mail list/Autocrypt/compose-crypto; Calendar polls/templates/scope (2026-12-19)
+- **Mailing-list actions (RFC 2369/2919/8058)**: List-Id/
+  Post/Help/Subscribe/Unsubscribe parsing, reading-pane
+  banner, list dialog with draft/confirm/refused rows.
+  Mailto targets open a reviewable compose draft; HTTPS
+  targets are never fetched automatically; HTTP/exotic
+  targets are refused. One-click unsubscribe builds the
+  exact POST plan and requires explicit confirmation of
+  the exact host; the live POST is session-gated and is
+  not sent from the dialog. Never auto-unsubscribes.
+- **Autocrypt Level 1 readiness**: Autocrypt/Gossip header
+  summaries (fingerprint/user IDs/created/expiry when
+  parseable, secret keydata refused, never trusted),
+  gossip collection only for actual recipients, peer
+  last-seen/freshness with stale warnings, and a
+  per-recipient mutual/nopreference/gossip-only/stale/
+  missing readiness dialog.
+- **Compose crypto plan**: per-recipient PGP/S-MIME
+  readiness matrix (present/expired/missing/untrusted/
+  revoked), sign-only vs encrypt+sign decision,
+  blocked plaintext downgrade until explicitly confirmed,
+  memory-hole-style subject-protection header plan, and
+  secret-free draft crypto state. PGP uses the existing
+  verified compose path; S/MIME compose is plan-only.
+- **Scheduling polls**: local candidate slots/invitees,
+  yes/if-needed/no votes, ranked tally, timezone-correct
+  slot display, deadline/reminder plan, JSON export/import
+  with re-validation, and confirm-to-finalize into a real
+  event (invitations are not sent automatically).
+- **Event templates + duplication**: template library
+  (title/location/duration/reminders/attendees/categories,
+  simple recurrence shape), apply-to-new-event with
+  confirmation, duplicate single event/whole series with
+  date shift, JSON import/export validation, persisted in
+  store meta and re-validated on load.
+- **Recurring occurrence scope editor**: this occurrence /
+  this and following / entire series plan and confirmed
+  apply, EXDATE + RECURRENCE-ID overrides, series split
+  with COUNT/UNTIL recomputation and fresh UID, exception
+  list with revert, ICS round-trip tests. The GUI edit
+  apply currently demonstrates a location change; the
+  model carries the full occurrence-edit fields.
+- Agent verbs: Mail 3 assess/plan, Calendar 6
+  (poll finalize always-confirm; scope apply not exposed).
+  P1 pin 342 -> 351 (see AGENT_API_MATRIX for measurement).
+
 ### Mail ManageSieve/threading/duplicates; Calendar VTIMEZONE/conflicts/import dedupe (2026-12-19)
 - **ManageSieve client (RFC 5804)**: capability/banner
   parsing, AUTHENTICATE planning (PLAIN/LOGIN only over

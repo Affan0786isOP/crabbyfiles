@@ -467,3 +467,59 @@ JMAP: `crates/crabby-mail/src/jmap.rs` is a bounded RFC 8620/8621 client plannin
 - **Agent facade**: `managesieve_plan`, `managesieve_parse`,
   `thread_grouping`, `duplicate_assess` (sensitive reads;
   thread/duplicate replies carry counts/rollups only).
+
+## Leap-30: mailing-list actions, Autocrypt readiness, compose crypto plan (2026-12-19)
+
+- **Mailing-list actions** (`src/leap30.rs`, RFC 2369/2919/
+  8058): `List-Post`, `List-Help` and `List-Subscribe` are
+  now parsed and persisted alongside the existing
+  `List-Id`/`List-Unsubscribe`/`List-Unsubscribe-Post`.
+  Angle-bracket targets are split correctly, mailto
+  subject/body are percent-decoded and sanitised, HTTPS
+  hosts are extracted with userinfo stripped for the
+  confirmation display (so a disguised host confirms as
+  the real host), HTTP and exotic schemes are shown as
+  refused and never followed, and `List-Post: NO` is
+  honoured. The reading pane shows a mailing-list banner;
+  the Mailing list dialog lists draft/confirm/refused
+  rows. Mailto actions open a reviewable compose draft.
+  One-click unsubscribe builds the exact POST plan
+  (URL, host, content type, `List-Unsubscribe=One-Click`
+  body) and needs explicit confirmation of the exact
+  host; the live POST is session-gated and is not sent
+  from the dialog. Nothing is ever auto-unsubscribed or
+  fetched automatically.
+- **Autocrypt Level 1** (`src/leap30.rs` over the existing
+  `pgp_surface` harvest/peer state): `Autocrypt` and
+  `Autocrypt-Gossip` headers are summarised (addr,
+  prefer-encrypt mutual/nopreference, fingerprint, user
+  IDs, created/expiry, expired/revoked, self-signature and
+  addr-match warnings). Secret keydata is refused by name
+  and no private material is retained. Gossip summaries
+  are collected only for actual To/Cc recipients. Peer
+  state carries last-seen timestamps; freshness is
+  fresh/stale (35 days)/future/unknown, and the readiness
+  dialog flags mutual/nopreference/gossip-only/stale/
+  missing per recipient. Harvested keys are unverified;
+  presence is not trust.
+- **Compose crypto plan** (`src/leap30.rs`): a
+  per-recipient PGP/S-MIME readiness matrix
+  (present/expired/missing/untrusted/revoked; S/MIME
+  certificates are caller-supplied summaries because the
+  crate holds no S/MIME certificate store, and an
+  unexpired supplied cert is still untrusted because the
+  chain is not validated), a sign-only vs encrypt+sign
+  decision, downgrade recipients who block sending until
+  plaintext is explicitly confirmed for them, a
+  memory-hole-style subject-protection plan (outer
+  subject `...`, inner `Subject` + `Protected-Headers`),
+  and secret-free draft crypto state persisted on the
+  draft. Actual PGP sign/encrypt uses the existing
+  verified compose path; S/MIME compose is honestly
+  labelled plan-only. The Compose crypto dialog shows
+  the matrix, encrypt/subject-protection toggles, and the
+  Confirm plaintext action when a downgrade is blocked.
+- **Agent facade**: `mailing_list_assess`,
+  `autocrypt_assess`, `compose_crypto_plan` (sensitive
+  reads, assess/plan only; nothing fetched, followed,
+  posted, signed, encrypted, or sent).

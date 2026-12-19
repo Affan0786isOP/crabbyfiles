@@ -315,3 +315,54 @@ owed (TESTING_BACKLOG Calendar section).
 - **Agent facade**: `timezone_convert`,
   `vtimezone_generate` (readonly), `conflict_assess`,
   `import_classify` (sensitive reads, assess/plan only).
+
+## Leap-30: scheduling polls, event templates, occurrence scope (2026-12-19)
+
+- **Scheduling polls** (`src/leap30.rs`): a local,
+  iTIP-free poll model with candidate slots (UTC instants),
+  invitees, per-invitee yes/if-needed/no votes (re-voting
+  replaces), ranked tally (yes=2, if-needed=1, no=-2, then
+  most yes, then earliest), best-slot selection,
+  timezone-correct slot display per viewer zone, a
+  deadline/reminder plan (local only, nothing sent), JSON
+  export/import with caps and re-validation, and
+  confirm-to-finalize into a real event that closes the
+  poll. Invitations are not sent automatically. Polls
+  persist in store meta JSON and are re-validated on load.
+  The Polls dialog is the editor/results grid: vote as a
+  selected invitee, switch viewer zone, finalize the best
+  slot after a confirming second click.
+- **Event templates + duplication** (`src/leap30.rs`):
+  save an event as a template (title/location/description/
+  duration/all-day/calendar/timezone/attendees/categories,
+  relative reminder leads, and a simple recurrence shape
+  of freq/interval/count; complex BYxxx/UNTIL recurrence
+  is not preserved in a template), a template library
+  dialog with confirmed apply-to-new-event, duplicate of
+  a single event or a whole series (master + overrides,
+  fresh UID, partstats cleared) with a date shift, and
+  JSON import/export with validation. Templates persist
+  in store meta and are re-validated on load; invalid
+  rows are dropped, valid rows kept. The dialog save/
+  duplicate actions currently act on the first store
+  event; the model functions take any event id.
+- **Recurring occurrence scope editor** (`src/leap30.rs`
+  over the existing exception/split models): plan and
+  confirmed apply for this occurrence only (EXDATE +
+  RECURRENCE-ID override, same UID), this and following
+  (series split with COUNT/UNTIL recomputation, EXDATE/
+  RDATE migration, override re-homing, fresh UID; delete
+  removes the split-off later series), and entire series
+  (master edit/delete with exceptions keeping their
+  RECURRENCE-ID). The scope dialog lists exceptions
+  (cancelled vs override, original and new start) with
+  revert-exception. ICS export/import round-trips EXDATE
+  and RECURRENCE-ID in tests. The GUI apply-edit action
+  currently demonstrates a location change; the model
+  carries the full occurrence-edit fields.
+- **Agent facade**: `poll_list`, `poll_assess`,
+  `template_list`, `template_apply_plan`,
+  `occurrence_scope_plan` (sensitive reads, assess/plan
+  only) and `poll_finalize` (sensitive, always-confirm;
+  creates the event, sends no invitation). Occurrence
+  scope apply is not exposed to agents.

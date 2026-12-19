@@ -153,6 +153,15 @@ pub use duplicates::{
     DuplicateKind, DuplicateMember, DuplicateReport, DuplicateReviewState, DuplicateTrashPlan,
     MAX_DUPLICATE_GROUPS, MAX_DUPLICATE_SCAN,
 };
+pub mod leap30;
+pub use leap30::{
+    assess_autocrypt_readiness, assess_mailing_list, collect_gossip_summaries,
+    compose_crypto_inputs, draft_crypto_state_for, list_action_plans, mailto_draft_for,
+    peer_freshness, plan_compose_crypto, plan_one_click_unsubscribe, summarize_autocrypt_header,
+    AutocryptReadiness, AutocryptRecipientRow, AutocryptSummary, ComposeCryptoDecision,
+    ComposeCryptoInput, ComposeCryptoPlan, DraftCryptoState, KeyReadiness, ListActionKind,
+    ListActionPlan, ListTarget, MailingListInfo, OneClickPlan, PeerFreshness, MAX_LIST_TARGETS,
+};
 pub mod managesieve_client;
 pub use managesieve_client::{
     check_script_local, classify_managesieve_response, extract_literal,
@@ -1631,6 +1640,13 @@ pub struct Message {
     /// message carried a CMS part. Signature verification
     /// only; chain trust is never claimed.
     pub smime_summary: Option<String>,
+    /// Leap-30: raw RFC 2369 `List-Post` / `List-Help` /
+    /// `List-Subscribe` header values, bounded. Targets are
+    /// parsed and assessed in `leap30`; nothing is ever
+    /// fetched or followed automatically.
+    pub list_post: Option<String>,
+    pub list_help: Option<String>,
+    pub list_subscribe: Option<String>,
 }
 
 impl Message {
@@ -3686,6 +3702,9 @@ pub struct ParsedMessage {
     /// message carried a CMS part. Signature verification
     /// only; chain trust is never claimed.
     pub smime_summary: Option<String>,
+    pub list_post: Option<String>,
+    pub list_help: Option<String>,
+    pub list_subscribe: Option<String>,
 }
 
 fn decode_transfer(body: &str, encoding: Option<&str>) -> Vec<u8> {
@@ -4101,6 +4120,10 @@ pub fn parse_mime_message(raw: &str) -> ParsedMessage {
         list_unsubscribe_post: get_header(&headers, "list-unsubscribe-post")
             .is_some_and(|v| v.to_ascii_lowercase().contains("one-click")),
         list_id: get_header(&headers, "list-id").map(|v| v.trim().chars().take(1024).collect()),
+        list_post: get_header(&headers, "list-post").map(|v| v.trim().chars().take(4096).collect()),
+        list_help: get_header(&headers, "list-help").map(|v| v.trim().chars().take(4096).collect()),
+        list_subscribe: get_header(&headers, "list-subscribe")
+            .map(|v| v.trim().chars().take(4096).collect()),
         auto_submitted: get_header(&headers, "auto-submitted").and_then(AutoSubmitted::parse),
         authentication,
         // Leap-16: keep the raw Autocrypt header (bounded:
@@ -4181,6 +4204,9 @@ impl ParsedMessage {
             report_body: self.report_body,
             tnef_summary: self.tnef_summary,
             smime_summary: self.smime_summary,
+            list_post: self.list_post,
+            list_help: self.list_help,
+            list_subscribe: self.list_subscribe,
         }
     }
 }
@@ -4230,6 +4256,12 @@ pub struct ComposeDraft {
     /// (possibly encrypted) inner part; the outgoing builder
     /// must not wrap it again. `None` for ordinary drafts.
     pub pgp_mime_content_type: Option<String>,
+    /// Leap-30 compose crypto state (serialized
+    /// `leap30::DraftCryptoState`): mode, subject-protection
+    /// choice and the recipients the user explicitly
+    /// confirmed a plaintext downgrade for. No key material,
+    /// no passphrase, ever.
+    pub crypto_state: Option<String>,
 }
 
 impl ComposeDraft {
@@ -4256,6 +4288,7 @@ impl ComposeDraft {
             remote_uid_validity: None,
             uploaded_revision: None,
             pgp_mime_content_type: None,
+            crypto_state: None,
         }
     }
 
@@ -4453,6 +4486,9 @@ impl ComposeDraft {
             report_body: None,
             tnef_summary: None,
             smime_summary: None,
+            list_post: None,
+            list_help: None,
+            list_subscribe: None,
         }
     }
 
@@ -4837,6 +4873,9 @@ fn demo_msg(
         report_body: None,
         tnef_summary: None,
         smime_summary: None,
+        list_post: None,
+        list_help: None,
+        list_subscribe: None,
     }
 }
 
@@ -4976,6 +5015,13 @@ pub fn demo_mailbox(now_unix: i64) -> MailStore {
             .into(),
     );
     news.list_unsubscribe_post = true;
+    news.list_post = Some("<mailto:rust-ui-weekly@lists.example.com>".into());
+    news.list_help =
+        Some("<https://lists.example.com/help>, <mailto:help@lists.example.com>".into());
+    news.list_subscribe = Some(
+        "<https://lists.example.com/subscribe>, <mailto:join@lists.example.com?subject=subscribe>"
+            .into(),
+    );
     store.add_message(news);
 
     // Calendar invite with a real text/calendar part so the
@@ -5970,6 +6016,21 @@ impl MailStore {
                                     "smime_summary".into(),
                                     m.smime_summary.clone().map(Json::Str).unwrap_or(Json::Null),
                                 ),
+                                (
+                                    "list_post".into(),
+                                    m.list_post.clone().map(Json::Str).unwrap_or(Json::Null),
+                                ),
+                                (
+                                    "list_help".into(),
+                                    m.list_help.clone().map(Json::Str).unwrap_or(Json::Null),
+                                ),
+                                (
+                                    "list_subscribe".into(),
+                                    m.list_subscribe
+                                        .clone()
+                                        .map(Json::Str)
+                                        .unwrap_or(Json::Null),
+                                ),
                             ])
                         })
                         .collect(),
@@ -6044,6 +6105,10 @@ impl MailStore {
                                         .clone()
                                         .map(Json::Str)
                                         .unwrap_or(Json::Null),
+                                ),
+                                (
+                                    "crypto_state".into(),
+                                    d.crypto_state.clone().map(Json::Str).unwrap_or(Json::Null),
                                 ),
                             ])
                         })
@@ -6494,6 +6559,18 @@ impl MailStore {
                     .and_then(Json::as_str)
                     .map(str::to_string)
                     .filter(|v| v.len() <= 1024),
+                list_post: m
+                    .get("list_post")
+                    .and_then(Json::as_str)
+                    .map(str::to_string),
+                list_help: m
+                    .get("list_help")
+                    .and_then(Json::as_str)
+                    .map(str::to_string),
+                list_subscribe: m
+                    .get("list_subscribe")
+                    .and_then(Json::as_str)
+                    .map(str::to_string),
             });
         }
         for d in j.get("drafts").and_then(Json::as_arr).unwrap_or(&[]) {
@@ -6540,6 +6617,11 @@ impl MailStore {
                     .get("pgp_mime_content_type")
                     .and_then(Json::as_str)
                     .map(str::to_string),
+                crypto_state: d
+                    .get("crypto_state")
+                    .and_then(Json::as_str)
+                    .map(str::to_string)
+                    .filter(|v| v.len() <= 8192),
             });
         }
         if let Some(text) = j.get("snoozed").and_then(Json::as_str) {
@@ -7143,6 +7225,12 @@ pub enum ViewChoice {
     Duplicates,
     /// Conversation (threaded) message list (Leap-29).
     Threads,
+    /// Mailing-list banner + actions dialog (Leap-30).
+    ListActions,
+    /// Autocrypt peer readiness dialog (Leap-30).
+    Autocrypt,
+    /// Compose crypto readiness matrix (Leap-30).
+    ComposeCrypto,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -7229,9 +7317,12 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     "scripts" => ViewChoice::Scripts,
                     "duplicates" => ViewChoice::Duplicates,
                     "threads" => ViewChoice::Threads,
+                    "listactions" => ViewChoice::ListActions,
+                    "autocrypt" => ViewChoice::Autocrypt,
+                    "composecrypto" => ViewChoice::ComposeCrypto,
                     _ => {
                         return Err(format!(
-                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads)"
+                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto)"
                     ))
                     }
                 };
@@ -7275,9 +7366,12 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     "scripts" => ViewChoice::Scripts,
                     "duplicates" => ViewChoice::Duplicates,
                     "threads" => ViewChoice::Threads,
+                    "listactions" => ViewChoice::ListActions,
+                    "autocrypt" => ViewChoice::Autocrypt,
+                    "composecrypto" => ViewChoice::ComposeCrypto,
                     _ => {
                         return Err(format!(
-                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads)"
+                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto)"
                     ))
                     }
                 };
@@ -7292,7 +7386,7 @@ pub const HELP: &str = "\
 Crabby Mail - local-first mail on the Crabby UI engine (P1)
 
 Usage: crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de]
-                   [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads]
+                   [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto]
                    [--render out.png] [--once] [--version]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;

@@ -95,6 +95,14 @@ pub use itip::{
     ITIP_HANDOFF_VERSION, MAX_ITIP_BYTES, MAX_ITIP_EVENTS,
 };
 pub mod journal;
+pub mod leap30;
+pub use leap30::{
+    apply_occurrence_scope, duplicate_event, format_slot_for_zone, list_exceptions, parse_polls,
+    parse_templates, plan_occurrence_scope, revert_exception, serialize_polls, serialize_templates,
+    EditScope, EventTemplate, ExceptionRow, OccurrenceScopePlan, PollSlot, PollStatus, PollVote,
+    SchedulingPoll, SlotTally, VoteChoice, MAX_POLLS, MAX_POLL_INVITEES, MAX_POLL_SLOTS,
+    MAX_TEMPLATES,
+};
 pub mod jscalendar;
 pub use journal::{
     journal_between, journal_category_counts, journal_on, journal_streak_days, parse_journal,
@@ -230,7 +238,7 @@ pub use graph::{
     GraphWriteQueue, HttpsGraphTransport, GRAPH_BASE, GRAPH_CALENDAR_SCOPE,
     MAX_GRAPH_PENDING_WRITES,
 };
-pub use i18n::LocaleNames;
+pub use i18n::{leap30_str, LocaleNames};
 pub use ics::{
     merge_import, parse_ics, parse_vtimezone, write_ics, write_invitation_ics, write_vtimezone,
     IcsError, IcsImport, MergeReport, MAX_ICS_BYTES, MAX_ICS_EVENTS,

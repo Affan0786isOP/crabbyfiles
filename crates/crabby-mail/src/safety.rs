@@ -1390,6 +1390,9 @@ mod tests {
             report_body: None,
             tnef_summary: None,
             smime_summary: None,
+            list_post: None,
+            list_help: None,
+            list_subscribe: None,
         }
     }
 

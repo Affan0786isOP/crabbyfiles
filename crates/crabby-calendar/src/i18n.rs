@@ -2352,3 +2352,158 @@ mod tests {
         }
     }
 }
+
+// ------------------------------------------------------------ Leap-30 strings
+
+/// Leap-30 chrome strings (polls, templates, occurrence
+/// scope) in en/es/fr/de, keyed like the mail catalog so the
+/// large `LocaleNames` struct does not grow per leap.
+/// Unknown keys return the key itself, never a blank label.
+pub fn leap30_str(tag: &str, key: &'static str) -> &'static str {
+    let row: (&str, &str, &str, &str) = match key {
+        "polls" => ("Polls", "Encuestas", "Sondages", "Umfragen"),
+        "poll_title" => (
+            "Scheduling poll",
+            "Encuesta de horarios",
+            "Sondage d'horaires",
+            "Termin-Umfrage",
+        ),
+        "poll_hint" => (
+            "Candidate slots and votes are local records; nothing is sent. Finalizing creates a real event and closes the poll.",
+            "Los horarios y votos son locales; nada se envía. Finalizar crea un evento real y cierra la encuesta.",
+            "Les créneaux et votes sont locaux ; rien n'est envoyé. Finaliser crée un événement réel et ferme le sondage.",
+            "Zeiten und Stimmen sind lokal; nichts wird gesendet. Abschließen erstellt ein echtes Ereignis und schließt die Umfrage.",
+        ),
+        "poll_finalize" => (
+            "Finalize",
+            "Finalizar",
+            "Finaliser",
+            "Abschließen",
+        ),
+        "poll_vote_yes" => ("Yes", "Sí", "Oui", "Ja"),
+        "poll_vote_if_needed" => (
+            "If needed",
+            "Si hace falta",
+            "Si besoin",
+            "Falls nötig",
+        ),
+        "poll_vote_no" => ("No", "No", "Non", "Nein"),
+        "templates" => ("Templates", "Plantillas", "Modèles", "Vorlagen"),
+        "templates_title" => (
+            "Event templates",
+            "Plantillas de eventos",
+            "Modèles d'événements",
+            "Ereignisvorlagen",
+        ),
+        "templates_hint" => (
+            "Save an event as a template, apply it to a new event, or duplicate an event or series with a date shift.",
+            "Guarda un evento como plantilla, aplícala a un evento nuevo o duplica un evento o serie con cambio de fecha.",
+            "Enregistrez un événement comme modèle, appliquez-le ou dupliquez un événement ou une série avec décalage de date.",
+            "Ereignis als Vorlage speichern, anwenden oder Ereignis/Serie mit Datumsverschiebung duplizieren.",
+        ),
+        "template_apply" => (
+            "Apply template",
+            "Aplicar plantilla",
+            "Appliquer le modèle",
+            "Vorlage anwenden",
+        ),
+        "template_save" => (
+            "Save as template",
+            "Guardar como plantilla",
+            "Enregistrer comme modèle",
+            "Als Vorlage speichern",
+        ),
+        "duplicate_event" => (
+            "Duplicate +7 days",
+            "Duplicar +7 días",
+            "Dupliquer +7 jours",
+            "Duplizieren +7 Tage",
+        ),
+        "scope_title" => (
+            "Recurring occurrence",
+            "Ocurrencia recurrente",
+            "Occurrence récurrente",
+            "Wiederkehrender Termin",
+        ),
+        "scope_hint" => (
+            "Choose the scope before editing or deleting. Applying always needs confirmation; exceptions can be reverted.",
+            "Elige el alcance antes de editar o eliminar. Aplicar siempre necesita confirmación; las excepciones se pueden revertir.",
+            "Choisissez la portée avant de modifier ou supprimer. Appliquer exige toujours une confirmation ; les exceptions sont réversibles.",
+            "Umfang vor Bearbeiten oder Löschen wählen. Anwenden braucht immer Bestätigung; Ausnahmen sind umkehrbar.",
+        ),
+        "scope_this" => (
+            "This occurrence only",
+            "Solo esta ocurrencia",
+            "Cette occurrence seulement",
+            "Nur dieser Termin",
+        ),
+        "scope_following" => (
+            "This and following",
+            "Esta y las siguientes",
+            "Celle-ci et les suivantes",
+            "Dieser und folgende",
+        ),
+        "scope_series" => (
+            "Entire series",
+            "Serie completa",
+            "Série entière",
+            "Gesamte Serie",
+        ),
+        "scope_apply_edit" => (
+            "Apply edit",
+            "Aplicar edición",
+            "Appliquer la modification",
+            "Änderung anwenden",
+        ),
+        "scope_apply_delete" => (
+            "Apply delete",
+            "Aplicar eliminación",
+            "Appliquer la suppression",
+            "Löschen anwenden",
+        ),
+        "exception_revert" => (
+            "Revert exception",
+            "Revertir excepción",
+            "Annuler l'exception",
+            "Ausnahme zurücksetzen",
+        ),
+        "close" => ("Close", "Cerrar", "Fermer", "Schließen"),
+        _ => return key,
+    };
+    match tag {
+        "es" => row.1,
+        "fr" => row.2,
+        "de" => row.3,
+        _ => row.0,
+    }
+}
+
+#[cfg(test)]
+mod leap30_i18n_tests {
+    use super::leap30_str;
+
+    #[test]
+    fn leap30_strings_exist_in_every_locale() {
+        for key in [
+            "polls",
+            "poll_title",
+            "poll_hint",
+            "poll_finalize",
+            "templates",
+            "templates_title",
+            "templates_hint",
+            "scope_title",
+            "scope_hint",
+            "scope_this",
+            "scope_following",
+            "scope_series",
+            "close",
+        ] {
+            for tag in ["en", "es", "fr", "de"] {
+                let s = leap30_str(tag, key);
+                assert!(!s.is_empty() && s != key, "{tag} {key}");
+            }
+        }
+        assert_eq!(leap30_str("en", "missing_key"), "missing_key");
+    }
+}

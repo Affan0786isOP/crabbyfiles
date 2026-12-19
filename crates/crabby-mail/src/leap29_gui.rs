@@ -45,10 +45,10 @@ pub(crate) fn draw_leap29_doors(app: &App, text: &Text, p: &mut Painter, l: &Lay
         p.border(btn, 11.0, 1.0, Color::WHITE.with_alpha(36));
         text.draw_center(
             p,
-            &text.fit(app.t(key), 11.5, btn.width() - 12.0),
+            &text.fit(app.t(key), 10.0, btn.width() - 6.0),
             btn.center().x,
             btn.y() + 17.0,
-            11.5,
+            10.0,
             NAVY_TEXT,
         );
         text.draw_center(p, note, btn.center().x, btn.y() + 33.0, 10.5, NAVY_MUTED);

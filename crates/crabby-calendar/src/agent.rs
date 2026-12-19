@@ -322,6 +322,10 @@ pub struct AgentApi {
     /// the list explicitly, like `shares`). Fetching stays in
     /// the GUI/transport layer; the facade manages records.
     pub webcal_subscriptions: Vec<crate::webcal::WebCalSubscription>,
+    /// Leap-30 scheduling polls held by host (GUI persists in meta JSON).
+    pub polls: Vec<crate::leap30::SchedulingPoll>,
+    /// Leap-30 event templates held by host (GUI persists in meta JSON).
+    pub templates: Vec<crate::leap30::EventTemplate>,
     pub permissions: AgentPermissions,
     next_id: u64,
     audit: Vec<AuditEntry>,
@@ -337,6 +341,8 @@ impl AgentApi {
             presence: PresenceProfile::default(),
             shares: ShareList::new(),
             webcal_subscriptions: Vec::new(),
+            polls: Vec::new(),
+            templates: Vec::new(),
             permissions,
             next_id: 1,
             audit: Vec::new(),
@@ -2435,6 +2441,229 @@ impl AgentApi {
         Ok(preview)
     }
 
+    /// Leap-30: list scheduling polls (summaries only via bus).
+    pub fn poll_list(&mut self, now: i64) -> Result<Vec<crate::leap30::SchedulingPoll>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "poll_list",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let out = self.polls.clone();
+        self.log(
+            now,
+            "poll_list",
+            format!("{} poll(s)", out.len()),
+            true,
+            "read-only",
+        );
+        Ok(out)
+    }
+    /// Leap-30: assess one poll: tally ranking, best slot, reminder plan. Plan only.
+    pub fn poll_assess(
+        &mut self,
+        id: &str,
+        zone_id: &str,
+        now: i64,
+    ) -> Result<
+        (
+            crate::leap30::SchedulingPoll,
+            Vec<crate::leap30::SlotTally>,
+            Vec<String>,
+            Vec<String>,
+        ),
+        String,
+    > {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "poll_assess",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let poll = self
+            .polls
+            .iter()
+            .find(|p| p.id == id)
+            .cloned()
+            .ok_or_else(|| format!("no poll {id}"))?;
+        let tally = poll.tally();
+        let zone = if zone_id.is_empty() { "UTC" } else { zone_id };
+        let slots = poll
+            .slots
+            .iter()
+            .map(|s| crate::leap30::format_slot_for_zone(s, zone))
+            .collect();
+        let reminders = poll.reminder_plan(now);
+        self.log(
+            now,
+            "poll_assess",
+            poll.summary(),
+            true,
+            "read-only assessment; nothing sent",
+        );
+        Ok((poll, tally, slots, reminders))
+    }
+    /// Leap-30: finalize poll into real event. Always-confirm; invitations never sent.
+    pub fn poll_finalize(
+        &mut self,
+        id: &str,
+        slot_id: &str,
+        calendar_id: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Event, String> {
+        self.gate_inner("poll_finalize", confirmed, now, true)?;
+        let idx = self
+            .polls
+            .iter()
+            .position(|p| p.id == id)
+            .ok_or_else(|| format!("no poll {id}"))?;
+        let cal = if calendar_id.is_empty() {
+            self.store
+                .calendars
+                .first()
+                .map(|c| c.id.clone())
+                .unwrap_or_else(|| "personal".into())
+        } else {
+            calendar_id.to_string()
+        };
+        let new_id = format!("poll-event-{}-{}", id, now);
+        // Split borrow: clone poll, finalize against store, write back on success.
+        let mut poll = self.polls[idx].clone();
+        let ev = poll
+            .finalize(&mut self.store, slot_id, &cal, &new_id)
+            .map_err(|e| {
+                self.log(
+                    now,
+                    "poll_finalize",
+                    format!("refused: {e}"),
+                    false,
+                    "no state changed",
+                );
+                e
+            })?;
+        self.polls[idx] = poll;
+        self.log(
+            now,
+            "poll_finalize",
+            format!(
+                "finalized poll {id} into event {}; invitations not sent",
+                ev.id
+            ),
+            true,
+            "delete the created event and reopen poll manually to undo",
+        );
+        Ok(ev)
+    }
+    /// Leap-30: list event templates.
+    pub fn template_list(&mut self, now: i64) -> Result<Vec<crate::leap30::EventTemplate>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "template_list",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let out = self.templates.clone();
+        self.log(
+            now,
+            "template_list",
+            format!("{} template(s)", out.len()),
+            true,
+            "read-only",
+        );
+        Ok(out)
+    }
+    /// Leap-30: plan applying a template at start_unix. Plan only; nothing created.
+    pub fn template_apply_plan(
+        &mut self,
+        id: &str,
+        start_unix: i64,
+        now: i64,
+    ) -> Result<Event, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "template_apply_plan",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let tpl = self
+            .templates
+            .iter()
+            .find(|t| t.id == id)
+            .cloned()
+            .ok_or_else(|| format!("no template {id}"))?;
+        let ev = tpl.apply(
+            "template-plan-preview",
+            DateTime::from_epoch_seconds_utc(start_unix),
+        )?;
+        self.log(
+            now,
+            "template_apply_plan",
+            tpl.summary(),
+            true,
+            "read-only plan; nothing created",
+        );
+        Ok(ev)
+    }
+    /// Leap-30: occurrence scope plan. Plan only; apply always-confirm in GUI, not exposed here.
+    pub fn occurrence_scope_plan(
+        &mut self,
+        series_id: &str,
+        occurrence_unix: i64,
+        scope: &str,
+        delete: bool,
+        now: i64,
+    ) -> Result<crate::leap30::OccurrenceScopePlan, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(
+                now,
+                "occurrence_scope_plan",
+                format!("refused: {e}"),
+                false,
+                "no state changed",
+            );
+            return Err(e);
+        }
+        let sc = crate::leap30::EditScope::parse(scope).ok_or_else(|| {
+            format!(
+                "unknown scope {scope:?} (want this-occurrence|this-and-following|entire-series)"
+            )
+        })?;
+        let plan = crate::leap30::plan_occurrence_scope(
+            &self.store,
+            series_id,
+            DateTime::from_epoch_seconds_utc(occurrence_unix),
+            sc,
+            delete,
+            "scope-plan-preview",
+            &OccurrenceEdit::default(),
+        )?;
+        self.log(
+            now,
+            "occurrence_scope_plan",
+            plan.summary(),
+            true,
+            "read-only plan; apply always-confirm",
+        );
+        Ok(plan)
+    }
+
     /// Preview VAVAILABILITY documents from ICS text
     /// (Leap-15, RFC 7953): parse bounded, expand AVAILABLE
     /// periods (RRULE/EXDATE/RDATE) to merged free spans in
@@ -3376,6 +3605,12 @@ impl AgentApi {
                 false,
                 read_reason.clone(),
             ),
+            info("poll_list","List Leap-30 scheduling polls (local model; nothing sent)",p.can_read,false,read_reason.clone()),
+            info("poll_assess","Assess a scheduling poll: tally ranking, best slot, timezone display, deadline/reminder plan; plan only",p.can_read,false,read_reason.clone()),
+            info("poll_finalize","Finalize a scheduling poll into a real event and close it (always confirms; invitations never sent automatically)",p.can_control,true,control_reason.clone()),
+            info("template_list","List Leap-30 event templates",p.can_read,false,read_reason.clone()),
+            info("template_apply_plan","Plan applying an event template at a start time; plan only, nothing created",p.can_read,false,read_reason.clone()),
+            info("occurrence_scope_plan","Plan a recurring-occurrence edit/delete scope (this occurrence / this and following / entire series; EXDATE, RECURRENCE-ID, split); plan only, apply always-confirm",p.can_read,false,read_reason.clone()),
             info(
                 "list_tasks",
                 "List persisted VTODO tasks, overdue first (descriptions only with details grant; audited)",
@@ -4562,7 +4797,7 @@ mod tests {
         assert!(
             !find("build_itip_message").allowed && find("build_itip_message").requires_confirmation
         );
-        assert_eq!(actions.len(), 66); // +Leap-29 tz/conflict/import-preview (4); +Leap-28 scheduling parse/freebusy plan/webcal (6); +Leap-27 presence publish preview/export (2); +Leap-26 tasks/journal/presence mutations (12); +Leap-25 sharing/free-busy (4); earlier: Leap-22 JSCalendar, Leap-9 scheduling, Leap-11 conflict, Leap-12 availability, Leap-13 transitions, Leap-14 series split, presence (4), Leap-15 preview/iTIP
+        assert_eq!(actions.len(), 72); // +Leap-30 polls/templates/scope (6); +Leap-29 tz/conflict/import-preview (4); +Leap-28 scheduling parse/freebusy plan/webcal (6); +Leap-27 presence publish preview/export (2); +Leap-26 tasks/journal/presence mutations (12); +Leap-25 sharing/free-busy (4); earlier: Leap-22 JSCalendar, Leap-9 scheduling, Leap-11 conflict, Leap-12 availability, Leap-13 transitions, Leap-14 series split, presence (4), Leap-15 preview/iTIP
     }
 
     #[test]

@@ -54,7 +54,9 @@ use render::{Framebuffer, Painter};
 use ui::{Theme, ThemeKind};
 
 mod leap29_gui;
+mod leap30_gui;
 use leap29_gui::*;
+use leap30_gui::*;
 
 const BRAND: Color = Color::rgb(0xf0, 0x64, 0x23); // crab orange
 const NAVY: Color = Color::rgb(0x12, 0x22, 0x38);
@@ -1007,6 +1009,12 @@ struct App {
     presence_publish: PresencePublishPolicy,
     /// Leap-28 WebCal subscriptions (persisted via meta).
     webcal_subscriptions: Vec<WebCalSubscription>,
+    /// Leap-30 scheduling polls (persisted via meta JSON).
+    polls: Vec<SchedulingPoll>,
+    /// Leap-30 event templates (persisted via meta JSON).
+    templates: Vec<EventTemplate>,
+    /// Leap-30 poll/template/scope dialog, when open.
+    leap30: Option<Leap30Dialog>,
     /// Background feed refresh result: updated subs + store.
     webcal_rx: Option<
         std::sync::mpsc::Receiver<(
@@ -2378,6 +2386,8 @@ impl App {
         self.meta.presence_publish = self.presence_publish.serialize();
         self.meta.webcal_subscriptions =
             WebCalSubscription::serialize_all(&self.webcal_subscriptions);
+        self.meta.polls_json = serialize_polls(&self.polls);
+        self.meta.templates_json = serialize_templates(&self.templates);
         self.meta.tasks_ics = if self.tasks.is_empty() {
             String::new()
         } else {
@@ -3421,6 +3431,11 @@ impl App {
     }
 
     fn activate(&mut self, id: &str) {
+        if id.starts_with("leap30:") || matches!(id, "polls-open" | "templates-open" | "scope-open")
+        {
+            self.leap30_activate(id);
+            return;
+        }
         if let Some(rest) = id.strip_prefix("import:row:") {
             if let Ok(index) = rest.parse::<usize>() {
                 if let Some(Dialog::ImportPreview(form)) = &mut self.dialog {
@@ -4793,7 +4808,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     // A dialog is modal in the registry: background controls
     // are painted but not registered, so Tab/AT cannot reach
     // controls underneath it.
-    let modal = app.dialog.is_some();
+    let modal = app.dialog.is_some() || app.leap30.is_some();
     let blocked = app.is_syncing();
     let mut p = Painter::new(fb);
     p.set_scale(scale);
@@ -5081,6 +5096,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         );
     }
 
+    draw_leap30_doors(app, text, &mut p, &l, modal);
     draw_sidebar(app, text, &mut p, &l);
     panel(app, &mut p, l.main, t.radius_lg);
     match app.view {
@@ -5092,14 +5108,17 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
 
     // Search results: opaque card over everything below the search box.
-    if !app.query.is_empty() && app.dialog.is_none() {
+    if !app.query.is_empty() && app.dialog.is_none() && app.leap30.is_none() {
         draw_search_results(app, text, &mut p, &l);
     }
-    if !app.due_reminders.is_empty() && app.dialog.is_none() {
+    if !app.due_reminders.is_empty() && app.dialog.is_none() && app.leap30.is_none() {
         draw_reminder_banner(app, text, &mut p, w);
     }
     if app.dialog.is_some() {
         draw_dialog(app, text, &mut p, w, h);
+    }
+    if app.leap30.is_some() {
+        draw_leap30_dialog(app, text, &mut p, w, h);
     }
     // One registry for pointer, keyboard and AT: sync this
     // frame's controls, apply any pending dialog focus move,
@@ -10529,7 +10548,8 @@ caldav-auth renders the CalDAV auth-mode dialog;
 graph-queue renders a Microsoft account with queued writes;
 drag renders a week timeline mid-drag;
 --dialog import renders the ICS import preview;
---dialog conflict renders the editor conflict panel.
+--dialog conflict renders the editor conflict panel;
+--dialog poll|templates|scope renders the Leap-30 dialogs.
 detail-invite renders an event with attendees (Invite via
 Crabby Mail) for screenshots. Scheduling replies and
 invitations are handed to Crabby Mail (Scheduling replies
@@ -10953,6 +10973,9 @@ fn build_app(args: &Args) -> Result<App, String> {
         PresencePublishPolicy::parse(&meta.presence_publish).unwrap_or_default()
     };
     let initial_webcal = WebCalSubscription::parse_all(&meta.webcal_subscriptions);
+    // Leap-30 polls/templates re-validated on load.
+    let initial_polls = parse_polls(&meta.polls_json);
+    let initial_templates = parse_templates(&meta.templates_json);
     let initial_shares = if meta.shares.is_empty() {
         ShareList::new()
     } else {
@@ -11034,6 +11057,9 @@ fn build_app(args: &Args) -> Result<App, String> {
         journal: initial_journal,
         presence_publish: initial_presence_publish,
         webcal_subscriptions: initial_webcal,
+        polls: initial_polls,
+        templates: initial_templates,
+        leap30: None,
         webcal_rx: None,
     };
     if let Some(q) = &args.search {
@@ -11072,6 +11098,9 @@ fn build_app(args: &Args) -> Result<App, String> {
         Some("caldav") => app.open_caldav(),
         Some("subscriptions") => app.seed_demo_subscriptions(),
         Some("import") => app.seed_demo_import_preview(),
+        Some("poll") => app.seed_demo_poll(),
+        Some("templates") => app.seed_demo_templates(),
+        Some("scope") => app.seed_demo_scope(),
         Some("conflict") => {
             // Screenshot QA: new-event form on a slot that
             // overlaps the first timed demo event of the focus
@@ -11799,6 +11828,8 @@ fn main() {
                 Key::Escape => {
                     if app.drag.take().is_some() {
                         // Cancelled drag: nothing moved.
+                    } else if app.leap30.is_some() {
+                        app.leap30 = None;
                     } else if app.dialog.is_some() {
                         app.close_dialog();
                     } else if !app.query.is_empty() {
