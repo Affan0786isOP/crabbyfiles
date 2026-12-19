@@ -119,6 +119,63 @@ fn due_label(at: i64) -> String {
     )
 }
 
+/// Parse a custom reminder instant typed in the Remind
+/// panel: `YYYY-MM-DD HH:MM` (optional `:SS`), read as UTC
+/// to match `due_label`. Strict: real calendar days only
+/// (leap years honoured), no guessing at other formats.
+fn parse_reminder_at(text: &str) -> Option<i64> {
+    let text = text.trim();
+    let (date, time) = text.split_once(' ')?;
+    let mut d = date.split('-');
+    let year: i64 = d.next()?.parse().ok()?;
+    let month: u32 = d.next()?.parse().ok()?;
+    let day: u32 = d.next()?.parse().ok()?;
+    if d.next().is_some() || !(1970..=9999).contains(&year) || !(1..=12).contains(&month) {
+        return None;
+    }
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days_in_month = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if day == 0 || day > days_in_month[(month - 1) as usize] {
+        return None;
+    }
+    let mut t = time.split(':');
+    let hour: i64 = t.next()?.parse().ok()?;
+    let minute: i64 = t.next()?.parse().ok()?;
+    let second: i64 = match t.next() {
+        Some(sec) => sec.parse().ok()?,
+        None => 0,
+    };
+    if t.next().is_some()
+        || !(0..24).contains(&hour)
+        || !(0..60).contains(&minute)
+        || !(0..60).contains(&second)
+    {
+        return None;
+    }
+    // Days from civil (Howard Hinnant's algorithm).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = ((month + 9) % 12) as i64;
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second)
+}
+
 // ---------- text (same glyph-cache approach as the explorer/shell) ----------
 struct Text {
     font: Option<Font>,
@@ -615,6 +672,9 @@ enum Focus {
     ImportPath,
     /// Typing the sync folder path (Library panel).
     SyncPath,
+    /// Typing a custom reminder instant (Remind panel):
+    /// `YYYY-MM-DD HH:MM` UTC, Enter sets it.
+    ReminderAt,
     /// Renaming a tag in the Organize panel (old name held in
     /// `App::tag_rename`, new name typed into `tag_input`).
     TagRename,
@@ -714,6 +774,7 @@ struct App {
     locale: Locale,
     import_path: String,
     sync_path: String,
+    reminder_input: String,
     store: Store,
     index: SearchIndex,
     view: View,
@@ -781,6 +842,7 @@ impl App {
             locale: Locale::from_env(),
             import_path: String::new(),
             sync_path: String::new(),
+            reminder_input: String::new(),
             store,
             index,
             view: View::All,
@@ -1514,6 +1576,35 @@ impl App {
             "panel:library" => self.panel = Some(Panel::Library),
             "panel:organize" => self.panel = Some(Panel::Organize),
             "panel:remind" => self.panel = Some(Panel::Remind),
+            "reminder-at" => {
+                self.focus = Focus::ReminderAt;
+                self.status =
+                    "Type a reminder time as YYYY-MM-DD HH:MM (UTC), Enter sets it, Esc cancels."
+                        .into();
+            }
+            "reminder:custom" => {
+                match (self.selected, parse_reminder_at(&self.reminder_input)) {
+                    (Some(note_id), Some(at)) => {
+                        if self.store.set_reminder(note_id, at, now) {
+                            self.after_change(format!("Reminder set for {}.", due_label(at)));
+                            self.selected = Some(note_id);
+                        } else {
+                            self.status =
+                                "No reminder change: the note is trashed or the time is out of range."
+                                    .into();
+                        }
+                    }
+                    (_, None) => {
+                        self.status =
+                            "Reminder time not understood: use YYYY-MM-DD HH:MM (UTC), a real calendar date."
+                                .into();
+                    }
+                    (None, Some(_)) => {
+                        self.status = "Select a note first.".into();
+                    }
+                }
+                self.panel = Some(Panel::Remind);
+            }
             _ if id.starts_with("reminder:") => {
                 if let Some(note_id) = self.selected {
                     let verb = &id["reminder:".len()..];
@@ -1990,6 +2081,7 @@ impl App {
             "body" => self.focus = Focus::Body,
             "import-path" => self.focus = Focus::ImportPath,
             "sync-path" => self.focus = Focus::SyncPath,
+            "reminder-at" => self.focus = Focus::ReminderAt,
             "add-tag" => {
                 if self.focus != Focus::Tag {
                     self.tag_input.clear();
@@ -2061,6 +2153,7 @@ impl App {
                         | Focus::Notebook(_)
                         | Focus::ImportPath
                         | Focus::SyncPath
+                        | Focus::ReminderAt
                 ) {
                     self.confirm_field();
                 }
@@ -2087,6 +2180,7 @@ impl App {
                         | Focus::Notebook(_)
                         | Focus::ImportPath
                         | Focus::SyncPath
+                        | Focus::ReminderAt
                 ) && !(self.focus == Focus::Search && matches!(key, Key::Up | Key::Down)) =>
             {
                 // Up/Down in search keep moving the note
@@ -2176,6 +2270,10 @@ impl App {
                     "sync-path" => {
                         self.sync_path = text;
                         self.focus = Focus::SyncPath;
+                    }
+                    "reminder-at" => {
+                        self.reminder_input = text;
+                        self.focus = Focus::ReminderAt;
                     }
                     "add-tag" => {
                         self.tag_input = text
@@ -2394,6 +2492,13 @@ impl App {
                     }
                 }
             }
+            Focus::ReminderAt => {
+                for ch in s.chars() {
+                    if ch.is_ascii_digit() || matches!(ch, '-' | ':' | ' ') {
+                        self.reminder_input.push(ch);
+                    }
+                }
+            }
             Focus::Notebook(id) => {
                 if let Some(nb) = self.store.notebooks.iter_mut().find(|n| n.id == id) {
                     // First typed character replaces the placeholder name.
@@ -2443,6 +2548,9 @@ impl App {
             }
             Focus::SyncPath => {
                 self.sync_path.pop();
+            }
+            Focus::ReminderAt => {
+                self.reminder_input.pop();
             }
             Focus::Notebook(id) => {
                 if let Some(nb) = self.store.notebooks.iter_mut().find(|n| n.id == id) {
@@ -2512,6 +2620,10 @@ impl App {
             Focus::SyncPath => {
                 self.focus = Focus::None;
                 self.panel_action("sync-folder");
+            }
+            Focus::ReminderAt => {
+                self.focus = Focus::None;
+                self.panel_action("reminder:custom");
             }
             Focus::Notebook(id) => {
                 let empty = self
@@ -2583,6 +2695,11 @@ fn panel_label(app: &App, id: &str) -> String {
         "reminder:undone" => "Mark reminder not done".into(),
         "reminder:clear" => "Clear reminder".into(),
         "reminder:repeat" => "Cycle reminder repeat: off, daily, weekly, monthly, yearly".into(),
+        "reminder-at" => format!(
+            "Custom reminder time, YYYY-MM-DD HH:MM UTC, {}",
+            app.reminder_input
+        ),
+        "reminder:custom" => "Set custom reminder time".into(),
         "panel:close" => "Close inspector panel".into(),
         "rev:snapshot" => "Snapshot now".into(),
         "export-all" => "Export all notes as markdown".into(),
@@ -4597,6 +4714,49 @@ fn draw_panel(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal
                 );
             }
             y += 88.0;
+            // Custom instant (Chunk 3): typed YYYY-MM-DD HH:MM
+            // UTC, closing the presets-only gap.
+            text.draw(p, "Custom time (UTC)", x, y + 12.0, 11.5, pal.muted);
+            y += 16.0;
+            let field = Rect::new(x, y, inner_w, 32.0);
+            let focused = app.focus == Focus::ReminderAt;
+            p.rounded_rect(field, 8.0, pal.field);
+            p.border(
+                field,
+                8.0,
+                if focused { 2.0 } else { 1.0 },
+                if focused { CRAB } else { pal.border },
+            );
+            let shown = if app.reminder_input.is_empty() {
+                "2026-12-20 09:30".to_string()
+            } else {
+                format!("{}{}", app.reminder_input, if focused { "|" } else { "" })
+            };
+            text.draw(
+                p,
+                &text.fit(&shown, 12.5, inner_w - 20.0),
+                x + 10.0,
+                y + 21.0,
+                12.5,
+                if app.reminder_input.is_empty() {
+                    pal.faint
+                } else {
+                    pal.ink
+                },
+            );
+            app.panel_rects.push((field, "reminder-at".into()));
+            y += 40.0;
+            panel_button(
+                app,
+                text,
+                p,
+                Rect::new(x, y, inner_w, 34.0),
+                "Set custom reminder",
+                "reminder:custom".into(),
+                pal,
+                false,
+            );
+            y += 44.0;
             if let Some(r) = current.as_ref().and_then(|n| n.reminder) {
                 if !r.done {
                     panel_button(
@@ -6431,6 +6591,54 @@ mod gui_wiring_tests {
         assert_eq!(app.selected, before);
         assert_eq!(app.status, status_before);
         assert_eq!(app.store.notes.len(), notes_before);
+    }
+
+    #[test]
+    fn custom_reminder_time_parses_strictly_and_sets() {
+        // 2026-12-20 09:30 UTC round-trips through due_label.
+        let at = parse_reminder_at("2026-12-20 09:30").unwrap();
+        assert_eq!(due_label(at), "2026-12-20 09:30 UTC");
+        assert_eq!(
+            parse_reminder_at("2024-02-29 23:59:58")
+                .map(due_label)
+                .as_deref(),
+            Some("2024-02-29 23:59 UTC")
+        );
+        for bad in [
+            "2026-02-29 09:30",
+            "2026-13-01 09:30",
+            "2026-12-20 24:00",
+            "tomorrow",
+            "2026/12/20 09:30",
+            "",
+        ] {
+            assert_eq!(parse_reminder_at(bad), None, "{bad}");
+        }
+        let mut app = demo_app();
+        let note_id = app.selected.unwrap();
+        app.panel_action("panel:remind");
+        app.panel_action("reminder-at");
+        assert_eq!(app.focus, Focus::ReminderAt);
+        app.reminder_input = "2027-01-15 08:00".into();
+        app.confirm_field();
+        let note = app.store.note(note_id).unwrap();
+        assert_eq!(
+            note.reminder.map(|r| due_label(r.at)).as_deref(),
+            Some("2027-01-15 08:00 UTC")
+        );
+        // Invalid input changes nothing and says so.
+        app.reminder_input = "2027-02-30 08:00".into();
+        app.panel_action("reminder:custom");
+        assert!(app.status.contains("not understood"), "{}", app.status);
+        assert_eq!(
+            app.store
+                .note(note_id)
+                .unwrap()
+                .reminder
+                .map(|r| due_label(r.at))
+                .as_deref(),
+            Some("2027-01-15 08:00 UTC")
+        );
     }
 
     #[test]
