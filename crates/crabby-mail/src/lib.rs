@@ -162,6 +162,15 @@ pub use leap30::{
     ComposeCryptoInput, ComposeCryptoPlan, DraftCryptoState, KeyReadiness, ListActionKind,
     ListActionPlan, ListTarget, MailingListInfo, OneClickPlan, PeerFreshness, MAX_LIST_TARGETS,
 };
+pub mod leap31;
+pub use leap31::{
+    apply_template_to_draft, assess_reminders, b64_decode, b64_encode, build_cms_signed_data,
+    build_multipart_signed, build_opaque_signed, import_certificates, parse_public_cert,
+    demo_certificate_der, plan_smime_signing, plan_snooze, render_template, unknown_placeholders, CannedTemplate,
+    CertPurpose, CertStore, CmsSignatureAlg, CmsSignedPlan, CmsSigner, ReminderAssessment,
+    ReminderKind, ReminderRow, ReminderState, RenderedCanned, StoredCert, TemplateLibrary,
+    TemplateValues, MAX_CERTS, MAX_TEMPLATES, TEMPLATE_PLACEHOLDERS,
+};
 pub mod managesieve_client;
 pub use managesieve_client::{
     check_script_local, classify_managesieve_response, extract_literal,
@@ -1957,6 +1966,11 @@ pub struct MailStore {
     /// [`ConversationViewState`]. Absent in older stores:
     /// flat list.
     pub conversation_view: ConversationViewState,
+    /// Leap-31 S/MIME public-certificate store (private keys
+    /// are never imported or stored; keychain handles only).
+    pub cert_store: CertStore,
+    /// Leap-31 canned-response template library.
+    pub template_library: TemplateLibrary,
     next_id: u64,
 }
 
@@ -6121,6 +6135,11 @@ impl MailStore {
                 Json::Str(self.scheduled_sends.serialize()),
             ),
             ("follow_ups".into(), Json::Str(self.follow_ups.serialize())),
+            ("cert_store".into(), Json::Str(self.cert_store.serialize())),
+            (
+                "template_library".into(),
+                Json::Str(self.template_library.export_json()),
+            ),
             (
                 "sender_list".into(),
                 Json::Str(self.sender_list.serialize()),
@@ -6632,6 +6651,13 @@ impl MailStore {
         }
         if let Some(text) = j.get("follow_ups").and_then(Json::as_str) {
             store.follow_ups = FollowUpQueue::deserialize(text);
+        }
+        if let Some(text) = j.get("cert_store").and_then(Json::as_str) {
+            // Re-validated on load (re-parsed from DER).
+            store.cert_store = CertStore::deserialize(text).0;
+        }
+        if let Some(text) = j.get("template_library").and_then(Json::as_str) {
+            store.template_library = TemplateLibrary::deserialize(text).0;
         }
         if let Some(text) = j.get("sender_list").and_then(Json::as_str) {
             store.sender_list = SenderList::deserialize(text);
@@ -7231,6 +7257,12 @@ pub enum ViewChoice {
     Autocrypt,
     /// Compose crypto readiness matrix (Leap-30).
     ComposeCrypto,
+    /// S/MIME certificate manager (Leap-31).
+    Certs,
+    /// Canned-response template picker/editor (Leap-31).
+    Templates,
+    /// Snooze + follow-up reminder list (Leap-31).
+    Reminders,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -7320,9 +7352,12 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     "listactions" => ViewChoice::ListActions,
                     "autocrypt" => ViewChoice::Autocrypt,
                     "composecrypto" => ViewChoice::ComposeCrypto,
+                    "certs" => ViewChoice::Certs,
+                    "templates" => ViewChoice::Templates,
+                    "reminders" => ViewChoice::Reminders,
                     _ => {
                         return Err(format!(
-                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto)"
+                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto|certs|templates|reminders)"
                     ))
                     }
                 };
@@ -7369,9 +7404,12 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String>
                     "listactions" => ViewChoice::ListActions,
                     "autocrypt" => ViewChoice::Autocrypt,
                     "composecrypto" => ViewChoice::ComposeCrypto,
+                    "certs" => ViewChoice::Certs,
+                    "templates" => ViewChoice::Templates,
+                    "reminders" => ViewChoice::Reminders,
                     _ => {
                         return Err(format!(
-                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto)"
+                        "unknown view {v:?} (inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto|certs|templates|reminders)"
                     ))
                     }
                 };
@@ -7386,7 +7424,7 @@ pub const HELP: &str = "\
 Crabby Mail - local-first mail on the Crabby UI engine (P1)
 
 Usage: crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de]
-                   [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto]
+                   [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto|certs|templates|reminders]
                    [--render out.png] [--once] [--version]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;

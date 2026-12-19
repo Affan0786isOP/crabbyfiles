@@ -17,15 +17,15 @@ pub(crate) fn scripts_btn_rect(app: &App, l: &Layout) -> Rect {
     let contacts = contacts_btn_rect(app, l);
     Rect::new(
         contacts.x(),
-        contacts.bottom() + 8.0,
+        contacts.bottom() + 5.0,
         contacts.width(),
-        40.0,
+        34.0,
     )
 }
 
 pub(crate) fn duplicates_btn_rect(app: &App, l: &Layout) -> Rect {
     let scripts = scripts_btn_rect(app, l);
-    Rect::new(scripts.right() + 8.0, scripts.y(), scripts.width(), 40.0)
+    Rect::new(scripts.right() + 8.0, scripts.y(), scripts.width(), 34.0)
 }
 
 pub(crate) fn draw_leap29_doors(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
@@ -47,11 +47,11 @@ pub(crate) fn draw_leap29_doors(app: &App, text: &Text, p: &mut Painter, l: &Lay
             p,
             &text.fit(app.t(key), 10.0, btn.width() - 6.0),
             btn.center().x,
-            btn.y() + 17.0,
+            btn.y() + 15.0,
             10.0,
             NAVY_TEXT,
         );
-        text.draw_center(p, note, btn.center().x, btn.y() + 33.0, 10.5, NAVY_MUTED);
+        text.draw_center(p, note, btn.center().x, btn.y() + 29.0, 10.5, NAVY_MUTED);
     }
 }
 

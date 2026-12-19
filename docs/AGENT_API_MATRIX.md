@@ -392,3 +392,30 @@ backup x9 / store x8 verbs, no mail/calendar verbs
 missing and no extras; the pin assert sits after set
 equality and is not reached until those lanes wire
 their verbs).
+
+## Update: S/MIME certs/templates/reminders + categories/work-hours/agenda (2026-12-19)
+
+Sixteen facade verbs joined the bus (Mail/Calendar
+Leap-31): `mail.smime_cert_list`, `mail.smime_cert_assess`,
+`mail.template_list`, `mail.template_render_plan`,
+`mail.reminder_assess`, `mail.snooze_plan` (reads, audited,
+sensitive; assess/plan only, certificate output never
+includes DER or key material, private keys are refused at
+import and never stored), `mail.smime_cert_import`,
+`mail.smime_cert_remove`, `mail.snooze_apply` (control,
+sensitive, always confirm via the destructive bus class),
+and `calendar.category_list`,
+`calendar.working_hours_assess`, `calendar.ooo_plan`,
+`calendar.travel_assess`, `calendar.agenda_assess`,
+`calendar.agenda_export_plan`, `calendar.birthday_plan`
+(reads, audited, sensitive; assess/plan only, birthday
+plan runs on a cloned store and creates nothing, OOO
+declines/auto-replies are never sent by Calendar).
+P1 registry catalog pin 351 -> 367 (measured from the
+actual registry set in the `p1_registry` set-equality
+failure output: actual 367, expected 384; +9 Mail,
++7 Calendar; the 17 missing are other lanes' unwired
+backup x9 / store x8 verbs, no mail/calendar verbs
+missing and no extras; the pin assert sits after set
+equality and is not reached until those lanes wire
+their verbs).

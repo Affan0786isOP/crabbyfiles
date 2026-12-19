@@ -385,6 +385,17 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "mailing_list_assess"
                 | "autocrypt_assess"
                 | "compose_crypto_plan"
+                // Leap-31: cert subjects/emails, template
+                // bodies, reminder subjects are personal.
+                | "smime_cert_list"
+                | "smime_cert_assess"
+                | "smime_cert_import"
+                | "smime_cert_remove"
+                | "template_list"
+                | "template_render_plan"
+                | "reminder_assess"
+                | "snooze_plan"
+                | "snooze_apply"
         ) | (
             "calendar",
             "get_event"
@@ -471,6 +482,16 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 | "template_list"
                 | "template_apply_plan"
                 | "occurrence_scope_plan"
+                // Leap-31: categories/sets, working hours,
+                // OOO, travel, agenda, birthdays are schedule
+                // metadata.
+                | "category_list"
+                | "working_hours_assess"
+                | "ooo_plan"
+                | "travel_assess"
+                | "agenda_assess"
+                | "agenda_export_plan"
+                | "birthday_plan"
         ) | (
             "notes",
             "read_note"
@@ -3620,6 +3641,42 @@ impl SemanticApp for MailApp {
                         ("subject", "string", false),
                     ],
                 ),
+                // Leap-31 certs/templates/reminders.
+                verb("smime_cert_list", false, &[]),
+                verb(
+                    "smime_cert_assess",
+                    false,
+                    &[("email", "string", true), ("purpose", "string", false)],
+                ),
+                destructive(
+                    "smime_cert_import",
+                    &[
+                        ("pem_text", "string", true),
+                        ("identity_email", "string", false),
+                        ("keychain_handle", "string", false),
+                    ],
+                ),
+                destructive("smime_cert_remove", &[("fingerprint", "string", true)]),
+                verb("template_list", false, &[]),
+                verb("template_render_plan", false, &[("id", "string", true)]),
+                verb("reminder_assess", false, &[]),
+                verb(
+                    "snooze_plan",
+                    false,
+                    &[
+                        ("id", "string", true),
+                        ("preset", "string", false),
+                        ("custom_unix", "integer", false),
+                    ],
+                ),
+                destructive(
+                    "snooze_apply",
+                    &[
+                        ("id", "string", true),
+                        ("preset", "string", false),
+                        ("custom_unix", "integer", false),
+                    ],
+                ),
                 verb(
                     "create_rsvp_draft",
                     true,
@@ -6158,6 +6215,195 @@ impl SemanticApp for MailApp {
                     ("note", Json::s("plan only; nothing signed, encrypted, or sent; S/MIME compose is plan-only; send-affecting change always-confirm in GUI")),
                 ]))
             }
+            "smime_cert_list" => {
+                let certs = self.api.smime_cert_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("count", Json::Num(certs.len() as f64)),
+                    ("certs", Json::Arr(certs.iter().map(|c| Json::obj(vec![
+                        ("fingerprint", Json::s(&c.fingerprint)),
+                        ("subject", Json::s(&c.subject)),
+                        ("issuer", Json::s(&c.issuer)),
+                        ("serial_hex", Json::s(&c.serial_hex)),
+                        ("validity", Json::s(c.validity_label(now))),
+                        ("emails", strs_json(&c.emails())),
+                        ("key_usage", strs_json(&c.key_usage)),
+                        ("ext_key_usage", strs_json(&c.ext_key_usage)),
+                        ("summary", Json::s(&c.summary(now))),
+                    ])).collect())),
+                    ("note", Json::s("public certificates only; private keys are never imported or stored; chain not validated")),
+                ]))
+            }
+            "smime_cert_assess" => {
+                let (cert, warnings, plan) = self
+                    .api
+                    .smime_cert_assess(
+                        arg_str(args, "email")?,
+                        opt_str(args, "purpose").unwrap_or_default(),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("found", Json::Bool(cert.is_some())),
+                    (
+                        "subject",
+                        cert.as_ref()
+                            .map(|c| Json::s(&c.subject))
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "validity",
+                        cert.as_ref()
+                            .map(|c| Json::s(c.validity_label(now)))
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("warnings", strs_json(&warnings)),
+                    ("signing_plan", Json::s(&plan.summary())),
+                    (
+                        "missing_piece",
+                        plan.missing_piece
+                            .as_deref()
+                            .map(Json::s)
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "note",
+                        Json::s("assess only; chain trust and revocation are not validated"),
+                    ),
+                ]))
+            }
+            "smime_cert_import" => {
+                let added = self
+                    .api
+                    .smime_cert_import(
+                        arg_str(args, "pem_text")?,
+                        opt_str(args, "identity_email").unwrap_or_default(),
+                        opt_str(args, "keychain_handle").unwrap_or_default(),
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(Json::obj(vec![
+                    ("added", Json::Num(added as f64)),
+                    ("note", Json::s("public certificates imported; private-key blocks are refused and never stored")),
+                ]), "remove the certificate by fingerprint to undo")
+            }
+            "smime_cert_remove" => {
+                let removed = self
+                    .api
+                    .smime_cert_remove(arg_str(args, "fingerprint")?, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("removed", Json::Bool(removed))]),
+                    "re-import the public certificate to undo",
+                )
+            }
+            "template_list" => {
+                let templates = self.api.template_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("count", Json::Num(templates.len() as f64)),
+                    (
+                        "templates",
+                        Json::Arr(
+                            templates
+                                .iter()
+                                .map(|t| {
+                                    Json::obj(vec![
+                                        ("id", Json::s(&t.id)),
+                                        ("name", Json::s(&t.name)),
+                                        ("category", Json::s(&t.category)),
+                                        ("summary", Json::s(&t.summary())),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                ]))
+            }
+            "template_render_plan" => {
+                let rendered = self
+                    .api
+                    .template_render_plan(arg_str(args, "id")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("subject", Json::s(&rendered.subject)),
+                    ("body", Json::s(&rendered.body)),
+                    (
+                        "unknown_placeholders",
+                        strs_json(&rendered.unknown_placeholders),
+                    ),
+                    ("missing_values", strs_json(&rendered.missing_values)),
+                    (
+                        "note",
+                        Json::s("render-plan with sample values; nothing inserted or sent"),
+                    ),
+                ]))
+            }
+            "reminder_assess" => {
+                let assessment = self.api.reminder_assess(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&assessment.summary())),
+                    ("badge_count", Json::Num(assessment.badge_count() as f64)),
+                    (
+                        "rows",
+                        Json::Arr(
+                            assessment
+                                .rows
+                                .iter()
+                                .map(|r| {
+                                    Json::obj(vec![
+                                        ("kind", Json::s(r.kind.as_str())),
+                                        ("message_id", Json::s(&r.message_id)),
+                                        ("subject", Json::s(&r.subject)),
+                                        ("due_unix", Json::Num(r.due_unix as f64)),
+                                        ("state", Json::s(r.state.as_str())),
+                                        ("thread_size", Json::Num(r.thread_size as f64)),
+                                        ("detail", Json::s(&r.detail)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "note",
+                        Json::s("assess only; nothing is sent automatically"),
+                    ),
+                ]))
+            }
+            "snooze_plan" => {
+                let (until, label) = self
+                    .api
+                    .snooze_plan(
+                        arg_str(args, "id")?,
+                        opt_str(args, "preset").unwrap_or_default(),
+                        opt_i64(args, "custom_unix").unwrap_or(0),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("until_unix", Json::Num(until as f64)),
+                    ("plan", Json::s(&label)),
+                    ("note", Json::s("plan only; snooze_apply is always-confirm")),
+                ]))
+            }
+            "snooze_apply" => {
+                let until = self
+                    .api
+                    .snooze_apply(
+                        arg_str(args, "id")?,
+                        opt_str(args, "preset").unwrap_or_default(),
+                        opt_i64(args, "custom_unix").unwrap_or(0),
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("until_unix", Json::Num(until as f64)),
+                        ("note", Json::s("snoozed; resurfaces with a badge")),
+                    ]),
+                    "unsnooze the message to undo",
+                )
+            }
             "carddav_status" => {
                 let config = self.api.carddav_status(now).map_err(classify)?;
                 ok_read(Json::obj(vec![
@@ -7445,6 +7691,54 @@ impl SemanticApp for CalendarApp {
                         ("occurrence_unix", "integer", true),
                         ("scope", "string", true),
                         ("delete", "boolean", false),
+                    ],
+                ),
+                // Leap-31 categories/work-hours/agenda (assess/plan).
+                verb("category_list", false, &[]),
+                verb(
+                    "working_hours_assess",
+                    false,
+                    &[
+                        ("from_unix", "integer", false),
+                        ("to_unix", "integer", false),
+                    ],
+                ),
+                verb(
+                    "ooo_plan",
+                    false,
+                    &[("index", "integer", false), ("template", "string", false)],
+                ),
+                verb(
+                    "travel_assess",
+                    false,
+                    &[
+                        ("before_minutes", "integer", false),
+                        ("after_minutes", "integer", false),
+                        ("from_unix", "integer", false),
+                        ("to_unix", "integer", false),
+                    ],
+                ),
+                verb(
+                    "agenda_assess",
+                    false,
+                    &[("from_unix", "integer", false), ("days", "integer", false)],
+                ),
+                verb(
+                    "agenda_export_plan",
+                    false,
+                    &[
+                        ("from_unix", "integer", false),
+                        ("days", "integer", false),
+                        ("format", "string", false),
+                    ],
+                ),
+                verb(
+                    "birthday_plan",
+                    false,
+                    &[
+                        ("contacts", "array", true),
+                        ("calendar_id", "string", false),
+                        ("from_unix", "integer", false),
                     ],
                 ),
                 // Leap-26 tasks / journal / presence mutations.
@@ -9498,6 +9792,247 @@ impl SemanticApp for CalendarApp {
                     ("lines", strs_json(&plan.lines)),
                     ("requires_confirm", Json::Bool(plan.requires_confirm)),
                     ("note", Json::s("plan only; apply is always-confirm in the GUI and is not exposed as an agent verb")),
+                ]))
+            }
+            "category_list" => {
+                let book = self.api.category_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&book.summary())),
+                    (
+                        "categories",
+                        Json::Arr(
+                            book.categories
+                                .iter()
+                                .map(|c| {
+                                    Json::obj(vec![
+                                        ("id", Json::s(&c.id)),
+                                        ("name", Json::s(&c.name)),
+                                        ("color_hex", Json::s(&c.color_hex)),
+                                        ("summary", Json::s(&c.summary())),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "sets",
+                        Json::Arr(
+                            book.sets
+                                .iter()
+                                .map(|s| {
+                                    Json::obj(vec![
+                                        ("id", Json::s(&s.id)),
+                                        ("name", Json::s(&s.name)),
+                                        ("calendar_ids", strs_json(&s.calendar_ids)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "active_set_id",
+                        book.active_set_id
+                            .as_deref()
+                            .map(Json::s)
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("colorblind_palette", Json::Bool(book.colorblind_palette)),
+                    ("filter", strs_json(&book.filter)),
+                ]))
+            }
+            "working_hours_assess" => {
+                let outside = self
+                    .api
+                    .working_hours_assess(
+                        opt_i64(args, "from_unix").unwrap_or(now),
+                        opt_i64(args, "to_unix").unwrap_or(now + 7 * 86_400),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("outside_count", Json::Num(outside.len() as f64)),
+                    ("outside", strs_json(&outside)),
+                    (
+                        "note",
+                        Json::s("assess only; calendars without working hours are exempt"),
+                    ),
+                ]))
+            }
+            "ooo_plan" => {
+                let plan = self
+                    .api
+                    .ooo_plan(
+                        opt_i64(args, "index").unwrap_or(0).max(0) as usize,
+                        opt_str(args, "template").unwrap_or_default(),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&plan.summary())),
+                    (
+                        "decline_new_meetings",
+                        Json::Bool(plan.decline_new_meetings),
+                    ),
+                    ("message", Json::s(&plan.message)),
+                    ("conflicting_events", strs_json(&plan.conflicting_events)),
+                    ("note", Json::s(&plan.note)),
+                ]))
+            }
+            "travel_assess" => {
+                let assessment = self
+                    .api
+                    .travel_assess(
+                        opt_i64(args, "before_minutes").unwrap_or(30),
+                        opt_i64(args, "after_minutes").unwrap_or(30),
+                        opt_i64(args, "from_unix").unwrap_or(now),
+                        opt_i64(args, "to_unix").unwrap_or(now + 7 * 86_400),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&assessment.summary())),
+                    (
+                        "conflicts",
+                        Json::Arr(
+                            assessment
+                                .conflicts
+                                .iter()
+                                .map(|c| {
+                                    Json::obj(vec![
+                                        ("first_title", Json::s(&c.first_title)),
+                                        ("second_title", Json::s(&c.second_title)),
+                                        ("detail", Json::s(&c.detail)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "departure_reminders",
+                        strs_json(&assessment.departure_reminders),
+                    ),
+                ]))
+            }
+            "agenda_assess" => {
+                let agenda = self
+                    .api
+                    .agenda_assess(
+                        opt_i64(args, "from_unix").unwrap_or(now),
+                        opt_i64(args, "days").unwrap_or(7),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&agenda.summary())),
+                    ("total_items", Json::Num(agenda.total_items as f64)),
+                    (
+                        "days",
+                        Json::Arr(
+                            agenda
+                                .days
+                                .iter()
+                                .map(|d| {
+                                    Json::obj(vec![
+                                        ("date", Json::s(&d.date.iso())),
+                                        (
+                                            "items",
+                                            Json::Arr(
+                                                d.items
+                                                    .iter()
+                                                    .map(|i| {
+                                                        Json::obj(vec![
+                                                            ("title", Json::s(&i.title)),
+                                                            ("time_label", Json::s(&i.time_label)),
+                                                            ("location", Json::s(&i.location)),
+                                                            (
+                                                                "location_kind",
+                                                                Json::s(i.location_kind.as_str()),
+                                                            ),
+                                                            (
+                                                                "categories",
+                                                                strs_json(&i.categories),
+                                                            ),
+                                                            ("color_hex", Json::s(&i.color_hex)),
+                                                            ("all_day", Json::Bool(i.all_day)),
+                                                        ])
+                                                    })
+                                                    .collect(),
+                                            ),
+                                        ),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                ]))
+            }
+            "agenda_export_plan" => {
+                let (kind, bytes, body) = self
+                    .api
+                    .agenda_export_plan(
+                        opt_i64(args, "from_unix").unwrap_or(now),
+                        opt_i64(args, "days").unwrap_or(7),
+                        opt_str(args, "format").unwrap_or_default(),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("format", Json::s(&kind)),
+                    ("bytes", Json::Num(bytes as f64)),
+                    ("body", Json::s(&body)),
+                    ("note", Json::s("export plan; HTML is escaped, real printing uses the OS print path (owed)")),
+                ]))
+            }
+            "birthday_plan" => {
+                // Contacts arrive as "name|kind|month|day|year"
+                // strings (year may be empty).
+                let raw = str_arr(args, "contacts")?;
+                let mut contacts = Vec::new();
+                for row in &raw {
+                    let parts: Vec<&str> = row.split('|').collect();
+                    if parts.len() < 4 {
+                        continue;
+                    }
+                    let Some(kind) = crabby_calendar::ContactDateKind::parse(parts[1]) else {
+                        continue;
+                    };
+                    contacts.push(crabby_calendar::ContactDate {
+                        name: parts[0].to_string(),
+                        kind,
+                        month: parts[2].parse().unwrap_or(0),
+                        day: parts[3].parse().unwrap_or(0),
+                        year: parts.get(4).and_then(|y| y.parse().ok()),
+                    });
+                }
+                let calendar_id = opt_str(args, "calendar_id").unwrap_or_default();
+                let calendar_id = if calendar_id.is_empty() {
+                    self.api
+                        .store
+                        .calendars
+                        .first()
+                        .map(|c| c.id.clone())
+                        .unwrap_or_default()
+                } else {
+                    calendar_id.to_string()
+                };
+                let plan = self
+                    .api
+                    .birthday_plan(
+                        &contacts,
+                        &calendar_id,
+                        opt_i64(args, "from_unix").unwrap_or(now),
+                        now,
+                    )
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(&plan.summary())),
+                    ("created", strs_json(&plan.created)),
+                    ("skipped_duplicates", strs_json(&plan.skipped_duplicates)),
+                    ("errors", strs_json(&plan.errors)),
+                    (
+                        "note",
+                        Json::s("plan only; nothing created, generation is a GUI confirm action"),
+                    ),
                 ]))
             }
             "presence_focus_audit" => {

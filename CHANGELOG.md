@@ -7,6 +7,65 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Mail S/MIME certs/templates/reminders; Calendar categories/work-hours/agenda (2026-12-19)
+- **S/MIME certificate store + CMS signing construction**:
+  public-certificate-only store (PEM/DER import; any
+  private-key block refuses the whole import and is never
+  stored or logged; signing key is an opaque OS-keychain
+  handle), subject/issuer/serial/validity/KeyUsage/EKU/
+  email-SAN parsing, expiry/not-yet-valid/wrong-usage
+  warnings, per-identity default cert, recipient lookup
+  feeding the Leap-30 compose readiness matrix with real
+  store state. CMS SignedData construction for opaque
+  (`application/pkcs7-mime`) and clear-signed
+  (`multipart/signed`) via a signer callback, verified in
+  tests through the existing S/MIME assessor. Live GUI
+  signing is plan-only until the host binds an OS-keychain
+  signer; the exact missing piece is named. Chain trust
+  and revocation are not validated.
+- **Canned responses**: template library with categories,
+  `{name}`/`{sender}`/`{subject}`/`{date}`/
+  `{sender_email}`/`{my_name}`/`{my_email}`/`{greeting}`
+  placeholders, validation, sample-value preview, insert
+  into a draft (never sends), JSON import/export with
+  per-row validation, persisted and re-validated on load.
+- **Snooze + follow-up reminders**: unified reminder list
+  over the existing snooze/follow-up queues, thread-aware
+  (JWZ) reply detection, due/overdue/replied/resurfaced
+  states with an injected clock, badge counts. Nothing is
+  sent automatically.
+- **Calendar categories/colours/sets**: category book with
+  contrast-checked label text, standard + Okabe-Ito
+  colour-blind-safe palettes, per-event assignment (plain
+  name in ICS `CATEGORIES`), filter chips, named calendar
+  sets with one-click visibility switching, persisted in
+  store meta and re-validated on load.
+- **Working hours / OOO / locations / travel**:
+  per-calendar working hours with outside-hours flagging
+  (all-day exempt), out-of-office decline-new plan with a
+  message template (declines/auto-replies go to Crabby
+  Mail for review; Calendar sends nothing), typed event
+  locations (room/link/address, links never fetched),
+  travel-time buffers widening events for conflict checks
+  with departure-reminder plans.
+- **Agenda print/export + birthdays**: printable agenda
+  grouped by day (all-day first, category colours, typed
+  locations) with escaped plain-text/HTML export;
+  birthday/anniversary annual events generated from
+  host-supplied contact dates (the mail address book has
+  no BDAY field yet) with age/years labels, reminder
+  defaults, and dedupe. Real OS printing is owed.
+- Agent verbs: Mail `smime_cert_list`, `smime_cert_assess`,
+  `template_list`, `template_render_plan`,
+  `reminder_assess`, `snooze_plan` (sensitive reads) and
+  `smime_cert_import`, `smime_cert_remove`, `snooze_apply`
+  (sensitive, always-confirm); Calendar `category_list`,
+  `working_hours_assess`, `ooo_plan`, `travel_assess`,
+  `agenda_assess`, `agenda_export_plan`, `birthday_plan`
+  (sensitive reads, assess/plan only). P1 pin 351 -> 367
+  (measured from registry output; see AGENT_API_MATRIX).
+- Gallery 2223 -> 2241 (+18 Light/Dark/Glass trios).
+
 ### Mail list/Autocrypt/compose-crypto; Calendar polls/templates/scope (2026-12-19)
 - **Mailing-list actions (RFC 2369/2919/8058)**: List-Id/
   Post/Help/Subscribe/Unsubscribe parsing, reading-pane

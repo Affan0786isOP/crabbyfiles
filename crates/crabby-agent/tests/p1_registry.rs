@@ -340,7 +340,21 @@ fn every_facade_action_registered_exactly_once() {
     // other lanes, no mail/calendar verbs missing, no
     // extras). This pin assert sits after set equality, so
     // it is not reached until those lanes wire their verbs.
-    assert_eq!(actual.len(), 351);
+    // +16 Leap-31 facade verbs (mail smime_cert_list,
+    // smime_cert_assess, smime_cert_import,
+    // smime_cert_remove, template_list,
+    // template_render_plan, reminder_assess, snooze_plan,
+    // snooze_apply; calendar category_list,
+    // working_hours_assess, ooo_plan, travel_assess,
+    // agenda_assess, agenda_export_plan, birthday_plan;
+    // Mail/Calendar chief lane): measured 367 from the
+    // actual registry set printed by the set-equality
+    // failure above (actual 367, expected 384; the 17
+    // missing are backup x9 + store x8 unwired verbs from
+    // other lanes, no mail/calendar verbs missing, no
+    // extras). This pin assert sits after set equality, so
+    // it is not reached until those lanes wire their verbs.
+    assert_eq!(actual.len(), 367);
 }
 
 #[test]

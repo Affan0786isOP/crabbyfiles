@@ -2507,3 +2507,101 @@ mod leap30_i18n_tests {
         assert_eq!(leap30_str("en", "missing_key"), "missing_key");
     }
 }
+
+/// Leap-31 strings (categories/sets, working hours/OOO/
+/// travel, agenda/birthdays). Same contract as `leap30_str`.
+pub fn leap31_str(tag: &str, key: &'static str) -> &'static str {
+    let row: (&str, &str, &str, &str) = match key {
+        "categories" => ("Categories", "Categorías", "Catégories", "Kategorien"),
+        "categories_title" => (
+            "Categories and calendar sets",
+            "Categorías y conjuntos",
+            "Catégories et ensembles",
+            "Kategorien und Kalender-Sets",
+        ),
+        "categories_hint" => (
+            "Category colours are contrast-checked. Calendar sets switch visible calendars in one click; the colour-blind-safe palette is Okabe-Ito.",
+            "Los colores tienen contraste comprobado. Los conjuntos cambian los calendarios visibles con un clic; la paleta accesible es Okabe-Ito.",
+            "Les couleurs sont vérifiées en contraste. Les ensembles basculent les calendriers visibles en un clic ; palette daltonienne Okabe-Ito.",
+            "Kategoriefarben sind kontrastgeprüft. Kalender-Sets schalten sichtbare Kalender per Klick; farbenblinde Palette ist Okabe-Ito.",
+        ),
+        "category_add" => ("Add category", "Añadir categoría", "Ajouter une catégorie", "Kategorie hinzufügen"),
+        "palette_toggle" => ("Palette", "Paleta", "Palette", "Palette"),
+        "set_apply" => ("Apply set", "Aplicar conjunto", "Appliquer l'ensemble", "Set anwenden"),
+        "workhours" => ("Work hours", "Horario laboral", "Heures de travail", "Arbeitszeiten"),
+        "workhours_title" => (
+            "Working hours, away and travel",
+            "Horario, ausencia y viajes",
+            "Travail, absence et trajets",
+            "Arbeitszeiten, Abwesenheit und Wege",
+        ),
+        "workhours_hint" => (
+            "Per-calendar working hours, out-of-office decline plans, and travel buffers that widen events for conflict checks. Nothing is declined or sent automatically.",
+            "Horario por calendario, planes de ausencia y márgenes de viaje que amplían eventos para detectar conflictos. Nada se rechaza ni envía automáticamente.",
+            "Heures par calendrier, plans d'absence et marges de trajet qui élargissent les événements pour les conflits. Rien n'est refusé ni envoyé automatiquement.",
+            "Arbeitszeiten pro Kalender, Abwesenheitspläne und Wegepuffer, die Ereignisse für Konfliktprüfungen erweitern. Nichts wird automatisch abgelehnt oder gesendet.",
+        ),
+        "ooo_plan" => ("Away plan", "Plan de ausencia", "Plan d'absence", "Abwesenheitsplan"),
+        "agenda" => ("Agenda", "Agenda", "Agenda", "Agenda"),
+        "agenda_title" => (
+            "Agenda print and birthdays",
+            "Agenda para imprimir y cumpleaños",
+            "Agenda à imprimer et anniversaires",
+            "Agenda drucken und Geburtstage",
+        ),
+        "agenda_hint" => (
+            "Printable agenda grouped by day with all-day events first, text/HTML export, and birthday events generated from contact dates without duplicates.",
+            "Agenda imprimible agrupada por día, todo el día primero, exportación texto/HTML y cumpleaños desde contactos sin duplicados.",
+            "Agenda imprimable groupé par jour, journée entière d'abord, export texte/HTML et anniversaires depuis les contacts sans doublons.",
+            "Druckbare Agenda nach Tagen gruppiert, Ganztägiges zuerst, Text/HTML-Export und Geburtstage aus Kontaktdaten ohne Duplikate.",
+        ),
+        "agenda_export" => ("Export", "Exportar", "Exporter", "Exportieren"),
+        "birthdays_generate" => (
+            "Generate birthdays",
+            "Generar cumpleaños",
+            "Générer les anniversaires",
+            "Geburtstage erzeugen",
+        ),
+        "close" => ("Close", "Cerrar", "Fermer", "Schließen"),
+        _ => return key,
+    };
+    match tag {
+        "es" => row.1,
+        "fr" => row.2,
+        "de" => row.3,
+        _ => row.0,
+    }
+}
+
+#[cfg(test)]
+mod leap31_i18n_tests {
+    use super::leap31_str;
+
+    #[test]
+    fn leap31_strings_exist_in_every_locale() {
+        for key in [
+            "categories",
+            "categories_title",
+            "categories_hint",
+            "category_add",
+            "palette_toggle",
+            "set_apply",
+            "workhours",
+            "workhours_title",
+            "workhours_hint",
+            "ooo_plan",
+            "agenda",
+            "agenda_title",
+            "agenda_hint",
+            "agenda_export",
+            "birthdays_generate",
+            "close",
+        ] {
+            for tag in ["en", "es", "fr", "de"] {
+                let s = leap31_str(tag, key);
+                assert!(!s.is_empty() && s != key, "{tag} {key}");
+            }
+        }
+        assert_eq!(leap31_str("en", "missing_key"), "missing_key");
+    }
+}

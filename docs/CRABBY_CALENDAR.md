@@ -366,3 +366,49 @@ owed (TESTING_BACKLOG Calendar section).
   only) and `poll_finalize` (sensitive, always-confirm;
   creates the event, sends no invitation). Occurrence
   scope apply is not exposed to agents.
+
+- **Categories, colours, calendar sets** (`src/leap31.rs`):
+  a category book (six builtins) with WCAG contrast-checked
+  label text, a standard palette and the Okabe-Ito
+  colour-blind-safe palette, per-event assignment stored as
+  the plain category name (ICS `CATEGORIES`), filter chips,
+  and named calendar sets whose one-click apply switches
+  local calendar visibility only. The book persists in
+  store meta JSON and is re-validated on load (invalid rows
+  dropped and counted; empty/corrupt restores builtins).
+  Provider category sync is not claimed.
+- **Working hours, OOO, locations, travel**
+  (`src/leap31.rs` over existing presence/transition
+  models): per-calendar working hours/days with a zone
+  label; occurrences outside hours are flagged (all-day
+  exempt, calendars without hours exempt). The
+  out-of-office plan reuses OOO conflict detection, applies
+  the decline-new/decline-all policy, renders a message
+  template (`{start}`/`{end}`/`{delegate}`), and states
+  that declines/auto-replies go to Crabby Mail for review —
+  Calendar declines and sends nothing. Event locations are
+  typed room/link/address (links are never fetched).
+  Travel buffers widen events for conflict checks,
+  distinguishing direct overlaps from buffer collisions,
+  with "leave by" departure-reminder plans; nothing is
+  moved automatically.
+- **Agenda print/export + birthdays** (`src/leap31.rs`):
+  a printable agenda grouped by day, all-day first, with
+  category colours (falling back to calendar colour),
+  typed locations and a caller-supplied zone label over
+  stored wall times; plain-text and standalone HTML export
+  escape all user strings and validate colours before
+  styling. The GUI export action reports text/HTML byte
+  counts; real OS printing and file writing are owed.
+  Birthday/anniversary generation takes host-supplied
+  contact-date records (name, kind, month/day, optional
+  year) because the mail address book has no BDAY field
+  yet; it creates annual all-day recurring events with
+  age/years labels when the year is known, reminder
+  defaults (1 day / 7 days), Feb 29 observed Feb 28 in
+  common years, and dedupe against existing events.
+- **Agent facade (Leap-31)**: `category_list`,
+  `working_hours_assess`, `ooo_plan`, `travel_assess`,
+  `agenda_assess`, `agenda_export_plan`, `birthday_plan`
+  (sensitive reads, assess/plan only; `birthday_plan` runs
+  on a cloned store and creates nothing).

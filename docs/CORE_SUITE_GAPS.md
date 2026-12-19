@@ -8,6 +8,48 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Closed 2026-12-19 (Mail/Calendar Leap-31, chief)
+
+- Mail: S/MIME certificate store (`src/leap31.rs` +
+  `src/leap31_gui.rs`: public certs only, private-key
+  blocks refuse the whole import and are never stored or
+  logged, opaque keychain-handle signing reference,
+  SAN/KeyUsage/EKU parsing, expiry/wrong-usage warnings,
+  per-identity defaults, recipient lookup feeding the
+  Leap-30 readiness matrix with real store state; CMS
+  SignedData opaque + clear-signed construction via a
+  signer callback, test-verified through the existing
+  assessor; live GUI signing plan-only until the host
+  binds an OS-keychain signer, missing piece named; chain
+  trust/revocation not validated); canned-response
+  template library (categories, placeholder validation +
+  sample preview, insert into draft, JSON import/export,
+  persisted re-validated); unified snooze/follow-up
+  reminder assessment over the existing queues
+  (thread-aware JWZ reply detection, due/overdue/replied/
+  resurfaced, injected clock, nothing sent automatically).
+  Calendar: category book + calendar sets (contrast-
+  checked colours, Okabe-Ito palette, filter chips,
+  one-click set switching, meta persistence re-validated);
+  per-calendar working hours, OOO decline-new plan with
+  message template (nothing declined/sent), typed
+  locations, travel buffers feeding conflict checks with
+  departure plans; printable agenda (grouped by day,
+  all-day first, escaped text/HTML export) and
+  birthday/anniversary generation from host-supplied
+  contact dates with dedupe (mail contacts have no BDAY
+  field yet). Sixteen agent verbs (Mail 9, Calendar 7;
+  import/remove/snooze-apply always-confirm, rest
+  assess/plan; sensitive; P1 pin 351 -> 367). Audit note:
+  snooze/follow-up queues, JWZ threading, event
+  categories, presence/OOO and transition planning already
+  existed; Leap-31 built the missing store/library/
+  assessment surfaces over them. Still open: real S/MIME
+  interop + CA chain/revocation + keychain signer binding,
+  live snooze resurfacing, provider categories/OOO
+  interop, real printing, contact BDAY field, real-desktop
+  proof (TESTING_BACKLOG).
+
 ## Closed 2026-12-19 (Mail/Calendar Leap-30, chief)
 
 - Mail: mailing-list actions (`src/leap30.rs` +

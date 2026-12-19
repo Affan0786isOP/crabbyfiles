@@ -213,6 +213,11 @@ pub struct StoreMeta {
     /// Leap-30 event templates as JSON
     /// (`leap30::serialize_templates`); empty = none.
     pub templates_json: String,
+    /// Leap-31 category book + calendar sets as JSON
+    /// (`leap31::CategoryBook::serialize`); empty = builtins.
+    pub categories_json: String,
+    /// Leap-31 per-calendar working hours as JSON; empty = none.
+    pub working_hours_json: String,
 }
 
 impl Default for StoreMeta {
@@ -230,6 +235,8 @@ impl Default for StoreMeta {
             webcal_subscriptions: String::new(),
             polls_json: String::new(),
             templates_json: String::new(),
+            categories_json: String::new(),
+            working_hours_json: String::new(),
         }
     }
 }
@@ -327,6 +334,18 @@ pub fn serialize_store_with_meta(store: &CalendarStore, meta: &StoreMeta) -> Str
         out.push_str(&format!(
             "meta-templates\t{}\n",
             escape(&meta.templates_json)
+        ));
+    }
+    if !meta.categories_json.is_empty() {
+        out.push_str(&format!(
+            "meta-categories\t{}\n",
+            escape(&meta.categories_json)
+        ));
+    }
+    if !meta.working_hours_json.is_empty() {
+        out.push_str(&format!(
+            "meta-working-hours\t{}\n",
+            escape(&meta.working_hours_json)
         ));
     }
     if !meta.reminder_state.is_empty() {
@@ -711,6 +730,16 @@ pub fn deserialize_store_with_meta(text: &str) -> Result<(CalendarStore, StoreMe
                 let text = unescape(fields[1]).map_err(&at)?;
                 let templates = crate::leap30::parse_templates(&text);
                 meta.templates_json = crate::leap30::serialize_templates(&templates);
+            }
+            "meta-categories" if fields.len() == 2 => {
+                let text = unescape(fields[1]).map_err(&at)?;
+                let (book, _) = crate::leap31::CategoryBook::deserialize(&text);
+                meta.categories_json = book.serialize();
+            }
+            "meta-working-hours" if fields.len() == 2 => {
+                let text = unescape(fields[1]).map_err(&at)?;
+                let (book, _) = crate::leap31::WorkingHoursBook::deserialize(&text);
+                meta.working_hours_json = book.serialize();
             }
             "meta-reminders" if fields.len() == 2 => {
                 meta.reminder_state = unescape(fields[1]).map_err(&at)?;
@@ -1774,6 +1803,8 @@ mod tests {
                 finalized_slot_id: None,
             }]),
             templates_json: String::new(),
+            categories_json: crate::leap31::CategoryBook::builtins().serialize(),
+            working_hours_json: String::new(),
         };
         let (back, back_meta) =
             deserialize_store_with_meta(&serialize_store_with_meta(&store, &meta)).unwrap();

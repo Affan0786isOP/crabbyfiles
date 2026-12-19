@@ -342,6 +342,26 @@ app, the testing still owed before the app can be called done.
       proof: scripted-transport/unit tests and
       Light/Dark/Glass screenshots only.
 
+- [ ] Mail/Calendar Leap-31 live proof: real S/MIME
+      interop (sign/verify opaque + clear-signed against
+      Thunderbird/Outlook/Apple Mail, CA chain building
+      and revocation checking, which are not implemented;
+      OS-keychain signer binding on Windows/macOS/Linux so
+      GUI signing leaves plan-only), live snooze
+      resurfacing against a real mailbox (inbox hiding,
+      badge, unsnooze across restarts) and follow-up reply
+      detection on real threads, provider categories/OOO
+      interop (Google/Outlook category colours and sets,
+      OOO decline/auto-reply behaviour), working-hours and
+      travel-buffer behaviour against provider calendars,
+      real printing of the agenda (OS print path, page
+      breaks) and agenda file export, birthday generation
+      once mail contacts carry a BDAY/anniversary field,
+      and the certs/templates/reminders/categories/
+      work-hours/agenda surfaces on real Windows/macOS
+      incl. high-DPI, screen reader, es/fr/de native
+      review. VM proof: unit tests and Light/Dark/Glass
+      screenshots only.
 - [ ] Mail/Calendar Leap-30 live proof: one-click
       List-Unsubscribe POST against real list endpoints
       (Mailman/Google Groups/provider lists, exact-host

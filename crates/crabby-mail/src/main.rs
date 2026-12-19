@@ -13,7 +13,7 @@
 //! data, and composed mail is never shown as sent before the
 //! server accepts it. HTML-only mail shows as safe text.
 //!
-//!   crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de] [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto]
+//!   crabby-mail [--theme light|dark|glass] [--locale en|es|fr|de] [--view inbox|compose|account|smart|attachment|foldercounts|accounts|invite|pgp|keys|handoff|jmap|safety|vacation|autodiscover|rules|contacts|delivery|trust|scripts|duplicates|threads|listactions|autocrypt|composecrypto|certs|templates|reminders]
 //!   crabby-mail --render out.png   (headless screenshot, demo data)
 //!   crabby-mail --once             (text summary, then exit)
 
@@ -28,12 +28,14 @@ use crabby_mail::*;
 
 mod leap29_gui;
 mod leap30_gui;
+mod leap31_gui;
 use crabby_suite_ui::chrome as suite;
 use crabby_suite_ui::{A11yKey, A11yKeyOutcome, HitMeta, Hits, SuiteA11y};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use leap29_gui::*;
 use leap30_gui::*;
+use leap31_gui::*;
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
 use ui::{LiveRegion, Role, Theme, ThemeKind};
@@ -1021,6 +1023,8 @@ struct App {
     duplicates: Option<DuplicateReviewState>,
     /// Leap-30 list / Autocrypt / compose-crypto dialog.
     leap30: Option<Leap30Dialog>,
+    /// Leap-31 certs / templates / reminders dialog.
+    leap31: Option<Leap31Dialog>,
     /// Background CardDAV sync result: updated store +
     /// report (the password never comes back).
     carddav_rx: Option<
@@ -1170,6 +1174,7 @@ impl App {
             server_scripts: None,
             duplicates: None,
             leap30: None,
+            leap31: None,
             carddav_rx: None,
         }
     }
@@ -4634,13 +4639,13 @@ fn smart_btn_rect(app: &App, l: &Layout) -> Rect {
         Some(card) => card.bottom() + 12.0,
         None => l.sidebar.bottom() - 276.0,
     };
-    Rect::new(l.sidebar.x() + 14.0, y, l.sidebar.width() - 28.0, 40.0)
+    Rect::new(l.sidebar.x() + 14.0, y, l.sidebar.width() - 28.0, 34.0)
 }
 
 /// Leap-16 key-management entry, below Smart folders.
 fn keys_btn_rect(app: &App, l: &Layout) -> Rect {
     let smart = smart_btn_rect(app, l);
-    Rect::new(smart.x(), smart.bottom() + 8.0, smart.width(), 40.0)
+    Rect::new(smart.x(), smart.bottom() + 5.0, smart.width(), 34.0)
 }
 
 /// Leap-18 Scheduling replies entry, below OpenPGP keys:
@@ -4648,7 +4653,7 @@ fn keys_btn_rect(app: &App, l: &Layout) -> Rect {
 /// instead of hiding inside the key dialog.
 fn handoff_btn_rect(app: &App, l: &Layout) -> Rect {
     let keys = keys_btn_rect(app, l);
-    Rect::new(keys.x(), keys.bottom() + 8.0, keys.width(), 40.0)
+    Rect::new(keys.x(), keys.bottom() + 5.0, keys.width(), 34.0)
 }
 
 /// Leap-26 Contacts / Delivery doors, side by side below
@@ -4657,9 +4662,9 @@ fn contacts_btn_rect(app: &App, l: &Layout) -> Rect {
     let handoff = handoff_btn_rect(app, l);
     Rect::new(
         handoff.x(),
-        handoff.bottom() + 8.0,
+        handoff.bottom() + 5.0,
         (handoff.width() - 16.0) / 3.0,
-        40.0,
+        34.0,
     )
 }
 fn delivery_btn_rect(app: &App, l: &Layout) -> Rect {
@@ -5188,6 +5193,9 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     if app.leap30.is_some() {
         draw_leap30_dialog(app, text, &mut p, w, h);
     }
+    if app.leap31.is_some() {
+        draw_leap31_dialog(app, text, &mut p, w, h);
+    }
     // Keyboard focus ring from the shared a11y wiring (only
     // visible for keyboard modality / always-visible setting).
     app.a11y.draw_focus_ring(&mut p, &suite::palette(t.kind));
@@ -5685,7 +5693,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             p,
             &text.fit(app.t(key), 11.5, btn.width() - 10.0),
             btn.center().x,
-            btn.y() + 17.0,
+            btn.y() + 15.0,
             11.5,
             NAVY_TEXT,
         );
@@ -5693,7 +5701,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             p,
             &format!("{count}"),
             btn.center().x,
-            btn.y() + 33.0,
+            btn.y() + 29.0,
             10.5,
             NAVY_MUTED,
         );
@@ -5703,6 +5711,8 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     draw_leap29_doors(app, text, p, l);
     // Leap-30: Mailing list + Compose crypto doors.
     draw_leap30_doors(app, text, p, l);
+    // Leap-31: Certs + Templates + Reminders doors.
+    draw_leap31_doors(app, text, p, l);
 
     // Rules + queue summary pinned to the bottom of the
     // pane (one line since Leap-26 added the Contacts /
@@ -11279,6 +11289,26 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
         }
         return hits;
     }
+    if app.leap31.is_some() {
+        let card = Rect::new(
+            (w - 920.0f32.min(w - 48.0)) / 2.0,
+            (h - 660.0f32.min(h - 48.0)) / 2.0,
+            920.0f32.min(w - 48.0),
+            660.0f32.min(h - 48.0),
+        );
+        let x = card.x() + 28.0;
+        let width = card.width() - 56.0;
+        let bw = (width - 30.0) / 4.0;
+        for i in 0..4 {
+            btn(
+                &mut hits,
+                Rect::new(x + i as f32 * (bw + 10.0), card.bottom() - 62.0, bw, 38.0),
+                format!("leap31-btn-{i}"),
+                format!("Certificates / templates / reminders action {}", i + 1),
+            );
+        }
+        return hits;
+    }
     if app.server_scripts.is_some() {
         let card = scripts_card(w, h);
         let count = app
@@ -11643,6 +11673,24 @@ fn a11y_hits(app: &App, w: f32, h: f32) -> Hits {
         "compose-crypto".into(),
         app.t("compose_crypto_title").into(),
     );
+    btn(
+        &mut hits,
+        certs_btn_rect(app, &l),
+        "smime-certs".into(),
+        app.t("certs_title").into(),
+    );
+    btn(
+        &mut hits,
+        templates_btn_rect(app, &l),
+        "message-templates".into(),
+        app.t("templates_title").into(),
+    );
+    btn(
+        &mut hits,
+        reminders_btn_rect(app, &l),
+        "reminders".into(),
+        app.t("reminders_title").into(),
+    );
     hits.push_semantic(
         thread_toggle_rect(&l),
         "conversation-view",
@@ -11812,6 +11860,9 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     let pt = Point::new(x, y);
     let l = layout(w, h);
 
+    if click_leap31(app, pt, w, h) {
+        return;
+    }
     if click_leap30(app, pt, w, h) {
         return;
     }
@@ -12668,6 +12719,18 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         app.open_compose_crypto();
         return;
     }
+    if certs_btn_rect(app, &l).contains(pt) {
+        app.open_certs();
+        return;
+    }
+    if templates_btn_rect(app, &l).contains(pt) {
+        app.open_templates();
+        return;
+    }
+    if reminders_btn_rect(app, &l).contains(pt) {
+        app.open_reminders();
+        return;
+    }
     if click_threaded(app, pt, &l) {
         return;
     }
@@ -13200,6 +13263,15 @@ fn main() {
         if args.view == ViewChoice::ComposeCrypto {
             app.seed_demo_compose_crypto();
         }
+        if args.view == ViewChoice::Certs {
+            app.seed_demo_certs();
+        }
+        if args.view == ViewChoice::Templates {
+            app.seed_demo_templates();
+        }
+        if args.view == ViewChoice::Reminders {
+            app.seed_demo_reminders();
+        }
         if args.view == ViewChoice::Threads {
             app.store.conversation_view.enabled = true;
             app.status = "Conversation view - threaded message list (screenshot demo)".into();
@@ -13527,7 +13599,9 @@ fn main() {
                 modifiers,
             }) => match key {
                 Key::Escape => {
-                    if app.leap30.is_some() {
+                    if app.leap31.is_some() {
+                        app.leap31 = None;
+                    } else if app.leap30.is_some() {
                         app.leap30 = None;
                     } else if app.server_scripts.is_some() {
                         app.server_scripts = None;

@@ -208,6 +208,16 @@ pub struct SievePreview {
     pub stopped: bool,
 }
 
+
+fn parse_snooze_preset(name: &str, custom_unix: i64) -> crate::productivity::SnoozePreset {
+    match name {
+        "later_today" => crate::productivity::SnoozePreset::LaterToday,
+        "next_week" => crate::productivity::SnoozePreset::NextWeek,
+        "custom" => crate::productivity::SnoozePreset::Custom(custom_unix),
+        _ => crate::productivity::SnoozePreset::TomorrowMorning,
+    }
+}
+
 pub struct AgentApi {
     pub store: MailStore,
     /// OpenPGP keyring (Leap-15). Empty unless the host loads
@@ -2559,11 +2569,16 @@ impl AgentApi {
             );
             return Err(e);
         }
+        // Leap-31: real certificate-store state feeds readiness.
+        let smime_certs = self
+            .store
+            .cert_store
+            .readiness_inputs(recipients, now);
         let rows = crate::leap30::compose_crypto_inputs(
             recipients,
             &self.keyring,
             &self.autocrypt_peers,
-            &[],
+            &smime_certs,
             now,
         );
         let own_signing_ready = self
@@ -2588,6 +2603,262 @@ impl AgentApi {
             "read-only plan; nothing signed, encrypted, or sent",
         );
         Ok(plan)
+    }
+
+    /// S/MIME certificate list (Leap-31): public certs only,
+    /// validity/usage summaries. Assess/list only.
+    pub fn smime_cert_list(
+        &mut self,
+        now: i64,
+    ) -> Result<Vec<crate::leap31::StoredCert>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(now, "smime_cert_list", format!("refused: {e}"), false, "no state changed");
+            return Err(e);
+        }
+        let out = self.store.cert_store.certs.clone();
+        self.log(
+            now,
+            "smime_cert_list",
+            self.store.cert_store.summary(now),
+            true,
+            "read-only list; public certificates only",
+        );
+        Ok(out)
+    }
+
+    /// S/MIME certificate assessment for an address/purpose
+    /// plus the compose signing plan (Leap-31). Assess only;
+    /// chain trust is never claimed and live signing names
+    /// the missing keychain binding when unbound.
+    pub fn smime_cert_assess(
+        &mut self,
+        email: &str,
+        purpose: &str,
+        now: i64,
+    ) -> Result<(Option<crate::leap31::StoredCert>, Vec<String>, crate::leap31::CmsSignedPlan), String>
+    {
+        if let Err(e) = self.read_gate() {
+            self.log(now, "smime_cert_assess", format!("refused: {e}"), false, "no state changed");
+            return Err(e);
+        }
+        let purpose = match purpose {
+            "encrypt" => crate::leap31::CertPurpose::Encrypt,
+            _ => crate::leap31::CertPurpose::Sign,
+        };
+        let cert = self
+            .store
+            .cert_store
+            .lookup(email, purpose, now)
+            .cloned();
+        let warnings = cert
+            .as_ref()
+            .map(|c| c.warnings(purpose, now))
+            .unwrap_or_else(|| vec![format!("no certificate in the store for {email}")]);
+        let plan = crate::leap31::plan_smime_signing(
+            &self.store.cert_store,
+            email,
+            false,
+            false,
+            now,
+        );
+        self.log(
+            now,
+            "smime_cert_assess",
+            plan.summary(),
+            true,
+            "read-only assessment; chain not validated",
+        );
+        Ok((cert, warnings, plan))
+    }
+
+    /// Import public S/MIME certificates from PEM text
+    /// (Leap-31). Always-confirm (destructive class at the
+    /// bus). Private-key blocks are refused by the model;
+    /// nothing private is ever stored or logged.
+    pub fn smime_cert_import(
+        &mut self,
+        pem_text: &str,
+        identity_email: &str,
+        keychain_handle: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<usize, String> {
+        self.gate("smime_cert_import", confirmed, now)?;
+        let identity = if identity_email.trim().is_empty() {
+            None
+        } else {
+            Some(identity_email)
+        };
+        let handle = if keychain_handle.trim().is_empty() {
+            None
+        } else {
+            Some(keychain_handle)
+        };
+        let certs = crate::leap31::import_certificates(pem_text.as_bytes(), identity, handle, now)
+            .map_err(|e| {
+                self.log(now, "smime_cert_import", format!("refused: {e}"), false, "no state changed");
+                e
+            })?;
+        let added = self.store.cert_store.add(certs).map_err(|e| {
+            self.log(now, "smime_cert_import", format!("refused: {e}"), false, "no state changed");
+            e
+        })?;
+        self.log(
+            now,
+            "smime_cert_import",
+            format!("imported {added} public certificate(s)"),
+            true,
+            "remove the certificate to undo",
+        );
+        Ok(added)
+    }
+
+    /// Remove a certificate by fingerprint (Leap-31).
+    /// Always-confirm.
+    pub fn smime_cert_remove(
+        &mut self,
+        fingerprint: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<bool, String> {
+        self.gate("smime_cert_remove", confirmed, now)?;
+        let removed = self.store.cert_store.remove(fingerprint);
+        self.log(
+            now,
+            "smime_cert_remove",
+            format!("removed={removed} fingerprint {fingerprint}"),
+            removed,
+            "re-import the public certificate to undo",
+        );
+        Ok(removed)
+    }
+
+    /// Canned-response template list (Leap-31). Read only.
+    pub fn template_list(
+        &mut self,
+        now: i64,
+    ) -> Result<Vec<crate::leap31::CannedTemplate>, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(now, "template_list", format!("refused: {e}"), false, "no state changed");
+            return Err(e);
+        }
+        if self.store.template_library.templates.is_empty() {
+            self.store.template_library = crate::leap31::TemplateLibrary::builtins();
+        }
+        let out = self.store.template_library.templates.clone();
+        self.log(
+            now,
+            "template_list",
+            self.store.template_library.summary(),
+            true,
+            "read-only list",
+        );
+        Ok(out)
+    }
+
+    /// Render-plan a template with sample values (Leap-31).
+    /// Plan only; inserting into a draft is a GUI action and
+    /// nothing is sent.
+    pub fn template_render_plan(
+        &mut self,
+        id: &str,
+        now: i64,
+    ) -> Result<crate::leap31::RenderedCanned, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(now, "template_render_plan", format!("refused: {e}"), false, "no state changed");
+            return Err(e);
+        }
+        if self.store.template_library.templates.is_empty() {
+            self.store.template_library = crate::leap31::TemplateLibrary::builtins();
+        }
+        let template = self
+            .store
+            .template_library
+            .get(id)
+            .cloned()
+            .ok_or_else(|| format!("no template {id}"))?;
+        let rendered = crate::leap31::render_template(
+            &template,
+            &crate::leap31::TemplateValues::sample(),
+        );
+        self.log(
+            now,
+            "template_render_plan",
+            format!("rendered template {} with sample values", template.name),
+            true,
+            "plan only; nothing inserted or sent",
+        );
+        Ok(rendered)
+    }
+
+    /// Unified snooze + follow-up reminder assessment
+    /// (Leap-31), thread-aware via JWZ. Assess only.
+    pub fn reminder_assess(
+        &mut self,
+        now: i64,
+    ) -> Result<crate::leap31::ReminderAssessment, String> {
+        if let Err(e) = self.read_gate() {
+            self.log(now, "reminder_assess", format!("refused: {e}"), false, "no state changed");
+            return Err(e);
+        }
+        let mine: Vec<String> = self
+            .store
+            .accounts
+            .iter()
+            .map(|a| a.email.clone())
+            .collect();
+        let refs: Vec<&str> = mine.iter().map(|s| s.as_str()).collect();
+        let assessment = crate::leap31::assess_reminders(
+            &self.store.messages,
+            &self.store.snoozed,
+            &self.store.follow_ups,
+            &refs,
+            now,
+        );
+        self.log(now, "reminder_assess", assessment.summary(), true, "read-only assessment");
+        Ok(assessment)
+    }
+
+    /// Plan a snooze (Leap-31). Plan only.
+    pub fn snooze_plan(
+        &mut self,
+        message_id: &str,
+        preset: &str,
+        custom_unix: i64,
+        now: i64,
+    ) -> Result<(i64, String), String> {
+        if let Err(e) = self.read_gate() {
+            self.log(now, "snooze_plan", format!("refused: {e}"), false, "no state changed");
+            return Err(e);
+        }
+        if self.store.message(message_id).is_none() {
+            return Err(format!("no message {message_id}"));
+        }
+        let preset = parse_snooze_preset(preset, custom_unix);
+        let (_, until, label) = crate::leap31::plan_snooze(message_id, preset, now, 0);
+        self.log(now, "snooze_plan", label.clone(), true, "plan only; nothing snoozed");
+        Ok((until, label))
+    }
+
+    /// Apply a snooze (Leap-31). Always-confirm; the message
+    /// leaves the inbox view and resurfaces with a badge.
+    pub fn snooze_apply(
+        &mut self,
+        message_id: &str,
+        preset: &str,
+        custom_unix: i64,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<i64, String> {
+        self.gate("snooze_apply", confirmed, now)?;
+        if self.store.message(message_id).is_none() {
+            return Err(format!("no message {message_id}"));
+        }
+        let preset = parse_snooze_preset(preset, custom_unix);
+        let (_, until, label) = crate::leap31::plan_snooze(message_id, preset, now, 0);
+        self.store.snoozed.snooze(message_id, until);
+        self.log(now, "snooze_apply", label, true, "unsnooze to undo");
+        Ok(until)
     }
 
     /// CardDAV configuration status (Leap-26). Status only:
@@ -3107,6 +3378,69 @@ impl AgentApi {
                 p.can_read,
                 false,
                 read_reason.clone(),
+            ),
+            info(
+                "smime_cert_list",
+                "List S/MIME public certificates in the store with validity and usage; assess/list only, private keys are never held",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "smime_cert_assess",
+                "Assess the S/MIME certificate for an address and purpose plus the compose signing plan; assess only, chain not validated, missing keychain binding named",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "smime_cert_import",
+                "Import public S/MIME certificates from PEM text; always-confirm, private-key blocks refused and never stored",
+                p.can_control,
+                true,
+                control_reason.clone(),
+            ),
+            info(
+                "smime_cert_remove",
+                "Remove an S/MIME public certificate by fingerprint; always-confirm",
+                p.can_control,
+                true,
+                control_reason.clone(),
+            ),
+            info(
+                "template_list",
+                "List canned-response message templates with categories and placeholders; read only",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "template_render_plan",
+                "Render-plan a canned template with sample values; plan only, nothing inserted or sent",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "reminder_assess",
+                "Assess snoozed messages and follow-up watches (JWZ thread-aware, due/overdue/replied); assess only, nothing sent automatically",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "snooze_plan",
+                "Plan snoozing a message until a preset or custom time; plan only",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "snooze_apply",
+                "Snooze a message until a preset or custom time; always-confirm, resurfaces with a badge",
+                p.can_control,
+                true,
+                control_reason.clone(),
             ),
             info(
                 "carddav_status",
@@ -4861,6 +5195,69 @@ mod tests {
                 api.actions().iter().any(|a| a.name == name),
                 "{name} advertised"
             );
+        }
+    }
+    #[test]
+    fn leap31_verbs_gate_and_work() {
+        let now = 1_797_422_400;
+        let perms = AgentPermissions {
+            can_control: true,
+            ..AgentPermissions::default()
+        };
+        let (mut api, _account, inbox) = demo_api(perms);
+        assert!(api.smime_cert_list(now).unwrap().is_empty());
+        let der = crate::leap31::demo_certificate_der("Ada", "ada@example.com", now, false);
+        let pem = format!(
+            "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
+            crate::leap31::b64_encode(&der)
+        );
+        // Always-confirm at the facade gate too.
+        assert!(api
+            .smime_cert_import(&pem, "ada@example.com", "keychain:ada", false, now)
+            .is_err());
+        assert_eq!(
+            api.smime_cert_import(&pem, "ada@example.com", "keychain:ada", true, now)
+                .unwrap(),
+            1
+        );
+        // Private keys refused, never stored.
+        assert!(api
+            .smime_cert_import(
+                "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----",
+                "",
+                "",
+                true,
+                now
+            )
+            .is_err());
+        let (cert, warnings, plan) = api.smime_cert_assess("ada@example.com", "sign", now).unwrap();
+        assert!(cert.is_some());
+        assert!(warnings.iter().any(|w| w.contains("chain not validated")));
+        assert!(plan.missing_piece.unwrap().contains("keychain"));
+        assert!(!api.template_list(now).unwrap().is_empty());
+        let rendered = api.template_render_plan("ack-review", now).unwrap();
+        assert!(rendered.body.contains("Maya"));
+        let id = api.list_messages(&inbox).unwrap()[0].id.clone();
+        let (until, _) = api.snooze_plan(&id, "tomorrow_morning", 0, now).unwrap();
+        assert!(until > now);
+        assert!(api.snooze_apply(&id, "tomorrow_morning", 0, false, now).is_err());
+        api.snooze_apply(&id, "tomorrow_morning", 0, true, now).unwrap();
+        let assessment = api.reminder_assess(now).unwrap();
+        assert_eq!(assessment.rows.len(), 1);
+        let fp = api.smime_cert_list(now).unwrap()[0].fingerprint.clone();
+        assert!(api.smime_cert_remove(&fp, true, now).unwrap());
+        for name in [
+            "smime_cert_list",
+            "smime_cert_assess",
+            "smime_cert_import",
+            "smime_cert_remove",
+            "template_list",
+            "template_render_plan",
+            "reminder_assess",
+            "snooze_plan",
+            "snooze_apply",
+        ] {
+            assert!(api.actions().iter().any(|a| a.name == name), "{name} advertised");
         }
     }
 }

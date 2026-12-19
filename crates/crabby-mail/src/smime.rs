@@ -623,6 +623,12 @@ fn verify_signer(
 /// Assess CMS bytes. `detached_content` supplies the signed
 /// content for `multipart/signed` (the canonicalized first
 /// part); pass `None` for opaque `application/pkcs7-mime`.
+/// Parse one public X.509 certificate (Leap-31 cert store).
+/// Public material only; there is no private-key path here.
+pub fn parse_certificate_pub(der: &[u8]) -> Result<CertSummary, String> {
+    parse_certificate(der)
+}
+
 pub fn assess_smime(
     der: &[u8],
     detached_content: Option<&[u8]>,

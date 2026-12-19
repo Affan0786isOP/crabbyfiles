@@ -55,8 +55,10 @@ use ui::{Theme, ThemeKind};
 
 mod leap29_gui;
 mod leap30_gui;
+mod leap31_gui;
 use leap29_gui::*;
 use leap30_gui::*;
+use leap31_gui::*;
 
 const BRAND: Color = Color::rgb(0xf0, 0x64, 0x23); // crab orange
 const NAVY: Color = Color::rgb(0x12, 0x22, 0x38);
@@ -1015,6 +1017,12 @@ struct App {
     templates: Vec<EventTemplate>,
     /// Leap-30 poll/template/scope dialog, when open.
     leap30: Option<Leap30Dialog>,
+    /// Leap-31 category book + calendar sets (persisted meta).
+    category_book: CategoryBook,
+    /// Leap-31 per-calendar working hours (persisted meta).
+    working_hours: WorkingHoursBook,
+    /// Leap-31 categories/work-hours/agenda dialog.
+    leap31: Option<Leap31Dialog>,
     /// Background feed refresh result: updated subs + store.
     webcal_rx: Option<
         std::sync::mpsc::Receiver<(
@@ -2388,6 +2396,8 @@ impl App {
             WebCalSubscription::serialize_all(&self.webcal_subscriptions);
         self.meta.polls_json = serialize_polls(&self.polls);
         self.meta.templates_json = serialize_templates(&self.templates);
+        self.meta.categories_json = self.category_book.serialize();
+        self.meta.working_hours_json = self.working_hours.serialize();
         self.meta.tasks_ics = if self.tasks.is_empty() {
             String::new()
         } else {
@@ -3431,6 +3441,12 @@ impl App {
     }
 
     fn activate(&mut self, id: &str) {
+        if id.starts_with("leap31:")
+            || matches!(id, "categories-open" | "workhours-open" | "agenda-open")
+        {
+            self.leap31_activate(id);
+            return;
+        }
         if id.starts_with("leap30:") || matches!(id, "polls-open" | "templates-open" | "scope-open")
         {
             self.leap30_activate(id);
@@ -4808,7 +4824,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     // A dialog is modal in the registry: background controls
     // are painted but not registered, so Tab/AT cannot reach
     // controls underneath it.
-    let modal = app.dialog.is_some() || app.leap30.is_some();
+    let modal = app.dialog.is_some() || app.leap30.is_some() || app.leap31.is_some();
     let blocked = app.is_syncing();
     let mut p = Painter::new(fb);
     p.set_scale(scale);
@@ -4956,14 +4972,20 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     let period_x = l.next_btn.right() + 16.0;
     let period = app.period_title();
-    text.draw(
-        &mut p,
-        &text.fit(&period, 19.0, l.import_btn.x() - period_x - 10.0),
-        period_x,
-        l.today_btn.center().y + 7.0,
-        19.0,
-        t.text,
-    );
+    // Leap-31 doors sit between next-btn and Import; the period
+    // label only draws when it fits clear of them (the header
+    // subtitle always carries the period).
+    let period_room = leap31_door_rects(&l)[0].x() - period_x - 10.0;
+    if period_room > 120.0 {
+        text.draw(
+            &mut p,
+            &text.fit(&period, 19.0, period_room),
+            period_x,
+            l.today_btn.center().y + 7.0,
+            19.0,
+            t.text,
+        );
+    }
     let view_idx = ViewKind::ALL
         .iter()
         .position(|v| *v == app.view)
@@ -5096,6 +5118,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         );
     }
 
+    draw_leap31_doors(app, text, &mut p, &l, modal);
     draw_leap30_doors(app, text, &mut p, &l, modal);
     draw_sidebar(app, text, &mut p, &l);
     panel(app, &mut p, l.main, t.radius_lg);
@@ -5108,10 +5131,10 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
 
     // Search results: opaque card over everything below the search box.
-    if !app.query.is_empty() && app.dialog.is_none() && app.leap30.is_none() {
+    if !app.query.is_empty() && app.dialog.is_none() && app.leap30.is_none() && app.leap31.is_none() {
         draw_search_results(app, text, &mut p, &l);
     }
-    if !app.due_reminders.is_empty() && app.dialog.is_none() && app.leap30.is_none() {
+    if !app.due_reminders.is_empty() && app.dialog.is_none() && app.leap30.is_none() && app.leap31.is_none() {
         draw_reminder_banner(app, text, &mut p, w);
     }
     if app.dialog.is_some() {
@@ -5119,6 +5142,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     if app.leap30.is_some() {
         draw_leap30_dialog(app, text, &mut p, w, h);
+    }
+    if app.leap31.is_some() {
+        draw_leap31_dialog(app, text, &mut p, w, h);
     }
     // One registry for pointer, keyboard and AT: sync this
     // frame's controls, apply any pending dialog focus move,
@@ -10549,7 +10575,8 @@ graph-queue renders a Microsoft account with queued writes;
 drag renders a week timeline mid-drag;
 --dialog import renders the ICS import preview;
 --dialog conflict renders the editor conflict panel;
---dialog poll|templates|scope renders the Leap-30 dialogs.
+--dialog poll|templates|scope renders the Leap-30 dialogs;
+--dialog categories|workhours|agenda renders the Leap-31 dialogs.
 detail-invite renders an event with attendees (Invite via
 Crabby Mail) for screenshots. Scheduling replies and
 invitations are handed to Crabby Mail (Scheduling replies
@@ -10976,6 +11003,9 @@ fn build_app(args: &Args) -> Result<App, String> {
     // Leap-30 polls/templates re-validated on load.
     let initial_polls = parse_polls(&meta.polls_json);
     let initial_templates = parse_templates(&meta.templates_json);
+    // Leap-31 category book / working hours re-validated.
+    let initial_categories = CategoryBook::deserialize(&meta.categories_json).0;
+    let initial_working_hours = WorkingHoursBook::deserialize(&meta.working_hours_json).0;
     let initial_shares = if meta.shares.is_empty() {
         ShareList::new()
     } else {
@@ -11060,6 +11090,9 @@ fn build_app(args: &Args) -> Result<App, String> {
         polls: initial_polls,
         templates: initial_templates,
         leap30: None,
+        category_book: initial_categories,
+        working_hours: initial_working_hours,
+        leap31: None,
         webcal_rx: None,
     };
     if let Some(q) = &args.search {
@@ -11101,6 +11134,9 @@ fn build_app(args: &Args) -> Result<App, String> {
         Some("poll") => app.seed_demo_poll(),
         Some("templates") => app.seed_demo_templates(),
         Some("scope") => app.seed_demo_scope(),
+        Some("categories") => app.seed_demo_categories(),
+        Some("workhours") => app.seed_demo_workhours(),
+        Some("agenda") => app.seed_demo_agenda(),
         Some("conflict") => {
             // Screenshot QA: new-event form on a slot that
             // overlaps the first timed demo event of the focus
@@ -11828,6 +11864,8 @@ fn main() {
                 Key::Escape => {
                     if app.drag.take().is_some() {
                         // Cancelled drag: nothing moved.
+                    } else if app.leap31.is_some() {
+                        app.leap31 = None;
                     } else if app.leap30.is_some() {
                         app.leap30 = None;
                     } else if app.dialog.is_some() {

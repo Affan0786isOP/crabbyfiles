@@ -523,3 +523,62 @@ JMAP: `crates/crabby-mail/src/jmap.rs` is a bounded RFC 8620/8621 client plannin
   `autocrypt_assess`, `compose_crypto_plan` (sensitive
   reads, assess/plan only; nothing fetched, followed,
   posted, signed, encrypted, or sent).
+
+- **S/MIME certificates + signing construction**
+  (`src/leap31.rs`): a public-certificate-only store.
+  PEM (multiple blocks) and raw DER import parse subject,
+  issuer, serial, validity, key algorithm, email SANs,
+  KeyUsage, ExtendedKeyUsage and CA basic constraints.
+  Any private-key PEM block refuses the whole import;
+  private keys are never imported, stored, or logged —
+  the signing key is referenced only by an opaque
+  OS-keychain handle. Warnings cover expired,
+  not-yet-valid, expiring-soon, wrong KeyUsage, missing
+  emailProtection EKU, missing email identity and
+  self-signed names; every assessment also states that
+  the chain is not validated and revocation is not
+  checked. Per-identity default certs and recipient
+  lookup (preferring usable, then latest expiry) feed the
+  Leap-30 compose readiness matrix from real store state.
+  CMS SignedData construction (opaque
+  `application/pkcs7-mime` and clear-signed
+  `multipart/signed`) signs the DER signed-attributes set
+  through a `CmsSigner` callback so the private key never
+  enters the crate; tests round-trip construction through
+  the existing `assess_smime` verifier (tampered content
+  fails). The certificate manager dialog lists certs with
+  validity badges and a signing-plan summary; live GUI
+  signing stays plan-only until the host binds a keychain
+  signer, and the plan names that exact missing piece.
+  Demo certs (dummy SPKI, no private material) are
+  labelled demo wherever shown.
+- **Canned responses** (`src/leap31.rs`): a template
+  library (four builtins) with categories and
+  `{name}`/`{sender}`/`{subject}`/`{date}`/
+  `{sender_email}`/`{my_name}`/`{my_email}`/`{greeting}`
+  placeholders. Unknown placeholders are named at
+  validation; rendering reports unknown placeholders and
+  missing values instead of silently dropping them.
+  Insert renders into a compose draft (subject replaced
+  only when empty or explicitly requested; body appended)
+  and never sends. JSON export/import validates each row
+  and names skipped rows; the library persists in the
+  mail store and is re-validated on load (corrupt state
+  restores builtins). The GUI export action currently
+  reports readiness/byte count; it does not write a file.
+- **Snooze + follow-up reminders** (`src/leap31.rs` over
+  the existing snooze/follow-up queues): one assessment
+  merges both queues with an injected clock, JWZ thread
+  sizes, and thread-aware reply detection (Message-ID/
+  References matching plus a later same-thread message
+  from someone else). States are upcoming/due/overdue/
+  replied/resurfaced; resurfaced snoozes count toward the
+  badge. The reminder dialog snoozes/unsnoozes only on
+  explicit clicks. Nothing is ever sent automatically.
+- **Agent facade (Leap-31)**: `smime_cert_list`,
+  `smime_cert_assess`, `template_list`,
+  `template_render_plan`, `reminder_assess`, `snooze_plan`
+  (sensitive reads, assess/plan only) and
+  `smime_cert_import`, `smime_cert_remove`, `snooze_apply`
+  (sensitive, always-confirm). Certificate output never
+  includes DER or key material.

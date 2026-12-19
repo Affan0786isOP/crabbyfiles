@@ -43,7 +43,7 @@ pub(crate) enum Leap30Dialog {
 
 pub(crate) fn list_btn_rect(app: &App, l: &Layout) -> Rect {
     let delivery = delivery_btn_rect(app, l);
-    Rect::new(delivery.right() + 8.0, delivery.y(), delivery.width(), 40.0)
+    Rect::new(delivery.right() + 8.0, delivery.y(), delivery.width(), 34.0)
 }
 
 pub(crate) fn crypto_btn_rect(app: &App, l: &Layout) -> Rect {
@@ -52,7 +52,7 @@ pub(crate) fn crypto_btn_rect(app: &App, l: &Layout) -> Rect {
         duplicates.right() + 8.0,
         duplicates.y(),
         duplicates.width(),
-        40.0,
+        34.0,
     )
 }
 
@@ -75,11 +75,11 @@ pub(crate) fn draw_leap30_doors(app: &App, text: &Text, p: &mut Painter, l: &Lay
             p,
             &text.fit(app.t(key), 10.0, btn.width() - 6.0),
             btn.center().x,
-            btn.y() + 17.0,
+            btn.y() + 15.0,
             10.0,
             NAVY_TEXT,
         );
-        text.draw_center(p, note, btn.center().x, btn.y() + 33.0, 10.5, NAVY_MUTED);
+        text.draw_center(p, note, btn.center().x, btn.y() + 29.0, 10.5, NAVY_MUTED);
     }
 }
 
@@ -252,11 +252,17 @@ impl App {
     }
 
     pub(crate) fn crypto_plan(&self, state: &CryptoState) -> ComposeCryptoPlan {
+        // Leap-31: real S/MIME certificate-store state feeds
+        // the readiness matrix (no longer plan-only empty).
+        let smime_certs = self
+            .store
+            .cert_store
+            .readiness_inputs(&state.recipients, now_unix());
         let rows = compose_crypto_inputs(
             &state.recipients,
             &self.keyring,
             &self.autocrypt_peers,
-            &[],
+            &smime_certs,
             now_unix(),
         );
         let confirmed: Vec<String> = if state.downgrade_confirmed {

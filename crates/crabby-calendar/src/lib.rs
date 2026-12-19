@@ -103,6 +103,14 @@ pub use leap30::{
     SchedulingPoll, SlotTally, VoteChoice, MAX_POLLS, MAX_POLL_INVITEES, MAX_POLL_SLOTS,
     MAX_TEMPLATES,
 };
+pub mod leap31;
+pub use leap31::{
+    agenda_to_html, agenda_to_text, assess_travel, build_agenda, classify_event_location, contrast_ratio,
+    generate_contact_date_events, html_escape, label_text_for, plan_out_of_office, Agenda,
+    AgendaDay, AgendaItem, BirthdayPlan, CalendarSet, CalendarWorkingHours, Category,
+    CategoryBook, ContactDate, ContactDateKind, EventLocationKind, OooPlan, TravelAssessment,
+    TravelBuffer, TravelConflict, WorkingHoursBook, COLORBLIND_PALETTE, STANDARD_PALETTE,
+};
 pub mod jscalendar;
 pub use journal::{
     journal_between, journal_category_counts, journal_on, journal_streak_days, parse_journal,
@@ -238,7 +246,7 @@ pub use graph::{
     GraphWriteQueue, HttpsGraphTransport, GRAPH_BASE, GRAPH_CALENDAR_SCOPE,
     MAX_GRAPH_PENDING_WRITES,
 };
-pub use i18n::{leap30_str, LocaleNames};
+pub use i18n::{leap30_str, leap31_str, LocaleNames};
 pub use ics::{
     merge_import, parse_ics, parse_vtimezone, write_ics, write_invitation_ics, write_vtimezone,
     IcsError, IcsImport, MergeReport, MAX_ICS_BYTES, MAX_ICS_EVENTS,
