@@ -211,21 +211,96 @@ pub(crate) fn dict_ref(dict: &str, key: &str) -> Option<u32> {
     parse_ref(crate::scan::key_value_rest(dict, key)?.trim_start())
 }
 
-pub(crate) fn dict_numbers(dict: &str, key: &str) -> Option<Vec<f32>> {
-    let after = crate::scan::key_value_rest(dict, key)?;
-    let open = after.find('[')?;
-    let close = after.find(']')?;
-    if close < open {
+/// Strict PDF number token (no exponent/NaN/inf spellings,
+/// which Rust's float parser would otherwise accept as
+/// geometry), finite and page-space bounded.
+fn parse_number_token(token: &str) -> Option<f32> {
+    let digits = token.strip_prefix(['+', '-']).unwrap_or(token);
+    let (int, frac) = match digits.split_once('.') {
+        Some((int, frac)) => (int, Some(frac)),
+        None => (digits, None),
+    };
+    if int.is_empty() && frac.is_none_or(|f| f.is_empty()) {
         return None;
     }
-    // Bounded and finite-only: `f32::from_str` accepts
-    // `inf`/`NaN`, which must never reach rect/height math or
-    // baked output numbers.
-    after[open + 1..close]
-        .split_whitespace()
-        .take(8192)
-        .map(|t| t.parse::<f32>().ok().filter(|v| v.is_finite()))
-        .collect()
+    if !int.bytes().all(|b| b.is_ascii_digit())
+        || frac.is_some_and(|f| !f.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let value: f32 = token.parse().ok()?;
+    (value.is_finite() && value.abs() <= 100_000.0).then_some(value)
+}
+
+/// Numbers of an array at the very start of `text`
+/// (`[1 2 3]`, trailing dict entries allowed). Anchored:
+/// searching forward for the first `[` would borrow a
+/// later key's array for an indirect or non-array value.
+/// Every token must be a strict PDF number or an indirect
+/// reference to a number object; one bad token poisons
+/// the whole array instead of being dropped and shifting
+/// the rest into fabricated geometry. Past the token cap
+/// the array is refused whole, not truncated silently.
+fn parse_numbers_array(text: &str, objects: Option<&BTreeMap<u32, String>>) -> Option<Vec<f32>> {
+    let inner = text.trim_start().strip_prefix('[')?;
+    let close = inner.find(']')?;
+    let inner = &inner[..close];
+    if inner.contains('[') {
+        return None;
+    }
+    let tokens: Vec<&str> = inner.split_whitespace().collect();
+    if tokens.len() > 8192 {
+        return None;
+    }
+    let mut nums = Vec::with_capacity(tokens.len().min(1024));
+    let mut i = 0;
+    while i < tokens.len() {
+        if i + 2 < tokens.len()
+            && tokens[i + 2] == "R"
+            && tokens[i].bytes().all(|b| b.is_ascii_digit())
+            && tokens[i + 1].bytes().all(|b| b.is_ascii_digit())
+        {
+            let num: u32 = tokens[i].parse().ok()?;
+            let body = objects?.get(&num)?;
+            nums.push(parse_number_token(body.trim())?);
+            i += 3;
+        } else {
+            nums.push(parse_number_token(tokens[i])?);
+            i += 1;
+        }
+    }
+    Some(nums)
+}
+
+/// Anchored inline-array form; production callers use
+/// `dict_numbers_resolved`, this stays for tests.
+#[cfg(test)]
+pub(crate) fn dict_numbers(dict: &str, key: &str) -> Option<Vec<f32>> {
+    let after = crate::scan::key_value_rest(dict, key)?;
+    parse_numbers_array(after, None)
+}
+
+/// `dict_numbers` plus indirect resolution: a value that
+/// is a reference resolves to the array object it names,
+/// and array elements may be number objects. An
+/// unresolvable reference is `None`, never the next
+/// array in the dictionary.
+pub(crate) fn dict_numbers_resolved(
+    dict: &str,
+    key: &str,
+    objects: &BTreeMap<u32, String>,
+) -> Option<Vec<f32>> {
+    let after = crate::scan::key_value_rest(dict, key)?.trim_start();
+    if let Some(num) = parse_ref(after) {
+        // Only a bare reference resolves; `9 0 R [1 2]`
+        // trailing junk is not an array value.
+        let tokens: Vec<&str> = after.split_whitespace().collect();
+        if tokens.len() >= 3 && tokens[2] == "R" {
+            let body = objects.get(&num)?;
+            return parse_numbers_array(body, Some(objects));
+        }
+    }
+    parse_numbers_array(after, Some(objects))
 }
 
 pub(crate) fn page_height(page: u32, objects: &BTreeMap<u32, String>) -> f32 {
@@ -237,7 +312,7 @@ pub(crate) fn page_height(page: u32, objects: &BTreeMap<u32, String>) -> f32 {
             break;
         }
         let Some(dict) = objects.get(&num) else { break };
-        if let Some(mb) = dict_numbers(dict, "MediaBox") {
+        if let Some(mb) = dict_numbers_resolved(dict, "MediaBox", objects) {
             if mb.len() == 4 {
                 return (mb[3] - mb[1]).abs().clamp(1.0, 100_000.0);
             }
@@ -436,7 +511,7 @@ pub fn import_pdf_annotations(data: &[u8]) -> Result<AnnotationStore> {
             let Some(subtype) = subtype else {
                 continue;
             };
-            let rect = dict_numbers(adict, "Rect").unwrap_or_default();
+            let rect = dict_numbers_resolved(adict, "Rect", &objects).unwrap_or_default();
             if rect.len() != 4 {
                 continue;
             }
@@ -457,7 +532,7 @@ pub fn import_pdf_annotations(data: &[u8]) -> Result<AnnotationStore> {
                 let x1 = rect[0].max(rect[2]);
                 let y1 = rect[1].max(rect[3]);
                 let y0 = rect[1].min(rect[3]);
-                let color = nearest_color(dict_numbers(adict, "C"));
+                let color = nearest_color(dict_numbers_resolved(adict, "C", &objects));
                 let id = store.add_freetext(
                     page_idx,
                     PageRect::new(x0, height - y1, x1 - x0, y1 - y0),
@@ -470,7 +545,18 @@ pub fn import_pdf_annotations(data: &[u8]) -> Result<AnnotationStore> {
                     store.set_resolved(id, true, 0);
                 }
             } else {
-                let quads = dict_numbers(adict, "QuadPoints").unwrap_or_default();
+                // QuadPoints present but malformed (bad
+                // token, remainder past whole quads) is not
+                // a licence to substitute the /Rect: the
+                // highlight geometry the file declares is
+                // unreadable, so the annotation is skipped
+                // rather than imported at invented geometry.
+                let quads = match dict_numbers_resolved(adict, "QuadPoints", &objects) {
+                    Some(q) if !q.is_empty() && q.len() % 8 == 0 => q,
+                    Some(_) => continue,
+                    None if crate::scan::key_value_rest(adict, "QuadPoints").is_some() => continue,
+                    None => Vec::new(),
+                };
                 let mut rects = Vec::new();
                 for quad in quads.chunks_exact(8) {
                     let xs = [quad[0], quad[2], quad[4], quad[6]];
@@ -488,7 +574,7 @@ pub fn import_pdf_annotations(data: &[u8]) -> Result<AnnotationStore> {
                     let y0 = rect[1].min(rect[3]);
                     rects.push(PageRect::new(x0, height - y1, x1 - x0, y1 - y0));
                 }
-                let color = nearest_color(dict_numbers(adict, "C"));
+                let color = nearest_color(dict_numbers_resolved(adict, "C", &objects));
                 let quote = (!contents.is_empty()).then_some(contents);
                 let kind = match subtype {
                     "Underline" => AnnotationKind::Underline { rects, color },
@@ -981,6 +1067,56 @@ mod tests {
             104,
         );
         store
+    }
+
+    #[test]
+    fn proof10_dict_numbers_never_borrow_a_later_array() {
+        // dict_numbers used to search forward for the first
+        // '[' after the key, so an indirect /Rect imported
+        // the following /QuadPoints as its geometry, and an
+        // indirect /MediaBox borrowed /CropBox's height.
+        assert_eq!(
+            dict_numbers(
+                "<< /Rect 9 0 R /QuadPoints [0 0 10 0 0 10 10 10] >>",
+                "Rect"
+            ),
+            None
+        );
+        assert_eq!(
+            dict_numbers("<< /MediaBox 9 0 R /CropBox [0 0 100 200] >>", "MediaBox"),
+            None
+        );
+        assert_eq!(
+            dict_numbers("<< /Rect /Widget /QuadPoints [1 2 3 4] >>", "Rect"),
+            None
+        );
+        // Non-numeric / exponent / NaN tokens poison the whole
+        // array instead of being dropped or float-parsed.
+        for bad in [
+            "<< /Rect [72 /Foo 300 722] >>",
+            "<< /Rect [72 700 1e2 722] >>",
+            "<< /Rect [NaN 700 300 722] >>",
+            "<< /Rect [72 700 300 722] >>",
+        ] {
+            let got = dict_numbers(bad, "Rect");
+            if bad.contains("72 700 300") {
+                assert_eq!(got, Some(vec![72.0, 700.0, 300.0, 722.0]));
+            } else {
+                assert_eq!(got, None, "{bad}");
+            }
+        }
+        // A legitimate indirect MediaBox resolves through the
+        // object map; without the target it falls back to the
+        // labelled Letter height, never to /CropBox.
+        let mut objects: BTreeMap<u32, String> = BTreeMap::new();
+        objects.insert(
+            4,
+            "<< /Type /Page /MediaBox 9 0 R /CropBox [0 0 100 200] >>".into(),
+        );
+        objects.insert(9, "[0 0 612 1000]".into());
+        assert_eq!(page_height(4, &objects), 1000.0);
+        objects.remove(&9);
+        assert_eq!(page_height(4, &objects), 792.0);
     }
 
     #[test]
