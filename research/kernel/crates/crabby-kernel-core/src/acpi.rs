@@ -343,10 +343,19 @@ pub fn decode_gas(bytes: &[u8]) -> Option<Gas> {
         address: u64::from_le_bytes(bytes[4..12].try_into().unwrap()),
     };
     if gas.access_size > 4
+        || gas.bit_width == 0
         || gas.bit_width > 64
         || gas.bit_offset >= 64
         || gas.bit_offset as u16 + gas.bit_width as u16 > 64
     {
+        return None;
+    }
+    // A field starting at or past the encoded access size is
+    // unreachable by an access of that size. (The access may
+    // legitimately be narrower than the register: PM1 blocks
+    // are 32-bit registers accessed as words.)
+    let access_bits = [0u16, 8, 16, 32, 64][gas.access_size as usize];
+    if access_bits != 0 && gas.bit_offset as u16 >= access_bits {
         return None;
     }
     Some(gas)
@@ -431,14 +440,44 @@ impl Fadt {
     }
 }
 
-fn gas_at(bytes: &[u8], off: usize, table_len: usize) -> Option<Gas> {
+/// An X_ register-block GAS at `off`, resolved against the
+/// block length the FADT declares for it. `Ok(None)` when the
+/// table does not carry the field or firmware left it zero
+/// (legacy form applies). A present-but-bogus X_ form — wrong
+/// address space, width disagreeing with the declared block
+/// length, non-zero offset, I/O address past the port space —
+/// is an error, never a silent fallback to the legacy block:
+/// the spec says the X_ form supersedes, so firmware claiming
+/// it invalidly has not described a register we may drive.
+fn gas_at(
+    bytes: &[u8],
+    off: usize,
+    table_len: usize,
+    block_len: u8,
+) -> Result<Option<Gas>, AcpiError> {
     if off + 12 > table_len {
-        return None;
+        return Ok(None);
     }
-    decode_gas(&bytes[off..off + 12]).filter(|g| g.is_present())
+    let raw = &bytes[off..off + 12];
+    if raw.iter().all(|&b| b == 0) {
+        return Ok(None);
+    }
+    let gas = decode_gas(raw).ok_or(AcpiError::BadLength)?;
+    if !gas.is_present() {
+        return Ok(None);
+    }
+    if gas.address_space > 1
+        || gas.bit_offset != 0
+        || gas.bit_width != block_len.saturating_mul(8)
+        || (gas.is_system_io() && gas.address + block_len as u64 > 0x1_0000)
+    {
+        return Err(AcpiError::BadLength);
+    }
+    Ok(Some(gas))
 }
 
 /// A legacy 32-bit I/O-port block as a GAS, when non-zero.
+/// Callers validate the port/length pair first.
 fn io_block_gas(port: u32, bit_width: u8) -> Option<Gas> {
     if port == 0 {
         return None;
@@ -472,6 +511,29 @@ pub fn parse_fadt(bytes: &[u8]) -> Result<Fadt, AcpiError> {
     if len < 116 {
         return Err(AcpiError::BadLength);
     }
+    // A length cutting through a known field (reset GAS+value,
+    // X_ pointers, the eight X_ register GASes, sleep control/
+    // status GASes, hypervisor vendor id) is a truncated table,
+    // not a table that omits those fields.
+    const FIELDS: [(usize, usize); 14] = [
+        (116, 129),
+        (132, 140),
+        (140, 148),
+        (148, 160),
+        (160, 172),
+        (172, 184),
+        (184, 196),
+        (196, 208),
+        (208, 220),
+        (220, 232),
+        (232, 244),
+        (244, 256),
+        (256, 268),
+        (268, 276),
+    ];
+    if FIELDS.iter().any(|&(start, end)| start < len && len < end) {
+        return Err(AcpiError::BadLength);
+    }
     let u32_at = |off: usize| u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
     let u64_at = |off: usize| u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
     // The 64-bit pointers (ACPI 2.0+, offsets 132/140) win
@@ -494,7 +556,10 @@ pub fn parse_fadt(bytes: &[u8]) -> Result<Fadt, AcpiError> {
     };
     let facs_addr = if firmware_ctrl == 0 {
         None
-    } else if firmware_ctrl % 4 != 0 {
+    } else if firmware_ctrl % 4 != 0 || firmware_ctrl == dsdt {
+        // Misaligned, or aliasing the DSDT: one address cannot
+        // be both the firmware control structure and the AML
+        // table.
         return Err(AcpiError::BadLength);
     } else {
         Some(firmware_ctrl)
@@ -506,16 +571,91 @@ pub fn parse_fadt(bytes: &[u8]) -> Result<Fadt, AcpiError> {
     let pm1_event_len = bytes[88];
     let pm1_control_len = bytes[89];
     let pm_timer_len = bytes[91];
+    // Legacy register blocks are I/O ports: a present block
+    // needs a plausible length and must lie inside the 64K
+    // port space, and no two blocks may overlap (driving one
+    // would alias the other). PM1 event blocks split into
+    // status/enable halves, so their length is even, at
+    // least 4; GPE blocks likewise split in halves.
+    let legacy_blocks: [(u32, u8); 7] = [
+        (u32_at(56), pm1_event_len),
+        (u32_at(60), pm1_event_len),
+        (u32_at(64), pm1_control_len),
+        (u32_at(68), pm1_control_len),
+        (u32_at(76), pm_timer_len),
+        (u32_at(80), bytes[92]),
+        (u32_at(84), bytes[93]),
+    ];
+    for (i, &(port, block_len)) in legacy_blocks.iter().enumerate() {
+        if port == 0 {
+            continue;
+        }
+        let len_ok = match i {
+            0 | 1 => block_len >= 4 && block_len % 2 == 0,
+            2 | 3 => block_len >= 2,
+            4 => (3..=4).contains(&block_len),
+            _ => block_len >= 2 && block_len % 2 == 0,
+        };
+        if !len_ok || port as u64 + block_len as u64 > 0x1_0000 {
+            return Err(AcpiError::BadLength);
+        }
+        for &(other_port, other_len) in &legacy_blocks[..i] {
+            if other_port != 0
+                && port < other_port + other_len as u32
+                && other_port < port + block_len as u32
+            {
+                return Err(AcpiError::BadLength);
+            }
+        }
+    }
+    if u32_at(48) > 0xFFFF {
+        return Err(AcpiError::BadLength); // SMI command is an I/O port
+    }
     let reset = if flags & (1 << 10) != 0 && len >= 129 {
         match decode_gas(&bytes[116..128]) {
-            Some(gas) if gas.is_present() && gas.address_space <= 1 => Some((gas, bytes[128])),
+            Some(gas)
+                if gas.is_present()
+                    && gas.address_space <= 1
+                    && gas.bit_width == 8
+                    && gas.bit_offset == 0
+                    && (!gas.is_system_io() || gas.address <= 0xFFFF) =>
+            {
+                Some((gas, bytes[128]))
+            }
             _ => return Err(AcpiError::BadLength),
         }
     } else {
+        // ACPI 1.0-length table: the reset field does not
+        // exist yet, whatever the flag bit says.
         None
     };
     let sci_interrupt = u16::from_le_bytes(bytes[46..48].try_into().unwrap());
     let smi_command_port = u32_at(48);
+    let pm1a_evt = gas_at(bytes, 148, len, pm1_event_len)?
+        .or_else(|| io_block_gas(u32_at(56), pm1_event_len.saturating_mul(8)));
+    let pm1a_cnt = gas_at(bytes, 172, len, pm1_control_len)?
+        .or_else(|| io_block_gas(u32_at(64), pm1_control_len.saturating_mul(8)));
+    let pm_tmr = gas_at(bytes, 208, len, pm_timer_len)?
+        .or_else(|| io_block_gas(u32_at(76), pm_timer_len.saturating_mul(8)));
+    // Resolved blocks in the same address space must not
+    // overlap, whichever form (legacy or X_) described them.
+    let resolved = [
+        (pm1a_evt, pm1_event_len),
+        (pm1a_cnt, pm1_control_len),
+        (pm_tmr, pm_timer_len),
+    ];
+    for (i, &(a, a_len)) in resolved.iter().enumerate() {
+        for &(b, b_len) in &resolved[..i] {
+            if let (Some(a), Some(b)) = (a, b) {
+                if a.address_space == b.address_space
+                    && a.address < b.address + b_len as u64
+                    && b.address < a.address + a_len as u64
+                {
+                    return Err(AcpiError::BadLength);
+                }
+            }
+        }
+    }
     Ok(Fadt {
         revision: header.revision,
         dsdt,
@@ -539,12 +679,9 @@ pub fn parse_fadt(bytes: &[u8]) -> Result<Fadt, AcpiError> {
         pm1_event_len,
         pm1_control_len,
         pm_timer_len,
-        pm1a_evt: gas_at(bytes, 148, len)
-            .or_else(|| io_block_gas(u32_at(56), pm1_event_len.saturating_mul(8))),
-        pm1a_cnt: gas_at(bytes, 172, len)
-            .or_else(|| io_block_gas(u32_at(64), pm1_control_len.saturating_mul(8))),
-        pm_tmr: gas_at(bytes, 208, len)
-            .or_else(|| io_block_gas(u32_at(76), pm_timer_len.saturating_mul(8))),
+        pm1a_evt,
+        pm1a_cnt,
+        pm_tmr,
         pm1_evt_len: pm1_event_len,
         pm1_cnt_len: pm1_control_len,
         pm_tmr_len: pm_timer_len,
@@ -598,14 +735,21 @@ pub fn parse_hpet(bytes: &[u8]) -> Result<Hpet, AcpiError> {
     // Bits 12:8 are NUM_TIM_CAP = timers - 1; spec minimum is
     // 3 timers, so a field below 2 is not a real HPET.
     let num_tim_cap = ((block_id >> 8) & 0x1F) as u8;
-    if hardware_rev_id == 0 || num_tim_cap < 2 {
+    if hardware_rev_id == 0 || num_tim_cap < 2 || block_id & (1 << 14) != 0 {
         return Err(AcpiError::BadLength);
     }
     let base = decode_gas(&bytes[40..52]).ok_or(AcpiError::BadLength)?;
     // The HPET register block is memory-mapped by definition;
     // an I/O-space, zero, or misaligned base is not an HPET we
-    // can map.
-    if !base.is_system_memory() || base.address == 0 || base.address % 8 != 0 {
+    // can map. Its GAS describes the 64-bit block base at
+    // offset 0, and a zero minimum tick describes no timer.
+    if !base.is_system_memory()
+        || base.address == 0
+        || base.address % 8 != 0
+        || base.bit_width != 64
+        || base.bit_offset != 0
+        || u16::from_le_bytes(bytes[53..55].try_into().unwrap()) == 0
+    {
         return Err(AcpiError::BadLength);
     }
     Ok(Hpet {
@@ -640,12 +784,20 @@ pub struct HpetCapabilities {
 
 impl HpetCapabilities {
     /// Counter frequency in Hz (10^15 fs/s / period), floor.
+    /// A hand-built zero period yields 0, never a divide panic.
     pub fn frequency_hz(&self) -> u64 {
+        if self.period_fs == 0 {
+            return 0;
+        }
         1_000_000_000_000_000u64 / self.period_fs as u64
     }
-    /// Ticks for a duration, checked: `None` on overflow rather
-    /// than a wrapped comparator value.
+    /// Ticks for a duration, checked: `None` on overflow (or a
+    /// hand-built zero period) rather than a wrapped
+    /// comparator value.
     pub fn ticks_for_ns(&self, ns: u64) -> Option<u64> {
+        if self.period_fs == 0 {
+            return None;
+        }
         // ticks = ns * 1e6 fs/ns / period_fs.
         let ticks = (ns as u128) * 1_000_000u128 / self.period_fs as u128;
         u64::try_from(ticks).ok()
@@ -655,7 +807,14 @@ impl HpetCapabilities {
 pub fn parse_hpet_capabilities(reg: u64) -> Option<HpetCapabilities> {
     let period_fs = (reg >> 32) as u32;
     let rev_id = (reg & 0xFF) as u8;
-    if rev_id == 0 || period_fs == 0 || period_fs > 0x05F5_E100 {
+    // Same inventory rule as the HPET table: at least 3
+    // timers (field >= 2), reserved bit 14 clear.
+    if rev_id == 0
+        || period_fs == 0
+        || period_fs > 0x05F5_E100
+        || ((reg >> 8) & 0x1F) < 2
+        || reg & (1 << 14) != 0
+    {
         return None;
     }
     Some(HpetCapabilities {
@@ -1097,6 +1256,7 @@ mod fadt_hpet_tests {
         let block_id: u32 = 1 | (2 << 8) | (1 << 13) | (1 << 15) | (0x8086 << 16);
         b[36..40].copy_from_slice(&block_id.to_le_bytes());
         b[40] = 0; // system memory
+        b[41] = 64; // GAS bit width
         b[44..52].copy_from_slice(&0xFED0_0000u64.to_le_bytes());
         b[53..55].copy_from_slice(&0x80u16.to_le_bytes());
         fix_checksum(&mut b);
@@ -1237,5 +1397,205 @@ mod fadt_hpet_tests {
         let s: u8 = b[0..20].iter().fold(0u8, |a, &x| a.wrapping_add(x));
         b[8] = 0u8.wrapping_sub(s);
         assert!(parse_rsdp(&b).is_err());
+    }
+}
+
+#[cfg(test)]
+mod proof_kc_tests {
+    use super::*;
+
+    fn fix(b: &mut [u8]) {
+        b[9] = 0;
+        let s: u8 = b.iter().fold(0u8, |a, &x| a.wrapping_add(x));
+        b[9] = 0u8.wrapping_sub(s);
+    }
+
+    fn fadt(len: usize) -> [u8; 276] {
+        let mut b = [0u8; 276];
+        b[0..4].copy_from_slice(b"FACP");
+        b[4..8].copy_from_slice(&(len as u32).to_le_bytes());
+        b[8] = 6;
+        b[10..16].copy_from_slice(b"CRABBY");
+        b[36..40].copy_from_slice(&0xF_1000u32.to_le_bytes());
+        b[40..44].copy_from_slice(&0xF_2000u32.to_le_bytes());
+        b[45] = 1;
+        b[46..48].copy_from_slice(&9u16.to_le_bytes());
+        b[48..52].copy_from_slice(&0xB2u32.to_le_bytes());
+        b[56..60].copy_from_slice(&0x400u32.to_le_bytes());
+        b[64..68].copy_from_slice(&0x404u32.to_le_bytes());
+        b[76..80].copy_from_slice(&0x408u32.to_le_bytes());
+        b[88] = 4;
+        b[89] = 2;
+        b[91] = 4;
+        b[112..116].copy_from_slice(&(1u32 << 10).to_le_bytes());
+        b[116] = 1;
+        b[117] = 8;
+        b[119] = 1;
+        b[120..128].copy_from_slice(&0xCF9u64.to_le_bytes());
+        b[128] = 0x06;
+        fix(&mut b[..len]);
+        b
+    }
+
+    fn hpet() -> [u8; 56] {
+        let mut b = [0u8; 56];
+        b[0..4].copy_from_slice(b"HPET");
+        b[4..8].copy_from_slice(&56u32.to_le_bytes());
+        b[8] = 1;
+        b[10..16].copy_from_slice(b"CRABBY");
+        let id: u32 = 1 | (2 << 8) | (1 << 13) | (1 << 15) | (0x8086 << 16);
+        b[36..40].copy_from_slice(&id.to_le_bytes());
+        b[41] = 64;
+        b[44..52].copy_from_slice(&0xFED0_0000u64.to_le_bytes());
+        b[53..55].copy_from_slice(&0x80u16.to_le_bytes());
+        fix(&mut b);
+        b
+    }
+
+    #[test]
+    fn gas_zero_width_and_access_mismatch_refused() {
+        // Width 0 names no register; a field starting past the
+        // encoded access size is unreachable by that access.
+        // (Access size may be smaller than the register width:
+        // PM1 blocks are 32-bit registers accessed as words.)
+        assert!(decode_gas(&[0, 0, 0, 0, 0x10, 0, 0, 0, 0, 0, 0, 0]).is_none());
+        assert!(decode_gas(&[0, 8, 8, 1, 0x10, 0, 0, 0, 0, 0, 0, 0]).is_none());
+        assert!(decode_gas(&[0, 32, 0, 2, 0x10, 0, 0, 0, 0, 0, 0, 0]).is_some());
+        assert!(decode_gas(&[0, 32, 0, 3, 0x10, 0, 0, 0, 0, 0, 0, 0]).is_some());
+        assert!(decode_gas(&[0, 64, 0, 0, 0x10, 0, 0, 0, 0, 0, 0, 0]).is_some());
+    }
+
+    #[test]
+    fn fadt_partial_field_lengths_refused() {
+        // Lengths cutting through reset GAS/value, X_FACS,
+        // X_DSDT, or an X_ register GAS are truncated tables,
+        // not tables that merely omit those fields.
+        for len in [120usize, 128, 136, 144, 154, 166, 214] {
+            let b = fadt(len);
+            assert!(parse_fadt(&b[..len]).is_err(), "len {len}");
+        }
+        assert!(parse_fadt(&fadt(116)[..116]).is_ok());
+        assert!(parse_fadt(&fadt(276)[..276]).is_ok());
+    }
+
+    #[test]
+    fn fadt_bogus_x_gas_and_legacy_blocks_refused() {
+        // X_PM1a_EVT in EC space / zero width / I/O past 64K:
+        // firmware claims the X form, so no silent legacy
+        // fallback to a different register.
+        for (space, width, addr) in [(3u8, 32u8, 0x400u64), (1, 0, 0x400), (1, 32, 0x1_0000)] {
+            let mut b = fadt(276);
+            b[148] = space;
+            b[149] = width;
+            b[152..160].copy_from_slice(&addr.to_le_bytes());
+            fix(&mut b);
+            assert!(
+                parse_fadt(&b).is_err(),
+                "space {space} width {width} addr {addr:#x}"
+            );
+        }
+        // Legacy port past the I/O space, zero-length block,
+        // and evt/cnt overlap.
+        let mut b = fadt(276);
+        b[56..60].copy_from_slice(&0x1_0000u32.to_le_bytes());
+        fix(&mut b);
+        assert!(parse_fadt(&b).is_err(), "legacy port past 64K");
+        let mut b = fadt(276);
+        b[88] = 0;
+        fix(&mut b);
+        assert!(parse_fadt(&b).is_err(), "zero PM1_EVT_LEN with a block");
+        let mut b = fadt(276);
+        b[64..68].copy_from_slice(&0x402u32.to_le_bytes()); // inside evt 0x400..0x404
+        fix(&mut b);
+        assert!(parse_fadt(&b).is_err(), "PM blocks overlap");
+        // DSDT aliasing FACS.
+        let mut b = fadt(276);
+        b[40..44].copy_from_slice(&0xF_1000u32.to_le_bytes());
+        fix(&mut b);
+        assert!(parse_fadt(&b).is_err(), "DSDT == FACS");
+    }
+
+    #[test]
+    fn hpet_strictness_and_capabilities() {
+        assert!(parse_hpet(&hpet()).is_ok());
+        let mut b = hpet();
+        b[41] = 8; // base GAS must describe the 64-bit block base
+        fix(&mut b);
+        assert!(parse_hpet(&b).is_err(), "HPET GAS width");
+        let mut b = hpet();
+        b[42] = 8; // bit offset
+        fix(&mut b);
+        assert!(parse_hpet(&b).is_err(), "HPET GAS offset");
+        let mut b = hpet();
+        b[53..55].copy_from_slice(&0u16.to_le_bytes());
+        fix(&mut b);
+        assert!(parse_hpet(&b).is_err(), "minimum_tick 0");
+        let mut b = hpet();
+        b[36..40].copy_from_slice(&(1u32 | (2 << 8) | (1 << 14) | (0x8086 << 16)).to_le_bytes());
+        fix(&mut b);
+        assert!(parse_hpet(&b).is_err(), "reserved block-id bit 14");
+        // Capabilities: fewer than 3 timers is not an HPET,
+        // matching parse_hpet; reserved bit 14 likewise.
+        let period = 69_841_279u64 << 32;
+        assert!(parse_hpet_capabilities(1 | period).is_none(), "1 timer");
+        assert!(
+            parse_hpet_capabilities(1 | (1 << 8) | period).is_none(),
+            "2 timers"
+        );
+        assert!(parse_hpet_capabilities(1 | (2 << 8) | (1 << 14) | period).is_none());
+        // Hand-built zero period must not divide by zero.
+        let cap = HpetCapabilities {
+            rev_id: 1,
+            timer_count: 3,
+            counter_size_64: true,
+            legacy_replacement: false,
+            vendor_id: 0x8086,
+            period_fs: 0,
+        };
+        assert_eq!(cap.frequency_hz(), 0);
+        assert_eq!(cap.ticks_for_ns(1_000), None);
+    }
+
+    #[test]
+    fn seeded_mutation_corpus_never_panics() {
+        // Deterministic LCG mutations of valid FADT/HPET/GAS
+        // inputs, checksums repaired half the time so semantic
+        // checks (not just the checksum) see the mutations.
+        let mut state = 0x853c_49e6_748f_ea9bu64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 33) as u32
+        };
+        for round in 0..4000 {
+            let mut b = fadt(276);
+            for _ in 0..1 + next() % 4 {
+                let at = (next() as usize) % 276;
+                b[at] ^= (next() % 255 + 1) as u8;
+            }
+            if round % 2 == 0 {
+                fix(&mut b);
+            }
+            let _ = parse_fadt(&b);
+            let mut h = hpet();
+            for _ in 0..1 + next() % 3 {
+                let at = (next() as usize) % 56;
+                h[at] ^= (next() % 255 + 1) as u8;
+            }
+            if round % 2 == 0 {
+                fix(&mut h);
+            }
+            let _ = parse_hpet(&h);
+            let mut g = [0u8; 12];
+            for byte in &mut g {
+                *byte = next() as u8;
+            }
+            if let Some(gas) = decode_gas(&g) {
+                assert!(gas.bit_width >= 1 && gas.bit_width <= 64);
+                assert!(gas.bit_offset as u16 + gas.bit_width as u16 <= 64);
+            }
+            let _ = parse_hpet_capabilities((next() as u64) << 32 | next() as u64);
+        }
     }
 }
