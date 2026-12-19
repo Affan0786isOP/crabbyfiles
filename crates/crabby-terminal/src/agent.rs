@@ -922,6 +922,151 @@ impl AgentApi {
         Ok(out)
     }
 
+    /// Leap-10 planner (read-gated, audited): parse caller-
+    /// supplied terminfo source and report provable features
+    /// plus the TERM fallback chain. Capability strings (escape
+    /// sequences) never reach the caller or the audit.
+    pub fn plan_terminfo(&mut self, source: &str, term: &str, now: i64) -> Result<String, String> {
+        if self.read_gate().is_err() {
+            self.log(
+                now,
+                "plan_terminfo",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read terminal state".into());
+        }
+        let report = crate::terminfo::parse_entry(source)?;
+        self.log(
+            now,
+            "plan_terminfo",
+            format!(
+                "planned terminfo: {} cap(s), {} issue(s)",
+                report.entry.caps.len(),
+                report.issues.len()
+            ),
+            true,
+            "read-only",
+        );
+        Ok(crate::terminfo::summary(&report, term))
+    }
+
+    /// Leap-10 planner (read-gated, audited): size an image of
+    /// `width_px`x`height_px` into a `cols`x`rows` viewport and
+    /// choose among kitty/iTerm2/sixel by the support flags.
+    /// Geometry only; no image bytes are accepted or rendered.
+    pub fn plan_image(
+        &mut self,
+        width_px: u32,
+        height_px: u32,
+        cols: u32,
+        rows: u32,
+        support: crate::image_plan::ProtocolSupport,
+        now: i64,
+    ) -> Result<String, String> {
+        if self.read_gate().is_err() {
+            self.log(
+                now,
+                "plan_image",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read terminal state".into());
+        }
+        let request = crate::image_plan::ImageRequest {
+            intrinsic_w_px: width_px,
+            intrinsic_h_px: height_px,
+            viewport_cols: cols,
+            viewport_rows: rows,
+            support,
+            ..Default::default()
+        };
+        let plan = crate::image_plan::plan_image(&request)?;
+        self.log(
+            now,
+            "plan_image",
+            format!(
+                "planned image: {} {}x{} cells",
+                plan.protocol.name(),
+                plan.cols,
+                plan.rows
+            ),
+            true,
+            "read-only",
+        );
+        Ok(crate::image_plan::summary(&plan))
+    }
+
+    /// Leap-10 planner (read-gated, audited): plan a roaming
+    /// remote session (mosh/eternal-terminal/ssh+mux) for a
+    /// `[user@]host[:port]` target under default link facts.
+    /// Nothing connects; the summary carries no argv values.
+    pub fn plan_remote_session(&mut self, target: &str, now: i64) -> Result<String, String> {
+        if self.read_gate().is_err() {
+            self.log(
+                now,
+                "plan_remote_session",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read terminal state".into());
+        }
+        let target = crate::remote_session::parse_target(target)?;
+        let plan = crate::remote_session::plan_session(
+            &target,
+            &crate::remote_session::LinkFacts::default(),
+        )?;
+        self.log(
+            now,
+            "plan_remote_session",
+            format!("planned remote session: {}", plan.transport.name()),
+            true,
+            "read-only",
+        );
+        Ok(crate::remote_session::summary(&plan))
+    }
+
+    /// Leap-10 planner (read-gated, audited): parse caller-
+    /// supplied session-file text and plan its restore (spawn
+    /// now vs deferred vs skipped). Counts only — saved cwds
+    /// and titles never reach the caller or the audit, and no
+    /// shell is spawned. Existence facts are empty, so every
+    /// tab plans against the fallback directory; the verdict
+    /// shape is what an agent review needs.
+    pub fn plan_workspace_restore(
+        &mut self,
+        session_text: &str,
+        now: i64,
+    ) -> Result<String, String> {
+        if self.read_gate().is_err() {
+            self.log(
+                now,
+                "plan_workspace_restore",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read terminal state".into());
+        }
+        let state = crate::persistence::SessionState::parse(session_text)?;
+        let facts = crate::workspace_restore::RestoreFacts::new(std::path::PathBuf::from("/"));
+        let plan = crate::workspace_restore::plan_restore(&state, &facts)?;
+        self.log(
+            now,
+            "plan_workspace_restore",
+            format!(
+                "planned restore: {} now, {} deferred, {} skipped",
+                plan.spawn_now, plan.deferred, plan.skipped
+            ),
+            true,
+            "read-only",
+        );
+        Ok(crate::workspace_restore::summary(&plan))
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let p = self.permissions;
         let read_reason = if p.can_read {
@@ -971,7 +1116,11 @@ impl AgentApi {
             info("check_macro", "Validate a macro definition, content-free summary only (planner, no typing)", p.can_read, false, read_reason.clone()),
             info("plan_ssh_host", "Resolve an ssh_config alias and audit risks (planner, no connection)", p.can_read, false, read_reason.clone()),
             info("describe_mux_layout", "Verify a tmux layout string or solve a preset layout (planner)", p.can_read, false, read_reason.clone()),
-            info("check_prompt_theme", "Validate a prompt theme format and preview it on a fictional context (planner)", p.can_read, false, read_reason),
+            info("check_prompt_theme", "Validate a prompt theme format and preview it on a fictional context (planner)", p.can_read, false, read_reason.clone()),
+            info("plan_terminfo", "Parse terminfo source and report provable features plus TERM fallback (planner)", p.can_read, false, read_reason.clone()),
+            info("plan_image", "Size an image into a viewport and choose kitty/iTerm2/sixel (planner, no rendering)", p.can_read, false, read_reason.clone()),
+            info("plan_remote_session", "Plan a mosh/eternal-terminal/ssh+mux session for a target (planner, no connection)", p.can_read, false, read_reason.clone()),
+            info("plan_workspace_restore", "Plan a saved-session restore: spawn/defer/skip counts only (planner, no spawning)", p.can_read, false, read_reason),
             // requires_confirmation is only meaningful on an
             // allowed verb; a denied verb reports false.
             info("activate_tab", "Make a tab active", p.can_control, p.can_control && p.require_confirmation, control_reason.clone()),
@@ -1848,6 +1997,78 @@ mod tests {
         assert!(denied.check_prompt_theme("$character", now).is_err());
         let actions = api.actions();
         for name in ["plan_ssh_host", "describe_mux_layout", "check_prompt_theme"] {
+            assert!(
+                actions.iter().any(|a| a.name == name && a.allowed),
+                "{name} missing from catalog"
+            );
+        }
+    }
+
+    #[test]
+    fn leap10_planners_are_read_gated_and_redacted() {
+        let now = 1_700_000_300;
+        let mut api = AgentApi::empty(AgentPermissions::default());
+        let terminfo = api
+            .plan_terminfo(
+                "xterm-256color|xterm with 256 colors,\n am, colors#256, sitm=\\E[3m,\n",
+                "xterm-kitty",
+                now,
+            )
+            .unwrap();
+        assert!(terminfo.contains("xterm-256color"), "{terminfo}");
+        assert!(!terminfo.contains('\u{1b}'), "{terminfo}");
+        let image = api
+            .plan_image(
+                800,
+                600,
+                80,
+                24,
+                crate::image_plan::ProtocolSupport {
+                    kitty: true,
+                    sixel: false,
+                    iterm2: false,
+                },
+                now,
+            )
+            .unwrap();
+        assert!(image.contains("kitty"), "{image}");
+        let remote = api
+            .plan_remote_session("alice@host.example.com", now)
+            .unwrap();
+        assert!(remote.contains("mosh"), "{remote}");
+        assert!(!remote.contains("alice"), "{remote}");
+        let session = "crabby-terminal-session 1\nactive 0\nfont-size 13\ntheme dark\ntab\tbash\t/secret/path\tTitle\n";
+        let restore = api.plan_workspace_restore(session, now).unwrap();
+        assert!(restore.contains("spawn now"), "{restore}");
+        assert!(!restore.contains("secret"), "{restore}");
+        for entry in api.audit() {
+            assert!(!entry.detail.contains("secret"), "{}", entry.detail);
+            assert!(!entry.detail.contains("alice"), "{}", entry.detail);
+        }
+        let mut denied = AgentApi::empty(AgentPermissions {
+            can_read: false,
+            ..Default::default()
+        });
+        assert!(denied.plan_terminfo("x|x,\n am,\n", "x", now).is_err());
+        assert!(denied
+            .plan_image(
+                10,
+                10,
+                80,
+                24,
+                crate::image_plan::ProtocolSupport::default(),
+                now
+            )
+            .is_err());
+        assert!(denied.plan_remote_session("host.example.com", now).is_err());
+        assert!(denied.plan_workspace_restore(session, now).is_err());
+        let actions = api.actions();
+        for name in [
+            "plan_terminfo",
+            "plan_image",
+            "plan_remote_session",
+            "plan_workspace_restore",
+        ] {
             assert!(
                 actions.iter().any(|a| a.name == name && a.allowed),
                 "{name} missing from catalog"
