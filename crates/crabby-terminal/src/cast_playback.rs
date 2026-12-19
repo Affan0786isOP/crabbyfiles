@@ -1,0 +1,564 @@
+//! Asciinema cast v2 playback planning (Leap-14).
+//!
+//! `recording.rs` writes and parses asciicast v2 and can compress
+//! idle time. Playing one back is a different problem: a player
+//! needs a seekable timeline (jump to 01:23 without replaying
+//! ten minutes of output at 1×), a speed/idle policy mapping
+//! recording time to playback time, frame coalescing (a build
+//! log emits thousands of tiny output events per second; the
+//! renderer wants ≤60 frames), marker chapters, and a safety
+//! pass — a cast is untrusted input that may contain input
+//! events (keystrokes, possibly passwords), OSC 52 clipboard
+//! writes, and resize events with absurd geometry, none of which
+//! a player may blindly replay into a live terminal.
+//!
+//! This module is the pure planner over `recording::CastEvent`:
+//! - [`PlaybackPlan::build`] validates/sorts/clamps the timeline,
+//!   builds a seek index (keyframes at resizes and at a bounded
+//!   interval), and precomputes the time mapping.
+//! - [`PlaybackPlan::seek`] returns what to replay to reach a
+//!   target time: start from the nearest keyframe at or before
+//!   it, then apply events up to it — as event index ranges, so
+//!   the player owns the actual terminal.
+//! - [`PlaybackPlan::frames`] coalesces output into frames at a
+//!   target fps under speed + idle-cap policy.
+//! - Safety audit counts input events, OSC 52 payloads, and
+//!   out-of-range resizes without exposing their content.
+//!
+//! All arithmetic is checked/saturating; caps bound events,
+//! duration, and frames. Summaries are counts only.
+
+use crate::recording::{CastEvent, EventKind};
+
+/// Max events planned.
+pub const MAX_EVENTS: usize = 200_000;
+/// Max recording duration modelled (24h in ms).
+pub const MAX_DURATION_MS: u64 = 24 * 60 * 60 * 1000;
+/// Max frames a plan will emit.
+pub const MAX_FRAMES: usize = 200_000;
+/// Max chapters (markers) retained.
+pub const MAX_CHAPTERS: usize = 1024;
+/// Geometry bounds for resize events.
+pub const MAX_COLS: u32 = 1024;
+pub const MAX_ROWS: u32 = 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlaybackPolicy {
+    /// Speed multiplier ×100 (100 = 1.0×, 200 = 2×). Clamped 10..=1600.
+    pub speed_x100: u32,
+    /// Idle gaps longer than this are compressed to this (ms of
+    /// recording time). 0 = no compression.
+    pub idle_cap_ms: u64,
+    /// Target frame rate for coalescing. Clamped 1..=240.
+    pub fps: u32,
+    /// Keyframe at least every this many ms of recording time.
+    pub keyframe_interval_ms: u64,
+    /// Input events are never replayed unless the host opts in
+    /// (they may contain passwords).
+    pub replay_input: bool,
+}
+
+impl Default for PlaybackPolicy {
+    fn default() -> Self {
+        Self {
+            speed_x100: 100,
+            idle_cap_ms: 2_000,
+            fps: 60,
+            keyframe_interval_ms: 10_000,
+            replay_input: false,
+        }
+    }
+}
+
+impl PlaybackPolicy {
+    pub fn clamped(self) -> Self {
+        Self {
+            speed_x100: self.speed_x100.clamp(10, 1600),
+            idle_cap_ms: self.idle_cap_ms.min(MAX_DURATION_MS),
+            fps: self.fps.clamp(1, 240),
+            keyframe_interval_ms: self.keyframe_interval_ms.clamp(100, MAX_DURATION_MS),
+            replay_input: self.replay_input,
+        }
+    }
+    /// Map a recording-time delta to playback-time delta.
+    fn scale(&self, delta_ms: u64) -> u64 {
+        let capped = if self.idle_cap_ms > 0 {
+            delta_ms.min(self.idle_cap_ms)
+        } else {
+            delta_ms
+        };
+        // capped * 100 / speed, saturating.
+        capped
+            .saturating_mul(100)
+            .checked_div(self.speed_x100 as u64)
+            .unwrap_or(capped)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Chapter {
+    pub event_index: usize,
+    pub time_ms: u64,
+    /// Marker label, sanitised + capped (labels are shown in UI;
+    /// controls stripped so a cast cannot spoof the player).
+    pub label: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SafetyAudit {
+    pub input_events: usize,
+    pub input_bytes: usize,
+    pub osc52_payloads: usize,
+    pub bad_resizes: usize,
+    pub out_of_order: usize,
+    pub over_duration: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeekPlan {
+    /// Replay events `[from_event, to_event)` to reach the target.
+    pub from_event: usize,
+    pub to_event: usize,
+    /// Geometry in effect at the target, if any resize seen.
+    pub cols: Option<u32>,
+    pub rows: Option<u32>,
+    /// Playback-time position of the target.
+    pub playback_ms: u64,
+    /// True when from_event is a keyframe (clean start) vs 0.
+    pub from_keyframe: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Frame {
+    pub playback_ms: u64,
+    /// Events `[from_event, to_event)` to apply for this frame.
+    pub from_event: usize,
+    pub to_event: usize,
+    pub output_bytes: usize,
+}
+
+pub struct PlaybackPlan {
+    events: Vec<CastEvent>,
+    /// Playback time per event (parallel to events).
+    playback_times: Vec<u64>,
+    keyframes: Vec<usize>,
+    chapters: Vec<Chapter>,
+    policy: PlaybackPolicy,
+    pub audit: SafetyAudit,
+    pub duration_ms: u64,
+    pub playback_duration_ms: u64,
+    pub truncated: bool,
+}
+
+fn parse_resize(data: &str) -> Option<(u32, u32)> {
+    let (c, r) = data.split_once('x')?;
+    let cols: u32 = c.trim().parse().ok()?;
+    let rows: u32 = r.trim().parse().ok()?;
+    if (1..=MAX_COLS).contains(&cols) && (1..=MAX_ROWS).contains(&rows) {
+        Some((cols, rows))
+    } else {
+        None
+    }
+}
+
+fn count_osc52(data: &str) -> usize {
+    // Count OSC 52 introducers; payload content is never read out.
+    data.matches("\u{1b}]52").count()
+}
+
+impl PlaybackPlan {
+    pub fn build(events: &[CastEvent], policy: PlaybackPolicy) -> Self {
+        let policy = policy.clamped();
+        let mut audit = SafetyAudit::default();
+        let truncated = events.len() > MAX_EVENTS;
+        let mut kept: Vec<CastEvent> = Vec::with_capacity(events.len().min(MAX_EVENTS));
+        let mut last_time = 0u64;
+        for event in events.iter().take(MAX_EVENTS) {
+            if event.time_ms < last_time {
+                audit.out_of_order += 1;
+            }
+            if event.time_ms > MAX_DURATION_MS {
+                audit.over_duration += 1;
+                continue;
+            }
+            last_time = last_time.max(event.time_ms);
+            match event.kind {
+                EventKind::Input => {
+                    audit.input_events += 1;
+                    audit.input_bytes = audit.input_bytes.saturating_add(event.data.len());
+                }
+                EventKind::Output => {
+                    audit.osc52_payloads = audit
+                        .osc52_payloads
+                        .saturating_add(count_osc52(&event.data));
+                }
+                EventKind::Resize => {
+                    if parse_resize(&event.data).is_none() {
+                        audit.bad_resizes += 1;
+                    }
+                }
+                EventKind::Marker => {}
+            }
+            kept.push(event.clone());
+        }
+        // Stable sort by time: players require monotonic time;
+        // out-of-order input is counted above, not trusted.
+        kept.sort_by_key(|e| e.time_ms);
+
+        // Playback times via idle-cap + speed on deltas.
+        let mut playback_times = Vec::with_capacity(kept.len());
+        let mut playback = 0u64;
+        let mut prev = kept.first().map(|e| e.time_ms).unwrap_or(0);
+        for (i, e) in kept.iter().enumerate() {
+            if i > 0 {
+                playback = playback.saturating_add(policy.scale(e.time_ms.saturating_sub(prev)));
+            }
+            prev = e.time_ms;
+            playback_times.push(playback);
+        }
+
+        // Keyframes: first event, every resize, and at interval.
+        let mut keyframes: Vec<usize> = Vec::new();
+        let mut last_key_time = 0u64;
+        for (i, e) in kept.iter().enumerate() {
+            let due = e.time_ms.saturating_sub(last_key_time) >= policy.keyframe_interval_ms;
+            if i == 0 || e.kind == EventKind::Resize || due {
+                if keyframes.last() != Some(&i) {
+                    keyframes.push(i);
+                }
+                last_key_time = e.time_ms;
+            }
+        }
+
+        let mut chapters = Vec::new();
+        for (i, e) in kept.iter().enumerate() {
+            if e.kind == EventKind::Marker && chapters.len() < MAX_CHAPTERS {
+                chapters.push(Chapter {
+                    event_index: i,
+                    time_ms: e.time_ms,
+                    label: e
+                        .data
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(128)
+                        .collect(),
+                });
+            }
+        }
+
+        let duration_ms = kept.last().map(|e| e.time_ms).unwrap_or(0);
+        let playback_duration_ms = playback_times.last().copied().unwrap_or(0);
+        Self {
+            events: kept,
+            playback_times,
+            keyframes,
+            chapters,
+            policy,
+            audit,
+            duration_ms,
+            playback_duration_ms,
+            truncated,
+        }
+    }
+
+    pub fn events(&self) -> &[CastEvent] {
+        &self.events
+    }
+    pub fn chapters(&self) -> &[Chapter] {
+        &self.chapters
+    }
+    pub fn keyframe_count(&self) -> usize {
+        self.keyframes.len()
+    }
+    pub fn policy(&self) -> PlaybackPolicy {
+        self.policy
+    }
+
+    /// Whether an event may be replayed under policy + safety:
+    /// input only on opt-in; bad resizes never.
+    pub fn replayable(&self, index: usize) -> bool {
+        match self.events.get(index) {
+            Some(e) => match e.kind {
+                EventKind::Input => self.policy.replay_input,
+                EventKind::Resize => parse_resize(&e.data).is_some(),
+                _ => true,
+            },
+            None => false,
+        }
+    }
+
+    /// Recording time -> playback time (interpolated by event).
+    pub fn to_playback_ms(&self, recording_ms: u64) -> u64 {
+        let idx = self.events.partition_point(|e| e.time_ms <= recording_ms);
+        if idx == 0 {
+            return 0;
+        }
+        self.playback_times[idx - 1]
+    }
+    /// Playback time -> recording time of the last event due.
+    pub fn to_recording_ms(&self, playback_ms: u64) -> u64 {
+        let idx = self.playback_times.partition_point(|t| *t <= playback_ms);
+        if idx == 0 {
+            return self.events.first().map(|e| e.time_ms).unwrap_or(0);
+        }
+        self.events[idx - 1].time_ms
+    }
+
+    /// Plan a seek to recording time `target_ms`.
+    pub fn seek(&self, target_ms: u64) -> SeekPlan {
+        let to_event = self.events.partition_point(|e| e.time_ms <= target_ms);
+        let from_event = self
+            .keyframes
+            .iter()
+            .copied()
+            .filter(|&k| k < to_event || (k == 0 && to_event > 0))
+            .last()
+            .unwrap_or(0);
+        let mut cols = None;
+        let mut rows = None;
+        for e in &self.events[..to_event] {
+            if e.kind == EventKind::Resize {
+                if let Some((c, r)) = parse_resize(&e.data) {
+                    cols = Some(c);
+                    rows = Some(r);
+                }
+            }
+        }
+        SeekPlan {
+            from_event: from_event.min(to_event),
+            to_event,
+            cols,
+            rows,
+            playback_ms: self.to_playback_ms(target_ms),
+            from_keyframe: self.keyframes.contains(&from_event) && to_event > 0,
+        }
+    }
+
+    /// Coalesce into frames at the policy fps (playback time).
+    pub fn frames(&self) -> Vec<Frame> {
+        let frame_ms = (1000 / self.policy.fps.max(1) as u64).max(1);
+        let mut frames: Vec<Frame> = Vec::new();
+        let mut start: Option<usize> = None;
+        let mut bucket = 0u64;
+        let mut bytes = 0usize;
+        for (i, e) in self.events.iter().enumerate() {
+            if !self.replayable(i) {
+                continue;
+            }
+            let b = self.playback_times[i] / frame_ms;
+            match start {
+                None => {
+                    start = Some(i);
+                    bucket = b;
+                    bytes = 0;
+                }
+                Some(s) if b != bucket => {
+                    frames.push(Frame {
+                        playback_ms: bucket.saturating_mul(frame_ms),
+                        from_event: s,
+                        to_event: i,
+                        output_bytes: bytes,
+                    });
+                    if frames.len() >= MAX_FRAMES {
+                        return frames;
+                    }
+                    start = Some(i);
+                    bucket = b;
+                    bytes = 0;
+                }
+                _ => {}
+            }
+            if e.kind == EventKind::Output {
+                bytes = bytes.saturating_add(e.data.len());
+            }
+        }
+        if let Some(s) = start {
+            frames.push(Frame {
+                playback_ms: bucket.saturating_mul(frame_ms),
+                from_event: s,
+                to_event: self.events.len(),
+                output_bytes: bytes,
+            });
+        }
+        frames
+    }
+
+    /// Next/previous chapter relative to a recording time.
+    pub fn chapter_at(&self, recording_ms: u64) -> Option<&Chapter> {
+        self.chapters
+            .iter()
+            .rev()
+            .find(|c| c.time_ms <= recording_ms)
+    }
+    pub fn next_chapter(&self, recording_ms: u64) -> Option<&Chapter> {
+        self.chapters.iter().find(|c| c.time_ms > recording_ms)
+    }
+}
+
+/// Counts-only summary. No event data, labels, or input content.
+pub fn summary(plan: &PlaybackPlan) -> String {
+    format!(
+        "cast playback: {} event(s), duration={}ms playback={}ms, {} keyframe(s), {} chapter(s), input_events={} osc52={} bad_resizes={} out_of_order={} over_duration={} truncated={}",
+        plan.events().len(),
+        plan.duration_ms,
+        plan.playback_duration_ms,
+        plan.keyframe_count(),
+        plan.chapters().len(),
+        plan.audit.input_events,
+        plan.audit.osc52_payloads,
+        plan.audit.bad_resizes,
+        plan.audit.out_of_order,
+        plan.audit.over_duration,
+        plan.truncated
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ev(time_ms: u64, kind: EventKind, data: &str) -> CastEvent {
+        CastEvent {
+            time_ms,
+            kind,
+            data: data.to_string(),
+        }
+    }
+
+    #[test]
+    fn idle_compression_and_speed_map_time() {
+        let events = vec![
+            ev(0, EventKind::Output, "a"),
+            ev(100, EventKind::Output, "b"),
+            ev(60_100, EventKind::Output, "c"), // 60s idle
+            ev(60_200, EventKind::Output, "d"),
+        ];
+        let policy = PlaybackPolicy {
+            idle_cap_ms: 2_000,
+            ..Default::default()
+        };
+        let plan = PlaybackPlan::build(&events, policy);
+        assert_eq!(plan.duration_ms, 60_200);
+        assert_eq!(plan.playback_duration_ms, 100 + 2_000 + 100);
+        let fast = PlaybackPlan::build(
+            &events,
+            PlaybackPolicy {
+                speed_x100: 200,
+                idle_cap_ms: 0,
+                ..Default::default()
+            },
+        );
+        assert_eq!(fast.playback_duration_ms, 30_100);
+        assert_eq!(plan.to_recording_ms(2_100), 60_100);
+    }
+
+    #[test]
+    fn seek_starts_at_keyframe_with_geometry() {
+        let mut events = vec![ev(0, EventKind::Resize, "80x24")];
+        for i in 1..100u64 {
+            events.push(ev(i * 1000, EventKind::Output, "x"));
+        }
+        events.push(ev(50_000, EventKind::Resize, "120x40"));
+        let plan = PlaybackPlan::build(&events, PlaybackPolicy::default());
+        let seek = plan.seek(60_000);
+        assert!(seek.from_keyframe);
+        assert!(seek.from_event < seek.to_event);
+        assert_eq!((seek.cols, seek.rows), (Some(120), Some(40)));
+        // Seeking before everything replays nothing.
+        let seek0 = plan.seek(0);
+        assert_eq!(seek0.to_event, 1); // the resize at t=0
+    }
+
+    #[test]
+    fn frames_coalesce_bursts() {
+        let mut events = Vec::new();
+        for i in 0..600u64 {
+            events.push(ev(i, EventKind::Output, "hello"));
+        }
+        let plan = PlaybackPlan::build(
+            &events,
+            PlaybackPolicy {
+                fps: 60,
+                idle_cap_ms: 0,
+                ..Default::default()
+            },
+        );
+        let frames = plan.frames();
+        assert!(frames.len() < 60, "600 events -> {} frames", frames.len());
+        let total_bytes: usize = frames.iter().map(|f| f.output_bytes).sum();
+        assert_eq!(total_bytes, 600 * 5);
+    }
+
+    #[test]
+    fn safety_audit_counts_without_leaking() {
+        let events = vec![
+            ev(0, EventKind::Input, "hunter2-password\r"),
+            ev(10, EventKind::Output, "\u{1b}]52;c;c2VjcmV0\u{7}hi"),
+            ev(20, EventKind::Resize, "99999x99999"),
+            ev(5, EventKind::Output, "out of order"),
+            ev(MAX_DURATION_MS + 1, EventKind::Output, "too late"),
+        ];
+        let plan = PlaybackPlan::build(&events, PlaybackPolicy::default());
+        assert_eq!(plan.audit.input_events, 1);
+        assert_eq!(plan.audit.osc52_payloads, 1);
+        assert_eq!(plan.audit.bad_resizes, 1);
+        assert_eq!(plan.audit.out_of_order, 1);
+        assert_eq!(plan.audit.over_duration, 1);
+        assert!(!plan.replayable(0), "input not replayed by default");
+        let s = summary(&plan);
+        assert!(!s.contains("hunter2") && !s.contains("c2VjcmV0"));
+    }
+
+    #[test]
+    fn chapters_sanitised_and_navigable() {
+        let events = vec![
+            ev(0, EventKind::Marker, "build\u{1b}[31m"),
+            ev(1000, EventKind::Output, "x"),
+            ev(2000, EventKind::Marker, "test"),
+        ];
+        let plan = PlaybackPlan::build(&events, PlaybackPolicy::default());
+        assert_eq!(plan.chapters().len(), 2);
+        assert!(!plan.chapters()[0].label.contains('\u{1b}'));
+        assert_eq!(
+            plan.chapter_at(1500).map(|c| c.label.as_str()),
+            Some("build[31m")
+        );
+        assert_eq!(
+            plan.next_chapter(1500).map(|c| c.label.as_str()),
+            Some("test")
+        );
+        assert_eq!(plan.next_chapter(9999), None);
+    }
+
+    #[test]
+    fn empty_and_hostile_policy() {
+        let plan = PlaybackPlan::build(
+            &[],
+            PlaybackPolicy {
+                speed_x100: 0,
+                fps: 0,
+                keyframe_interval_ms: 0,
+                idle_cap_ms: u64::MAX,
+                replay_input: false,
+            },
+        );
+        assert_eq!(plan.duration_ms, 0);
+        assert!(plan.frames().is_empty());
+        assert_eq!(plan.seek(1000).to_event, 0);
+        assert_eq!(plan.policy().speed_x100, 10);
+        assert_eq!(plan.policy().fps, 1);
+    }
+
+    #[test]
+    fn replay_input_opt_in() {
+        let events = vec![ev(0, EventKind::Input, "ls\r")];
+        let plan = PlaybackPlan::build(
+            &events,
+            PlaybackPolicy {
+                replay_input: true,
+                ..Default::default()
+            },
+        );
+        assert!(plan.replayable(0));
+    }
+}

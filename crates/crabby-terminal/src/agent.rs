@@ -1386,6 +1386,65 @@ impl AgentApi {
         Ok(text)
     }
 
+    /// Leap-14 planner (read-gated, audited): run bytes through
+    /// the VT geometry state machine (margins/origin/DECSCL).
+    /// Geometry and counts only; no payload text.
+    pub fn check_vt_geometry(
+        &mut self,
+        payload: &[u8],
+        cols: usize,
+        rows: usize,
+        now: i64,
+    ) -> Result<String, String> {
+        self.planner_gate("check_vt_geometry", now)?;
+        let mut geom = crate::vt_geometry::VtGeometry::new(cols, rows);
+        geom.feed(payload);
+        let text = crate::vt_geometry::summary(&geom);
+        self.log(now, "check_vt_geometry", text.clone(), true, "read-only");
+        Ok(text)
+    }
+
+    /// Leap-14 planner (read-gated, audited): segment text into
+    /// font-fallback runs against the default chain. Counts
+    /// only; the text never reaches summary or audit.
+    pub fn check_font_runs(&mut self, text: &str, now: i64) -> Result<String, String> {
+        self.planner_gate("check_font_runs", now)?;
+        let chain = crate::font_fallback::default_chain();
+        let report =
+            crate::font_fallback::segment_runs(text, &chain, crate::width::Ambiguous::Narrow);
+        let text = crate::font_fallback::summary(&report);
+        self.log(now, "check_font_runs", text.clone(), true, "read-only");
+        Ok(text)
+    }
+
+    /// Leap-14 planner (read-gated, audited): parse an asciicast
+    /// v2 text and plan playback (seek index, frames, safety
+    /// audit). Counts only; event data and input never surface.
+    pub fn plan_cast_playback(
+        &mut self,
+        cast_text: &str,
+        speed_x100: u32,
+        now: i64,
+    ) -> Result<String, String> {
+        self.planner_gate("plan_cast_playback", now)?;
+        let parsed = crate::recording::parse_asciicast(cast_text)
+            .map_err(|e| format!("bad cast: {}", e.chars().take(80).collect::<String>()))?;
+        let policy = crate::cast_playback::PlaybackPolicy {
+            speed_x100,
+            ..Default::default()
+        };
+        let plan = crate::cast_playback::PlaybackPlan::build(&parsed.events, policy);
+        let text = format!(
+            "{}; {} frame(s) at {} fps, {} skipped event(s)",
+            crate::cast_playback::summary(&plan),
+            plan.frames().len(),
+            plan.policy().fps,
+            parsed.skipped_events
+        );
+        self.log(now, "plan_cast_playback", text.clone(), true, "read-only");
+        Ok(text)
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let p = self.permissions;
         let read_reason = if p.can_read {
@@ -1451,7 +1510,10 @@ impl AgentApi {
             info("estimate_damage", "Estimate render-damage frame plan for dirty cells (planner)", p.can_read, false, read_reason.clone()),
             info("check_bidi_text", "Analyse text for bidi-override/confusable hazards, counts only (planner)", p.can_read, false, read_reason.clone()),
             info("plan_sgr_transition", "Plan shortest SGR transition between two states, counts only (planner)", p.can_read, false, read_reason.clone()),
-            info("estimate_scrollback_archive", "Estimate compressed scrollback archive size for a line count (planner, no scrollback read)", p.can_read, false, read_reason),
+            info("estimate_scrollback_archive", "Estimate compressed scrollback archive size for a line count (planner, no scrollback read)", p.can_read, false, read_reason.clone()),
+            info("check_vt_geometry", "Run bytes through VT margin/origin/DECSCL geometry state, counts only (planner)", p.can_read, false, read_reason.clone()),
+            info("check_font_runs", "Segment text into font-fallback runs, counts only (planner)", p.can_read, false, read_reason.clone()),
+            info("plan_cast_playback", "Parse asciicast v2 and plan playback/seek/frames, counts only (planner, nothing replayed)", p.can_read, false, read_reason),
             // requires_confirmation is only meaningful on an
             // allowed verb; a denied verb reports false.
             info("activate_tab", "Make a tab active", p.can_control, p.can_control && p.require_confirmation, control_reason.clone()),
@@ -2553,6 +2615,48 @@ mod tests {
             "plan_sgr_transition",
             "estimate_scrollback_archive",
         ] {
+            assert!(
+                actions.iter().any(|a| a.name == name && a.allowed),
+                "{name} missing from catalog"
+            );
+        }
+    }
+
+    #[test]
+    fn leap14_planners_are_read_gated_and_redacted() {
+        let now = 1_700_000_700;
+        let mut api = AgentApi::empty(AgentPermissions::default());
+        let geom = api
+            .check_vt_geometry(b"\x1b[5;20r\x1b[?6hsecret-text", 80, 24, now)
+            .unwrap();
+        assert!(geom.contains("origin=true"), "{geom}");
+        assert!(!geom.contains("secret"), "{geom}");
+        let runs = api
+            .check_font_runs("hello \u{4f60}\u{597d} secret", now)
+            .unwrap();
+        assert!(runs.contains("font runs:"), "{runs}");
+        assert!(!runs.contains("secret"), "{runs}");
+        let cast = "{\"version\":2,\"width\":80,\"height\":24}\n[0.0,\"o\",\"hi secret\"]\n[1.0,\"i\",\"hunter2\"]\n";
+        let playback = api.plan_cast_playback(cast, 200, now).unwrap();
+        assert!(playback.contains("cast playback:"), "{playback}");
+        assert!(
+            !playback.contains("secret") && !playback.contains("hunter2"),
+            "{playback}"
+        );
+        assert!(api.plan_cast_playback("not a cast", 100, now).is_err());
+        for entry in api.audit() {
+            assert!(!entry.detail.contains("secret"), "{}", entry.detail);
+            assert!(!entry.detail.contains("hunter2"), "{}", entry.detail);
+        }
+        let mut denied = AgentApi::empty(AgentPermissions {
+            can_read: false,
+            ..Default::default()
+        });
+        assert!(denied.check_vt_geometry(b"x", 80, 24, now).is_err());
+        assert!(denied.check_font_runs("x", now).is_err());
+        assert!(denied.plan_cast_playback(cast, 100, now).is_err());
+        let actions = api.actions();
+        for name in ["check_vt_geometry", "check_font_runs", "plan_cast_playback"] {
             assert!(
                 actions.iter().any(|a| a.name == name && a.allowed),
                 "{name} missing from catalog"

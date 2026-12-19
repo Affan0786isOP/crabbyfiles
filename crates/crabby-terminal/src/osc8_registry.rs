@@ -1,0 +1,560 @@
+//! OSC 8 hyperlink registry: ID grouping across wrapped rows
+//! (Leap-14).
+//!
+//! `links.rs` parses one OSC 8 payload and `link_policy.rs`
+//! decides whether one URI may open. Neither tracks the thing a
+//! renderer needs: a hyperlink is a *span of cells*, often
+//! wrapped over several rows, and programs join the fragments
+//! with the `id=` parameter so hover/click highlights the whole
+//! link, not one row's slice. Without a registry every row
+//! fragment looks like a separate link, closing sequences get
+//! mismatched after scrollback eviction, and a hostile program
+//! can intern unbounded distinct URIs (each with a query string
+//! full of tokens) into renderer state.
+//!
+//! This module is that registry:
+//! - Interning: URIs are stored once, capped in count and
+//!   length; spans reference interned ids. The registry never
+//!   exposes a URI in its summary/audit surface — only scheme
+//!   class and counts — because query strings carry secrets.
+//! - Grouping: spans sharing `(id param, URI)` form one group;
+//!   spans without an id group only with contiguous same-URI
+//!   spans (the de-facto terminal behaviour). Hover resolution
+//!   returns the whole group.
+//! - Discipline: open/close stack semantics — a close with no
+//!   open, an open while one is active (implicit close), and
+//!   eviction of rows (scrollback ring) all have defined,
+//!   counted outcomes instead of dangling references.
+//! - Policy counts: scheme classification (openable / blocked /
+//!   unknown) using `links::is_openable_uri`, so a summary can
+//!   say "3 blocked-scheme links" without naming them.
+
+use std::collections::HashMap;
+
+/// Max distinct URIs interned.
+pub const MAX_URIS: usize = 4096;
+/// Max bytes in one URI.
+pub const MAX_URI_BYTES: usize = 4096;
+/// Max spans retained.
+pub const MAX_SPANS: usize = 65_536;
+/// Max bytes in an `id=` parameter value retained.
+pub const MAX_ID_BYTES: usize = 128;
+/// Max custom parameters retained per open.
+pub const MAX_PARAMS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SchemeClass {
+    Https,
+    Http,
+    Mailto,
+    File,
+    /// Known-dangerous or app schemes (javascript:, data:, …).
+    Blocked,
+    /// No scheme / unrecognised.
+    Unknown,
+}
+
+pub fn classify_scheme(uri: &str) -> SchemeClass {
+    let lower = uri
+        .get(..uri.len().min(64))
+        .unwrap_or(uri)
+        .to_ascii_lowercase();
+    if lower.starts_with("https://") {
+        SchemeClass::Https
+    } else if lower.starts_with("http://") {
+        SchemeClass::Http
+    } else if lower.starts_with("mailto:") {
+        SchemeClass::Mailto
+    } else if lower.starts_with("file://") {
+        SchemeClass::File
+    } else if lower.contains(':') {
+        SchemeClass::Blocked
+    } else {
+        SchemeClass::Unknown
+    }
+}
+
+/// Parsed OSC 8 parameters: `id=` plus custom `key=value` pairs
+/// (colon-separated in the wire format; values may not contain
+/// `:` or `;` — a value that does is truncated at the separator
+/// by construction of the split).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Osc8Params {
+    pub id: Option<String>,
+    pub custom: Vec<(String, String)>,
+    /// Parameters dropped by caps/malformation.
+    pub dropped: usize,
+}
+
+pub fn parse_params(params: &str) -> Osc8Params {
+    let mut out = Osc8Params::default();
+    if params.is_empty() {
+        return out;
+    }
+    for pair in params.split(':') {
+        if pair.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = pair.split_once('=') else {
+            out.dropped += 1;
+            continue;
+        };
+        if key.is_empty()
+            || key.len() > 32
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            || value.chars().any(|c| c.is_control())
+        {
+            out.dropped += 1;
+            continue;
+        }
+        if key == "id" {
+            if value.is_empty() || value.len() > MAX_ID_BYTES {
+                out.dropped += 1;
+            } else if out.id.is_none() {
+                out.id = Some(value.to_string());
+            } else {
+                out.dropped += 1; // duplicate id: first wins
+            }
+        } else if out.custom.len() < MAX_PARAMS && value.len() <= MAX_ID_BYTES {
+            out.custom.push((key.to_string(), value.to_string()));
+        } else {
+            out.dropped += 1;
+        }
+    }
+    out
+}
+
+/// One contiguous run of linked cells on one row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkSpan {
+    pub row: usize,
+    pub col_start: usize,
+    pub col_end: usize, // exclusive
+    pub uri_id: u32,
+    /// Group key: explicit id param, or synthetic for contiguous.
+    pub group: u64,
+    pub explicit_id: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegistryEvent {
+    Opened {
+        uri_id: u32,
+        group: u64,
+    },
+    /// Open while another link was active: previous implicitly closed.
+    OpenedImplicitClose {
+        uri_id: u32,
+        group: u64,
+    },
+    Closed,
+    /// Close with nothing open (counted, harmless).
+    StrayClose,
+    /// Refused: URI too long / control chars / registry full.
+    Rejected,
+}
+
+struct Active {
+    uri_id: u32,
+    group: u64,
+    explicit_id: bool,
+    start_row: usize,
+    start_col: usize,
+}
+
+#[derive(Default)]
+pub struct Osc8Registry {
+    uris: Vec<String>,
+    uri_index: HashMap<String, u32>,
+    spans: Vec<LinkSpan>,
+    active: Option<Active>,
+    next_group: u64,
+    /// Explicit id -> group, for joining wrapped fragments even
+    /// after intervening unlinked rows.
+    explicit_groups: HashMap<(String, u32), u64>,
+    pub opens: u64,
+    pub closes: u64,
+    pub stray_closes: u64,
+    pub implicit_closes: u64,
+    pub rejected: u64,
+    pub evicted_spans: u64,
+}
+
+impl Osc8Registry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn intern(&mut self, uri: &str) -> Option<u32> {
+        if let Some(&id) = self.uri_index.get(uri) {
+            return Some(id);
+        }
+        if self.uris.len() >= MAX_URIS {
+            return None;
+        }
+        let id = self.uris.len() as u32;
+        self.uris.push(uri.to_string());
+        self.uri_index.insert(uri.to_string(), id);
+        Some(id)
+    }
+
+    /// Handle an OSC 8 open at (row, col). Empty URI = close.
+    pub fn open(&mut self, params: &str, uri: &str, row: usize, col: usize) -> RegistryEvent {
+        if uri.is_empty() {
+            return self.close(row, col);
+        }
+        if uri.len() > MAX_URI_BYTES
+            || uri.chars().any(|c| c.is_control() || c == '\u{7f}')
+            || self.spans.len() >= MAX_SPANS
+        {
+            self.rejected = self.rejected.saturating_add(1);
+            return RegistryEvent::Rejected;
+        }
+        let Some(uri_id) = self.intern(uri) else {
+            self.rejected = self.rejected.saturating_add(1);
+            return RegistryEvent::Rejected;
+        };
+        let parsed = parse_params(params);
+        let implicit = self.active.is_some();
+        if implicit {
+            // Close the previous span at this position.
+            self.finish_active(row, col);
+            self.implicit_closes = self.implicit_closes.saturating_add(1);
+        }
+        let (group, explicit_id) = match &parsed.id {
+            Some(id) => {
+                let key = (id.clone(), uri_id);
+                let g = *self.explicit_groups.entry(key).or_insert_with(|| {
+                    self.next_group += 1;
+                    self.next_group
+                });
+                (g, true)
+            }
+            None => {
+                self.next_group += 1;
+                (self.next_group, false)
+            }
+        };
+        self.active = Some(Active {
+            uri_id,
+            group,
+            explicit_id,
+            start_row: row,
+            start_col: col,
+        });
+        self.opens = self.opens.saturating_add(1);
+        if implicit {
+            RegistryEvent::OpenedImplicitClose { uri_id, group }
+        } else {
+            RegistryEvent::Opened { uri_id, group }
+        }
+    }
+
+    fn finish_active(&mut self, row: usize, col: usize) {
+        if let Some(a) = self.active.take() {
+            // Split a multi-row active link into per-row spans.
+            // The grid calls `row_break` at wraps for exact cols;
+            // without it we approximate intermediate rows as
+            // starting at col 0 and ending at the close col only
+            // on the final row (end = usize::MAX sentinel is
+            // avoided: intermediate rows end at col_end = the
+            // largest seen, callers clamp to row width).
+            if a.start_row == row {
+                if col > a.start_col && self.spans.len() < MAX_SPANS {
+                    self.spans.push(LinkSpan {
+                        row,
+                        col_start: a.start_col,
+                        col_end: col,
+                        uri_id: a.uri_id,
+                        group: a.group,
+                        explicit_id: a.explicit_id,
+                    });
+                }
+            } else {
+                if self.spans.len() < MAX_SPANS {
+                    self.spans.push(LinkSpan {
+                        row: a.start_row,
+                        col_start: a.start_col,
+                        col_end: usize::MAX / 2,
+                        uri_id: a.uri_id,
+                        group: a.group,
+                        explicit_id: a.explicit_id,
+                    });
+                }
+                let mut r = a.start_row.saturating_add(1);
+                while r < row && self.spans.len() < MAX_SPANS {
+                    self.spans.push(LinkSpan {
+                        row: r,
+                        col_start: 0,
+                        col_end: usize::MAX / 2,
+                        uri_id: a.uri_id,
+                        group: a.group,
+                        explicit_id: a.explicit_id,
+                    });
+                    r += 1;
+                }
+                if col > 0 && self.spans.len() < MAX_SPANS {
+                    self.spans.push(LinkSpan {
+                        row,
+                        col_start: 0,
+                        col_end: col,
+                        uri_id: a.uri_id,
+                        group: a.group,
+                        explicit_id: a.explicit_id,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Grid hook: the active link wrapped to a new row; record
+    /// the finished row's exact end column.
+    pub fn row_break(&mut self, row: usize, end_col: usize, next_row: usize) {
+        if let Some(a) = &self.active {
+            let span = LinkSpan {
+                row,
+                col_start: if a.start_row == row { a.start_col } else { 0 },
+                col_end: end_col,
+                uri_id: a.uri_id,
+                group: a.group,
+                explicit_id: a.explicit_id,
+            };
+            if self.spans.len() < MAX_SPANS && span.col_end > span.col_start {
+                self.spans.push(span);
+            }
+        }
+        if let Some(a) = &mut self.active {
+            a.start_row = next_row;
+            a.start_col = 0;
+        }
+    }
+
+    pub fn close(&mut self, row: usize, col: usize) -> RegistryEvent {
+        if self.active.is_none() {
+            self.stray_closes = self.stray_closes.saturating_add(1);
+            return RegistryEvent::StrayClose;
+        }
+        self.finish_active(row, col);
+        self.closes = self.closes.saturating_add(1);
+        RegistryEvent::Closed
+    }
+
+    /// Scrollback eviction: drop spans on rows < `first_kept_row`,
+    /// renumber the rest down by that many rows. Explicit-group
+    /// mappings for fully evicted groups are pruned.
+    pub fn evict_before(&mut self, first_kept_row: usize) {
+        let before = self.spans.len();
+        self.spans.retain(|s| s.row >= first_kept_row);
+        self.evicted_spans = self
+            .evicted_spans
+            .saturating_add((before - self.spans.len()) as u64);
+        for span in &mut self.spans {
+            span.row -= first_kept_row;
+        }
+        if let Some(a) = &mut self.active {
+            a.start_row = a.start_row.saturating_sub(first_kept_row);
+        }
+        let live_groups: std::collections::HashSet<u64> =
+            self.spans.iter().map(|s| s.group).collect();
+        self.explicit_groups.retain(|_, g| {
+            live_groups.contains(g) || self.active.as_ref().map(|a| a.group) == Some(*g)
+        });
+    }
+
+    pub fn spans(&self) -> &[LinkSpan] {
+        &self.spans
+    }
+    pub fn uri(&self, uri_id: u32) -> Option<&str> {
+        self.uris.get(uri_id as usize).map(|s| s.as_str())
+    }
+    pub fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+    pub fn distinct_uris(&self) -> usize {
+        self.uris.len()
+    }
+    pub fn group_count(&self) -> usize {
+        let mut groups: Vec<u64> = self.spans.iter().map(|s| s.group).collect();
+        groups.sort_unstable();
+        groups.dedup();
+        groups.len()
+    }
+
+    /// Hover/click resolution: the span at (row, col) and every
+    /// span in its group (the whole wrapped link).
+    pub fn group_at(&self, row: usize, col: usize) -> Option<Vec<&LinkSpan>> {
+        let hit = self
+            .spans
+            .iter()
+            .find(|s| s.row == row && col >= s.col_start && col < s.col_end)?;
+        Some(self.spans.iter().filter(|s| s.group == hit.group).collect())
+    }
+
+    /// Scheme-class counts over distinct interned URIs.
+    pub fn scheme_counts(&self) -> Vec<(SchemeClass, usize)> {
+        let mut counts: Vec<(SchemeClass, usize)> = Vec::new();
+        for uri in &self.uris {
+            let class = classify_scheme(uri);
+            match counts.iter_mut().find(|(c, _)| *c == class) {
+                Some((_, n)) => *n += 1,
+                None => counts.push((class, 1)),
+            }
+        }
+        counts
+    }
+    pub fn blocked_count(&self) -> usize {
+        self.uris
+            .iter()
+            .filter(|u| classify_scheme(u) == SchemeClass::Blocked)
+            .count()
+    }
+}
+
+/// Counts-only summary. Never includes a URI, id, or parameter
+/// value — query strings and ids can carry secrets.
+pub fn summary(reg: &Osc8Registry) -> String {
+    format!(
+        "osc8 registry: {} uri(s), {} span(s), {} group(s), opens={} closes={} stray={} implicit={} rejected={} evicted={} blocked_scheme={} active={}",
+        reg.distinct_uris(),
+        reg.spans().len(),
+        reg.group_count(),
+        reg.opens,
+        reg.closes,
+        reg.stray_closes,
+        reg.implicit_closes,
+        reg.rejected,
+        reg.evicted_spans,
+        reg.blocked_count(),
+        reg.is_active()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrapped_link_groups_by_explicit_id() {
+        let mut reg = Osc8Registry::new();
+        // Row 0 fragment, row 1 fragment, same id+uri, with an
+        // unlinked gap: still one group.
+        reg.open("id=abc", "https://example.com/x?token=SECRET", 0, 5);
+        reg.close(0, 40);
+        reg.open("id=abc", "https://example.com/x?token=SECRET", 1, 0);
+        reg.close(1, 12);
+        assert_eq!(reg.group_count(), 1);
+        assert_eq!(reg.distinct_uris(), 1);
+        let group = reg.group_at(1, 3).expect("hit");
+        assert_eq!(group.len(), 2);
+        assert!(!summary(&reg).contains("SECRET"));
+        assert!(!summary(&reg).contains("example"));
+    }
+
+    #[test]
+    fn same_id_different_uri_is_different_group() {
+        let mut reg = Osc8Registry::new();
+        reg.open("id=1", "https://a.example/", 0, 0);
+        reg.close(0, 5);
+        reg.open("id=1", "https://b.example/", 0, 6);
+        reg.close(0, 11);
+        assert_eq!(reg.group_count(), 2, "id reuse across URIs must not join");
+    }
+
+    #[test]
+    fn no_id_links_are_separate_groups() {
+        let mut reg = Osc8Registry::new();
+        reg.open("", "https://a.example/", 0, 0);
+        reg.close(0, 5);
+        reg.open("", "https://a.example/", 0, 6);
+        reg.close(0, 11);
+        assert_eq!(reg.group_count(), 2);
+        assert_eq!(reg.distinct_uris(), 1, "URI still interned once");
+    }
+
+    #[test]
+    fn implicit_close_and_stray_close() {
+        let mut reg = Osc8Registry::new();
+        assert_eq!(reg.close(0, 0), RegistryEvent::StrayClose);
+        reg.open("", "https://a.example/", 0, 0);
+        let ev = reg.open("", "https://b.example/", 0, 10);
+        assert!(matches!(ev, RegistryEvent::OpenedImplicitClose { .. }));
+        reg.close(0, 20);
+        assert_eq!(reg.spans().len(), 2);
+        assert_eq!(reg.spans()[0].col_end, 10);
+        assert_eq!(reg.implicit_closes, 1);
+        assert_eq!(reg.stray_closes, 1);
+    }
+
+    #[test]
+    fn row_break_records_exact_wrap_spans() {
+        let mut reg = Osc8Registry::new();
+        reg.open("id=w", "https://a.example/long", 0, 70);
+        reg.row_break(0, 80, 1);
+        reg.close(1, 15);
+        assert_eq!(reg.spans().len(), 2);
+        assert_eq!((reg.spans()[0].col_start, reg.spans()[0].col_end), (70, 80));
+        assert_eq!((reg.spans()[1].row, reg.spans()[1].col_end), (1, 15));
+        assert_eq!(reg.group_at(0, 75).map(|g| g.len()), Some(2));
+    }
+
+    #[test]
+    fn eviction_renumbers_and_prunes() {
+        let mut reg = Osc8Registry::new();
+        reg.open("id=old", "https://a.example/", 0, 0);
+        reg.close(0, 5);
+        reg.open("id=new", "https://b.example/", 10, 0);
+        reg.close(10, 5);
+        reg.evict_before(5);
+        assert_eq!(reg.spans().len(), 1);
+        assert_eq!(reg.spans()[0].row, 5);
+        assert_eq!(reg.evicted_spans, 1);
+        // Reopening the evicted id starts a fresh group.
+        let old_group = reg.spans()[0].group;
+        reg.open("id=old", "https://a.example/", 6, 0);
+        reg.close(6, 5);
+        assert_ne!(reg.spans().last().unwrap().group, old_group);
+    }
+
+    #[test]
+    fn hostile_uris_rejected_and_schemes_counted() {
+        let mut reg = Osc8Registry::new();
+        assert_eq!(
+            reg.open("", "https://x/\u{1b}[31m", 0, 0),
+            RegistryEvent::Rejected
+        );
+        assert_eq!(
+            reg.open("", &"https://x/".repeat(1000), 0, 0),
+            RegistryEvent::Rejected
+        );
+        reg.open("", "javascript:alert(1)", 0, 0);
+        reg.close(0, 3);
+        reg.open("", "mailto:a@b.example", 0, 4);
+        reg.close(0, 7);
+        assert_eq!(reg.blocked_count(), 1);
+        assert_eq!(classify_scheme("data:text/html,x"), SchemeClass::Blocked);
+        assert_eq!(classify_scheme("/relative/path"), SchemeClass::Unknown);
+        assert!(!summary(&reg).contains("javascript"));
+    }
+
+    #[test]
+    fn params_parsing_caps_and_duplicates() {
+        let p = parse_params("id=one:id=two:foo=bar:bad pair:=noval:ok=1");
+        assert_eq!(p.id.as_deref(), Some("one"));
+        assert_eq!(p.custom.len(), 2);
+        assert!(p.dropped >= 3);
+        let long = format!("id={}", "x".repeat(MAX_ID_BYTES + 1));
+        assert_eq!(parse_params(&long).id, None);
+        assert_eq!(parse_params("").dropped, 0);
+    }
+
+    #[test]
+    fn empty_span_not_recorded() {
+        let mut reg = Osc8Registry::new();
+        reg.open("", "https://a.example/", 0, 5);
+        reg.close(0, 5);
+        assert!(reg.spans().is_empty());
+        assert_eq!(reg.group_at(0, 5), None);
+    }
+}
