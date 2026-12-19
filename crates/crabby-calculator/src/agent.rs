@@ -1214,6 +1214,136 @@ impl AgentApi {
         result
     }
 
+    /// Rational-root factorisation (Leap-9): ascending integer
+    /// coefficients `c0,c1,...,cn`; returns `(roots, remaining)`
+    /// with roots as exact `p/q` strings and the remaining
+    /// factor formatted. Audit records the degree only.
+    pub fn ratpoly_roots(
+        &mut self,
+        coefficients: &str,
+        now: i64,
+    ) -> Result<(Vec<String>, String), String> {
+        self.read_gate("ratpoly_roots", now)?;
+        let result = (|| {
+            if coefficients.len() > 4096 {
+                return Err("input too long".to_string());
+            }
+            let mut coeffs = Vec::new();
+            for part in coefficients.split(',') {
+                coeffs.push(
+                    part.trim()
+                        .parse::<i128>()
+                        .map_err(|_| "coefficients must be integers c0,c1,...".to_string())?,
+                );
+            }
+            let poly = crate::leap9::RatPoly::from_ints(&coeffs)
+                .ok_or_else(|| "polynomial degree too large".to_string())?;
+            let (roots, rest) = poly
+                .factor_rational_roots()
+                .ok_or_else(|| "factorisation overflowed exact arithmetic".to_string())?;
+            let roots = roots
+                .iter()
+                .map(|r| {
+                    if r.denominator() == 1 {
+                        format!("{}", r.numerator())
+                    } else {
+                        format!("{}/{}", r.numerator(), r.denominator())
+                    }
+                })
+                .collect();
+            Ok((roots, rest.format()))
+        })();
+        self.log(
+            now,
+            "ratpoly_roots",
+            format!("coeffs text len {}", coefficients.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Spectral peak (Leap-9): Hann-windowed strongest tone
+    /// `(frequency_hz, amplitude)` of a comma-separated signal.
+    /// Audit records the sample count only.
+    pub fn spectral_peak(
+        &mut self,
+        signal: &str,
+        sample_rate: f64,
+        now: i64,
+    ) -> Result<(f64, f64), String> {
+        self.read_gate("spectral_peak", now)?;
+        let result = (|| {
+            if signal.len() > 64 * 1024 {
+                return Err("input too long".to_string());
+            }
+            let mut samples = Vec::new();
+            for part in signal.split(',') {
+                samples.push(
+                    part.trim()
+                        .parse::<f64>()
+                        .map_err(|_| "signal must be comma-separated numbers".to_string())?,
+                );
+            }
+            crate::leap9::spectral_peak(&samples, sample_rate).ok_or_else(|| {
+                "spectral_peak needs 4..=4096 finite samples and a positive sample rate".to_string()
+            })
+        })();
+        self.log(
+            now,
+            "spectral_peak",
+            format!("signal text len {}", signal.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Shannon entropy in bits (Leap-9) of a comma-separated
+    /// probability distribution. Audit records length only.
+    pub fn entropy(&mut self, probabilities: &str, now: i64) -> Result<f64, String> {
+        self.read_gate("entropy", now)?;
+        let result = (|| {
+            if probabilities.len() > 64 * 1024 {
+                return Err("input too long".to_string());
+            }
+            let mut values = Vec::new();
+            for part in probabilities.split(',') {
+                values.push(
+                    part.trim()
+                        .parse::<f64>()
+                        .map_err(|_| "probabilities must be comma-separated".to_string())?,
+                );
+            }
+            crate::leap9::entropy_bits(&values)
+                .ok_or_else(|| "probabilities must be non-negative and sum to 1".to_string())
+        })();
+        self.log(
+            now,
+            "entropy",
+            format!("probabilities text len {}", probabilities.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
+    /// Dimensional compatibility (Leap-9) of two unit
+    /// expressions such as `kg*m/s^2` and `N`.
+    pub fn units_compatible(&mut self, a: &str, b: &str, now: i64) -> Result<bool, String> {
+        self.read_gate("units_compatible", now)?;
+        let result = crate::leap9::units_compatible(a, b)
+            .ok_or_else(|| "unknown or malformed unit expression".to_string());
+        self.log(
+            now,
+            "units_compatible",
+            format!("unit text lens {} {}", a.len(), b.len()),
+            result.is_ok(),
+            "no state changed",
+        );
+        result
+    }
+
     /// Read-only health summary: counts, caps and policy flags
     /// only — never expression/history content — so a readonly
     /// caller can tell the facade is alive and bounded without
@@ -1602,6 +1732,50 @@ impl AgentApi {
             ActionInfo::new(
                 "hull_area",
                 "Convex hull area of x,y;x,y points",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "ratpoly_roots",
+                "Exact rational roots of an integer polynomial",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "spectral_peak",
+                "Strongest tone in a sampled signal",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "entropy",
+                "Shannon entropy of a probability distribution",
+                self.permissions.can_read,
+                false,
+                if self.permissions.can_read {
+                    "allowed".into()
+                } else {
+                    "permission denied: agent may not read".into()
+                },
+            ),
+            ActionInfo::new(
+                "units_compatible",
+                "Dimensional compatibility of two unit expressions",
                 self.permissions.can_read,
                 false,
                 if self.permissions.can_read {
@@ -2260,5 +2434,43 @@ mod tests {
         assert!(denied.next_prime(100, 2).is_err());
         assert!(denied.boolean_table("a", 3).is_err());
         assert!(denied.hull_area("0,0;1,0;0,1", 4).is_err());
+    }
+
+    #[test]
+    fn leap9_agent_verbs_read_gated_and_audited() {
+        let mut api = AgentApi::new(Calculator::new(), AgentPermissions::read_only());
+        let (mut roots, rest) = api.ratpoly_roots("-6,11,-6,1", 1).unwrap();
+        roots.sort();
+        assert_eq!(roots, vec!["1", "2", "3"]);
+        assert_eq!(rest, "1");
+        assert!(api.ratpoly_roots("1,oops", 2).is_err());
+        let signal: Vec<String> = (0..64)
+            .map(|i| format!("{}", (std::f64::consts::TAU * 4.0 * i as f64 / 64.0).sin()))
+            .collect();
+        let (freq, amp) = api.spectral_peak(&signal.join(","), 64.0, 3).unwrap();
+        assert!((freq - 4.0).abs() < 1e-12 && (amp - 1.0).abs() < 0.05);
+        assert!((api.entropy("0.5,0.5", 4).unwrap() - 1.0).abs() < 1e-12);
+        assert!(api.entropy("0.5,0.6", 5).is_err());
+        assert!(api.units_compatible("kg*m/s^2", "N", 6).unwrap());
+        assert!(!api.units_compatible("m", "s", 7).unwrap());
+        assert!(api.units_compatible("furlong", "m", 8).is_err());
+        assert_eq!(api.audit().len(), 8);
+        let actions = api.actions();
+        for name in [
+            "ratpoly_roots",
+            "spectral_peak",
+            "entropy",
+            "units_compatible",
+        ] {
+            assert!(
+                actions.iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        let mut denied = AgentApi::new(Calculator::new(), AgentPermissions::denied());
+        assert!(denied.ratpoly_roots("-1,1", 1).is_err());
+        assert!(denied.spectral_peak("0,1,0,-1", 4.0, 2).is_err());
+        assert!(denied.entropy("0.5,0.5", 3).is_err());
+        assert!(denied.units_compatible("m", "m", 4).is_err());
     }
 }

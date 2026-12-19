@@ -37,6 +37,14 @@
 //! LEB128/base64 coding helpers, deterministic u64
 //! primality, a seeded RNG with Monte Carlo estimators,
 //! boolean truth tables, and GF(2^8) arithmetic.
+//! Leap-9 adds `leap9`: exact rational symbolic polynomials,
+//! multivariate optimisation, ODE systems (adaptive RK45,
+//! shooting BVP), signal processing (windows, Goertzel /
+//! spectrum, FIR/biquad/Savitzky-Golay), information theory
+//! and conjugate Bayesian posteriors, ridge/logistic/Huber/
+//! k-NN regression with classification metrics, SI
+//! dimensional analysis, and Kalman/alpha-beta trackers
+//! with PCA and singular values.
 //!
 //! Honest limits: there is no currency conversion (no live
 //! rates without a network service), and the agent API is a
@@ -51,6 +59,7 @@ pub mod engine;
 pub mod graph;
 pub mod leap7;
 pub mod leap8;
+pub mod leap9;
 pub mod numeric;
 pub mod persist;
 pub mod strings;
@@ -171,4 +180,22 @@ pub use leap8::{
     MAX_BINOMIAL_STEPS, MAX_BOOLEAN_BYTES, MAX_BOOLEAN_VARS, MAX_CLOSEST_POINTS, MAX_CODING_BYTES,
     MAX_FLOYD_NODES, MAX_GRAPH_EDGES, MAX_GRAPH_NODES, MAX_MC_SAMPLES, MAX_POINTS, MAX_PRIME_SCAN,
     MAX_RLE_OUTPUT,
+};
+
+pub use leap9::{
+    apply_window, beta_binomial_posterior, classification_metrics, condition_number,
+    conditional_entropy_bits, coordinate_descent, cross_entropy_bits, decimate, entropy_bits,
+    fir_filter, fir_lowpass_taps, gamma_poisson_posterior, goertzel_power, gradient_descent,
+    huber_linear_regression, js_divergence_bits, kalman_filter_series, kl_divergence_bits,
+    knn_classify, knn_regress, linear_predict, logistic_predict, logistic_regression,
+    magnitude_spectrum, moving_average_taps, mutual_information_bits, nelder_mead,
+    normal_normal_posterior, numeric_gradient, pca, pca_project, perplexity, r_squared,
+    resample_linear, ridge_regression, rk45_adaptive, rk4_system, roc_auc,
+    savitzky_golay_coefficients, savitzky_golay_smooth, shooting_bvp, singular_values,
+    smoothed_probabilities, spectral_peak, units_compatible, window_coefficients,
+    window_coherent_gain, zero_crossing_rate, AlphaBeta, BetaPosterior, Biquad,
+    ClassificationMetrics, Kalman1d, MultiOptimum, OdePoint, OdeSolution, Pca, Quantity, RatPoly,
+    SiDimension, Window, MAX_FIR_TAPS, MAX_LEAP9_VALUES, MAX_ODE_DIM, MAX_ODE_STEPS, MAX_OPT_DIM,
+    MAX_OPT_ITERATIONS, MAX_RATIONAL_ROOT_SCAN, MAX_RATPOLY_DEGREE, MAX_REGRESSION_FEATURES,
+    MAX_REGRESSION_ROWS, MAX_SIGNAL_LEN, MAX_TRACKER_STEPS,
 };
