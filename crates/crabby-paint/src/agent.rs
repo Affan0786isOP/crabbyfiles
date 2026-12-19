@@ -19,6 +19,7 @@ use crate::brush_engine::BrushPreset;
 use crate::canvas::{encode_bmp, Canvas, Histogram, History};
 use crate::cmyk::{self, InkCoverage};
 use crate::color_mgmt::{self, GamutReport};
+use crate::contour::{self, ContourReport};
 use crate::frequency::{self, SpectrumReport};
 use crate::imaging::{self, FillMetric, ImageStats, WandReport};
 use crate::png::encode_png_rgba;
@@ -33,6 +34,8 @@ use crate::studio::{self, ArrowHeads, SymmetryMode, TrimMode};
 use crate::superpixels;
 use crate::surface_maps::{self, HeightSource, SurfaceReport};
 use crate::text_layout::{self, BlockSpec};
+use crate::tone_curve::{self, WhiteBalanceMethod};
+use crate::triangulate;
 use crate::warp_mesh::MeshWarp;
 
 /// Audit trail bound: refusal spam must not grow memory
@@ -648,6 +651,53 @@ impl AgentApi {
         Ok((layout.lines.len(), layout.width, layout.height))
     }
 
+    /// Grey-world white-balance gains for the canvas
+    /// (read-only; Leap-12): green-normalised `[r, g, b]`
+    /// gains that would neutralise the average colour.
+    pub fn white_balance_gains(&self) -> Result<[f32; 3], String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        tone_curve::estimate_white_balance(&self.canvas, WhiteBalanceMethod::GreyWorld)
+            .ok_or_else(|| "canvas has no opaque pixels to measure".into())
+    }
+
+    /// Luma iso-contour summary at `iso` in `0.0..=1.0`
+    /// (read-only; Leap-12): closed/open counts, total
+    /// length, largest enclosed area, nesting depth.
+    pub fn contour_report(&self, iso: f32) -> Result<ContourReport, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        if self.canvas.width > 1024 || self.canvas.height > 1024 {
+            return Err("canvas too large for contour report".into());
+        }
+        let contours = contour::canvas_contours(&self.canvas, iso)
+            .ok_or_else(|| String::from("canvas dimensions do not match its pixel buffer"))?;
+        Ok(contour::contour_report(&contours))
+    }
+
+    /// Delaunay triangulation summary over the canvas's
+    /// Harris corners (read-only; Leap-12): `(corners,
+    /// triangles, minimum angle in degrees)`.
+    pub fn triangulation_report(&self, max_corners: usize) -> Result<(usize, usize, f32), String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        let corners = register::harris_corners(&self.canvas, 0.01, max_corners.min(512));
+        let points: Vec<(f32, f32)> = corners.iter().map(|c| (c.x as f32, c.y as f32)).collect();
+        let tri = triangulate::delaunay(&points)
+            .ok_or_else(|| String::from("corner set is not triangulable"))?;
+        Ok((
+            tri.points.len(),
+            tri.triangles.len(),
+            tri.min_angle_degrees().unwrap_or(0.0),
+        ))
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read_reason = if self.permissions.can_read {
             "allowed".to_string()
@@ -838,6 +888,27 @@ impl AgentApi {
             ActionInfo {
                 name: "text_layout_report",
                 description: "Wrapped text block line count and size plan (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "white_balance_gains",
+                description: "Grey-world white-balance gains (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "contour_report",
+                description: "Luma iso-contour counts, length and nesting (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "triangulation_report",
+                description: "Delaunay triangulation of Harris corners (read-only)",
                 allowed: self.permissions.can_read,
                 requires_confirmation: false,
                 reason: read_reason.clone(),
@@ -2419,5 +2490,49 @@ mod tests {
         assert!(denied.kmeans_palette(2, 1).is_err());
         assert!(denied.superpixel_report(4).is_err());
         assert!(denied.text_layout_report("hi", 60.0, 10.0).is_err());
+    }
+    #[test]
+    fn leap12_read_verbs_gated_and_listed() {
+        // Warm-cast canvas with a bright disc: white balance
+        // wants blue gain up, contours find the disc loop,
+        // corners triangulate.
+        let mut canvas = Canvas::new(48, 48, 0xffc0_8040);
+        for y in 0..48i32 {
+            for x in 0..48i32 {
+                if (x - 24).pow(2) + (y - 24).pow(2) < 144 {
+                    canvas.pixels[(y * 48 + x) as usize] = 0xffff_ffff;
+                }
+            }
+        }
+        let api = AgentApi::new(canvas, AgentPermissions::default());
+        let gains = api.white_balance_gains().unwrap();
+        assert_eq!(gains[1], 1.0);
+        assert!(gains[2] > 1.0, "blue gain {gains:?}");
+        let report = api.contour_report(0.75).unwrap();
+        assert_eq!(report.closed, 1, "{report:?}");
+        assert!(report.largest_area > 300.0);
+        let (corners, triangles, min_angle) = api.triangulation_report(64).unwrap();
+        assert!(corners >= 3 && triangles >= 1 && min_angle > 0.0);
+        for name in [
+            "white_balance_gains",
+            "contour_report",
+            "triangulation_report",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        let denied = AgentApi::new(
+            Canvas::new(8, 8, 0),
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.white_balance_gains().is_err());
+        assert!(denied.contour_report(0.5).is_err());
+        assert!(denied.triangulation_report(8).is_err());
     }
 }
