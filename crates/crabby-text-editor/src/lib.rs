@@ -19,11 +19,15 @@
 //!   comments, numbers, types, call sites). It is deliberately not a
 //!   parser: fast, predictable, and honest about being lexical.
 
+pub mod a11y;
 pub mod agent;
 pub mod analysis;
+pub mod annotations;
 pub mod autopair;
 pub mod breadcrumbs;
+pub mod colors;
 pub mod column;
+pub mod concordance;
 pub mod conflicts;
 pub mod diff;
 pub mod editorconfig;
@@ -38,6 +42,7 @@ pub mod guides;
 pub mod heading_ops;
 pub mod keymap;
 pub mod largefile;
+pub mod links;
 pub mod lsp;
 pub mod macros;
 pub mod marks;
@@ -195,6 +200,31 @@ pub use references::{
 };
 pub use textobjects::{
     expand_selection, text_object, Scope as TextObjectScope, SelectionHistory, TextObjectKind,
+};
+
+pub use a11y::{
+    announce_caret, announce_diagnostics, announce_selection, audit_accessibility, reading_order,
+    spell_number, verbalize, A11yIssue, A11yIssueKind, A11yReport, AnnounceOptions,
+    AnnounceSeverity, BlockKind, DiagnosticToAnnounce, ReadingBlock, Verbosity,
+};
+pub use annotations::{
+    annotation_summary, render_triage, scan_annotations, Annotation, AnnotationOptions,
+    AnnotationReport, AnnotationStats, Date as AnnotationDate, MarkerKind,
+};
+pub use colors::{
+    color_summary, contrast_verdict, convert_literals, exact_name, named_color, nearest_named,
+    palette, parse_color, scan_colors, ColorLiteral, ColorScan, ColorScanOptions, ContrastVerdict,
+    Notation as ColorNotation, Rgba,
+};
+pub use concordance::{
+    collocates, concordance_summary, dispersion, is_stopword, keyness, kwic, ngrams, tokenize,
+    word_frequencies, ConcordanceOptions, FrequencyReport, Keyness, Kwic, Ngram, Token,
+    TokenStream, WordFreq,
+};
+pub use links::{
+    audit_links, classify_target, host_counts, host_of, link_summary, looks_like_email,
+    normalize_label, valid_percent_escapes, Link, LinkDefinition, LinkDiagKind, LinkDiagnostic,
+    LinkKind, LinkReport, LinkStats, TargetKind,
 };
 
 use std::path::{Path, PathBuf};
