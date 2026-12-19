@@ -171,19 +171,42 @@ def check_set(directory, problems):
                         f"installer entries but {len(urls)} "
                         f"InstallerUrl / {len(shas)} "
                         "InstallerSha256 values")
-    modes = re.search(r"^InstallModes:[ ]*(.*)$", installer, re.M)
-    modes_text = modes.group(1) if modes else ""
-    if not modes_text.strip():
-        block = re.search(r"^InstallModes:[ ]*\n((?:[ ]*-[ ]*\S+\n?)+)",
-                          installer, re.M)
-        modes_text = block.group(1) if block else ""
+    # Parse InstallModes as YAML (flow or block list), not as
+    # text: a comment naming silent/silentWithProgress beside
+    # [interactive] used to satisfy the word search.
+    modes = None
+    modes_match = re.search(r"^InstallModes:[ ]*(.*)$", installer, re.M)
+    if modes_match:
+        rest = modes_match.group(1).strip()
+        if rest.startswith("["):
+            flow = re.fullmatch(r"\[([^\]]*)\][ ]*(#.*)?", rest)
+            if flow:
+                modes = [m.strip() for m in flow.group(1).split(",")
+                         if m.strip()]
+        elif not rest or rest.startswith("#"):
+            modes = []
+            for line in installer[modes_match.end():].splitlines()[1:]:
+                item = re.fullmatch(r"[ ]*-[ ]*(\S+)[ ]*(#.*)?", line)
+                if item:
+                    modes.append(item.group(1))
+                elif line.strip():
+                    break
+    if modes is None or len(modes) != len(set(modes)) or \
+            any(m not in ("interactive", "silent",
+                          "silentWithProgress") for m in modes):
+        problems.append(f"{directory.name}: InstallModes "
+                        f"unparseable or unknown modes {modes}")
+        modes = modes or []
     for mode in ("silent", "silentWithProgress"):
-        if not re.search(rf"\b{mode}\b", modes_text):
+        if mode not in modes:
             problems.append(f"{directory.name}: InstallModes "
                             f"missing {mode}")
-    if "folderassoc" in installer:
-        problems.append(f"{directory.name}: installer forces the "
-                        "opt-in folderassoc task")
+    # No unchecked opt-in task may be forced via
+    # InstallerSwitches.Custom (or anywhere else).
+    for task in ("folderassoc", "fileassoc", "desktopicon"):
+        if task in installer.lower():
+            problems.append(f"{directory.name}: installer forces "
+                            f"the opt-in {task} task")
     return {
         "locale_text": parsed["defaultLocale"][1],
         "version": field(parsed["version"][1], "PackageVersion"),

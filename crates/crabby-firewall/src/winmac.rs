@@ -214,11 +214,22 @@ pub fn snapshot_from_netsh(profiles_text: &str, rules_text: Option<&str>) -> Sna
 /// State 2 = block all incoming.
 pub fn parse_socketfilterfw_state(text: &str) -> Option<bool> {
     let lower = text.to_ascii_lowercase();
-    if lower.contains("state = 1") || lower.contains("state = 2") {
-        Some(true)
-    } else if lower.contains("state = 0") {
-        Some(false)
-    } else if lower.contains("firewall is enabled") {
+    // Exact state token: substring matching reads "State = 10" as
+    // state 1 (enabled). An unrecognised state is unknown, never
+    // guessed from the prose around it.
+    if let Some(rest) = lower.split("state =").nth(1) {
+        let token: String = rest
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        return match token.as_str() {
+            "1" | "2" => Some(true),
+            "0" => Some(false),
+            _ => None,
+        };
+    }
+    if lower.contains("firewall is enabled") {
         Some(true)
     } else if lower.contains("firewall is disabled") {
         Some(false)
@@ -376,6 +387,11 @@ fn run_capture(prog: &str, args: &[&str]) -> Result<String, String> {
     .map_err(|e| format!("could not run {prog}: {e}"))?;
     if out.timed_out {
         return Err(format!("{prog} timed out after 15s"));
+    }
+    if out.truncated {
+        return Err(format!(
+            "{prog} output exceeded the capture cap; refusing a partial ruleset"
+        ));
     }
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     if out.status.success() {
@@ -669,8 +685,28 @@ ALF: total number of apps = 2
     fn hostile_socketfilterfw_unknown_action_and_duplicates() {
         let apps = "1 :  /Applications/A.app\n     ( Frobnicate incoming connections )\n2 :  /Applications/B.app\n     ( Allow incoming connections )\n3 :  /Applications/B.app\n     ( Block incoming connections )\n";
         let rules = parse_socketfilterfw_apps(apps);
-        assert_eq!(rules.len(), 2, "unknown action must not default to Allow: {rules:?}");
+        assert_eq!(
+            rules.len(),
+            2,
+            "unknown action must not default to Allow: {rules:?}"
+        );
         assert_ne!(rules[0].id, rules[1].id, "duplicate app ids");
         assert!(!snapshot_from_netsh("garbage", None).status.available);
+    }
+
+    #[test]
+    fn proof5_socketfilterfw_state_exact_token() {
+        assert_eq!(
+            parse_socketfilterfw_state("Firewall is enabled. (State = 1)"),
+            Some(true)
+        );
+        assert_eq!(
+            parse_socketfilterfw_state("Firewall is disabled. (State = 0)"),
+            Some(false)
+        );
+        // State = 10/20/01 are not states 1/2/0.
+        assert_eq!(parse_socketfilterfw_state("(State = 10)"), None);
+        assert_eq!(parse_socketfilterfw_state("(State = 20)"), None);
+        assert_eq!(parse_socketfilterfw_state("(State = 01)"), None);
     }
 }
