@@ -109,6 +109,23 @@ pub enum OfficeAction {
         spec: String,
     },
     LintPlan,
+    /// Table of contents entries (level + heading text).
+    /// Read-only; no page numbers (no pagination model).
+    WriterToc,
+    /// Document statistics (words/chars/sentences/reading).
+    WriterStats,
+    /// Insert a generated Contents section after the title
+    /// block (write; one undo step in the model).
+    WriterInsertToc,
+    /// Case-insensitive find across slide shapes + notes.
+    SlidesFind { needle: String },
+    /// Replace all in slide shapes + notes (write).
+    SlidesReplaceAll {
+        needle: String,
+        replacement: String,
+    },
+    /// Presenter timing plan from notes word counts.
+    SlidesTiming { wpm: u32, transition_secs: u32 },
 }
 
 impl OfficeAction {
@@ -120,6 +137,8 @@ impl OfficeAction {
                 | Self::SheetSetCell { .. }
                 | Self::SlideAdd { .. }
                 | Self::SlideSetNotes { .. }
+                | Self::WriterInsertToc
+                | Self::SlidesReplaceAll { .. }
         )
     }
 
@@ -141,6 +160,12 @@ impl OfficeAction {
             Self::WriterMergePlan { .. } => "writer.merge_plan",
             Self::SheetPivot { .. } => "sheets.pivot",
             Self::LintPlan => "lint.plan",
+            Self::WriterToc => "writer.toc",
+            Self::WriterStats => "writer.stats",
+            Self::WriterInsertToc => "writer.insert_toc",
+            Self::SlidesFind { .. } => "slides.find",
+            Self::SlidesReplaceAll { .. } => "slides.replace_all",
+            Self::SlidesTiming { .. } => "slides.timing",
         }
     }
 }
@@ -467,6 +492,91 @@ impl OfficeAgent {
                     }
                 ))
             }
+            OfficeAction::WriterToc => {
+                let toc = models.doc.table_of_contents_text();
+                Ok(if toc.is_empty() {
+                    "no headings: table of contents is empty".into()
+                } else {
+                    toc
+                })
+            }
+            OfficeAction::WriterStats => {
+                let st = models.doc.stats();
+                Ok(format!(
+                    "{} words, {} characters ({} without spaces), {} sentences, {} paragraphs, {} headings, {} tables; reading {} min, speaking {} min",
+                    st.words, st.chars, st.chars_no_spaces, st.sentences, st.paragraphs,
+                    st.headings, st.tables, st.reading_minutes, st.speaking_minutes
+                ))
+            }
+            OfficeAction::WriterInsertToc => {
+                let at = 1.min(models.doc.blocks.len());
+                let n = models.doc.insert_table_of_contents(at);
+                if n == 0 {
+                    Err("no headings: nothing to insert".into())
+                } else {
+                    Ok(format!("inserted Contents with {n} heading(s)"))
+                }
+            }
+            OfficeAction::SlidesFind { needle } => {
+                if needle.is_empty() {
+                    return Err("empty needle".into());
+                }
+                bounded(needle)?;
+                let hits = models.deck.find(needle);
+                Ok(format!(
+                    "{} match(es) on slides {:?}",
+                    hits.len(),
+                    hits.iter().map(|h| h.0 + 1).collect::<Vec<_>>()
+                ))
+            }
+            OfficeAction::SlidesReplaceAll {
+                needle,
+                replacement,
+            } => {
+                if needle.is_empty() {
+                    return Err("empty needle".into());
+                }
+                bounded(needle)?;
+                bounded(replacement)?;
+                let growth_per_hit = replacement
+                    .chars()
+                    .count()
+                    .saturating_sub(needle.chars().count());
+                let hits = models.deck.find(needle).len();
+                if hits.saturating_mul(growth_per_hit) > MAX_REPLACE_GROWTH {
+                    return Err(format!(
+                        "replace-all would grow the deck by over {MAX_REPLACE_GROWTH} characters"
+                    ));
+                }
+                let n = models.deck.replace_all(needle, replacement);
+                Ok(format!("replaced {n} occurrence(s)"))
+            }
+            OfficeAction::SlidesTiming {
+                wpm,
+                transition_secs,
+            } => {
+                let plan = models.deck.timing_plan(*wpm, *transition_secs);
+                let total: u32 = plan.iter().map(|t| t.total_secs).sum();
+                let lines: Vec<String> = plan
+                    .iter()
+                    .map(|t| {
+                        format!(
+                            "slide {} {:?}: {}s{}",
+                            t.slide + 1,
+                            t.title,
+                            t.total_secs,
+                            if t.has_notes { "" } else { " (no notes)" }
+                        )
+                    })
+                    .collect();
+                Ok(format!(
+                    "estimated talk {}:{:02} over {} slides\n{}",
+                    total / 60,
+                    total % 60,
+                    plan.len(),
+                    lines.join("\n")
+                ))
+            }
         }
     }
 }
@@ -676,5 +786,72 @@ mod tests {
             ghost.contains("value=50") && ghost.contains("spills"),
             "{ghost}"
         );
+    }
+
+    #[test]
+    fn toc_stats_slides_find_replace_timing_verbs() {
+        let mut doc = Document::demo();
+        let mut sheets = vec![Sheet::new("Sheet1")];
+        let mut deck = Deck::demo();
+        let mut agent = OfficeAgent::new(); // read-only
+        let toc = agent
+            .execute(&mut models(&mut doc, &mut sheets, &mut deck), OfficeAction::WriterToc)
+            .unwrap();
+        assert!(!toc.is_empty(), "{toc}");
+        let stats = agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                OfficeAction::WriterStats,
+            )
+            .unwrap();
+        assert!(stats.contains("words"), "{stats}");
+        // Writes refused read-only, allowed with grant.
+        assert!(agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                OfficeAction::WriterInsertToc,
+            )
+            .is_err());
+        let find = agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                OfficeAction::SlidesFind {
+                    needle: "crabby".into(),
+                },
+            )
+            .unwrap();
+        assert!(find.contains("match"), "{find}");
+        let timing = agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                OfficeAction::SlidesTiming {
+                    wpm: 130,
+                    transition_secs: 5,
+                },
+            )
+            .unwrap();
+        assert!(timing.contains("estimated talk"), "{timing}");
+        agent.set_capability(Capability::ReadWrite);
+        let inserted = agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                OfficeAction::WriterInsertToc,
+            )
+            .unwrap();
+        assert!(inserted.contains("Contents"), "{inserted}");
+        let replaced = agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                OfficeAction::SlidesReplaceAll {
+                    needle: "Crabby".into(),
+                    replacement: "CrabbyFiles".into(),
+                },
+            )
+            .unwrap();
+        assert!(replaced.contains("replaced"), "{replaced}");
+        assert!(agent
+            .audit_log()
+            .iter()
+            .any(|a| a.contains("slides.timing")));
     }
 }

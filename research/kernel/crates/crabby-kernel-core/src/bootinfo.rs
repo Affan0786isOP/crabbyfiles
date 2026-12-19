@@ -107,6 +107,11 @@ impl BootInfo {
                 .checked_mul(fb.height as u64)
                 .and_then(|px| px.checked_mul(4));
             let ok = fb.base != 0
+                // Pixel writes are u32: a misaligned base or a
+                // base+size wrapping past 2^64 turns the console
+                // slice construction into wild memory.
+                && fb.base % 4 == 0
+                && fb.base.checked_add(fb.size_bytes).is_some()
                 && fb.width > 0
                 && fb.height > 0
                 && fb.stride_pixels >= fb.width
@@ -121,6 +126,15 @@ impl BootInfo {
         if self.memory_map_addr == 0
             || self.memory_descriptor_size < 40
             || self.memory_map_size < self.memory_descriptor_size
+            // Only descriptor version 1 is understood; a forged
+            // version would be parsed with v1 offsets anyway.
+            || self.memory_descriptor_version != 1
+            // A partial trailing descriptor is not a descriptor.
+            || self.memory_map_size % self.memory_descriptor_size != 0
+            || self
+                .memory_map_addr
+                .checked_add(self.memory_map_size)
+                .is_none()
         {
             return Err(BootInfoError::BadMemoryMap);
         }
@@ -197,5 +211,30 @@ mod tests {
         let mut b = valid();
         b.memory_map_addr = 0;
         assert_eq!(b.validate(), Err(BootInfoError::BadMemoryMap));
+        // Forged descriptor version / partial descriptor / wrap.
+        let mut b = valid();
+        b.memory_descriptor_version = 99;
+        assert_eq!(b.validate(), Err(BootInfoError::BadMemoryMap));
+        let mut b = valid();
+        b.memory_map_size += 8;
+        assert_eq!(b.validate(), Err(BootInfoError::BadMemoryMap));
+        let mut b = valid();
+        b.memory_map_addr = u64::MAX - 39;
+        assert_eq!(b.validate(), Err(BootInfoError::BadMemoryMap));
+        // Framebuffer base+size wrapping, and misaligned base.
+        let mut b = valid();
+        b.framebuffer_present = 1;
+        b.framebuffer = FramebufferInfo {
+            base: u64::MAX - 3,
+            size_bytes: 16,
+            width: 1,
+            height: 1,
+            stride_pixels: 1,
+            pixel_format: 1,
+        };
+        assert_eq!(b.validate(), Err(BootInfoError::BadFramebuffer));
+        b.framebuffer.base = 0x8000_0001;
+        b.framebuffer.size_bytes = 4096;
+        assert_eq!(b.validate(), Err(BootInfoError::BadFramebuffer));
     }
 }

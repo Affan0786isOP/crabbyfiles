@@ -69,11 +69,16 @@ The job plan uses Calamares module names — `partition`,
 `luks`/`persistence` when chosen) — with destructive jobs
 flagged and weights driving the Install progress simulation.
 
-CLI (no GUI, scriptable, all dry-run):
+CLI (no GUI, scriptable; distro modes dry-run/read-only unless
+noted — `--app-install` really installs the suite into a
+directory, `--sandbox-image` writes inert metadata into a
+pre-sized regular file, `--write-install-probe-token` writes
+the guest marker into a mounted installed root):
 
 ```sh
 crabby-installer --dry-run-plan [--json]
 crabby-installer --persistence-plan
+crabby-installer --persistence-status   (read-only status probe)
 crabby-installer --check-persistence [persistence.conf]
 crabby-installer --first-boot-plan
 crabby-installer --config-bundle
@@ -83,10 +88,33 @@ crabby-installer --probe-disks [--json]
 crabby-installer --probe-requirements
 crabby-installer --probe-hardware
 crabby-installer --sandbox-image IMG --sandbox-digest HEX
+crabby-installer --journal-status PATH   (read-only recovery journal verdict)
+crabby-installer --recovery-notice PATH [--recovery-manifest PATH]
+crabby-installer --recovery-journal PATH [--recovery-manifest PATH]  (GUI modifier)
+crabby-installer --invoke-helper validate|execute --manifest FILE \
+                 --typed-device DEV --approved-digest HEX [--helper PATH] \
+                 [--audit-log PATH] [--user-password-fd N] [--secret-fd N] \
+                 [--timeout-secs N] \
+                 [--no-pkexec] [--dry-run]
+crabby-installer --wizard-run validate|execute --typed-device DEV \
+                 --approved-digest HEX [--helper PATH] [--no-pkexec] [--dry-run]
+crabby-installer --a11y-tree [STEP|all] [--probed]
+crabby-installer --app-install --source PAYLOAD_DIR [--dest DIR] [/VERYSILENT] \
+                 [/TYPE=full|compact|custom] [/COMPONENTS=...] [/TASKS=...] [/DRYRUN]
+crabby-installer --app-uninstall --dest DIR [/VERYSILENT] [/FORCE] [/DRYRUN]
+crabby-installer --write-install-probe-token TARGET_ROOT TOKEN
 crabby-installer --demo|--probed   (wizard data source; GUI default probed)
 crabby-installer --step partitions --theme glass --render out.png
 crabby-installer --first-boot --fb-step appearance --render out.png
 ```
+
+Screenshot/demo affordances are render-only: `--step` /
+`CRABBY_INSTALLER_STEP` navigation never auto-acknowledges the
+erase or seals/confirms a plan on an interactive (probed or
+demo) launch or a probed render — only a demo-data screenshot
+render pre-ticks/seals the labelled demo plan. Invalid
+`CRABBY_INSTALLER_THEME` / `CRABBY_INSTALLER_STEP` values are
+usage errors (rc2), exactly like invalid `--theme` / `--step`.
 
 Parsing is strict: a repeated flag, a value flag followed by
 another flag, two CLI modes at once, or GUI-only flags
@@ -273,8 +301,17 @@ wired yet) → Appearance (Light/Dark/Glass + accent, applied live) → Default
 apps (Browser/Mail defaults keep-or-drop, honestly labelled) →
 Privacy (telemetry locked off; recent files, clipboard history,
 agent access deny-by-default) → Updates (stable/manual, never
-silent) → Done (apply plan). Choices render to a
-`~/.config/crabby/settings.toml` snippet (`--first-boot-plan`).
+silent) → Done (apply plan). `--first-boot-plan` renders the
+choices as a `~/.config/crabby/settings.toml` snippet; Finish
+in the wizard really applies them: merged into
+`$XDG_CONFIG_HOME/crabby/settings.toml` (or
+`~/.config/crabby/settings.toml`) — existing keys, sections and
+comments preserved, atomic write, symlinked targets refused —
+and only after that succeeds is the done marker written. A
+failure surfaces the error, writes no marker and keeps the
+wizard open for retry. System locale/keymap and default-app
+(mimeapps) application are still not wired; those choices are
+recorded in the settings file and the plan text says so.
 
 The `crabby-first-boot` hook now prefers this wizard and falls
 back to the CrabbyFiles migration wizard if the installer binary
@@ -299,12 +336,12 @@ Light/Dark/Glass for partitions and Light for every step:
 
 ## Tests
 
-- `cargo test -p crabby-installer` — 264 tests (plus 5 end-to-end in tests/dry_run_e2e.rs, 3 in tests/helper_peer_secret_e2e.rs, 3 in tests/helper_client_e2e.rs and 2 in tests/wizard_run_e2e.rs): app-install staged copy/rollback/uninstall manifest, manifest determinism/digest-sealing/tamper refusal, ignored-option refusal, preflight gate enumeration (incl. all-gates-claimed still refuses), step validation, disk/requirement probing parsers + target refusals (boot medium, running root, mounted, virtual, unknown size), PCI hardware inventory + driver-binding verdicts (audio/Bluetooth categories, vendor-aware Wi-Fi 0280, modalias parsing, driver→firmware-package hints, read-only SecureBoot efivar + TPM presence), probe-to-wizard wiring (offerable-first selection, refused-target step errors, labelled demo fallback), per-partition size/mounted-fs/by-label/by-uuid identity + fs magic fixtures (ext4/ext2-3/vfat/ntfs/LUKS/swap/iso9660, truncation-safe), sandbox executor (image-only deterministic layout metadata; device/symlink/virtual-path/system-dir/mounted/too-small/digest-mismatch refusals, refusal writes nothing), install-probe token marker writer (installed-root identity, symlink/traversal and bad-token refusals), privileged helper core (strict sealed-manifest parser incl. resealed-hostile refusals, job allowlist/order/flags, geometry/file containment, typed/digest binding, re-probe identity incl. serial/WWN binding (mismatch/unbound refusals) + refusal mapping, request envelope strictness, audit-log symlink refusal, SO_PEERCRED peer policy, secret-fd shape/presence rules), GUI helper client (preflight before polkit prompt, pkexec argv plan without secret material, strict event-stream parse/verdict, relative helper path refusal), helper sandbox execution backend (real GPT bytes/CRC verification, target-tree config generation, locked account, image/target/LUKS refusals write nothing), wizard-to-helper run bridge (seal/confirm-binding/dispatch state machine, event-to-progress mapping, honest cancel/refusal rendering, secret-presence preflight), rendered Install step consuming the bridge (pure InstallStepView per phase, typed-device confirmation field, validate/execute/cancel actions, refusal + log rows; installer-install Light/Dark/Glass shots), LUKS passphrase entry on the Install step (masked passphrase + confirm, empty/too-short/mismatch blocks execute without burning the one-shot run, secret consumed by the transport and cleared, never rendered/logged/stored; demo install shots show the encrypting plan), wizard accessibility model (`a11y.rs`: per-step roles/labels/focus order/live-region announcements for demo and probed states, refused disks disabled with reasons, requirements never colour-only, secret fields masked-count only, `--a11y-tree [step|all] [--probed]` dump; model-level evidence, rendered screen-reader pass still owed)
+- `cargo test -p crabby-installer` — 312 `#[test]` in `src/` (285 library, 26 GUI binary, 1 helper binary; plus 17 end-to-end: 5 in tests/dry_run_e2e.rs, 5 in tests/helper_peer_secret_e2e.rs, 4 in tests/helper_client_e2e.rs and 3 in tests/wizard_run_e2e.rs): app-install staged copy/rollback/uninstall manifest (planted journal/manifest containment, source-symlink refusal, masked copy modes, `.desktop` Exec quoting), manifest determinism/digest-sealing/tamper refusal, ignored-option refusal, preflight gate enumeration (incl. all-gates-claimed still refuses), step validation, disk/requirement probing parsers + target refusals (boot medium, running root, mounted, virtual, unknown size), PCI hardware inventory + driver-binding verdicts (audio/Bluetooth categories, vendor-aware Wi-Fi 0280, modalias parsing, driver→firmware-package hints, read-only SecureBoot efivar + TPM presence), probe-to-wizard wiring (offerable-first selection, refused-target step errors, labelled demo fallback), per-partition size/mounted-fs/by-label/by-uuid identity + fs magic fixtures (ext4/ext2-3/vfat/ntfs/LUKS/swap/iso9660, truncation-safe), sandbox executor (image-only deterministic layout metadata; device/symlink/symlinked-parent/virtual-path/system-dir/mounted (incl. octal-escaped space paths)/too-small/digest-mismatch refusals, refusal writes nothing), install-probe token marker writer (installed-root identity, symlink/traversal and bad-token refusals), privileged helper core (strict sealed-manifest parser incl. resealed-hostile refusals, job allowlist/order/flags, geometry/file containment, typed/digest binding, re-probe identity incl. serial/WWN binding (mismatch/unbound refusals) + refusal mapping, request envelope strictness, audit-log symlink refusal, SO_PEERCRED peer policy, secret-fd shape/presence rules), GUI helper client (preflight before polkit prompt, pkexec argv plan without secret material, strict event-stream parse/verdict, relative helper path refusal), helper sandbox execution backend (real GPT bytes/CRC verification, target-tree config generation, locked account, image/target/LUKS refusals write nothing), wizard-to-helper run bridge (seal/confirm-binding/dispatch state machine, event-to-progress mapping, honest cancel/refusal rendering, secret-presence preflight), rendered Install step consuming the bridge (pure InstallStepView per phase, typed-device confirmation field, validate/execute/cancel actions, refusal + log rows; installer-install Light/Dark/Glass shots), LUKS passphrase entry on the Install step (masked passphrase + confirm, empty/too-short/mismatch blocks execute without burning the one-shot run, secret consumed by the transport and cleared, never rendered/logged/stored; demo install shots show the encrypting plan), wizard accessibility model (`a11y.rs`: per-step roles/labels/focus order/live-region announcements for demo and probed states, refused disks disabled with reasons, requirements never colour-only, secret fields masked-count only, `--a11y-tree [step|all] [--probed]` dump; model-level evidence, rendered screen-reader pass still owed)
   and install lock, boot-medium/small-disk refusal, layout sums,
   alongside/manual rules, user/password rules, erase
   acknowledgement, Calamares-shaped plan + password non-leak,
   persistence defaults/conf checker/typed confirmation/refusals,
-  first-boot once-per-home/opt-out/settings generation,
+  first-boot once-per-home/opt-out/settings generation + apply writer (merge-not-clobber, atomic, symlink refusal, marker only after success), demo-render-only erase-ack/seal gating + strict env theme/step,
   keyboard focus model + rendered-step Tab order/disabled
   skipping/click parity/secret non-echo for installer and
   first-boot.
@@ -333,8 +370,13 @@ Light/Dark/Glass for partitions and Light for every step:
    `org.crabbyfiles.installer.policy`, auth_admin only);
    destructive execution behind it stays refused until gates
    3/5 pass and the execution backend is reviewed. GUI
-   invocation via polkit and peer-credential checks are owed
-   (see `docs/DISTRO_HELPER.md`).
+   invocation via polkit (`helper_client.rs`, `--invoke-helper`
+   / `--wizard-run`, pkexec argv plan with no secret material)
+   and the helper's SO_PEERCRED peer-credential check
+   (`--allow-uid` / `PKEXEC_UID` policy, checked before the
+   request is read) are implemented; what remains owed is
+   proof on a real installed system under the shipped polkit
+   policy, not the code surface (see `docs/DISTRO_HELPER.md`).
 2. Real disk probing replacing demo disks: read-only probe
    landed (`probe.rs`, `--probe-disks`/`--probe-requirements`:
    /proc/mounts + /sys/block classification with boot-medium/

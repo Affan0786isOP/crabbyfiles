@@ -32,9 +32,36 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::probe::ArchiveProbe;
 use crate::{
-    ArchiveDoc, ConvertReport, CreateSpec, DropQueue, EntryPreview, EntryView, ExtractReport,
-    IntegrityReport, Overwrite,
+    ArchiveDoc, ConvertReport, CreateSpec, DropQueue, EditOp, EditReport, EntryPreview, EntryView,
+    ExtractReport, IntegrityReport, Overwrite,
 };
+
+/// One edit operation through the agent facade. Add/replace
+/// sources are paths confined to `allowed_root` exactly like
+/// `create_archive` sources — in-memory bytes would let an
+/// agent launder a secret it read elsewhere into the root
+/// under a benign name, so they are not accepted here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentEditOp {
+    Rename {
+        index: usize,
+        new_name: String,
+    },
+    Delete {
+        index: usize,
+    },
+    /// Add a file or folder tree from inside `allowed_root`
+    /// (expanded like the create queue; symlinks skipped).
+    Add {
+        path: PathBuf,
+    },
+    /// Replace one file entry's contents with a file from
+    /// inside `allowed_root`.
+    Replace {
+        index: usize,
+        path: PathBuf,
+    },
+}
 
 /// Cap for `read_entry` through the agent facade.
 pub const MAX_AGENT_ENTRY_BYTES: u64 = 1024 * 1024;
@@ -507,6 +534,13 @@ impl AgentApi {
                 control_reason.clone(),
             ),
             mk(
+                "edit",
+                "Rename/delete/add/replace entries into a new archive under allowed_root (never overwrites; encrypted entries refuse)",
+                control_allowed,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
                 "convert",
                 "Convert entries to a new archive under allowed_root (never overwrites; output is not encrypted)",
                 control_allowed,
@@ -602,11 +636,17 @@ impl AgentApi {
     /// are skipped by `DropQueue::expand`, never followed, so
     /// the walk does not descend them either; a top-level source
     /// symlink is judged by its canonical target.
-    fn gate_source(&mut self, root_abs: &Path, src: &Path, now: i64) -> Result<PathBuf, String> {
+    fn gate_source(
+        &mut self,
+        action: &str,
+        root_abs: &Path,
+        src: &Path,
+        now: i64,
+    ) -> Result<PathBuf, String> {
         let refuse = |api: &mut Self, reason: String| -> String {
             api.log(
                 now,
-                "create_archive",
+                action,
                 format!("refused: {reason}"),
                 false,
                 "no state changed",
@@ -818,7 +858,7 @@ impl AgentApi {
         );
         let mut confined = Vec::with_capacity(paths.len());
         for src in paths {
-            confined.push(self.gate_source(&root_abs, src, now)?);
+            confined.push(self.gate_source("create_archive", &root_abs, src, now)?);
         }
         let mut queue = DropQueue::new();
         queue.add_paths(&confined);
@@ -943,6 +983,189 @@ impl AgentApi {
                 self.log(
                     now,
                     "convert",
+                    format!("{}: {e}", out.display()),
+                    false,
+                    "no file written (existing files are never overwritten)",
+                );
+                Err(e.to_string())
+            }
+        }
+    }
+
+    /// Edit the opened archive (rename/delete/add/replace)
+    /// into a new archive at `out` (inside the granted root,
+    /// never overwriting, source untouched). Encrypted kept
+    /// entries refuse: the facade holds no password and
+    /// editing would strip protection — that stays with the
+    /// human in the GUI. Credential-named entries (kept,
+    /// renamed-to, or added) refuse like convert/create, so
+    /// an edit cannot launder a secret entry into a fresh
+    /// archive under the root. Deleting an encrypted or
+    /// credential-named entry is allowed: removal strips
+    /// nothing and plants nothing.
+    pub fn edit(
+        &mut self,
+        ops: &[AgentEditOp],
+        out: &Path,
+        spec: CreateSpec,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<EditReport, String> {
+        let out = self.gate_dest("edit", out, confirmed, now)?;
+        if ops.is_empty() || ops.len() > 1000 {
+            self.log(
+                now,
+                "edit",
+                format!("bad op count {}", ops.len()),
+                false,
+                "no state changed",
+            );
+            return Err("edit needs 1..=1000 operations".into());
+        }
+        let root_abs = resolve_lexical(
+            self.allowed_root
+                .as_deref()
+                .expect("gate_dest required a root"),
+        );
+        // Entries the edit deletes (subtrees included) are
+        // exempt from the kept-entry refusals below.
+        let mut deleted: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        for op in ops {
+            if let AgentEditOp::Delete { index } = op {
+                if let Some(entry) = self.doc.entries.get(*index) {
+                    deleted.insert(*index);
+                    if entry.is_dir {
+                        let prefix = if entry.name.ends_with('/') {
+                            entry.name.clone()
+                        } else {
+                            format!("{}/", entry.name)
+                        };
+                        for other in &self.doc.entries {
+                            if other.name.starts_with(&prefix) {
+                                deleted.insert(other.index);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Snapshot the kept-entry facts first: the refusal
+        // path logs through &mut self.
+        let kept: Vec<(usize, String, bool)> = self
+            .doc
+            .entries
+            .iter()
+            .filter(|e| !deleted.contains(&e.index))
+            .map(|e| (e.index, e.name.clone(), e.encryption.is_encrypted()))
+            .collect();
+        for (entry_index, entry_name, entry_encrypted) in &kept {
+            let rel = PathBuf::from(entry_name.replace('\\', "/"));
+            if let Some(name) = sensitive_component(&rel) {
+                self.log(
+                    now,
+                    "edit",
+                    format!(
+                        "refused: entry {:?} contains sensitive name {name:?}",
+                        entry_name
+                    ),
+                    false,
+                    "no state changed",
+                );
+                return Err(format!(
+                    "entry {:?} contains sensitive name {name:?}; denied by default",
+                    entry_name
+                ));
+            }
+            // A replaced entry's old bytes are never decoded,
+            // so its encryption cannot be stripped by editing.
+            let replaced = ops
+                .iter()
+                .any(|op| matches!(op, AgentEditOp::Replace { index, .. } if index == entry_index));
+            if *entry_encrypted && !replaced {
+                self.log(now, "edit", format!("refused: entry {:?} is password-protected; agent edit never strips encryption", entry_name), false, "no state changed");
+                return Err(format!(
+                    "entry {:?} is password-protected; agent edit never strips encryption (use the GUI, which prompts and warns)",
+                    entry_name
+                ));
+            }
+        }
+        // Resolve ops into model ops, confining add/replace
+        // sources and checking every resulting name.
+        let mut model_ops: Vec<EditOp> = Vec::new();
+        for op in ops {
+            match op {
+                AgentEditOp::Rename { index, new_name } => {
+                    let rel = PathBuf::from(new_name.replace('\\', "/"));
+                    if let Some(name) = sensitive_component(&rel) {
+                        self.log(
+                            now,
+                            "edit",
+                            format!("refused: rename target contains sensitive name {name:?}"),
+                            false,
+                            "no state changed",
+                        );
+                        return Err(format!(
+                            "rename target contains sensitive name {name:?}; denied by default"
+                        ));
+                    }
+                    model_ops.push(EditOp::Rename {
+                        index: *index,
+                        new_name: new_name.clone(),
+                    });
+                }
+                AgentEditOp::Delete { index } => model_ops.push(EditOp::Delete { index: *index }),
+                AgentEditOp::Add { path } => {
+                    let confined = self.gate_source("edit", &root_abs, path, now)?;
+                    let mut queue = DropQueue::new();
+                    queue.add_paths(std::slice::from_ref(&confined));
+                    let (items, _warnings) = queue.expand().map_err(|e| e.to_string())?;
+                    if items.is_empty() {
+                        return Err(format!("nothing to add from {}", path.display()));
+                    }
+                    for item in items {
+                        model_ops.push(EditOp::Add(item));
+                    }
+                }
+                AgentEditOp::Replace { index, path } => {
+                    let confined = self.gate_source("edit", &root_abs, path, now)?;
+                    let mut queue = DropQueue::new();
+                    queue.add_paths(std::slice::from_ref(&confined));
+                    let (items, _warnings) = queue.expand().map_err(|e| e.to_string())?;
+                    let files: Vec<_> = items.into_iter().filter(|i| !i.is_dir).collect();
+                    if files.len() != 1 {
+                        return Err(format!(
+                            "replace source {} must be exactly one file",
+                            path.display()
+                        ));
+                    }
+                    let item = files.into_iter().next().unwrap();
+                    model_ops.push(EditOp::Replace {
+                        index: *index,
+                        data: item.data,
+                        modified_unix: item.modified_unix,
+                    });
+                }
+            }
+        }
+        match self.doc.edit_to_file(&model_ops, spec, &out, None) {
+            Ok(report) => {
+                self.log(
+                    now,
+                    "edit",
+                    format!(
+                        "wrote {} ({} bytes, {} entries verified by reopening; {} renamed, {} deleted, {} added, {} replaced)",
+                        out.display(), report.bytes_out, report.verified_entries,
+                        report.renamed, report.deleted, report.added, report.replaced
+                    ),
+                    true,
+                    "delete the edited archive to undo; the source archive is untouched",
+                );
+                Ok(report)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "edit",
                     format!("{}: {e}", out.display()),
                     false,
                     "no file written (existing files are never overwritten)",
@@ -1265,5 +1488,64 @@ mod tests {
         assert_eq!(api.audit().len(), MAX_AUDIT_ENTRIES);
         assert_eq!(api.audit_dropped(), 5);
         assert!(api.audit().iter().all(|e| !e.detail.contains('\n')));
+    }
+    #[test]
+    fn edit_confined_confirmed_and_never_strips_encryption() {
+        let root = tempdir("edit");
+        std::fs::write(root.join("added.txt"), b"added").unwrap();
+        let perms = AgentPermissions {
+            can_read: true,
+            can_read_content: false,
+            can_control: true,
+            can_overwrite: false,
+            require_confirmation: true,
+        };
+        let mut api = AgentApi::new(sample_archive(), Some(root.clone()), perms);
+        assert!(api.actions().iter().any(|a| a.name == "edit" && a.allowed));
+        let out = root.join("sample-edited.zip");
+        let ops = vec![
+            AgentEditOp::Rename {
+                index: 1,
+                new_name: "renamed.txt".into(),
+            },
+            AgentEditOp::Add {
+                path: root.join("added.txt"),
+            },
+        ];
+        // Unconfirmed refuses; nothing written.
+        assert!(api
+            .edit(&ops, &out, CreateSpec::default(), false, 600)
+            .is_err());
+        assert!(!out.exists());
+        // Rename onto a credential name refuses.
+        let bad = vec![AgentEditOp::Rename {
+            index: 1,
+            new_name: ".env".into(),
+        }];
+        assert!(api
+            .edit(&bad, &out, CreateSpec::default(), true, 601)
+            .is_err());
+        // Add source outside the root refuses.
+        let outside = vec![AgentEditOp::Add {
+            path: PathBuf::from("/etc/hostname"),
+        }];
+        assert!(api
+            .edit(&outside, &out, CreateSpec::default(), true, 602)
+            .is_err());
+        assert!(!out.exists());
+        let report = api
+            .edit(&ops, &out, CreateSpec::default(), true, 603)
+            .unwrap();
+        assert_eq!(report.renamed, 1);
+        assert_eq!(report.added, 1);
+        let doc = ArchiveDoc::open_path(&out).unwrap();
+        assert!(doc.entries.iter().any(|e| e.name == "renamed.txt"));
+        assert!(doc.entries.iter().any(|e| e.name == "added.txt"));
+        assert!(doc.test_integrity().is_clean());
+        // Never overwrites.
+        assert!(api
+            .edit(&ops, &out, CreateSpec::default(), true, 604)
+            .is_err());
+        let _ = std::fs::remove_dir_all(root);
     }
 }
