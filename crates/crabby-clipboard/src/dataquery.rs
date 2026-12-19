@@ -25,6 +25,8 @@
 //! parsers are iterative-or-bounded-recursive and never
 //! panic on malformed input.
 
+use std::collections::HashMap;
+
 use crate::model::{looks_sensitive, Entry};
 
 pub const MAX_DATA_INPUT_BYTES: usize = 262_144;
@@ -184,28 +186,33 @@ impl<'a> JsonParser<'a> {
         match self.peek()? {
             b'{' => {
                 self.at += 1;
-                let mut pairs: Vec<(String, DataValue)> = Vec::new();
                 self.ws();
                 if self.peek()? == b'}' {
                     self.at += 1;
-                    return Ok(DataValue::Obj(pairs));
+                    return Ok(DataValue::Obj(Vec::new()));
                 }
+                // Index map + tombstones keep duplicate-key
+                // handling O(1) per key instead of rescanning
+                // (and retaining over) all prior pairs.
+                let mut pairs: Vec<Option<(String, DataValue)>> = Vec::new();
+                let mut seen: HashMap<String, usize> = HashMap::new();
                 loop {
                     self.ws();
                     let key = self.string()?;
                     self.expect(b':')?;
                     let val = self.value(depth + 1)?;
-                    if pairs.iter().any(|(k, _)| *k == key) {
+                    if let Some(&old) = seen.get(&key) {
                         self.duplicates += 1;
-                        pairs.retain(|(k, _)| *k != key);
+                        pairs[old] = None;
                     }
-                    pairs.push((key, val));
+                    seen.insert(key.clone(), pairs.len());
+                    pairs.push(Some((key, val)));
                     self.ws();
                     match self.peek()? {
                         b',' => self.at += 1,
                         b'}' => {
                             self.at += 1;
-                            return Ok(DataValue::Obj(pairs));
+                            return Ok(DataValue::Obj(pairs.into_iter().flatten().collect()));
                         }
                         _ => return Err("expected ',' or '}' in JSON object".into()),
                     }
@@ -490,7 +497,7 @@ fn yaml_flow(text: &str, depth: usize) -> Result<DataValue, String> {
         return Err("YAML nested too deeply".into());
     }
     let trimmed = text.trim();
-    if trimmed.starts_with('[') && trimmed.ends_with(']') {
+    if trimmed.len() >= 2 && trimmed.starts_with('[') && trimmed.ends_with(']') {
         let inner = &trimmed[1..trimmed.len() - 1];
         let mut items = Vec::new();
         for part in split_flow(inner)? {
@@ -500,7 +507,7 @@ fn yaml_flow(text: &str, depth: usize) -> Result<DataValue, String> {
         }
         return Ok(DataValue::Arr(items));
     }
-    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+    if trimmed.len() >= 2 && trimmed.starts_with('{') && trimmed.ends_with('}') {
         let inner = &trimmed[1..trimmed.len() - 1];
         let mut pairs = Vec::new();
         for part in split_flow(inner)? {
@@ -649,17 +656,18 @@ impl YamlParser {
                 // Inline first key of a mapping whose remaining
                 // keys sit at indent + 2.
                 let virtual_indent = indent + 2;
-                let mut pairs = Vec::new();
-                self.mapping_entry(&rest, virtual_indent, depth + 1, &mut pairs)?;
+                let mut pairs: Vec<Option<(String, DataValue)>> = Vec::new();
+                let mut seen: HashMap<String, usize> = HashMap::new();
+                self.mapping_entry(&rest, virtual_indent, depth + 1, &mut pairs, &mut seen)?;
                 while let Some(next) = self.lines.get(self.at) {
                     if next.indent != virtual_indent || split_key_value(&next.content).is_none() {
                         break;
                     }
                     let content = next.content.clone();
                     self.at += 1;
-                    self.mapping_entry(&content, virtual_indent, depth + 1, &mut pairs)?;
+                    self.mapping_entry(&content, virtual_indent, depth + 1, &mut pairs, &mut seen)?;
                 }
-                items.push(DataValue::Obj(pairs));
+                items.push(DataValue::Obj(pairs.into_iter().flatten().collect()));
             } else {
                 items.push(yaml_flow(&rest, depth + 1)?);
             }
@@ -671,16 +679,17 @@ impl YamlParser {
     }
 
     fn mapping(&mut self, indent: usize, depth: usize) -> Result<DataValue, String> {
-        let mut pairs: Vec<(String, DataValue)> = Vec::new();
+        let mut pairs: Vec<Option<(String, DataValue)>> = Vec::new();
+        let mut seen: HashMap<String, usize> = HashMap::new();
         while let Some(line) = self.lines.get(self.at) {
             if line.indent != indent || split_key_value(&line.content).is_none() {
                 break;
             }
             let content = line.content.clone();
             self.at += 1;
-            self.mapping_entry(&content, indent, depth, &mut pairs)?;
+            self.mapping_entry(&content, indent, depth, &mut pairs, &mut seen)?;
         }
-        Ok(DataValue::Obj(pairs))
+        Ok(DataValue::Obj(pairs.into_iter().flatten().collect()))
     }
 
     fn mapping_entry(
@@ -688,7 +697,8 @@ impl YamlParser {
         content: &str,
         indent: usize,
         depth: usize,
-        pairs: &mut Vec<(String, DataValue)>,
+        pairs: &mut Vec<Option<(String, DataValue)>>,
+        seen: &mut HashMap<String, usize>,
     ) -> Result<(), String> {
         let (key, value_text) = split_key_value(content).ok_or("invalid YAML mapping entry")?;
         let key = yaml_key(&key)?;
@@ -707,11 +717,14 @@ impl YamlParser {
         } else {
             yaml_flow(&value_text, depth + 1)?
         };
-        if pairs.iter().any(|(k, _)| *k == key) {
+        // Index map + tombstone: O(1) duplicate handling
+        // instead of rescanning all prior pairs per key.
+        if let Some(&old) = seen.get(&key) {
             self.duplicates += 1;
-            pairs.retain(|(k, _)| *k != key);
+            pairs[old] = None;
         }
-        pairs.push((key, value));
+        seen.insert(key.clone(), pairs.len());
+        pairs.push(Some((key, value)));
         Ok(())
     }
 }
@@ -755,7 +768,7 @@ fn toml_value(text: &str, depth: usize) -> Result<DataValue, String> {
         }
         return Ok(DataValue::Str(parse_quoted(trimmed)?));
     }
-    if trimmed.starts_with('[') && trimmed.ends_with(']') {
+    if trimmed.len() >= 2 && trimmed.starts_with('[') && trimmed.ends_with(']') {
         let inner = &trimmed[1..trimmed.len() - 1];
         let mut items = Vec::new();
         for part in split_flow(inner)? {
@@ -765,7 +778,7 @@ fn toml_value(text: &str, depth: usize) -> Result<DataValue, String> {
         }
         return Ok(DataValue::Arr(items));
     }
-    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+    if trimmed.len() >= 2 && trimmed.starts_with('{') && trimmed.ends_with('}') {
         let inner = &trimmed[1..trimmed.len() - 1];
         let mut pairs: Vec<(String, DataValue)> = Vec::new();
         for part in split_flow(inner)? {
@@ -967,6 +980,12 @@ pub fn parse_toml(text: &str) -> Result<ParseOutcome, String> {
     // Multi-line arrays/inline tables are joined until
     // brackets balance.
     let mut pending = String::new();
+    // Running bracket counts over `pending`: counting only
+    // each newly appended line keeps multi-line values
+    // linear instead of rescanning the whole pending
+    // statement per line (quadratic on large arrays).
+    let mut opens = 0usize;
+    let mut closes = 0usize;
     for raw in text.lines() {
         let line = strip_comment(raw).trim();
         if pending.is_empty() && line.is_empty() {
@@ -976,8 +995,8 @@ pub fn parse_toml(text: &str) -> Result<ParseOutcome, String> {
             pending.push(' ');
         }
         pending.push_str(line);
-        let opens = pending.matches(['[', '{']).count();
-        let closes = pending.matches([']', '}']).count();
+        opens += line.matches(['[', '{']).count();
+        closes += line.matches([']', '}']).count();
         // Table headers balance on one line; a lone "[table]"
         // has opens == closes, key = [..] waits for balance.
         if opens > closes {
@@ -987,6 +1006,8 @@ pub fn parse_toml(text: &str) -> Result<ParseOutcome, String> {
             continue;
         }
         let statement = std::mem::take(&mut pending);
+        opens = 0;
+        closes = 0;
         if let Some(inner) = statement
             .strip_prefix("[[")
             .and_then(|s| s.strip_suffix("]]"))
@@ -1499,8 +1520,9 @@ fn parse_bracket(inner: &str) -> Result<Segment, String> {
         }
         return Ok(Segment::Slice(nums[0], nums[1], nums[2]));
     }
-    if (inner.starts_with('\'') && inner.ends_with('\''))
-        || (inner.starts_with('"') && inner.ends_with('"'))
+    if inner.len() >= 2
+        && ((inner.starts_with('\'') && inner.ends_with('\''))
+            || (inner.starts_with('"') && inner.ends_with('"')))
     {
         let key = if inner.starts_with('\'') {
             inner[1..inner.len() - 1].replace("\\'", "'")
@@ -1521,13 +1543,14 @@ fn parse_filter(text: &str) -> Result<Filter, String> {
     // Find the operator outside quotes.
     let ops = ["==", "!=", "<=", ">=", "<", ">", "=~"];
     let mut found: Option<(usize, &'static str)> = None;
-    let bytes = rest.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
-    for i in 0..bytes.len() {
-        match bytes[i] {
-            b'\'' if !in_double => in_single = !in_single,
-            b'"' if !in_single => in_double = !in_double,
+    // Iterate char boundaries only: bytewise slicing at
+    // `rest[i..]` panics inside multibyte characters.
+    for (i, c) in rest.char_indices() {
+        match c {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
             _ if !in_single && !in_double => {
                 for op in ops {
                     if rest[i..].starts_with(op) {
@@ -1563,7 +1586,10 @@ fn parse_filter(text: &str) -> Result<Filter, String> {
     if literal_text.is_empty() || literal_text.starts_with(['=', '<', '>', '!']) {
         return Err("invalid filter literal".into());
     }
-    let literal = if literal_text.starts_with('\'') && literal_text.ends_with('\'') {
+    let literal = if literal_text.len() >= 2
+        && literal_text.starts_with('\'')
+        && literal_text.ends_with('\'')
+    {
         DataValue::Str(literal_text[1..literal_text.len() - 1].to_string())
     } else if literal_text.starts_with('"') {
         DataValue::Str(parse_quoted(literal_text)?)
@@ -1748,7 +1774,12 @@ pub fn query_data(value: &DataValue, path: &str) -> Result<DataQueryOutcome, Str
                             let stop = resolve(*end, len);
                             while i < stop {
                                 next.push((format!("{base}[{i}]"), &items[i as usize]));
-                                i += step;
+                                // A huge step must end the
+                                // slice, not overflow.
+                                match i.checked_add(step) {
+                                    Some(next_i) => i = next_i,
+                                    None => break,
+                                }
                             }
                         } else {
                             let mut i = match start {
@@ -1763,7 +1794,10 @@ pub fn query_data(value: &DataValue, path: &str) -> Result<DataQueryOutcome, Str
                             };
                             while i > stop && i >= 0 {
                                 next.push((format!("{base}[{i}]"), &items[i as usize]));
-                                i += step;
+                                match i.checked_add(step) {
+                                    Some(next_i) => i = next_i,
+                                    None => break,
+                                }
                             }
                         }
                     }
@@ -1842,10 +1876,15 @@ pub fn query_entry_data(
     let format = from.unwrap_or_else(|| detect_format(&entry.text));
     let parsed = parse_data(&entry.text, format)?;
     let mut outcome = query_data(&parsed.value, path)?;
-    outcome.hits.retain(|hit| {
-        let rendered = emit_data(&hit.value, DataFormat::Json).unwrap_or_default();
-        !looks_sensitive(&rendered)
-    });
+    // Fail closed: a hit whose rendering fails (e.g. over
+    // the output cap) cannot be verified non-sensitive, so
+    // it is dropped rather than returned unchecked.
+    outcome
+        .hits
+        .retain(|hit| match emit_data(&hit.value, DataFormat::Json) {
+            Ok(rendered) => !looks_sensitive(&rendered),
+            Err(_) => false,
+        });
     Ok(outcome)
 }
 
@@ -2024,6 +2063,117 @@ mod tests {
         let hits = query_entry_data(&entry("{\"a\": [1,2]}", false), None, "$.a[*]").unwrap();
         assert_eq!(hits.hits.len(), 2);
         assert!(query_entry_data(&entry("{\"a\": 1}", true), None, "$.a").is_err());
+    }
+
+    #[test]
+    fn slice_huge_step_does_not_overflow() {
+        let doc = parse_json("[10,20,30]").unwrap().value;
+        let hits = query_data(&doc, "$[1:3:9223372036854775807]").unwrap();
+        assert_eq!(hits.hits.len(), 1);
+        assert_eq!(hits.hits[0].value, DataValue::Int(20));
+        let hits = query_data(&doc, "$[2::-9223372036854775808]").unwrap();
+        assert_eq!(hits.hits.len(), 1);
+        assert_eq!(hits.hits[0].value, DataValue::Int(30));
+        let hits = query_data(&doc, "$[::-9223372036854775807]").unwrap();
+        assert_eq!(hits.hits.len(), 1);
+    }
+
+    #[test]
+    fn multibyte_and_lone_quote_paths_do_not_panic() {
+        let doc = parse_json(r#"[{"a":1}]"#).unwrap().value;
+        // Multibyte in a filter field: clean error, no
+        // byte-boundary panic.
+        assert!(query_data(&doc, "$[?(@.\u{e9} == 1)]").is_err());
+        // Multibyte inside a quoted filter literal is fine.
+        let hits = query_data(&doc, "$[?(@.a == '\u{e9}')]").unwrap();
+        assert!(hits.hits.is_empty());
+        // Lone quotes / brackets: errors or plain scalars,
+        // never reversed-slice panics.
+        assert!(query_data(&doc, "$[']").is_err());
+        assert!(query_data(&doc, "$[?(@.a == ')]").is_err());
+        assert!(parse_yaml("[").is_ok());
+        assert!(parse_yaml("{").is_ok());
+        assert!(parse_yaml("a: [\n").is_ok());
+        assert!(parse_toml("a = [\n").is_err());
+        assert!(parse_toml("a = {\n").is_err());
+    }
+
+    #[test]
+    fn oversized_hit_is_dropped_fail_closed() {
+        // A hit whose JSON rendering exceeds the output cap
+        // cannot be verified non-sensitive; it must be
+        // dropped, not returned unchecked.
+        let big = DataValue::Str("\u{1}".repeat(100_000));
+        assert!(emit_data(&big, DataFormat::Json).is_err());
+        let entry = |text: String| Entry {
+            id: 12,
+            text,
+            kind: EntryKind::Code,
+            pinned: false,
+            created_unix: 0,
+            source: Source::Manual,
+            sensitive: false,
+            copy_count: 1,
+        };
+        let text = format!("k = '{}'\n", "\u{1}".repeat(100_000));
+        let hits = query_entry_data(&entry(text), Some(DataFormat::Toml), "$.k").unwrap();
+        assert!(hits.hits.is_empty(), "oversized hit must be dropped");
+        // A small verifiable hit is still returned.
+        let hits =
+            query_entry_data(&entry("k = 'abc'\n".into()), Some(DataFormat::Toml), "$.k").unwrap();
+        assert_eq!(hits.hits.len(), 1);
+    }
+
+    #[test]
+    fn toml_multiline_array_parses_in_linear_time() {
+        // 40k lines joining one array: rescanning the whole
+        // pending statement per line would be quadratic.
+        let mut text = String::from("a = [\n");
+        for _ in 0..40_000 {
+            text.push_str("1,\n");
+        }
+        text.push_str("]\n");
+        let start = std::time::Instant::now();
+        let parsed = parse_toml(&text).unwrap();
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "TOML parse took {:?}",
+            start.elapsed()
+        );
+        assert!(
+            matches!(parsed.value.get("a"), Some(DataValue::Arr(items)) if items.len() == 40_000)
+        );
+    }
+
+    #[test]
+    fn many_keys_duplicate_handling_stays_fast() {
+        // 15k distinct keys plus a duplicate of the first:
+        // duplicate handling must not rescan all prior keys.
+        let mut json = String::from("{");
+        for i in 0..15_000 {
+            if i > 0 {
+                json.push(',');
+            }
+            json.push_str(&format!("\"k{i}\":{i}"));
+        }
+        json.push_str(",\"k0\":99999}");
+        let start = std::time::Instant::now();
+        let parsed = parse_json(&json).unwrap();
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(parsed.duplicate_keys, 1);
+        assert_eq!(parsed.value.get("k0"), Some(&DataValue::Int(99999)));
+        assert_eq!(parsed.value.get("k14999"), Some(&DataValue::Int(14999)));
+
+        let mut yaml = String::new();
+        for i in 0..15_000 {
+            yaml.push_str(&format!("k{i}: {i}\n"));
+        }
+        yaml.push_str("k0: 99999\n");
+        let start = std::time::Instant::now();
+        let parsed = parse_yaml(&yaml).unwrap();
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(parsed.duplicate_keys, 1);
+        assert_eq!(parsed.value.get("k0"), Some(&DataValue::Int(99999)));
     }
 
     #[test]
