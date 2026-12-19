@@ -746,7 +746,7 @@ fn apply_adjustments(src: &Image, adj: &Adjustments) -> Image {
             }
             // Hue rotation (luma-preserving YIQ rotation).
             if adj.hue_degrees != 0.0 {
-                let angle = adj.hue_degrees.to_radians();
+                let angle = -adj.hue_degrees.to_radians(); // +120deg: red -> green
                 let (cos, sin) = (angle.cos(), angle.sin());
                 let m = [
                     [
@@ -1408,7 +1408,10 @@ mod tests {
         assert_eq!(ExportFormat::Bmp.next(), ExportFormat::Qoi);
         assert_eq!(ExportFormat::Qoi.next(), ExportFormat::Gif);
         assert_eq!(ExportFormat::Gif.next(), ExportFormat::Tga);
-        assert_eq!(ExportFormat::Tga.next(), ExportFormat::Png);
+        assert_eq!(ExportFormat::Tga.next(), ExportFormat::Pcx);
+        assert_eq!(ExportFormat::Pcx.next(), ExportFormat::Png);
+        let pcx = ExportFormat::Pcx.encode(&src);
+        assert_eq!(crate::formats::decode_pcx(&pcx).unwrap().pixels, src.pixels);
         let qoi = ExportFormat::Qoi.encode(&src);
         assert_eq!(crate::formats::decode_qoi(&qoi).unwrap().pixels, src.pixels);
         let gif = ExportFormat::Gif.encode(&src);
