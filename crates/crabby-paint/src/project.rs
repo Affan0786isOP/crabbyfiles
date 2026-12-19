@@ -130,6 +130,15 @@ fn adjustment_to_tag(adjustment: Option<Adjustment>) -> (u8, f32, f32) {
         // for every value in 2..=255 / 0..=255.
         Some(Adjustment::Posterize { levels }) => (9, levels as f32, 0.0),
         Some(Adjustment::Threshold { level }) => (10, level as f32, 0.0),
+        Some(Adjustment::Blur) => (11, 0.0, 0.0),
+        Some(Adjustment::Sharpen) => (12, 0.0, 0.0),
+        Some(Adjustment::Emboss) => (13, 0.0, 0.0),
+        Some(Adjustment::EdgeDetect) => (14, 0.0, 0.0),
+        Some(Adjustment::Pixelate { block }) => (15, block as f32, 0.0),
+        Some(Adjustment::AutoLevels { clip_fraction }) => (16, clip_fraction, 0.0),
+        Some(Adjustment::GaussianBlur { sigma }) => (17, sigma, 0.0),
+        Some(Adjustment::Median { radius }) => (18, radius as f32, 0.0),
+        Some(Adjustment::Vignette { strength, feather }) => (19, strength, feather),
     }
 }
 
@@ -166,6 +175,30 @@ fn adjustment_from_tag(tag: u8, p1: f32, p2: f32) -> Result<Option<Adjustment>, 
             } else {
                 128
             },
+        }),
+        11 => Some(Adjustment::Blur),
+        12 => Some(Adjustment::Sharpen),
+        13 => Some(Adjustment::Emboss),
+        14 => Some(Adjustment::EdgeDetect),
+        15 => Some(Adjustment::Pixelate {
+            block: if p1.is_finite() {
+                p1.round().clamp(0.0, 1_000_000.0) as u32
+            } else {
+                8
+            },
+        }),
+        16 => Some(Adjustment::AutoLevels { clip_fraction: p1 }),
+        17 => Some(Adjustment::GaussianBlur { sigma: p1 }),
+        18 => Some(Adjustment::Median {
+            radius: if p1.is_finite() {
+                p1.round().clamp(0.0, 1_000_000.0) as u32
+            } else {
+                1
+            },
+        }),
+        19 => Some(Adjustment::Vignette {
+            strength: p1,
+            feather: p2,
         }),
         other => {
             return Err(format!(
@@ -933,6 +966,20 @@ mod tests {
             Adjustment::Gamma { gamma: 1.8 },
             Adjustment::Posterize { levels: 4 },
             Adjustment::Threshold { level: 100 },
+            Adjustment::Blur,
+            Adjustment::Sharpen,
+            Adjustment::Emboss,
+            Adjustment::EdgeDetect,
+            Adjustment::Pixelate { block: 8 },
+            Adjustment::AutoLevels {
+                clip_fraction: 0.05,
+            },
+            Adjustment::GaussianBlur { sigma: 2.5 },
+            Adjustment::Median { radius: 2 },
+            Adjustment::Vignette {
+                strength: 0.6,
+                feather: 0.5,
+            },
         ] {
             let (tag, p1, p2) = adjustment_to_tag(Some(adjustment));
             assert_eq!(adjustment_from_tag(tag, p1, p2).unwrap(), Some(adjustment));
