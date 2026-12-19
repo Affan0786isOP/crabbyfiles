@@ -1101,6 +1101,7 @@ impl SortSpec {
                     SortKey::Type => "type",
                     SortKey::Size => "size",
                     SortKey::Modified => "modified",
+                    SortKey::Extension => "extension",
                 };
                 format!("{}:{}", k, if l.ascending { "asc" } else { "desc" })
             })
@@ -1170,6 +1171,7 @@ fn compare_level(a: &Entry, b: &Entry, level: SortLevel) -> Ordering {
             .then_with(|| natural_cmp(&a.extension, &b.extension)),
         SortKey::Size => a.size.cmp(&b.size),
         SortKey::Modified => a.modified_unix.cmp(&b.modified_unix),
+        SortKey::Extension => natural_cmp(&a.extension, &b.extension),
     };
     if level.ascending {
         ord

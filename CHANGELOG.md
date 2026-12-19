@@ -94,6 +94,25 @@ version (currently 0.2.0, pre-release; packaging prep on
   loss without live persistence — reported, not
   claimed; real-execution journaling and QEMU/hardware
   recovery proof stay owed.
+### Installer recovery identity re-probe (2026-12-18)
+- **Recovery identity is re-probed, not trusted from the
+  journal**: `--recovery-notice PATH` and the installer GUI
+  launch now probe live disks read-only and classify the
+  journal against that re-probed identity, so the Welcome
+  banner / CLI notice can show a verified match or a
+  swapped-disk identity mismatch instead of always
+  reporting identity as not re-probed. New
+  `--recovery-manifest PATH` modifier (installer GUI and
+  `--recovery-notice` only; strict rc2 argument conflicts
+  mirroring `--recovery-journal`) presents the sealed
+  install manifest so its digest is checked against the
+  journal: the read is bounded (1 MiB, regular file only,
+  symlink/fifo refused) and an unreadable or unverifiable
+  manifest is refused — exit 1 with no notice on the CLI,
+  a corrupt-style refusal banner in the GUI — never
+  silently ignored. Resume execution remains gate-refused;
+  fixture evidence only, real-hardware/QEMU recovery proof
+  still owed.
 
 ### Session input-device activity (2026-12-18)
 - **Opt-in, metadata-only input activity for
@@ -155,6 +174,21 @@ version (currently 0.2.0, pre-release; packaging prep on
   gate-refused. Read-only `--recovery-notice PATH` prints
   the same notice (exit 1 only for a corrupt journal).
   Light/Dark/Glass Welcome renders added (gallery 2139).
+### Settings host-executor GUI wiring (2026-12-18)
+- The eight shell-next8 host-executor surfaces (Input,
+  Accessibility, Time & Language, Multitasking, Privacy,
+  Search, Storage, Apps) are now operable end to end in
+  Settings: every confirmed write reconstructs the surface
+  model from persisted overrides plus core values and runs
+  the executor, reporting Applied/Partial/Refused per leg;
+  each page gains a localized "Apply to host now" button,
+  Storage a danger-gated cleanup, Apps default/startup apply
+  buttons and a Flatpak uninstall picker. Core Privacy/
+  Storage/Accessibility/Time rows apply their surface on
+  confirm, and profile/bundle batch apply gains one
+  confirmation-gated host step per changed surface. Host
+  legs remain mock-verified; real GNOME/Windows/macOS proof
+  is owed (docs/TESTING_BACKLOG.md).
 
 ### Session-services status seam (2026-12-18)
 - **Counts-only loop status, publishable and readable**:
@@ -224,6 +258,19 @@ version (currently 0.2.0, pre-release; packaging prep on
   Mock/scripted-transport proof only; live Microsoft
   account and real-desktop proof owed in
   `docs/TESTING_BACKLOG.md`.
+### Explorer archive worker + details columns (2026-12-18)
+- **Archive compress/extract run on a worker thread** behind a
+  modal progress dialog (bytes/percent/elapsed/ETA, Esc/Cancel
+  between entries, input gating, typed worker failure, listing
+  reload): cancelled compress writes no archive, cancelled
+  extract leaves written files in place and reports the count,
+  and the encrypted-archive password prompt retries through
+  the worker with its attempt count intact. Core extractors
+  gained progress/cancellation variants for every format.
+- **Details columns**: choose visible columns (Name/Type/Size/
+  Modified/Extension/Rating/Tags) from the header menu, drag
+  separators to resize, size-to-fit, reset — remembered per
+  folder. Extension sorts; Rating/Tags are display-only.
 
 ### Sandbox resume execution (2026-12-18)
 - **Interrupted journaled sandbox runs can resume**: new

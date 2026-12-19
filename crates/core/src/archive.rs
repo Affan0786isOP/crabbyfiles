@@ -77,6 +77,16 @@ pub enum ArchiveError {
     /// volume file name when naming determines it, so the user
     /// knows exactly which file to provide.
     MissingVolume(String),
+    /// The progress callback asked to stop (user cancellation).
+    /// `written` counts files already fully written before the
+    /// stop; they remain on disk (extraction overwrites in
+    /// place, so deleting them could destroy pre-existing
+    /// files a second time). Cancellation is checked between
+    /// entries, never mid-file, so no partial file is left by
+    /// the extractors that report this.
+    Cancelled {
+        written: usize,
+    },
 }
 impl fmt::Display for ArchiveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -106,6 +116,9 @@ impl fmt::Display for ArchiveError {
             Self::MissingVolume(name) => {
                 write!(f, "missing archive volume: {name}")
             }
+            Self::Cancelled { written } => {
+                write!(f, "cancelled after writing {written} file(s)")
+            }
         }
     }
 }
@@ -116,6 +129,18 @@ impl From<io::Error> for ArchiveError {
     }
 }
 pub type Result<T> = std::result::Result<T, ArchiveError>;
+
+/// Progress callback for the `*_progress_*` extractors:
+/// `progress(done_bytes, total_bytes)` is called between
+/// entries (and between verify/decode and write passes where
+/// an extractor runs both; each pass then contributes half of
+/// the reported bytes, so the numbers stay in uncompressed
+/// bytes and never go backwards). Returning `false` requests
+/// cancellation: the extractor stops before the next entry
+/// and returns [`ArchiveError::Cancelled`] naming how many
+/// files were already written. A `total_bytes` of 0 means the
+/// total is unknown (indeterminate).
+pub type ExtractProgress<'a> = &'a mut dyn FnMut(u64, u64) -> bool;
 
 // ---------- CRC-32 (IEEE 802.3, reflected) ----------
 const fn make_table() -> [u32; 256] {
@@ -1899,6 +1924,20 @@ pub fn extract_zip_with_password_and_report(
     dest: &Path,
     password: Option<&[u8]>,
 ) -> Result<ExtractionReport> {
+    extract_zip_with_password_progress_and_report(data, dest, password, &mut |_, _| true)
+}
+
+/// [`extract_zip_with_password_and_report`] with progress and
+/// cooperative cancellation between entries (see
+/// [`ExtractProgress`]). With a password the verify pass and
+/// the write pass each contribute half of the reported bytes;
+/// cancelling during verify leaves `dest` untouched.
+pub fn extract_zip_with_password_progress_and_report(
+    data: &[u8],
+    dest: &Path,
+    password: Option<&[u8]>,
+    progress: ExtractProgress<'_>,
+) -> Result<ExtractionReport> {
     let entries = list_zip(data)?;
     // Pre-pass: symlink entries, unsafe names, encryption
     // refusals, and the bomb budget are all refused before
@@ -1934,27 +1973,46 @@ pub fn extract_zip_with_password_and_report(
     // writing, discarding the bytes; memory stays bounded by
     // the largest single entry. Only needed when a password
     // is in play — plain extraction keeps its single pass.
+    let total: u64 = entries
+        .iter()
+        .filter(|e| !e.is_dir)
+        .map(|e| e.uncompressed_size)
+        .sum();
+    let passes: u64 = if password.is_some() { 2 } else { 1 };
     if password.is_some() {
+        let mut verified: u64 = 0;
         for entry in &entries {
             if !entry.is_dir {
+                if !progress(verified / passes, total) {
+                    return Err(ArchiveError::Cancelled { written: 0 });
+                }
                 read_zip_entry_with_password(data, entry, password)?;
+                verified += entry.uncompressed_size;
             }
         }
     }
     let dest = prepare_dest(dest)?;
     let mut written = Vec::new();
     let mut mtimes = MtimeRestorer::new();
+    let mut done: u64 = 0;
     for entry in &entries {
         if entry.is_dir {
             let path = create_contained_dir(&dest, &entry.name)?;
             mtimes.dir(&path, entry.modified_unix);
         } else {
+            if !progress((total * (passes - 1) + done) / passes, total) {
+                return Err(ArchiveError::Cancelled {
+                    written: written.len(),
+                });
+            }
             let bytes = read_zip_entry_with_password(data, entry, password)?;
             let path = write_contained_file(&dest, &entry.name, &bytes)?;
             mtimes.file(&path, entry.modified_unix);
             written.push(path);
+            done += entry.uncompressed_size;
         }
     }
+    let _ = progress(total, total);
     let (mtimes_restored, mtime_warnings) = mtimes.finish();
     Ok(ExtractionReport {
         written,
@@ -2518,7 +2576,12 @@ pub fn read_archive_entry_with_password(
 /// rules as every other format: budget checked against declared
 /// sizes before writing, link/special entries refused before
 /// anything is written, contained writes, mtime restoration.
-fn extract_container(format: ArchiveFormat, data: &[u8], dest: &Path) -> Result<ExtractionReport> {
+fn extract_container(
+    format: ArchiveFormat,
+    data: &[u8],
+    dest: &Path,
+    progress: ExtractProgress<'_>,
+) -> Result<ExtractionReport> {
     let entries = list_container(format, data)?;
     let mut budget = ExtractionBudget::default();
     for entry in &entries {
@@ -2529,20 +2592,29 @@ fn extract_container(format: ArchiveFormat, data: &[u8], dest: &Path) -> Result<
         // Validate every destination before writing anything.
         safe_join(dest, &entry.name)?;
     }
+    let total: u64 = entries.iter().filter(|e| !e.is_dir).map(|e| e.size).sum();
     let dest = prepare_dest(dest)?;
     let mut written = Vec::new();
     let mut mtimes = MtimeRestorer::new();
+    let mut done: u64 = 0;
     for entry in &entries {
         if entry.is_dir {
             let path = create_contained_dir(&dest, &entry.name)?;
             mtimes.dir(&path, entry.modified_unix);
         } else {
+            if !progress(done, total) {
+                return Err(ArchiveError::Cancelled {
+                    written: written.len(),
+                });
+            }
             let bytes = crate::containers::read_container_entry(data, entry)?;
             let path = write_contained_file(&dest, &entry.name, &bytes)?;
             mtimes.file(&path, entry.modified_unix);
             written.push(path);
+            done += entry.size;
         }
     }
+    let _ = progress(total, total);
     let (mtimes_restored, mtime_warnings) = mtimes.finish();
     Ok(ExtractionReport {
         written,
@@ -2582,20 +2654,44 @@ pub fn extract_archive_with_password_and_report(
     dest: &Path,
     password: Option<&[u8]>,
 ) -> Result<ExtractionReport> {
+    extract_archive_with_password_progress_and_report(data, dest, password, &mut |_, _| true)
+}
+
+/// [`extract_archive_with_password_and_report`] with progress
+/// and cooperative cancellation between entries (see
+/// [`ExtractProgress`]) for every format. Cancelling stops
+/// before the next entry; files already written remain and
+/// are counted in [`ArchiveError::Cancelled`]. A single-file
+/// wrapper (gzip/xz/...) is one entry: cancellation is
+/// checked after the in-memory unwrap, before writing.
+pub fn extract_archive_with_password_progress_and_report(
+    data: &[u8],
+    dest: &Path,
+    password: Option<&[u8]>,
+    progress: ExtractProgress<'_>,
+) -> Result<ExtractionReport> {
     match detect_format(data) {
-        Some(ArchiveFormat::Zip) => extract_zip_with_password_and_report(data, dest, password),
-        Some(ArchiveFormat::Tar) => crate::tar::extract_tar_with_report(data, dest),
+        Some(ArchiveFormat::Zip) => {
+            extract_zip_with_password_progress_and_report(data, dest, password, progress)
+        }
+        Some(ArchiveFormat::Tar) => {
+            crate::tar::extract_tar_progress_with_report(data, dest, progress)
+        }
         Some(format) if is_single_file_wrapper(format) => {
             let (inner, name, mtime) = unwrap_single_file(format, data)?;
             if crate::tar::looks_like_tar(&inner) {
-                crate::tar::extract_tar_with_report(&inner, dest)
+                crate::tar::extract_tar_progress_with_report(&inner, dest, progress)
             } else {
                 let name = name.unwrap_or_else(|| "data".to_string());
+                if !progress(0, inner.len() as u64) {
+                    return Err(ArchiveError::Cancelled { written: 0 });
+                }
                 let dest = prepare_dest(dest)?;
                 let path = write_contained_file(&dest, &name, &inner)?;
                 let mut mtimes = MtimeRestorer::new();
                 mtimes.file(&path, mtime);
                 let (mtimes_restored, mtime_warnings) = mtimes.finish();
+                let _ = progress(inner.len() as u64, inner.len() as u64);
                 Ok(ExtractionReport {
                     written: vec![path],
                     mtimes_restored,
@@ -2604,13 +2700,15 @@ pub fn extract_archive_with_password_and_report(
             }
         }
         Some(ArchiveFormat::SevenZip) => {
-            crate::sevenzip::extract_7z_with_password_with_report(data, dest, password)
+            crate::sevenzip::extract_7z_with_password_progress_with_report(
+                data, dest, password, progress,
+            )
         }
-        Some(ArchiveFormat::Rar) => {
-            crate::rar::extract_rar_with_password_and_report(data, dest, password)
-        }
+        Some(ArchiveFormat::Rar) => crate::rar::extract_rar_with_password_progress_and_report(
+            data, dest, password, progress,
+        ),
         Some(format @ (ArchiveFormat::Ar | ArchiveFormat::Cpio | ArchiveFormat::Iso)) => {
-            extract_container(format, data, dest)
+            extract_container(format, data, dest, progress)
         }
         _ => Err(ArchiveError::Unsupported("archive format")),
     }
@@ -2629,6 +2727,109 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn extract_progress_cancel_between_entries() {
+        // ZIP: cancel after the first file lands; the typed
+        // error counts written files and they remain on disk.
+        let mut w = ZipWriter::new();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            w.add_file(name, &vec![7u8; 1000], true);
+        }
+        let zip = w.finish();
+        let dir = tempdir("progress-cancel-zip");
+        let mut calls: Vec<(u64, u64)> = Vec::new();
+        let err = extract_archive_with_password_progress_and_report(
+            &zip,
+            &dir,
+            None,
+            &mut |done, total| {
+                calls.push((done, total));
+                done == 0 // stop before the second file
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ArchiveError::Cancelled { written: 1 }),
+            "{err}"
+        );
+        assert!(dir.join("a.txt").exists());
+        assert!(!dir.join("b.txt").exists());
+        assert!(calls.iter().all(|(_, total)| *total == 3000));
+        // Full run reports monotonic progress ending at total.
+        let dir2 = tempdir("progress-full-zip");
+        let mut last = 0;
+        let report = extract_archive_with_password_progress_and_report(
+            &zip,
+            &dir2,
+            None,
+            &mut |done, total| {
+                assert!(done >= last && done <= total);
+                last = done;
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(report.written.len(), 3);
+        assert_eq!(last, 3000);
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn extract_progress_cancel_tar_7z_and_single_file() {
+        // TAR through the dispatch.
+        let mut tw = crate::tar::TarWriter::new();
+        tw.add_file("a.txt", &vec![1u8; 500], 0o644, 0);
+        tw.add_file("b.txt", &vec![2u8; 500], 0o644, 0);
+        let tar = tw.finish();
+        let dir = tempdir("progress-cancel-tar");
+        let err =
+            extract_archive_with_password_progress_and_report(&tar, &dir, None, &mut |done, _| {
+                done == 0
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, ArchiveError::Cancelled { written: 1 }),
+            "{err}"
+        );
+        assert!(dir.join("a.txt").exists() && !dir.join("b.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+
+        // 7z through the dispatch.
+        let mut sw = crate::sevenzip::SevenZipWriter::new();
+        sw.add_file("a.txt", &vec![3u8; 500]);
+        sw.add_file("b.txt", &vec![4u8; 500]);
+        let seven = sw.finish(true);
+        let dir = tempdir("progress-cancel-7z");
+        let err = extract_archive_with_password_progress_and_report(
+            &seven,
+            &dir,
+            None,
+            &mut |done, _| done == 0,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ArchiveError::Cancelled { written: 1 }),
+            "{err}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        // Single-file gzip: cancel before writing leaves dest
+        // uncreated.
+        let gz = crate::tar::gzip(b"hello single file", 0, Some("note.txt"));
+        let dir = tempdir("progress-cancel-gz");
+        let dest = dir.join("out");
+        let err =
+            extract_archive_with_password_progress_and_report(&gz, &dest, None, &mut |_, _| false)
+                .unwrap_err();
+        assert!(
+            matches!(err, ArchiveError::Cancelled { written: 0 }),
+            "{err}"
+        );
+        assert!(!dest.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

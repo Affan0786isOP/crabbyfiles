@@ -6,10 +6,22 @@
 //! codecs are our own core implementations (`crabby_core::archive` and
 //! friends); std-only, no dependencies above the OS.
 //!
+//! Compress and extract run on a worker thread behind a modal
+//! progress dialog (shared `JobWorker` machinery with File
+//! Tools): bytes/percent/elapsed/ETA, Esc/Cancel stops between
+//! entries, a cancelled compress writes no archive (temp file +
+//! rename on success only), and a cancelled extract leaves the
+//! files already written in place and says how many. Encrypted
+//! extraction still prompts first-class: the job reports
+//! password-required/wrong-password as typed outcomes and the
+//! prompt is restored for retry with the destination unchanged.
+//!
 //! Honest limits: the whole archive is read into memory (the core
-//! archive API is slice-based), and compress/extract run
-//! synchronously on the UI thread, so very large archives will pause
-//! the window. Extraction overwrites same-named files without
+//! archive API is slice-based), opening an archive and opening
+//! one entry inside it still decode synchronously, and a single
+//! huge entry (or a solid 7z folder, or the final compression
+//! pass) cannot be interrupted mid-entry — cancellation lands
+//! at the next entry boundary. Extraction overwrites same-named files without
 //! prompting (like `unzip -o`); symlink/device entries are shown but
 //! never created on disk. RAR5 and RAR4 archives browse and extract
 //! stored and compressed entries (RAR4 compressed is unpack
@@ -36,9 +48,10 @@
 //! store exactly are named in the status line, never silently
 //! claimed as restored.
 
+use crate::explorer_depth::{draw_job_progress, spawn_job, JobPoll, JobWorker, ProgressUnit};
 use crate::*;
 use crabby_core::archive::{
-    create_contained_dir, detect_format, extract_archive_with_password_and_report,
+    create_contained_dir, detect_format, extract_archive_with_password_progress_and_report,
     list_archive_with_password, prepare_dest, read_archive_entry_with_password,
     write_contained_file, ArchiveEntry, ArchiveError, ArchiveFormat, ExtractionBudget,
     ExtractionReport, MtimeRestorer, ZipWriter,
@@ -48,7 +61,7 @@ use crabby_core::password_prompt::{
 };
 use crabby_core::sevenzip::{SevenZipCoder, SevenZipWriter};
 use crabby_core::tar::{gzip, TarWriter};
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// Largest archive we will load into memory for browsing.
 const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
@@ -333,68 +346,196 @@ fn mtime_of(path: &Path) -> Option<i64> {
     }
 }
 
-/// Compress `paths` (files/folders, stored under their own names)
-/// into a new ZIP at `dest`. Returns the number of entries stored.
-pub(crate) fn compress_zip(paths: &[PathBuf], dest: &Path) -> Result<usize, String> {
-    let items = collect_for_compress(paths)?;
-    let mut writer = ZipWriter::new();
-    for (arc, src, is_dir) in &items {
-        if *is_dir {
-            writer.add_dir_with_mtime(arc, mtime_of(src));
-        } else {
-            let bytes = std::fs::read(src).map_err(|e| format!("{}: {e}", src.display()))?;
-            writer.add_file_with_mtime(arc, &bytes, true, mtime_of(src));
+/// Why a compress job stopped without writing an archive.
+#[derive(Debug)]
+pub(crate) enum CompressError {
+    /// The progress callback asked to stop; no archive (and no
+    /// partial temp file) was left behind.
+    Cancelled,
+    Failed(String),
+}
+
+impl std::fmt::Display for CompressError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CompressError::Cancelled => write!(f, "cancelled"),
+            CompressError::Failed(e) => write!(f, "{e}"),
         }
     }
-    let count = items.len();
-    std::fs::write(dest, writer.finish()).map_err(|e| format!("{}: {e}", dest.display()))?;
-    Ok(count)
+}
+
+/// Total source bytes of the files in `items` (folders count 0).
+fn compress_total(items: &[(String, PathBuf, bool)]) -> u64 {
+    items
+        .iter()
+        .filter(|(_, _, is_dir)| !is_dir)
+        .map(|(_, src, _)| std::fs::metadata(src).map(|m| m.len()).unwrap_or(0))
+        .sum()
+}
+
+/// Write finished archive bytes via a temp sibling + rename, so
+/// a cancelled/failed compress never leaves a partial archive
+/// at `dest` and never overwrites a file that appeared there
+/// while the job ran.
+fn write_archive_atomically(dest: &Path, bytes: &[u8]) -> Result<(), String> {
+    let name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let temp = dest.with_file_name(format!(".{name}.crabby-partial-{}", std::process::id()));
+    let result = (|| {
+        std::fs::write(&temp, bytes).map_err(|e| format!("{}: {e}", temp.display()))?;
+        if dest.exists() {
+            return Err(format!("{} already exists", dest.display()));
+        }
+        std::fs::rename(&temp, dest).map_err(|e| format!("{}: {e}", dest.display()))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
+/// Shared compress driver: collect, feed each file to `add`
+/// (progress + cancellation between files), then `finish`
+/// (the one uninterruptible pass — reported as indeterminate,
+/// and a cancel requested during it still discards the result
+/// before anything is written).
+fn compress_progress<W>(
+    paths: &[PathBuf],
+    dest: &Path,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+    writer: W,
+    mut add: impl FnMut(&mut W, &str, &Path, bool) -> Result<(), String>,
+    finish: impl FnOnce(W) -> Vec<u8>,
+) -> Result<usize, CompressError> {
+    let mut writer = writer;
+    let items = collect_for_compress(paths).map_err(CompressError::Failed)?;
+    let total = compress_total(&items);
+    let mut done: u64 = 0;
+    for (arc, src, is_dir) in &items {
+        if !*is_dir && !progress(done, total) {
+            return Err(CompressError::Cancelled);
+        }
+        add(&mut writer, arc, src, *is_dir).map_err(CompressError::Failed)?;
+        if !*is_dir {
+            done += std::fs::metadata(src).map(|m| m.len()).unwrap_or(0);
+        }
+    }
+    // Finalize: indeterminate until the container bytes exist.
+    if !progress(done, 0) {
+        return Err(CompressError::Cancelled);
+    }
+    let bytes = finish(writer);
+    if !progress(done, total) {
+        return Err(CompressError::Cancelled);
+    }
+    write_archive_atomically(dest, &bytes).map_err(CompressError::Failed)?;
+    let _ = progress(total, total);
+    Ok(items.len())
+}
+
+/// Compress `paths` (files/folders, stored under their own names)
+/// into a new ZIP at `dest`. Returns the number of entries stored.
+#[cfg(test)]
+pub(crate) fn compress_zip(paths: &[PathBuf], dest: &Path) -> Result<usize, String> {
+    compress_zip_progress(paths, dest, &mut |_, _| true).map_err(|e| e.to_string())
+}
+
+/// [`compress_zip`] with progress and cancellation between
+/// files; a cancelled compress writes nothing.
+pub(crate) fn compress_zip_progress(
+    paths: &[PathBuf],
+    dest: &Path,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<usize, CompressError> {
+    compress_progress(
+        paths,
+        dest,
+        progress,
+        ZipWriter::new(),
+        |writer, arc, src, is_dir| {
+            if is_dir {
+                writer.add_dir_with_mtime(arc, mtime_of(src));
+            } else {
+                let bytes = std::fs::read(src).map_err(|e| format!("{}: {e}", src.display()))?;
+                writer.add_file_with_mtime(arc, &bytes, true, mtime_of(src));
+            }
+            Ok(())
+        },
+        |writer| writer.finish(),
+    )
 }
 
 /// Compress `paths` into a new TAR.GZ at `dest`.
+#[cfg(test)]
 pub(crate) fn compress_tar_gz(paths: &[PathBuf], dest: &Path) -> Result<usize, String> {
-    let items = collect_for_compress(paths)?;
-    let mut writer = TarWriter::new();
-    for (arc, src, is_dir) in &items {
-        if *is_dir {
-            writer.add_dir(arc, 0o755, mtime_of(src).unwrap_or(0));
-        } else {
-            let bytes = std::fs::read(src).map_err(|e| format!("{}: {e}", src.display()))?;
-            #[cfg(unix)]
-            let mode = {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::metadata(src)
-                    .map(|m| m.permissions().mode() & 0o777)
-                    .unwrap_or(0o644)
-            };
-            #[cfg(not(unix))]
-            let mode = 0o644;
-            writer.add_file(arc, &bytes, mode, mtime_of(src).unwrap_or(0));
-        }
-    }
-    let count = items.len();
-    std::fs::write(dest, gzip(&writer.finish(), 0, None))
-        .map_err(|e| format!("{}: {e}", dest.display()))?;
-    Ok(count)
+    compress_tar_gz_progress(paths, dest, &mut |_, _| true).map_err(|e| e.to_string())
+}
+
+/// [`compress_tar_gz`] with progress and cancellation.
+pub(crate) fn compress_tar_gz_progress(
+    paths: &[PathBuf],
+    dest: &Path,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<usize, CompressError> {
+    compress_progress(
+        paths,
+        dest,
+        progress,
+        TarWriter::new(),
+        |writer, arc, src, is_dir| {
+            if is_dir {
+                writer.add_dir(arc, 0o755, mtime_of(src).unwrap_or(0));
+            } else {
+                let bytes = std::fs::read(src).map_err(|e| format!("{}: {e}", src.display()))?;
+                #[cfg(unix)]
+                let mode = {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::metadata(src)
+                        .map(|m| m.permissions().mode() & 0o777)
+                        .unwrap_or(0o644)
+                };
+                #[cfg(not(unix))]
+                let mode = 0o644;
+                writer.add_file(arc, &bytes, mode, mtime_of(src).unwrap_or(0));
+            }
+            Ok(())
+        },
+        |writer| gzip(&writer.finish(), 0, None),
+    )
 }
 
 /// Compress `paths` into a new 7Z at `dest` (one solid folder,
 /// LZMA-coded when that shrinks it; see core's SevenZipWriter).
+#[cfg(test)]
 pub(crate) fn compress_7z(paths: &[PathBuf], dest: &Path) -> Result<usize, String> {
-    let items = collect_for_compress(paths)?;
-    let mut writer = SevenZipWriter::new();
-    for (arc, src, is_dir) in &items {
-        if *is_dir {
-            writer.add_dir_with_mtime(arc, mtime_of(src));
-        } else {
-            let bytes = std::fs::read(src).map_err(|e| format!("{}: {e}", src.display()))?;
-            writer.add_file_with_mtime(arc, &bytes, mtime_of(src));
-        }
-    }
-    let count = items.len();
-    std::fs::write(dest, writer.finish_with_coder(SevenZipCoder::Lzma))
-        .map_err(|e| format!("{}: {e}", dest.display()))?;
-    Ok(count)
+    compress_7z_progress(paths, dest, &mut |_, _| true).map_err(|e| e.to_string())
+}
+
+/// [`compress_7z`] with progress and cancellation. The solid
+/// LZMA finish is the indeterminate finalize phase.
+pub(crate) fn compress_7z_progress(
+    paths: &[PathBuf],
+    dest: &Path,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<usize, CompressError> {
+    compress_progress(
+        paths,
+        dest,
+        progress,
+        SevenZipWriter::new(),
+        |writer, arc, src, is_dir| {
+            if is_dir {
+                writer.add_dir_with_mtime(arc, mtime_of(src));
+            } else {
+                let bytes = std::fs::read(src).map_err(|e| format!("{}: {e}", src.display()))?;
+                writer.add_file_with_mtime(arc, &bytes, mtime_of(src));
+            }
+            Ok(())
+        },
+        |writer| writer.finish_with_coder(SevenZipCoder::Lzma),
+    )
 }
 
 /// Which container the context-menu / command-palette compress
@@ -430,12 +571,30 @@ impl CompressFormat {
 /// can prompt/retry against the same destination. Other
 /// undecodable entries (tar devices/fifos, corrupt payloads) are
 /// skipped in both passes, as before.
+#[cfg(test)]
 pub(crate) fn extract_selected(
     read: &dyn Fn(usize) -> Result<Vec<u8>, ArchiveError>,
     entries: &[ArchiveEntry],
     dir: &str,
     selected: &HashSet<String>,
     dest: &Path,
+) -> Result<ExtractionReport, ArchiveError> {
+    extract_selected_progress(read, entries, dir, selected, dest, &mut |_, _| true)
+}
+
+/// [`extract_selected`] with progress and cooperative
+/// cancellation between entries. The verify pass and the
+/// write pass each contribute half of the reported bytes;
+/// cancelling during verify leaves `dest` untouched, during
+/// the write pass the files already written remain and are
+/// counted in [`ArchiveError::Cancelled`].
+pub(crate) fn extract_selected_progress(
+    read: &dyn Fn(usize) -> Result<Vec<u8>, ArchiveError>,
+    entries: &[ArchiveEntry],
+    dir: &str,
+    selected: &HashSet<String>,
+    dest: &Path,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
 ) -> Result<ExtractionReport, ArchiveError> {
     let prefix = if dir.is_empty() {
         String::new()
@@ -465,13 +624,23 @@ pub(crate) fn extract_selected(
         budget.check_entry(if entry.is_dir { 0 } else { entry.size }, None)?;
         chosen.push((index, entry, rest.to_string()));
     }
+    let total: u64 = chosen
+        .iter()
+        .filter(|(_, e, _)| !e.is_dir)
+        .map(|(_, e, _)| e.size)
+        .sum();
     // Verify pass (see fn docs): password failures abort before
     // `dest` is created; anything else undecodable is skipped.
     let mut skip: HashSet<usize> = HashSet::new();
+    let mut verified: u64 = 0;
     for (index, entry, _) in &chosen {
         if entry.is_dir {
             continue;
         }
+        if !progress(verified / 2, total) {
+            return Err(ArchiveError::Cancelled { written: 0 });
+        }
+        verified += entry.size;
         match read(*index) {
             Ok(bytes) => {
                 if bytes.len() as u64 != entry.size {
@@ -489,11 +658,18 @@ pub(crate) fn extract_selected(
     let dest = prepare_dest(dest)?;
     let mut written = Vec::new();
     let mut mtimes = MtimeRestorer::new();
+    let mut done: u64 = 0;
     for (index, entry, rest) in chosen {
         if entry.is_dir {
             let path = create_contained_dir(&dest, &rest)?;
             mtimes.dir(&path, entry.modified_unix);
         } else if !skip.contains(&index) {
+            if !progress((total + done) / 2, total) {
+                return Err(ArchiveError::Cancelled {
+                    written: written.len(),
+                });
+            }
+            done += entry.size;
             let bytes = match read(index) {
                 Ok(bytes) => bytes,
                 Err(e) if password_required(&e) || wrong_password(&e) => return Err(e),
@@ -507,6 +683,7 @@ pub(crate) fn extract_selected(
             written.push(path);
         }
     }
+    let _ = progress(total, total);
     let (mtimes_restored, mtime_warnings) = mtimes.finish();
     Ok(ExtractionReport {
         written,
@@ -519,6 +696,7 @@ pub(crate) fn extract_selected(
 /// streams sparse tar files and skips links/devices), with an
 /// optional password for encrypted entries/headers. A lone
 /// single-file entry keeps the name shown in the listing.
+#[cfg(test)]
 pub(crate) fn extract_all(
     data: &[u8],
     entries: &[ArchiveEntry],
@@ -526,11 +704,26 @@ pub(crate) fn extract_all(
     rar_set: Option<&crabby_core::rar::RarVolumeSet>,
     password: Option<&[u8]>,
 ) -> Result<ExtractionReport, ArchiveError> {
+    extract_all_progress(data, entries, dest, rar_set, password, &mut |_, _| true)
+}
+
+/// [`extract_all`] with progress and cooperative cancellation
+/// between entries (core `ExtractProgress` semantics; a
+/// cancelled extract leaves written files in place, counted
+/// in [`ArchiveError::Cancelled`]).
+pub(crate) fn extract_all_progress(
+    data: &[u8],
+    entries: &[ArchiveEntry],
+    dest: &Path,
+    rar_set: Option<&crabby_core::rar::RarVolumeSet>,
+    password: Option<&[u8]>,
+    progress: &mut dyn FnMut(u64, u64) -> bool,
+) -> Result<ExtractionReport, ArchiveError> {
     // A complete RAR volume set extracts through core's set
     // extractor (split stored entries reassemble across volumes,
     // with zip-slip/budget/CRC pre-checks before writing).
     if let Some(set) = rar_set {
-        return set.extract_with_password_and_report(dest, password);
+        return set.extract_with_password_progress_and_report(dest, password, progress);
     }
     if entries.len() == 1 && !entries[0].is_dir {
         let name = normalize_entry_name(&entries[0].name)
@@ -538,19 +731,23 @@ pub(crate) fn extract_all(
         ExtractionBudget::default().check_single(entries[0].size, None)?;
         // Read before creating dest: a password failure must
         // leave the destination untouched for prompt/retry.
+        if !progress(0, entries[0].size) {
+            return Err(ArchiveError::Cancelled { written: 0 });
+        }
         let bytes = read_archive_entry_with_password(data, 0, password)?;
         let dest = prepare_dest(dest)?;
         let path = write_contained_file(&dest, &name, &bytes)?;
         let mut mtimes = MtimeRestorer::new();
         mtimes.file(&path, entries[0].modified_unix);
         let (mtimes_restored, mtime_warnings) = mtimes.finish();
+        let _ = progress(entries[0].size, entries[0].size);
         return Ok(ExtractionReport {
             written: vec![path],
             mtimes_restored,
             mtime_warnings,
         });
     }
-    extract_archive_with_password_and_report(data, dest, password)
+    extract_archive_with_password_progress_and_report(data, dest, password, progress)
 }
 
 // ---- session -------------------------------------------------------------
@@ -563,7 +760,7 @@ pub(crate) struct ArchiveSession {
     pub format: ArchiveFormat,
     /// Archive bytes, shared with a pending password prompt
     /// when one is waiting on this session's operation.
-    pub data: Rc<[u8]>,
+    pub data: Arc<[u8]>,
     /// Complete RAR volume set when opened from a split set on
     /// disk (`data` is then empty; reads go through the set).
     pub rar_set: Option<crabby_core::rar::RarVolumeSet>,
@@ -661,7 +858,7 @@ pub(crate) enum ArchivePending {
         path: PathBuf,
         display: String,
         format: ArchiveFormat,
-        data: Rc<[u8]>,
+        data: Arc<[u8]>,
     },
     /// Open a header-encrypted RAR (volume set beside `path`).
     OpenRar { path: PathBuf, display: String },
@@ -696,6 +893,295 @@ pub(crate) struct ArchiveState {
     /// Modal password prompt, when an encrypted operation is
     /// waiting on one. While set, it owns keyboard/clicks.
     pub prompt: Option<PasswordPrompt<ArchivePending>>,
+    /// Modal compress/extract progress dialog, while its worker
+    /// runs. While set, it owns keyboard/clicks/text (Esc or
+    /// Cancel requests cancellation; nothing else reaches the
+    /// listing, menus, or another archive operation).
+    pub job: Option<ArchiveJobDlg>,
+}
+
+// ---- compress / extract worker jobs --------------------------------
+//
+// Every compress and extract is an owned `ArchiveJob` on a
+// named worker thread (`crabby-archive`) behind a modal
+// progress dialog, using the shared `JobWorker` machinery from
+// explorer_depth (throttled progress, cooperative cancel,
+// panic/dead-worker typed failure). The outcome is applied on
+// the UI thread by `poll_archive_job`: listing reload,
+// selection, status. Password flow is typed: a job that needs
+// a password reports `PasswordRequired` before writing
+// anything (verify/decode pre-passes), the prompt is shown
+// with the destination already fixed, and submitting it starts
+// a fresh job carrying the prompt so a wrong password restores
+// the prompt (error state, attempt count) instead of losing it.
+
+/// One unit of archive work, fully owned for the worker thread.
+pub(crate) enum ArchiveJob {
+    Compress {
+        paths: Vec<PathBuf>,
+        dest: PathBuf,
+        format: CompressFormat,
+    },
+    /// Extract from the open browsing session (snapshot taken
+    /// at start; the session itself stays on the UI thread).
+    ExtractSession {
+        all: bool,
+        dest: PathBuf,
+        data: Arc<[u8]>,
+        entries: Vec<ArchiveEntry>,
+        dir: String,
+        selected: HashSet<String>,
+        rar_set: Option<crabby_core::rar::RarVolumeSet>,
+    },
+    /// Extract an archive file without opening it first; the
+    /// worker reads and lists it.
+    ExtractFile { path: PathBuf, dest: PathBuf },
+}
+
+/// Successful job result, applied on the UI thread.
+pub(crate) struct ArchiveSuccess {
+    pub status: String,
+    /// Paths to select in the reloaded listing.
+    pub select: Vec<PathBuf>,
+    /// Also mirror the status into the browsing session.
+    pub session_status: bool,
+}
+
+/// Typed job failure. Cancellation and the password states are
+/// distinct from plain errors so the UI never reports them as
+/// success or as generic failures.
+pub(crate) enum ArchiveFailure {
+    /// User cancelled. For compress nothing was written; for
+    /// extract `written` files remain in `dest`.
+    Cancelled {
+        written: usize,
+        dest: PathBuf,
+    },
+    /// Encrypted content, no password supplied: nothing was
+    /// written; show the prompt and retry the same job.
+    PasswordRequired,
+    /// The supplied password was rejected: restore the prompt.
+    WrongPassword,
+    Message(String),
+}
+
+pub(crate) struct ArchiveOutcome {
+    pub result: Result<ArchiveSuccess, ArchiveFailure>,
+    pub session_status: bool,
+}
+
+impl ArchiveJob {
+    fn is_compress(&self) -> bool {
+        matches!(self, ArchiveJob::Compress { .. })
+    }
+
+    /// Run the job (worker thread). `password` is used for this
+    /// one operation and scrubbed before returning.
+    fn run(
+        self,
+        password: Option<Vec<u8>>,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> ArchiveOutcome {
+        let mut password = password;
+        let session_status = matches!(self, ArchiveJob::ExtractSession { .. });
+        let result = self.run_inner(password.as_deref(), progress);
+        if let Some(pw) = &mut password {
+            scrub_password(pw);
+        }
+        ArchiveOutcome {
+            result,
+            session_status,
+        }
+    }
+
+    fn run_inner(
+        self,
+        password: Option<&[u8]>,
+        progress: &mut dyn FnMut(u64, u64) -> bool,
+    ) -> Result<ArchiveSuccess, ArchiveFailure> {
+        match self {
+            ArchiveJob::Compress {
+                paths,
+                dest,
+                format,
+            } => {
+                let result = match format {
+                    CompressFormat::Zip => compress_zip_progress(&paths, &dest, progress),
+                    CompressFormat::TarGz => compress_tar_gz_progress(&paths, &dest, progress),
+                    CompressFormat::SevenZip => compress_7z_progress(&paths, &dest, progress),
+                };
+                match result {
+                    Ok(count) => Ok(ArchiveSuccess {
+                        status: crate::i18n::tf(
+                            "archive.compressed",
+                            &[
+                                ("count", &crate::i18n::fmt_int(count as i64)),
+                                (
+                                    "name",
+                                    &dest
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .unwrap_or_default(),
+                                ),
+                                (
+                                    "size",
+                                    &std::fs::metadata(&dest)
+                                        .map(|m| crate::i18n::fmt_size(m.len()))
+                                        .unwrap_or_default(),
+                                ),
+                            ],
+                        ),
+                        select: vec![dest],
+                        session_status: false,
+                    }),
+                    Err(CompressError::Cancelled) => {
+                        Err(ArchiveFailure::Cancelled { written: 0, dest })
+                    }
+                    Err(CompressError::Failed(e)) => Err(ArchiveFailure::Message(crate::i18n::tf(
+                        "archive.compress_failed",
+                        &[("error", &e)],
+                    ))),
+                }
+            }
+            ArchiveJob::ExtractSession {
+                all,
+                dest,
+                data,
+                entries,
+                dir,
+                selected,
+                rar_set,
+            } => {
+                let result = if all {
+                    extract_all_progress(
+                        &data,
+                        &entries,
+                        &dest,
+                        rar_set.as_ref(),
+                        password,
+                        progress,
+                    )
+                } else {
+                    extract_selected_progress(
+                        &|index| match &rar_set {
+                            Some(set) => set.read_entry_with_password(index, password),
+                            None => read_archive_entry_with_password(&data, index, password),
+                        },
+                        &entries,
+                        &dir,
+                        &selected,
+                        &dest,
+                        progress,
+                    )
+                };
+                extract_outcome(result, &dest, None)
+            }
+            ArchiveJob::ExtractFile { path, dest } => {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let result = (|| -> Result<ExtractionReport, ArchiveError> {
+                    let data = std::fs::read(&path)?;
+                    let rar_set = if detect_format(&data) == Some(ArchiveFormat::Rar) {
+                        Some(
+                            crabby_core::rar::load_rar_volume_set_with_limit_and_password(
+                                &path,
+                                MAX_ARCHIVE_BYTES,
+                                password,
+                            )?,
+                        )
+                    } else {
+                        None
+                    };
+                    let entries = match &rar_set {
+                        Some(set) => rar_archive_entries(set),
+                        None => {
+                            let mut entries = list_archive_with_password(&data, password)?;
+                            if entries.len() == 1 && entries[0].name == "data" {
+                                entries[0].name = archive_stem(&name);
+                            }
+                            entries
+                        }
+                    };
+                    extract_all_progress(
+                        &data,
+                        &entries,
+                        &dest,
+                        rar_set.as_ref(),
+                        password,
+                        progress,
+                    )
+                })();
+                extract_outcome(result, &dest, Some(&name))
+            }
+        }
+    }
+}
+
+/// Map an extraction result to the typed job outcome. `from`
+/// names the archive for the extract-file status wording.
+fn extract_outcome(
+    result: Result<ExtractionReport, ArchiveError>,
+    dest: &Path,
+    from: Option<&str>,
+) -> Result<ArchiveSuccess, ArchiveFailure> {
+    match result {
+        Ok(report) => {
+            let warning = report.mtime_warning_summary();
+            let mut status = match from {
+                Some(name) => crate::i18n::tf(
+                    "archive.extracted_from",
+                    &[
+                        ("count", &crate::i18n::fmt_int(report.written.len() as i64)),
+                        ("name", name),
+                        ("path", &dest.display().to_string()),
+                    ],
+                ),
+                None => crate::i18n::tf(
+                    "archive.extracted_to",
+                    &[
+                        ("count", &crate::i18n::fmt_int(report.written.len() as i64)),
+                        ("path", &dest.display().to_string()),
+                    ],
+                ),
+            };
+            if let Some(warning) = warning {
+                status = format!("{status} — {warning}");
+            }
+            Ok(ArchiveSuccess {
+                status,
+                select: report.written,
+                session_status: from.is_none(),
+            })
+        }
+        Err(ArchiveError::Cancelled { written }) => Err(ArchiveFailure::Cancelled {
+            written,
+            dest: dest.to_path_buf(),
+        }),
+        Err(e) if password_required(&e) => Err(ArchiveFailure::PasswordRequired),
+        Err(e) if wrong_password(&e) => Err(ArchiveFailure::WrongPassword),
+        Err(e) => Err(ArchiveFailure::Message(crate::i18n::tf(
+            "archive.extract_failed",
+            &[("error", &e.to_string())],
+        ))),
+    }
+}
+
+/// The modal progress dialog for a running archive job.
+pub(crate) struct ArchiveJobDlg {
+    pub title: String,
+    pub detail: String,
+    pub worker: JobWorker<ArchiveOutcome>,
+    /// Compress jobs cancel to "nothing written"; extract jobs
+    /// cancel to "written files remain" (wording only — the
+    /// outcome carries the count either way).
+    pub compress: bool,
+    /// Retry context for the password flow: the pending
+    /// operation (destination fixed) and, when this job is a
+    /// password retry, the prompt to restore on rejection.
+    pub pending: Option<ArchivePending>,
+    pub prompt: Option<PasswordPrompt<ArchivePending>>,
 }
 
 impl App {
@@ -704,6 +1190,12 @@ impl App {
     /// a recognized archive are reported in the status bar, and a
     /// header-encrypted archive raises the password prompt.
     pub(crate) fn try_open_archive(&mut self, path: &Path) -> bool {
+        if self.archive.job.is_some() {
+            // The progress dialog is modal; a second archive
+            // operation cannot start under it.
+            self.tab().status = crate::i18n::t("archive.already_running");
+            return true;
+        }
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -756,7 +1248,7 @@ impl App {
             }
             return true;
         }
-        let data: Rc<[u8]> = Rc::from(data);
+        let data: Arc<[u8]> = Arc::from(data);
         match self.open_archive_bytes_result(path.to_path_buf(), &name, format, &data, None) {
             Ok(()) => {}
             Err(e) if password_required(&e) => {
@@ -804,10 +1296,10 @@ impl App {
         } else {
             None
         };
-        let data: Rc<[u8]> = if rar_set.is_some() {
-            Rc::from(&[][..])
+        let data: Arc<[u8]> = if rar_set.is_some() {
+            Arc::from(&[][..])
         } else {
-            Rc::from(data)
+            Arc::from(data)
         };
         self.open_archive_session(
             path.to_path_buf(),
@@ -828,7 +1320,7 @@ impl App {
         path: PathBuf,
         display: &str,
         format: ArchiveFormat,
-        data: &Rc<[u8]>,
+        data: &Arc<[u8]>,
         password: Option<&[u8]>,
     ) -> Result<(), ArchiveError> {
         let mut entries = list_archive_with_password(data, password)?;
@@ -854,7 +1346,7 @@ impl App {
         path: PathBuf,
         display: String,
         format: ArchiveFormat,
-        data: Rc<[u8]>,
+        data: Arc<[u8]>,
         entries: Vec<ArchiveEntry>,
         rar_set: Option<crabby_core::rar::RarVolumeSet>,
         header_encrypted: bool,
@@ -913,6 +1405,9 @@ impl App {
     }
 
     pub(crate) fn archive_close(&mut self) {
+        if self.archive.job.is_some() {
+            return; // modal progress dialog owns the session
+        }
         if let Some(s) = self.archive.session.take() {
             self.tab().status = crate::i18n::tf("archive.closed", &[("name", &s.display)]);
             self.reload();
@@ -973,11 +1468,11 @@ impl App {
                 self.finish_open_entry(name, bytes);
                 Ok(())
             }
-            ArchivePending::Extract { all, dest } => {
-                self.archive_extract_result(*all, dest, Some(password))
-            }
-            ArchivePending::ExtractFile { path, dest } => {
-                self.extract_archive_file_result(path, dest, Some(password))
+            // Extract pendings never run synchronously: submit
+            // starts a worker job for them (see
+            // `submit_archive_prompt`).
+            ArchivePending::Extract { .. } | ArchivePending::ExtractFile { .. } => {
+                Err(ArchiveError::Invalid("archive extract is a worker job"))
             }
         }
     }
@@ -994,6 +1489,18 @@ impl App {
             return;
         };
         let pending = prompt.action().clone();
+        if matches!(
+            pending,
+            ArchivePending::Extract { .. } | ArchivePending::ExtractFile { .. }
+        ) {
+            // Extraction runs on the worker; the prompt rides
+            // along in the dialog so a wrong password restores
+            // it with its attempt count. The typed password is
+            // moved into the job and scrubbed there after use.
+            let password = prompt.take_password();
+            self.start_archive_extract_pending(pending, Some(password), Some(prompt));
+            return;
+        }
         let mut password = prompt.take_password();
         let result = self.run_archive_pending(&pending, &password);
         scrub_password(&mut password);
@@ -1304,7 +1811,7 @@ impl App {
                     }
                     return;
                 }
-                let data: Rc<[u8]> = Rc::from(bytes);
+                let data: Arc<[u8]> = Arc::from(bytes);
                 match self.open_archive_bytes_result(temp.clone(), name, format, &data, None) {
                     Ok(()) => {}
                     Err(e) if password_required(&e) => {
@@ -1370,9 +1877,14 @@ impl App {
 
     /// Extract from the open session. `all` ignores the selection;
     /// `to_folder` extracts into a new folder named after the
-    /// archive instead of beside it. Encrypted content raises
-    /// the password prompt with the destination already fixed.
+    /// archive instead of beside it. Runs as a worker job behind
+    /// the progress dialog; encrypted content raises the
+    /// password prompt with the destination already fixed.
     pub(crate) fn archive_extract(&mut self, all: bool, to_folder: bool) {
+        if self.archive.job.is_some() {
+            self.tab().status = crate::i18n::t("archive.already_running");
+            return;
+        }
         let Some(session) = &self.archive.session else {
             return;
         };
@@ -1392,77 +1904,18 @@ impl App {
         } else {
             base
         };
-        match self.archive_extract_result(all, &dest, None) {
-            Ok(()) => {}
-            Err(e) if password_required(&e) => {
-                self.show_archive_prompt(ArchivePending::Extract { all, dest });
-            }
-            Err(e) => {
-                if let Some(s) = &mut self.archive.session {
-                    s.status =
-                        crate::i18n::tf("archive.extract_failed", &[("error", &e.to_string())]);
-                }
-            }
-        }
+        self.start_archive_extract_pending(ArchivePending::Extract { all, dest }, None, None);
     }
 
-    fn archive_extract_result(
-        &mut self,
-        all: bool,
-        dest: &Path,
-        password: Option<&[u8]>,
-    ) -> Result<(), ArchiveError> {
-        let Some(session) = &self.archive.session else {
-            return Err(ArchiveError::Invalid("archive entry index"));
-        };
-        let result = if all {
-            extract_all(
-                &session.data,
-                &session.entries,
-                dest,
-                session.rar_set.as_ref(),
-                password,
-            )
-        } else {
-            extract_selected(
-                &|index| session.read_entry_with_password(index, password),
-                &session.entries,
-                &session.dir,
-                &session.selected,
-                dest,
-            )
-        };
-        let report = result?;
-        let warning = report.mtime_warning_summary();
-        let written = report.written;
-        let mut msg = crate::i18n::tf(
-            "archive.extracted_to",
-            &[
-                ("count", &crate::i18n::fmt_int(written.len() as i64)),
-                ("path", &dest.display().to_string()),
-            ],
-        );
-        if let Some(warning) = warning {
-            msg = format!("{msg} — {warning}");
-        }
-        if let Some(s) = &mut self.archive.session {
-            s.status = msg.clone();
-        }
-        self.tab().status = msg;
-        // Keep the underlying folder listing fresh for when
-        // the archive is closed.
-        let selected: HashSet<PathBuf> = written.into_iter().collect();
-        self.reload();
-        if !selected.is_empty() {
-            self.tab().selected = selected;
-        }
-        Ok(())
-    }
-
-    /// Extract a local archive file (context menu / palette) without
-    /// opening it first. Encrypted content raises the password
-    /// prompt with the destination already fixed.
+    /// Extract a local archive file (context menu / palette)
+    /// without opening it first, as a worker job. Encrypted
+    /// content raises the password prompt with the destination
+    /// already fixed.
     pub(crate) fn extract_archive_file(&mut self, path: &Path, to_folder: bool) {
+        if self.archive.job.is_some() {
+            self.tab().status = crate::i18n::t("archive.already_running");
+            return;
+        }
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -1476,76 +1929,85 @@ impl App {
         } else {
             base
         };
-        match self.extract_archive_file_result(path, &dest, None) {
-            Ok(()) => {}
-            Err(e) if password_required(&e) => {
-                self.show_archive_prompt(ArchivePending::ExtractFile {
-                    path: path.to_path_buf(),
-                    dest,
-                });
-            }
-            Err(e) => {
-                self.tab().status =
-                    crate::i18n::tf("archive.extract_failed", &[("error", &e.to_string())]);
-            }
-        }
-    }
-
-    fn extract_archive_file_result(
-        &mut self,
-        path: &Path,
-        dest: &Path,
-        password: Option<&[u8]>,
-    ) -> Result<(), ArchiveError> {
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let data = std::fs::read(path)?;
-        // RAR: load the complete volume set beside the file (a
-        // missing volume errors naming the expected file).
-        let rar_set = if detect_format(&data) == Some(ArchiveFormat::Rar) {
-            Some(
-                crabby_core::rar::load_rar_volume_set_with_limit_and_password(
-                    path,
-                    MAX_ARCHIVE_BYTES,
-                    password,
-                )?,
-            )
-        } else {
-            None
-        };
-        let entries = match &rar_set {
-            Some(set) => rar_archive_entries(set),
-            None => {
-                let mut entries = list_archive_with_password(&data, password)?;
-                if entries.len() == 1 && entries[0].name == "data" {
-                    entries[0].name = archive_stem(&name);
-                }
-                entries
-            }
-        };
-        let report = extract_all(&data, &entries, dest, rar_set.as_ref(), password)?;
-        self.reload();
-        self.tab().selected = report.written.iter().cloned().collect();
-        let mut status = crate::i18n::tf(
-            "archive.extracted_from",
-            &[
-                ("count", &crate::i18n::fmt_int(report.written.len() as i64)),
-                ("name", &name),
-                ("path", &dest.display().to_string()),
-            ],
+        self.start_archive_extract_pending(
+            ArchivePending::ExtractFile {
+                path: path.to_path_buf(),
+                dest,
+            },
+            None,
+            None,
         );
-        if let Some(warning) = report.mtime_warning_summary() {
-            status = format!("{status} — {warning}");
-        }
-        self.tab().status = status;
-        Ok(())
     }
 
-    /// Compress the current local selection to ZIP, TAR.GZ, or 7Z
-    /// beside the selection.
+    /// Build the extract job for `pending` and start it.
+    /// `password`/`prompt` are set when this is a prompt retry.
+    fn start_archive_extract_pending(
+        &mut self,
+        pending: ArchivePending,
+        password: Option<Vec<u8>>,
+        prompt: Option<PasswordPrompt<ArchivePending>>,
+    ) {
+        let (job, detail) = match &pending {
+            ArchivePending::Extract { all, dest } => {
+                let Some(session) = &self.archive.session else {
+                    return;
+                };
+                let detail = crate::i18n::tf(
+                    "archive.job_detail",
+                    &[
+                        ("name", &session.display),
+                        ("dest", &dest.display().to_string()),
+                    ],
+                );
+                (
+                    ArchiveJob::ExtractSession {
+                        all: *all,
+                        dest: dest.clone(),
+                        data: session.data.clone(),
+                        entries: session.entries.clone(),
+                        dir: session.dir.clone(),
+                        selected: session.selected.clone(),
+                        rar_set: session.rar_set.clone(),
+                    },
+                    detail,
+                )
+            }
+            ArchivePending::ExtractFile { path, dest } => {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let detail = crate::i18n::tf(
+                    "archive.job_detail",
+                    &[("name", &name), ("dest", &dest.display().to_string())],
+                );
+                (
+                    ArchiveJob::ExtractFile {
+                        path: path.clone(),
+                        dest: dest.clone(),
+                    },
+                    detail,
+                )
+            }
+            _ => return,
+        };
+        self.start_archive_job(
+            crate::i18n::t("archive.extracting_title"),
+            detail,
+            job,
+            password,
+            Some(pending),
+            prompt,
+        );
+    }
+
+    /// Compress the current local selection to ZIP, TAR.GZ, or
+    /// 7Z beside the selection, as a worker job.
     pub(crate) fn compress_selected(&mut self, format: CompressFormat) {
+        if self.archive.job.is_some() {
+            self.tab().status = crate::i18n::t("archive.already_running");
+            return;
+        }
         let selected = self.selected_entries();
         if selected.is_empty() {
             self.tab().status = crate::i18n::t("archive.select_compress");
@@ -1559,40 +2021,284 @@ impl App {
         };
         let dir = self.tab_ref().current.clone();
         let dest = unique_path(&dir, &stem, format.extension());
-        let result = match format {
-            CompressFormat::Zip => compress_zip(&paths, &dest),
-            CompressFormat::TarGz => compress_tar_gz(&paths, &dest),
-            CompressFormat::SevenZip => compress_7z(&paths, &dest),
-        };
-        match result {
-            Ok(count) => {
-                self.reload();
-                self.tab().selected = HashSet::from([dest.clone()]);
-                self.tab().status = crate::i18n::tf(
-                    "archive.compressed",
-                    &[
-                        ("count", &crate::i18n::fmt_int(count as i64)),
-                        (
-                            "name",
-                            &dest
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_default(),
-                        ),
-                        (
-                            "size",
-                            &std::fs::metadata(&dest)
-                                .map(|m| crate::i18n::fmt_size(m.len()))
-                                .unwrap_or_default(),
-                        ),
-                    ],
-                );
+        let detail = crate::i18n::tf(
+            "archive.compress_detail",
+            &[
+                ("count", &crate::i18n::fmt_int(paths.len() as i64)),
+                (
+                    "name",
+                    &dest
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                ),
+            ],
+        );
+        self.start_archive_job(
+            crate::i18n::t("archive.compressing_title"),
+            detail,
+            ArchiveJob::Compress {
+                paths,
+                dest,
+                format,
+            },
+            None,
+            None,
+            None,
+        );
+    }
+
+    /// Spawn `job` on the archive worker and show the modal
+    /// progress dialog. A spawn failure is reported in the
+    /// status bar (and the prompt, if any, is restored).
+    fn start_archive_job(
+        &mut self,
+        title: String,
+        detail: String,
+        job: ArchiveJob,
+        password: Option<Vec<u8>>,
+        pending: Option<ArchivePending>,
+        prompt: Option<PasswordPrompt<ArchivePending>>,
+    ) {
+        if self.archive.job.is_some() {
+            self.tab().status = crate::i18n::t("archive.already_running");
+            if let Some(prompt) = prompt {
+                self.archive.prompt = Some(prompt);
+            }
+            return;
+        }
+        let compress = job.is_compress();
+        let session_status = matches!(job, ArchiveJob::ExtractSession { .. });
+        let spawned = spawn_job(
+            "crabby-archive",
+            move |progress| job.run(password, progress),
+            move || ArchiveOutcome {
+                result: Err(ArchiveFailure::Message(crate::i18n::t(
+                    "tools.worker_failed",
+                ))),
+                session_status,
+            },
+        );
+        match spawned {
+            Ok(worker) => {
+                self.menu = None;
+                self.archive.job = Some(ArchiveJobDlg {
+                    title,
+                    detail,
+                    worker,
+                    compress,
+                    pending,
+                    prompt,
+                });
             }
             Err(e) => {
-                self.tab().status =
-                    crate::i18n::tf("archive.compress_failed", &[("error", &e.to_string())])
+                if let Some(prompt) = prompt {
+                    self.archive.prompt = Some(prompt);
+                }
+                self.tab().status = crate::i18n::tf("tools.failed", &[("error", &e.to_string())]);
             }
         }
+    }
+
+    /// Request cancellation of the running archive job
+    /// (Esc / Cancel button). The worker stops between
+    /// entries; the dialog stays until it reports.
+    pub(crate) fn cancel_archive_job(&mut self) {
+        if let Some(dlg) = &mut self.archive.job {
+            dlg.worker.request_cancel();
+        }
+    }
+
+    /// UI-tick entry point (beside `poll_file_tools` in the
+    /// main loop): drain worker progress and apply the outcome
+    /// when the job finishes. Returns true when a redraw is due.
+    pub(crate) fn poll_archive_job(&mut self) -> bool {
+        let Some(dlg) = &mut self.archive.job else {
+            return false;
+        };
+        let outcome = match dlg.worker.poll() {
+            JobPoll::Running { redraw } => return redraw,
+            JobPoll::Done(outcome) => outcome,
+            JobPoll::Disconnected => ArchiveOutcome {
+                result: Err(ArchiveFailure::Message(crate::i18n::t(
+                    "tools.worker_failed",
+                ))),
+                session_status: dlg
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| matches!(p, ArchivePending::Extract { .. })),
+            },
+        };
+        let dlg = self.archive.job.take().expect("job present");
+        self.apply_archive_outcome(dlg, outcome);
+        true
+    }
+
+    fn apply_archive_outcome(&mut self, dlg: ArchiveJobDlg, outcome: ArchiveOutcome) {
+        let session_status = outcome.session_status;
+        match outcome.result {
+            Ok(success) => {
+                if session_status || success.session_status {
+                    if let Some(s) = &mut self.archive.session {
+                        s.status = success.status.clone();
+                    }
+                }
+                self.reload();
+                if !success.select.is_empty() {
+                    self.tab().selected = success.select.into_iter().collect();
+                }
+                self.tab().status = success.status;
+            }
+            Err(ArchiveFailure::Cancelled { written, dest }) => {
+                let msg = if dlg.compress {
+                    crate::i18n::t("archive.cancelled_compress")
+                } else {
+                    crate::i18n::tf(
+                        "archive.cancelled_extract",
+                        &[
+                            ("count", &crate::i18n::fmt_int(written as i64)),
+                            ("path", &dest.display().to_string()),
+                        ],
+                    )
+                };
+                if session_status {
+                    if let Some(s) = &mut self.archive.session {
+                        s.status = msg.clone();
+                    }
+                }
+                // Partial output stays; the listing must match disk.
+                self.reload();
+                self.tab().status = msg;
+            }
+            Err(ArchiveFailure::PasswordRequired) => {
+                // Nothing was written; prompt with the same
+                // destination fixed in the pending operation.
+                if let Some(pending) = dlg.pending {
+                    self.show_archive_prompt(pending);
+                }
+            }
+            Err(ArchiveFailure::WrongPassword) => match dlg.prompt {
+                Some(mut prompt) => {
+                    let attempts = prompt.reject(crate::i18n::t("archive.password_wrong"));
+                    self.archive.prompt = Some(prompt);
+                    self.tab().status = crate::i18n::tf(
+                        "archive.password_rejected",
+                        &[("count", &crate::i18n::fmt_int(attempts as i64))],
+                    );
+                }
+                None => {
+                    if let Some(pending) = dlg.pending {
+                        self.show_archive_prompt(pending);
+                    }
+                }
+            },
+            Err(ArchiveFailure::Message(msg)) => {
+                if session_status {
+                    if let Some(s) = &mut self.archive.session {
+                        s.status = msg.clone();
+                    }
+                }
+                self.reload();
+                self.tab().status = msg;
+            }
+        }
+    }
+
+    /// Progress-dialog geometry: (dialog, cancel button).
+    pub(crate) fn archive_job_rects(w: f32, h: f32) -> (Rect, Rect) {
+        let bw = 520.0f32.min(w - 32.0);
+        let bh = 248.0;
+        let r = Rect::new((w - bw) / 2.0, (h - bh) / 2.0, bw, bh);
+        let cancel = Rect::new(r.right() - 184.0, r.bottom() - 60.0, 160.0, 36.0);
+        (r, cancel)
+    }
+
+    /// Modal job keyboard: Esc cancels; everything else is
+    /// swallowed so keys never reach the listing underneath.
+    pub(crate) fn archive_job_key(&mut self, key: Key) -> bool {
+        if self.archive.job.is_none() {
+            return false;
+        }
+        if key == Key::Escape {
+            self.cancel_archive_job();
+        }
+        true
+    }
+
+    /// Modal job clicks: Cancel requests cancellation; clicks
+    /// anywhere else (including outside) are swallowed — the
+    /// dialog cannot be dismissed out from under its worker.
+    pub(crate) fn archive_job_click(&mut self, x: f32, y: f32, w: f32, h: f32) -> bool {
+        if self.archive.job.is_none() {
+            return false;
+        }
+        let (_r, cancel) = Self::archive_job_rects(w, h);
+        if cancel.contains(Point::new(x, y)) {
+            self.cancel_archive_job();
+        }
+        true
+    }
+
+    /// Typed/pasted text is swallowed while the job dialog is
+    /// modal (it must not reach search, rename, or type-ahead).
+    pub(crate) fn archive_job_text(&mut self) -> bool {
+        self.archive.job.is_some()
+    }
+
+    pub(crate) fn draw_archive_job(&self, p: &mut Painter, text: &TextRenderer, w: f32, h: f32) {
+        let Some(dlg) = &self.archive.job else {
+            return;
+        };
+        let t = &self.theme;
+        p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::from_argb_u32(0x6600_0000));
+        let (r, cancel) = Self::archive_job_rects(w, h);
+        p.shadow(
+            r,
+            8.0,
+            Point::new(0.0, 12.0),
+            32.0,
+            Color::from_argb_u32(0x4000_0000),
+        );
+        p.rounded_rect(r, 8.0, t.dialog_surface());
+        p.border(r, 8.0, 1.0, t.border);
+        let rtl = crate::i18n::is_rtl();
+        let draw_line = |p: &mut Painter, s: &str, y: f32, size: f32, color: Color| {
+            let s = text.fit(s, size, r.width() - 48.0);
+            let x = if rtl {
+                r.right() - 24.0 - text.width(&s, size)
+            } else {
+                r.left() + 24.0
+            };
+            text.draw(p, &s, x, y, size, color);
+        };
+        draw_line(p, &dlg.title, r.top() + 42.0, 17.0, t.text);
+        draw_line(p, &dlg.detail, r.top() + 70.0, 13.0, t.text_muted);
+        draw_line(
+            p,
+            &crate::i18n::t("archive.job_hint"),
+            r.top() + 92.0,
+            12.5,
+            t.text_muted,
+        );
+        let bar = Rect::new(r.left() + 24.0, r.top() + 140.0, r.width() - 48.0, 10.0);
+        draw_job_progress(
+            p,
+            text,
+            t,
+            bar,
+            dlg.worker.done,
+            dlg.worker.total,
+            ProgressUnit::Bytes,
+            dlg.worker.started,
+            dlg.worker.cancelling,
+            t.accent,
+        );
+        let label = if dlg.worker.cancelling {
+            crate::i18n::t("tools.cancelling_plain")
+        } else {
+            format!("{} (Esc)", crate::i18n::t("dialog.cancel"))
+        };
+        self.draw_segment(p, text, cancel, &label, false);
     }
 
     // ---- input -------------------------------------------------------------
@@ -2274,6 +2980,178 @@ mod tests {
         assert!(!dest2.exists());
         let report = extract_all(&data, &entries, &dest2, None, Some(b"correct horse")).unwrap();
         assert_eq!(report.written.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compress_cancel_writes_nothing() {
+        let dir = tempdir("compress-cancel");
+        let src = dir.join("big.bin");
+        std::fs::write(&src, vec![9u8; 64 * 1024]).unwrap();
+        for format in [
+            CompressFormat::Zip,
+            CompressFormat::TarGz,
+            CompressFormat::SevenZip,
+        ] {
+            let dest = dir.join(format!("out{}", format.extension()));
+            let result = match format {
+                CompressFormat::Zip => {
+                    compress_zip_progress(&[src.clone()], &dest, &mut |_, _| false)
+                }
+                CompressFormat::TarGz => {
+                    compress_tar_gz_progress(&[src.clone()], &dest, &mut |_, _| false)
+                }
+                CompressFormat::SevenZip => {
+                    compress_7z_progress(&[src.clone()], &dest, &mut |_, _| false)
+                }
+            };
+            assert!(matches!(result, Err(CompressError::Cancelled)));
+            assert!(!dest.exists(), "cancelled compress left {dest:?}");
+        }
+        // No partial temp files either.
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n != "big.bin")
+            .collect();
+        assert!(leftovers.is_empty(), "leftovers: {leftovers:?}");
+        // Cancel during finalize (indeterminate total) also
+        // discards the finished bytes.
+        let dest = dir.join("final.zip");
+        let result = compress_zip_progress(&[src.clone()], &dest, &mut |_, total| total != 0);
+        assert!(matches!(result, Err(CompressError::Cancelled)));
+        assert!(!dest.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_selected_cancel_counts_written() {
+        let dir = tempdir("extract-selected-cancel");
+        let src = dir.join("proj");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), vec![1u8; 400]).unwrap();
+        std::fs::write(src.join("b.txt"), vec![2u8; 400]).unwrap();
+        let dest_zip = dir.join("proj.zip");
+        compress_zip(&[src], &dest_zip).unwrap();
+        let data = std::fs::read(&dest_zip).unwrap();
+        let entries = list_archive_with_password(&data, None).unwrap();
+        let selected = HashSet::from(["proj".to_string()]);
+        let out = dir.join("out");
+        // Verify pass is the first half; let it run, then stop
+        // in the write pass after one file.
+        let mut seen_write = false;
+        let err = extract_selected_progress(
+            &|i| read_archive_entry_with_password(&data, i, None),
+            &entries,
+            "",
+            &selected,
+            &out,
+            &mut |done, total| {
+                if done * 2 > total {
+                    seen_write = true;
+                    return false;
+                }
+                true
+            },
+        )
+        .unwrap_err();
+        assert!(seen_write);
+        assert!(
+            matches!(err, ArchiveError::Cancelled { written: 1 }),
+            "{err}"
+        );
+        assert!(out.join("proj/a.txt").exists());
+        assert!(!out.join("proj/b.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn poll_archive_until_done(app: &mut App) {
+        let started = Instant::now();
+        while app.archive.job.is_some() {
+            app.poll_archive_job();
+            assert!(started.elapsed() < Duration::from_secs(30), "worker hung");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn archive_worker_compress_and_extract_end_to_end() {
+        let dir = tempdir("worker-e2e");
+        let src = dir.join("notes.txt");
+        std::fs::write(&src, b"worker notes ".repeat(200)).unwrap();
+        let mut app = App::new();
+        app.navigate(dir.clone());
+        app.wait_for_load(Duration::from_secs(5));
+        app.tab().selected = HashSet::from([src.clone()]);
+        app.compress_selected(CompressFormat::Zip);
+        assert!(app.archive.job.is_some(), "progress dialog up");
+        // Modal gating: keys/clicks/text are swallowed, a second
+        // operation refuses to start.
+        assert!(app.archive_job_key(Key::Enter));
+        assert!(app.archive_job_click(2.0, 2.0, 1280.0, 820.0));
+        assert!(app.archive_job_text());
+        app.compress_selected(CompressFormat::Zip);
+        assert!(app.archive.job.is_some());
+        poll_archive_until_done(&mut app);
+        let zip = dir.join("notes.zip");
+        assert!(zip.exists(), "archive written by worker");
+        assert!(
+            app.tab_ref().status.contains("notes.zip"),
+            "{}",
+            app.tab_ref().status
+        );
+        // Extract it back through the worker into a folder.
+        let out = dir.join("notes");
+        app.extract_archive_file(&zip, true);
+        assert!(app.archive.job.is_some());
+        poll_archive_until_done(&mut app);
+        assert_eq!(
+            std::fs::read(out.join("notes.txt")).unwrap(),
+            b"worker notes ".repeat(200)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_worker_password_prompt_retry_flow() {
+        use crabby_core::zipcrypto::test_fixtures::{build_zip, FixtureEntry};
+        let dir = tempdir("worker-password");
+        let data = build_zip(&[FixtureEntry::encrypted(
+            "secret.txt",
+            b"classified contents",
+            b"correct horse",
+        )]);
+        let zip = dir.join("secret.zip");
+        std::fs::write(&zip, &data).unwrap();
+        let mut app = App::new();
+        app.navigate(dir.clone());
+        app.wait_for_load(Duration::from_secs(5));
+        // First attempt runs on the worker, reports
+        // password-required, and raises the prompt with the
+        // destination fixed; nothing extracted yet.
+        app.extract_archive_file(&zip, true);
+        poll_archive_until_done(&mut app);
+        assert!(app.archive.prompt.is_some(), "prompt raised");
+        assert!(!dir.join("secret/secret.txt").exists());
+        // Wrong password: job runs, prompt restored with error.
+        app.archive_prompt_text("wrong");
+        app.submit_archive_prompt();
+        assert!(app.archive.job.is_some(), "retry on worker");
+        poll_archive_until_done(&mut app);
+        let prompt = app.archive.prompt.as_ref().expect("prompt restored");
+        assert!(prompt.error().is_some());
+        assert_eq!(prompt.attempts(), 1);
+        assert!(!dir.join("secret/secret.txt").exists());
+        // Right password extracts to the same destination.
+        app.archive_prompt_text("correct horse");
+        app.submit_archive_prompt();
+        poll_archive_until_done(&mut app);
+        assert!(app.archive.prompt.is_none());
+        assert_eq!(
+            std::fs::read(dir.join("secret/secret.txt")).unwrap(),
+            b"classified contents"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

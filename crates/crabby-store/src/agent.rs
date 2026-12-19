@@ -2554,6 +2554,17 @@ impl AgentApi {
                 "refused: accepted manifest is past its publisher-signed expiry; load a fresh manifest".into(),
             ));
         }
+        // Leap-26: a partial staged-rollout wave refuses here.
+        // Wave bucketing gates updates (fresh installs are not
+        // wave-gated in `install`), and a batch can mix both;
+        // the host GUI path applies the bucket, this verb waits
+        // for the full wave rather than guessing.
+        if manifest.effective_rollout_percent() < 100 {
+            return Err(refuse(
+                self,
+                "refused: manifest is at a partial staged-rollout wave; on-disk batch install waits for the full wave (host GUI path applies wave bucketing)".into(),
+            ));
+        }
         let (relations, ranged) = self.uninstall_relations(relations, ranged);
         match execute_install_batch(
             &home, requested, &manifest, &relations, &ranged, policy, artifacts, now,
@@ -4247,6 +4258,71 @@ mod tests {
                 "{name} audited ok"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap26_on_disk_batch_install_refuses_partial_wave() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-store-agent-ondisk-wave-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = Manifest {
+            channel: "stable".into(),
+            generated_at: "2026-12-16T00:00:00Z".into(),
+            expires_at: None,
+            rollout_percent: Some(65),
+            entries: vec![ManifestEntry {
+                app_id: "com.crabbyfiles.files".into(),
+                version: Version::parse("0.1.4").unwrap(),
+                size_bytes: ARTIFACT.len() as u64,
+                sha256_hex: crate::hex_encode(&foundation::crypto::sha256(ARTIFACT)),
+                url: "https://crabbyfiles.com/releases/crabbyfiles-0.1.4.zip".into(),
+                release_notes: "Staged".into(),
+                deltas: Vec::new(),
+                security_floor: None,
+                revoked: Vec::new(),
+                depends_on: Vec::new(),
+                conflicts_with: Vec::new(),
+                range_relations: Vec::new(),
+            }],
+        };
+        let signed = SignedManifest::sign(manifest, &SEED).unwrap();
+        let path = dir.join("manifest-staged.txt");
+        std::fs::write(&path, signed.to_text()).unwrap();
+        let pubkey = foundation::verify::ed25519_public_key(&SEED);
+        let mut api = AgentApi::new(
+            Some(pubkey),
+            "stable",
+            AgentPermissions {
+                can_read: true,
+                can_control: true,
+                require_confirmation: true,
+            },
+        )
+        .with_store_home(dir.clone());
+        let now = 1_797_379_200 + 300;
+        api.load_manifest(&path, true, now).unwrap();
+        let artifact = dir.join("artifact.bin");
+        std::fs::write(&artifact, ARTIFACT).unwrap();
+        let err = api
+            .install_batch_on_disk(
+                &["com.crabbyfiles.files".to_string()],
+                &[],
+                &[],
+                &OptionalPolicy::new(),
+                &[("com.crabbyfiles.files".to_string(), artifact)],
+                true,
+                now + 1,
+            )
+            .unwrap_err();
+        assert!(err.contains("partial staged-rollout wave"), "{err}");
+        assert!(!dir.join("install").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
