@@ -71,6 +71,7 @@ use crabby_media::analysis::{
 use crabby_media::demo::demo_library;
 use crabby_media::i18n::Locale;
 use crabby_media::persist;
+use crabby_media::playlist_io::{parse_playlist, resolve_import, PlaylistFormat};
 use crabby_media::settings::{EqPreset, NormalizeMode};
 use crabby_media::smart::{
     presets as smart_presets, stats_from_recent, SmartPlaylist, StatsMap, TrackStats,
@@ -3590,6 +3591,8 @@ Usage: crabby-media [folder ...] [--state PATH] [--no-state] [--locale en|fr|de|
                   $CRABBY_MEDIA_STATE or ~/.local/share/crabby-media)
   --no-state      Do not load or save session state
   --probe <file>  Decode headlessly and print codec/duration/stats
+  --playlist <f>  Parse an M3U/M3U8/PLS playlist and report how
+                  its entries resolve against scanned folders
   --help          This text
 
 In the window: click a row, double-click plays; action chips play,
@@ -3831,11 +3834,71 @@ fn apply_render_state(app: &mut App, state: Option<&str>) -> bool {
     }
 }
 
+/// `--playlist <file.m3u8|.pls> [folder ...]`: parse a playlist
+/// file and resolve it against a scan of the given folders
+/// (default: the playlist's own folder). Read-only report:
+/// matched, missing and remote entries are all named.
+fn playlist_cli(args: &[String]) -> i32 {
+    let Some(file) = args.get(1) else {
+        eprintln!("usage: crabby-media --playlist <file.m3u8|file.pls> [folder ...]");
+        return 2;
+    };
+    let path = std::path::Path::new(file);
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("crabby-media: reading {file}: {e}");
+            return 1;
+        }
+    };
+    let Some(format) = PlaylistFormat::detect(path, &text) else {
+        eprintln!("crabby-media: {file} is not an M3U/M3U8 or PLS playlist");
+        return 1;
+    };
+    let parsed = parse_playlist(&text, format);
+    let base = path.parent().unwrap_or(std::path::Path::new("."));
+    let folders: Vec<PathBuf> = if args.len() > 2 {
+        args[2..].iter().map(PathBuf::from).collect()
+    } else {
+        vec![base.to_path_buf()]
+    };
+    let mut library = Library::new();
+    let scan = library.scan(&folders, &ScanOptions::default());
+    let report = resolve_import(&parsed, base, &library);
+    println!(
+        "playlist {}{}: {} entries ({} scanned tracks)",
+        parsed.name.as_deref().unwrap_or(file),
+        if parsed.truncated {
+            " (truncated at cap)"
+        } else {
+            ""
+        },
+        parsed.entries.len(),
+        scan.audio + scan.video
+    );
+    for id in &report.track_ids {
+        if let Some(track) = library.get(*id) {
+            println!("  matched {} - {}", track.artist, track.title);
+        }
+    }
+    for missing in &report.missing_paths {
+        println!("  missing {}", missing.display());
+    }
+    for remote in &report.remote_locations {
+        println!("  remote (not fetched) {remote}");
+    }
+    println!("{}", report.summary());
+    0
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
         print!("{HELP}");
         return;
+    }
+    if args.first().map(|a| a == "--playlist").unwrap_or(false) {
+        std::process::exit(playlist_cli(&args));
     }
     if args.first().map(|a| a == "--probe").unwrap_or(false) {
         match args.get(1) {

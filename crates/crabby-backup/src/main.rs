@@ -18,7 +18,7 @@
 //!     restore-empty|verified|restored|restore-conflict|
 //!     jobs-error|editor-new|editor-edit|editor-error|
 //!     backup-progress|bundle|manage-keys|manage-shared|
-//!     manage-orch picks the rendered state,
+//!     manage-orch|rotate picks the rendered state,
 //!     defaulting to the legacy health-dialog demo render)
 //!   crabby-backup --once             (demo job table, then exit)
 //!
@@ -508,6 +508,13 @@ struct App {
     manage_note: String,
     manage_pending: Option<ManagePending>,
     manage_retire: bool,
+    /// Signing-key rotation dialog (Swoop-D): generate or
+    /// point at a new seed file, plan, then confirm exactly
+    /// that plan's fingerprint (CLI parity).
+    rotate_dialog: bool,
+    rotate_path: String,
+    rotate_note: String,
+    rotate_pending: Option<(String, String)>,
     /// Semantic hit registry rebuilt each frame (Tab order).
     hits: suite::Hits,
     a11y: SuiteA11y,
@@ -596,6 +603,10 @@ impl App {
             manage_note: String::new(),
             manage_pending: None,
             manage_retire: false,
+            rotate_dialog: false,
+            rotate_path: String::new(),
+            rotate_note: String::new(),
+            rotate_pending: None,
             hits: suite::Hits::default(),
             a11y,
             a11y_shared: ui::A11yShared::new(),
@@ -1262,6 +1273,76 @@ impl App {
             }
             return;
         }
+        if self.rotate_dialog {
+            let d = bundle_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "rotate-dialog",
+                HitMeta::button(tr(&self.locale, "a11y.rotate_dialog", &[]))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 64.0),
+                "rotate-summary",
+                HitMeta::button(format!(
+                    "{} {}",
+                    self.rotate_job_line(),
+                    tr(&self.locale, "rotate.note", &[])
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            self.hits.push_semantic(
+                bundle_field_rect(d),
+                "rotate-path",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    tr(&self.locale, "rotate.seed_label", &[]),
+                    self.rotate_path
+                ))
+                .role(ui::Role::TextField),
+            );
+            if !self.rotate_note.is_empty() {
+                self.hits.push_semantic(
+                    Rect::new(d.x() + 24.0, d.y() + 220.0, d.width() - 48.0, 96.0),
+                    "rotate-note",
+                    HitMeta::button(self.rotate_note.clone())
+                        .role(ui::Role::Label)
+                        .disabled(true),
+                );
+            }
+            let rects = bundle_button_rects(d);
+            for (rect, id, label) in [
+                (rects[0], "rotate-generate", "Generate new seed".to_string()),
+                (
+                    rects[1],
+                    "rotate-plan",
+                    tr(&self.locale, "rotate.plan", &[]),
+                ),
+                (
+                    rects[2],
+                    "rotate-confirm",
+                    tr(&self.locale, "rotate.confirm", &[]),
+                ),
+                (
+                    rects[3],
+                    "rotate-close",
+                    tr(&self.locale, "action.close", &[]),
+                ),
+            ] {
+                let meta = HitMeta::button(label);
+                let meta = if id == "rotate-close" {
+                    meta.shortcut("Esc")
+                } else if id == "rotate-confirm" && self.rotate_pending.is_none() {
+                    meta.disabled(true)
+                } else {
+                    meta
+                };
+                self.hits.push_semantic(rect, id, meta);
+            }
+            return;
+        }
         if self.health_dialog {
             let d = health_dialog_rect(self, w, h);
             self.hits.push_semantic(
@@ -1492,6 +1573,11 @@ impl App {
             HitMeta::button(tr(&self.locale, "action.bundle", &[])).access_key('u'),
         );
         self.hits.push_semantic(
+            l.rotate_btn,
+            "rotate-open",
+            HitMeta::button(tr(&self.locale, "action.rotate_key", &[])).access_key('k'),
+        );
+        self.hits.push_semantic(
             l.new_job_btn,
             "new-job",
             HitMeta::button(tr(&self.locale, "action.new_job", &[])).access_key('j'),
@@ -1674,6 +1760,15 @@ impl App {
             "bundle-export" => self.bundle_export(),
             "bundle-inspect" => self.bundle_inspect(),
             "bundle-import" => self.bundle_import(),
+            "rotate-open" => self.open_rotate(),
+            "rotate-close" => {
+                self.rotate_dialog = false;
+                self.rotate_pending = None;
+                self.pending_focus = Some("rotate-open".into());
+            }
+            "rotate-generate" => self.rotate_generate(),
+            "rotate-plan" => self.rotate_plan_action(),
+            "rotate-confirm" => self.rotate_confirm_action(),
             _ => {
                 if let Some(name) = id.strip_prefix("theme:") {
                     let kind = match name {
@@ -1892,6 +1987,47 @@ impl App {
                 _ => {}
             }
         }
+        if self.rotate_dialog {
+            let in_field = self.a11y.focused_id() == Some("rotate-path");
+            match key {
+                Key::Escape => {
+                    self.activate("rotate-close");
+                    return true;
+                }
+                Key::Tab => {
+                    let _ = self.a11y.handle_key(if modifiers.shift {
+                        A11yKey::ShiftTab
+                    } else {
+                        A11yKey::Tab
+                    });
+                    return true;
+                }
+                Key::Char(c)
+                    if in_field && !modifiers.alt && !modifiers.ctrl && !modifiers.meta =>
+                {
+                    self.rotate_path.push(c);
+                    self.rotate_pending = None;
+                    return true;
+                }
+                Key::Space if in_field => {
+                    self.rotate_path.push(' ');
+                    self.rotate_pending = None;
+                    return true;
+                }
+                Key::Backspace if in_field => {
+                    self.rotate_path.pop();
+                    self.rotate_pending = None;
+                    return true;
+                }
+                Key::Enter if in_field => {
+                    // Safe default in the seed field: plan
+                    // (writes nothing), never confirm.
+                    self.rotate_plan_action();
+                    return true;
+                }
+                _ => {}
+            }
+        }
         match key {
             Key::Escape => {
                 if self.health_dialog {
@@ -1930,7 +2066,8 @@ impl App {
                     && !modifiers.meta
                     && !self.dialog
                     && !self.bundle_dialog
-                    && !self.manage_dialog =>
+                    && !self.manage_dialog
+                    && !self.rotate_dialog =>
             {
                 if self.health_dialog {
                     self.activate("health-close");
@@ -1944,6 +2081,7 @@ impl App {
                     && !self.health_dialog
                     && !self.bundle_dialog
                     && !self.manage_dialog
+                    && !self.rotate_dialog
                     && self.editor.is_none() =>
             {
                 let delta: isize = if key == Key::Down { 1 } else { -1 };
@@ -2007,6 +2145,7 @@ impl App {
                     && !self.health_dialog
                     && !self.bundle_dialog
                     && !self.manage_dialog
+                    && !self.rotate_dialog
                     && self.editor.is_none() =>
             {
                 if self.focused_job().is_some() || self.a11y.focused_id().is_none() {
@@ -2033,6 +2172,7 @@ impl App {
                     && !self.health_dialog
                     && !self.bundle_dialog
                     && !self.manage_dialog
+                    && !self.rotate_dialog
                     && self.editor.is_none() =>
             {
                 if self.focused_job().is_some() || self.a11y.focused_id().is_none() {
@@ -2132,6 +2272,9 @@ impl App {
                     } else if action_id == "bundle-path" && self.bundle_dialog {
                         self.bundle_path = text;
                         self.bundle_pending_import = None;
+                    } else if action_id == "rotate-path" && self.rotate_dialog {
+                        self.rotate_path = text;
+                        self.rotate_pending = None;
                     } else if let Some(editor) = &mut self.editor {
                         if let Some(field) = editor.field_mut(&action_id) {
                             *field = text;
@@ -2458,6 +2601,151 @@ impl App {
         self.bundle_note = note;
     }
 
+    fn rotate_job_line(&self) -> String {
+        let job = self.bundle_job();
+        format!(
+            "Job {} ({}): {} snapshot(s); auto-sign {}.",
+            job.name,
+            job.id,
+            list_snapshots(&job).len(),
+            match &job.signing_key_file {
+                Some(path) => format!("on ({})", path.display()),
+                None => "off".to_string(),
+            }
+        )
+    }
+    fn rotate_set_note(&mut self, note: String) {
+        self.status = note.clone();
+        self.rotate_note = note;
+    }
+    fn open_rotate(&mut self) {
+        self.manage_dialog = false;
+        self.manage_pending = None;
+        let job = self.bundle_job();
+        // Default seed path beside the jobs file (or the
+        // destination's parent), never inside the destination:
+        // a seed in the backup tree is backed up with it.
+        let base = self
+            .jobs_path
+            .as_ref()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .or_else(|| job.destination.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_else(|| PathBuf::from("."));
+        self.rotate_path = base
+            .join(format!("{}-signing-seed.txt", job.id))
+            .display()
+            .to_string();
+        self.rotate_pending = None;
+        self.rotate_note = String::new();
+        self.rotate_dialog = true;
+        self.status = self.rotate_job_line();
+        self.pending_focus = Some("rotate-path".into());
+    }
+    fn rotate_generate(&mut self) {
+        let path = self.rotate_path.trim().to_string();
+        if path.is_empty() {
+            self.rotate_set_note("rotation refused: the new seed file path is empty".into());
+            return;
+        }
+        let job = self.bundle_job();
+        if std::path::Path::new(&path).starts_with(&job.destination) {
+            self.rotate_set_note(
+                "rotation refused: the seed must live outside the backup destination".into(),
+            );
+            return;
+        }
+        match generate_signing_key(std::path::Path::new(&path)) {
+            Ok(public_key) => {
+                self.rotate_pending = None;
+                self.rotate_set_note(format!(
+                    "new seed written to {path} (keep it owner-only); public key {}, key id {}. Now plan the rotation.",
+                    hex(&public_key),
+                    signing_key_id(&public_key)
+                ));
+            }
+            Err(e) => self.rotate_set_note(format!("generate seed failed: {e}")),
+        }
+    }
+    fn rotate_plan_action(&mut self) {
+        let path = self.rotate_path.trim().to_string();
+        if path.is_empty() {
+            self.rotate_set_note("rotation refused: the new seed file path is empty".into());
+            return;
+        }
+        let seed = match load_signing_seed(std::path::Path::new(&path)) {
+            Ok(seed) => seed,
+            Err(e) => {
+                self.rotate_set_note(format!("rotation plan failed: {e}"));
+                return;
+            }
+        };
+        let job = self.bundle_job();
+        let plan = plan_key_rotation(&job, public_key_for_seed(&seed));
+        if plan.is_ready() {
+            self.rotate_pending = Some((path, plan.fingerprint.clone()));
+            self.rotate_set_note(format!(
+                "{} — press Confirm rotation to execute exactly this plan (fingerprint {})",
+                plan.summary(),
+                plan.fingerprint
+            ));
+        } else {
+            self.rotate_pending = None;
+            self.rotate_set_note(plan.summary());
+        }
+    }
+    fn rotate_confirm_action(&mut self) {
+        let Some((path, fingerprint)) = self.rotate_pending.take() else {
+            self.rotate_set_note(
+                "plan the rotation first; confirm executes only a reviewed plan".into(),
+            );
+            return;
+        };
+        if path != self.rotate_path.trim() {
+            self.rotate_set_note("seed path changed since planning; plan again".into());
+            return;
+        }
+        let seed = match load_signing_seed(std::path::Path::new(&path)) {
+            Ok(seed) => seed,
+            Err(e) => {
+                self.rotate_set_note(format!("rotation failed: {e}"));
+                return;
+            }
+        };
+        let job = self.bundle_job();
+        match execute_key_rotation(&job, &seed, &fingerprint, now_unix()) {
+            Ok(report) => {
+                let mut note = report.summary();
+                if self.real {
+                    // Auto-sign custody follows, like the CLI:
+                    // persist the new seed path in the jobs file.
+                    if let Some(jobs_path) = self.jobs_path.clone() {
+                        match load_jobs_file(&jobs_path) {
+                            Ok(mut jobs) => {
+                                if let Some(stored) = jobs.iter_mut().find(|j| j.id == job.id) {
+                                    stored.signing_key_file = Some(PathBuf::from(&path));
+                                }
+                                match save_jobs_file(&jobs_path, &jobs) {
+                                    Ok(()) => note.push_str(
+                                        "; jobs file updated, auto-sign uses the new key",
+                                    ),
+                                    Err(e) => note.push_str(&format!(
+                                        "; WARNING: jobs file update failed ({e}); set signing-key-file {path} manually"
+                                    )),
+                                }
+                            }
+                            Err(e) => note.push_str(&format!(
+                                "; WARNING: jobs file reload failed ({e}); set signing-key-file {path} manually"
+                            )),
+                        }
+                    }
+                    self.refresh_real();
+                }
+                self.rotate_set_note(note);
+            }
+            Err(e) => self.rotate_set_note(format!("rotation failed: {e}")),
+        }
+    }
+
     fn open_bundle(&mut self) {
         let job = self.bundle_job();
         let snap_id = self
@@ -2615,6 +2903,8 @@ impl App {
     }
 
     fn open_manage(&mut self) {
+        self.rotate_dialog = false;
+        self.rotate_pending = None;
         self.manage_dialog = true;
         self.manage_pending = None;
         self.manage_note = String::new();
@@ -3274,6 +3564,7 @@ struct Layout {
     backup_btn: Rect,
     health_btn: Rect,
     bundle_btn: Rect,
+    rotate_btn: Rect,
     new_job_btn: Rect,
     edit_job_btn: Rect,
     toggle_job_btn: Rect,
@@ -3307,10 +3598,14 @@ fn layout(w: f32, _h: f32, job_count: usize, job_scroll: usize) -> Layout {
         restore_btn: Rect::new(688.0, 404.0, 176.0, 36.0),
         health_btn: Rect::new(876.0, 404.0, 132.0, 36.0),
         bundle_btn: Rect::new(1020.0, 404.0, 136.0, 36.0),
-        new_job_btn: Rect::new(340.0, 448.0, 170.0, 36.0),
-        edit_job_btn: Rect::new(522.0, 448.0, 160.0, 36.0),
-        toggle_job_btn: Rect::new(694.0, 448.0, 170.0, 36.0),
-        repair_btn: Rect::new(876.0, 448.0, 170.0, 36.0),
+        // Six buttons share this row since the Rotate-key
+        // (Swoop-D) and Manage (Leap-26) dialogs both landed:
+        // widths sum with 12px gaps to exactly 340..=1156.
+        new_job_btn: Rect::new(340.0, 448.0, 140.0, 36.0),
+        edit_job_btn: Rect::new(492.0, 448.0, 130.0, 36.0),
+        toggle_job_btn: Rect::new(634.0, 448.0, 140.0, 36.0),
+        repair_btn: Rect::new(786.0, 448.0, 140.0, 36.0),
+        rotate_btn: Rect::new(938.0, 448.0, 108.0, 36.0),
         manage_btn: Rect::new(1058.0, 448.0, 98.0, 36.0),
     }
 }
@@ -3658,6 +3953,14 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         app,
         text,
         &mut p,
+        l.rotate_btn,
+        &tr(&app.locale, "action.rotate_key", &[]),
+        false,
+    );
+    button(
+        app,
+        text,
+        &mut p,
         l.new_job_btn,
         &tr(&app.locale, "action.new_job", &[]),
         false,
@@ -3794,6 +4097,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     if app.manage_dialog {
         draw_manage_dialog(app, text, &mut p, w, h);
+    }
+    if app.rotate_dialog {
+        draw_rotate_dialog(app, text, &mut p, w, h);
     }
     if app.editor.is_some() {
         draw_editor(app, text, &mut p, w, h);
@@ -4690,6 +4996,145 @@ fn draw_manage_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     );
 }
 
+fn draw_rotate_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let pal = &app.pal;
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let d = bundle_dialog_rect(w, h);
+    let dw = d.width();
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    p.rounded_rect(d, 16.0, pal.dialog);
+    p.border(d, 16.0, 1.0, pal.border);
+    text.draw(
+        p,
+        &tr(&app.locale, "dialog.rotate_title", &[]),
+        d.x() + 24.0,
+        d.y() + 42.0,
+        19.0,
+        pal.text,
+    );
+    text.draw_right(
+        p,
+        &tr(&app.locale, "dialog.esc_close", &[]),
+        d.right() - 24.0,
+        d.y() + 42.0,
+        12.0,
+        pal.muted,
+    );
+    text.draw(
+        p,
+        &text.fit(&app.rotate_job_line(), 13.0, dw - 48.0),
+        d.x() + 24.0,
+        d.y() + 74.0,
+        13.0,
+        pal.text,
+    );
+    let note = tr(&app.locale, "rotate.note", &[]);
+    let mut rest = note.as_str();
+    for i in 0..2 {
+        if rest.is_empty() {
+            break;
+        }
+        let line = text.fit(rest, 12.0, dw - 48.0);
+        let shown = wrap_prefix(rest, line.trim_end_matches("..."));
+        text.draw(
+            p,
+            shown,
+            d.x() + 24.0,
+            d.y() + 100.0 + i as f32 * 20.0,
+            12.0,
+            pal.muted,
+        );
+        if shown.len() >= rest.len() {
+            break;
+        }
+        rest = rest[shown.len()..].trim_start();
+    }
+    let field = bundle_field_rect(d);
+    text.draw(
+        p,
+        &tr(&app.locale, "rotate.seed_label", &[]),
+        field.x(),
+        field.y() - 10.0,
+        12.0,
+        pal.muted,
+    );
+    let focused = app.a11y.focused_id() == Some("rotate-path");
+    p.rounded_rect(field, 8.0, pal.panel_alt);
+    p.border(
+        field,
+        8.0,
+        if focused { 2.0 } else { 1.0 },
+        if focused { CRAB } else { pal.border },
+    );
+    let value = &app.rotate_path;
+    let shown = text.fit(value, 13.5, field.width() - 24.0);
+    let shown = if shown.ends_with("...") && value.len() > shown.len() {
+        let tail: String = value
+            .chars()
+            .skip(value.chars().count().saturating_sub(shown.chars().count()))
+            .collect();
+        format!("...{tail}")
+    } else {
+        shown
+    };
+    text.draw(
+        p,
+        &shown,
+        field.x() + 12.0,
+        field.center().y + 5.0,
+        13.5,
+        pal.text,
+    );
+    if focused {
+        let caret_x = field.x() + 12.0 + text.width(&shown, 13.5) + 2.0;
+        p.fill_rect(
+            Rect::new(caret_x.min(field.right() - 6.0), field.y() + 9.0, 2.0, 20.0),
+            CRAB,
+        );
+    }
+    if !app.rotate_note.is_empty() {
+        let mut rest = app.rotate_note.as_str();
+        for i in 0..4 {
+            if rest.is_empty() {
+                break;
+            }
+            let line = text.fit(rest, 12.5, dw - 48.0);
+            let shown = wrap_prefix(rest, line.trim_end_matches("..."));
+            text.draw(
+                p,
+                shown,
+                d.x() + 24.0,
+                d.y() + 238.0 + i as f32 * 20.0,
+                12.5,
+                pal.text,
+            );
+            if shown.len() >= rest.len() {
+                break;
+            }
+            rest = rest[shown.len()..].trim_start();
+        }
+    }
+    let rects = bundle_button_rects(d);
+    for (rect, label, primary) in [
+        (rects[0], "Generate new seed".to_string(), false),
+        (rects[1], tr(&app.locale, "rotate.plan", &[]), false),
+        (
+            rects[2],
+            tr(&app.locale, "rotate.confirm", &[]),
+            app.rotate_pending.is_some(),
+        ),
+        (rects[3], tr(&app.locale, "action.close", &[]), false),
+    ] {
+        button(app, text, p, rect, &label, primary);
+    }
+}
+
 fn draw_health_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let pal = &app.pal;
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
@@ -5002,6 +5447,7 @@ enum RenderState {
     ManageKeys,
     ManageShared,
     ManageOrch,
+    Rotate,
 }
 
 fn parse_render_state(v: &str) -> Option<RenderState> {
@@ -5022,6 +5468,7 @@ fn parse_render_state(v: &str) -> Option<RenderState> {
         "manage-keys" => Some(RenderState::ManageKeys),
         "manage-shared" => Some(RenderState::ManageShared),
         "manage-orch" => Some(RenderState::ManageOrch),
+        "rotate" => Some(RenderState::Rotate),
         _ => None,
     }
 }
@@ -5180,6 +5627,12 @@ fn apply_render_state(app: &mut App, state: RenderState) {
                 ManageTab::Shared => app.manage_shared_migrate(),
                 ManageTab::Orchestration => app.manage_orch_plan(false),
             }
+        }
+        RenderState::Rotate => {
+            if !app.real {
+                app.run_demo_backup();
+            }
+            app.open_rotate();
         }
         RenderState::JobsError => {
             // Fail-closed jobs-file surface: a malformed jobs
@@ -5743,11 +6196,13 @@ fn main() {
         if args.sign_manifest.is_some()
             || args.sign_all_manifests.is_some()
             || args.verify_signatures.is_some()
+            || args.rotate_signing_key_plan.is_some()
+            || args.rotate_signing_key.is_some()
         {
             // Leap-23 signed manifests: explicit CLI signing
             // with a seed file (never through the agent), and
             // verification against trusted public keys.
-            let jobs = match load_jobs_file(path) {
+            let mut jobs = match load_jobs_file(path) {
                 Ok(jobs) => jobs,
                 Err(e) => fail(e),
             };
@@ -5793,6 +6248,62 @@ fn main() {
                 Ok(seed) => seed,
                 Err(e) => fail(e),
             };
+            if args.rotate_signing_key_plan.is_some() || args.rotate_signing_key.is_some() {
+                // Swoop-D key rotation: plan prints the
+                // fingerprint; execute confirms it, re-signs,
+                // verifies, and repoints auto-sign custody.
+                let (job_id, fingerprint) = match &args.rotate_signing_key {
+                    Some(spec) => match spec.rsplit_once(':') {
+                        Some((id, fp)) if !id.is_empty() && !fp.is_empty() => {
+                            (id.to_string(), Some(fp.to_string()))
+                        }
+                        _ => {
+                            eprintln!("crabby-backup: --rotate-signing-key needs <job-id>:<fingerprint> from --rotate-signing-key-plan");
+                            std::process::exit(2);
+                        }
+                    },
+                    None => (args.rotate_signing_key_plan.clone().unwrap(), None),
+                };
+                let job = find_job(&job_id).clone();
+                let plan = plan_key_rotation(&job, public_key_for_seed(&seed));
+                print!("{}", plan.plan_text());
+                let Some(fingerprint) = fingerprint else {
+                    if plan.is_ready() {
+                        println!(
+                            "plan only: nothing re-signed; execute with --rotate-signing-key {}:{} --signing-key-file {seed_path}",
+                            job.id, plan.fingerprint
+                        );
+                    } else {
+                        std::process::exit(1);
+                    }
+                    return;
+                };
+                match execute_key_rotation(&job, &seed, &fingerprint, now_unix()) {
+                    Ok(report) => {
+                        println!("{}", report.summary());
+                        // Auto-sign custody follows the rotation:
+                        // point the job at the new seed file.
+                        if let Some(stored) = jobs.iter_mut().find(|j| j.id == job.id) {
+                            stored.signing_key_file = Some(std::path::PathBuf::from(seed_path));
+                        }
+                        match save_jobs_file(path, &jobs) {
+                            Ok(()) => println!(
+                                "jobs file updated: {} auto-signs with the new key from now on",
+                                job.id
+                            ),
+                            Err(e) => {
+                                eprintln!(
+                                    "crabby-backup: rotation done, but updating the jobs file failed: {e}; set signing-key-file {seed_path} for {} manually",
+                                    job.id
+                                );
+                                std::process::exit(1);
+                            }
+                        }
+                    }
+                    Err(e) => fail(e),
+                }
+                return;
+            }
             if let Some(spec) = &args.sign_manifest {
                 let Some((job_id, snapshot_id)) = spec.split_once(':') else {
                     eprintln!("crabby-backup: --sign-manifest needs <job-id>:<snapshot-id>");

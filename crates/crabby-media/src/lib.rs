@@ -140,6 +140,7 @@ pub mod output;
 pub mod persist;
 pub mod player;
 pub mod playlist;
+pub mod playlist_io;
 pub mod resample;
 pub mod settings;
 pub mod silk;
@@ -248,6 +249,11 @@ pub use persist::{
 };
 pub use player::{AudioOutput, OutputBackend, PlaybackState, Player, RepeatMode, StubOutput};
 pub use playlist::{Playlist, RecentlyPlayed};
+pub use playlist_io::{
+    export_m3u, export_pls, normalize_path, parse_m3u, parse_playlist, parse_pls,
+    playlist_from_import, relative_path, resolve_import, ExportReport, ImportReport,
+    ParsedPlaylist, PlaylistEntry, PlaylistFormat, MAX_PLAYLIST_BYTES, MAX_PLAYLIST_ENTRIES,
+};
 pub use resample::Resampler;
 pub use settings::{EqPreset, MediaSettings, NormalizeMode, OutputSink};
 pub use silk::{

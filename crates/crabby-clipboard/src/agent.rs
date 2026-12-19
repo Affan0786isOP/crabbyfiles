@@ -42,9 +42,11 @@ use crate::bundle::{
 use crate::capture::{simulate_capture, CaptureConfig, CaptureReport, Observation};
 use crate::collections::{diff_entries, ranked_search, DiffLine, RankedHit};
 use crate::convert::{convert_entry_value, ValueKind};
+use crate::dlp::{preset_policy, simulate_policy, Channel, Destination, DlpSimulation};
 use crate::exchange::{export_history, import_into, ExportFormat, ImportReport};
 use crate::fingerprint::{dedupe_clusters, ClusterReport, DEFAULT_CLUSTER_THRESHOLD};
 use crate::forensics::{reconstruct_timeline, ForensicConfig, TimelineReport};
+use crate::frecency::{rank_frecency, FrecencyWeights, RankedEntry};
 use crate::grid::{convert_entry_grid, GridConversion, GridFormat};
 use crate::insights::{
     conversion_report_for_entry, explain_match, explain_query, history_report, near_duplicates,
@@ -53,6 +55,7 @@ use crate::insights::{
 };
 use crate::interchange::{parse_cf_html, CfHtml};
 use crate::journal::{plan_bulk, BulkAction, BulkPlan};
+use crate::langdetect::{analyze_entry, LanguageReport};
 use crate::metrics::{entry_metrics, TextMetrics};
 use crate::mime::{negotiate_mime, NegotiatedMime};
 use crate::model::RetentionPolicy;
@@ -68,6 +71,9 @@ use crate::share::{
     expand_template, negotiate_format, plan_import_conflicts, redact_entry, ImportCandidate,
     ImportConflictPolicy, ImportPlan, NegotiatedPayload, RedactionPolicy, RedactionReport,
     TargetCaps,
+};
+use crate::storage::{
+    plan_quota, plan_storage, ChunkConfig, EvictionPolicy, QuotaPlan, StoragePlan, TierPolicy,
 };
 use crate::transform::{parse_pipeline, preview_pipeline, PipelinePreview};
 use crate::vault::{redaction_plan_for_entry, RedactionPlan};
@@ -609,6 +615,34 @@ impl AgentApi {
             ActionInfo {
                 name: "capture_simulate",
                 description: "Leap-10 watcher policy simulation over an observation stream; sensitive observations withheld, decisions carry no text",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "storage_plan",
+                description: "Leap-11 content-addressed storage + quota eviction plan (chunking/dedupe, tiers); sensitive entries excluded from every total",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "dlp_simulate",
+                description: "Leap-11 data-loss-prevention policy simulation for a destination/channel; sensitive entries always block and are not counted",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "frecency_rank",
+                description: "Leap-11 frecency ranking (recency/frequency/pin/kind) with factor explanations; sensitive entries never ranked",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "language_report",
+                description: "Leap-11 script/language/directionality report for one entry; sensitive entries refused",
                 allowed: self.permissions.can_read,
                 requires_confirmation: false,
                 reason: read_reason.clone(),
@@ -1965,6 +1999,174 @@ impl AgentApi {
         })
     }
 
+    /// Leap-11 storage + quota planning under default
+    /// chunk/tier policies. Read-gated; sensitive
+    /// entries are excluded from every total and never
+    /// appear in the eviction list.
+    pub fn storage_plan(
+        &mut self,
+        quota_bytes: u64,
+        eviction_token: &str,
+        now: i64,
+    ) -> Result<(StoragePlan, QuotaPlan), String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "storage_plan",
+                "no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        let Some(policy) = EvictionPolicy::from_token(eviction_token) else {
+            self.log(
+                now,
+                "storage_plan",
+                "bad eviction policy".into(),
+                false,
+                "no state changed",
+            );
+            return Err("unknown eviction policy".into());
+        };
+        let storage = plan_storage(
+            &self.history,
+            &ChunkConfig::default(),
+            &TierPolicy::default(),
+            now,
+        )
+        .map_err(|e| {
+            self.log(
+                now,
+                "storage_plan",
+                "refused".into(),
+                false,
+                "no state changed",
+            );
+            e
+        })?;
+        Ok((storage, plan_quota(&self.history, quota_bytes, policy)))
+    }
+
+    /// Leap-11 DLP simulation of a preset policy for one
+    /// destination/channel. Read-gated; sensitive
+    /// entries always block and are not counted.
+    pub fn dlp_simulate(
+        &mut self,
+        preset_token: &str,
+        destination_token: &str,
+        channel_token: &str,
+        now: i64,
+    ) -> Result<DlpSimulation, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "dlp_simulate",
+                "no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        let (Some(policy), Some(destination), Some(channel)) = (
+            preset_policy(preset_token),
+            Destination::from_token(destination_token),
+            Channel::from_token(channel_token),
+        ) else {
+            self.log(
+                now,
+                "dlp_simulate",
+                "bad preset/destination/channel".into(),
+                false,
+                "no state changed",
+            );
+            return Err("unknown DLP preset, destination or channel".into());
+        };
+        Ok(simulate_policy(
+            &policy,
+            &self.history,
+            destination,
+            channel,
+        ))
+    }
+
+    /// Leap-11 frecency ranking under a named weight
+    /// profile. Read-gated; sensitive entries are never
+    /// ranked or counted.
+    pub fn frecency_rank(
+        &mut self,
+        profile_token: &str,
+        limit: usize,
+        now: i64,
+    ) -> Result<Vec<RankedEntry>, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "frecency_rank",
+                "no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        let Some(weights) = FrecencyWeights::from_token(profile_token) else {
+            self.log(
+                now,
+                "frecency_rank",
+                "bad profile".into(),
+                false,
+                "no state changed",
+            );
+            return Err("unknown frecency profile".into());
+        };
+        rank_frecency(&self.history, &weights, now, limit).map_err(|e| {
+            self.log(
+                now,
+                "frecency_rank",
+                "refused".into(),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
+    /// Leap-11 script/language report for one entry.
+    /// Read-gated; sensitive entries refused, refusals
+    /// audited with the entry id only.
+    pub fn language_report(&mut self, id: u64, now: i64) -> Result<LanguageReport, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "language_report",
+                format!("entry {id}: no read permission"),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read clipboard history".into());
+        }
+        let Some(entry) = self.history.get(id).cloned() else {
+            self.log(
+                now,
+                "language_report",
+                format!("no entry {id}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no entry with id {id}"));
+        };
+        analyze_entry(&entry).map_err(|e| {
+            self.log(
+                now,
+                "language_report",
+                format!("entry {id}: refused"),
+                false,
+                "no state changed",
+            );
+            e
+        })
+    }
+
     pub fn audit(&self) -> &[AuditEntry] {
         &self.audit
     }
@@ -2973,5 +3175,65 @@ mod tests {
         assert!(denied.query_search("invoice", 300).is_err());
         assert!(denied.bulk_plan(&[note_id], "pin", 301).is_err());
         assert!(denied.capture_simulate(&[], 302).is_err());
+    }
+    #[test]
+    fn leap11_verbs_read_gated_and_sensitive_withheld() {
+        let mut history = History::new(50);
+        let note_id = match history.add(
+            "the and of to in is you that it for the meeting",
+            Source::Manual,
+            100,
+        ) {
+            AddOutcome::Added(id) => id,
+            other => panic!("add failed: {other:?}"),
+        };
+        let secret_id = match history.add("password: hunter2secret", Source::Manual, 101) {
+            AddOutcome::Added(id) => id,
+            other => panic!("add failed: {other:?}"),
+        };
+        let mut api = AgentApi::new(history, AgentPermissions::default());
+        let (storage, quota) = api.storage_plan(0, "oldest-first", 200).unwrap();
+        assert_eq!(storage.entries, 1);
+        assert!(!quota.evict_ids.contains(&secret_id));
+        assert!(api.storage_plan(0, "explode", 201).is_err());
+        let sim = api
+            .dlp_simulate("balanced", "public-web", "paste", 202)
+            .unwrap();
+        assert_eq!(sim.evaluated, 1);
+        assert!(api
+            .dlp_simulate("nope", "public-web", "paste", 203)
+            .is_err());
+        let ranked = api.frecency_rank("balanced", 10, 204).unwrap();
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].id, note_id);
+        assert!(api.frecency_rank("nope", 10, 205).is_err());
+        let report = api.language_report(note_id, 206).unwrap();
+        assert_eq!(report.guess.language.token(), "en");
+        assert!(api.language_report(secret_id, 207).is_err());
+        assert!(api.language_report(999, 208).is_err());
+        for name in [
+            "storage_plan",
+            "dlp_simulate",
+            "frecency_rank",
+            "language_report",
+        ] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        let mut denied = AgentApi::new(
+            History::new(10),
+            AgentPermissions {
+                can_read: false,
+                ..AgentPermissions::default()
+            },
+        );
+        assert!(denied.storage_plan(0, "oldest-first", 300).is_err());
+        assert!(denied
+            .dlp_simulate("balanced", "public-web", "paste", 301)
+            .is_err());
+        assert!(denied.frecency_rank("balanced", 5, 302).is_err());
+        assert!(denied.language_report(note_id, 303).is_err());
     }
 }

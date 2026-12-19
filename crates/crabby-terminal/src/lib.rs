@@ -8,11 +8,13 @@
 //! The PTY layer here is profile-aware (program + args), which the
 //! embedded pane's fixed-shell spawn is not.
 
+pub mod a11y_buffer;
 pub mod agent;
 pub mod announce;
 pub mod bookmarks;
 pub mod capabilities;
 pub mod charset;
+pub mod color_quantize;
 pub mod color_scheme;
 pub mod command_analytics;
 pub mod compose;
@@ -23,9 +25,11 @@ pub mod history_analytics;
 pub mod host_osc;
 pub mod i18n;
 pub mod image_plan;
+pub mod ime_plan;
 pub mod input;
 pub mod keybindings;
 pub mod keyboard;
+pub mod link_policy;
 pub mod links;
 pub mod macro_plan;
 pub mod mode_report;
@@ -40,6 +44,7 @@ pub mod prompt_theme;
 pub mod recording;
 pub mod regex;
 pub mod remote_session;
+pub mod scrollback_index;
 pub mod search;
 pub mod selection;
 pub mod session;

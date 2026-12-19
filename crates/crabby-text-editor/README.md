@@ -308,6 +308,36 @@ cargo run -p crabby-text-editor -- [--locale en|es|fr|de] [FILE...]
   (all body grant, counts-only audit): `merge3_tabs`,
   `table_schema_tab`, `heading_report_tab`,
   `multi_plan_tab`.
+- **Links, annotations, colours, concordance, a11y
+  (Leap-11)** (`src/links.rs`, `src/annotations.rs`,
+  `src/colors.rs`, `src/concordance.rs`, `src/a11y.rs`):
+  pure-logic models, not yet GUI surfaces. The link audit
+  extracts inline/image/reference/footnote/autolink/bare
+  links outside code and flags undefined or unused
+  references, duplicate definitions, unsafe schemes, empty
+  targets, missing alt text and malformed percent-escapes,
+  with a host census. The annotation index parses
+  TODO/FIXME/HACK/BUG/NOTE/XXX markers in comments with
+  owner, priority (`p0`–`p3` or bangs) and validated due
+  dates, and renders an overdue-first triage list. The
+  colour model parses hex/rgb/hsl/named literals (rejecting
+  out-of-range components), converts between notations,
+  computes WCAG luminance/contrast verdicts, composites
+  alpha, scans documents for literals (named colours opt-in)
+  and rewrites them to a chosen notation. The concordance
+  computes word frequencies with type/hapax stats, n-grams
+  that respect sentence boundaries, KWIC lines,
+  collocations, dispersion and signed log-likelihood (G²)
+  keyness against a reference text. The accessibility model
+  verbalizes text at three verbosity levels (punctuation
+  names, capital indication, number spelling), builds a
+  screen-reader reading order over Markdown blocks, audits
+  for missing alt text / vague link text / empty headings /
+  shouting paragraphs / headerless tables, and announces
+  caret, selection and severity-ordered diagnostics. Agent
+  verbs (all body grant, counts-only audit):
+  `link_audit_tab`, `annotation_report_tab`,
+  `color_scan_tab`, `a11y_audit_tab`.
 - **File-size cap**: open, session-restore and external-change
   reload read through a 32 MiB capped reader; a larger file
   is refused whole with an honest status, never truncated

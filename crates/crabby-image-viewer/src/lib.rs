@@ -26,8 +26,9 @@
 //!   JPEG/PNG/WebP containers.
 //! - [`tools`]: duplicate detection with keeper recommendation,
 //!   batch export and contact sheets (Leap-3 library tools).
-//! - [`tiff`]: baseline TIFF decoding (strips/tiles,
-//!   LZW/PackBits/Deflate, palette/gray/RGB/CMYK, every page of
+//! - [`tiff`]: TIFF/BigTIFF decoding (strips/tiles,
+//!   LZW/PackBits/Deflate/JPEG, predictors 1/2/3,
+//!   palette/gray/RGB/CMYK/YCbCr/CIELAB, every page of
 //!   multi-page files).
 //!
 //! The binary (`src/main.rs`) is the chrome: toolbar, filmstrip,
@@ -58,7 +59,7 @@ pub mod view;
 pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AnalysisReport,
     AuditEntry as AgentAuditEntry, EditOutcome, ExifReport, HealthReport, ImageSummary,
-    MetadataReport, ViewState,
+    MetadataReport, StripOutcome, ViewState,
 };
 pub use analysis::{
     analyze, duplicate_groups, hamming, similarity_label, ImageAnalysis, PaletteColor,
@@ -78,15 +79,18 @@ pub use filters::{
     resize_image, Filter, Resample,
 };
 pub use formats::{
-    decode_farbfeld, decode_ico, decode_pam, decode_pfm, decode_qoi, decode_tga, encode_qoi,
-    is_farbfeld, is_ico, is_pam, is_pfm, is_qoi, is_tga,
+    decode_farbfeld, decode_ico, decode_pam, decode_pfm, decode_qoi, decode_tga, encode_gif,
+    encode_qoi, encode_tga, is_farbfeld, is_ico, is_pam, is_pfm, is_qoi, is_tga,
 };
 pub use gallery::{is_image_path, scan_gallery, scan_gallery_capped, Gallery, MAX_GALLERY};
 pub use jpeg_encode::{
     encode_jpeg, encode_jpeg_with_options, JpegOptions, JpegSubsampling, DEFAULT_JPEG_QUALITY,
 };
 pub use library::{Album, AlbumKind, PhotoEntry, PhotoLibrary, PhotoQuery, PhotoSort};
-pub use metadata::{parse_xmp, xmp_metadata, XmpMetadata};
+pub use metadata::{
+    iptc_metadata, parse_iim, parse_xmp, strip_metadata, xmp_metadata, IptcMetadata, StripReport,
+    XmpMetadata,
+};
 pub use prefs::{default_prefs_path, ViewerPrefs};
 pub use recents::{default_recents_path, Recents, MAX_RECENTS};
 pub use tiff::{decode_tiff, decode_tiff_page, is_tiff, tiff_info, tiff_page_info, TiffInfo};

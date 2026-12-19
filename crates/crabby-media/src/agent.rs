@@ -32,6 +32,9 @@ use std::path::PathBuf;
 use crate::library::{Library, Query, ScanOptions, ScanReport};
 use crate::player::Player;
 use crate::playlist::{Playlist, RecentlyPlayed};
+use crate::playlist_io::{
+    export_m3u, export_pls, parse_playlist, playlist_from_import, resolve_import, PlaylistFormat,
+};
 
 /// Audit log cap; oldest entries drop past this.
 pub const MAX_AUDIT_ENTRIES: usize = 4096;
@@ -203,6 +206,64 @@ impl AgentApi {
         })
     }
 
+    /// Import M3U/PLS text as a new playlist, resolved against
+    /// the library. Missing/remote entries are reported, never
+    /// fetched or faked. Control + confirmation (adds state).
+    pub fn import_playlist(
+        &mut self,
+        name: &str,
+        text: &str,
+        format: PlaylistFormat,
+        base_dir: &std::path::Path,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.gate("import_playlist", confirmed, now)?;
+        let parsed = parse_playlist(text, format);
+        let report = resolve_import(&parsed, base_dir, &self.library);
+        let playlist = playlist_from_import(name, &parsed, &report);
+        let summary = format!("{}: {}", playlist.name, report.summary());
+        self.playlists.push(playlist);
+        self.log(
+            now,
+            "import_playlist",
+            summary.clone(),
+            true,
+            "delete the playlist to undo",
+        );
+        Ok(summary)
+    }
+
+    /// Export a playlist as M3U8/PLS text. The text contains
+    /// filesystem paths, so this is a control verb (audited),
+    /// not a read verb: read grants never leak folder layout.
+    pub fn export_playlist(
+        &mut self,
+        name: &str,
+        format: PlaylistFormat,
+        now: i64,
+    ) -> Result<String, String> {
+        self.gate_control("export_playlist", now)?;
+        let playlist = self
+            .playlists
+            .iter()
+            .find(|p| p.name == name)
+            .ok_or_else(|| format!("no playlist named {name:?}"))?
+            .clone();
+        let report = match format {
+            PlaylistFormat::M3u => export_m3u(&playlist, &self.library, None),
+            PlaylistFormat::Pls => export_pls(&playlist, &self.library, None),
+        };
+        self.log(
+            now,
+            "export_playlist",
+            format!("{name}: {} tracks exported with paths", report.written),
+            true,
+            "paths were disclosed to the agent",
+        );
+        Ok(report.text)
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read_reason = if self.permissions.can_read {
             "allowed".to_string()
@@ -325,6 +386,20 @@ impl AgentApi {
             mk(
                 "bookmark",
                 "Add a bookmark at a position on a track; returns all bookmarks",
+                self.permissions.can_control,
+                false,
+                control_reason.clone(),
+            ),
+            mk(
+                "import_playlist",
+                "Import M3U/PLS text as a playlist (missing/remote reported)",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
+                "export_playlist",
+                "Export a playlist as M3U8/PLS text (contains paths, audited)",
                 self.permissions.can_control,
                 false,
                 control_reason.clone(),

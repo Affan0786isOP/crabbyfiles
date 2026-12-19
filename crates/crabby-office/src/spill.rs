@@ -31,14 +31,13 @@
 //!   delimiter strings are ignored (Excel refuses them; here
 //!   a formula built from empty cells still splits on the
 //!   other delimiter rather than failing whole).
-//! - `RANDARRAY`/`LINEST` (Leap-26): the sheet supplies a
-//!   volatile seed (OS time + process + per-recalc generation,
-//!   stable within one recalc so anchor/ghosts/dependents
-//!   agree); this module only expands it deterministically.
-//!   `LINEST` is ordinary least squares over the normal
-//!   equations; a singular (collinear) design is `#NUM!`
-//!   where Excel silently drops a column — refusing is the
-//!   honest subset, said in GAPS.md.
+//! - `RANDARRAY` (Leap-26): the sheet supplies a volatile
+//!   seed (OS time + process + per-recalc generation, stable
+//!   within one recalc so anchor/ghosts/dependents agree);
+//!   this module only expands it deterministically.
+//!   `LINEST`/`TREND` delegate to [`crate::regress`]
+//!   (Swoop-D unified model; collinear variables drop
+//!   Excel-style).
 //!
 //! Caps: one spill is at most [`MAX_SPILL_CELLS`] cells, the
 //! same bound range expansion already uses.
@@ -573,76 +572,17 @@ pub fn mode_mult(array: &ArrayGrid) -> Result<ArrayGrid, String> {
     )
 }
 
-/// `TREND(known_y, [known_x], [new_x])`: least-squares line
-/// over the numeric pairs, predicted at each `new_x` (or at
-/// `known_x` when omitted), spilled in `known_y`'s shape
-/// direction (column in, column out).
+/// `TREND(known_y, [known_x], [new_x])`: least-squares
+/// prediction, delegated to [`crate::regress`] (Swoop-D
+/// multi-variable model; Leap-25 was single-variable and
+/// silently dropped non-numeric pairs — Excel is strict, and
+/// so is this now: text/blank data is `#VALUE!`).
 pub fn trend(
     known_y: &ArrayGrid,
     known_x: Option<&ArrayGrid>,
     new_x: Option<&ArrayGrid>,
 ) -> Result<ArrayGrid, String> {
-    let ys: Vec<f64> = known_y
-        .flatten()
-        .iter()
-        .filter_map(|v| match v {
-            CellValue::Number(n) => Some(*n),
-            _ => None,
-        })
-        .collect();
-    let xs: Vec<f64> = match known_x {
-        Some(g) => g
-            .flatten()
-            .iter()
-            .filter_map(|v| match v {
-                CellValue::Number(n) => Some(*n),
-                _ => None,
-            })
-            .collect(),
-        None => (1..=ys.len()).map(|i| i as f64).collect(),
-    };
-    if ys.len() != xs.len() || ys.is_empty() {
-        return Err("#REF!".into());
-    }
-    let n = ys.len() as f64;
-    let (mx, my) = (xs.iter().sum::<f64>() / n, ys.iter().sum::<f64>() / n);
-    let sxx: f64 = xs.iter().map(|x| (x - mx).powi(2)).sum();
-    if sxx == 0.0 {
-        return Err("#DIV/0!".into());
-    }
-    let slope: f64 = xs
-        .iter()
-        .zip(&ys)
-        .map(|(x, y)| (x - mx) * (y - my))
-        .sum::<f64>()
-        / sxx;
-    let intercept = my - slope * mx;
-    let at: Vec<f64> = match new_x {
-        Some(g) => {
-            let mut out = Vec::new();
-            for v in g.flatten() {
-                match v {
-                    CellValue::Number(x) => out.push(x),
-                    CellValue::Error(e) => return Err(e),
-                    _ => return Err("#VALUE!".into()),
-                }
-            }
-            out
-        }
-        None => xs,
-    };
-    if at.is_empty() {
-        return Err("#CALC!".into());
-    }
-    let predicted: Vec<CellValue> = at
-        .iter()
-        .map(|x| CellValue::Number(slope * x + intercept))
-        .collect();
-    if known_y.width() == 1 || (new_x.is_some() && new_x.unwrap().width() == 1) {
-        ArrayGrid::new(predicted.into_iter().map(|v| vec![v]).collect())
-    } else {
-        ArrayGrid::new(vec![predicted])
-    }
+    crate::regress::trend(known_y, known_x, new_x, true)
 }
 
 /// SplitMix64 stream: expands the sheet's volatile seed into
@@ -712,216 +652,20 @@ pub fn rand_array(
     ArrayGrid::new(out)
 }
 
-/// Solve `a x = b` (square, small) by Gaussian elimination
-/// with partial pivoting; also returns `a^-1` when `want_inv`
-/// (LINEST standard errors need the diagonal). Singular is
-/// `None`.
-fn solve_linear(a: &[Vec<f64>], b: &[f64], want_inv: bool) -> Option<(Vec<f64>, Vec<Vec<f64>>)> {
-    let n = b.len();
-    // Augmented matrix [a | b | I].
-    let width = n + 1 + if want_inv { n } else { 0 };
-    let mut m: Vec<Vec<f64>> = (0..n)
-        .map(|i| {
-            let mut row = vec![0.0; width];
-            row[..n].copy_from_slice(&a[i]);
-            row[n] = b[i];
-            if want_inv {
-                row[n + 1 + i] = 1.0;
-            }
-            row
-        })
-        .collect();
-    for col in 0..n {
-        let pivot = (col..n).max_by(|&x, &y| {
-            m[x][col]
-                .abs()
-                .partial_cmp(&m[y][col].abs())
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })?;
-        if m[pivot][col].abs() < 1e-12 {
-            return None;
-        }
-        m.swap(col, pivot);
-        let d = m[col][col];
-        for v in &mut m[col] {
-            *v /= d;
-        }
-        for row in 0..n {
-            if row != col && m[row][col] != 0.0 {
-                let f = m[row][col];
-                for k in 0..width {
-                    let sub = f * m[col][k];
-                    m[row][k] -= sub;
-                }
-            }
-        }
-    }
-    let x: Vec<f64> = m.iter().map(|r| r[n]).collect();
-    let inv: Vec<Vec<f64>> = if want_inv {
-        m.iter().map(|r| r[n + 1..].to_vec()).collect()
-    } else {
-        Vec::new()
-    };
-    Some((x, inv))
-}
-
-/// `LINEST(known_y, [known_x], [const], [stats])` (Leap-26):
-/// multiple linear regression by ordinary least squares.
-/// `known_y` is one column (variables are the columns of
-/// `known_x`) or one row (variables are its rows); omitted
-/// `known_x` is `1..=n`. `const = FALSE` forces the intercept
-/// to zero. Without `stats` the spill is one row:
-/// coefficients in reverse variable order, then the
-/// intercept (`m_n ... m_1, b`), as in Excel. With `stats`
-/// it is the full 5-row block (coefficients; standard
-/// errors; R-squared + standard error of y; F + degrees of
-/// freedom; regression + residual sums of squares), extra
-/// cells `#N/A`. Non-numeric or error entries refuse
-/// (`#VALUE!` / the error itself) rather than being silently
-/// dropped, and a collinear design is `#NUM!` (Excel drops a
-/// column and zeroes its coefficient; that invention is not
-/// reproduced).
+/// `LINEST(known_y, [known_x], [const], [stats])`:
+/// multiple linear regression, delegated to
+/// [`crate::regress`] (Swoop-D model, unified in the
+/// Leap-26/Swoop-D merge: coefficients reversed then
+/// intercept, Excel five-row stats block, collinear
+/// variables dropped Excel-style with coefficient/se 0 —
+/// Leap-26 refused those as `#NUM!`, Swoop-D matches Excel).
 pub fn linest(
     known_y: &ArrayGrid,
     known_x: Option<&ArrayGrid>,
     with_const: bool,
     stats: bool,
 ) -> Result<ArrayGrid, String> {
-    let num = |v: &CellValue| -> Result<f64, String> {
-        match v {
-            CellValue::Number(n) if n.is_finite() => Ok(*n),
-            CellValue::Error(e) => Err(e.clone()),
-            _ => Err("#VALUE!".into()),
-        }
-    };
-    let y_is_row = known_y.height() == 1 && known_y.width() > 1;
-    if known_y.height() > 1 && known_y.width() > 1 {
-        return Err("#VALUE!".into());
-    }
-    let ys: Vec<f64> = known_y
-        .flatten()
-        .iter()
-        .map(&num)
-        .collect::<Result<_, _>>()?;
-    let n = ys.len();
-    // Design columns, one per variable.
-    let vars: Vec<Vec<f64>> = match known_x {
-        None => vec![(1..=n).map(|i| i as f64).collect()],
-        Some(g) if y_is_row => {
-            if g.width() != n {
-                return Err("#REF!".into());
-            }
-            g.rows
-                .iter()
-                .map(|row| row.iter().map(&num).collect::<Result<Vec<_>, _>>())
-                .collect::<Result<_, _>>()?
-        }
-        Some(g) => {
-            if g.height() != n {
-                return Err("#REF!".into());
-            }
-            (0..g.width())
-                .map(|c| {
-                    g.rows
-                        .iter()
-                        .map(|row| num(&row[c]))
-                        .collect::<Result<Vec<_>, _>>()
-                })
-                .collect::<Result<_, _>>()?
-        }
-    };
-    let k = vars.len();
-    if k == 0 || n == 0 {
-        return Err("#VALUE!".into());
-    }
-    // Design matrix columns: variables, then intercept last.
-    let mut design: Vec<Vec<f64>> = vars;
-    if with_const {
-        design.push(vec![1.0; n]);
-    }
-    let p = design.len();
-    // Normal equations (X'X) beta = X'y.
-    let xtx: Vec<Vec<f64>> = (0..p)
-        .map(|i| {
-            (0..p)
-                .map(|j| design[i].iter().zip(&design[j]).map(|(a, b)| a * b).sum())
-                .collect()
-        })
-        .collect();
-    let xty: Vec<f64> = design
-        .iter()
-        .map(|col| col.iter().zip(&ys).map(|(a, b)| a * b).sum())
-        .collect();
-    let (beta, inv) = solve_linear(&xtx, &xty, stats).ok_or_else(|| "#NUM!".to_string())?;
-    // Excel order: last variable first, intercept last (a
-    // forced-zero intercept still shows, as 0).
-    let mut coefs: Vec<f64> = beta[..k].iter().rev().copied().collect();
-    coefs.push(if with_const { beta[k] } else { 0.0 });
-    let coef_row: Vec<CellValue> = coefs.iter().map(|v| CellValue::Number(*v)).collect();
-    if !stats {
-        return ArrayGrid::new(vec![coef_row]);
-    }
-    let fitted: Vec<f64> = (0..n)
-        .map(|i| design.iter().zip(&beta).map(|(col, b)| col[i] * b).sum())
-        .collect();
-    let ss_res: f64 = ys.iter().zip(&fitted).map(|(y, f)| (y - f).powi(2)).sum();
-    // With a forced-zero intercept Excel's sums of squares are
-    // about zero, not about the mean.
-    let ss_tot: f64 = if with_const {
-        let mean = ys.iter().sum::<f64>() / n as f64;
-        ys.iter().map(|y| (y - mean).powi(2)).sum()
-    } else {
-        ys.iter().map(|y| y.powi(2)).sum()
-    };
-    let ss_reg = ss_tot - ss_res;
-    let df = n as i64 - p as i64;
-    let na = || CellValue::Error("#N/A".into());
-    let width = k + 1;
-    let pad = |mut row: Vec<CellValue>| -> Vec<CellValue> {
-        while row.len() < width {
-            row.push(na());
-        }
-        row
-    };
-    let (r2, se_y, f_stat, se_row) = if df > 0 {
-        let mse = ss_res / df as f64;
-        let se_y = mse.sqrt();
-        let mut ses: Vec<f64> = (0..k)
-            .rev()
-            .map(|i| (mse * inv[i][i].max(0.0)).sqrt())
-            .collect();
-        ses.push(if with_const {
-            (mse * inv[k][k].max(0.0)).sqrt()
-        } else {
-            0.0
-        });
-        let r2 = if ss_tot > 0.0 { ss_reg / ss_tot } else { 0.0 };
-        // F = (ss_reg / k) / mse; a perfect fit has no finite
-        // F, reported as #DIV/0! rather than an invented huge
-        // number.
-        let f = if mse > 0.0 {
-            CellValue::Number((ss_reg / k as f64) / mse)
-        } else {
-            CellValue::Error("#DIV/0!".into())
-        };
-        (
-            CellValue::Number(r2),
-            CellValue::Number(se_y),
-            f,
-            ses.into_iter().map(CellValue::Number).collect::<Vec<_>>(),
-        )
-    } else {
-        // No residual degrees of freedom: Excel shows #N/A
-        // for the inferential rows.
-        (na(), na(), na(), vec![na(); width])
-    };
-    ArrayGrid::new(vec![
-        coef_row,
-        pad(se_row),
-        pad(vec![r2, se_y]),
-        pad(vec![f_stat, CellValue::Number(df as f64)]),
-        pad(vec![CellValue::Number(ss_reg), CellValue::Number(ss_res)]),
-    ])
+    crate::regress::linest(known_y, known_x, with_const, stats)
 }
 
 /// Split `text` on any of `delims` (longest match wins at
@@ -1042,6 +786,11 @@ pub fn is_spill_function(name: &str) -> bool {
             | "TREND"
             | "RANDARRAY"
             | "LINEST"
+            | "LOGEST"
+            | "GROWTH"
+            | "MMULT"
+            | "MINVERSE"
+            | "MDETERM"
     )
 }
 
@@ -1416,12 +1165,27 @@ mod tests {
             displays(&linest(&yr, Some(&xr), false, false).unwrap()),
             vec![vec!["2", "0"]]
         );
-        // Collinear design refuses; shape mismatch is #REF!;
-        // text refuses instead of dropping the pair.
+        // Collinear design drops the redundant variable
+        // Excel-style (Swoop-D unified model; Leap-26 refused
+        // as #NUM!): x2 = 2*x1, y = 2*x1, so one coefficient
+        // is 0 and the other carries the fit (order reversed:
+        // m2, m1, b). Shape mismatch is #REF!; text refuses
+        // instead of dropping the pair.
         let xc = nums(vec![vec![1.0, 2.0], vec![2.0, 4.0], vec![3.0, 6.0]]);
-        assert_eq!(
-            linest(&y3, Some(&xc), true, false),
-            Err("#NUM!".to_string())
+        let dropped = linest(&y3, Some(&xc), true, false).unwrap();
+        let vals: Vec<f64> = dropped.rows[0]
+            .iter()
+            .map(|v| match v {
+                CellValue::Number(n) => *n,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(vals.len(), 3);
+        assert!(vals[2].abs() < 1e-9, "intercept 0: {vals:?}");
+        assert!(
+            (vals[0].abs() < 1e-9 && (vals[1] - 2.0).abs() < 1e-9)
+                || ((vals[0] - 1.0).abs() < 1e-9 && vals[1].abs() < 1e-9),
+            "one collinear coefficient drops to 0: {vals:?}"
         );
         assert_eq!(
             linest(&y3, Some(&nums(vec![vec![1.0]])), true, false),

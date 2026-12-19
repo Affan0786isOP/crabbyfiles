@@ -76,6 +76,14 @@
 //! policy, analog hand geometry and SMPTE timecode, and
 //! ISO 8601 interval / repeating-interval expansion.
 //!
+//! Leap-11 adds `leap11`: historical chronology (cutovers,
+//! Old Style/New Style, dual dating, computus elements, era
+//! years, Roman dates), recurring meeting-time fairness
+//! rotation, calendar conflict-resolution planning,
+//! focus-protocol day planning, accessibility announcements
+//! (verbosity, chimes, Braille, haptics, Morse), and
+//! temporal/planetary hours with a mean moon calendar.
+//!
 //! Honest limits: DST is a current-rules engine, not a full
 //! timezone database (see `dst`), alarms ring only while the
 //! app runs, a focus phase that ends while the app is closed
@@ -86,6 +94,7 @@ pub mod agent;
 pub mod analytics;
 pub mod dst;
 pub mod leap10;
+pub mod leap11;
 pub mod leap6;
 pub mod leap7;
 pub mod leap8;
@@ -249,4 +258,28 @@ pub use leap10::{
     DEFAULT_REMINDER_OFFSETS_SECS, KAABA_LAT_DEG, KAABA_LON_DEG, MAX_ABBREV_CHARS, MAX_CHECKPOINTS,
     MAX_EVENTS, MAX_EVENT_NAME_CHARS, MAX_EVENT_TASKS, MAX_LAP_SAMPLES, MAX_PRAYER_CALENDAR_DAYS,
     MAX_ROSTER_SHIFTS, MAX_ZONE_ERAS, SAMPLE_ZONE_HISTORIES, TZ_ABBREVIATIONS,
+};
+
+pub use leap11::{
+    adaptive_focus_minutes, alertness_score, announce_countdown, announce_duration, announce_time,
+    blue_moon_months, braille_digits, braille_time, break_debt_min, brown_lunation_number,
+    chime_schedule, coalesce_announcements, computus_elements, core_overlap_minutes, cutover_for,
+    cutover_side, date_from_roman, days_to_julian_date, detect_conflicts, english_dual_year_label,
+    english_legal_year, era_years, fairness_metrics, focus_protocol, free_gaps_after,
+    full_moon_name, gnomon_angle_deg, handoff_windows, haptic_time_pattern,
+    historical_to_gregorian, interruption_recovery, is_supermoon_approx, japanese_era,
+    julian_date_to_days, julian_gregorian_offset_days, moon_phase_calendar, morse_time,
+    new_style_to_old_style, old_style_to_new_style, plan_focus_day, plan_rotation, planetary_hours,
+    planetary_ruler_at, rank_windows_by_alertness, resolve_conflicts, roman_date, roman_numeral,
+    score_slots, shadow_length, slot_pain, sundial_hour_line_deg, temporal_hours, weekday_ruler,
+    AnnounceVerbosity, CalendarCutover, Chime, ComputusElements, ConflictEvent, ConflictPlan,
+    CutoverSide, EraYears, EventConflict, EventResolution, FairnessMetrics, FairnessParticipant,
+    FocusBlockKind, FocusDayBlock, FocusDayPlan, FocusOutcome, FocusProtocol, HapticPulse,
+    InterruptionRecovery, JapaneseEra, MoonPhaseEvent, MoonQuarter, PainBreakdown,
+    PendingAnnouncement, PlanetaryHour, ResolutionAction, RomanDate, RomanMarker, RotationPlan,
+    RotationWeek, SlotCandidate, SlotScore, TemporalHours, ANOMALISTIC_MONTH_DAYS,
+    CALENDAR_CUTOVERS, CHALDEAN_ORDER, FOCUS_PROTOCOLS, JAPANESE_ERAS, MAX_ANNOUNCEMENT_BATCH,
+    MAX_ANNOUNCE_CHARS, MAX_CONFLICT_EVENTS, MAX_CONFLICT_SEARCH_NODES, MAX_EXACT_CONFLICT_EVENTS,
+    MAX_FAIRNESS_CANDIDATES, MAX_FAIRNESS_PARTICIPANTS, MAX_FOCUS_BLOCKS, MAX_FOCUS_WINDOWS,
+    MAX_MOON_PHASES, MAX_ROTATION_WEEKS, SYNODIC_MONTH_DAYS,
 };

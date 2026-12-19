@@ -141,6 +141,7 @@ pub mod agent;
 pub mod archive;
 pub mod bzip2;
 pub mod checksum;
+pub mod cleanup;
 pub mod clipboard_formats;
 pub mod containers;
 pub mod detail_columns;
@@ -220,6 +221,18 @@ pub use checksum::{
     verify_manifest, ManifestBuild, ManifestEntry, ManifestError, ManifestOptions, ManifestParse,
     SkipReason, SkippedEntry, VerifyEntry, VerifyOptions, VerifyReport, VerifyStatus,
     MANIFEST_CANDIDATES, MANIFEST_NAME,
+};
+pub use cleanup::{
+    classify_file as cleanup_classify_file, execute_cleanup, format_cleanup_report,
+    is_protected_path as cleanup_is_protected_path, scan_cleanup, scan_cleanup_with,
+    CategoryTotal as CleanupCategoryTotal, CleanupCandidate, CleanupCategory, CleanupEntryError,
+    CleanupError, CleanupExecution, CleanupOptions, CleanupOutcome, CleanupPlan, CleanupReport,
+    DEFAULT_LARGE_BYTES as CLEANUP_DEFAULT_LARGE_BYTES,
+    DEFAULT_LOG_AFTER_SECS as CLEANUP_DEFAULT_LOG_AFTER_SECS,
+    DEFAULT_MAX_DEPTH as CLEANUP_DEFAULT_MAX_DEPTH,
+    DEFAULT_MAX_ENTRIES as CLEANUP_DEFAULT_MAX_ENTRIES,
+    DEFAULT_MAX_PER_CATEGORY as CLEANUP_DEFAULT_MAX_PER_CATEGORY,
+    DEFAULT_STALE_AFTER_SECS as CLEANUP_DEFAULT_STALE_AFTER_SECS,
 };
 pub use dup_detect::{
     format_detect_plan_text, has_hostile_chars, is_system_path, normalize_name,
@@ -530,7 +543,7 @@ pub use volumes::{
     next_free_letter, parse_blkid_export, parse_drive_letter, parse_fstab, parse_mount_flags,
     parse_mountinfo, parse_net_use, parse_proc_mounts, relabel_plan, space_state, this_pc_group,
     this_pc_volumes, unescape_octal, unmount_plan, validate_label, volume_kind_for,
-    windows_drive_kind, BlkidInfo, FstabEntry, FstabIssue, FsClass, LabelIssue, MappedDrive,
+    windows_drive_kind, BlkidInfo, FsClass, FstabEntry, FstabIssue, LabelIssue, MappedDrive,
     MountEntry, MountFlags, PlanRefusal, SpaceState, ThisPcGroup, ThisPcOptions, Volume,
     VolumeKind, VolumePlan,
 };

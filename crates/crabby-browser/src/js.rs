@@ -91,7 +91,13 @@
 //! apply immediately (`pending` false, `ready` resolved),
 //! CSS animations are not yet reflected in `getAnimations`,
 //! and there are no scroll/view timelines or pseudo-element
-//! targets. `localStorage` persists
+//! targets. The CSSOM surface is real: `getComputedStyle`
+//! (incl. `::before`/`::after`) reads the cascade with
+//! `!important` tiers and custom properties, and
+//! `element.style` is a full declaration API (`setProperty`
+//! incl. custom properties and priority, `removeProperty`,
+//! `cssText`, box-shorthand synthesis); only modeled
+//! properties serialize. `localStorage` persists
 //! per origin (see `storage`); `sessionStorage` is separate
 //! and per page load. Execution is bounded
 //! by a step budget and call-depth cap so a hostile or broken
@@ -125,6 +131,17 @@ const MAX_ARRAY: usize = 1_000_000;
 
 // ------------------------------------------------------------------ values
 
+/// Which element an `element.style` proxy addresses: an
+/// in-document child-index path, or a detached element in
+/// the interpreter's store (its style attr is real too --
+/// `createElement` + `style.setProperty` before insertion
+/// is the common pattern).
+#[derive(Clone, PartialEq, Eq)]
+pub enum StyleTarget {
+    Path(Vec<usize>),
+    Detached(usize),
+}
+
 #[derive(Clone)]
 pub enum Value {
     Undefined,
@@ -142,7 +159,7 @@ pub enum Value {
     /// interpreter's detached store) until appended.
     Detached(usize),
     /// `element.style` proxy (writes merge into the style attr).
-    Style(Vec<usize>),
+    Style(StyleTarget),
     /// `element.classList` proxy.
     ClassList(Vec<usize>),
     Document,
@@ -391,9 +408,9 @@ impl Value {
                 )
             }
             Value::Class(class) => format!("class {} {{ [crabby code] }}", class.name),
-            Value::Element(_) | Value::Detached(_) | Value::Style(_) | Value::ClassList(_) => {
-                "[object HTMLElement]".into()
-            }
+            Value::Element(_) | Value::Detached(_) => "[object HTMLElement]".into(),
+            Value::Style(_) => "[object CSSStyleDeclaration]".into(),
+            Value::ClassList(_) => "[object DOMTokenList]".into(),
             Value::Document => "[object HTMLDocument]".into(),
             Value::Window => "[object Window]".into(),
             Value::Location => "[object Location]".into(),
@@ -6641,6 +6658,334 @@ fn camel_to_kebab(name: &str) -> String {
     out
 }
 
+// ------------------------------------------------------------------
+// CSSOM inline-style declaration model (element.style).
+//
+// The style attribute text is the storage; these helpers
+// parse it into a deduped declaration list (last value wins,
+// first position kept -- the CSSStyleDeclaration update
+// rule), answer shorthand/longhand reads for the box
+// shorthands the engine models (margin/padding/inset,
+// overflow), and serialize back with `!important` intact.
+// Shorthands the engine does not expand (font, border,
+// background beyond a lone color) stay single declarations:
+// reading their longhands returns "" rather than a guess.
+
+use crate::engine::Declaration;
+
+/// Box shorthands and their longhands, in TRBL order.
+const BOX_SHORTHANDS: &[(&str, [&str; 4])] = &[
+    (
+        "margin",
+        ["margin-top", "margin-right", "margin-bottom", "margin-left"],
+    ),
+    (
+        "padding",
+        [
+            "padding-top",
+            "padding-right",
+            "padding-bottom",
+            "padding-left",
+        ],
+    ),
+    ("inset", ["top", "right", "bottom", "left"]),
+];
+
+fn box_shorthand(name: &str) -> Option<&'static [&'static str; 4]> {
+    BOX_SHORTHANDS
+        .iter()
+        .find(|(short, _)| *short == name)
+        .map(|(_, long)| long)
+}
+
+fn box_longhand_parent(name: &str) -> Option<(&'static str, usize)> {
+    for (short, longs) in BOX_SHORTHANDS {
+        if let Some(index) = longs.iter().position(|long| *long == name) {
+            return Some((short, index));
+        }
+    }
+    None
+}
+
+/// Split a declaration value on top-level whitespace
+/// (`calc(1px + 2px)` stays one token).
+fn split_css_tokens(value: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth = 0i32;
+    let mut current = String::new();
+    for ch in value.chars() {
+        match ch {
+            '(' => {
+                depth += 1;
+                current.push(ch);
+            }
+            ')' => {
+                depth -= 1;
+                current.push(ch);
+            }
+            c if c.is_whitespace() && depth <= 0 => {
+                if !current.is_empty() {
+                    out.push(std::mem::take(&mut current));
+                }
+            }
+            c => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+/// Expand a 1-4 token box value to TRBL, CSS box rules.
+fn expand_box(value: &str) -> Option<[String; 4]> {
+    let tokens = split_css_tokens(value);
+    Some(match tokens.len() {
+        1 => [
+            tokens[0].clone(),
+            tokens[0].clone(),
+            tokens[0].clone(),
+            tokens[0].clone(),
+        ],
+        2 => [
+            tokens[0].clone(),
+            tokens[1].clone(),
+            tokens[0].clone(),
+            tokens[1].clone(),
+        ],
+        3 => [
+            tokens[0].clone(),
+            tokens[1].clone(),
+            tokens[2].clone(),
+            tokens[1].clone(),
+        ],
+        4 => [
+            tokens[0].clone(),
+            tokens[1].clone(),
+            tokens[2].clone(),
+            tokens[3].clone(),
+        ],
+        _ => return None,
+    })
+}
+
+/// Collapse TRBL values to the shortest box shorthand form.
+fn collapse_box(values: &[String; 4]) -> String {
+    let [t, r, b, l] = values;
+    if t == r && r == b && b == l {
+        t.clone()
+    } else if t == b && r == l {
+        format!("{t} {r}")
+    } else if r == l {
+        format!("{t} {r} {b}")
+    } else {
+        format!("{t} {r} {b} {l}")
+    }
+}
+
+/// Parse a style attribute into the deduped declaration
+/// list CSSOM exposes.
+fn style_decls(text: &str) -> Vec<Declaration> {
+    let mut out: Vec<Declaration> = Vec::new();
+    for decl in crate::engine::parse_declarations_full(text) {
+        if let Some(slot) = out.iter_mut().find(|d| d.name == decl.name) {
+            slot.value = decl.value;
+            slot.important = decl.important;
+        } else {
+            out.push(decl);
+        }
+    }
+    out
+}
+
+fn serialize_decls(decls: &[Declaration]) -> String {
+    decls
+        .iter()
+        .map(|d| format!("{};", d.to_css()))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `getPropertyValue` semantics over the declaration list,
+/// including shorthand/longhand synthesis for the modeled
+/// box shorthands and overflow.
+fn decl_get(decls: &[Declaration], name: &str) -> String {
+    if let Some(decl) = decls.iter().find(|d| d.name == name) {
+        return decl.value.clone();
+    }
+    if let Some((short, index)) = box_longhand_parent(name) {
+        if let Some(decl) = decls.iter().find(|d| d.name == short) {
+            if let Some(values) = expand_box(&decl.value) {
+                return values[index].clone();
+            }
+        }
+    }
+    if let Some(longs) = box_shorthand(name) {
+        let mut values: [String; 4] = Default::default();
+        for (i, long) in longs.iter().enumerate() {
+            match decls.iter().find(|d| d.name == *long) {
+                Some(decl) => values[i] = decl.value.clone(),
+                None => return String::new(),
+            }
+        }
+        return collapse_box(&values);
+    }
+    match name {
+        "overflow-x" | "overflow-y" => {
+            if let Some(decl) = decls.iter().find(|d| d.name == "overflow") {
+                let tokens = split_css_tokens(&decl.value);
+                let index = if name == "overflow-x" { 0 } else { 1 };
+                return tokens
+                    .get(index)
+                    .or_else(|| tokens.first())
+                    .cloned()
+                    .unwrap_or_default();
+            }
+        }
+        "overflow" => {
+            let x = decl_get(decls, "overflow-x");
+            let y = decl_get(decls, "overflow-y");
+            if !x.is_empty() && !y.is_empty() {
+                return if x == y { x } else { format!("{x} {y}") };
+            }
+        }
+        // A lone-color `background` is a background-color;
+        // anything richer (images, gradients, position) is
+        // not synthesized.
+        "background-color" => {
+            if let Some(decl) = decls.iter().find(|d| d.name == "background") {
+                if crate::engine::CssColor::parse(&decl.value).is_some() {
+                    return decl.value.clone();
+                }
+            }
+        }
+        "background" => {
+            if let Some(decl) = decls.iter().find(|d| d.name == "background-color") {
+                return decl.value.clone();
+            }
+        }
+        _ => {}
+    }
+    String::new()
+}
+
+fn decl_priority(decls: &[Declaration], name: &str) -> &'static str {
+    let direct = decls.iter().find(|d| d.name == name);
+    let via = direct.or_else(|| {
+        box_longhand_parent(name).and_then(|(short, _)| decls.iter().find(|d| d.name == short))
+    });
+    match via {
+        Some(decl) if decl.important => "important",
+        _ => "",
+    }
+}
+
+/// Expand a stored box shorthand into its longhands in
+/// place (same position, same priority), so a longhand
+/// write/remove does not lose the other three sides.
+fn expand_stored_box(decls: &mut Vec<Declaration>, short: &str) {
+    let Some(position) = decls.iter().position(|d| d.name == short) else {
+        return;
+    };
+    let Some(longs) = box_shorthand(short) else {
+        return;
+    };
+    let decl = decls[position].clone();
+    let Some(values) = expand_box(&decl.value) else {
+        return;
+    };
+    decls.splice(
+        position..=position,
+        longs.iter().enumerate().map(|(i, long)| Declaration {
+            name: long.to_string(),
+            value: values[i].clone(),
+            important: decl.important,
+        }),
+    );
+}
+
+/// `setProperty` semantics. An empty value removes the
+/// property. Returns false for a name that is not a valid
+/// property name (the call is then a no-op, per spec).
+fn decl_set(decls: &mut Vec<Declaration>, name: &str, value: &str, important: bool) -> bool {
+    let valid = if let Some(rest) = name.strip_prefix("--") {
+        !rest.is_empty()
+            && rest
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    } else {
+        !name.is_empty()
+            && name.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+            && name.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+    };
+    if !valid {
+        return false;
+    }
+    let value = value.trim();
+    if value.is_empty() {
+        decl_remove(decls, name);
+        return true;
+    }
+    if box_shorthand(name).is_some() {
+        // Setting the shorthand replaces its longhands.
+        let longs = box_shorthand(name).unwrap();
+        decls.retain(|d| !longs.contains(&d.name.as_str()));
+    } else if let Some((short, _)) = box_longhand_parent(name) {
+        expand_stored_box(decls, short);
+    }
+    if name == "overflow" {
+        decls.retain(|d| d.name != "overflow-x" && d.name != "overflow-y");
+    } else if name == "overflow-x" || name == "overflow-y" {
+        if let Some(position) = decls.iter().position(|d| d.name == "overflow") {
+            let decl = decls[position].clone();
+            let x = decl_get(decls, "overflow-x");
+            let y = decl_get(decls, "overflow-y");
+            decls.splice(
+                position..=position,
+                [
+                    Declaration {
+                        name: "overflow-x".into(),
+                        value: x,
+                        important: decl.important,
+                    },
+                    Declaration {
+                        name: "overflow-y".into(),
+                        value: y,
+                        important: decl.important,
+                    },
+                ],
+            );
+        }
+    }
+    if let Some(slot) = decls.iter_mut().find(|d| d.name == name) {
+        slot.value = value.to_string();
+        slot.important = important;
+    } else {
+        decls.push(Declaration {
+            name: name.to_string(),
+            value: value.to_string(),
+            important,
+        });
+    }
+    true
+}
+
+/// `removeProperty` semantics: returns the old value.
+fn decl_remove(decls: &mut Vec<Declaration>, name: &str) -> String {
+    let old = decl_get(decls, name);
+    if let Some(longs) = box_shorthand(name) {
+        decls.retain(|d| d.name != name && !longs.contains(&d.name.as_str()));
+    } else if let Some((short, _)) = box_longhand_parent(name) {
+        expand_stored_box(decls, short);
+        decls.retain(|d| d.name != name);
+    } else if name == "overflow" {
+        decls.retain(|d| d.name != "overflow" && d.name != "overflow-x" && d.name != "overflow-y");
+    } else {
+        decls.retain(|d| d.name != name);
+    }
+    old
+}
+
 impl<'d> Interp<'d> {
     fn handle_element(&self, value: &Value) -> Option<Element> {
         match value {
@@ -6892,21 +7237,7 @@ impl<'d> Interp<'d> {
             }
             Value::RegExp(re) => Ok(regexp_prop(re.clone(), name)),
             Value::Element(_) | Value::Detached(_) => self.element_prop(object, name),
-            Value::Style(path) => {
-                let el = element_at(&self.doc.root, path).cloned();
-                let style = el
-                    .as_ref()
-                    .and_then(|el| el.attr("style"))
-                    .unwrap_or("")
-                    .to_string();
-                let kebab = camel_to_kebab(name);
-                let value = crate::engine::parse_declarations(&style)
-                    .into_iter()
-                    .find(|(k, _)| *k == kebab)
-                    .map(|(_, v)| v)
-                    .unwrap_or_default();
-                Ok(Value::Str(value))
-            }
+            Value::Style(target) => Ok(self.style_prop(target, name)),
             Value::ClassList(path) => Ok(class_list_prop(path.clone(), name)),
             Value::Document => Ok(self.document_prop(name)),
             Value::Window => Ok(match name {
@@ -7083,24 +7414,9 @@ impl<'d> Interp<'d> {
                 Ok(())
             }
             Value::Element(_) | Value::Detached(_) => self.set_element_prop(object, name, value),
-            Value::Style(path) => {
-                let path = path.clone();
-                if let Some(el) = element_at_mut(&mut self.doc.root, &path) {
-                    let kebab = camel_to_kebab(name);
-                    let mut decls =
-                        crate::engine::parse_declarations(el.attr("style").unwrap_or(""));
-                    decls.retain(|(k, _)| *k != kebab);
-                    let text = value.to_js_string();
-                    if !text.is_empty() {
-                        decls.push((kebab, text));
-                    }
-                    let style = decls
-                        .iter()
-                        .map(|(k, v)| format!("{k}: {v}"))
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    set_attr(el, "style", &style);
-                }
+            Value::Style(target) => {
+                let target = target.clone();
+                self.set_style_prop(&target, name, &value);
                 Ok(())
             }
             Value::Document => {
@@ -7327,6 +7643,183 @@ impl<'d> Interp<'d> {
         }
     }
 
+    /// Current inline declarations of a style proxy target.
+    fn style_decls_for(&self, target: &StyleTarget) -> Vec<Declaration> {
+        let text = match target {
+            StyleTarget::Path(path) => element_at(&self.doc.root, path)
+                .and_then(|el| el.attr("style"))
+                .unwrap_or("")
+                .to_string(),
+            StyleTarget::Detached(index) => self
+                .detached
+                .get(*index)
+                .and_then(|el| el.attr("style"))
+                .unwrap_or("")
+                .to_string(),
+        };
+        style_decls(&text)
+    }
+
+    fn write_style_decls(&mut self, target: &StyleTarget, decls: &[Declaration]) {
+        let text = serialize_decls(decls);
+        match target {
+            StyleTarget::Path(path) => {
+                if let Some(el) = element_at_mut(&mut self.doc.root, path) {
+                    set_attr(el, "style", &text);
+                }
+            }
+            StyleTarget::Detached(index) => {
+                if let Some(el) = self.detached.get_mut(*index) {
+                    set_attr(el, "style", &text);
+                }
+            }
+        }
+    }
+
+    /// `element.style.<name>` reads: the CSSStyleDeclaration
+    /// API (methods, cssText, length, indexed names,
+    /// cssFloat) plus camelCase property reads. A known but
+    /// unset property reads ""; an unknown name reads
+    /// undefined, as in browsers.
+    fn style_prop(&mut self, target: &StyleTarget, name: &str) -> Value {
+        let decls = self.style_decls_for(target);
+        match name {
+            "cssText" => return Value::Str(serialize_decls(&decls)),
+            "length" => return Value::Num(decls.len() as f64),
+            "parentRule" => return Value::Null,
+            "setProperty" => {
+                let target = target.clone();
+                return Value::native("setProperty", move |interp, _t, args| {
+                    let prop = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                    let prop = if prop.starts_with("--") {
+                        prop
+                    } else {
+                        prop.to_ascii_lowercase()
+                    };
+                    let value = args.get(1).map(|v| v.to_js_string()).unwrap_or_default();
+                    let important = args
+                        .get(2)
+                        .map(|v| v.to_js_string().eq_ignore_ascii_case("important"))
+                        .unwrap_or(false);
+                    let mut decls = interp.style_decls_for(&target);
+                    if decl_set(&mut decls, &prop, &value, important) {
+                        interp.write_style_decls(&target, &decls);
+                    }
+                    Ok(Value::Undefined)
+                });
+            }
+            "getPropertyValue" => {
+                let target = target.clone();
+                return Value::native("getPropertyValue", move |interp, _t, args| {
+                    let prop = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                    let prop = if prop.starts_with("--") {
+                        prop
+                    } else {
+                        prop.to_ascii_lowercase()
+                    };
+                    Ok(Value::Str(decl_get(
+                        &interp.style_decls_for(&target),
+                        &prop,
+                    )))
+                });
+            }
+            "getPropertyPriority" => {
+                let target = target.clone();
+                return Value::native("getPropertyPriority", move |interp, _t, args| {
+                    let prop = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                    let prop = if prop.starts_with("--") {
+                        prop
+                    } else {
+                        prop.to_ascii_lowercase()
+                    };
+                    Ok(Value::Str(
+                        decl_priority(&interp.style_decls_for(&target), &prop).into(),
+                    ))
+                });
+            }
+            "removeProperty" => {
+                let target = target.clone();
+                return Value::native("removeProperty", move |interp, _t, args| {
+                    let prop = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                    let prop = if prop.starts_with("--") {
+                        prop
+                    } else {
+                        prop.to_ascii_lowercase()
+                    };
+                    let mut decls = interp.style_decls_for(&target);
+                    let old = decl_remove(&mut decls, &prop);
+                    interp.write_style_decls(&target, &decls);
+                    Ok(Value::Str(old))
+                });
+            }
+            "item" => {
+                let target = target.clone();
+                return Value::native("item", move |interp, _t, args| {
+                    let index = args.first().map(|v| v.to_number()).unwrap_or(-1.0);
+                    let decls = interp.style_decls_for(&target);
+                    Ok(Value::Str(if index >= 0.0 {
+                        decls
+                            .get(index as usize)
+                            .map(|d| d.name.clone())
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    }))
+                });
+            }
+            _ => {}
+        }
+        if let Ok(index) = name.parse::<usize>() {
+            return match decls.get(index) {
+                Some(decl) => Value::Str(decl.name.clone()),
+                None => Value::Undefined,
+            };
+        }
+        let kebab = if name == "cssFloat" {
+            "float".to_string()
+        } else {
+            camel_to_kebab(name)
+        };
+        if crate::engine::is_known_property(&kebab) {
+            Value::Str(decl_get(&decls, &kebab))
+        } else {
+            Value::Undefined
+        }
+    }
+
+    /// `element.style.<name> = value` writes. `cssText`
+    /// replaces the whole block; a trailing `!important` in
+    /// a camelCase assignment is honored (browsers accept it
+    /// there too); empty removes. Unknown properties are
+    /// ignored, as in browsers.
+    fn set_style_prop(&mut self, target: &StyleTarget, name: &str, value: &Value) {
+        let text = value.to_js_string();
+        if name == "cssText" {
+            let decls = style_decls(&text);
+            self.write_style_decls(target, &decls);
+            return;
+        }
+        let kebab = if name == "cssFloat" {
+            "float".to_string()
+        } else {
+            camel_to_kebab(name)
+        };
+        if !crate::engine::is_known_property(&kebab) {
+            return;
+        }
+        let parsed = crate::engine::parse_declarations_full(&format!("{kebab}: {text}"));
+        let mut decls = self.style_decls_for(target);
+        match parsed.first() {
+            Some(decl) => {
+                decl_set(&mut decls, &kebab, &decl.value, decl.important);
+            }
+            None => {
+                decl_remove(&mut decls, &kebab);
+            }
+        }
+        self.write_style_decls(target, &decls);
+    }
+
     fn element_prop(&mut self, object: &Value, name: &str) -> JsResult<Value> {
         let Some(el) = self.handle_element(object) else {
             return Ok(Value::Undefined);
@@ -7364,9 +7857,10 @@ impl<'d> Interp<'d> {
                 Some(path) if path.len() > 1 => Value::Element(path[..path.len() - 1].to_vec()),
                 _ => Value::Null,
             },
-            "style" => match &path {
-                Some(path) => Value::Style(path.clone()),
-                None => Value::obj(Vec::new()),
+            "style" => match object {
+                Value::Element(path) => Value::Style(StyleTarget::Path(path.clone())),
+                Value::Detached(index) => Value::Style(StyleTarget::Detached(*index)),
+                _ => Value::obj(Vec::new()),
             },
             "classList" => match &path {
                 Some(path) => Value::ClassList(path.clone()),
@@ -14871,6 +15365,43 @@ impl<'d> Interp<'d> {
             }),
         );
         set("crypto", crypto_object());
+        // CSS namespace: escape/supports share the engine's
+        // cascade knowledge, so script agrees with @supports.
+        set(
+            "CSS",
+            Value::obj(vec![
+                (
+                    "escape".into(),
+                    Value::native("escape", |_i, _t, args| {
+                        let text = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                        Ok(Value::Str(crate::engine::css_escape(&text)))
+                    }),
+                ),
+                (
+                    "supports".into(),
+                    Value::native("supports", |_i, _t, args| {
+                        let first = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                        let value = args.get(1).map(|v| v.to_js_string());
+                        Ok(Value::Bool(crate::engine::css_supports(
+                            &first,
+                            value.as_deref(),
+                        )))
+                    }),
+                ),
+            ]),
+        );
+        set(
+            "reportError",
+            Value::native("reportError", |interp, _t, args| {
+                // Surfaced on the console channel the shell
+                // shows; no window error-event dispatch yet.
+                let value = args.first().cloned().unwrap_or(Value::Undefined);
+                interp
+                    .console
+                    .push(format!("error: {}", value.to_js_string()));
+                Ok(Value::Undefined)
+            }),
+        );
         set(
             "ArrayBuffer",
             ctor_object(
@@ -14989,6 +15520,8 @@ impl<'d> Interp<'d> {
             "TextDecoder",
             "AbortController",
             "DOMException",
+            "URLPattern",
+            "FileReader",
         ] {
             set(ctor_name, ctor_object(ctor_name, Vec::new()));
         }
@@ -15098,49 +15631,71 @@ impl<'d> Interp<'d> {
         set(
             "getComputedStyle",
             Value::native("getComputedStyle", |interp, _t, args| {
-                // Inline style plus honest defaults; the full
-                // cascade lives in the layout engine and is not
-                // exposed per-element to JS yet (labeled).
+                // The real cascade: author sheets (specificity,
+                // order, !important tiers), inline style,
+                // inheritance and custom properties, computed
+                // by the same engine code layout uses. Only
+                // modeled properties serialize; an unmodeled
+                // property reads "" via getPropertyValue and
+                // undefined via camelCase, never a fabricated
+                // initial value. The returned object is a
+                // snapshot (browsers return a live object;
+                // re-call after mutating styles).
                 let target = args.first().cloned().unwrap_or(Value::Undefined);
-                let element = match &target {
-                    Value::Element(path) => element_at(&interp.doc.root, path).cloned(),
-                    Value::Detached(index) => interp.detached.get(*index).cloned(),
+                let pseudo = args.get(1).map(|v| v.to_js_string()).unwrap_or_default();
+                let pseudo = pseudo.trim().trim_start_matches(':').to_ascii_lowercase();
+                let computed = match &target {
+                    Value::Element(path) => {
+                        if pseudo.is_empty() {
+                            crate::engine::computed_style_at(&interp.doc, path)
+                        } else if pseudo == "before" || pseudo == "after" {
+                            crate::engine::pseudo_computed_style_at(&interp.doc, path, &pseudo)
+                        } else {
+                            // Unknown pseudo-element: browsers
+                            // throw; a labeled error beats
+                            // silently returning element style.
+                            return Err(type_error(format!(
+                                "getComputedStyle: unsupported pseudo-element '::{pseudo}'"
+                            )));
+                        }
+                    }
+                    Value::Detached(index) => interp
+                        .detached
+                        .get(*index)
+                        .map(crate::engine::computed_style_detached),
                     _ => None,
                 };
-                let Some(element) = element else {
+                let Some((style, parent)) = computed else {
                     return Err(type_error(
                         "getComputedStyle: argument is not an element".into(),
                     ));
                 };
-                let mut decls: Vec<(String, String)> = vec![
-                    ("display".into(), "block".into()),
-                    ("color".into(), "rgb(0, 0, 0)".into()),
-                    ("background-color".into(), "rgba(0, 0, 0, 0)".into()),
-                    ("font-size".into(), "16px".into()),
-                    ("font-family".into(), "sans-serif".into()),
-                    ("visibility".into(), "visible".into()),
-                    ("opacity".into(), "1".into()),
-                    ("position".into(), "static".into()),
-                ];
-                for (name, value) in
-                    crate::engine::parse_declarations(element.attr("style").unwrap_or(""))
-                {
-                    if let Some(slot) = decls.iter_mut().find(|(k, _)| *k == name) {
-                        slot.1 = value;
-                    } else {
-                        decls.push((name, value));
-                    }
-                }
+                let decls = crate::engine::serialize_computed_style(&style, &parent);
                 let mut pairs: Vec<(String, Value)> = Vec::new();
                 for (name, value) in &decls {
-                    pairs.push((kebab_to_camel(name), Value::Str(value.clone())));
+                    if !name.starts_with("--") {
+                        pairs.push((kebab_to_camel(name), Value::Str(value.clone())));
+                    }
+                }
+                // cssFloat aliases float.
+                if let Some((_, value)) = decls.iter().find(|(k, _)| k == "float") {
+                    pairs.push(("cssFloat".into(), Value::Str(value.clone())));
+                }
+                for (index, (name, _)) in decls.iter().enumerate() {
+                    pairs.push((index.to_string(), Value::Str(name.clone())));
                 }
                 pairs.push(("length".into(), Value::Num(decls.len() as f64)));
+                pairs.push(("parentRule".into(), Value::Null));
                 let lookup = decls.clone();
                 pairs.push((
                     "getPropertyValue".into(),
                     Value::native("getPropertyValue", move |_i, _t, args| {
                         let name = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                        let name = if name.starts_with("--") {
+                            name
+                        } else {
+                            name.to_ascii_lowercase()
+                        };
                         Ok(Value::Str(
                             lookup
                                 .iter()
@@ -15153,6 +15708,7 @@ impl<'d> Interp<'d> {
                 pairs.push((
                     "getPropertyPriority".into(),
                     Value::native("getPropertyPriority", |_i, _t, _a| {
+                        // Computed style has no priorities.
                         Ok(Value::Str(String::new()))
                     }),
                 ));
@@ -15161,12 +15717,14 @@ impl<'d> Interp<'d> {
                     "item".into(),
                     Value::native("item", move |_i, _t, args| {
                         let index = args.first().map(|v| v.to_number()).unwrap_or(-1.0);
-                        Ok(Value::Str(
+                        Ok(Value::Str(if index >= 0.0 {
                             items
                                 .get(index as usize)
                                 .map(|(k, _)| k.clone())
-                                .unwrap_or_default(),
-                        ))
+                                .unwrap_or_default()
+                        } else {
+                            String::new()
+                        }))
                     }),
                 ));
                 pairs.push((
@@ -16096,6 +16654,221 @@ fn to_length_arg(value: Option<&Value>) -> f64 {
     }
 }
 
+// ------------------------------------------------------------ URLPattern / FileReader
+
+/// Build a compiled pattern from constructor/test arguments:
+/// a pattern string (+ optional base) or an init dictionary.
+fn urlpattern_from_args(args: &[Value]) -> JsResult<crate::urlpattern::UrlPattern> {
+    use crate::urlpattern::{UrlPattern, UrlPatternInit};
+    let first = args.first().cloned().unwrap_or(Value::Undefined);
+    let base = match args.get(1) {
+        None | Some(Value::Undefined) => None,
+        Some(v) => Some(v.to_js_string()),
+    };
+    let result = match &first {
+        Value::Str(text) => UrlPattern::from_string(text, base.as_deref()),
+        Value::Undefined => UrlPattern::from_init(&UrlPatternInit::default()),
+        other => {
+            let get = |name: &str| {
+                object_get_own(other, name)
+                    .filter(|v| !matches!(v, Value::Undefined))
+                    .map(|v| v.to_js_string())
+            };
+            let init = UrlPatternInit {
+                protocol: get("protocol"),
+                username: get("username"),
+                password: get("password"),
+                hostname: get("hostname"),
+                port: get("port"),
+                pathname: get("pathname"),
+                search: get("search"),
+                hash: get("hash"),
+                base_url: get("baseURL").or(base),
+            };
+            UrlPattern::from_init(&init)
+        }
+    };
+    result.map_err(type_error)
+}
+
+fn make_urlpattern(pattern: &crate::urlpattern::UrlPattern) -> Value {
+    let components: Vec<Value> = crate::urlpattern::COMPONENTS
+        .iter()
+        .map(|name| Value::Str(pattern.component_pattern(name).to_string()))
+        .collect();
+    Value::obj(vec![
+        ("__crabby_webapi".into(), Value::Str("URLPattern".into())),
+        ("__crabby_pattern_components".into(), Value::arr(components)),
+        (
+            "__crabby_has_regexp".into(),
+            Value::Bool(pattern.has_regexp_groups),
+        ),
+    ])
+}
+
+fn urlpattern_of(value: &Value) -> Option<crate::urlpattern::UrlPattern> {
+    use crate::urlpattern::{UrlPattern, UrlPatternInit};
+    let Some(Value::Array(items)) = object_get_own(value, "__crabby_pattern_components") else {
+        return None;
+    };
+    let items = items.borrow();
+    let get = |index: usize| items.get(index).map(|v| v.to_js_string());
+    UrlPattern::from_init(&UrlPatternInit {
+        protocol: get(0),
+        username: get(1),
+        password: get(2),
+        hostname: get(3),
+        port: get(4),
+        pathname: get(5),
+        search: get(6),
+        hash: get(7),
+        base_url: None,
+    })
+    .ok()
+}
+
+/// Resolve test/exec input (URL string or init dictionary)
+/// to component strings + the inputs echo for the result.
+fn urlpattern_input(args: &[Value]) -> Option<(Vec<String>, Vec<String>)> {
+    let first = args.first().cloned().unwrap_or(Value::Undefined);
+    let base = match args.get(1) {
+        None | Some(Value::Undefined) => None,
+        Some(v) => Some(v.to_js_string()),
+    };
+    match &first {
+        Value::Str(text) => {
+            let parts = crate::urlpattern::split_url(text, base.as_deref())?;
+            Some((parts, vec![text.clone()]))
+        }
+        other => {
+            // Init dictionary: fill from baseURL/base, missing
+            // components are empty strings.
+            let get = |name: &str| {
+                object_get_own(other, name)
+                    .filter(|v| !matches!(v, Value::Undefined))
+                    .map(|v| v.to_js_string())
+            };
+            let base_url = get("baseURL").or(base);
+            let base_parts = base_url
+                .as_deref()
+                .and_then(|b| crate::urlpattern::split_url(b, None));
+            let mut parts = Vec::new();
+            for (index, name) in crate::urlpattern::COMPONENTS.iter().enumerate() {
+                let value = get(name).unwrap_or_else(|| {
+                    base_parts
+                        .as_ref()
+                        .map(|p| p[index].clone())
+                        .unwrap_or_default()
+                });
+                parts.push(value);
+            }
+            if parts[5].is_empty() {
+                parts[5] = "/".to_string();
+            }
+            Some((parts, vec![String::new()]))
+        }
+    }
+}
+
+fn urlpattern_result_value(m: &crate::urlpattern::UrlPatternMatch) -> Value {
+    let mut pairs: Vec<(String, Value)> = Vec::new();
+    for (index, name) in crate::urlpattern::COMPONENTS.iter().enumerate() {
+        let component = &m.components[index];
+        let groups: Vec<(String, Value)> = component
+            .groups
+            .iter()
+            .map(|(group, value)| {
+                (
+                    group.clone(),
+                    value.clone().map(Value::Str).unwrap_or(Value::Undefined),
+                )
+            })
+            .collect();
+        pairs.push((
+            name.to_string(),
+            Value::obj(vec![
+                ("input".into(), Value::Str(component.input.clone())),
+                ("groups".into(), Value::obj(groups)),
+            ]),
+        ));
+    }
+    pairs.push((
+        "inputs".into(),
+        Value::arr(m.inputs.iter().cloned().map(Value::Str).collect()),
+    ));
+    Value::obj(pairs)
+}
+
+fn make_file_reader() -> Value {
+    let state = Value::obj(vec![
+        ("readyState".into(), Value::Num(0.0)),
+        ("result".into(), Value::Null),
+        ("error".into(), Value::Null),
+        ("listeners".into(), Value::arr(Vec::new())),
+        ("onloadstart".into(), Value::Null),
+        ("onprogress".into(), Value::Null),
+        ("onload".into(), Value::Null),
+        ("onabort".into(), Value::Null),
+        ("onerror".into(), Value::Null),
+        ("onloadend".into(), Value::Null),
+        ("aborted".into(), Value::Bool(false)),
+    ]);
+    Value::obj(vec![
+        ("__crabby_webapi".into(), Value::Str("FileReader".into())),
+        ("__crabby_reader_state".into(), state),
+    ])
+}
+
+fn reader_state(reader: &Value) -> Option<Value> {
+    if webapi_type(reader).as_deref() != Some("FileReader") {
+        return None;
+    }
+    object_get_own(reader, "__crabby_reader_state")
+}
+
+fn fire_reader_event(interp: &mut Interp, reader: &Value, kind: &str) {
+    let Some(state) = reader_state(reader) else {
+        return;
+    };
+    let event = Value::obj(vec![
+        ("type".into(), Value::Str(kind.into())),
+        ("target".into(), reader.clone()),
+        ("currentTarget".into(), reader.clone()),
+        ("bubbles".into(), Value::Bool(false)),
+        ("cancelable".into(), Value::Bool(false)),
+        ("defaultPrevented".into(), Value::Bool(false)),
+        (
+            "preventDefault".into(),
+            Value::native("preventDefault", |_i, _t, _a| Ok(Value::Undefined)),
+        ),
+        (
+            "stopPropagation".into(),
+            Value::native("stopPropagation", |_i, _t, _a| Ok(Value::Undefined)),
+        ),
+    ]);
+    let mut handlers: Vec<Value> = Vec::new();
+    if let Some(Value::Array(listeners)) = object_get_own(&state, "listeners") {
+        for entry in listeners.borrow().iter() {
+            if let Value::Array(pair) = entry {
+                let pair = pair.borrow();
+                if pair.first().map(|v| v.to_js_string()).as_deref() == Some(kind) {
+                    if let Some(handler) = pair.get(1) {
+                        handlers.push(handler.clone());
+                    }
+                }
+            }
+        }
+    }
+    if let Some(handler) = object_get_own(&state, &format!("on{kind}")) {
+        if is_callable(&handler) {
+            handlers.push(handler);
+        }
+    }
+    for handler in handlers {
+        let _ = interp.call_value(&handler, reader.clone(), &[event.clone()]);
+    }
+}
+
 fn construct_webapi(name: &str, args: &[Value], is_new: bool) -> JsResult<Value> {
     let arg0 = args.first().cloned().unwrap_or(Value::Undefined);
     if !is_new {
@@ -16216,6 +16989,8 @@ fn construct_webapi(name: &str, args: &[Value], is_new: bool) -> JsResult<Value>
                 ("__crabby_signal".into(), signal),
             ])
         }
+        "URLPattern" => make_urlpattern(&urlpattern_from_args(args)?),
+        "FileReader" => make_file_reader(),
         "AbortSignal" => {
             return Err(type_error("Illegal constructor".into()));
         }
@@ -16347,6 +17122,8 @@ fn is_webapi_ctor(name: &str) -> bool {
             | "AbortController"
             | "AbortSignal"
             | "DOMException"
+            | "URLPattern"
+            | "FileReader"
     ) || TypedKind::from_name(name).is_some()
 }
 
@@ -16733,6 +17510,186 @@ fn webapi_prop(_interp: &mut Interp, object: &Value, name: &str) -> Option<JsRes
                 format!("{exc_name}: {message}")
             }))
         }),
+        (
+            "URLPattern",
+            "protocol" | "username" | "password" | "hostname" | "port" | "pathname" | "search"
+            | "hash",
+        ) => match urlpattern_of(object) {
+            Some(pattern) => Value::Str(pattern.component_pattern(name).to_string()),
+            None => return Some(Err(type_error("URLPattern: illegal invocation".into()))),
+        },
+        ("URLPattern", "hasRegExpGroups") => {
+            object_get_own(object, "__crabby_has_regexp").unwrap_or(Value::Bool(false))
+        }
+        ("URLPattern", "test") => Value::native("test", move |_i, _t, args| {
+            let pattern = urlpattern_of(&this)
+                .ok_or_else(|| type_error("URLPattern.test: illegal invocation".into()))?;
+            Ok(Value::Bool(match urlpattern_input(args) {
+                Some((parts, inputs)) => pattern.exec_parts(parts, inputs).is_some(),
+                None => false,
+            }))
+        }),
+        ("URLPattern", "exec") => Value::native("exec", move |_i, _t, args| {
+            let pattern = urlpattern_of(&this)
+                .ok_or_else(|| type_error("URLPattern.exec: illegal invocation".into()))?;
+            Ok(match urlpattern_input(args) {
+                Some((parts, inputs)) => match pattern.exec_parts(parts, inputs) {
+                    Some(m) => urlpattern_result_value(&m),
+                    None => Value::Null,
+                },
+                None => Value::Null,
+            })
+        }),
+        ("FileReader", "EMPTY") => Value::Num(0.0),
+        ("FileReader", "LOADING") => Value::Num(1.0),
+        ("FileReader", "DONE") => Value::Num(2.0),
+        ("FileReader", "readyState" | "result" | "error") => reader_state(object)
+            .and_then(|state| object_get_own(&state, name))
+            .unwrap_or(Value::Null),
+        (
+            "FileReader",
+            "onloadstart" | "onprogress" | "onload" | "onabort" | "onerror" | "onloadend",
+        ) => reader_state(object)
+            .and_then(|state| object_get_own(&state, name))
+            .unwrap_or(Value::Null),
+        ("FileReader", "addEventListener" | "removeEventListener") => {
+            let adding = name == "addEventListener";
+            Value::native(name, move |_i, _t, args| {
+                let event = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+                if let (Some(state), Some(handler)) = (reader_state(&this), args.get(1)) {
+                    if let Some(Value::Array(listeners)) = object_get_own(&state, "listeners") {
+                        if adding {
+                            if is_callable(handler) {
+                                listeners
+                                    .borrow_mut()
+                                    .push(Value::arr(vec![Value::Str(event), handler.clone()]));
+                            }
+                        } else {
+                            listeners.borrow_mut().retain(|entry| match entry {
+                                Value::Array(pair) => {
+                                    let pair = pair.borrow();
+                                    !(pair.first().map(|v| v.to_js_string()).as_deref()
+                                        == Some(event.as_str())
+                                        && pair
+                                            .get(1)
+                                            .map(|h| same_handler(h, handler))
+                                            .unwrap_or(false))
+                                }
+                                _ => true,
+                            });
+                        }
+                    }
+                }
+                Ok(Value::Undefined)
+            })
+        }
+        ("FileReader", "abort") => Value::native("abort", move |interp, _t, _a| {
+            if let Some(state) = reader_state(&this) {
+                let loading = object_get_own(&state, "readyState")
+                    .map(|v| v.to_number() == 1.0)
+                    .unwrap_or(false);
+                if loading {
+                    object_set_own(&state, "aborted", Value::Bool(true));
+                    object_set_own(&state, "readyState", Value::Num(2.0));
+                    object_set_own(&state, "result", Value::Null);
+                    object_set_own(
+                        &state,
+                        "error",
+                        dom_exception("AbortError", "the read was aborted"),
+                    );
+                    fire_reader_event(interp, &this, "abort");
+                    fire_reader_event(interp, &this, "loadend");
+                }
+            }
+            Ok(Value::Undefined)
+        }),
+        (
+            "FileReader",
+            "readAsText" | "readAsDataURL" | "readAsArrayBuffer" | "readAsBinaryString",
+        ) => {
+            let mode = name.to_string();
+            Value::native(name, move |interp, _t, args| {
+                let blob = args.first().cloned().unwrap_or(Value::Undefined);
+                let Some(bytes) = view_bytes(&blob) else {
+                    return Err(type_error(format!(
+                        "FileReader.{mode}: argument is not a Blob"
+                    )));
+                };
+                let Some(state) = reader_state(&this) else {
+                    return Err(type_error("FileReader: illegal invocation".into()));
+                };
+                if object_get_own(&state, "readyState")
+                    .map(|v| v.to_number() == 1.0)
+                    .unwrap_or(false)
+                {
+                    return Err(throw_dom(
+                        "InvalidStateError",
+                        "the reader is already loading",
+                    ));
+                }
+                let encoding_label = args
+                    .get(1)
+                    .map(|v| v.to_js_string())
+                    .unwrap_or_else(|| "utf-8".into());
+                let blob_type = object_get_own(&blob, "__crabby_blob_type")
+                    .map(|v| v.to_js_string())
+                    .unwrap_or_default();
+                object_set_own(&state, "readyState", Value::Num(1.0));
+                object_set_own(&state, "result", Value::Null);
+                object_set_own(&state, "error", Value::Null);
+                object_set_own(&state, "aborted", Value::Bool(false));
+                let reader = this.clone();
+                let mode = mode.clone();
+                // Reads complete as a task (timer drain), like
+                // browsers: handlers assigned after the call
+                // still see loadstart/load/loadend.
+                interp
+                    .timers
+                    .push(Value::native("fileReaderRead", move |interp, _t, _a| {
+                        let Some(state) = reader_state(&reader) else {
+                            return Ok(Value::Undefined);
+                        };
+                        if object_get_own(&state, "aborted")
+                            .map(|v| v.truthy())
+                            .unwrap_or(false)
+                        {
+                            return Ok(Value::Undefined);
+                        }
+                        fire_reader_event(interp, &reader, "loadstart");
+                        let result = match mode.as_str() {
+                            "readAsArrayBuffer" => make_array_buffer(bytes.clone()),
+                            "readAsDataURL" => Value::Str(format!(
+                                "data:{};base64,{}",
+                                if blob_type.is_empty() {
+                                    "application/octet-stream"
+                                } else {
+                                    &blob_type
+                                },
+                                crate::webapi::base64_encode(&bytes)
+                            )),
+                            "readAsBinaryString" => {
+                                Value::Str(bytes.iter().map(|b| *b as char).collect())
+                            }
+                            _ => {
+                                let encoding =
+                                    Encoding::from_label(&encoding_label).unwrap_or(Encoding::Utf8);
+                                Value::Str(
+                                    crate::webapi::decode_bytes(encoding, &bytes, false, false)
+                                        .unwrap_or_else(|_| {
+                                            String::from_utf8_lossy(&bytes).into_owned()
+                                        }),
+                                )
+                            }
+                        };
+                        object_set_own(&state, "result", result);
+                        object_set_own(&state, "readyState", Value::Num(2.0));
+                        fire_reader_event(interp, &reader, "load");
+                        fire_reader_event(interp, &reader, "loadend");
+                        Ok(Value::Undefined)
+                    }));
+                Ok(Value::Undefined)
+            })
+        }
         _ => return None,
     }))
 }
@@ -16761,6 +17718,23 @@ fn webapi_set(object: &Value, name: &str, value: Value) -> bool {
         return false;
     }
     match (kind_name.as_str(), name) {
+        (
+            "FileReader",
+            "onloadstart" | "onprogress" | "onload" | "onabort" | "onerror" | "onloadend",
+        ) => {
+            if let Some(state) = reader_state(object) {
+                object_set_own(
+                    &state,
+                    name,
+                    if is_callable(&value) {
+                        value
+                    } else {
+                        Value::Null
+                    },
+                );
+            }
+            true
+        }
         ("AbortSignal", "onabort") => {
             if let Some(state) = abort_state(object) {
                 object_set_own(
@@ -16782,7 +17756,13 @@ fn webapi_set(object: &Value, name: &str, value: Value) -> bool {
         | ("TextDecoder", "encoding" | "fatal" | "ignoreBOM")
         | ("AbortController", "signal")
         | ("AbortSignal", "aborted" | "reason")
-        | ("DOMException", "name" | "message" | "code") => true,
+        | ("DOMException", "name" | "message" | "code")
+        | (
+            "URLPattern",
+            "protocol" | "username" | "password" | "hostname" | "port" | "pathname" | "search"
+            | "hash" | "hasRegExpGroups",
+        )
+        | ("FileReader", "readyState" | "result" | "error" | "EMPTY" | "LOADING" | "DONE") => true,
         _ => false,
     }
 }
@@ -18726,17 +19706,13 @@ impl Interp<'_> {
                 "commitStyles() target is no longer in the document",
             ));
         };
-        let mut decls = crate::engine::parse_declarations(el.attr("style").unwrap_or(""));
+        let mut decls = style_decls(el.attr("style").unwrap_or(""));
         for (property, value) in sampled {
-            decls.retain(|(name, _)| name != &property);
-            decls.push((property, value.to_css()));
+            // commitStyles writes at normal priority (spec);
+            // untouched declarations keep their priority.
+            decl_set(&mut decls, &property, &value.to_css(), false);
         }
-        let style = decls
-            .iter()
-            .map(|(name, value)| format!("{name}: {value}"))
-            .collect::<Vec<_>>()
-            .join("; ");
-        set_attr(el, "style", &style);
+        set_attr(el, "style", &serialize_decls(&decls));
         Ok(Value::Undefined)
     }
 
@@ -21239,7 +22215,69 @@ mod tests {
         let text = doc.plain_text();
         assert!(
             text.contains(
-                "1 | | /page.html | 2 | 2 | /next | ?x=1 | #frag | https://example.com/next?x=1#frag | 2 | 3 | SecurityError | ping | 7 | true | false | false | false | true | false | Enter | true | red | red | block | 16px | true | en | number | true | 24 | function"
+                "1 | | /page.html | 2 | 2 | /next | ?x=1 | #frag | https://example.com/next?x=1#frag | 2 | 3 | SecurityError | ping | 7 | true | false | false | false | true | false | Enter | true | rgb(255, 0, 0) | rgb(255, 0, 0) | block | 32px | true | en | number | true | 24 | function"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn cssom_computed_style_and_declaration_api() {
+        let html = r#"<html><head><style>
+            body { color: rgb(10, 20, 30); }
+            #h { font-size: 22px; margin: 1px 2px; --brand: rgb(1, 2, 3); }
+            #h::before { content: "x"; color: rgb(4, 5, 6); }
+            .note { color: rgb(7, 8, 9) !important; }
+            </style></head><body>
+            <h1 id="h">before</h1><p class="note" id="n" style="color: rgb(9, 9, 9)">n</p>
+            <script>
+            const out = [];
+            const h = document.getElementById("h");
+            const cs = getComputedStyle(h);
+            // Real cascade: inherited color, sheet font-size,
+            // box longhands, custom property.
+            out.push(cs.color, cs.fontSize, cs.marginTop, cs.marginRight,
+                     cs.getPropertyValue("--brand"), cs.display,
+                     cs.getPropertyValue("transform"), typeof cs.transform);
+            const before = getComputedStyle(h, "::before");
+            out.push(before.content, before.color);
+            // Author !important beats inline normal.
+            out.push(getComputedStyle(document.getElementById("n")).color);
+            // Declaration API on the inline style.
+            const st = h.style;
+            st.setProperty("--accent", "rgb(3, 3, 3)");
+            st.setProperty("color", "rgb(5, 5, 5)", "important");
+            out.push(st.getPropertyValue("--accent"),
+                     st.getPropertyPriority("color"), st.color);
+            out.push(getComputedStyle(h).color);
+            out.push(st.removeProperty("color"), st.color,
+                     st.getPropertyPriority("color"));
+            // Box shorthand synthesis both ways.
+            st.margin = "1px 2px 3px 4px";
+            out.push(st.marginTop, st.marginLeft, st.margin);
+            st.marginTop = "9px";
+            out.push(st.margin, st.getPropertyValue("margin-top"));
+            st.removeProperty("margin-left");
+            out.push(st.margin);
+            // cssText round-trip and indexed access.
+            st.cssText = "color: red; --x: 1px !important;";
+            out.push(st.cssText, st.length, st[0], st[1], st.item(1),
+                     st.getPropertyPriority("--x"));
+            // Known-unset reads "", unknown reads undefined.
+            out.push(JSON.stringify(st.fontSize), typeof st.bogusProp);
+            // Detached element style is real before insertion.
+            const d = document.createElement("div");
+            d.style.setProperty("color", "rgb(6, 6, 6)");
+            out.push(d.style.color, getComputedStyle(d).color,
+                     getComputedStyle(d).display);
+            document.getElementById("h").textContent = out.join(" | ");
+            </script></body></html>"#;
+        let (doc, report) = run(html);
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "rgb(10, 20, 30) | 22px | 1px | 2px | rgb(1, 2, 3) | block | | undefined | \"x\" | rgb(4, 5, 6) | rgb(7, 8, 9) | rgb(3, 3, 3) | important | rgb(5, 5, 5) | rgb(5, 5, 5) | rgb(5, 5, 5) | | | 1px | 4px | 1px 2px 3px 4px | 9px 2px 3px 4px | 9px | | color: red; --x: 1px !important; | 2 | color | --x | --x | important | \"\" | undefined | rgb(6, 6, 6) | rgb(6, 6, 6) | block"
             ),
             "{text}"
         );
@@ -21494,6 +22532,59 @@ mod tests {
             doc.plain_text().contains("finished"),
             "{}",
             doc.plain_text()
+        );
+    }
+    #[test]
+    fn urlpattern_css_and_filereader() {
+        let (doc, report) = run(&page(
+            r#"
+            const out = [];
+            const pattern = new URLPattern("https://*.example.com/users/:id(\\d+)");
+            out.push(pattern instanceof URLPattern, pattern.protocol,
+                     pattern.hostname, pattern.hasRegExpGroups);
+            out.push(pattern.test("https://api.example.com/users/42"));
+            out.push(pattern.test("https://api.example.com/users/abc"));
+            const m = pattern.exec("https://api.example.com/users/42");
+            out.push(m.hostname.groups["0"], m.pathname.groups.id,
+                     m.pathname.input, String(pattern.exec("https://x.test/")));
+            const init = new URLPattern({pathname: "/docs/:page",
+                                         baseURL: "https://example.com/"});
+            out.push(init.hostname, init.test("/docs/intro", "https://example.com/"));
+            try { new URLPattern("not a url"); out.push("no-throw"); }
+            catch (e) { out.push(e.name); }
+            out.push(CSS.escape("a.b:c"), CSS.escape("1st"), CSS.escape("-"),
+                     CSS.escape("--x"));
+            out.push(CSS.supports("display", "flex"),
+                     CSS.supports("display", ""),
+                     CSS.supports("made-up-prop", "x"),
+                     CSS.supports("(display: flex) and (color: red)"),
+                     CSS.supports("selector(div > .x)"),
+                     CSS.supports("--brand", "red"));
+            const reader = new FileReader();
+            const events = [];
+            reader.addEventListener("loadstart", () => events.push("start"));
+            reader.onload = () => {
+              events.push("load:" + reader.result + ":" + reader.readyState);
+            };
+            reader.onloadend = () => events.push("end");
+            reader.readAsText(new Blob(["hello reader"], {type: "text/plain"}));
+            out.push(reader.readyState, reader instanceof FileReader);
+            const dataReader = new FileReader();
+            dataReader.onload = () => events.push("data:" + dataReader.result);
+            dataReader.onloadend = () => {
+              document.getElementById("h").textContent =
+                out.join(" | ") + " || " + events.join(",");
+            };
+            dataReader.readAsDataURL(new Blob(["hi"], {type: "text/plain"}));
+            "#,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "true | https | *.example.com | true | true | false | api | 42 | /users/42 | null | example.com | true | TypeError | a\\.b\\:c | \\31 st | \\- | --x | true | false | false | true | true | true | 1 | true || start,load:hello reader:2,end,data:data:text/plain;base64,aGk="
+            ),
+            "{text}"
         );
     }
 }

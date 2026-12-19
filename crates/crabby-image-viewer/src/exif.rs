@@ -57,11 +57,9 @@ pub fn format_name(data: &[u8]) -> &'static str {
         "QOI"
     } else if crate::formats::is_tga(data) {
         "TGA"
-    } else if data.starts_with(b"II*\0")
-        || data.starts_with(b"MM\0*")
-        || data.starts_with(b"II+\0")
-        || data.starts_with(b"MM\0+")
-    {
+    } else if data.starts_with(b"II+\0") || data.starts_with(b"MM\0+") {
+        "BigTIFF"
+    } else if data.starts_with(b"II*\0") || data.starts_with(b"MM\0*") {
         "TIFF"
     } else {
         "Image"

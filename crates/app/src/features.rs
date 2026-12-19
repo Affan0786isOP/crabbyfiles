@@ -138,6 +138,7 @@ pub(crate) const COMMANDS: &[(&str, &str, &str)] = &[
     ("open-with", "menu.open_with", ""),
     ("trash-browser", "cmd.trash_browser", ""),
     ("this-pc", "cmd.this_pc", ""),
+    ("cleanup", "cmd.cleanup", ""),
     ("toggle-shelf", "cmd.toggle_shelf", "Ctrl+Shift+D"),
     ("add-shelf", "cmd.add_shelf", ""),
     ("paste-file", "cmd.paste_file", "Ctrl+Alt+V"),
@@ -1532,6 +1533,7 @@ impl App {
             "open-with" => self.open_with_selected(),
             "trash-browser" => self.open_trash_browser(),
             "this-pc" => self.open_volumes(),
+            "cleanup" => self.open_cleanup(),
             "toggle-shelf" => self.toggle_shelf(),
             "add-shelf" => self.add_selected_to_shelf(),
             "paste-file" => self.paste_as_file(window),
@@ -4242,6 +4244,7 @@ impl App {
         self.draw_open_with(p, text, w, h);
         self.draw_trash_browser(p, text, w, h);
         self.draw_volumes(p, text, w, h);
+        self.draw_cleanup(p, text, w, h);
         self.draw_properties(p, text, w, h);
         self.draw_ops(p, text, w, h);
         self.draw_wizard(p, text, w, h);
@@ -4350,6 +4353,10 @@ impl App {
         }
         if self.volumes_dlg.is_some() {
             self.volumes_key(key, mods);
+            return Some(false);
+        }
+        if self.cleanup_dlg.is_some() {
+            self.cleanup_key(key, mods);
             return Some(false);
         }
         if self.tag_dlg.is_some() {
@@ -4754,6 +4761,9 @@ impl App {
         }
         if self.volumes_dlg.is_some() {
             return self.volumes_click(x, y, w, h);
+        }
+        if self.cleanup_dlg.is_some() {
+            return self.cleanup_click(x, y, w, h);
         }
         if self.tag_dlg.is_some() {
             return self.tag_dialog_click(x, y, w, h);

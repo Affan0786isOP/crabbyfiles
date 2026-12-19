@@ -248,6 +248,13 @@ pub const KEYS: &[&str] = &[
     "manage.summary_keys",
     "manage.summary_shared",
     "manage.summary_orch",
+    "action.rotate_key",
+    "dialog.rotate_title",
+    "rotate.seed_label",
+    "rotate.plan",
+    "rotate.confirm",
+    "rotate.note",
+    "a11y.rotate_dialog",
 ];
 
 fn catalog(language: &str, key: &str) -> Option<&'static str> {
@@ -583,6 +590,13 @@ const EN: &[(&str, &str)] = &[
     ("manage.summary_keys", "Job {job}: {key}. Generate or rotate creates a fresh seed, re-signs every snapshot, then points the jobs file at it; the old seed file is kept untouched."),
     ("manage.summary_shared", "{count} job(s) can share one chunk store. Planning writes nothing; migration and GC each need a confirming second press bound to the plan fingerprint."),
     ("manage.summary_orch", "Due jobs run in dependency waves. Planning writes nothing; running needs a confirming second press bound to the plan fingerprint."),
+    ("action.rotate_key", "Rotate key..."),
+    ("dialog.rotate_title", "Rotate signing key"),
+    ("rotate.seed_label", "New signing seed file path"),
+    ("rotate.plan", "Plan rotation"),
+    ("rotate.confirm", "Confirm rotation"),
+    ("rotate.note", "Re-signs every snapshot with the new key and points auto-sign at it. Invalid signatures block rotation; the old seed is retired, never deleted here."),
+    ("a11y.rotate_dialog", "Rotate signing key dialog"),
 ];
 
 const ES: &[(&str, &str)] = &[
@@ -834,6 +848,13 @@ const ES: &[(&str, &str)] = &[
     ("manage.summary_keys", "Tarea {job}: {key}. Generar o rotar crea una semilla nueva, vuelve a firmar cada instantánea y apunta el archivo de tareas a ella; la semilla antigua se conserva intacta."),
     ("manage.summary_shared", "{count} tarea(s) pueden compartir un almacén de bloques. Planificar no escribe nada; la migración y el GC necesitan una segunda pulsación de confirmación ligada a la huella del plan."),
     ("manage.summary_orch", "Las tareas vencidas se ejecutan en oleadas de dependencias. Planificar no escribe nada; ejecutar necesita una segunda pulsación de confirmación ligada a la huella del plan."),
+    ("action.rotate_key", "Rotar clave..."),
+    ("dialog.rotate_title", "Rotar clave de firma"),
+    ("rotate.seed_label", "Ruta del nuevo archivo de semilla de firma"),
+    ("rotate.plan", "Planificar rotación"),
+    ("rotate.confirm", "Confirmar rotación"),
+    ("rotate.note", "Vuelve a firmar cada instantánea con la clave nueva y apunta la firma automática a ella. Las firmas inválidas bloquean la rotación; la semilla antigua se retira, nunca se borra aquí."),
+    ("a11y.rotate_dialog", "Diálogo de rotación de clave de firma"),
 ];
 
 const DE: &[(&str, &str)] = &[
@@ -1085,6 +1106,13 @@ const DE: &[(&str, &str)] = &[
     ("manage.summary_keys", "Job {job}: {key}. Erzeugen oder Rotieren erstellt einen frischen Seed, signiert jede Momentaufnahme neu und trägt ihn in die Jobs-Datei ein; die alte Seed-Datei bleibt unberührt."),
     ("manage.summary_shared", "{count} Job(s) können einen Chunk-Speicher teilen. Planen schreibt nichts; Migration und GC brauchen jeweils einen bestätigenden zweiten Druck, gebunden an den Plan-Fingerabdruck."),
     ("manage.summary_orch", "Fällige Jobs laufen in Abhängigkeitswellen. Planen schreibt nichts; Ausführen braucht einen bestätigenden zweiten Druck, gebunden an den Plan-Fingerabdruck."),
+    ("action.rotate_key", "Schlüssel rotieren..."),
+    ("dialog.rotate_title", "Signaturschlüssel rotieren"),
+    ("rotate.seed_label", "Pfad der neuen Signatur-Seed-Datei"),
+    ("rotate.plan", "Rotation planen"),
+    ("rotate.confirm", "Rotation bestätigen"),
+    ("rotate.note", "Signiert jeden Snapshot mit dem neuen Schlüssel neu und richtet die Auto-Signatur darauf aus. Ungültige Signaturen blockieren die Rotation; der alte Seed wird hier nie gelöscht."),
+    ("a11y.rotate_dialog", "Dialog zum Rotieren des Signaturschlüssels"),
 ];
 
 const FR: &[(&str, &str)] = &[
@@ -1336,6 +1364,13 @@ const FR: &[(&str, &str)] = &[
     ("manage.summary_keys", "Tâche {job} : {key}. Générer ou faire tourner crée une graine fraîche, re-signe chaque instantané, puis pointe le fichier des tâches dessus ; l'ancienne graine reste intacte."),
     ("manage.summary_shared", "{count} tâche(s) peuvent partager un magasin de blocs. Planifier n'écrit rien ; la migration et le GC exigent chacun une seconde pression de confirmation liée à l'empreinte du plan."),
     ("manage.summary_orch", "Les tâches dues tournent en vagues de dépendances. Planifier n'écrit rien ; lancer exige une seconde pression de confirmation liée à l'empreinte du plan."),
+    ("action.rotate_key", "Faire tourner la clé..."),
+    ("dialog.rotate_title", "Rotation de la clé de signature"),
+    ("rotate.seed_label", "Chemin du nouveau fichier de graine de signature"),
+    ("rotate.plan", "Planifier la rotation"),
+    ("rotate.confirm", "Confirmer la rotation"),
+    ("rotate.note", "Re-signe chaque instantané avec la nouvelle clé et y pointe la signature automatique. Les signatures invalides bloquent la rotation ; l'ancienne graine n'est jamais supprimée ici."),
+    ("a11y.rotate_dialog", "Boîte de dialogue de rotation de clé de signature"),
 ];
 
 #[cfg(test)]

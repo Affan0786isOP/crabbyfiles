@@ -95,6 +95,228 @@ pub fn human_size(bytes: u64) -> String {
 pub struct Reminder {
     pub at: i64,
     pub done: bool,
+    /// Recurrence (swoop): marking a recurring reminder done
+    /// advances it to the next future occurrence instead of
+    /// finishing it, until `remaining`/`until` run out.
+    pub repeat: Option<ReminderRepeat>,
+}
+
+impl Reminder {
+    pub fn once(at: i64) -> Reminder {
+        Reminder {
+            at,
+            done: false,
+            repeat: None,
+        }
+    }
+    pub fn is_repeating(&self) -> bool {
+        self.repeat.is_some() && !self.done
+    }
+}
+
+/// How often a reminder repeats. Times are UTC (the app has no
+/// timezone database), so a daily 09:00 UTC reminder stays
+/// 09:00 UTC across DST changes elsewhere — labelled as such.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReminderFreq {
+    Daily,
+    Weekly,
+    Monthly,
+    Yearly,
+}
+
+impl ReminderFreq {
+    pub fn label(self) -> &'static str {
+        match self {
+            ReminderFreq::Daily => "daily",
+            ReminderFreq::Weekly => "weekly",
+            ReminderFreq::Monthly => "monthly",
+            ReminderFreq::Yearly => "yearly",
+        }
+    }
+    pub fn parse(s: &str) -> Option<ReminderFreq> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "daily" | "day" => Some(ReminderFreq::Daily),
+            "weekly" | "week" => Some(ReminderFreq::Weekly),
+            "monthly" | "month" => Some(ReminderFreq::Monthly),
+            "yearly" | "year" | "annual" => Some(ReminderFreq::Yearly),
+            _ => None,
+        }
+    }
+    /// Next frequency in the GUI cycle (None handled by caller).
+    pub fn next(self) -> Option<ReminderFreq> {
+        match self {
+            ReminderFreq::Daily => Some(ReminderFreq::Weekly),
+            ReminderFreq::Weekly => Some(ReminderFreq::Monthly),
+            ReminderFreq::Monthly => Some(ReminderFreq::Yearly),
+            ReminderFreq::Yearly => None,
+        }
+    }
+}
+
+pub const MAX_REMINDER_INTERVAL: u16 = 366;
+pub const MAX_REMINDER_REMAINING: u32 = 10_000;
+
+/// A reminder recurrence rule. `remaining` counts further
+/// occurrences after the current one (`Some(0)` = this is the
+/// last); `until` is the last allowed occurrence instant.
+/// `anchor_day` preserves e.g. the 31st across short months
+/// (Jan 31 -> Feb 28 -> Mar 31, not Mar 28) and Feb 29 across
+/// non-leap years.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReminderRepeat {
+    pub freq: ReminderFreq,
+    pub interval: u16,
+    pub remaining: Option<u32>,
+    pub until: Option<i64>,
+    pub anchor_day: u8,
+}
+
+impl ReminderRepeat {
+    pub fn new(freq: ReminderFreq, interval: u16, first_at: i64) -> ReminderRepeat {
+        ReminderRepeat {
+            freq,
+            interval: interval.max(1),
+            remaining: None,
+            until: None,
+            anchor_day: civil_from_unix(first_at).2,
+        }
+    }
+    pub fn is_valid(&self, at: i64) -> bool {
+        (1..=MAX_REMINDER_INTERVAL).contains(&self.interval)
+            && (1..=31).contains(&self.anchor_day)
+            && self.remaining.is_none_or(|r| r <= MAX_REMINDER_REMAINING)
+            && self.until.is_none_or(|u| valid_reminder_at(u) && u >= at)
+    }
+    pub fn label(&self) -> String {
+        let unit = match (self.freq, self.interval) {
+            (ReminderFreq::Daily, 1) => "daily".to_string(),
+            (ReminderFreq::Weekly, 1) => "weekly".to_string(),
+            (ReminderFreq::Monthly, 1) => "monthly".to_string(),
+            (ReminderFreq::Yearly, 1) => "yearly".to_string(),
+            (ReminderFreq::Daily, n) => format!("every {n} days"),
+            (ReminderFreq::Weekly, n) => format!("every {n} weeks"),
+            (ReminderFreq::Monthly, n) => format!("every {n} months"),
+            (ReminderFreq::Yearly, n) => format!("every {n} years"),
+        };
+        match (self.remaining, self.until) {
+            (Some(0), _) => format!("{unit}, last one"),
+            (Some(r), _) => format!("{unit}, {r} more"),
+            (None, Some(_)) => format!("{unit}, until set date"),
+            (None, None) => unit,
+        }
+    }
+    /// Compact wire form `freq:interval:remaining:until:anchor`
+    /// (`-` for absent), shared by store/export/sync records.
+    pub fn encode(&self) -> String {
+        format!(
+            "{}:{}:{}:{}:{}",
+            self.freq.label(),
+            self.interval,
+            self.remaining
+                .map(|r| r.to_string())
+                .unwrap_or_else(|| "-".into()),
+            self.until
+                .map(|u| u.to_string())
+                .unwrap_or_else(|| "-".into()),
+            self.anchor_day
+        )
+    }
+    pub fn decode(text: &str) -> Option<ReminderRepeat> {
+        let f: Vec<&str> = text.trim().split(':').collect();
+        if f.len() != 5 {
+            return None;
+        }
+        let repeat = ReminderRepeat {
+            freq: ReminderFreq::parse(f[0])?,
+            interval: f[1].parse().ok()?,
+            remaining: if f[2] == "-" {
+                None
+            } else {
+                Some(f[2].parse().ok()?)
+            },
+            until: if f[3] == "-" {
+                None
+            } else {
+                Some(f[3].parse().ok()?)
+            },
+            anchor_day: f[4].parse().ok()?,
+        };
+        // Range-check independent of a concrete `at`.
+        (repeat.is_valid(0) || repeat.until.is_some_and(|u| u >= 0 && repeat.is_valid(u)))
+            .then_some(repeat)
+    }
+    /// The occurrence after `at`, or `None` past the sane range.
+    pub fn next_after(&self, at: i64) -> Option<i64> {
+        let interval = i64::from(self.interval.max(1));
+        let next = match self.freq {
+            ReminderFreq::Daily => at.checked_add(interval * 86_400)?,
+            ReminderFreq::Weekly => at.checked_add(interval * 7 * 86_400)?,
+            ReminderFreq::Monthly | ReminderFreq::Yearly => {
+                let (year, month, _day, secs) = civil_from_unix(at);
+                let months = if self.freq == ReminderFreq::Monthly {
+                    interval
+                } else {
+                    interval * 12
+                };
+                let total = (year * 12 + i64::from(month) - 1).checked_add(months)?;
+                let (y, m) = (total.div_euclid(12), (total.rem_euclid(12) + 1) as u32);
+                let day = u32::from(self.anchor_day).min(days_in_month(y, m));
+                unix_from_civil(y, m, day, secs)?
+            }
+        };
+        valid_reminder_at(next).then_some(next)
+    }
+}
+
+/// `(year, month, day, seconds_of_day)` in UTC for a Unix time.
+pub fn civil_from_unix(at: i64) -> (i64, u32, u8, i64) {
+    let days = at.div_euclid(86_400);
+    let secs = at.rem_euclid(86_400);
+    // Howard Hinnant's civil-from-days algorithm.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u8;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if month <= 2 { y + 1 } else { y }, month, day, secs)
+}
+
+pub fn unix_from_civil(year: i64, month: u32, day: u32, secs: i64) -> Option<i64> {
+    if !(1..=12).contains(&month)
+        || day == 0
+        || day > days_in_month(year, month)
+        || !(0..86_400).contains(&secs)
+    {
+        return None;
+    }
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let mp = if month > 2 {
+        i64::from(month) - 3
+    } else {
+        i64::from(month) + 9
+    };
+    let doy = (153 * mp + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    (era * 146_097 + doe - 719_468)
+        .checked_mul(86_400)?
+        .checked_add(secs)
+}
+
+pub fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        2 => 28,
+        _ => 0,
+    }
 }
 
 /// Where a note's reminder stands relative to `now`.
@@ -1164,7 +1386,7 @@ impl Store {
         }
         match self.note_mut(id) {
             Some(n) if !n.trashed => {
-                n.reminder = Some(Reminder { at, done: false });
+                n.reminder = Some(Reminder::once(at));
                 n.updated_at = now;
                 true
             }
@@ -1188,17 +1410,118 @@ impl Store {
     /// Mark a reminder done / not done. False when the note has
     /// no reminder or is already in that state.
     pub fn set_reminder_done(&mut self, id: Id, done: bool, now: i64) -> bool {
-        match self.note_mut(id) {
-            Some(n) => match n.reminder {
-                Some(r) if r.done != done => {
-                    n.reminder = Some(Reminder { done, ..r });
-                    n.updated_at = now;
-                    true
-                }
-                _ => false,
-            },
-            None => false,
+        let Some(n) = self.note_mut(id) else {
+            return false;
+        };
+        let Some(r) = n.reminder.filter(|r| r.done != done) else {
+            return false;
+        };
+        if done {
+            if let Some(repeat) = r.repeat {
+                // Advance to the next future occurrence, skipping
+                // (and consuming) missed ones; exhausted rules
+                // finish as an ordinary done reminder.
+                let mut candidate = r.at;
+                let mut steps: u32 = 0;
+                let advanced = loop {
+                    steps += 1;
+                    if repeat.remaining.is_some_and(|left| steps > left) {
+                        break None;
+                    }
+                    let Some(next) = repeat.next_after(candidate) else {
+                        break None;
+                    };
+                    if repeat.until.is_some_and(|u| next > u) {
+                        break None;
+                    }
+                    candidate = next;
+                    if candidate > now {
+                        break Some(candidate);
+                    }
+                    if steps > MAX_REMINDER_REMAINING {
+                        break None;
+                    }
+                };
+                n.reminder = Some(match advanced {
+                    Some(at) => Reminder {
+                        at,
+                        done: false,
+                        repeat: Some(ReminderRepeat {
+                            remaining: repeat.remaining.map(|left| left - steps),
+                            ..repeat
+                        }),
+                    },
+                    None => Reminder {
+                        at: r.at,
+                        done: true,
+                        repeat: None,
+                    },
+                });
+                n.updated_at = now;
+                return true;
+            }
         }
+        n.reminder = Some(Reminder { done, ..r });
+        n.updated_at = now;
+        true
+    }
+
+    /// Set a recurring reminder (replaces any existing one).
+    pub fn set_recurring_reminder(
+        &mut self,
+        id: Id,
+        at: i64,
+        repeat: ReminderRepeat,
+        now: i64,
+    ) -> bool {
+        if !valid_reminder_at(at) || !repeat.is_valid(at) {
+            return false;
+        }
+        match self.note_mut(id) {
+            Some(n) if !n.trashed => {
+                n.reminder = Some(Reminder {
+                    at,
+                    done: false,
+                    repeat: Some(repeat),
+                });
+                n.updated_at = now;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Change/clear the recurrence of an existing pending
+    /// reminder without moving its due instant (GUI cycle).
+    pub fn set_reminder_repeat(
+        &mut self,
+        id: Id,
+        repeat: Option<ReminderRepeat>,
+        now: i64,
+    ) -> bool {
+        let Some(n) = self.note_mut(id) else {
+            return false;
+        };
+        let Some(r) = n.reminder.filter(|r| !r.done) else {
+            return false;
+        };
+        if repeat.is_some_and(|rep| !rep.is_valid(r.at)) {
+            return false;
+        }
+        if r.repeat == repeat {
+            return false;
+        }
+        n.reminder = Some(Reminder { repeat, ..r });
+        n.updated_at = now;
+        true
+    }
+
+    /// Pending repeating reminders on live notes.
+    pub fn repeating_reminders(&self) -> usize {
+        self.notes
+            .iter()
+            .filter(|n| !n.trashed && n.reminder.is_some_and(|r| r.is_repeating()))
+            .count()
     }
 
     /// Push a pending reminder `seconds` later, counted from
@@ -1215,7 +1538,11 @@ impl Store {
         if !valid_reminder_at(at) {
             return None;
         }
-        note.reminder = Some(Reminder { at, done: false });
+        note.reminder = Some(Reminder {
+            at,
+            done: false,
+            repeat: r.repeat,
+        });
         note.updated_at = now;
         Some(at)
     }
@@ -1952,6 +2279,83 @@ mod tests {
         assert_eq!(stats.notebooks, 1);
         assert!(stats.words > 0);
         assert!(stats.checklist_total >= 4);
+    }
+
+    #[test]
+    fn recurring_reminders_advance_skip_and_exhaust() {
+        // 2026-01-31 09:00 UTC; monthly anchor day 31 clamps
+        // Feb to 28 then returns to Mar 31.
+        let jan31 = unix_from_civil(2026, 1, 31, 9 * 3_600).unwrap();
+        let mut s = Store::new();
+        let id = s.create_note("Rent", "x", None, jan31);
+        let mut rep = ReminderRepeat::new(ReminderFreq::Monthly, 1, jan31);
+        assert_eq!(rep.anchor_day, 31);
+        assert_eq!(
+            civil_from_unix(rep.next_after(jan31).unwrap()),
+            (2026, 2, 28, 9 * 3_600)
+        );
+        let feb28 = rep.next_after(jan31).unwrap();
+        assert_eq!(
+            civil_from_unix(rep.next_after(feb28).unwrap()),
+            (2026, 3, 31, 9 * 3_600)
+        );
+        // Feb 29 yearly anchor returns in leap years.
+        let leap = unix_from_civil(2028, 2, 29, 0).unwrap();
+        let yearly = ReminderRepeat::new(ReminderFreq::Yearly, 1, leap);
+        let y29 = yearly.next_after(leap).unwrap();
+        assert_eq!(civil_from_unix(y29), (2029, 2, 28, 0));
+        assert_eq!(
+            civil_from_unix(yearly.next_after(y29).unwrap()),
+            (2030, 2, 28, 0)
+        );
+        // remaining=2: two advances, third done finishes.
+        rep.remaining = Some(2);
+        assert!(s.set_recurring_reminder(id, jan31, rep, jan31));
+        assert_eq!(s.repeating_reminders(), 1);
+        assert!(s.set_reminder_done(id, true, jan31));
+        let r = s.note(id).unwrap().reminder.unwrap();
+        assert!(!r.done && civil_from_unix(r.at).1 == 2);
+        assert_eq!(r.repeat.unwrap().remaining, Some(1));
+        // Marking done long after several missed occurrences
+        // skips them (consuming remaining) instead of landing
+        // in the past: daily, remaining 10, 5 days late.
+        let daily = ReminderRepeat {
+            remaining: Some(10),
+            ..ReminderRepeat::new(ReminderFreq::Daily, 1, jan31)
+        };
+        assert!(s.set_recurring_reminder(id, jan31, daily, jan31));
+        assert!(s.set_reminder_done(id, true, jan31 + 5 * 86_400));
+        let r = s.note(id).unwrap().reminder.unwrap();
+        assert_eq!(r.at, jan31 + 6 * 86_400);
+        assert_eq!(r.repeat.unwrap().remaining, Some(4));
+        // until before the next occurrence exhausts the rule.
+        let mut bounded = ReminderRepeat::new(ReminderFreq::Weekly, 2, jan31);
+        bounded.until = Some(jan31 + 7 * 86_400);
+        assert!(s.set_recurring_reminder(id, jan31, bounded, jan31));
+        assert!(s.set_reminder_done(id, true, jan31));
+        let r = s.note(id).unwrap().reminder.unwrap();
+        assert!(
+            r.done && r.repeat.is_none(),
+            "exhausted rule finishes plainly"
+        );
+        // Invalid rules refused; encode/decode round-trips.
+        let bad = ReminderRepeat {
+            interval: 0,
+            ..bounded
+        };
+        assert!(!s.set_recurring_reminder(id, jan31, bad, jan31));
+        assert_eq!(ReminderRepeat::decode(&bounded.encode()), Some(bounded));
+        assert_eq!(ReminderRepeat::decode("daily:0:-:-:1"), None);
+        assert_eq!(ReminderRepeat::decode("hourly:1:-:-:1"), None);
+        // Snooze preserves the rule.
+        assert!(s.set_recurring_reminder(id, jan31, daily, jan31));
+        assert!(s.snooze_reminder(id, 86_400, jan31).is_some());
+        assert!(s.note(id).unwrap().reminder.unwrap().repeat.is_some());
+        // Civil conversion round-trips across the sane range.
+        for at in [0, 86_400, jan31, MAX_REMINDER_AT] {
+            let (y, m, d, secs) = civil_from_unix(at);
+            assert_eq!(unix_from_civil(y, m, u32::from(d), secs), Some(at));
+        }
     }
 
     #[test]

@@ -5452,6 +5452,9 @@ Usage:
   crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|batch]
   crabby-store --once
   crabby-store --check-updates [--installed <app-id>=<version> ...]
+  crabby-store --export-state --out <file> [--home <dir>]
+  crabby-store --import-state <file> [--policy replace|merge-newer|policy-only]
+               [--apply] [--home <dir>]  (preview unless --apply)
   crabby-store --history [--home <dir>] [--app-id <id>]
                (local activity journal: recorded installs,
                updates, rollbacks, uninstalls and policy
@@ -6696,6 +6699,62 @@ fn run_cli(args: &[String]) -> Option<i32> {
             }
             return Ok(());
         }
+
+        if has("--export-state") || has("--import-state") {
+            // Portability bundle (portability.rs): export is
+            // read-only; import previews by default and only
+            // persists with an explicit --apply.
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let state = load_state(&home)?.unwrap_or_default();
+            if has("--export-state") {
+                let out = arg_value(args, "--out").ok_or("--export-state needs --out <file>")?;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                std::fs::write(out, export_state(&state, now))
+                    .map_err(|e| format!("writing {out}: {e}"))?;
+                println!(
+                    "exported store state to {out} ({} installed, channel {}; device id not exported)",
+                    state.installed.len(),
+                    state.channel.name()
+                );
+                return Ok(());
+            }
+            let file =
+                arg_value(args, "--import-state").ok_or("--import-state needs a bundle file")?;
+            let text = std::fs::read_to_string(file).map_err(|e| format!("reading {file}: {e}"))?;
+            let bundle = parse_bundle(&text)?;
+            let policy = match arg_value(args, "--policy") {
+                Some(name) => ImportPolicy::parse(name)
+                    .ok_or("--policy must be replace|merge-newer|policy-only")?,
+                None => ImportPolicy::MergeNewer,
+            };
+            let preview = preview_import(&state, &bundle, policy);
+            println!("import preview ({}): {}", policy.name(), preview.summary());
+            for (id, v) in &preview.installed_added {
+                println!("  add installed {id} {}", v.raw);
+            }
+            for (id, from, to) in &preview.installed_changed {
+                println!("  change installed {id} {} -> {}", from.raw, to.raw);
+            }
+            for id in &preview.installed_removed {
+                println!("  remove installed record {id}");
+            }
+            for warning in &preview.warnings {
+                println!("  note: {warning}");
+            }
+            if has("--apply") {
+                let merged = apply_import(&state, &bundle, policy);
+                save_state(&home, &merged)?;
+                println!("import applied and saved");
+            } else {
+                println!("preview only; re-run with --apply to persist");
+            }
+            return Ok(());
+        }
         if has("--history") {
             // Local activity journal from the persisted state
             // (real mutations only; preview never journals).
@@ -7249,6 +7308,8 @@ fn run_cli(args: &[String]) -> Option<i32> {
         "--install-batch-execute",
         "--recover-install-batch",
         "--history",
+        "--export-state",
+        "--import-state",
         "--plan-updates",
         "--resolve-install",
         "--offline-bundle",

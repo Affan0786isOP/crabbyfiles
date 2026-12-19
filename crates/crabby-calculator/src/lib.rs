@@ -56,7 +56,22 @@
 //! fractions and Pell equations, and amortisation depth
 //! (extra payments, balloon/graduated/adjustable/
 //! interest-only schedules, APR with fees, biweekly
-//! payoff, refinance NPV).
+//! payoff, refinance NPV). Leap-11 adds `leap11`: survival
+//! analysis/reliability (Kaplan–Meier/Greenwood,
+//! Nelson–Aalen, log-rank, RMST, censored exponential/
+//! Weibull MLE, series/parallel/k-out-of-n), game theory
+//! (pure/mixed Nash, zero-sum 2×2, dominance elimination,
+//! Shapley/Banzhaf, core/convexity, bargaining, auctions,
+//! decision criteria, EVPI), iterative linear algebra
+//! (Jacobi/Gauss–Seidel/SOR/CG/BiCGSTAB, CSR sparse,
+//! Gershgorin, Rayleigh, inverse iteration, condition),
+//! control systems (Routh–Hurwitz, transfer-function
+//! algebra, Bode/margins, step metrics, discrete PID),
+//! error-correcting codes (Hamming/SECDED/repetition,
+//! linear codes, Reed–Solomon erasure + Welch–Berlekamp
+//! decoding, channel capacity, packing bounds), and
+//! approximation (Chebyshev fit/Clenshaw/calculus/
+//! conversions, Padé, Bernstein/de Casteljau).
 //!
 //! Honest limits: there is no currency conversion (no live
 //! rates without a network service), and the agent API is a
@@ -70,6 +85,7 @@ pub mod convert;
 pub mod engine;
 pub mod graph;
 pub mod leap10;
+pub mod leap11;
 pub mod leap7;
 pub mod leap8;
 pub mod leap9;
@@ -232,4 +248,39 @@ pub use leap10::{
     QueueMetrics, MAX_AMORT_MONTHS, MAX_ASSIGNMENT_DIM, MAX_CF_TERMS, MAX_FLOW_EDGES,
     MAX_FLOW_NODES, MAX_MARKOV_STATES, MAX_MARKOV_STEPS, MAX_PELL_D, MAX_PELL_SOLUTIONS,
     MAX_PRIORITY_CLASSES, MAX_QUEUE_CAPACITY, MAX_SCHEDULE_EVENTS, MAX_SERVERS, MAX_TSP_CITIES,
+};
+pub use leap11::{
+    auction_expected_revenue_uniform, availability, banzhaf_indices, bec_capacity, bernstein_basis,
+    bernstein_eval, best_responses_col, best_responses_row, bezier_point, bicgstab_solve,
+    binary_entropy, block_deinterleave, block_interleave, bode_point, bode_sweep, bsc_capacity,
+    chebyshev_derivative_coeffs, chebyshev_eval, chebyshev_eval_interval, chebyshev_extrema,
+    chebyshev_fit_fn, chebyshev_fit_interval, chebyshev_fit_values, chebyshev_integral_coeffs,
+    chebyshev_multiply, chebyshev_nodes, chebyshev_roots, chebyshev_t, chebyshev_tail_bound,
+    chebyshev_to_power, chebyshev_truncate, chebyshev_u, condition_number_one,
+    conditional_survival, conjugate_gradient_solve, csr_conjugate_gradient, damping_from_pole,
+    de_casteljau, eliminate_strictly_dominated, even_parity_bit, expected_payoffs,
+    expected_value_perfect_information, exponential_mle_rate, exponential_reliability,
+    failure_rate_from_mtbf, final_value_step, first_order_step, first_price_bid_uniform,
+    gauss_seidel_solve, gershgorin_discs, gilbert_varshamov_exists, greenwood_se, hamming74_decode,
+    hamming74_encode, hamming74_syndrome, hamming_ball_volume, hamming_distance_bytes,
+    hurwicz_choice, in_core, interval_hazard, inverse_iteration, is_convex_game, is_spd,
+    is_strictly_diagonally_dominant, is_superadditive_game, jacobi_solve, k_out_of_n_reliability,
+    kaplan_meier, laplace_choice, linear_code_decode_nearest, linear_code_encode,
+    linear_code_min_distance, log_rank_test, matrix_norm_frobenius, matrix_norm_inf,
+    matrix_norm_one, maximin_choice, median_survival, minimax_regret_choice, mixed_nash_2x2,
+    nash_bargaining_linear, nelson_aalen, nelson_aalen_survival, pade_approximant, pade_eval,
+    parallel_reliability, parity_check, power_to_chebyshev, pure_nash_equilibria,
+    ramp_steady_state_error, rayleigh_quotient, reed_solomon_decode, reed_solomon_encode,
+    reed_solomon_erasure_decode, reed_solomon_min_distance, repetition_decode, repetition_encode,
+    residual_norm, restricted_mean_survival, routh_array, routh_hurwitz_stable, routh_rhp_poles,
+    row_strictly_dominates, secded84_decode, secded84_encode, second_order_metrics,
+    second_order_step, series_reliability, shapley_value, simulate_pid_first_order,
+    singleton_bound_d, sor_solve, spectral_radius_bound, stability_margins, survival_at,
+    survival_ci_loglog, survival_quantile, vector_p_norm, weibull_hazard, weibull_mean,
+    weibull_mle, weibull_quantile, weibull_reliability, zero_sum_2x2, zero_sum_pure_bounds,
+    zero_sum_saddle_points, zoh_first_order, CsrMatrix, IterSolution, LogRank, PidController,
+    SecdedOutcome, SecondOrderMetrics, StabilityMargins, SurvivalPoint, TransferFunction,
+    ZeroSum2x2, MAX_BANZHAF_VOTERS, MAX_CHEB_DEGREE, MAX_CONTROL_ORDER, MAX_CONTROL_POINTS,
+    MAX_GAME_DIM, MAX_INTERLEAVE_BYTES, MAX_ITER_DIM, MAX_ITER_SOLVER_ITERATIONS,
+    MAX_LINEAR_CODE_ENUM, MAX_RS_LEN, MAX_SHAPLEY_PLAYERS, MAX_SOLVER_WORK, MAX_SURVIVAL_N,
 };
