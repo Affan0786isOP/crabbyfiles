@@ -90,6 +90,11 @@
 //!   or polling + coalescer into UI-tick change batches,
 //!   including recursive index-root watching
 //! - [`trash`]: freedesktop trash spec (files/ + info/.trashinfo)
+//! - [`trash_service`]: Trash browser service (enriched entries,
+//!   sizes/ages, restore policies, batch reports, retention prune
+//!   plans with confirmation fingerprints, orphan health,
+//!   directorysizes cache, per-volume rules, Windows $I metadata
+//!   and macOS .Trash read-only scans)
 //! - [`net`]: HTTP/1.1 + HTTPS (own TLS 1.3) + WebDAV + FTP clients
 //! - [`links`]: Explorer link services (create/inspect symlink +
 //!   hard links, broken/loop scan, repair candidates + repoint,
@@ -176,6 +181,7 @@ pub mod tar;
 pub mod thumb_cache;
 pub mod transfer_plan;
 pub mod trash;
+pub mod trash_service;
 pub mod update;
 pub mod viewport;
 pub mod watch;
@@ -392,6 +398,15 @@ pub use transfer_plan::{
     MIN_TRANSFER_CHUNK_BYTES, TRANSFER_SAMPLE_RANGE_BYTES,
 };
 pub use trash::{Trash, TrashItem};
+pub use trash_service::{
+    choose_trash_root, directorysizes_stamp, encode_recycle_info_v2, filetime_to_unix,
+    format_directorysizes, parse_deletion_date, parse_directorysizes, parse_recycle_info,
+    scan_macos_trash, scan_recycle_bin, stats_of as trash_stats_of, trash_age_days,
+    trash_payload_size, volume_trash_candidates, DirectorySize, MacTrashEntry, OrphanPurge,
+    PruneCandidate, PrunePlan, PruneReason, RecycleBinEntry, RecycleInfo, RestorePolicy,
+    RetentionPolicy, TrashBatchReport, TrashEntry, TrashHealth, TrashSize, TrashSort,
+    TrashStats, TRASH_SIZE_MAX_ENTRIES,
+};
 pub use watch::{
     native_backend, RecursiveWatch, WatchBackend, WatchError, WatchEvent, WatchKind, Watcher,
     MAX_RECURSIVE_WATCH_DIRS,

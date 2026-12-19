@@ -2039,3 +2039,21 @@ app, the testing still owed before the app can be called done.
       double `note_file_complete_sent` refused; compat 281
       lib + 12 + 12 audit tests. Fixture evidence only; live
       guest proof stays owed above
+
+## Explorer Trash service + browser (2026-12-18, chief lane 1)
+- [x] Core trash_service unit tests (offline): deletion-date
+      parsing (offsets/fraction/leap/invalid), enriched
+      entries/stats/sort/search, restore policies
+      (fail/unique/replace-file-only) + restore-to + batch
+      reports, retention prune plans (age/count/size) with
+      fingerprint-bound execution, orphan health/purge,
+      directorysizes round-trip + refresh, per-volume trash
+      choice, Windows $I v1/v2 parse + $Recycle.Bin scan,
+      macOS .Trash scan, symlink-safe bounded sizing
+- [ ] Trash browser Light/Dark/Glass screenshots (headless
+      `trash` scene seeded; not yet captured) and real-input
+      restore/delete/empty confirmation pass
+- [ ] Real GNOME/KDE trash interop (items trashed by each
+      appearing in the other), per-volume .Trash-<uid> on a
+      real removable mount, Windows/macOS bin listing proof
+      on real hardware (parsers are fixture-proven only)

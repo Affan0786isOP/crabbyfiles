@@ -83,6 +83,13 @@ nothing else to install.
 - **Rename** — F2 for one file; **Batch Rename** (right-click) for patterns
   like `{name}`, `{n:04}`, `{date}` with a live preview.
 - **Delete** — Del sends to the Trash/Recycle Bin, never straight to gone.
+- **Trash browser** — command palette → *Open Trash* lists what
+  is in the Trash (original location, deletion date, size),
+  newest first. Enter/R restores (beside the occupant when the
+  original spot is taken again), Del deletes forever and E
+  empties the Trash, each only after a second confirming
+  press. On Windows/macOS deletions go to the system Recycle
+  Bin/Trash, which the browser states instead of listing.
 - **New folder** — Ctrl+Shift+N.
 - **Preview** — a details/preview pane for images, text, media metadata
   (EXIF/ID3/FLAC), PDFs, and hex; **Space** opens Quick Look.
