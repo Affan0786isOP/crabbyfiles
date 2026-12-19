@@ -349,7 +349,12 @@ struct App {
     /// Pane a mouse press was reported to the program in, so
     /// motion/release keep reporting there (and selection
     /// does not also start). Shift bypasses reporting.
-    mouse_report_pane: Option<PaneId>,
+    /// Pane + button of a press reported to a tracking
+    /// program; motion/release route back to this pane
+    /// even if the pointer crosses the split, and a
+    /// release with no matching reported press (e.g.
+    /// Shift-bypassed) is never reported.
+    mouse_report_pane: Option<(PaneId, MouseButtonKind)>,
     /// IME preedit (composition) text shown underlined at
     /// the focused pane's cursor; commit arrives as Text.
     preedit: Option<String>,
@@ -3690,11 +3695,19 @@ fn chord_from_event(key: Key, modifiers: Modifiers) -> Option<BindChord> {
 /// UTF-8 (the parsers report bad lines; invalid bytes must
 /// not refuse the whole file).
 fn read_config_text(path: &std::path::Path) -> Option<String> {
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > 256 * 1024 {
+    use std::io::Read;
+    // Open first, then cap the read itself: a metadata
+    // check followed by fs::read is a TOCTOU/FIFO-swap
+    // hole that defeats the size cap.
+    let file = std::fs::File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
         return None;
     }
-    let bytes = std::fs::read(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(256 * 1024 + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() > 256 * 1024 {
+        return None;
+    }
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -3712,11 +3725,15 @@ fn config_path(env_key: &str, session_path: &Option<PathBuf>, file_name: &str) -
     }
 }
 
-/// Report one pointer event to the pane under `pt` when its
-/// program asked for mouse tracking. Returns the pane it
-/// was reported to. Coordinates are 1-based cells (plus
-/// pane-relative pixels for the 1016 encoding); hostile
-/// coordinates clamp into the grid via `cell_at`.
+/// Report one pointer event when the target pane's program
+/// asked for mouse tracking. `target` pins the event to
+/// the pane that received the press (drag motion/release
+/// must not leak to the other pane when the pointer
+/// crosses the split); `None` routes by pointer position
+/// (press/hover/wheel). Returns the pane it was reported
+/// to. Coordinates are 1-based cells (plus pane-relative
+/// pixels for the 1016 encoding); hostile coordinates
+/// clamp into the grid via `cell_at`.
 fn report_mouse(
     app: &mut App,
     text: &Text,
@@ -3726,15 +3743,23 @@ fn report_mouse(
     kind: MouseEventKind,
     button: Option<MouseButtonKind>,
     modifiers: Modifiers,
+    target: Option<PaneId>,
 ) -> Option<PaneId> {
     let area = body_area(w, h);
-    if !area.contains(pt) {
+    if target.is_none() && !area.contains(pt) {
         return None;
     }
     let (primary_rect, secondary_rect) = pane_rects(app, w, h);
-    let (pane_id, rect, header) = match secondary_rect {
-        Some(r) if r.contains(pt) => (PaneId::Secondary, r, true),
-        _ => (PaneId::Primary, primary_rect, app.split.is_some()),
+    let (pane_id, rect, header) = match target {
+        Some(PaneId::Secondary) => match secondary_rect {
+            Some(r) => (PaneId::Secondary, r, true),
+            None => return None,
+        },
+        Some(PaneId::Primary) => (PaneId::Primary, primary_rect, app.split.is_some()),
+        None => match secondary_rect {
+            Some(r) if r.contains(pt) => (PaneId::Secondary, r, true),
+            _ => (PaneId::Primary, primary_rect, app.split.is_some()),
+        },
     };
     let event = {
         let tab = match pane_id {
@@ -3992,7 +4017,9 @@ fn click(
                 MouseEventKind::Press,
                 Some(MouseButtonKind::Left),
                 modifiers,
-            );
+                None,
+            )
+            .map(|pane| (pane, MouseButtonKind::Left));
             return true;
         }
     }
@@ -4972,7 +4999,13 @@ fn main() {
                 // any-event tracking (1003). encode_mouse
                 // gates by the negotiated level.
                 if !app.dragging_divider && !modifiers.shift {
-                    let button = app.mouse_report_pane.map(|_| MouseButtonKind::Left);
+                    // Drag motion goes to the pressed pane,
+                    // not the pane under the pointer; hover
+                    // motion (no press) routes by position.
+                    let (target, button) = match app.mouse_report_pane {
+                        Some((pane, kind)) => (Some(pane), Some(kind)),
+                        None => (None, None),
+                    };
                     let hover = app.hover;
                     report_mouse(
                         &mut app,
@@ -4983,6 +5016,7 @@ fn main() {
                         MouseEventKind::Motion,
                         button,
                         modifiers,
+                        target,
                     );
                 }
                 if app.dragging_divider {
@@ -5017,24 +5051,28 @@ fn main() {
                 modifiers,
             }) => {
                 app.dragging_divider = false;
-                if app.mouse_report_pane.is_some() || button != MouseButton::Left {
-                    let kind = match button {
-                        MouseButton::Left => MouseButtonKind::Left,
-                        MouseButton::Middle => MouseButtonKind::Middle,
-                        MouseButton::Right => MouseButtonKind::Right,
-                        MouseButton::Other(_) => MouseButtonKind::Left,
-                    };
-                    report_mouse(
-                        &mut app,
-                        &text,
-                        w as f32,
-                        h as f32,
-                        Point::new(x as f32, y as f32),
-                        MouseEventKind::Release,
-                        Some(kind),
-                        modifiers,
-                    );
-                    if button == MouseButton::Left {
+                // Release only for a press we actually
+                // reported, routed to the pressed pane; a
+                // Shift-bypassed press gets no release.
+                let released = match button {
+                    MouseButton::Left => Some(MouseButtonKind::Left),
+                    MouseButton::Middle => Some(MouseButtonKind::Middle),
+                    MouseButton::Right => Some(MouseButtonKind::Right),
+                    MouseButton::Other(_) => None,
+                };
+                if let (Some(kind), Some((pane, pressed))) = (released, app.mouse_report_pane) {
+                    if pressed == kind {
+                        report_mouse(
+                            &mut app,
+                            &text,
+                            w as f32,
+                            h as f32,
+                            Point::new(x as f32, y as f32),
+                            MouseEventKind::Release,
+                            Some(kind),
+                            modifiers,
+                            Some(pane),
+                        );
                         app.mouse_report_pane = None;
                     }
                 }
@@ -5090,16 +5128,20 @@ fn main() {
                         MouseButton::Right => MouseButtonKind::Right,
                         _ => MouseButtonKind::Left,
                     };
-                    report_mouse(
-                        &mut app,
-                        &text,
-                        w as f32,
-                        h as f32,
-                        Point::new(x as f32, y as f32),
-                        MouseEventKind::Press,
-                        Some(kind),
-                        modifiers,
-                    );
+                    if matches!(button, MouseButton::Middle | MouseButton::Right) {
+                        app.mouse_report_pane = report_mouse(
+                            &mut app,
+                            &text,
+                            w as f32,
+                            h as f32,
+                            Point::new(x as f32, y as f32),
+                            MouseEventKind::Press,
+                            Some(kind),
+                            modifiers,
+                            None,
+                        )
+                        .map(|pane| (pane, kind));
+                    }
                 }
                 dirty = true;
             }
@@ -5201,6 +5243,7 @@ fn main() {
                             MouseEventKind::Press,
                             Some(button),
                             modifiers,
+                            None,
                         )
                         .is_some()
                         {
@@ -6130,7 +6173,8 @@ mod tests {
             pt,
             MouseEventKind::Press,
             Some(MouseButtonKind::Left),
-            Modifiers::NONE
+            Modifiers::NONE,
+            None
         )
         .is_none());
         if let Some(tab) = app.tabs.active_mut() {
@@ -6144,7 +6188,8 @@ mod tests {
             pt,
             MouseEventKind::Press,
             Some(MouseButtonKind::Left),
-            Modifiers::NONE
+            Modifiers::NONE,
+            None
         )
         .is_some());
         // Scheme remap paints palette colours only when loaded.
@@ -6161,6 +6206,74 @@ mod tests {
             scheme_color(&app, Color::rgb(1, 2, 3)),
             Color::rgb(1, 2, 3),
             "truecolor untouched"
+        );
+    }
+
+    #[test]
+    fn mouse_drag_and_release_stay_with_pressed_pane() {
+        let mut app = test_app();
+        app.toggle_split(SplitOrientation::SideBySide, 100, 30);
+        assert!(app.split.is_some());
+        if let Some(tab) = app.tabs.active_mut() {
+            tab.feed_output(b"\x1b[?1002h\x1b[?1006h");
+        }
+        if let Some((_, session)) = &mut app.split {
+            session.feed_output(b"\x1b[?1002h\x1b[?1006h");
+        }
+        let text = Text::load();
+        let (primary, secondary) = pane_rects(&app, 1280.0, 800.0);
+        let secondary = secondary.unwrap();
+        let in_primary = Point::new(primary.x() + 40.0, primary.y() + 80.0);
+        let in_secondary = Point::new(secondary.x() + 40.0, secondary.y() + 80.0);
+        // Press routes by position.
+        assert_eq!(
+            report_mouse(
+                &mut app,
+                &text,
+                1280.0,
+                800.0,
+                in_primary,
+                MouseEventKind::Press,
+                Some(MouseButtonKind::Left),
+                Modifiers::NONE,
+                None
+            ),
+            Some(PaneId::Primary)
+        );
+        // Drag/release with the pointer across the split
+        // still go to the pressed (primary) pane.
+        for kind in [MouseEventKind::Motion, MouseEventKind::Release] {
+            assert_eq!(
+                report_mouse(
+                    &mut app,
+                    &text,
+                    1280.0,
+                    800.0,
+                    in_secondary,
+                    kind,
+                    Some(MouseButtonKind::Left),
+                    Modifiers::NONE,
+                    Some(PaneId::Primary)
+                ),
+                Some(PaneId::Primary),
+                "{kind:?} leaked to the other pane"
+            );
+        }
+        // A pinned secondary target with no split is inert.
+        app.close_split();
+        assert_eq!(
+            report_mouse(
+                &mut app,
+                &text,
+                1280.0,
+                800.0,
+                in_secondary,
+                MouseEventKind::Release,
+                Some(MouseButtonKind::Left),
+                Modifiers::NONE,
+                Some(PaneId::Secondary)
+            ),
+            None
         );
     }
 
