@@ -440,3 +440,12 @@ Honest limits / not yet:
   snapshot is pinned, expired or deleted and no
   scheduler is touched; backend pinning/expiry and
   queue execution remain owed daemon/service work.
+
+Leap-44 closed: job health scoring from recorded
+facts (success/failure days, 30-day outcomes,
+verify/drill age, target free space) with band,
+findings and worst-first attention plan in the health
+dialog, `--job-health` CLI and
+`backup.job_health_plan` + `backup.job_health_record`.
+Real outcome/verify/drill data sources remain owed;
+no job is run, verified or repaired by scoring.

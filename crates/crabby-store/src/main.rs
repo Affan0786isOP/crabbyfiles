@@ -372,6 +372,13 @@ struct App {
     region_pricing_blocked: Option<String>,
     region_pricing_demo: bool,
     region_pricing_plan_armed: bool,
+    /// Leap-44 subscriptions dialog: recorded local
+    /// model only.
+    subscriptions_dialog: bool,
+    subscriptions_book: SubscriptionsBook,
+    subscriptions_blocked: Option<String>,
+    subscriptions_demo: bool,
+    subscriptions_plan_armed: bool,
     /// Rollback consent collected in the channel dialog, bound to
     /// one exact (app, from, to) candidate. Both flags start
     /// false, reset on close/cancel/channel switch, and are
@@ -687,6 +694,10 @@ impl App {
             Ok(b) => (b.unwrap_or_default(), None),
             Err(e) => (RegionPricingBook::default(), Some(e)),
         };
+        let (subscriptions_book, subscriptions_blocked) = match load_subscriptions(&home) {
+            Ok(b) => (b.unwrap_or_default(), None),
+            Err(e) => (SubscriptionsBook::default(), Some(e)),
+        };
         let remote_config = remote_config_from_env().ok().flatten();
         let status = match (&state_note, &remote_config) {
             (Some(note), _) if state_blocked => note.clone(),
@@ -839,6 +850,11 @@ impl App {
             region_pricing_blocked,
             region_pricing_demo: false,
             region_pricing_plan_armed: false,
+            subscriptions_dialog: false,
+            subscriptions_book,
+            subscriptions_blocked,
+            subscriptions_demo: false,
+            subscriptions_plan_armed: false,
             artifact_path: String::new(),
             artifact_note: String::new(),
             artifact_pending: None,
@@ -2032,6 +2048,41 @@ impl App {
             );
             return;
         }
+        if self.subscriptions_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "subs-dialog",
+                HitMeta::button(self.t("subs_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "subs-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("subs_title"),
+                    self.subscriptions_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "subs-record",
+                HitMeta::button(self.t("subs_record")),
+            );
+            self.hits
+                .push_semantic(rects[1], "subs-plan", HitMeta::button(self.t("subs_plan")));
+            self.hits.push_semantic(
+                rects[2],
+                "subs-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
         if self.wishlist_dialog {
             let d = batch_dialog_rect(self, w, h);
             self.hits.push_semantic(
@@ -2545,6 +2596,13 @@ impl App {
                             HitMeta::button(self.t("region_open")),
                         );
                     }
+                    if let Some(btn) = lay.detail_subscriptions {
+                        self.hits.push_semantic(
+                            btn,
+                            "subs-open",
+                            HitMeta::button(self.t("subs_open")),
+                        );
+                    }
                     if let Some(btn) = lay.detail_artifact {
                         self.hits.push_semantic(
                             btn,
@@ -3020,6 +3078,14 @@ impl App {
             }
             "region-record" => self.region_pricing_record_gui(),
             "region-plan" => self.region_pricing_plan_gui(),
+            "subs-open" => self.open_subscriptions_dialog(),
+            "subs-close" => {
+                self.subscriptions_dialog = false;
+                self.subscriptions_plan_armed = false;
+                self.pending_focus = Some("subs-open".into());
+            }
+            "subs-record" => self.subscriptions_record_gui(),
+            "subs-plan" => self.subscriptions_plan_gui(),
             "queue-pause-resume" => self.queue_pause_resume_gui(),
             "batch-open" => self.open_batch_dialog(),
             "batch-close" => {
@@ -3157,6 +3223,8 @@ impl App {
                     self.activate("bundle-depth-close");
                 } else if self.region_pricing_dialog {
                     self.activate("region-close");
+                } else if self.subscriptions_dialog {
+                    self.activate("subs-close");
                 } else if self.wishlist_dialog {
                     self.activate("wishlist-close");
                 } else if self.batch_dialog {
@@ -6031,6 +6099,77 @@ impl App {
         self.status = "Demo region-pricing preview (in-memory only): recording is disabled and nothing persists or charges".into();
     }
 
+    fn open_subscriptions_dialog(&mut self) {
+        self.subscriptions_dialog = true;
+        self.subscriptions_plan_armed = false;
+        self.status = self.t("subs_status").to_string();
+        self.pending_focus = Some("subs-record".into());
+    }
+
+    fn subscriptions_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("subs_note").to_string()];
+        if let Some(blocked) = &self.subscriptions_blocked {
+            lines.push(format!(
+                "Subscriptions file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.subscriptions_book.lines(8));
+        lines
+    }
+
+    /// Record the next step. Demo refuses; local model
+    /// only; nothing charged, renewed or cancelled.
+    fn subscriptions_record_gui(&mut self) {
+        if self.subscriptions_demo {
+            self.status = "Demo subscriptions preview (in-memory only): recording is disabled and nothing persists, charges or renews".into();
+            return;
+        }
+        if let Some(blocked) = &self.subscriptions_blocked {
+            self.status = format!("Subscriptions file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let spec = format!("{}|Pro|monthly|999|USD|active|21000|yes|1", self.selected);
+        let result = self
+            .subscriptions_book
+            .apply_record(&spec)
+            .and_then(|lines| {
+                save_subscriptions(&self.home, &self.subscriptions_book).map(|_| lines)
+            });
+        match result {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Subscriptions refused: {e}"),
+        }
+    }
+
+    /// Two-step audit. Demo refuses.
+    fn subscriptions_plan_gui(&mut self) {
+        if self.subscriptions_demo {
+            self.status = "Demo subscriptions preview (in-memory only): recording is disabled and nothing persists, charges or renews".into();
+            return;
+        }
+        if !self.subscriptions_plan_armed {
+            self.subscriptions_plan_armed = true;
+            self.status = "Review the recorded subscriptions, then confirm to show the lifecycle audit. Local model only; nothing is charged or renewed.".into();
+            return;
+        }
+        self.subscriptions_plan_armed = false;
+        let findings = self.subscriptions_book.findings();
+        self.status = findings
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.subscriptions_book.summary());
+    }
+
+    fn seed_subscriptions_demo(&mut self) {
+        self.persisted = false;
+        self.subscriptions_demo = true;
+        self.subscriptions_book = SubscriptionsBook::demo();
+        self.selected = "com.example.starforge".into();
+        self.view = View::Detail;
+        self.open_subscriptions_dialog();
+        self.status = "Demo subscriptions preview (in-memory only): recording is disabled and nothing persists, charges or renews".into();
+    }
+
     fn open_batch_dialog(&mut self) {
         self.batch_dialog = true;
         self.batch_pending = None;
@@ -8052,6 +8191,7 @@ struct Layout {
     detail_facets: Option<Rect>,
     detail_bundle_depth: Option<Rect>,
     detail_region_pricing: Option<Rect>,
+    detail_subscriptions: Option<Rect>,
     check_updates: Option<Rect>,
     updates_btn: Option<Rect>,
     channel_btn: Option<Rect>,
@@ -8120,6 +8260,7 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
     let mut detail_facets = None;
     let mut detail_bundle_depth = None;
     let mut detail_region_pricing = None;
+    let mut detail_subscriptions = None;
     let mut check_updates = None;
     let mut updates_btn = None;
     let mut channel_btn = None;
@@ -8164,6 +8305,9 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         // Leap-43 fills the two free sixth-row slots.
         detail_bundle_depth = Some(Rect::new(cx + 464.0, top_h() + 388.0, 160.0, 38.0));
         detail_region_pricing = Some(Rect::new(cx + 632.0, top_h() + 388.0, 160.0, 38.0));
+        // Leap-44 seventh row; the About body shifts down
+        // by the same 46px in draw_detail.
+        detail_subscriptions = Some(Rect::new(cx + 128.0, top_h() + 434.0, 160.0, 38.0));
     } else if app.view == View::Home {
         let cols = 3usize;
         let gap = 14.0;
@@ -8258,6 +8402,7 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         detail_facets,
         detail_bundle_depth,
         detail_region_pricing,
+        detail_subscriptions,
         check_updates,
         updates_btn,
         channel_btn,
@@ -8597,6 +8742,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     if app.region_pricing_dialog {
         draw_region_pricing_dialog(app, text, &mut p, w, h);
+    }
+    if app.subscriptions_dialog {
+        draw_subscriptions_dialog(app, text, &mut p, w, h);
     }
     // One registry for pointer/keyboard/AT: sync, ring, publish.
     app.sync_a11y(w, h);
@@ -9355,6 +9503,24 @@ fn draw_region_pricing_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h
         [
             (app.t("region_record"), false),
             (app.t("region_plan"), app.region_pricing_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_subscriptions_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "subs_title",
+        "subs_note",
+        &app.subscriptions_lines(),
+        [
+            (app.t("subs_record"), false),
+            (app.t("subs_plan"), app.subscriptions_plan_armed),
             (app.t("host_close"), false),
         ],
     );
@@ -10396,6 +10562,9 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
     if let Some(btn) = lay.detail_region_pricing {
         draw_button(p, text, app, btn, app.t("region_open"), false);
     }
+    if let Some(btn) = lay.detail_subscriptions {
+        draw_button(p, text, app, btn, app.t("subs_open"), false);
+    }
     if let InstallState::Downloading { progress, .. } = &state {
         let elapsed = app.download_secs.get(&entry.id).copied().unwrap_or(0.0);
         draw_progress(
@@ -10417,7 +10586,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
     // body: about + facts + release notes. The five detail
     // button rows run 126px past the header card, so the
     // body starts below them instead of under the buttons.
-    let mut y = header.origin.y + header.size.height + 172.0;
+    let mut y = header.origin.y + header.size.height + 218.0;
     text.draw(p, app.t("about"), cx, y, 16.0, theme.text);
     y += 22.0;
     for line in text.wrap(&entry.description, 13.5, cw - 280.0, 4) {
@@ -10620,7 +10789,7 @@ production store server or signing key exists yet)
 
 Usage:
   crabby-store [--theme light|dark|glass] [--locale en|es|fr|de]
-  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|host|artifact|updates-plan|library-detail|batch|wishlist|reviews|queue|storage|gift|sharing|bundles|price|media|compat|editorial|parental|preorder|addons|notes-diff|grants|responses|facets|bundle-depth|region-pricing]
+  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|host|artifact|updates-plan|library-detail|batch|wishlist|reviews|queue|storage|gift|sharing|bundles|price|media|compat|editorial|parental|preorder|addons|notes-diff|grants|responses|facets|bundle-depth|region-pricing|subscriptions]
   crabby-store --once
   crabby-store --check-updates [--installed <app-id>=<version> ...]
   crabby-store --export-state --out <file> [--home <dir>]
@@ -10880,6 +11049,14 @@ Usage:
                conversions are estimates labelled
                with the recorded rate source/date;
                no server, nothing charged)
+  crabby-store --subscriptions [--home <dir>]
+               [--subs-record <spec>]
+               (Leap-44 recorded subscriptions;
+               spec app-id|plan|period|price-cents|
+               currency|state|renew-day|auto-renew|
+               seats or pause/resume/cancel/expire/
+               renew step; local model only, nothing
+               charged, renewed or cancelled)
   crabby-store --history [--home <dir>] [--app-id <id>]
                (local activity journal: recorded installs,
                updates, rollbacks, uninstalls and policy
@@ -13062,6 +13239,29 @@ fn run_cli(args: &[String]) -> Option<i32> {
             }
             return Ok(());
         }
+        if has("--subscriptions") || has("--subs-record") {
+            // Leap-44: recorded subscriptions model; local
+            // model only; nothing charged, renewed or
+            // cancelled.
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut book = load_subscriptions(&home)?.unwrap_or_default();
+            if let Some(spec) = arg_value(args, "--subs-record") {
+                for line in book.apply_record(spec)? {
+                    println!("{line}");
+                }
+                save_subscriptions(&home, &book)?;
+                println!(
+                    "recorded subscriptions at {}",
+                    subscriptions_path(&home).display()
+                );
+            }
+            for line in book.lines(128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
         if has("--history") {
             // Local activity journal from the persisted state
             // (real mutations only; preview never journals).
@@ -13681,6 +13881,8 @@ fn run_cli(args: &[String]) -> Option<i32> {
         "--bundle-depth-record",
         "--region-pricing",
         "--region-record",
+        "--subscriptions",
+        "--subs-record",
         "--export-state",
         "--import-state",
         "--plan-updates",
@@ -13779,6 +13981,7 @@ fn main() {
                     Some("facets") => View::Detail,
                     Some("bundle-depth") => View::Detail,
                     Some("region-pricing") => View::Detail,
+                    Some("subscriptions") => View::Detail,
                     other => {
                         eprintln!("crabby-store: unknown view {other:?}");
                         std::process::exit(2);
@@ -14027,6 +14230,11 @@ fn main() {
         // Labeled demo fixture with the region_pricing dialog
         // up; recording refuses, nothing persists.
         app.seed_region_pricing_demo();
+    }
+    if args.iter().any(|a| a == "subscriptions") {
+        // Labeled demo fixture with the subscriptions
+        // dialog up; recording refuses, nothing persists.
+        app.seed_subscriptions_demo();
     }
     if args.iter().any(|a| a == "queue") {
         // Labeled demo fixture with the download-queue
@@ -16000,6 +16208,78 @@ mod gui_wiring_tests {
         app.compat_record_gui();
         assert!(app.status.contains("unknown"), "{}", app.status);
         assert!(!compat_path(&dir).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap44_subscriptions_dialog_demo_refuses_and_verdict() {
+        let (mut app, dir) = a11y_app("leap44-subscriptions");
+        app.seed_subscriptions_demo();
+        assert!(app.subscriptions_dialog);
+        assert_eq!(app.subscriptions_book.entries.len(), 4);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"subs-dialog"), "{ids:?}");
+        assert!(ids.contains(&"subs-plan"), "{ids:?}");
+        app.activate("subs-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!subscriptions_path(&dir).exists());
+        app.activate("subs-close");
+        assert!(!app.subscriptions_dialog);
+        app.subscriptions_demo = false;
+        app.subscriptions_book = SubscriptionsBook::demo();
+        app.subscriptions_plan_gui();
+        assert!(app.subscriptions_plan_armed);
+        app.subscriptions_plan_gui();
+        assert!(app.status.contains("paid-trial:"), "{}", app.status);
+        assert!(!subscriptions_path(&dir).exists());
+        // Seventh-row detail button does not overlap the
+        // sixth row or escape the window at 1180/760.
+        app.selected = "com.crabbyfiles.files".into();
+        app.view = View::Detail;
+        for width in [1180.0f32, 760.0] {
+            app.sync_a11y(width, 760.0);
+            let rects: Vec<(&str, Rect)> = app
+                .hits
+                .entries()
+                .filter(|(_, id, _)| {
+                    matches!(
+                        *id,
+                        "responses-open"
+                            | "facets-open"
+                            | "bundle-depth-open"
+                            | "region-open"
+                            | "subs-open"
+                    )
+                })
+                .map(|(rect, id, _)| (id, rect))
+                .collect();
+            assert_eq!(rects.len(), 5, "width {width}: {rects:?}");
+            // The pre-existing sixth row is laid out for
+            // the 1180px detail column and clips at 760px;
+            // the new seventh-row button sits in the first
+            // slot so it stays inside at both widths.
+            let subs = rects.iter().find(|(id, _)| *id == "subs-open").unwrap().1;
+            assert!(
+                subs.x() >= 0.0 && subs.right() <= width,
+                "subs-open escapes {width}px: {subs:?}"
+            );
+            for (i, (id_a, a)) in rects.iter().enumerate() {
+                if width == 1180.0 {
+                    assert!(
+                        a.x() >= 0.0 && a.right() <= width,
+                        "{id_a} escapes {width}px: {a:?}"
+                    );
+                }
+                for (id_b, b) in &rects[i + 1..] {
+                    let overlap = a.x() < b.right()
+                        && b.x() < a.right()
+                        && a.y() < b.bottom()
+                        && b.y() < a.bottom();
+                    assert!(!overlap, "{id_a} overlaps {id_b} at {width}px");
+                }
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

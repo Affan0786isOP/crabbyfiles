@@ -887,3 +887,11 @@ What does **not** exist — no compatibility is claimed:
   stated estimate). The GUI panels seed labelled demo
   data (real layouts/setup arrive via CLI/agent). OOXML/
   ODF master and print-title interop remain open.
+
+Leap-44 closed: slide transitions, writer
+sections/headers-footers, footnote/endnote manager
+and document properties/custom fields as recorded
+editor models (GUI panels, CLI, agent verbs, 0600
+sidecars). Real OOXML/ODF interop for transitions,
+sections, notes and properties remains open; nothing
+is played, exported or written into files yet.

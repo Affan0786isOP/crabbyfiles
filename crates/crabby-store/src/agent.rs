@@ -1545,6 +1545,51 @@ impl AgentApi {
         Ok(lines)
     }
 
+    /// subscriptions (Leap-44). Read-only.
+    pub fn subscriptions_list(&mut self, now: i64) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, _) = self.library_state("subscriptions_list", now)?;
+        let book = crate::subscriptions::load_subscriptions(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        self.log(
+            now,
+            "subscriptions_list",
+            book.summary(),
+            true,
+            "read-only; local model only; nothing charged, renewed or cancelled",
+        );
+        Ok(book.lines(50))
+    }
+
+    /// Record one subscriptions entry/step (Leap-44;
+    /// control + confirmation). Local record only.
+    pub fn subscriptions_record(
+        &mut self,
+        spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("subscriptions_record", confirmed, now)?;
+        let (home, _) = self.library_state("subscriptions_record", now)?;
+        let mut book = crate::subscriptions::load_subscriptions(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = book.apply_record(spec)?;
+        crate::subscriptions::save_subscriptions(&home, &book)
+            .map_err(|e| format!("could not save subscriptions book: {e}"))?;
+        self.log(
+            now,
+            "subscriptions_record",
+            book.summary(),
+            true,
+            "local model only; nothing charged, renewed or cancelled",
+        );
+        Ok(lines)
+    }
+
     /// Gift / redeem code (Leap-34): format validation
     /// only. No account/balance backend exists; codes are
     /// never stored or logged (masked form only).
@@ -3420,6 +3465,24 @@ impl AgentApi {
             mk(
                 "region_pricing_record",
                 "Record one region price (app-id|region|currency|price-cents|tax|available|rate-milli) or availability step locally; duplicates refuse, conversions stay estimates (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "subscriptions_list",
+                "Recorded subscriptions with plan, period, price, state, renewal day, auto-renew and seats plus lifecycle audit and renewal plan; local model only, no server contacted, nothing charged (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "subscriptions_record",
+                "Record one subscription (app-id|plan|period|price-cents|currency|state|renew-day|auto-renew|seats) or lifecycle step locally; duplicates and illegal transitions refuse, nothing is charged or renewed (needs store home)",
                 self.permissions.can_control && self.store_home.is_some(),
                 self.permissions.require_confirmation,
                 disk_reason.clone(),

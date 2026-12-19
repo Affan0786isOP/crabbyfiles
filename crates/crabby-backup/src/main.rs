@@ -630,6 +630,10 @@ struct App {
     /// two-step priority record; demo refuses.
     priority_pending: bool,
     priority_note: String,
+    /// Job health scoring (Leap-44) in the health
+    /// dialog: two-step health record; demo refuses.
+    job_health_pending: bool,
+    job_health_note: String,
     service_kind_idx: usize,
     service_interval_idx: usize,
     /// Stated zone for the local due lines (Leap-32).
@@ -771,6 +775,8 @@ impl App {
             tags_note: String::new(),
             priority_pending: false,
             priority_note: String::new(),
+            job_health_pending: false,
+            job_health_note: String::new(),
             service_kind_idx: 0,
             service_interval_idx: 1,
             service_zone_idx: 0,
@@ -1930,6 +1936,11 @@ impl App {
                 HitMeta::button(tr(&self.locale, "health.priority_record", &[])),
             );
             self.hits.push_semantic(
+                health_job_health_rect(d),
+                "health-job-health-record",
+                HitMeta::button(tr(&self.locale, "health.job_health_record", &[])),
+            );
+            self.hits.push_semantic(
                 health_close_rect(d),
                 "health-close",
                 HitMeta::button(tr(&self.locale, "a11y.close_health", &[])).shortcut("Esc"),
@@ -2344,6 +2355,7 @@ impl App {
                 self.audit_pending = false;
                 self.tags_pending = false;
                 self.priority_pending = false;
+                self.job_health_pending = false;
                 self.pending_focus = Some("health-open".into());
             }
             "health-target-check" => self.target_check_action(),
@@ -2356,6 +2368,7 @@ impl App {
             "health-audit-record" => self.audit_record_action(),
             "health-tags-record" => self.tags_record_action(),
             "health-priority-record" => self.priority_record_action(),
+            "health-job-health-record" => self.job_health_record_action(),
             "bundle-open" => self.open_bundle(),
             "bundle-close" => {
                 self.bundle_dialog = false;
@@ -5098,6 +5111,87 @@ impl App {
         }
     }
 
+    /// Leap-44 job-health lines for the health dialog.
+    fn job_health_lines(&self) -> Vec<String> {
+        let mut lines = vec![tr(&self.locale, "health.job_health_title", &[])];
+        if !self.real {
+            let book = JobHealthBook::demo();
+            lines.push(format!(
+                "{} {}",
+                tr(&self.locale, "health.job_health_demo", &[]),
+                book.summary()
+            ));
+            if let Some(finding) = book
+                .findings(21001)
+                .into_iter()
+                .find(|l| l.starts_with("latest-failed:"))
+            {
+                lines.push(finding);
+            }
+        } else {
+            let job = self.selected_job();
+            match load_job_health(&job.job_dir()) {
+                Ok(Some(book)) => lines.push(book.summary()),
+                Ok(None) => lines.push(format!(
+                    "No job health recorded for job {} yet; recording stores recorded facts and computed scores only.",
+                    job.id
+                )),
+                Err(e) => lines.push(format!("Job-health file refused ({e}); not overwriting it.")),
+            }
+        }
+        if !self.job_health_note.is_empty() {
+            lines.push(self.job_health_note.clone());
+        }
+        lines
+    }
+
+    /// Leap-44: two-step health record for the selected
+    /// job. Demo refuses; no job is run or repaired.
+    fn job_health_record_action(&mut self) {
+        if !self.real {
+            self.job_health_note =
+                "Demo job-health preview (in-memory only): recording is disabled and nothing persists, runs or is repaired."
+                    .into();
+            self.status = self.job_health_note.clone();
+            return;
+        }
+        let job = self.selected_job();
+        let mut book = match load_job_health(&job.job_dir()) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                self.job_health_note =
+                    format!("Job-health file refused ({e}); not overwriting it.");
+                self.status = self.job_health_note.clone();
+                return;
+            }
+        };
+        let today = now_unix() / 86_400;
+        let spec = format!("{}|{today}|0|1|0|0|0|50", job.id);
+        if !self.job_health_pending {
+            self.job_health_pending = true;
+            self.job_health_note = format!(
+                "Review: record health facts for job {:?} as of day {today} (recorded facts only). Then confirm.",
+                job.name
+            );
+            self.status = self.job_health_note.clone();
+            return;
+        }
+        self.job_health_pending = false;
+        match book
+            .apply_record(&spec)
+            .and_then(|lines| save_job_health(&job.job_dir(), &book).map(|_| lines))
+        {
+            Ok(lines) => {
+                self.job_health_note = lines.first().cloned().unwrap_or_default();
+                self.status = self.job_health_note.clone();
+            }
+            Err(e) => {
+                self.job_health_note = format!("Job health refused: {e}");
+                self.status = self.job_health_note.clone();
+            }
+        }
+    }
+
     fn orch_run_action(&mut self) {
         if !self.real {
             self.orch_note =
@@ -5512,6 +5606,7 @@ impl App {
             lines.extend(self.audit_lines());
             lines.extend(self.tags_lines());
             lines.extend(self.priority_lines());
+            lines.extend(self.job_health_lines());
             return lines;
         }
         let mut lines = vec![tr(
@@ -5601,6 +5696,7 @@ impl App {
         lines.extend(self.audit_lines());
         lines.extend(self.tags_lines());
         lines.extend(self.priority_lines());
+        lines.extend(self.job_health_lines());
         lines
     }
 
@@ -5873,6 +5969,11 @@ fn health_tags_rect(d: Rect) -> Rect {
 }
 fn health_priority_rect(d: Rect) -> Rect {
     Rect::new(d.x() + 540.0, d.bottom() - 104.0, 160.0, 36.0)
+}
+fn health_job_health_rect(d: Rect) -> Rect {
+    // Leap-44 fills the free third-row slot beside
+    // hooks/media; Close stays at the right edge.
+    Rect::new(d.x() + 368.0, d.bottom() - 56.0, 160.0, 36.0)
 }
 fn timeline_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
     let lines = app.timeline_lines().len().min(12);
@@ -8137,6 +8238,18 @@ fn draw_health_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         app,
         text,
         p,
+        health_job_health_rect(d),
+        &text.fit(
+            &tr(&app.locale, "health.job_health_record", &[]),
+            13.5,
+            health_job_health_rect(d).width() - 12.0,
+        ),
+        false,
+    );
+    button(
+        app,
+        text,
+        p,
         health_close_rect(d),
         &tr(&app.locale, "action.close", &[]),
         false,
@@ -8585,6 +8698,7 @@ enum RenderState {
     EncryptionAudit,
     RestoreTags,
     JobPriority,
+    JobHealth,
 }
 
 fn parse_render_state(v: &str) -> Option<RenderState> {
@@ -8621,6 +8735,7 @@ fn parse_render_state(v: &str) -> Option<RenderState> {
         "encryption-audit" => Some(RenderState::EncryptionAudit),
         "restore-tags" => Some(RenderState::RestoreTags),
         "job-priority" => Some(RenderState::JobPriority),
+        "job-health" => Some(RenderState::JobHealth),
         _ => None,
     }
 }
@@ -8880,7 +8995,8 @@ fn apply_render_state(app: &mut App, state: RenderState) {
         | RenderState::MediaRotation
         | RenderState::EncryptionAudit
         | RenderState::RestoreTags
-        | RenderState::JobPriority => {
+        | RenderState::JobPriority
+        | RenderState::JobHealth => {
             // Health dialog: demo fixture alternate-location
             // + dependency sections (labelled) or the
             // recorded books.
@@ -8901,6 +9017,7 @@ fn apply_render_state(app: &mut App, state: RenderState) {
                     | RenderState::EncryptionAudit
                     | RenderState::RestoreTags
                     | RenderState::JobPriority
+                    | RenderState::JobHealth
             ) {
                 // Leap-40 sections sit below the fold;
                 // scroll to them (clamped in draw).
@@ -10709,6 +10826,48 @@ fn main() {
         return;
     }
 
+    if let Some(dir) = &args.job_health {
+        // Leap-44: recorded job health list / add /
+        // as-of findings + attention plan (facts only).
+        let dir = std::path::Path::new(dir);
+        let mut book = match load_job_health(dir) {
+            Ok(book) => book.unwrap_or_default(),
+            Err(e) => {
+                eprintln!("crabby-backup: {e}");
+                std::process::exit(2);
+            }
+        };
+        if let Some(spec) = &args.health_add {
+            match book.apply_record(spec) {
+                Ok(lines) => {
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(2);
+                }
+            }
+            match save_job_health(dir, &book) {
+                Ok(path) => println!("recorded job health at {}", path.display()),
+                Err(e) => {
+                    eprintln!("crabby-backup: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        let today_day: u64 = args
+            .health_as_of
+            .as_deref()
+            .map(|day| day.parse().expect("validated in parse_args"))
+            .unwrap_or(0);
+        for line in book.lines_as_of(today_day, 50) {
+            println!("{line}");
+        }
+        return;
+    }
+
     if let Some(dir) = &args.backup_set {
         // Leap-38: recorded backup sets list / add /
         // portable JSON export / strict import with a
@@ -12449,6 +12608,58 @@ mod gui_wiring_tests {
         assert_eq!(
             parse_render_state("media-rotation"),
             Some(RenderState::MediaRotation)
+        );
+    }
+
+    #[test]
+    fn leap44_job_health_section_demo_refuses() {
+        let mut app = App::with_jobs_path(ThemeKind::Glass, None);
+        drawn(&mut app);
+        app.activate("health-open");
+        assert!(app.health_dialog);
+        let lines = app.health_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("Job health scoring")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("latest-failed:")),
+            "{lines:?}"
+        );
+        drawn(&mut app);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"health-job-health-record"), "{ids:?}");
+        let d = health_dialog_rect(&app, 1180.0, 760.0);
+        let rects = [
+            health_target_rect(d),
+            health_template_rect(d),
+            health_set_rect(d),
+            health_tags_rect(d),
+            health_remap_rect(d),
+            health_deps_rect(d),
+            health_audit_rect(d),
+            health_priority_rect(d),
+            health_hooks_rect(d),
+            health_media_rect(d),
+            health_job_health_rect(d),
+            health_close_rect(d),
+        ];
+        for (i, a) in rects.iter().enumerate() {
+            for b in &rects[i + 1..] {
+                let overlap = a.x() < b.right()
+                    && b.x() < a.right()
+                    && a.y() < b.bottom()
+                    && b.y() < a.bottom();
+                assert!(!overlap, "health buttons overlap: {a:?} {b:?}");
+            }
+        }
+        app.activate("health-job-health-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(app.handle_key(Key::Escape, Modifiers::NONE));
+        assert!(!app.health_dialog);
+        assert_eq!(
+            parse_render_state("job-health"),
+            Some(RenderState::JobHealth)
         );
     }
 

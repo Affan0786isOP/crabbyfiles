@@ -7,6 +7,73 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Backup + Office + Store Leap-44 (2026-12-19)
+- **Slides transitions**: recorded per-slide transition
+  kind (none/fade/push/wipe/zoom/morph/cut), duration,
+  on-click or timed advance, sound and loop flags, with
+  long-transition, advance-overlap, looping-sound and
+  missing-transition audit and a show-timing plan,
+  behind the Slides Design "Transition" panel,
+  `--slide-transitions` CLI (`--add-transition` plan
+  unless `--confirm`, retime/advance steps,
+  `--save-sidecar`) and
+  `office.slides_slide_transitions{,_record}`. Editor
+  model only: nothing is played or exported.
+- **Writer sections/headers-footers**: recorded sections
+  with page ranges, orientation, paper, header/footer
+  text, page numbering and columns, with missing
+  header/footer, numbering-restart, landscape, overlap
+  and page-gap audit and a page-setup plan, behind the
+  Writer Insert "Sections" panel, `--writer-sections`
+  CLI and `office.writer_sections{,_record}`. The
+  source document is unchanged.
+- **Writer footnote/endnote manager**: recorded notes
+  with anchor page, marker, text and state, with
+  orphaned, duplicate-marker, beyond-document and
+  long-note audit and a numbering plan; reanchor and
+  resolve steps refuse illegal transitions. Behind the
+  Writer Insert "Notes" panel, `--footnote-manager`
+  CLI and `office.writer_footnote_manager{,_record}`.
+- **Office document properties**: recorded standard and
+  custom typed properties (text/number/date/yes-no,
+  standard names restricted) with missing-standard,
+  blank-value and locked audit and a metadata plan;
+  locked properties refuse edits. Behind the Writer
+  Insert "Props" panel, `--doc-properties` CLI and
+  `office.writer_doc_properties{,_record}`. Nothing is
+  written into any file.
+- **Store subscriptions**: recorded subscriptions with
+  plan, period, price, state, renewal day, auto-renew
+  and seats, with paid-trial, paused-auto-renew,
+  cancelled-until and monthly-equivalent audit and a
+  renewal plan; pause/resume/cancel/expire/renew steps
+  refuse illegal transitions. Behind the detail
+  "Subscriptions" dialog, `--subscriptions` CLI and
+  `store.subscriptions_list` + `store.subscriptions_record`.
+  Local model only: no server is contacted and nothing
+  is charged, renewed or cancelled.
+- **Backup job health scoring**: recorded per-job
+  success/failure days, 30-day outcomes, verify/drill
+  age and target free space scored 0-100 with a band,
+  stale/latest-failed/verify/drill/target findings and
+  a worst-first attention plan; outcome steps refuse
+  predated days. Behind the health dialog job-health
+  section, `--job-health` CLI and
+  `backup.job_health_plan` + `backup.job_health_record`.
+  Scores come from recorded facts; no job is run,
+  verified or repaired.
+- All six: strict atomic 0600 sidecars, bounds,
+  duplicates and illegal transitions refuse (never
+  clamp), secret-shaped values refused, demo previews
+  refuse recording and persist nothing, en/es/fr/de
+  i18n, Light/Dark/Glass screenshots. Agent catalog
+  +12 verbs, pin measured 898 (was 886). Fresh audit
+  leaves six depth candidates (sheets DV manager,
+  sheets external connections, slides presenter view,
+  backup restore-point comparison, store update
+  scheduling, store family approvals); see
+  `docs/CORE_SUITE_GAPS.md`.
+
 ### Backup + Office + Store Leap-43 (2026-12-19)
 - **Office theme variants**: recorded theme colour/font/
   effects variants (light/dark/high-contrast/custom, any

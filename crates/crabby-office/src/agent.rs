@@ -549,6 +549,62 @@ pub enum OfficeAction {
         animations: String,
         animation: String,
     },
+    /// Leap-44 slide_transitions (read): recorded model,
+    /// audit and plan.
+    SlideTransitionsList {
+        deck: String,
+        header: String,
+        transitions: String,
+    },
+    /// Leap-44 slide_transitions (write): record/step.
+    SlideTransitionsRecord {
+        deck: String,
+        header: String,
+        transitions: String,
+        transition: String,
+    },
+    /// Leap-44 writer_sections (read): recorded model,
+    /// audit and plan.
+    WriterSectionsList {
+        document: String,
+        header: String,
+        sections: String,
+    },
+    /// Leap-44 writer_sections (write): record/step.
+    WriterSectionsRecord {
+        document: String,
+        header: String,
+        sections: String,
+        section: String,
+    },
+    /// Leap-44 footnote_manager (read): recorded model,
+    /// audit and plan.
+    FootnoteManagerList {
+        document: String,
+        header: String,
+        notes: String,
+    },
+    /// Leap-44 footnote_manager (write): record/step.
+    FootnoteManagerRecord {
+        document: String,
+        header: String,
+        notes: String,
+        note: String,
+    },
+    /// Leap-44 doc_properties (read): recorded model,
+    /// audit and plan.
+    DocPropertiesList {
+        document: String,
+        header: String,
+        properties: String,
+    },
+    /// Leap-44 doc_properties (write): record/step.
+    DocPropertiesRecord {
+        document: String,
+        header: String,
+        properties: String,
+        property: String,
+    },
 }
 
 impl OfficeAction {
@@ -588,6 +644,10 @@ impl OfficeAction {
                 | Self::CfManagerRecord { .. }
                 | Self::CrossRefsRecord { .. }
                 | Self::SlideAnimationRecord { .. }
+                | Self::SlideTransitionsRecord { .. }
+                | Self::WriterSectionsRecord { .. }
+                | Self::FootnoteManagerRecord { .. }
+                | Self::DocPropertiesRecord { .. }
         )
     }
 
@@ -666,6 +726,14 @@ impl OfficeAction {
             Self::CrossRefsRecord { .. } => "writer.cross_refs_record",
             Self::SlideAnimationList { .. } => "slides.slide_animation",
             Self::SlideAnimationRecord { .. } => "slides.slide_animation_record",
+            Self::SlideTransitionsList { .. } => "slides.slide_transitions",
+            Self::SlideTransitionsRecord { .. } => "slides.slide_transitions_record",
+            Self::WriterSectionsList { .. } => "writer.sections",
+            Self::WriterSectionsRecord { .. } => "writer.sections_record",
+            Self::FootnoteManagerList { .. } => "writer.footnote_manager",
+            Self::FootnoteManagerRecord { .. } => "writer.footnote_manager_record",
+            Self::DocPropertiesList { .. } => "writer.doc_properties",
+            Self::DocPropertiesRecord { .. } => "writer.doc_properties_record",
         }
     }
 }
@@ -1707,6 +1775,126 @@ impl OfficeAgent {
                     deck, header, animations,
                 )?;
                 let lines = book.apply_record(animation)?;
+                Ok(lines.join("\n"))
+            }
+            OfficeAction::SlideTransitionsList {
+                deck,
+                header,
+                transitions,
+            } => {
+                bounded(deck)?;
+                bounded(header)?;
+                bounded(transitions)?;
+                let book = crate::slide_transitions::SlideTransitionsBook::parse_spec(
+                    deck,
+                    header,
+                    transitions,
+                )?;
+                Ok(book.lines(50).join("\n"))
+            }
+            OfficeAction::SlideTransitionsRecord {
+                deck,
+                header,
+                transitions,
+                transition,
+            } => {
+                bounded(deck)?;
+                bounded(header)?;
+                bounded(transitions)?;
+                bounded(transition)?;
+                let mut book = crate::slide_transitions::SlideTransitionsBook::parse_spec(
+                    deck,
+                    header,
+                    transitions,
+                )?;
+                let lines = book.apply_record(transition)?;
+                Ok(lines.join("\n"))
+            }
+            OfficeAction::WriterSectionsList {
+                document,
+                header,
+                sections,
+            } => {
+                bounded(document)?;
+                bounded(header)?;
+                bounded(sections)?;
+                let book = crate::writer_sections::WriterSectionsBook::parse_spec(
+                    document, header, sections,
+                )?;
+                Ok(book.lines(50).join("\n"))
+            }
+            OfficeAction::WriterSectionsRecord {
+                document,
+                header,
+                sections,
+                section,
+            } => {
+                bounded(document)?;
+                bounded(header)?;
+                bounded(sections)?;
+                bounded(section)?;
+                let mut book = crate::writer_sections::WriterSectionsBook::parse_spec(
+                    document, header, sections,
+                )?;
+                let lines = book.apply_record(section)?;
+                Ok(lines.join("\n"))
+            }
+            OfficeAction::FootnoteManagerList {
+                document,
+                header,
+                notes,
+            } => {
+                bounded(document)?;
+                bounded(header)?;
+                bounded(notes)?;
+                let book = crate::footnote_manager::FootnoteManagerBook::parse_spec(
+                    document, header, notes,
+                )?;
+                Ok(book.lines(50).join("\n"))
+            }
+            OfficeAction::FootnoteManagerRecord {
+                document,
+                header,
+                notes,
+                note,
+            } => {
+                bounded(document)?;
+                bounded(header)?;
+                bounded(notes)?;
+                bounded(note)?;
+                let mut book = crate::footnote_manager::FootnoteManagerBook::parse_spec(
+                    document, header, notes,
+                )?;
+                let lines = book.apply_record(note)?;
+                Ok(lines.join("\n"))
+            }
+            OfficeAction::DocPropertiesList {
+                document,
+                header,
+                properties,
+            } => {
+                bounded(document)?;
+                bounded(header)?;
+                bounded(properties)?;
+                let book = crate::doc_properties::DocPropertiesBook::parse_spec(
+                    document, header, properties,
+                )?;
+                Ok(book.lines(50).join("\n"))
+            }
+            OfficeAction::DocPropertiesRecord {
+                document,
+                header,
+                properties,
+                property,
+            } => {
+                bounded(document)?;
+                bounded(header)?;
+                bounded(properties)?;
+                bounded(property)?;
+                let mut book = crate::doc_properties::DocPropertiesBook::parse_spec(
+                    document, header, properties,
+                )?;
+                let lines = book.apply_record(property)?;
                 Ok(lines.join("\n"))
             }
             OfficeAction::MailMergePreview {

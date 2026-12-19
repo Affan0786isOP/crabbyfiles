@@ -2340,6 +2340,66 @@ app, the testing still owed before the app can be called done.
       flow for the 16 new verbs (catalog/descriptor/dispatch
       unit-covered; no live agent session run)
 
+## Backup + Office + Store Leap-44 transitions/sections/footnotes/properties/subscriptions/job-health (2026-12-19, chief/bos-next29)
+
+- [x] Scoped offline tests (cargo --offline -j2,
+      RUSTFLAGS debuginfo=0): crabby-office 328 lib +
+      3 bins (was 314+3), crabby-store 262 lib + 43
+      bins (was 259+42), crabby-backup 320 lib + 29
+      bins (was 317+28), all passing. New tests
+      exactly once: 3 model tests per surface (18) +
+      Office panel test + Office ribbon hit
+      non-overlap test (1280px and 760px) + Store
+      dialog test (detail rows non-overlap at 1180px
+      and 760px; new seventh-row button inside at
+      both widths, pre-existing sixth row clips at
+      760px as before) + Backup health section test
+      (all 12 health buttons pairwise disjoint) = 22.
+      Catalog pin measured 898 from the pin test
+      failure output (left 898, right 886 with the pin
+      temporarily restored), pin updated with reason,
+      pin test re-run passing. p1_registry: 13
+      passed, 1 failed
+      (every_facade_action_registered_exactly_once):
+      right-only unwired facade verbs from other lanes
+      (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_assess_message,
+      mail.pgp_import_key, mail.pgp_key_summaries,
+      media.export_playlist, media.import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan);
+      all Leap-44 backup/store verbs present on both
+      sides. Not chased (other lanes).
+- [x] Re-run disclosures: first Store bins run 42
+      passed + 1 failed (new test asserted the
+      pre-existing sixth detail row inside 760px; it
+      clips by design), assertion narrowed to the new
+      button at 760px, re-run 43 green. First Backup
+      bins run 28 passed + 1 failed (job-health
+      section missing from the snapshots health_lines
+      branch), branch extended, subset then full
+      re-run green. Screenshot-driven fix:
+      "propertie(s)" typo corrected, doc-properties
+      trio re-rendered. Final full Office+Backup
+      scoped re-run after regeneration green.
+- [x] CLI smoke with isolated dirs: all six surfaces
+      recorded via CLI, sidecars verified mode 600;
+      refusals exit 2 (unknown transition kind,
+      secret-shaped property value, predated health
+      outcome) and duplicate subscription refused;
+      office record without --confirm prints plan
+      only and persists nothing.
+- [x] Screenshots: 18 new (6 surfaces x
+      Light/Dark/Glass), visually read; Glass opaque,
+      no overlap or blank panels. Gallery recount
+      exact (header == refs == disk == TOC).
+- [ ] Owed proof: real document/deck interop for
+      transitions, sections, notes and properties (no
+      file format writes them yet); real subscription
+      and job-health data sources (recorded model
+      only); live host grant/confirmation flow for
+      the 12 new verbs; real pointer/screen-reader
+      proof; native-speaker review of new strings.
+
 ## Backup + Office + Store Leap-43 theme-variants/cf-manager/cross-refs/slide-animation/bundle-depth/region-pricing (2026-12-19, chief/bos-next28)
 
 - [x] Scoped offline tests (cargo --offline -j2,

@@ -45,9 +45,11 @@ pub mod compare;
 pub mod consolidation;
 pub mod cross_refs;
 pub mod defined_names;
+pub mod doc_properties;
 pub mod export;
 pub mod external_links;
 pub mod figures_index;
+pub mod footnote_manager;
 pub mod handouts;
 pub mod history;
 pub mod i18n;
@@ -64,6 +66,7 @@ pub mod regress;
 pub mod sheet;
 pub mod slide_animation;
 pub mod slide_master;
+pub mod slide_transitions;
 pub mod slides;
 pub mod spill;
 pub mod subtotals;
@@ -72,6 +75,7 @@ pub mod tracked_changes;
 pub mod ui;
 pub mod what_if;
 pub mod writer;
+pub mod writer_sections;
 
 pub use agent::{Capability, OfficeAction, OfficeAgent, OfficeModels};
 pub use chart::{

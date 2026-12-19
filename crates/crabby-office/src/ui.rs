@@ -17,9 +17,11 @@ use crate::chart::{analyse_chart, series_from_sheet, ChartReport, ChartSpec};
 use crate::consolidation::ConsolidationBook;
 use crate::cross_refs::CrossRefsBook;
 use crate::defined_names::DefinedNamesBook;
+use crate::doc_properties::DocPropertiesBook;
 use crate::export::{export_docx, export_odp, export_ods, export_odt, export_pptx, export_xlsx};
 use crate::external_links::ExternalLinks;
 use crate::figures_index::FiguresIndex;
+use crate::footnote_manager::FootnoteManagerBook;
 use crate::handouts::HandoutsBook;
 use crate::i18n::Locale;
 use crate::import::{import_path, ImportedOffice};
@@ -36,12 +38,14 @@ use crate::sheet::{
 };
 use crate::slide_animation::SlideAnimationBook;
 use crate::slide_master::SlideMasterBook;
+use crate::slide_transitions::SlideTransitionsBook;
 use crate::slides::{Deck, Layout, Shape, ShapeKind, TextAlign, CANVAS_H, CANVAS_W};
 use crate::subtotals::SubtotalsBook;
 use crate::theme_variants::ThemeVariantsBook;
 use crate::tracked_changes::TrackedChanges;
 use crate::what_if::WhatIfModel;
 use crate::writer::{Align, Block, CharStyle, Document, ListKind, ParaStyle};
+use crate::writer_sections::WriterSectionsBook;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppMode {
@@ -277,6 +281,22 @@ pub struct OfficeApp {
     /// audit/plan. Demo refuses to record.
     pub slide_animation_panel: Option<SlideAnimationBook>,
     pub slide_animation_pending_record: bool,
+    /// Leap-44 slide_transitions panel: recorded model +
+    /// audit/plan. Demo refuses to record.
+    pub slide_transitions_panel: Option<SlideTransitionsBook>,
+    pub slide_transitions_pending_record: bool,
+    /// Leap-44 writer_sections panel: recorded model +
+    /// audit/plan. Demo refuses to record.
+    pub writer_sections_panel: Option<WriterSectionsBook>,
+    pub writer_sections_pending_record: bool,
+    /// Leap-44 footnote_manager panel: recorded model +
+    /// audit/plan. Demo refuses to record.
+    pub footnote_manager_panel: Option<FootnoteManagerBook>,
+    pub footnote_manager_pending_record: bool,
+    /// Leap-44 doc_properties panel: recorded model +
+    /// audit/plan. Demo refuses to record.
+    pub doc_properties_panel: Option<DocPropertiesBook>,
+    pub doc_properties_pending_record: bool,
 }
 
 /// State behind the mail-merge modal.
@@ -405,6 +425,14 @@ impl OfficeApp {
             cross_refs_pending_record: false,
             slide_animation_panel: None,
             slide_animation_pending_record: false,
+            slide_transitions_panel: None,
+            slide_transitions_pending_record: false,
+            writer_sections_panel: None,
+            writer_sections_pending_record: false,
+            footnote_manager_panel: None,
+            footnote_manager_pending_record: false,
+            doc_properties_panel: None,
+            doc_properties_pending_record: false,
         }
     }
 
@@ -843,6 +871,19 @@ impl OfficeApp {
         } else if self.slide_animation_panel.take().is_some() {
             self.slide_animation_pending_record = false;
             self.status = "Animation closed. Deck unchanged; nothing played or exported.".into();
+        } else if self.slide_transitions_panel.take().is_some() {
+            self.slide_transitions_pending_record = false;
+            self.status = "Transitions closed. Deck unchanged; nothing played or exported.".into();
+        } else if self.writer_sections_panel.take().is_some() {
+            self.writer_sections_pending_record = false;
+            self.status = "Sections closed. Document unchanged.".into();
+        } else if self.footnote_manager_panel.take().is_some() {
+            self.footnote_manager_pending_record = false;
+            self.status = "Footnotes closed. Document unchanged.".into();
+        } else if self.doc_properties_panel.take().is_some() {
+            self.doc_properties_pending_record = false;
+            self.status =
+                "Properties closed. Document unchanged; nothing written into any file.".into();
         } else if self.whatif_panel.take().is_some() {
             self.whatif_pending_apply = false;
             self.status = "What-if closed. Sheet unchanged.".into();
@@ -2843,6 +2884,206 @@ impl OfficeApp {
         }
     }
 
+    /// Leap-44 slide_transitions panel over the shared model.
+    pub fn begin_slide_transitions(&mut self) {
+        if self.mode != AppMode::Slides {
+            self.status = self.locale.t("slide_transitions.none").into();
+            return;
+        }
+        self.slide_transitions_panel = Some(SlideTransitionsBook::demo());
+        self.slide_transitions_pending_record = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("slide_transitions.title"),
+            if self.demo {
+                "(demo transitions)"
+            } else {
+                "(demo transitions; CLI/agent for real data)"
+            }
+        );
+    }
+
+    pub fn slide_transitions_lines(&self) -> Vec<String> {
+        match &self.slide_transitions_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step record. Demo refuses and persists nothing.
+    pub fn apply_slide_transitions_record(&mut self) {
+        if self.demo {
+            self.status = "Demo slide-transitions preview (in-memory only): recording is disabled and nothing persists, plays or exports".into();
+            return;
+        }
+        let Some(book) = &mut self.slide_transitions_panel else {
+            return;
+        };
+        if !self.slide_transitions_pending_record {
+            self.slide_transitions_pending_record = true;
+            self.status = format!(
+                "Review: record the wipe transition on slide 3 in {}. Then confirm.",
+                book.summary()
+            );
+            return;
+        }
+        self.slide_transitions_pending_record = false;
+        match book.apply_record("3|wipe|600|on-click|0|none|no") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Slide transitions refused: {e}"),
+        }
+    }
+
+    /// Leap-44 writer_sections panel over the shared model.
+    pub fn begin_writer_sections(&mut self) {
+        if self.mode != AppMode::Writer {
+            self.status = self.locale.t("writer_sections.none").into();
+            return;
+        }
+        self.writer_sections_panel = Some(WriterSectionsBook::demo());
+        self.writer_sections_pending_record = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("writer_sections.title"),
+            if self.demo {
+                "(demo sections)"
+            } else {
+                "(demo sections; CLI/agent for real data)"
+            }
+        );
+    }
+
+    pub fn writer_sections_lines(&self) -> Vec<String> {
+        match &self.writer_sections_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step record. Demo refuses and persists nothing.
+    pub fn apply_writer_sections_record(&mut self) {
+        if self.demo {
+            self.status = "Demo writer-sections preview (in-memory only): recording is disabled and nothing persists or changes the document".into();
+            return;
+        }
+        let Some(book) = &mut self.writer_sections_panel else {
+            return;
+        };
+        if !self.writer_sections_pending_record {
+            self.writer_sections_pending_record = true;
+            self.status = format!(
+                "Review: record the Index section on pages 15-16 in {}. Then confirm.",
+                book.summary()
+            );
+            return;
+        }
+        self.writer_sections_pending_record = false;
+        match book.apply_record("Index|15|16|portrait|A4|Index|Page|continue|1") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Writer sections refused: {e}"),
+        }
+    }
+
+    /// Leap-44 footnote_manager panel over the shared model.
+    pub fn begin_footnote_manager(&mut self) {
+        if self.mode != AppMode::Writer {
+            self.status = self.locale.t("footnote_manager.none").into();
+            return;
+        }
+        self.footnote_manager_panel = Some(FootnoteManagerBook::demo());
+        self.footnote_manager_pending_record = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("footnote_manager.title"),
+            if self.demo {
+                "(demo notes)"
+            } else {
+                "(demo notes; CLI/agent for real data)"
+            }
+        );
+    }
+
+    pub fn footnote_manager_lines(&self) -> Vec<String> {
+        match &self.footnote_manager_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step record. Demo refuses and persists nothing.
+    pub fn apply_footnote_manager_record(&mut self) {
+        if self.demo {
+            self.status = "Demo footnote-manager preview (in-memory only): recording is disabled and nothing persists or changes the document".into();
+            return;
+        }
+        let Some(book) = &mut self.footnote_manager_panel else {
+            return;
+        };
+        if !self.footnote_manager_pending_record {
+            self.footnote_manager_pending_record = true;
+            self.status = format!(
+                "Review: record footnote fn4 on page 5 in {}. Then confirm.",
+                book.summary()
+            );
+            return;
+        }
+        self.footnote_manager_pending_record = false;
+        match book.apply_record("fn4|footnote|5|3|Checked source|active") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Footnote manager refused: {e}"),
+        }
+    }
+
+    /// Leap-44 doc_properties panel over the shared model.
+    pub fn begin_doc_properties(&mut self) {
+        if self.mode != AppMode::Writer {
+            self.status = self.locale.t("doc_properties.none").into();
+            return;
+        }
+        self.doc_properties_panel = Some(DocPropertiesBook::demo());
+        self.doc_properties_pending_record = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("doc_properties.title"),
+            if self.demo {
+                "(demo properties)"
+            } else {
+                "(demo properties; CLI/agent for real data)"
+            }
+        );
+    }
+
+    pub fn doc_properties_lines(&self) -> Vec<String> {
+        match &self.doc_properties_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step record. Demo refuses and persists nothing.
+    pub fn apply_doc_properties_record(&mut self) {
+        if self.demo {
+            self.status = "Demo doc-properties preview (in-memory only): recording is disabled and nothing persists or is written into any file".into();
+            return;
+        }
+        let Some(book) = &mut self.doc_properties_panel else {
+            return;
+        };
+        if !self.doc_properties_pending_record {
+            self.doc_properties_pending_record = true;
+            self.status = format!(
+                "Review: record the Keywords standard property in {}. Then confirm.",
+                book.summary()
+            );
+            return;
+        }
+        self.doc_properties_pending_record = false;
+        match book.apply_record("Keywords|text|finance, annual|standard|yes") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Document properties refused: {e}"),
+        }
+    }
+
     /// Writer Insert > Contents: insert a generated table of
     /// contents after the current paragraph (one undo step).
     /// No headings is an honest no-op, never an empty shell.
@@ -3721,6 +3962,35 @@ impl OfficeApp {
         {
             return;
         }
+        if self.slide_transitions_panel.is_some()
+            && !matches!(
+                id,
+                "act:slide-transitions-close" | "act:slide-transitions-record"
+            )
+        {
+            return;
+        }
+        if self.writer_sections_panel.is_some()
+            && !matches!(
+                id,
+                "act:writer-sections-close" | "act:writer-sections-record"
+            )
+        {
+            return;
+        }
+        if self.footnote_manager_panel.is_some()
+            && !matches!(
+                id,
+                "act:footnote-manager-close" | "act:footnote-manager-record"
+            )
+        {
+            return;
+        }
+        if self.doc_properties_panel.is_some()
+            && !matches!(id, "act:doc-properties-close" | "act:doc-properties-record")
+        {
+            return;
+        }
         if self.rules_panel.is_some()
             && !id.starts_with("rule-row:")
             && !matches!(id, "act:rules-close" | "act:rules-delete")
@@ -4296,6 +4566,18 @@ impl OfficeApp {
             (AppMode::Slides, "slide-animation") => self.begin_slide_animation(),
             (_, "slide-animation-close") => self.escape(),
             (_, "slide-animation-record") => self.apply_slide_animation_record(),
+            (AppMode::Slides, "slide-transitions") => self.begin_slide_transitions(),
+            (_, "slide-transitions-close") => self.escape(),
+            (_, "slide-transitions-record") => self.apply_slide_transitions_record(),
+            (AppMode::Writer, "writer-sections") => self.begin_writer_sections(),
+            (_, "writer-sections-close") => self.escape(),
+            (_, "writer-sections-record") => self.apply_writer_sections_record(),
+            (AppMode::Writer, "footnote-manager") => self.begin_footnote_manager(),
+            (_, "footnote-manager-close") => self.escape(),
+            (_, "footnote-manager-record") => self.apply_footnote_manager_record(),
+            (AppMode::Writer, "doc-properties") => self.begin_doc_properties(),
+            (_, "doc-properties-close") => self.escape(),
+            (_, "doc-properties-record") => self.apply_doc_properties_record(),
             (AppMode::Sheets, "what-if") => self.begin_what_if(),
             (_, "whatif-close") => self.escape(),
             (_, "whatif-cycle") => self.cycle_what_if(),
@@ -4533,6 +4815,10 @@ impl OfficeApp {
             || self.cf_manager_panel.is_some()
             || self.cross_refs_panel.is_some()
             || self.slide_animation_panel.is_some()
+            || self.slide_transitions_panel.is_some()
+            || self.writer_sections_panel.is_some()
+            || self.footnote_manager_panel.is_some()
+            || self.doc_properties_panel.is_some()
         {
             return;
         }
@@ -4643,6 +4929,10 @@ impl OfficeApp {
             || self.cf_manager_panel.is_some()
             || self.cross_refs_panel.is_some()
             || self.slide_animation_panel.is_some()
+            || self.slide_transitions_panel.is_some()
+            || self.writer_sections_panel.is_some()
+            || self.footnote_manager_panel.is_some()
+            || self.doc_properties_panel.is_some()
         {
             return;
         }
@@ -5089,6 +5379,9 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                     b("act:table", "Table", "table"),
                     b("act:heading", "Heading", "heading"),
                     b("act:cross-refs", "X-ref", "contents"),
+                    b("act:writer-sections", "Sections", "contents"),
+                    b("act:footnote-manager", "Notes", "contents"),
+                    b("act:doc-properties", "Props", "contents"),
                 ],
             },
             RibbonGroup {
@@ -5282,6 +5575,7 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                 buttons: vec![
                     b("act:theme-variants", "Themes", "contents"),
                     b("act:slide-animation", "Animate", "timing"),
+                    b("act:slide-transitions", "Transition", "timing"),
                 ],
             },
             RibbonGroup {
@@ -10381,6 +10675,138 @@ fn draw_slide_animation_overlay(
     );
 }
 
+fn draw_slide_transitions_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.slide_transitions_panel.is_none() {
+        return;
+    }
+    let lines = app.slide_transitions_lines();
+    let record = app.locale.t("slide_transitions.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "slide_transitions.title",
+        "slide_transitions.note",
+        &lines,
+        "slide-transitions-summary",
+        &[
+            ("act:slide-transitions-record", &record),
+            ("act:slide-transitions-close", "Close"),
+        ],
+    );
+}
+
+fn draw_writer_sections_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.writer_sections_panel.is_none() {
+        return;
+    }
+    let lines = app.writer_sections_lines();
+    let record = app.locale.t("writer_sections.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "writer_sections.title",
+        "writer_sections.note",
+        &lines,
+        "writer-sections-summary",
+        &[
+            ("act:writer-sections-record", &record),
+            ("act:writer-sections-close", "Close"),
+        ],
+    );
+}
+
+fn draw_footnote_manager_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.footnote_manager_panel.is_none() {
+        return;
+    }
+    let lines = app.footnote_manager_lines();
+    let record = app.locale.t("footnote_manager.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "footnote_manager.title",
+        "footnote_manager.note",
+        &lines,
+        "footnote-manager-summary",
+        &[
+            ("act:footnote-manager-record", &record),
+            ("act:footnote-manager-close", "Close"),
+        ],
+    );
+}
+
+fn draw_doc_properties_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.doc_properties_panel.is_none() {
+        return;
+    }
+    let lines = app.doc_properties_lines();
+    let record = app.locale.t("doc_properties.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "doc_properties.title",
+        "doc_properties.note",
+        &lines,
+        "doc-properties-summary",
+        &[
+            ("act:doc-properties-record", &record),
+            ("act:doc-properties-close", "Close"),
+        ],
+    );
+}
+
 fn draw_print_overlay(
     app: &mut OfficeApp,
     text: &Text,
@@ -10598,6 +11024,10 @@ pub fn draw(app: &mut OfficeApp, text: &Text, fb: &mut Framebuffer, w: f32, h: f
     draw_cf_manager_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_cross_refs_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_slide_animation_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_slide_transitions_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_writer_sections_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_footnote_manager_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_doc_properties_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_print_overlay(app, text, &mut p, w, h, &pal, glass);
     let status = app.status.clone();
     chrome::draw_statusbar(text, &mut p, w, h, &status, &right, app.kind, &pal);
@@ -10826,6 +11256,130 @@ mod tests {
         assert!(real.pdf_options_pending_record);
         real.apply_pdf_options_record();
         assert!(real.status.contains("Recorded options"), "{}", real.status);
+    }
+
+    #[test]
+    fn leap44_transitions_sections_notes_props_panels_demo_refuse_real_apply() {
+        for (mode, action, needle) in [
+            (
+                AppMode::Slides,
+                "act:slide-transitions",
+                "missing-transition:",
+            ),
+            (AppMode::Writer, "act:writer-sections", "missing-header:"),
+            (AppMode::Writer, "act:footnote-manager", "duplicate-marker:"),
+            (AppMode::Writer, "act:doc-properties", "missing-standard:"),
+        ] {
+            let mut app = OfficeApp::new(ThemeKind::Light, mode, true);
+            app.activate(action);
+            let lines = match action {
+                "act:slide-transitions" => app.slide_transitions_lines(),
+                "act:writer-sections" => app.writer_sections_lines(),
+                "act:footnote-manager" => app.footnote_manager_lines(),
+                _ => app.doc_properties_lines(),
+            };
+            assert!(lines.join("\n").contains(needle), "{action}: {lines:?}");
+            app.activate(&format!("{action}-record"));
+            assert!(
+                app.status.contains("in-memory only"),
+                "{action}: {}",
+                app.status
+            );
+            app.activate(&format!("{action}-close"));
+        }
+        let mut slides = OfficeApp::new(ThemeKind::Light, AppMode::Slides, false);
+        slides.begin_slide_transitions();
+        slides.apply_slide_transitions_record();
+        assert!(slides.slide_transitions_pending_record);
+        slides.apply_slide_transitions_record();
+        assert_eq!(
+            slides
+                .slide_transitions_panel
+                .as_ref()
+                .unwrap()
+                .entries
+                .len(),
+            4
+        );
+        let mut writer = OfficeApp::new(ThemeKind::Light, AppMode::Writer, false);
+        writer.begin_writer_sections();
+        writer.apply_writer_sections_record();
+        writer.apply_writer_sections_record();
+        assert_eq!(
+            writer.writer_sections_panel.as_ref().unwrap().entries.len(),
+            4
+        );
+        writer.escape();
+        writer.begin_footnote_manager();
+        writer.apply_footnote_manager_record();
+        writer.apply_footnote_manager_record();
+        assert_eq!(
+            writer
+                .footnote_manager_panel
+                .as_ref()
+                .unwrap()
+                .entries
+                .len(),
+            5
+        );
+        writer.escape();
+        writer.begin_doc_properties();
+        writer.apply_doc_properties_record();
+        writer.apply_doc_properties_record();
+        assert_eq!(
+            writer.doc_properties_panel.as_ref().unwrap().entries.len(),
+            7
+        );
+    }
+
+    #[test]
+    fn leap44_ribbon_hits_do_not_overlap_at_1280_and_760() {
+        for (mode, tab) in [(AppMode::Writer, 2usize), (AppMode::Slides, 3)] {
+            for width in [1280.0f32, 760.0] {
+                let mut app = OfficeApp::new(ThemeKind::Light, mode, true);
+                app.ribbon_tab = tab;
+                let text = Text::load();
+                let mut fb = Framebuffer::new(width as u32, 820);
+                draw(&mut app, &text, &mut fb, width, 820.0, 1.0);
+                let rects: Vec<(&str, Rect)> = app
+                    .hits
+                    .entries()
+                    .filter(|(_, id, _)| id.starts_with("act:"))
+                    .map(|(rect, id, _)| (id, rect))
+                    .collect();
+                assert!(!rects.is_empty(), "{mode:?} tab {tab} width {width}");
+                for (i, (id_a, a)) in rects.iter().enumerate() {
+                    assert!(
+                        a.x() >= 0.0 && a.right() <= width && a.width() > 0.0,
+                        "{id_a} escapes {width}px window: {a:?}"
+                    );
+                    for (id_b, b) in &rects[i + 1..] {
+                        let overlap = a.x() < b.right()
+                            && b.x() < a.right()
+                            && a.y() < b.bottom()
+                            && b.y() < a.bottom();
+                        assert!(
+                            !overlap,
+                            "{id_a} overlaps {id_b} at {width}px in {mode:?} tab {tab}"
+                        );
+                    }
+                }
+                if width == 1280.0 {
+                    let ids: Vec<&str> = rects.iter().map(|(id, _)| *id).collect();
+                    if mode == AppMode::Writer {
+                        for want in [
+                            "act:writer-sections",
+                            "act:footnote-manager",
+                            "act:doc-properties",
+                        ] {
+                            assert!(ids.contains(&want), "{want} missing at 1280px: {ids:?}");
+                        }
+                    } else {
+                        assert!(ids.contains(&"act:slide-transitions"), "{ids:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

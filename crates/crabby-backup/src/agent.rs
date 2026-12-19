@@ -2826,6 +2826,20 @@ impl AgentApi {
                 control_reason.clone(),
             ),
             mk(
+                "job_health_plan",
+                "Recorded job health facts with computed 0-100 scores, stale/failing audit and worst-first attention plan for a job directory; recorded facts only, nothing run or repaired",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "job_health_record",
+                "Record one job health entry (job|last-success|last-failure|ok-30d|fail-30d|verify-age|drill-age|free-pct) or outcome step in the job directory; duplicates and predated outcomes refuse, nothing is run or repaired",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
                 "orchestration_plan",
                 "Wave plan for due jobs: dependencies, exclusive groups, budgets, deferrals; runs nothing",
                 self.permissions.can_read,
@@ -3973,6 +3987,52 @@ impl AgentApi {
             format!("recorded job priority for job {job_id}"),
             true,
             "queue model only; nothing started or reordered",
+        );
+        Ok(lines)
+    }
+
+    /// Job health scoring (Leap-44). Read-only.
+    pub fn job_health_plan(
+        &mut self,
+        job_id: &str,
+        today_day: u64,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.read_gate("job_health_plan", now)?;
+        let job = self.job(job_id)?.clone();
+        let book = crate::load_job_health(&job.job_dir())?.unwrap_or_default();
+        let lines = book.lines_as_of(today_day, 50);
+        self.log(
+            now,
+            "job_health_plan",
+            format!("read job health for job {job_id}"),
+            true,
+            "recorded facts only; nothing run or repaired",
+        );
+        Ok(lines)
+    }
+
+    /// Record one job health entry / outcome (Leap-44;
+    /// control + confirmation).
+    pub fn job_health_record(
+        &mut self,
+        job_id: &str,
+        entry_spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("job_health_record", confirmed, now)?;
+        let job = self.job(job_id)?.clone();
+        let mut book = crate::load_job_health(&job.job_dir())?.unwrap_or_default();
+        let lines = book.apply_record(entry_spec)?;
+        crate::save_job_health(&job.job_dir(), &book)
+            .map_err(|e| format!("could not save job health: {e}"))?;
+        self.log(
+            now,
+            "job_health_record",
+            format!("recorded job health for job {job_id}"),
+            true,
+            "recorded facts only; nothing run or repaired",
         );
         Ok(lines)
     }

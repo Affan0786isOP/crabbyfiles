@@ -263,6 +263,7 @@ pub mod backup_set;
 pub mod encryption_audit;
 pub mod hooks;
 pub mod job_deps;
+pub mod job_health;
 pub mod job_priority;
 pub mod job_templates;
 pub mod media_rotation;
@@ -287,6 +288,9 @@ pub use encryption_audit::{
 pub use hooks::{hooks_path, load_hooks, save_hooks, Hook, HookFailure, HookPhase, HooksBook};
 pub use job_deps::{
     job_deps_path, load_job_deps, save_job_deps, JobDepsBook, JobNode as DepJobNode,
+};
+pub use job_health::{
+    job_health_path, load_job_health, save_job_health, JobHealthBook, JobHealthEntry,
 };
 pub use job_priority::{
     job_priority_path, load_job_priority, save_job_priority, JobPriorityBook, PriorityJob,
@@ -5663,6 +5667,14 @@ pub struct Args {
     pub job_priority: Option<String>,
     pub priority_add: Option<String>,
     pub priority_as_of: Option<String>,
+    /// `--job-health <dir>` (Leap-44): recorded job
+    /// health facts + computed scores; with
+    /// `--health-add <spec>` record one job or outcome
+    /// step, with `--health-as-of <day>` checks.
+    /// Recorded facts only: nothing is run or repaired.
+    pub job_health: Option<String>,
+    pub health_add: Option<String>,
+    pub health_as_of: Option<String>,
     /// `--verify-schedule <job-id>`: print the job's
     /// verification schedule + integrity history (Leap-33);
     /// with `--verify-set <schedule>` set it first.
@@ -6369,7 +6381,10 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
             | "--tags-as-of"
             | "--job-priority"
             | "--priority-add"
-            | "--priority-as-of" => {
+            | "--priority-as-of"
+            | "--job-health"
+            | "--health-add"
+            | "--health-as-of" => {
                 let flag = arg.clone();
                 let v = it
                     .next()
@@ -6427,6 +6442,9 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
                     "--job-priority" => a.job_priority = Some(v),
                     "--priority-add" => a.priority_add = Some(v),
                     "--priority-as-of" => a.priority_as_of = Some(v),
+                    "--job-health" => a.job_health = Some(v),
+                    "--health-add" => a.health_add = Some(v),
+                    "--health-as-of" => a.health_as_of = Some(v),
                     "--window-bytes" => {
                         a.window_bytes = Some(v.parse().map_err(|_| {
                             BackupError::Invalid(format!(
@@ -6721,6 +6739,14 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
             BackupError::Invalid(format!("--priority-as-of wants a day number, got {day:?}"))
         })?;
     }
+    if a.job_health.is_none() && (a.health_add.is_some() || a.health_as_of.is_some()) {
+        return invalid("--health-add/--health-as-of need --job-health <dir>");
+    }
+    if let Some(day) = &a.health_as_of {
+        day.parse::<u64>().map_err(|_| {
+            BackupError::Invalid(format!("--health-as-of wants a day number, got {day:?}"))
+        })?;
+    }
     if let Some(spec) = &a.target_record {
         crate::target_health::parse_target_spec(spec).map_err(BackupError::Invalid)?;
     }
@@ -6826,7 +6852,7 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    restore-empty|verified|restored|
                    restore-conflict|jobs-error|editor-new|
                    editor-edit|editor-error|backup-progress|
-                   bundle|rotate|timeline|verify-schedule|recovery-kit|transfer-window|zone-tick|target-health|job-templates|backup-sets|restore-remap|job-deps|job-hooks|media-rotation|encryption-audit|restore-tags|job-priority picks the state)
+                   bundle|rotate|timeline|verify-schedule|recovery-kit|transfer-window|zone-tick|target-health|job-templates|backup-sets|restore-remap|job-deps|job-hooks|media-rotation|encryption-audit|restore-tags|job-priority|job-health picks the state)
   --once           Print the demo job list to stdout and exit
   --locale <tag>   UI locale, strict: en, es, fr or de catalogs
                    (fr-FR / de_DE.UTF-8 forms accepted; anything
@@ -7019,6 +7045,17 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
                    records one step; --priority-as-of
                    adds starvation checks. Queue model
                    only: no scheduler is touched
+  --job-health <dir> [--health-add <spec>]
+                   [--health-as-of <day>]
+                   Recorded job health scoring
+                   (Leap-44). Spec: job|last-success|
+                   last-failure|ok-30d|fail-30d|
+                   verify-age|drill-age|free-pct or
+                   outcome:<job>:<success|failure>:<day>.
+                   --health-add records one step;
+                   --health-as-of adds staleness
+                   checks. Recorded facts only:
+                   nothing is run or repaired
   --verify-schedule <job-id> [--jobs <path>]
                    [--verify-set <daily|weekly|monthly|off|
                    every:<days>d[:tier][@HH:MM+<mins>m]>]

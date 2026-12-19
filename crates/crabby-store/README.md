@@ -763,3 +763,11 @@ the detail-view dialogs, CLI `--bundle-depth` /
 + `store.region_pricing_record`. Local models only: no
 checkout, refund or gift is executed, no live rate is
 fetched and nothing is charged.
+
+Leap-44: subscriptions recorded model (plan, period,
+price, state, renewal day, auto-renew, seats) behind
+the detail Subscriptions dialog, `--subscriptions`
+CLI and `store.subscriptions_list` +
+`store.subscriptions_record`. Local model only: no
+server is contacted and nothing is charged, renewed
+or cancelled.

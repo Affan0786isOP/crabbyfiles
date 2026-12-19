@@ -198,6 +198,26 @@ struct Args {
     anim_header: Option<String>,
     animations: Option<String>,
     add_animation: Option<String>,
+    /// `--slide-transitions` (Leap-44) recorded model.
+    slide_transitions: Option<String>,
+    trans_header: Option<String>,
+    transitions: Option<String>,
+    add_transition: Option<String>,
+    /// `--writer-sections` (Leap-44) recorded model.
+    writer_sections: Option<String>,
+    sections_header: Option<String>,
+    sections: Option<String>,
+    add_section: Option<String>,
+    /// `--footnote-manager` (Leap-44) recorded model.
+    footnote_manager: Option<String>,
+    notes_header: Option<String>,
+    notes: Option<String>,
+    add_note: Option<String>,
+    /// `--doc-properties` (Leap-44) recorded model.
+    doc_properties: Option<String>,
+    props_header: Option<String>,
+    properties: Option<String>,
+    add_property: Option<String>,
     confirm: bool,
     revised: Option<String>,
     author: Option<String>,
@@ -311,6 +331,22 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
         anim_header: None,
         animations: None,
         add_animation: None,
+        slide_transitions: None,
+        trans_header: None,
+        transitions: None,
+        add_transition: None,
+        writer_sections: None,
+        sections_header: None,
+        sections: None,
+        add_section: None,
+        footnote_manager: None,
+        notes_header: None,
+        notes: None,
+        add_note: None,
+        doc_properties: None,
+        props_header: None,
+        properties: None,
+        add_property: None,
         confirm: false,
         revised: None,
         author: None,
@@ -480,6 +516,34 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
             "--anim-header" => a.anim_header = Some(value("--anim-header", inline, &mut it)?),
             "--animations" => a.animations = Some(value("--animations", inline, &mut it)?),
             "--add-animation" => a.add_animation = Some(value("--add-animation", inline, &mut it)?),
+            "--slide-transitions" => {
+                a.slide_transitions = Some(value("--slide-transitions", inline, &mut it)?)
+            }
+            "--trans-header" => a.trans_header = Some(value("--trans-header", inline, &mut it)?),
+            "--transitions" => a.transitions = Some(value("--transitions", inline, &mut it)?),
+            "--add-transition" => {
+                a.add_transition = Some(value("--add-transition", inline, &mut it)?)
+            }
+            "--writer-sections" => {
+                a.writer_sections = Some(value("--writer-sections", inline, &mut it)?)
+            }
+            "--sections-header" => {
+                a.sections_header = Some(value("--sections-header", inline, &mut it)?)
+            }
+            "--sections" => a.sections = Some(value("--sections", inline, &mut it)?),
+            "--add-section" => a.add_section = Some(value("--add-section", inline, &mut it)?),
+            "--footnote-manager" => {
+                a.footnote_manager = Some(value("--footnote-manager", inline, &mut it)?)
+            }
+            "--notes-header" => a.notes_header = Some(value("--notes-header", inline, &mut it)?),
+            "--notes" => a.notes = Some(value("--notes", inline, &mut it)?),
+            "--add-note" => a.add_note = Some(value("--add-note", inline, &mut it)?),
+            "--doc-properties" => {
+                a.doc_properties = Some(value("--doc-properties", inline, &mut it)?)
+            }
+            "--props-header" => a.props_header = Some(value("--props-header", inline, &mut it)?),
+            "--properties" => a.properties = Some(value("--properties", inline, &mut it)?),
+            "--add-property" => a.add_property = Some(value("--add-property", inline, &mut it)?),
             "--confirm" => a.confirm = true,
             "--open-prompt" => {
                 a.open_prompt = Some(inline.unwrap_or_default());
@@ -531,10 +595,14 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
         && a.cf_manager.is_none()
         && a.cross_refs.is_none()
         && a.slide_animation.is_none()
+        && a.slide_transitions.is_none()
+        && a.writer_sections.is_none()
+        && a.footnote_manager.is_none()
+        && a.doc_properties.is_none()
         && a.save_sidecar.is_some()
     {
         return Err(
-            "--save-sidecar needs --tracked-changes, --whatif, --inspector, --external-links, --bibliography, --pdf-options, --figures-index, --autocorrect, --readability, --subtotals, --defined-names, --consolidation, --handouts, --slide-master, --print-titles, --theme-variants, --cf-manager, --cross-refs or --slide-animation"
+            "--save-sidecar needs --tracked-changes, --whatif, --inspector, --external-links, --bibliography, --pdf-options, --figures-index, --autocorrect, --readability, --subtotals, --defined-names, --consolidation, --handouts, --slide-master, --print-titles, --theme-variants, --cf-manager, --cross-refs, --slide-animation, --slide-transitions, --writer-sections, --footnote-manager or --doc-properties"
                 .into(),
         );
     }
@@ -684,6 +752,48 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
     if a.slide_animation.is_some() && a.animations.is_none() {
         return Err("--slide-animation needs --animations slide|object|effect|trigger|start|duration|order;...".into());
     }
+    if a.slide_transitions.is_none()
+        && (a.trans_header.is_some() || a.transitions.is_some() || a.add_transition.is_some())
+    {
+        return Err(
+            "--trans-header/--transitions/--add-transition need --slide-transitions <deck>".into(),
+        );
+    }
+    if a.slide_transitions.is_some() && a.transitions.is_none() {
+        return Err("--slide-transitions needs --transitions slide|kind|duration-ms|advance|advance-ms|sound|loop;...".into());
+    }
+    if a.writer_sections.is_none()
+        && (a.sections_header.is_some() || a.sections.is_some() || a.add_section.is_some())
+    {
+        return Err(
+            "--sections-header/--sections/--add-section need --writer-sections <document>".into(),
+        );
+    }
+    if a.writer_sections.is_some() && a.sections.is_none() {
+        return Err("--writer-sections needs --sections name|start-page|end-page|orientation|paper|header|footer|numbering|columns;...".into());
+    }
+    if a.footnote_manager.is_none()
+        && (a.notes_header.is_some() || a.notes.is_some() || a.add_note.is_some())
+    {
+        return Err("--notes-header/--notes/--add-note need --footnote-manager <document>".into());
+    }
+    if a.footnote_manager.is_some() && a.notes.is_none() {
+        return Err(
+            "--footnote-manager needs --notes id|kind|anchor-page|marker|text|state;...".into(),
+        );
+    }
+    if a.doc_properties.is_none()
+        && (a.props_header.is_some() || a.properties.is_some() || a.add_property.is_some())
+    {
+        return Err(
+            "--props-header/--properties/--add-property need --doc-properties <document>".into(),
+        );
+    }
+    if a.doc_properties.is_some() && a.properties.is_none() {
+        return Err(
+            "--doc-properties needs --properties name|kind|value|scope|editable;...".into(),
+        );
+    }
     if a.bibliography.is_none() && (a.sources.is_some() || a.style.is_some() || a.cite.is_some()) {
         return Err("--sources/--style/--cite need --bibliography <document>".into());
     }
@@ -736,9 +846,13 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
         && a.add_cf_rule.is_none()
         && a.add_xref.is_none()
         && a.add_animation.is_none()
+        && a.add_transition.is_none()
+        && a.add_section.is_none()
+        && a.add_note.is_none()
+        && a.add_property.is_none()
     {
         return Err(
-            "--confirm needs --remove, --break, --update, --cite, --pdf-options, --insert, --add-entry, --record-snapshot, --add-outline, --add-name, --delete-name, --add-source-row, --add-slide, --add-layout, --add-print-setup, --add-variant, --add-cf-rule, --add-xref or --add-animation"
+            "--confirm needs --remove, --break, --update, --cite, --pdf-options, --insert, --add-entry, --record-snapshot, --add-outline, --add-name, --delete-name, --add-source-row, --add-slide, --add-layout, --add-print-setup, --add-variant, --add-cf-rule, --add-xref, --add-animation, --add-transition, --add-section, --add-note or --add-property"
                 .into(),
         );
     }
@@ -1051,6 +1165,57 @@ Usage: crabby-office [--app writer|sheets|slides]
                   --confirm. --save-sidecar <dir>
                   records the model (0600). Nothing is
                   played or exported
+  --slide-transitions <deck>
+                  Transitions (Leap-44):
+                  --transitions
+                  slide|kind|duration-ms|advance|
+                  advance-ms|sound|loop;... with
+                  --trans-header <slide-count> lists
+                  coverage/timing audit and the
+                  show-timing plan; --add-transition
+                  <spec|retime:...|advance:...> only
+                  records with --confirm.
+                  --save-sidecar <dir> records the
+                  model (0600). Nothing is played
+                  or exported
+  --writer-sections <document>
+                  Sections/headers-footers (Leap-44):
+                  --sections
+                  name|start|end|orientation|paper|
+                  header|footer|numbering|columns;...
+                  with --sections-header <pages>
+                  lists coverage/overlap audit and
+                  the page-setup plan; --add-section
+                  <spec|set-header:...|set-footer:...>
+                  only records with --confirm.
+                  --save-sidecar <dir> records the
+                  model (0600). The source document
+                  is unchanged
+  --footnote-manager <document>
+                  Footnote/endnote manager (Leap-44):
+                  --notes
+                  id|kind|anchor-page|marker|text|
+                  state;... with --notes-header
+                  <pages> lists orphan/duplicate-
+                  marker audit and the numbering
+                  plan; --add-note <spec|
+                  reanchor:...|resolve:...> only
+                  records with --confirm.
+                  --save-sidecar <dir> records the
+                  model (0600). The source document
+                  is unchanged
+  --doc-properties <document>
+                  Document properties/custom fields (Leap-44):
+                  --properties
+                  name|kind|value|scope|editable;...
+                  with --props-header <category>
+                  lists missing-standard/locked
+                  audit and the metadata plan;
+                  --add-property <spec|set:...> only
+                  records with --confirm.
+                  --save-sidecar <dir> records the
+                  model (0600). Nothing is written
+                  into any file
   --help          This text
   --version       Print version and exit
 
@@ -2368,6 +2533,186 @@ fn run_slide_animation(args: &Args) -> i32 {
     }
 }
 
+/// Leap-44: headless `--slide-transitions` over the shared
+/// recorded model. Exit 0, 2 refused. Recording only
+/// with --confirm.
+fn run_slide_transitions(args: &Args) -> i32 {
+    let Some(owner) = &args.slide_transitions else {
+        return 2;
+    };
+    let result = (|| -> Result<Vec<String>, String> {
+        let mut book = crabby_office::slide_transitions::SlideTransitionsBook::parse_spec(
+            owner,
+            args.trans_header.as_deref().unwrap_or_default(),
+            args.transitions.as_deref().unwrap_or_default(),
+        )?;
+        let mut lines = book.lines(200);
+        if let Some(spec) = &args.add_transition {
+            if args.confirm {
+                lines.extend(book.apply_record(spec)?);
+            } else {
+                lines.push(format!("Transition plan: {spec} for {owner:?}"));
+                lines.push("plan only: re-run with --confirm to record".into());
+            }
+        }
+        if let Some(dir) = &args.save_sidecar {
+            let path = crabby_office::slide_transitions::save_slide_transitions(
+                std::path::Path::new(dir),
+                &book,
+            )?;
+            lines.push(format!("recorded slide transitions at {}", path.display()));
+        }
+        Ok(lines)
+    })();
+    match result {
+        Ok(lines) => {
+            for line in lines {
+                println!("{}", term_safe(&line));
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("crabby-office: slide-transitions refused: {e}");
+            2
+        }
+    }
+}
+
+/// Leap-44: headless `--writer-sections` over the shared
+/// recorded model. Exit 0, 2 refused. Recording only
+/// with --confirm.
+fn run_writer_sections(args: &Args) -> i32 {
+    let Some(owner) = &args.writer_sections else {
+        return 2;
+    };
+    let result = (|| -> Result<Vec<String>, String> {
+        let mut book = crabby_office::writer_sections::WriterSectionsBook::parse_spec(
+            owner,
+            args.sections_header.as_deref().unwrap_or_default(),
+            args.sections.as_deref().unwrap_or_default(),
+        )?;
+        let mut lines = book.lines(200);
+        if let Some(spec) = &args.add_section {
+            if args.confirm {
+                lines.extend(book.apply_record(spec)?);
+            } else {
+                lines.push(format!("Section plan: {spec} for {owner:?}"));
+                lines.push("plan only: re-run with --confirm to record".into());
+            }
+        }
+        if let Some(dir) = &args.save_sidecar {
+            let path = crabby_office::writer_sections::save_writer_sections(
+                std::path::Path::new(dir),
+                &book,
+            )?;
+            lines.push(format!("recorded writer sections at {}", path.display()));
+        }
+        Ok(lines)
+    })();
+    match result {
+        Ok(lines) => {
+            for line in lines {
+                println!("{}", term_safe(&line));
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("crabby-office: writer-sections refused: {e}");
+            2
+        }
+    }
+}
+
+/// Leap-44: headless `--footnote-manager` over the shared
+/// recorded model. Exit 0, 2 refused. Recording only
+/// with --confirm.
+fn run_footnote_manager(args: &Args) -> i32 {
+    let Some(owner) = &args.footnote_manager else {
+        return 2;
+    };
+    let result = (|| -> Result<Vec<String>, String> {
+        let mut book = crabby_office::footnote_manager::FootnoteManagerBook::parse_spec(
+            owner,
+            args.notes_header.as_deref().unwrap_or_default(),
+            args.notes.as_deref().unwrap_or_default(),
+        )?;
+        let mut lines = book.lines(200);
+        if let Some(spec) = &args.add_note {
+            if args.confirm {
+                lines.extend(book.apply_record(spec)?);
+            } else {
+                lines.push(format!("Note plan: {spec} for {owner:?}"));
+                lines.push("plan only: re-run with --confirm to record".into());
+            }
+        }
+        if let Some(dir) = &args.save_sidecar {
+            let path = crabby_office::footnote_manager::save_footnote_manager(
+                std::path::Path::new(dir),
+                &book,
+            )?;
+            lines.push(format!("recorded footnote manager at {}", path.display()));
+        }
+        Ok(lines)
+    })();
+    match result {
+        Ok(lines) => {
+            for line in lines {
+                println!("{}", term_safe(&line));
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("crabby-office: footnote-manager refused: {e}");
+            2
+        }
+    }
+}
+
+/// Leap-44: headless `--doc-properties` over the shared
+/// recorded model. Exit 0, 2 refused. Recording only
+/// with --confirm.
+fn run_doc_properties(args: &Args) -> i32 {
+    let Some(owner) = &args.doc_properties else {
+        return 2;
+    };
+    let result = (|| -> Result<Vec<String>, String> {
+        let mut book = crabby_office::doc_properties::DocPropertiesBook::parse_spec(
+            owner,
+            args.props_header.as_deref().unwrap_or_default(),
+            args.properties.as_deref().unwrap_or_default(),
+        )?;
+        let mut lines = book.lines(200);
+        if let Some(spec) = &args.add_property {
+            if args.confirm {
+                lines.extend(book.apply_record(spec)?);
+            } else {
+                lines.push(format!("Property plan: {spec} for {owner:?}"));
+                lines.push("plan only: re-run with --confirm to record".into());
+            }
+        }
+        if let Some(dir) = &args.save_sidecar {
+            let path = crabby_office::doc_properties::save_doc_properties(
+                std::path::Path::new(dir),
+                &book,
+            )?;
+            lines.push(format!("recorded doc properties at {}", path.display()));
+        }
+        Ok(lines)
+    })();
+    match result {
+        Ok(lines) => {
+            for line in lines {
+                println!("{}", term_safe(&line));
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("crabby-office: doc-properties refused: {e}");
+            2
+        }
+    }
+}
+
 fn main() {
     platform::enable_dpi_awareness();
     let args = match parse_args() {
@@ -2450,6 +2795,18 @@ fn main() {
     }
     if args.slide_animation.is_some() {
         std::process::exit(run_slide_animation(&args));
+    }
+    if args.slide_transitions.is_some() {
+        std::process::exit(run_slide_transitions(&args));
+    }
+    if args.writer_sections.is_some() {
+        std::process::exit(run_writer_sections(&args));
+    }
+    if args.footnote_manager.is_some() {
+        std::process::exit(run_footnote_manager(&args));
+    }
+    if args.doc_properties.is_some() {
+        std::process::exit(run_doc_properties(&args));
     }
     if args.print_preview.is_some() || args.export_pdf.is_some() {
         std::process::exit(run_print_model(&args));
@@ -2923,6 +3280,30 @@ fn main() {
         // the labelled demo model.
         app.mode = AppMode::Slides;
         app.begin_slide_animation();
+    }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("slide-transitions") {
+        // Screenshot QA (Leap-44): slide_transitions panel over
+        // the labelled demo model.
+        app.mode = AppMode::Slides;
+        app.begin_slide_transitions();
+    }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("writer-sections") {
+        // Screenshot QA (Leap-44): writer_sections panel over
+        // the labelled demo model.
+        app.mode = AppMode::Writer;
+        app.begin_writer_sections();
+    }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("footnote-manager") {
+        // Screenshot QA (Leap-44): footnote_manager panel over
+        // the labelled demo model.
+        app.mode = AppMode::Writer;
+        app.begin_footnote_manager();
+    }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("doc-properties") {
+        // Screenshot QA (Leap-44): doc_properties panel over
+        // the labelled demo model.
+        app.mode = AppMode::Writer;
+        app.begin_doc_properties();
     }
     if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("unsaved") {
         app.type_text(" (edited)");

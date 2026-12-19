@@ -187,6 +187,9 @@ pub use search_facets::{
     load_search_facets, save_search_facets, search_facets_path, FacetEntry, FacetFilter,
     SearchFacetsBook,
 };
+pub use subscriptions::{
+    load_subscriptions, save_subscriptions, subscriptions_path, Subscription, SubscriptionsBook,
+};
 pub use update_notes_diff::{
     load_update_notes_diff, save_update_notes_diff, update_notes_diff_path, DiffNote, NoteCategory,
     UpdateNotesDiffBook,
@@ -202,6 +205,7 @@ pub use price_history::{
     PriceHistory, PriceObservation, SaleAlert,
 };
 pub mod sharing;
+pub mod subscriptions;
 pub use sharing::{load_sharing, save_sharing, sharing_path, ShareEntry, ShareState, Sharing};
 pub mod wishlist;
 pub use wishlist::{

@@ -8,6 +8,47 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Closed 2026-12-19 (Backup/Office/Store Leap-44, chief/bos-next29)
+
+Fresh audit of twelve candidates against the whole
+BOS surface (grep evidence at base 6109d746):
+
+| Candidate | Verdict |
+|---|---|
+| Slides transitions | Genuine gap (timing allowance only) — BUILT |
+| Writer sections / headers-footers | Genuine gap (table header rows only) — BUILT |
+| Sheets data-validation manager depth | DV + rules manager exist (Leap-22); substitution risk — REMAINS |
+| Store subscriptions | Genuine gap (entitlement mentions only) — BUILT |
+| Office document properties / custom fields | Absent — BUILT |
+| Sheets external data connections manager | External links exist; depth unaudited — REMAINS |
+| Writer footnote/endnote manager | Export/import mentions only — BUILT |
+| Slides presenter view model | Presenter exists; depth unaudited — REMAINS |
+| Backup restore-point comparison depth | Compare/diff exist; depth unaudited — REMAINS |
+| Backup job health scoring | Target health exists; job score absent — BUILT |
+| Store app update scheduling | schedule.rs + update_plan exist — REMAINS (depth) |
+| Store family purchase approvals depth | Parental exists — REMAINS (depth) |
+
+Built six whole recorded-model surfaces: Office slide
+transitions, writer sections/headers-footers,
+footnote/endnote manager, document properties/custom
+fields; Store subscriptions; Backup job health
+scoring. Each: shared model + GUI + CLI + agent verbs
+(+12, catalog pin measured 898) + en/es/fr/de i18n +
+tests + Light/Dark/Glass screenshots. Strict atomic
+0600 sidecars, bounds/duplicates/illegal transitions
+refuse never clamp, secret-shaped refused, demo
+refuses and persists nothing, recorded-model-only
+labelling, Glass opaque, no emojis/telemetry/secrets.
+
+Remaining BOS candidates: sheets data-validation
+manager depth, sheets external data connections
+manager, slides presenter view model, backup
+restore-point comparison depth, store app update
+scheduling depth, store family purchase approvals
+depth. BOS candidate backlog is NOT empty: six
+candidates remain, all depth extensions of existing
+surfaces needing a fresh substitution audit first.
+
 ## Closed 2026-12-19 (Backup/Office/Store Leap-43, chief/bos-next28)
 
 - Office: theme variants (colour/font/effects variants,
