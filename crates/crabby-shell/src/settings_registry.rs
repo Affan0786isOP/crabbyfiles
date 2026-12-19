@@ -12,8 +12,10 @@
 //! confirmation-gated; backend button/write rows are the
 //! exception: confirming runs the allowlisted backend executor
 //! (devices, power session/profile, network radios/proxy/DNS,
-//! update check/reset, sound test/reset/mono, gaming game mode,
-//! account sign-in) and reports its parsed outcome instead of
+//! update check/reset, sound test/reset/mono/spatial/EQ/mic,
+//! gaming game mode, account sign-in; dispatched personalization
+//! theme/accent/wallpaper, notifications DND, and Win/mac display
+//! mode/scale likewise) and reports its parsed outcome instead of
 //! storing a "requested" override. Every other write is
 //! confirmation-gated by the shell, and confirmed writes persist
 //! as `ext.<module>.<row-id>` overrides in the shared settings
@@ -680,7 +682,35 @@ fn native_rows(module: &str) -> Vec<Row> {
                                 frac: (n / 100.0).clamp(0.0, 1.0),
                             }
                         }
-                        settings_sound::RowKind::Choice => RowKind::Info(r.value_label.clone()),
+                        settings_sound::RowKind::Choice => match r.id.as_str() {
+                            // Spatial/EQ apply through the DSP
+                            // backend on confirm (backend_write_suffix).
+                            "sound.spatial" => RowKind::Choice {
+                                options: settings_sound::SpatialMode::ALL
+                                    .iter()
+                                    .map(|m| m.label().to_string())
+                                    .collect(),
+                                selected: settings_sound::SpatialMode::ALL
+                                    .iter()
+                                    .position(|m| m.label() == r.value_label)
+                                    .unwrap_or(0),
+                            },
+                            "sound.equalizer" => RowKind::Choice {
+                                options: [
+                                    "Off",
+                                    "Flat",
+                                    "Bass boost",
+                                    "Treble boost",
+                                    "Vocal",
+                                    "Loudness",
+                                ]
+                                .iter()
+                                .map(|o| o.to_string())
+                                .collect(),
+                                selected: 0,
+                            },
+                            _ => RowKind::Info(r.value_label.clone()),
+                        },
                         settings_sound::RowKind::Action => RowKind::Button {
                             label: if r.value_label.is_empty() {
                                 "Run".into()
@@ -1315,6 +1345,93 @@ fn dispatch_effect_suffix(
     use crate::settings_backends_platform as pb;
     let platform = crate::settings_display::Platform::current();
     let caps = || pb::ToolCaps::probe(&backends::path_dirs());
+    // Personalization/DND/display core rows apply through their
+    // module executors (host theme/accent/wallpaper, notification
+    // daemon DND, Win/mac display mode+scale) on top of the core
+    // shell effect.
+    let runner = crate::settings_backends::SystemRunner {
+        timeout: std::time::Duration::from_secs(15),
+    };
+    match core_id {
+        "personalization.theme" => {
+            let theme = settings_personalization::ThemeMode::parse(&s.theme)
+                .unwrap_or(settings_personalization::ThemeMode::Glass);
+            return format!(
+                " (backend: {})",
+                settings_personalization::apply_theme_with(
+                    &runner,
+                    settings_personalization::OsKind::current(),
+                    theme,
+                )
+                .message
+            );
+        }
+        "personalization.accent" => {
+            if let Some(accent) =
+                settings_personalization::Accent::parse_config(&s.accent.to_ascii_lowercase())
+            {
+                return format!(
+                    " (backend: {})",
+                    settings_personalization::apply_accent_with(
+                        &runner,
+                        settings_personalization::OsKind::current(),
+                        accent,
+                    )
+                    .message
+                );
+            }
+        }
+        "personalization.wallpaper" => {
+            let mut wp = settings_personalization::WallpaperSettings::default();
+            wp.source = settings_personalization::WallpaperSource::Builtin(s.wallpaper.clone());
+            let env = settings_personalization::detect_environment();
+            return format!(
+                " (backend: {})",
+                settings_personalization::apply_wallpaper_with(
+                    &runner,
+                    env.os,
+                    env.desktop.as_deref(),
+                    &wp,
+                )
+                .message
+            );
+        }
+        "notifications.dnd" => {
+            return format!(
+                " (backend: {})",
+                settings_notifications::set_do_not_disturb_with(
+                    &runner,
+                    platform,
+                    s.do_not_disturb,
+                )
+                .message
+            );
+        }
+        "display.resolution" | "display.orientation" | "display.scale"
+            if platform != crate::settings_display::Platform::Linux =>
+        {
+            let resolution = settings_display::Resolution::parse(&s.display_resolution)
+                .unwrap_or(settings_display::Resolution::new(1920, 1080));
+            let mut monitor = settings_display::MonitorSettings::new(
+                settings_display::MonitorId::new("primary"),
+                settings_display::DisplayMode::new(
+                    resolution,
+                    settings_display::RefreshRate::from_hz(60),
+                ),
+            );
+            monitor.primary = true;
+            monitor.scale = settings_display::Scale::new(s.display_scale_pct);
+            monitor.orientation = settings_display::Orientation::from_name(&s.display_orientation)
+                .unwrap_or(settings_display::Orientation::Landscape);
+            let outcome = if core_id == "display.scale" {
+                settings_display::apply_display_scale_with(&runner, platform, monitor.scale)
+            } else {
+                settings_display::apply_display_mode_with(&runner, platform, &monitor)
+            };
+            return format!(" (backend: {})", outcome.message);
+        }
+        _ => {}
+    }
     match effect {
         settings::Effect::None | settings::Effect::Theme => String::new(),
         settings::Effect::Volume => {
@@ -1341,7 +1458,7 @@ fn dispatch_effect_suffix(
             }
         }
         settings::Effect::DoNotDisturb => {
-            " (stored; notification server picks it up on next start)".into()
+            " (backend: notification daemon DND applied above)".into()
         }
         settings::Effect::Wifi => settings::wifi_backend_suffix(s.wifi, true),
         settings::Effect::Bluetooth => {
@@ -1786,6 +1903,76 @@ fn backend_write_suffix(row: &Row, value: &str) -> Option<String> {
             settings_gaming::apply_game_mode_with(&cfg, &runner).message
         }
         "ext.sound.sound.mono_audio" => settings_sound::set_mono_audio_with(&runner, on).message,
+        "ext.sound.sound.spatial" => {
+            let mode = settings_sound::SpatialMode::ALL
+                .iter()
+                .copied()
+                .find(|m| m.label().eq_ignore_ascii_case(value))
+                .or_else(|| settings_sound::SpatialMode::from_name(value))?;
+            settings_sound::set_spatial_with(&runner, mode, &settings_sound::default_hrir_roots())
+                .message
+        }
+        "ext.sound.sound.virtual_surround" => {
+            settings_sound::set_virtual_surround_with(
+                &runner,
+                on,
+                &settings_sound::default_hrir_roots(),
+            )
+            .message
+        }
+        "ext.sound.sound.equalizer" => {
+            let preset = match value.to_ascii_lowercase().as_str() {
+                "off" => None,
+                "flat" => Some("flat"),
+                "bass boost" => Some("bass-boost"),
+                "treble boost" => Some("treble-boost"),
+                "vocal" => Some("vocal"),
+                "loudness" => Some("loudness"),
+                _ => return None,
+            };
+            let eq = preset
+                .and_then(settings_sound::Equalizer::preset)
+                .unwrap_or_default();
+            settings_sound::set_equalizer_with(&runner, &eq, "Equalizer").message
+        }
+        "ext.sound.sound.bass_boost" => {
+            let eq = if on {
+                settings_sound::Equalizer::preset("bass-boost").unwrap_or_default()
+            } else {
+                settings_sound::Equalizer::flat()
+            };
+            settings_sound::set_equalizer_with(&runner, &eq, "Bass boost").message
+        }
+        "ext.sound.sound.loudness_equalization" => {
+            let eq = if on {
+                settings_sound::Equalizer::preset("loudness").unwrap_or_default()
+            } else {
+                settings_sound::Equalizer::flat()
+            };
+            settings_sound::set_equalizer_with(&runner, &eq, "Loudness equalization").message
+        }
+        "ext.sound.sound.noise_suppression"
+        | "ext.sound.sound.echo_cancellation"
+        | "ext.sound.sound.auto_gain_control" => {
+            // One echo-cancel module serves all three toggles; the
+            // stored overrides for the other two are honoured.
+            let cfg = settings::load_config_file();
+            let stored = |id: &str| {
+                cfg.get_string(&format!("ext.sound.{id}"))
+                    .map(|v| v == "on")
+                    .unwrap_or(false)
+            };
+            let mut e = settings_sound::Enhancements::default();
+            e.noise_suppression = stored("sound.noise_suppression");
+            e.echo_cancellation = stored("sound.echo_cancellation");
+            e.auto_gain_control = stored("sound.auto_gain_control");
+            match row.id.as_str() {
+                "ext.sound.sound.noise_suppression" => e.noise_suppression = on,
+                "ext.sound.sound.echo_cancellation" => e.echo_cancellation = on,
+                _ => e.auto_gain_control = on,
+            }
+            settings_sound::set_mic_enhancements_with(&runner, &e).message
+        }
         "ext.power.power.profile.ac" | "ext.power.power.profile.battery" => {
             let profile = match value.to_ascii_lowercase().as_str() {
                 "saver" | "power saver" | "power-saver" => settings_power::PowerProfile::Saver,
@@ -1814,6 +2001,14 @@ fn is_backend_write(id: &str) -> bool {
             | "ext.network.network.firewall.profile"
             | "ext.gaming.gaming.game_mode.enabled"
             | "ext.sound.sound.mono_audio"
+            | "ext.sound.sound.spatial"
+            | "ext.sound.sound.virtual_surround"
+            | "ext.sound.sound.equalizer"
+            | "ext.sound.sound.bass_boost"
+            | "ext.sound.sound.loudness_equalization"
+            | "ext.sound.sound.noise_suppression"
+            | "ext.sound.sound.echo_cancellation"
+            | "ext.sound.sound.auto_gain_control"
             | "ext.power.power.profile.ac"
             | "ext.power.power.profile.battery"
     )

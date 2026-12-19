@@ -4,9 +4,11 @@
 //! *preferences* and the *delivery decision* (banner / sound / badge /
 //! lock screen / notification center) so the shell, a settings page,
 //! and an agent API can all share one validated source of truth.
-//! Actually showing a banner, playing a sound, or waking the screen
-//! remains the caller's job; [`NotificationsSettings::evaluate`]
-//! only decides what *should* happen for one incoming notification.
+//! [`NotificationsSettings::evaluate`] decides what *should*
+//! happen; the bridges at the bottom of this file carry it to the
+//! host (notify-send/gsettings/daemon CLIs, Windows toast, macOS
+//! osascript) and apply Do Not Disturb / clear / sound for real,
+//! refusing honestly where the host has no stock command.
 //!
 //! Time is caller-supplied (`now_unix` plus local weekday/time-of-day)
 //! so the model needs no timezone database and stays deterministic
@@ -3026,6 +3028,619 @@ fn apply(
 
 // ---------- tests ----------
 
+// ---------------------------------------------------------------------
+// Backend bridges: deliver / Do Not Disturb / clear / sound
+// ---------------------------------------------------------------------
+//
+// The model decides (`evaluate`); this section carries the decision
+// to the host notification system through stock unprivileged tools:
+// Linux `notify-send` (freedesktop), GNOME `gsettings`, and the
+// swaync/dunst/mako control CLIs; Windows toast via a fixed
+// PowerShell template (text XML-escaped, then PowerShell-escaped)
+// and HKCU toast switches; macOS `osascript display notification`
+// and `afplay`. Focus/DND on macOS has no stock command and
+// refuses. A suppressed decision is reported as Suppressed, never
+// dressed up as delivered.
+
+use crate::settings_display::Platform as BridgePlatform;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecStatus {
+    Applied,
+    Suppressed,
+    Unavailable,
+    Failed,
+    Refused,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecOutcome {
+    pub status: ExecStatus,
+    pub message: String,
+    pub attempted: Vec<Vec<String>>,
+}
+
+impl ExecOutcome {
+    fn new(status: ExecStatus, message: String, attempted: Vec<Vec<String>>) -> Self {
+        Self {
+            status,
+            message,
+            attempted,
+        }
+    }
+    pub fn applied(&self) -> bool {
+        self.status == ExecStatus::Applied
+    }
+}
+
+pub const NOTIFICATION_BACKEND_PROGRAMS: &[&str] = &[
+    "notify-send",
+    "gsettings",
+    "swaync-client",
+    "dunstctl",
+    "makoctl",
+    "powershell",
+    "reg",
+    "osascript",
+    "afplay",
+    "paplay",
+    "pw-play",
+];
+
+type Runner<'a> = &'a dyn crate::settings_backends::CommandRunner;
+
+fn run_argv(
+    runner: Runner<'_>,
+    attempted: &mut Vec<Vec<String>>,
+    argv: &[&str],
+) -> Result<crate::settings_backends::CommandOutput, String> {
+    debug_assert!(NOTIFICATION_BACKEND_PROGRAMS.contains(&argv[0]));
+    let owned: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+    attempted.push(owned.clone());
+    runner.run(&owned)
+}
+
+fn last_line(text: &str) -> String {
+    text.trim()
+        .lines()
+        .last()
+        .unwrap_or("no output")
+        .trim()
+        .to_string()
+}
+
+/// Notification text hygiene: strip control characters, cap length.
+/// The text is user/app content, so it is data in argv / escaped
+/// template slots only, never a command.
+pub fn clean_notification_text(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+pub fn xml_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// Escape for a PowerShell single-quoted string literal.
+pub fn powershell_single_quote_escape(text: &str) -> String {
+    text.replace('\'', "''")
+}
+
+/// Escape for an AppleScript double-quoted string literal.
+pub fn applescript_escape(text: &str) -> String {
+    text.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// Fixed Windows toast template; title/body arrive XML-escaped and
+/// PowerShell-escaped. Uses PowerShell's own AppUserModelID (the
+/// stock identity a toast can be raised under without installing
+/// a Start-menu shortcut first), and the outcome says so.
+pub fn windows_toast_script(app: &str, title: &str, body: &str) -> String {
+    let xml = format!(
+        "<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual></toast>",
+        xml_escape(title),
+        xml_escape(body)
+    );
+    format!(
+        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; \
+         $xml = New-Object Windows.Data.Xml.Dom.XmlDocument; \
+         $xml.LoadXml('{}'); \
+         $toast = New-Object Windows.UI.Notifications.ToastNotification $xml; \
+         [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}}\\WindowsPowerShell\\v1.0\\powershell.exe').Show($toast); \
+         Write-Output 'CRABBY_TOAST {}'",
+        powershell_single_quote_escape(&xml),
+        powershell_single_quote_escape(&clean_notification_text(app, 64))
+    )
+}
+
+/// Deliver one notification exactly as `decision` says. Banner
+/// suppressed by the model (Focus, master off, ...) short-circuits
+/// before any tool runs.
+pub fn deliver_with(
+    runner: Runner<'_>,
+    platform: BridgePlatform,
+    decision: &DeliveryDecision,
+    app_name: &str,
+    title: &str,
+    body: &str,
+    priority: Priority,
+) -> ExecOutcome {
+    let mut attempted = Vec::new();
+    if !decision.show_banner && !decision.show_on_lock_screen {
+        let why = decision
+            .suppressed
+            .first()
+            .map(|r| r.label())
+            .unwrap_or("banner not requested by the delivery decision");
+        return ExecOutcome::new(
+            ExecStatus::Suppressed,
+            format!(
+                "Notification not shown: {why} (stored in center: {})",
+                decision.store_in_center
+            ),
+            attempted,
+        );
+    }
+    // Lock-screen preview redaction is enforced here, not trusted
+    // to the caller: count-only/hidden never leak title or body.
+    let (title, body) = match decision.preview {
+        PreviewLevel::Full => (
+            clean_notification_text(title, 128),
+            clean_notification_text(body, 512),
+        ),
+        PreviewLevel::Redacted => (clean_notification_text(app_name, 128), String::new()),
+        PreviewLevel::CountOnly | PreviewLevel::Hidden => {
+            ("Notification".to_string(), String::new())
+        }
+    };
+    let app = clean_notification_text(app_name, 64);
+    if title.is_empty() {
+        return ExecOutcome::new(
+            ExecStatus::Refused,
+            "notification title is empty after cleaning; nothing shown".into(),
+            attempted,
+        );
+    }
+    match platform {
+        BridgePlatform::Linux => {
+            let urgency = match priority {
+                Priority::Low => "low",
+                Priority::Normal => "normal",
+                Priority::High | Priority::Critical => "critical",
+            };
+            let timeout_ms = decision
+                .banner_timeout_secs
+                .map(|s| (u32::from(s) * 1000).to_string())
+                .unwrap_or_else(|| "0".into());
+            match run_argv(
+                runner,
+                &mut attempted,
+                &[
+                    "notify-send",
+                    "-a",
+                    &app,
+                    "-u",
+                    urgency,
+                    "-t",
+                    &timeout_ms,
+                    "--",
+                    &title,
+                    &body,
+                ],
+            ) {
+                Ok(out) if out.success => ExecOutcome::new(
+                    ExecStatus::Applied,
+                    format!("Notification shown via notify-send ({urgency})"),
+                    attempted,
+                ),
+                Ok(out) => ExecOutcome::new(
+                    ExecStatus::Failed,
+                    format!("notify-send failed: {}", last_line(&out.stderr)),
+                    attempted,
+                ),
+                Err(e) => ExecOutcome::new(
+                    ExecStatus::Unavailable,
+                    format!("notify-send unavailable: {e}; notification kept in center only"),
+                    attempted,
+                ),
+            }
+        }
+        BridgePlatform::Windows => {
+            let script = windows_toast_script(&app, &title, &body);
+            match run_argv(
+                runner,
+                &mut attempted,
+                &[
+                    "powershell",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    &script,
+                ],
+            ) {
+                Ok(out) if out.success && out.stdout.contains("CRABBY_TOAST") => ExecOutcome::new(
+                    ExecStatus::Applied,
+                    "Windows toast shown via PowerShell toast identity".into(),
+                    attempted,
+                ),
+                Ok(out) => ExecOutcome::new(
+                    ExecStatus::Failed,
+                    format!(
+                        "Windows toast not confirmed: {}",
+                        last_line(if out.stderr.is_empty() {
+                            &out.stdout
+                        } else {
+                            &out.stderr
+                        })
+                    ),
+                    attempted,
+                ),
+                Err(e) => ExecOutcome::new(
+                    ExecStatus::Unavailable,
+                    format!("powershell unavailable: {e}; toast not shown"),
+                    attempted,
+                ),
+            }
+        }
+        BridgePlatform::MacOs => {
+            let script = if body.is_empty() {
+                format!(
+                    "display notification \"{}\" with title \"{}\"",
+                    applescript_escape(&title),
+                    applescript_escape(&app)
+                )
+            } else {
+                format!(
+                    "display notification \"{}\" with title \"{}\" subtitle \"{}\"",
+                    applescript_escape(&body),
+                    applescript_escape(&title),
+                    applescript_escape(&app)
+                )
+            };
+            match run_argv(runner, &mut attempted, &["osascript", "-e", &script]) {
+                Ok(out) if out.success => ExecOutcome::new(
+                    ExecStatus::Applied,
+                    "macOS notification shown via osascript".into(),
+                    attempted,
+                ),
+                Ok(out) => ExecOutcome::new(
+                    ExecStatus::Failed,
+                    format!("osascript failed: {}", last_line(&out.stderr)),
+                    attempted,
+                ),
+                Err(e) => ExecOutcome::new(
+                    ExecStatus::Unavailable,
+                    format!("osascript unavailable: {e}; notification not shown"),
+                    attempted,
+                ),
+            }
+        }
+        BridgePlatform::Other => ExecOutcome::new(
+            ExecStatus::Refused,
+            "no notification bridge for this platform".into(),
+            attempted,
+        ),
+    }
+}
+
+/// Apply Do Not Disturb to the host. Linux tries the running
+/// notification daemon's own CLI, then GNOME show-banners with
+/// read-back. Windows flips the HKCU toast master switch (labelled
+/// as such). macOS Focus has no stock command: refuse.
+pub fn set_do_not_disturb_with(
+    runner: Runner<'_>,
+    platform: BridgePlatform,
+    on: bool,
+) -> ExecOutcome {
+    let mut attempted = Vec::new();
+    match platform {
+        BridgePlatform::Linux => {
+            let daemon_chain: Vec<Vec<&str>> = vec![
+                vec!["swaync-client", if on { "--dnd-on" } else { "--dnd-off" }],
+                vec!["dunstctl", "set-paused", if on { "true" } else { "false" }],
+                vec![
+                    "makoctl",
+                    "mode",
+                    if on { "-a" } else { "-r" },
+                    "do-not-disturb",
+                ],
+            ];
+            for argv in daemon_chain {
+                if let Ok(out) = run_argv(runner, &mut attempted, &argv) {
+                    if out.success {
+                        return ExecOutcome::new(
+                            ExecStatus::Applied,
+                            format!(
+                                "Do Not Disturb {} via {}",
+                                if on { "on" } else { "off" },
+                                argv[0]
+                            ),
+                            attempted,
+                        );
+                    }
+                }
+            }
+            let value = if on { "false" } else { "true" };
+            match run_argv(
+                runner,
+                &mut attempted,
+                &[
+                    "gsettings",
+                    "set",
+                    "org.gnome.desktop.notifications",
+                    "show-banners",
+                    value,
+                ],
+            ) {
+                Ok(out) if out.success => {
+                    let back = run_argv(
+                        runner,
+                        &mut attempted,
+                        &[
+                            "gsettings",
+                            "get",
+                            "org.gnome.desktop.notifications",
+                            "show-banners",
+                        ],
+                    )
+                    .ok()
+                    .filter(|o| o.success)
+                    .map(|o| o.stdout.trim().to_string());
+                    if back.as_deref() == Some(value) {
+                        ExecOutcome::new(
+                            ExecStatus::Applied,
+                            format!(
+                                "Do Not Disturb {} via GNOME show-banners={value} (read back)",
+                                if on { "on" } else { "off" }
+                            ),
+                            attempted,
+                        )
+                    } else {
+                        ExecOutcome::new(
+                            ExecStatus::Failed,
+                            format!(
+                                "gsettings show-banners read-back mismatch: wanted {value}, got {}",
+                                back.as_deref().unwrap_or("no answer")
+                            ),
+                            attempted,
+                        )
+                    }
+                }
+                Ok(out) => ExecOutcome::new(
+                    ExecStatus::Failed,
+                    format!("gsettings show-banners failed: {}", last_line(&out.stderr)),
+                    attempted,
+                ),
+                Err(e) => ExecOutcome::new(
+                    ExecStatus::Unavailable,
+                    format!(
+                        "no notification daemon CLI or gsettings answered ({e}); Crabby still silences its own banners"
+                    ),
+                    attempted,
+                ),
+            }
+        }
+        BridgePlatform::Windows => {
+            let value = if on { "0" } else { "1" };
+            match run_argv(
+                runner,
+                &mut attempted,
+                &[
+                    "reg",
+                    "add",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\PushNotifications",
+                    "/v",
+                    "ToastEnabled",
+                    "/t",
+                    "REG_DWORD",
+                    "/d",
+                    value,
+                    "/f",
+                ],
+            ) {
+                Ok(out) if out.success => ExecOutcome::new(
+                    ExecStatus::Applied,
+                    format!(
+                        "Windows toasts {} via HKCU ToastEnabled={value} (master toast switch; Focus Assist itself has no stock command)",
+                        if on { "silenced" } else { "enabled" }
+                    ),
+                    attempted,
+                ),
+                Ok(out) => ExecOutcome::new(
+                    ExecStatus::Failed,
+                    format!("reg add ToastEnabled failed: {}", last_line(&out.stderr)),
+                    attempted,
+                ),
+                Err(e) => ExecOutcome::new(
+                    ExecStatus::Unavailable,
+                    format!("reg unavailable: {e}; Do Not Disturb unchanged"),
+                    attempted,
+                ),
+            }
+        }
+        BridgePlatform::MacOs => ExecOutcome::new(
+            ExecStatus::Refused,
+            "macOS Focus/Do Not Disturb has no stock command; Crabby still silences its own banners".into(),
+            attempted,
+        ),
+        BridgePlatform::Other => ExecOutcome::new(
+            ExecStatus::Refused,
+            "no notification bridge for this platform".into(),
+            attempted,
+        ),
+    }
+}
+
+/// Clear visible notifications / history on the host daemon.
+pub fn clear_notifications_with(runner: Runner<'_>, platform: BridgePlatform) -> ExecOutcome {
+    let mut attempted = Vec::new();
+    match platform {
+        BridgePlatform::Linux => {
+            let chain: Vec<Vec<&str>> = vec![
+                vec!["swaync-client", "--close-all"],
+                vec!["dunstctl", "close-all"],
+                vec!["makoctl", "dismiss", "--all"],
+            ];
+            for argv in chain {
+                if let Ok(out) = run_argv(runner, &mut attempted, &argv) {
+                    if out.success {
+                        return ExecOutcome::new(
+                            ExecStatus::Applied,
+                            format!("Visible notifications cleared via {}", argv[0]),
+                            attempted,
+                        );
+                    }
+                }
+            }
+            ExecOutcome::new(
+                ExecStatus::Unavailable,
+                "no swaync/dunst/mako daemon CLI answered; Crabby center cleared locally only"
+                    .into(),
+                attempted,
+            )
+        }
+        BridgePlatform::Windows | BridgePlatform::MacOs | BridgePlatform::Other => {
+            ExecOutcome::new(
+                ExecStatus::Refused,
+                "no stock command clears the host notification center on this OS; Crabby center cleared locally only".into(),
+                attempted,
+            )
+        }
+    }
+}
+
+/// Play the decision's notification sound on the host. Silent (or
+/// a decision that says no sound) is Suppressed, not played.
+pub fn play_notification_sound_with(
+    runner: Runner<'_>,
+    platform: BridgePlatform,
+    decision: &DeliveryDecision,
+) -> ExecOutcome {
+    let mut attempted = Vec::new();
+    if !decision.play_sound {
+        return ExecOutcome::new(
+            ExecStatus::Suppressed,
+            "Notification sound silenced by the delivery decision".into(),
+            attempted,
+        );
+    }
+    let choice = decision.sound.clone().unwrap_or(SoundChoice::Default);
+    if choice == SoundChoice::Silent {
+        return ExecOutcome::new(
+            ExecStatus::Suppressed,
+            "Notification sound choice is Silent".into(),
+            attempted,
+        );
+    }
+    match platform {
+        BridgePlatform::Linux => {
+            let file = match &choice {
+                SoundChoice::Alert => "/usr/share/sounds/freedesktop/stereo/dialog-warning.oga",
+                SoundChoice::Chime => "/usr/share/sounds/freedesktop/stereo/complete.oga",
+                _ => "/usr/share/sounds/freedesktop/stereo/message.oga",
+            };
+            if !std::path::Path::new(file).is_file() {
+                return ExecOutcome::new(
+                    ExecStatus::Unavailable,
+                    format!("system notification sound {file} not found; nothing played"),
+                    attempted,
+                );
+            }
+            for player in ["paplay", "pw-play"] {
+                if let Ok(out) = run_argv(runner, &mut attempted, &[player, file]) {
+                    if out.success {
+                        return ExecOutcome::new(
+                            ExecStatus::Applied,
+                            format!("Notification sound played via {player}"),
+                            attempted,
+                        );
+                    }
+                }
+            }
+            ExecOutcome::new(
+                ExecStatus::Unavailable,
+                "paplay/pw-play unavailable; notification sound not played".into(),
+                attempted,
+            )
+        }
+        BridgePlatform::MacOs => {
+            let file = match &choice {
+                SoundChoice::Alert => "/System/Library/Sounds/Sosumi.aiff",
+                SoundChoice::Chime => "/System/Library/Sounds/Glass.aiff",
+                _ => "/System/Library/Sounds/Ping.aiff",
+            };
+            match run_argv(runner, &mut attempted, &["afplay", file]) {
+                Ok(out) if out.success => ExecOutcome::new(
+                    ExecStatus::Applied,
+                    format!("Notification sound played via afplay ({file})"),
+                    attempted,
+                ),
+                Ok(out) => ExecOutcome::new(
+                    ExecStatus::Failed,
+                    format!("afplay failed: {}", last_line(&out.stderr)),
+                    attempted,
+                ),
+                Err(e) => ExecOutcome::new(
+                    ExecStatus::Unavailable,
+                    format!("afplay unavailable: {e}; notification sound not played"),
+                    attempted,
+                ),
+            }
+        }
+        BridgePlatform::Windows => {
+            let sound = match &choice {
+                SoundChoice::Alert => "Exclamation",
+                SoundChoice::Chime => "Asterisk",
+                _ => "Beep",
+            };
+            let script = format!("[System.Media.SystemSounds]::{sound}.Play(); Start-Sleep -Milliseconds 400; Write-Output 'CRABBY_SOUND'");
+            match run_argv(
+                runner,
+                &mut attempted,
+                &[
+                    "powershell",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    &script,
+                ],
+            ) {
+                Ok(out) if out.success && out.stdout.contains("CRABBY_SOUND") => ExecOutcome::new(
+                    ExecStatus::Applied,
+                    format!("Notification sound {sound} played via PowerShell SystemSounds"),
+                    attempted,
+                ),
+                Ok(out) => ExecOutcome::new(
+                    ExecStatus::Failed,
+                    format!(
+                        "SystemSounds playback not confirmed: {}",
+                        last_line(&out.stderr)
+                    ),
+                    attempted,
+                ),
+                Err(e) => ExecOutcome::new(
+                    ExecStatus::Unavailable,
+                    format!("powershell unavailable: {e}; notification sound not played"),
+                    attempted,
+                ),
+            }
+        }
+        BridgePlatform::Other => ExecOutcome::new(
+            ExecStatus::Refused,
+            "no notification bridge for this platform".into(),
+            attempted,
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3954,5 +4569,207 @@ not-a-key-value
             Err(ActionError::NotFound(_))
         ));
         assert_eq!(audit.entries()[0].outcome, AuditOutcome::Failed);
+    }
+}
+
+#[cfg(test)]
+mod bridge_tests {
+    use super::*;
+    use crate::settings_backends::{CommandOutput, MockRunner};
+
+    fn decision(show: bool) -> DeliveryDecision {
+        DeliveryDecision {
+            store_in_center: true,
+            show_banner: show,
+            banner_timeout_secs: Some(5),
+            play_sound: show,
+            sound: Some(SoundChoice::Default),
+            sound_volume_pct: 70,
+            update_badge: true,
+            badge_label: Some("1".into()),
+            show_on_lock_screen: false,
+            wake_screen: false,
+            preview: PreviewLevel::Full,
+            group_key: None,
+            active_focus_profile_id: None,
+            focus_breakthrough: false,
+            suppressed: if show {
+                Vec::new()
+            } else {
+                vec![SuppressionReason::FocusSilencedBanner]
+            },
+        }
+    }
+
+    #[test]
+    fn escaping_is_exact() {
+        assert_eq!(xml_escape("<a & 'b'>"), "&lt;a &amp; &apos;b&apos;&gt;");
+        assert_eq!(powershell_single_quote_escape("it's"), "it''s");
+        assert_eq!(applescript_escape(r#"say "hi"\"#), r#"say \"hi\"\\"#);
+        assert_eq!(clean_notification_text("a\nb\tc", 10), "abc");
+        let script = windows_toast_script("Mail", "<b>Hi</b>", "it's <here>");
+        assert!(script.contains("&lt;b&gt;Hi&lt;/b&gt;"));
+        assert!(script.contains("it&apos;&apos;s") || script.contains("it&apos;s"));
+        assert!(!script.contains("<b>Hi</b>"));
+    }
+
+    #[test]
+    fn suppressed_decision_never_reaches_a_tool() {
+        let out = deliver_with(
+            &MockRunner::new(),
+            BridgePlatform::Linux,
+            &decision(false),
+            "Mail",
+            "Hi",
+            "Body",
+            Priority::Normal,
+        );
+        assert_eq!(out.status, ExecStatus::Suppressed);
+        assert!(out.attempted.is_empty());
+        assert!(out.message.contains("focus mode silenced"));
+    }
+
+    #[test]
+    fn linux_deliver_and_redaction() {
+        let runner = MockRunner::new().on(
+            &[
+                "notify-send",
+                "-a",
+                "Mail",
+                "-u",
+                "critical",
+                "-t",
+                "5000",
+                "--",
+                "Hi",
+                "Body",
+            ],
+            CommandOutput::ok(""),
+        );
+        let out = deliver_with(
+            &runner,
+            BridgePlatform::Linux,
+            &decision(true),
+            "Mail",
+            "Hi",
+            "Body",
+            Priority::Critical,
+        );
+        assert!(out.applied(), "{}", out.message);
+        // Count-only preview leaks neither title nor body.
+        let mut d = decision(true);
+        d.preview = PreviewLevel::CountOnly;
+        let runner = MockRunner::new().on(
+            &[
+                "notify-send",
+                "-a",
+                "Mail",
+                "-u",
+                "normal",
+                "-t",
+                "5000",
+                "--",
+                "Notification",
+                "",
+            ],
+            CommandOutput::ok(""),
+        );
+        assert!(deliver_with(
+            &runner,
+            BridgePlatform::Linux,
+            &d,
+            "Mail",
+            "Secret subject",
+            "Secret body",
+            Priority::Normal,
+        )
+        .applied());
+        assert_eq!(
+            deliver_with(
+                &MockRunner::new(),
+                BridgePlatform::Linux,
+                &decision(true),
+                "Mail",
+                "Hi",
+                "Body",
+                Priority::Normal,
+            )
+            .status,
+            ExecStatus::Unavailable
+        );
+    }
+
+    #[test]
+    fn dnd_chains_and_refusals() {
+        let runner =
+            MockRunner::new().on(&["dunstctl", "set-paused", "true"], CommandOutput::ok(""));
+        let out = set_do_not_disturb_with(&runner, BridgePlatform::Linux, true);
+        assert!(out.applied() && out.message.contains("dunstctl"));
+        // GNOME fallback with read-back.
+        let runner = MockRunner::new()
+            .on(
+                &[
+                    "gsettings",
+                    "set",
+                    "org.gnome.desktop.notifications",
+                    "show-banners",
+                    "false",
+                ],
+                CommandOutput::ok(""),
+            )
+            .on(
+                &[
+                    "gsettings",
+                    "get",
+                    "org.gnome.desktop.notifications",
+                    "show-banners",
+                ],
+                CommandOutput::ok("false\n"),
+            );
+        assert!(set_do_not_disturb_with(&runner, BridgePlatform::Linux, true).applied());
+        assert_eq!(
+            set_do_not_disturb_with(&MockRunner::new(), BridgePlatform::MacOs, true).status,
+            ExecStatus::Refused
+        );
+        let runner = MockRunner::new().on(
+            &[
+                "reg",
+                "add",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\PushNotifications",
+                "/v",
+                "ToastEnabled",
+                "/t",
+                "REG_DWORD",
+                "/d",
+                "0",
+                "/f",
+            ],
+            CommandOutput::ok(""),
+        );
+        let out = set_do_not_disturb_with(&runner, BridgePlatform::Windows, true);
+        assert!(out.applied() && out.message.contains("master toast switch"));
+    }
+
+    #[test]
+    fn clear_and_sound() {
+        let runner = MockRunner::new().on(&["makoctl", "dismiss", "--all"], CommandOutput::ok(""));
+        assert!(clear_notifications_with(&runner, BridgePlatform::Linux).applied());
+        assert_eq!(
+            clear_notifications_with(&MockRunner::new(), BridgePlatform::Windows).status,
+            ExecStatus::Refused
+        );
+        let mut d = decision(true);
+        d.play_sound = false;
+        assert_eq!(
+            play_notification_sound_with(&MockRunner::new(), BridgePlatform::Linux, &d).status,
+            ExecStatus::Suppressed
+        );
+        let runner = MockRunner::new().on(
+            &["afplay", "/System/Library/Sounds/Ping.aiff"],
+            CommandOutput::ok(""),
+        );
+        assert!(
+            play_notification_sound_with(&runner, BridgePlatform::MacOs, &decision(true)).applied()
+        );
     }
 }
