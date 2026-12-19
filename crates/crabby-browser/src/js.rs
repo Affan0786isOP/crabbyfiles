@@ -83,7 +83,15 @@
 //! shell with a loop guard, and `alert()` queues a real
 //! dialog. `confirm()`/`prompt()` cannot block the
 //! synchronous interpreter, so they return false/null and are
-//! counted in the banner (labeled). `localStorage` persists
+//! counted in the banner (labeled). The Web Animations API
+//! (Leap-22, [`crate::web_anim`]) is real: `element.animate`,
+//! `Animation`/`KeyframeEffect`, `document.timeline`,
+//! `getAnimations`, finish/cancel events and promises,
+//! sampled into layout/paint by the Leap-21 clock; play/pause
+//! apply immediately (`pending` false, `ready` resolved),
+//! CSS animations are not yet reflected in `getAnimations`,
+//! and there are no scroll/view timelines or pseudo-element
+//! targets. `localStorage` persists
 //! per origin (see `storage`); `sessionStorage` is separate
 //! and per page load. Execution is bounded
 //! by a step budget and call-depth cap so a hostile or broken
@@ -93,6 +101,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use crate::css_anim::{AnimationDirection, FillMode, TimingFunction};
 use crate::engine::{
     collapse_ws, document_cookie, escape_html, fetch_api, fetch_subresource_from,
     fetch_worker_script, parse_html, resolve_url, set_document_cookie, set_fetch_interceptor,
@@ -101,6 +110,10 @@ use crate::engine::{
 };
 use crate::message_clone::{CloneData, CloneGraph, CloneNode};
 use crate::service_worker as sw;
+use crate::web_anim::{
+    Composite, EffectTiming, IterationComposite, KeyframeEffectModel, PlayState, RawKeyframe,
+    SharedEffect, WebAnimEvent, WebAnimation, MAX_ANIM_ID_CHARS, MAX_WEB_ANIMATIONS,
+};
 
 /// Hard execution bounds (labeled limit, see module docs).
 pub const MAX_STEPS: u64 = 5_000_000;
@@ -3169,11 +3182,45 @@ pub struct PageRuntime {
     modules: HashMap<String, Value>,
     session_storage: std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<String, String>>>,
     rng_state: u64,
+    /// Script animations (Leap-22) and their JS facades,
+    /// retained so the shell clock can adopt/sample them and
+    /// finish/cancel events dispatch into this realm.
+    web_animations: Vec<Rc<RefCell<WebAnimation>>>,
+    anim_facades: HashMap<u64, AnimFacade>,
+    effect_facades: HashMap<
+        u64,
+        (
+            SharedEffect,
+            Value,
+            Rc<RefCell<Option<Rc<RefCell<WebAnimation>>>>>,
+        ),
+    >,
+    /// Document-timeline epoch: `performance.now()` and
+    /// animation start times count from here, and the shell
+    /// adopts it as its animation-clock epoch so both agree.
+    timeline_epoch: std::time::Instant,
+    next_anim_id: u64,
+    timeline_facade: Option<Value>,
 }
 
 impl PageRuntime {
     pub fn listener_count(&self) -> usize {
         self.listeners.len()
+    }
+
+    /// Shared handles to this page's script animations, for
+    /// the shell clock to adopt (Leap-22).
+    pub fn web_animation_handles(&self) -> Vec<Rc<RefCell<WebAnimation>>> {
+        self.web_animations.clone()
+    }
+
+    pub fn has_web_animations(&self) -> bool {
+        !self.web_animations.is_empty()
+    }
+
+    /// The document-timeline epoch (see the field docs).
+    pub fn timeline_epoch(&self) -> std::time::Instant {
+        self.timeline_epoch
     }
 }
 
@@ -3400,6 +3447,23 @@ pub struct Interp<'d> {
     timers: Vec<Value>,
     microtasks: Vec<Microtask>,
     rng_state: u64,
+    web_animations: Vec<Rc<RefCell<WebAnimation>>>,
+    anim_facades: HashMap<u64, AnimFacade>,
+    effect_facades: HashMap<
+        u64,
+        (
+            SharedEffect,
+            Value,
+            Rc<RefCell<Option<Rc<RefCell<WebAnimation>>>>>,
+        ),
+    >,
+    timeline_epoch: std::time::Instant,
+    next_anim_id: u64,
+    timeline_facade: Option<Value>,
+    /// Shell-supplied timeline time during an animation-event
+    /// drain (screenshot-QA pinned clock); `None` = real
+    /// elapsed time since the epoch.
+    anim_now_override: Option<f64>,
     /// Home class of the currently executing function, if any.
     home_stack: Vec<Option<Value>>,
     /// Module namespace cache by resolved URL (cycle-safe:
@@ -3448,6 +3512,13 @@ impl<'d> Interp<'d> {
             timers: Vec::new(),
             microtasks: Vec::new(),
             rng_state: 0x9e37_79b9_7f4a_7c15,
+            web_animations: Vec::new(),
+            anim_facades: HashMap::new(),
+            effect_facades: HashMap::new(),
+            timeline_epoch: std::time::Instant::now(),
+            next_anim_id: 1,
+            timeline_facade: None,
+            anim_now_override: None,
             home_stack: Vec::new(),
             modules: HashMap::new(),
             current_module_url: None,
@@ -3482,6 +3553,12 @@ impl<'d> Interp<'d> {
             modules: self.modules,
             session_storage: self.session_storage,
             rng_state: self.rng_state,
+            web_animations: self.web_animations,
+            anim_facades: self.anim_facades,
+            effect_facades: self.effect_facades,
+            timeline_epoch: self.timeline_epoch,
+            next_anim_id: self.next_anim_id,
+            timeline_facade: self.timeline_facade,
         }
     }
 
@@ -3514,6 +3591,13 @@ impl<'d> Interp<'d> {
             timers: Vec::new(),
             microtasks: Vec::new(),
             rng_state: runtime.rng_state,
+            web_animations: Vec::new(),
+            anim_facades: HashMap::new(),
+            effect_facades: HashMap::new(),
+            timeline_epoch: std::time::Instant::now(),
+            next_anim_id: 1,
+            timeline_facade: None,
+            anim_now_override: None,
             home_stack: Vec::new(),
             modules: runtime.modules,
             current_module_url: None,
@@ -3555,10 +3639,23 @@ impl<'d> Interp<'d> {
             timers: Vec::new(),
             microtasks: Vec::new(),
             rng_state: runtime.rng_state,
+            web_animations: runtime.web_animations,
+            anim_facades: runtime.anim_facades,
+            effect_facades: runtime.effect_facades,
+            timeline_epoch: runtime.timeline_epoch,
+            next_anim_id: runtime.next_anim_id,
+            timeline_facade: runtime.timeline_facade,
+            anim_now_override: None,
             home_stack: Vec::new(),
             modules: runtime.modules,
             current_module_url: None,
         }
+    }
+
+    /// Current document-timeline time in milliseconds.
+    pub fn timeline_now_ms(&self) -> f64 {
+        self.anim_now_override
+            .unwrap_or_else(|| self.timeline_epoch.elapsed().as_secs_f64() * 1000.0)
     }
 
     /// Dispatch one event at `target` (element path, or None
@@ -3857,6 +3954,19 @@ impl<'d> Interp<'d> {
         }
         if deliver_message_tasks(self, errors) {
             progressed = true;
+        }
+        if self.drain_web_animation_events(errors) {
+            progressed = true;
+            // Settling finished promises queues microtasks;
+            // they run before the next timer task (spec
+            // microtask checkpoint), so a setTimeout(0)
+            // observer sees finished/cancelled callbacks.
+            while !self.microtasks.is_empty() {
+                let task = self.microtasks.remove(0);
+                if let Some(error) = self.run_microtask(task) {
+                    errors.push(error);
+                }
+            }
         }
         if !self.timers.is_empty() {
             progressed = true;
@@ -5023,6 +5133,37 @@ impl<'d> Interp<'d> {
                 }
                 message_channel_object(self)?
             }
+            "Animation" => {
+                if !is_new {
+                    return Err(type_error(
+                        "Failed to construct 'Animation': Please use the 'new' operator".into(),
+                    ));
+                }
+                self.construct_animation(args)?
+            }
+            "KeyframeEffect" => {
+                if !is_new {
+                    return Err(type_error(
+                        "Failed to construct 'KeyframeEffect': Please use the 'new' operator"
+                            .into(),
+                    ));
+                }
+                self.construct_keyframe_effect(args)?
+            }
+            "AnimationEffect" | "AnimationTimeline" => {
+                return Err(type_error(format!(
+                    "Failed to construct '{name}': Illegal constructor"
+                )));
+            }
+            "DocumentTimeline" => {
+                if !is_new {
+                    return Err(type_error(
+                        "Failed to construct 'DocumentTimeline': Please use the 'new' operator"
+                            .into(),
+                    ));
+                }
+                self.timeline_facade()
+            }
             "MessagePort" => {
                 return Err(type_error(
                     "Failed to construct 'MessagePort': Illegal constructor".into(),
@@ -5137,6 +5278,15 @@ fn instanceof(left: &Value, right: &Value) -> bool {
         Some("Number") => matches!(left, Value::Num(_)),
         Some("Boolean") => matches!(left, Value::Bool(_)),
         Some("Promise") => matches!(left, Value::Promise(_)),
+        Some("Animation") => {
+            matches!(object_get_own(left, "__crabby_type"), Some(Value::Str(ref t)) if t == "Animation")
+        }
+        Some("KeyframeEffect") | Some("AnimationEffect") => {
+            matches!(object_get_own(left, "__crabby_type"), Some(Value::Str(ref t)) if t == "KeyframeEffect")
+        }
+        Some("DocumentTimeline") | Some("AnimationTimeline") => {
+            matches!(object_get_own(left, "__crabby_type"), Some(Value::Str(ref t)) if t == "DocumentTimeline")
+        }
         Some("Map") => matches!(left, Value::Map(_)),
         Some("Set") => matches!(left, Value::Set(_)),
         Some(name @ ("Headers" | "FormData" | "URLSearchParams" | "Response" | "Request")) => {
@@ -7064,6 +7214,12 @@ impl<'d> Interp<'d> {
                 .unwrap_or(Value::Null),
             "cookie" => Value::Str(document_cookie(&self.doc.source_url.clone())),
             "readyState" => Value::Str("complete".into()),
+            "timeline" if matches!(self.realm, Realm::Page) => self.timeline_facade(),
+            "getAnimations" if matches!(self.realm, Realm::Page) => {
+                Value::native("getAnimations", |interp, _t, _a| {
+                    Ok(Value::arr(interp.get_animations(None, true)))
+                })
+            }
             "getElementById" => Value::native("getElementById", |interp, _t, args| {
                 let id = args.first().map(|v| v.to_js_string()).unwrap_or_default();
                 Ok(interp
@@ -7382,6 +7538,24 @@ impl<'d> Interp<'d> {
                 Value::native("click", move |interp, _t, _args| {
                     interp.dispatch_event(target.as_deref(), "click", None, None);
                     Ok(Value::Undefined)
+                })
+            }
+            "animate" if matches!(self.realm, Realm::Page) => {
+                let target = path.clone();
+                Value::native("animate", move |interp, _t, args| {
+                    interp.element_animate(target.clone(), args)
+                })
+            }
+            "getAnimations" if matches!(self.realm, Realm::Page) => {
+                let target = path.clone();
+                Value::native("getAnimations", move |interp, _t, args| {
+                    let subtree = args
+                        .first()
+                        .and_then(|options| object_get_own(options, "subtree"))
+                        .map(|v| v.truthy())
+                        .unwrap_or(false);
+                    let animations = interp.get_animations(target.as_deref(), subtree);
+                    Ok(Value::arr(animations))
                 })
             }
             _ => Value::Undefined,
@@ -13571,7 +13745,7 @@ impl<'d> Interp<'d> {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as f64)
                 .unwrap_or(0.0);
-            let started = std::time::Instant::now();
+            let started = self.timeline_epoch;
             set(
                 "performance",
                 Value::obj(vec![
@@ -14906,6 +15080,21 @@ impl<'d> Interp<'d> {
                 ],
             ),
         );
+        if matches!(self.realm, Realm::Page) {
+            // Web Animations API constructors (Leap-22).
+            // AnimationEffect/AnimationTimeline are abstract:
+            // feature detection sees them, construction throws
+            // like browsers.
+            for name in [
+                "Animation",
+                "KeyframeEffect",
+                "AnimationEffect",
+                "AnimationTimeline",
+                "DocumentTimeline",
+            ] {
+                set(name, ctor_object(name, Vec::new()));
+            }
+        }
         set(
             "getComputedStyle",
             Value::native("getComputedStyle", |interp, _t, args| {
@@ -17266,6 +17455,1379 @@ fn crypto_object() -> Value {
 }
 
 // ------------------------------------------------------------------ tests
+
+// ---------------------------------------------------------- Web Animations API
+//
+// Leap-22: `element.animate()`, `Animation`/`KeyframeEffect`,
+// `document.timeline`, `getAnimations()`, finish/cancel
+// events and the `finished`/`ready` promises. The pure model
+// (timing, keyframe normalization, composite sampling, the
+// play/pause/cancel/finish/reverse state machine) lives in
+// `crate::web_anim`; here JS values decode into it and
+// facades expose it. Animations are shared state: the shell
+// clock adopts the same objects (`PageRuntime::
+// web_animation_handles`) and samples them into layout/paint
+// between CSS animations and CSS transitions.
+//
+// Honest limits (labeled, feature-detectable): play/pause
+// apply immediately, so `pending` is always false and `ready`
+// is already resolved; CSS animations/transitions are not yet
+// reflected as CSSAnimation/CSSTransition in getAnimations()
+// (script animations only); no scroll/view timelines (every
+// animation runs on the document timeline), no
+// pseudo-element targets (`pseudoElement` throws
+// NotSupportedError), and a detached-element target runs its
+// clock/events but paints nothing until it has a DOM path.
+
+/// JS-side bookkeeping for one animation facade: identity,
+/// event handlers and the finished/ready promise cells.
+#[derive(Clone)]
+struct AnimFacade {
+    facade: Value,
+    effect_facade: Rc<RefCell<Value>>,
+    listeners: Rc<RefCell<Vec<(String, Value)>>>,
+    onfinish: Rc<RefCell<Value>>,
+    oncancel: Rc<RefCell<Value>>,
+    finished: Rc<RefCell<Rc<RefCell<PromiseState>>>>,
+    ready: Rc<RefCell<PromiseState>>,
+}
+
+fn easing_to_string(timing: TimingFunction) -> String {
+    match timing {
+        TimingFunction::Linear => "linear".into(),
+        t if t == TimingFunction::EASE => "ease".into(),
+        t if t == TimingFunction::EASE_IN => "ease-in".into(),
+        t if t == TimingFunction::EASE_OUT => "ease-out".into(),
+        t if t == TimingFunction::EASE_IN_OUT => "ease-in-out".into(),
+        TimingFunction::CubicBezier { x1, y1, x2, y2 } => {
+            format!("cubic-bezier({x1}, {y1}, {x2}, {y2})")
+        }
+        TimingFunction::Steps { count, jump } => {
+            let term = match jump {
+                crate::css_anim::JumpTerm::JumpStart => "jump-start",
+                crate::css_anim::JumpTerm::JumpEnd => "jump-end",
+                crate::css_anim::JumpTerm::JumpNone => "jump-none",
+                crate::css_anim::JumpTerm::JumpBoth => "jump-both",
+            };
+            format!("steps({count}, {term})")
+        }
+    }
+}
+
+fn direction_to_string(direction: AnimationDirection) -> &'static str {
+    match direction {
+        AnimationDirection::Normal => "normal",
+        AnimationDirection::Reverse => "reverse",
+        AnimationDirection::Alternate => "alternate",
+        AnimationDirection::AlternateReverse => "alternate-reverse",
+    }
+}
+
+fn fill_to_string(fill: FillMode) -> &'static str {
+    match fill {
+        FillMode::None => "none",
+        FillMode::Forwards => "forwards",
+        FillMode::Backwards => "backwards",
+        FillMode::Both => "both",
+    }
+}
+
+/// Parsed `KeyframeAnimationOptions`: timing plus the
+/// effect-level composite modes and the animation id.
+struct AnimOptions {
+    timing: EffectTiming,
+    composite: Composite,
+    iteration_composite: IterationComposite,
+    id: String,
+}
+
+impl Interp<'_> {
+    fn opt_prop(&mut self, object: &Value, name: &str) -> JsResult<Option<Value>> {
+        match self.get_prop(object, name)? {
+            Value::Undefined => Ok(None),
+            value => Ok(Some(value)),
+        }
+    }
+
+    /// Decode an options argument (number = duration, object =
+    /// dictionary, undefined = defaults) over `base` timing.
+    fn parse_anim_options(
+        &mut self,
+        arg: Option<&Value>,
+        base: EffectTiming,
+    ) -> JsResult<AnimOptions> {
+        let mut out = AnimOptions {
+            timing: base,
+            composite: Composite::Replace,
+            iteration_composite: IterationComposite::Replace,
+            id: String::new(),
+        };
+        let Some(arg) = arg else {
+            return Ok(out);
+        };
+        match arg {
+            Value::Undefined | Value::Null => return Ok(out),
+            Value::Num(duration) => {
+                out.timing.duration_ms = Some(*duration);
+            }
+            Value::Object(_) => {
+                if let Some(value) = self.opt_prop(arg, "pseudoElement")? {
+                    if !matches!(value, Value::Null) {
+                        return Err(throw_dom(
+                            "NotSupportedError",
+                            "pseudo-element animation targets are not supported yet",
+                        ));
+                    }
+                }
+                if let Some(value) = self.opt_prop(arg, "delay")? {
+                    out.timing.delay_ms = value.to_number();
+                }
+                if let Some(value) = self.opt_prop(arg, "endDelay")? {
+                    out.timing.end_delay_ms = value.to_number();
+                }
+                if let Some(value) = self.opt_prop(arg, "duration")? {
+                    out.timing.duration_ms = match &value {
+                        Value::Str(text) if text == "auto" => None,
+                        Value::Str(text) => {
+                            return Err(type_error(format!(
+                                "duration \"{text}\" is not a number or \"auto\""
+                            )))
+                        }
+                        other => Some(other.to_number()),
+                    };
+                }
+                if let Some(value) = self.opt_prop(arg, "iterations")? {
+                    out.timing.iterations = value.to_number();
+                }
+                if let Some(value) = self.opt_prop(arg, "iterationStart")? {
+                    out.timing.iteration_start = value.to_number();
+                }
+                if let Some(value) = self.opt_prop(arg, "direction")? {
+                    out.timing.direction = match value.to_js_string().as_str() {
+                        "normal" => AnimationDirection::Normal,
+                        "reverse" => AnimationDirection::Reverse,
+                        "alternate" => AnimationDirection::Alternate,
+                        "alternate-reverse" => AnimationDirection::AlternateReverse,
+                        other => {
+                            return Err(type_error(format!(
+                                "direction \"{other}\" is not a valid playback direction"
+                            )))
+                        }
+                    };
+                }
+                if let Some(value) = self.opt_prop(arg, "fill")? {
+                    out.timing.fill = match value.to_js_string().as_str() {
+                        "none" => FillMode::None,
+                        "forwards" => FillMode::Forwards,
+                        "backwards" => FillMode::Backwards,
+                        "both" => FillMode::Both,
+                        // "auto" computes to none for a
+                        // keyframe effect.
+                        "auto" => FillMode::None,
+                        other => {
+                            return Err(type_error(format!(
+                                "fill \"{other}\" is not a valid fill mode"
+                            )))
+                        }
+                    };
+                }
+                if let Some(value) = self.opt_prop(arg, "easing")? {
+                    let text = value.to_js_string();
+                    out.timing.easing = TimingFunction::parse(&text).ok_or_else(|| {
+                        type_error(format!("easing \"{text}\" is not a valid easing function"))
+                    })?;
+                }
+                if let Some(value) = self.opt_prop(arg, "composite")? {
+                    let text = value.to_js_string();
+                    out.composite = Composite::parse(&text).ok_or_else(|| {
+                        type_error(format!(
+                            "composite \"{text}\" is not a valid composite mode"
+                        ))
+                    })?;
+                }
+                if let Some(value) = self.opt_prop(arg, "iterationComposite")? {
+                    let text = value.to_js_string();
+                    out.iteration_composite =
+                        IterationComposite::parse(&text).ok_or_else(|| {
+                            type_error(format!(
+                                "iterationComposite \"{text}\" is not a valid iteration composite mode"
+                            ))
+                        })?;
+                }
+                if let Some(value) = self.opt_prop(arg, "id")? {
+                    out.id = value
+                        .to_js_string()
+                        .chars()
+                        .take(MAX_ANIM_ID_CHARS)
+                        .collect();
+                }
+            }
+            other => {
+                return Err(type_error(format!(
+                    "animation options must be a number or an object, not {}",
+                    other.type_name()
+                )))
+            }
+        }
+        out.timing
+            .validate()
+            .map_err(|message| type_error(message))?;
+        Ok(out)
+    }
+
+    /// Decode a keyframes argument: an array of keyframe
+    /// objects, a property-indexed object, or null/undefined
+    /// (empty). See `crate::web_anim::normalize_keyframes`
+    /// for offset distribution and refusals.
+    fn parse_keyframes_arg(&mut self, arg: &Value) -> JsResult<Vec<RawKeyframe>> {
+        match arg {
+            Value::Null | Value::Undefined => Ok(Vec::new()),
+            Value::Array(items) => {
+                let items = items.borrow().clone();
+                let mut out = Vec::with_capacity(items.len());
+                for item in &items {
+                    let Value::Object(pairs) = item else {
+                        return Err(type_error("each keyframe must be an object".into()));
+                    };
+                    let pairs = pairs.borrow().clone();
+                    let mut frame = RawKeyframe {
+                        offset: None,
+                        easing: None,
+                        composite: None,
+                        declarations: Vec::new(),
+                    };
+                    for (name, value) in &pairs {
+                        if name.starts_with("__crabby_") {
+                            continue;
+                        }
+                        match name.as_str() {
+                            "offset" => {
+                                frame.offset = match value {
+                                    Value::Null | Value::Undefined => None,
+                                    other => Some(other.to_number()),
+                                };
+                            }
+                            "easing" => {
+                                let text = value.to_js_string();
+                                frame.easing = Some(TimingFunction::parse(&text).ok_or_else(
+                                    || {
+                                        type_error(format!(
+                                            "keyframe easing \"{text}\" is not a valid easing function"
+                                        ))
+                                    },
+                                )?);
+                            }
+                            "composite" => {
+                                let text = value.to_js_string();
+                                frame.composite = Some(Composite::parse(&text).ok_or_else(
+                                    || {
+                                        type_error(format!(
+                                            "keyframe composite \"{text}\" is not a valid composite mode"
+                                        ))
+                                    },
+                                )?);
+                            }
+                            property => {
+                                frame.declarations.push((
+                                    css_property_name(property),
+                                    keyframe_value_string(value),
+                                ));
+                            }
+                        }
+                    }
+                    out.push(frame);
+                }
+                Ok(out)
+            }
+            Value::Object(pairs) => {
+                // Property-indexed keyframes:
+                // { opacity: [0, 1], width: ["0px", "100px"] }
+                let pairs = pairs.borrow().clone();
+                let mut offsets: Vec<Option<f64>> = Vec::new();
+                let mut easings: Vec<Option<TimingFunction>> = Vec::new();
+                let mut composites: Vec<Option<Composite>> = Vec::new();
+                let mut properties: Vec<(String, Vec<String>)> = Vec::new();
+                let mut count = 0usize;
+                for (name, value) in &pairs {
+                    if name.starts_with("__crabby_") {
+                        continue;
+                    }
+                    let values: Vec<Value> = match value {
+                        Value::Array(items) => items.borrow().clone(),
+                        other => vec![other.clone()],
+                    };
+                    match name.as_str() {
+                        "offset" => {
+                            count = count.max(values.len());
+                            offsets = values
+                                .iter()
+                                .map(|v| match v {
+                                    Value::Null | Value::Undefined => None,
+                                    other => Some(other.to_number()),
+                                })
+                                .collect();
+                        }
+                        "easing" => {
+                            easings = values
+                                .iter()
+                                .map(|v| {
+                                    let text = v.to_js_string();
+                                    TimingFunction::parse(&text).map(Some).ok_or_else(|| {
+                                        type_error(format!(
+                                            "keyframe easing \"{text}\" is not a valid easing function"
+                                        ))
+                                    })
+                                })
+                                .collect::<JsResult<Vec<_>>>()?;
+                        }
+                        "composite" => {
+                            composites = values
+                                .iter()
+                                .map(|v| {
+                                    let text = v.to_js_string();
+                                    Composite::parse(&text).map(Some).ok_or_else(|| {
+                                        type_error(format!(
+                                            "keyframe composite \"{text}\" is not a valid composite mode"
+                                        ))
+                                    })
+                                })
+                                .collect::<JsResult<Vec<_>>>()?;
+                        }
+                        property => {
+                            count = count.max(values.len());
+                            properties.push((
+                                css_property_name(property),
+                                values.iter().map(keyframe_value_string).collect(),
+                            ));
+                        }
+                    }
+                }
+                if count == 0 {
+                    return Ok(Vec::new());
+                }
+                // A shorter value list spreads evenly across
+                // the frame span (spec property-indexed
+                // distribution).
+                let pick = |len: usize, index: usize| -> usize {
+                    if len <= 1 || count <= 1 {
+                        0
+                    } else {
+                        ((index as f64) * ((len - 1) as f64) / ((count - 1) as f64)).round()
+                            as usize
+                    }
+                };
+                let mut out = Vec::with_capacity(count);
+                for index in 0..count {
+                    let mut frame = RawKeyframe {
+                        offset: offsets.get(pick(offsets.len(), index)).copied().flatten(),
+                        easing: easings.get(pick(easings.len(), index)).copied().flatten(),
+                        composite: composites
+                            .get(pick(composites.len(), index))
+                            .copied()
+                            .flatten(),
+                        declarations: Vec::new(),
+                    };
+                    if offsets.len() == count {
+                        frame.offset = offsets[index];
+                    }
+                    for (property, values) in &properties {
+                        if let Some(value) = values.get(pick(values.len(), index)) {
+                            frame.declarations.push((property.clone(), value.clone()));
+                        }
+                    }
+                    out.push(frame);
+                }
+                Ok(out)
+            }
+            other => Err(type_error(format!(
+                "keyframes must be an array, an object, or null, not {}",
+                other.type_name()
+            ))),
+        }
+    }
+
+    fn next_animation_id(&mut self) -> u64 {
+        let id = self.next_anim_id;
+        self.next_anim_id += 1;
+        id
+    }
+
+    /// The document timeline facade (identity-stable per
+    /// realm, so `document.timeline === anim.timeline`).
+    fn timeline_facade(&mut self) -> Value {
+        if let Some(facade) = &self.timeline_facade {
+            return facade.clone();
+        }
+        let epoch = self.timeline_epoch;
+        let facade = Value::obj(vec![
+            (
+                "__crabby_type".into(),
+                Value::Str("DocumentTimeline".into()),
+            ),
+            (
+                "__crabby_get_currentTime".into(),
+                Value::native("get currentTime", move |interp, _t, _a| {
+                    let _ = epoch;
+                    Ok(Value::Num(interp.timeline_now_ms()))
+                }),
+            ),
+        ]);
+        self.timeline_facade = Some(facade.clone());
+        facade
+    }
+
+    /// Facade for a shared keyframe effect (identity-stable:
+    /// `anim.effect === effect` after attachment).
+    fn effect_facade(&mut self, effect: &SharedEffect) -> Value {
+        for (held, facade, _owner) in self.effect_facades.values() {
+            if Rc::ptr_eq(held, effect) {
+                return facade.clone();
+            }
+        }
+        let id = self.next_animation_id();
+        let owner: Rc<RefCell<Option<Rc<RefCell<WebAnimation>>>>> = Rc::new(RefCell::new(None));
+        let facade = make_effect_facade(id, effect.clone(), owner.clone());
+        self.effect_facades
+            .insert(id, (effect.clone(), facade.clone(), owner));
+        facade
+    }
+
+    /// Register an animation in this realm and return its
+    /// facade (identity-stable for getAnimations()).
+    fn register_animation(&mut self, anim: Rc<RefCell<WebAnimation>>) -> Value {
+        let id = anim.borrow().id;
+        if let Some(held) = self.anim_facades.get(&id) {
+            return held.facade.clone();
+        }
+        if !self
+            .web_animations
+            .iter()
+            .any(|held| Rc::ptr_eq(held, &anim))
+        {
+            self.web_animations.push(anim.clone());
+        }
+        let effect_facade = match &anim.borrow().effect {
+            Some(effect) => {
+                let facade = self.effect_facade(&effect.clone());
+                // Bind the effect facade to its owning
+                // animation so getComputedTiming reports the
+                // real local time/progress.
+                for (held, _facade, owner) in self.effect_facades.values() {
+                    if Rc::ptr_eq(held, effect) {
+                        *owner.borrow_mut() = Some(anim.clone());
+                    }
+                }
+                facade
+            }
+            None => Value::Null,
+        };
+        let facade = make_animation_facade(
+            anim.clone(),
+            Rc::new(RefCell::new(effect_facade)),
+            self.timeline_epoch,
+        );
+        self.anim_facades.insert(id, facade.clone());
+        facade.facade
+    }
+
+    /// `element.animate(keyframes, options)`.
+    fn element_animate(&mut self, target: Option<Vec<usize>>, args: &[Value]) -> JsResult<Value> {
+        if self.web_animations.len() >= MAX_WEB_ANIMATIONS {
+            return Err(throw_error(
+                "RangeError",
+                format!("animation limit reached ({MAX_WEB_ANIMATIONS}, Crabby subset bound)"),
+            ));
+        }
+        let keyframes = self.parse_keyframes_arg(args.first().unwrap_or(&Value::Null))?;
+        let options = self.parse_anim_options(args.get(1), EffectTiming::default())?;
+        let effect = KeyframeEffectModel::new(
+            target,
+            keyframes,
+            options.timing,
+            options.composite,
+            options.iteration_composite,
+        )
+        .map_err(type_error)?;
+        let id = self.next_animation_id();
+        let mut anim = WebAnimation::new(id, effect, self.timeline_now_ms());
+        anim.id_string = options.id;
+        Ok(self.register_animation(Rc::new(RefCell::new(anim))))
+    }
+
+    /// Relevant script animations for a target path (`None` =
+    /// whole document), optionally including descendants.
+    /// Idle and auto-removed animations are excluded, per
+    /// spec; finished bookkeeping ticks first so a just-ended
+    /// animation is already gone.
+    fn get_animations(&mut self, target: Option<&[usize]>, subtree: bool) -> Vec<Value> {
+        let now = self.timeline_now_ms();
+        let animations = self.web_animations.clone();
+        let mut out = Vec::new();
+        for anim in &animations {
+            let (relevant, id) = {
+                let mut state = anim.borrow_mut();
+                state.tick(now);
+                let relevant = state.play_state(now) != PlayState::Idle
+                    && state.replace_state != crate::web_anim::ReplaceState::Removed
+                    && match (target, state.effect.as_ref()) {
+                        (None, Some(_)) => true,
+                        (Some(path), Some(effect)) => match effect.borrow().target.as_deref() {
+                            Some(effect_path) => {
+                                effect_path == path
+                                    || (subtree
+                                        && effect_path.len() > path.len()
+                                        && effect_path[..path.len()] == *path)
+                            }
+                            None => false,
+                        },
+                        _ => false,
+                    };
+                (relevant, state.id)
+            };
+            if relevant {
+                if let Some(held) = self.anim_facades.get(&id) {
+                    out.push(held.facade.clone());
+                } else {
+                    out.push(self.register_animation(anim.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Dispatch queued finish/cancel events into this realm
+    /// and settle the finished promises. Called at every
+    /// drain checkpoint and by the shell clock each frame.
+    fn drain_web_animation_events(&mut self, errors: &mut Vec<String>) -> bool {
+        let now = self.timeline_now_ms();
+        let animations = self.web_animations.clone();
+        let mut progressed = false;
+        for anim in &animations {
+            let (id, events, current) = {
+                let mut state = anim.borrow_mut();
+                state.tick(now);
+                (
+                    state.id,
+                    std::mem::take(&mut state.events),
+                    state.current_time_ms(now),
+                )
+            };
+            if events.is_empty() {
+                continue;
+            }
+            progressed = true;
+            let Some(held) = self.anim_facades.get(&id).cloned() else {
+                continue;
+            };
+            for event in events {
+                // Settle the finished promise for this run.
+                {
+                    let state = held.finished.borrow().clone();
+                    match event {
+                        WebAnimEvent::Finish => {
+                            settle_promise(self, &state, Ok(held.facade.clone()));
+                        }
+                        WebAnimEvent::Cancel => {
+                            settle_promise(
+                                self,
+                                &state,
+                                Err(dom_exception("AbortError", "The animation was cancelled")),
+                            );
+                            // The next run gets a fresh
+                            // finished promise (spec).
+                            *held.finished.borrow_mut() = new_promise_state();
+                        }
+                    }
+                }
+                let handler = match event {
+                    WebAnimEvent::Finish => held.onfinish.borrow().clone(),
+                    WebAnimEvent::Cancel => held.oncancel.borrow().clone(),
+                };
+                let listeners: Vec<Value> = held
+                    .listeners
+                    .borrow()
+                    .iter()
+                    .filter(|(name, _)| name == event.event_type())
+                    .map(|(_, handler)| handler.clone())
+                    .collect();
+                let event_value = Value::obj(vec![
+                    ("type".into(), Value::Str(event.event_type().into())),
+                    ("target".into(), held.facade.clone()),
+                    ("currentTarget".into(), held.facade.clone()),
+                    (
+                        "currentTime".into(),
+                        current.map(Value::Num).unwrap_or(Value::Null),
+                    ),
+                    ("timelineTime".into(), Value::Num(now)),
+                    ("bubbles".into(), Value::Bool(false)),
+                    ("cancelable".into(), Value::Bool(false)),
+                    (
+                        "preventDefault".into(),
+                        Value::native("preventDefault", |_i, _t, _a| Ok(Value::Undefined)),
+                    ),
+                ]);
+                for handler in std::iter::once(handler).chain(listeners) {
+                    if is_callable(&handler) {
+                        if let Err(Flow::Throw(value)) =
+                            self.call_value(&handler, held.facade.clone(), &[event_value.clone()])
+                        {
+                            errors.push(format!(
+                                "{} handler: {}",
+                                event.event_type(),
+                                describe_thrown(&value)
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        progressed
+    }
+}
+
+/// camelCase JS property -> kebab-case CSS property, with
+/// the `cssFloat` special case; custom properties pass
+/// through.
+fn css_property_name(name: &str) -> String {
+    if name == "cssFloat" {
+        return "float".into();
+    }
+    if name.starts_with("--") {
+        return name.to_string();
+    }
+    camel_to_kebab(name)
+}
+
+fn keyframe_value_string(value: &Value) -> String {
+    match value {
+        Value::Array(items) => items
+            .borrow()
+            .iter()
+            .map(|item| item.to_js_string())
+            .collect::<Vec<_>>()
+            .join(", "),
+        other => other.to_js_string(),
+    }
+}
+
+fn timing_object(timing: &EffectTiming) -> Value {
+    Value::obj(vec![
+        ("delay".into(), Value::Num(timing.delay_ms)),
+        ("endDelay".into(), Value::Num(timing.end_delay_ms)),
+        (
+            "fill".into(),
+            Value::Str(fill_to_string(timing.fill).into()),
+        ),
+        ("iterationStart".into(), Value::Num(timing.iteration_start)),
+        ("iterations".into(), Value::Num(timing.iterations)),
+        (
+            "duration".into(),
+            timing
+                .duration_ms
+                .map(Value::Num)
+                .unwrap_or_else(|| Value::Str("auto".into())),
+        ),
+        (
+            "direction".into(),
+            Value::Str(direction_to_string(timing.direction).into()),
+        ),
+        ("easing".into(), Value::Str(easing_to_string(timing.easing))),
+    ])
+}
+
+fn make_effect_facade(
+    id: u64,
+    effect: SharedEffect,
+    owner: Rc<RefCell<Option<Rc<RefCell<WebAnimation>>>>>,
+) -> Value {
+    let mut pairs: Vec<(String, Value)> = vec![
+        ("__crabby_type".into(), Value::Str("KeyframeEffect".into())),
+        ("__crabby_effect_id".into(), Value::Num(id as f64)),
+    ];
+    let mut getter = |name: &str, f: Box<dyn Fn(&KeyframeEffectModel) -> Value>| {
+        let effect = effect.clone();
+        pairs.push((
+            format!("__crabby_get_{name}"),
+            Value::native(name, move |_i, _t, _a| Ok(f(&effect.borrow()))),
+        ));
+    };
+    getter(
+        "target",
+        Box::new(|model| {
+            model
+                .target
+                .clone()
+                .map(Value::Element)
+                .unwrap_or(Value::Null)
+        }),
+    );
+    getter("pseudoElement", Box::new(|_| Value::Null));
+    getter(
+        "composite",
+        Box::new(|model| Value::Str(model.composite.as_str().into())),
+    );
+    getter(
+        "iterationComposite",
+        Box::new(|model| Value::Str(model.iteration_composite.as_str().into())),
+    );
+    getter("parent", Box::new(|_| Value::Null));
+    getter("nextSibling", Box::new(|_| Value::Null));
+    getter("previousSibling", Box::new(|_| Value::Null));
+    drop(getter);
+
+    let target_effect = effect.clone();
+    pairs.push((
+        "__crabby_set_target".into(),
+        Value::native("set target", move |_i, _t, args| {
+            let mut model = target_effect.borrow_mut();
+            model.target = match args.first() {
+                Some(Value::Element(path)) => Some(path.clone()),
+                _ => None,
+            };
+            Ok(Value::Undefined)
+        }),
+    ));
+    let composite_effect = effect.clone();
+    pairs.push((
+        "__crabby_set_composite".into(),
+        Value::native("set composite", move |_i, _t, args| {
+            let text = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+            composite_effect.borrow_mut().composite = Composite::parse(&text).ok_or_else(|| {
+                type_error(format!(
+                    "composite \"{text}\" is not a valid composite mode"
+                ))
+            })?;
+            Ok(Value::Undefined)
+        }),
+    ));
+    let iteration_effect = effect.clone();
+    pairs.push((
+        "__crabby_set_iterationComposite".into(),
+        Value::native("set iterationComposite", move |_i, _t, args| {
+            let text = args.first().map(|v| v.to_js_string()).unwrap_or_default();
+            iteration_effect.borrow_mut().iteration_composite = IterationComposite::parse(&text)
+                .ok_or_else(|| {
+                    type_error(format!(
+                        "iterationComposite \"{text}\" is not a valid iteration composite mode"
+                    ))
+                })?;
+            Ok(Value::Undefined)
+        }),
+    ));
+
+    let timing_effect = effect.clone();
+    pairs.push((
+        "getTiming".into(),
+        Value::native("getTiming", move |_i, _t, _a| {
+            Ok(timing_object(&timing_effect.borrow().timing))
+        }),
+    ));
+    let update_effect = effect.clone();
+    pairs.push((
+        "updateTiming".into(),
+        Value::native("updateTiming", move |interp, _t, args| {
+            let base = update_effect.borrow().timing;
+            let options = interp.parse_anim_options(args.first(), base)?;
+            update_effect
+                .borrow_mut()
+                .update_timing(options.timing)
+                .map_err(type_error)?;
+            Ok(Value::Undefined)
+        }),
+    ));
+    let computed_effect = effect.clone();
+    let computed_owner = owner.clone();
+    pairs.push((
+        "getComputedTiming".into(),
+        Value::native("getComputedTiming", move |interp, _t, _a| {
+            // Local time from the owning animation when the
+            // effect is attached; a standalone effect reports
+            // null local time/progress, per spec.
+            let local = computed_owner
+                .borrow()
+                .as_ref()
+                .and_then(|anim| anim.borrow().current_time_ms(interp.timeline_now_ms()));
+            let model = computed_effect.borrow();
+            let computed = crate::web_anim::computed_timing(&model.timing, local);
+            Ok(Value::obj(vec![
+                ("endTime".into(), Value::Num(computed.end_time_ms)),
+                (
+                    "activeDuration".into(),
+                    Value::Num(computed.active_duration_ms),
+                ),
+                (
+                    "localTime".into(),
+                    computed
+                        .local_time_ms
+                        .map(Value::Num)
+                        .unwrap_or(Value::Null),
+                ),
+                (
+                    "progress".into(),
+                    computed.progress.map(Value::Num).unwrap_or(Value::Null),
+                ),
+                (
+                    "currentIteration".into(),
+                    computed
+                        .current_iteration
+                        .map(Value::Num)
+                        .unwrap_or(Value::Null),
+                ),
+                ("delay".into(), Value::Num(model.timing.delay_ms)),
+                ("endDelay".into(), Value::Num(model.timing.end_delay_ms)),
+                (
+                    "fill".into(),
+                    Value::Str(fill_to_string(model.timing.fill).into()),
+                ),
+                (
+                    "iterationStart".into(),
+                    Value::Num(model.timing.iteration_start),
+                ),
+                ("iterations".into(), Value::Num(model.timing.iterations)),
+                (
+                    "duration".into(),
+                    model
+                        .timing
+                        .duration_ms
+                        .map(Value::Num)
+                        .unwrap_or_else(|| Value::Str("auto".into())),
+                ),
+                (
+                    "direction".into(),
+                    Value::Str(direction_to_string(model.timing.direction).into()),
+                ),
+                (
+                    "easing".into(),
+                    Value::Str(easing_to_string(model.timing.easing)),
+                ),
+            ]))
+        }),
+    ));
+    let frames_effect = effect.clone();
+    pairs.push((
+        "getKeyframes".into(),
+        Value::native("getKeyframes", move |_i, _t, _a| {
+            let model = frames_effect.borrow();
+            let out: Vec<Value> = model
+                .frames
+                .iter()
+                .zip(model.frame_composites.iter())
+                .map(|(frame, composite)| {
+                    let mut pairs: Vec<(String, Value)> = vec![
+                        ("offset".into(), Value::Num(frame.offset)),
+                        ("computedOffset".into(), Value::Num(frame.offset)),
+                        (
+                            "easing".into(),
+                            Value::Str(
+                                frame
+                                    .timing
+                                    .map(easing_to_string)
+                                    .unwrap_or_else(|| "linear".into()),
+                            ),
+                        ),
+                        (
+                            "composite".into(),
+                            Value::Str(composite.map(|c| c.as_str()).unwrap_or("auto").into()),
+                        ),
+                    ];
+                    for (name, value) in &frame.declarations {
+                        pairs.push((kebab_to_camel(name), Value::Str(value.clone())));
+                    }
+                    Value::obj(pairs)
+                })
+                .collect();
+            Ok(Value::arr(out))
+        }),
+    ));
+    let set_frames_effect = effect.clone();
+    pairs.push((
+        "setKeyframes".into(),
+        Value::native("setKeyframes", move |interp, _t, args| {
+            let keyframes = interp.parse_keyframes_arg(args.first().unwrap_or(&Value::Null))?;
+            set_frames_effect
+                .borrow_mut()
+                .set_keyframes(keyframes)
+                .map_err(type_error)?;
+            Ok(Value::Undefined)
+        }),
+    ));
+    Value::obj(pairs)
+}
+
+fn make_animation_facade(
+    anim: Rc<RefCell<WebAnimation>>,
+    effect_facade: Rc<RefCell<Value>>,
+    _epoch: std::time::Instant,
+) -> AnimFacade {
+    let listeners: Rc<RefCell<Vec<(String, Value)>>> = Rc::new(RefCell::new(Vec::new()));
+    let onfinish: Rc<RefCell<Value>> = Rc::new(RefCell::new(Value::Null));
+    let oncancel: Rc<RefCell<Value>> = Rc::new(RefCell::new(Value::Null));
+    let finished: Rc<RefCell<Rc<RefCell<PromiseState>>>> =
+        Rc::new(RefCell::new(new_promise_state()));
+    let ready: Rc<RefCell<PromiseState>> = new_promise_state();
+
+    let mut pairs: Vec<(String, Value)> =
+        vec![("__crabby_type".into(), Value::Str("Animation".into()))];
+    // Getters/setters over the shared state.
+    macro_rules! anim_getter {
+        ($name:literal, $body:expr) => {{
+            let anim = anim.clone();
+            pairs.push((
+                format!("__crabby_get_{}", $name),
+                Value::native(concat!("get ", $name), move |interp, _t, _a| {
+                    let now = interp.timeline_now_ms();
+                    let state = anim.borrow();
+                    #[allow(clippy::redundant_closure_call)]
+                    Ok(($body)(&state, now))
+                }),
+            ));
+        }};
+    }
+    anim_getter!("id", |state: &WebAnimation, _now| Value::Str(
+        state.id_string.clone()
+    ));
+    anim_getter!("startTime", |state: &WebAnimation, _now| state
+        .start_time_ms
+        .map(Value::Num)
+        .unwrap_or(Value::Null));
+    anim_getter!("currentTime", |state: &WebAnimation, now| state
+        .current_time_ms(now)
+        .map(Value::Num)
+        .unwrap_or(Value::Null));
+    anim_getter!("playbackRate", |state: &WebAnimation, _now| Value::Num(
+        state.playback_rate
+    ));
+    anim_getter!("playState", |state: &WebAnimation, now| Value::Str(
+        state.play_state(now).as_str().into()
+    ));
+    anim_getter!("pending", |_state: &WebAnimation, _now| Value::Bool(false));
+    anim_getter!("replaceState", |state: &WebAnimation, _now| Value::Str(
+        state.replace_state.as_str().into()
+    ));
+
+    let effect_getter = effect_facade.clone();
+    pairs.push((
+        "__crabby_get_effect".into(),
+        Value::native("get effect", move |_i, _t, _a| {
+            Ok(effect_getter.borrow().clone())
+        }),
+    ));
+    let effect_anim = anim.clone();
+    let effect_setter = effect_facade.clone();
+    pairs.push((
+        "__crabby_set_effect".into(),
+        Value::native("set effect", move |interp, _t, args| {
+            let value = args.first().cloned().unwrap_or(Value::Null);
+            match value {
+                Value::Null | Value::Undefined => {
+                    effect_anim.borrow_mut().effect = None;
+                    *effect_setter.borrow_mut() = Value::Null;
+                }
+                other => {
+                    let effect = interp.effect_from_facade(&other).ok_or_else(|| {
+                        type_error("effect must be a KeyframeEffect or null".into())
+                    })?;
+                    let facade = interp.effect_facade(&effect);
+                    effect_anim.borrow_mut().effect = Some(effect);
+                    *effect_setter.borrow_mut() = facade;
+                }
+            }
+            Ok(Value::Undefined)
+        }),
+    ));
+    pairs.push((
+        "__crabby_get_timeline".into(),
+        Value::native(
+            "get timeline",
+            |interp, _t, _a| Ok(interp.timeline_facade()),
+        ),
+    ));
+    pairs.push((
+        "__crabby_set_timeline".into(),
+        Value::native("set timeline", |_i, _t, args| {
+            // Only the document timeline exists; accepting it
+            // (or null, approximated as staying on it) keeps
+            // feature-detecting code running, labeled in the
+            // module docs.
+            match args.first() {
+                Some(Value::Null) | Some(Value::Undefined) | None => Ok(Value::Undefined),
+                Some(value)
+                    if matches!(object_get_own(value, "__crabby_type"), Some(Value::Str(ref t)) if t == "DocumentTimeline") =>
+                {
+                    Ok(Value::Undefined)
+                }
+                _ => Err(type_error(
+                    "timeline must be the document timeline".into(),
+                )),
+            }
+        }),
+    ));
+
+    let finished_getter = finished.clone();
+    pairs.push((
+        "__crabby_get_finished".into(),
+        Value::native("get finished", move |_i, _t, _a| {
+            Ok(Value::Promise(finished_getter.borrow().clone()))
+        }),
+    ));
+    let ready_getter = ready.clone();
+    pairs.push((
+        "__crabby_get_ready".into(),
+        Value::native("get ready", move |_i, _t, _a| {
+            Ok(Value::Promise(ready_getter.clone()))
+        }),
+    ));
+    for (name, slot) in [("onfinish", &onfinish), ("oncancel", &oncancel)] {
+        let get_slot = slot.clone();
+        pairs.push((
+            format!("__crabby_get_{name}"),
+            Value::native(name, move |_i, _t, _a| Ok(get_slot.borrow().clone())),
+        ));
+        let set_slot = slot.clone();
+        pairs.push((
+            format!("__crabby_set_{name}"),
+            Value::native(name, move |_i, _t, args| {
+                let value = args.first().cloned().unwrap_or(Value::Null);
+                *set_slot.borrow_mut() = if is_callable(&value) {
+                    value
+                } else {
+                    Value::Null
+                };
+                Ok(Value::Undefined)
+            }),
+        ));
+    }
+
+    // Setters.
+    macro_rules! anim_setter {
+        ($name:literal, $body:expr) => {{
+            let anim = anim.clone();
+            pairs.push((
+                format!("__crabby_set_{}", $name),
+                Value::native(concat!("set ", $name), move |interp, _t, args| {
+                    let now = interp.timeline_now_ms();
+                    let value = args.first().cloned().unwrap_or(Value::Undefined);
+                    let mut state = anim.borrow_mut();
+                    #[allow(clippy::redundant_closure_call)]
+                    ($body)(&mut state, now, &value);
+                    Ok(Value::Undefined)
+                }),
+            ));
+        }};
+    }
+    anim_setter!("id", |state: &mut WebAnimation, _now, value: &Value| {
+        state.id_string = value
+            .to_js_string()
+            .chars()
+            .take(MAX_ANIM_ID_CHARS)
+            .collect();
+    });
+    anim_setter!("startTime", |state: &mut WebAnimation,
+                               now,
+                               value: &Value| {
+        match value {
+            Value::Null | Value::Undefined => state.set_start_time(now, None),
+            other => state.set_start_time(now, Some(other.to_number())),
+        }
+    });
+    anim_setter!(
+        "currentTime",
+        |state: &mut WebAnimation, now, value: &Value| {
+            if !matches!(value, Value::Null | Value::Undefined) {
+                state.set_current_time(now, value.to_number());
+            }
+        }
+    );
+    anim_setter!(
+        "playbackRate",
+        |state: &mut WebAnimation, now, value: &Value| {
+            state.update_playback_rate(now, value.to_number());
+        }
+    );
+
+    // Methods. A fresh finished promise is minted when a
+    // settled one is left behind by play/reverse.
+    macro_rules! anim_method {
+        ($name:literal, $body:expr) => {{
+            let anim = anim.clone();
+            let finished = finished.clone();
+            pairs.push((
+                $name.into(),
+                Value::native($name, move |interp, _t, args| {
+                    let now = interp.timeline_now_ms();
+                    #[allow(clippy::redundant_closure_call)]
+                    let result = ($body)(interp, &anim, now, args);
+                    if finished.borrow().borrow().settled.is_some()
+                        && anim.borrow().play_state(now) == PlayState::Running
+                    {
+                        *finished.borrow_mut() = new_promise_state();
+                    }
+                    result
+                }),
+            ));
+        }};
+    }
+    anim_method!("play", |_interp: &mut Interp,
+                          anim: &Rc<RefCell<WebAnimation>>,
+                          now,
+                          _args: &[Value]| {
+        anim.borrow_mut().play(now);
+        Ok(Value::Undefined)
+    });
+    anim_method!("pause", |_interp: &mut Interp,
+                           anim: &Rc<RefCell<WebAnimation>>,
+                           now,
+                           _args: &[Value]| {
+        anim.borrow_mut().pause(now);
+        Ok(Value::Undefined)
+    });
+    anim_method!("cancel", |_interp: &mut Interp,
+                            anim: &Rc<RefCell<WebAnimation>>,
+                            now,
+                            _args: &[Value]| {
+        anim.borrow_mut().cancel(now);
+        Ok(Value::Undefined)
+    });
+    anim_method!("finish", |_interp: &mut Interp,
+                            anim: &Rc<RefCell<WebAnimation>>,
+                            now,
+                            _args: &[Value]| {
+        anim.borrow_mut()
+            .finish(now)
+            .map_err(|message| throw_dom("InvalidStateError", &message))?;
+        Ok(Value::Undefined)
+    });
+    anim_method!("reverse", |_interp: &mut Interp,
+                             anim: &Rc<RefCell<WebAnimation>>,
+                             now,
+                             _args: &[Value]| {
+        anim.borrow_mut()
+            .reverse(now)
+            .map_err(|message| throw_dom("InvalidStateError", &message))?;
+        Ok(Value::Undefined)
+    });
+    anim_method!(
+        "updatePlaybackRate",
+        |_interp: &mut Interp, anim: &Rc<RefCell<WebAnimation>>, now, args: &[Value]| {
+            let rate = args.first().map(|v| v.to_number()).unwrap_or(1.0);
+            anim.borrow_mut().update_playback_rate(now, rate);
+            Ok(Value::Undefined)
+        }
+    );
+    anim_method!("persist", |_interp: &mut Interp,
+                             anim: &Rc<RefCell<WebAnimation>>,
+                             _now,
+                             _args: &[Value]| {
+        anim.borrow_mut().persist();
+        Ok(Value::Undefined)
+    });
+    anim_method!(
+        "commitStyles",
+        |interp: &mut Interp, anim: &Rc<RefCell<WebAnimation>>, now, _args: &[Value]| {
+            interp.commit_animation_styles(anim, now)
+        }
+    );
+
+    let add_listeners = listeners.clone();
+    pairs.push((
+        "addEventListener".into(),
+        Value::native("addEventListener", move |_i, _t, args| {
+            if let (Some(event), Some(handler)) = (args.first(), args.get(1)) {
+                if is_callable(handler) {
+                    add_listeners
+                        .borrow_mut()
+                        .push((event.to_js_string(), handler.clone()));
+                }
+            }
+            Ok(Value::Undefined)
+        }),
+    ));
+    let remove_listeners = listeners.clone();
+    pairs.push((
+        "removeEventListener".into(),
+        Value::native("removeEventListener", move |_i, _t, args| {
+            if let (Some(event), Some(handler)) = (args.first(), args.get(1)) {
+                let event = event.to_js_string();
+                remove_listeners
+                    .borrow_mut()
+                    .retain(|(name, held)| !(name == &event && same_handler(held, handler)));
+            }
+            Ok(Value::Undefined)
+        }),
+    ));
+
+    let facade = Value::obj(pairs);
+    // `ready` resolves with the animation (immediately: no
+    // pending state in the synchronous subset).
+    ready.borrow_mut().settled = Some(Ok(facade.clone()));
+    AnimFacade {
+        facade,
+        effect_facade,
+        listeners,
+        onfinish,
+        oncancel,
+        finished,
+        ready,
+    }
+}
+
+impl Interp<'_> {
+    /// The shared effect behind a KeyframeEffect facade.
+    fn effect_from_facade(&self, value: &Value) -> Option<SharedEffect> {
+        let id = match object_get_own(value, "__crabby_effect_id") {
+            Some(Value::Num(n)) => n as u64,
+            _ => return None,
+        };
+        self.effect_facades
+            .get(&id)
+            .map(|(effect, _, _)| effect.clone())
+    }
+
+    /// `animation.commitStyles()`: write the current sampled
+    /// values into the target's inline style so they survive
+    /// auto-removal.
+    fn commit_animation_styles(
+        &mut self,
+        anim: &Rc<RefCell<WebAnimation>>,
+        now: f64,
+    ) -> JsResult<Value> {
+        let (effect, current) = {
+            let state = anim.borrow();
+            (state.effect.clone(), state.current_time_ms(now))
+        };
+        let Some(effect) = effect else {
+            return Err(throw_dom(
+                "InvalidStateError",
+                "commitStyles() with no effect",
+            ));
+        };
+        let target = effect.borrow().target.clone();
+        let Some(target) = target else {
+            return Err(throw_dom(
+                "InvalidStateError",
+                "commitStyles() with no target element",
+            ));
+        };
+        // Base values from the real cascade, like the clock
+        // samples against.
+        let mut base: Vec<(String, String)> = Vec::new();
+        crate::engine::walk_computed_styles(&self.doc, &mut |path, _el, style, parent| {
+            if path == target.as_slice() {
+                base = crate::engine::animatable_values(style, parent)
+                    .into_iter()
+                    .map(|(name, value)| (name, value.to_css()))
+                    .collect();
+            }
+        });
+        let sampled = effect.borrow().sample(current, &base);
+        let Some(el) = element_at_mut(&mut self.doc.root, &target) else {
+            return Err(throw_dom(
+                "InvalidStateError",
+                "commitStyles() target is no longer in the document",
+            ));
+        };
+        let mut decls = crate::engine::parse_declarations(el.attr("style").unwrap_or(""));
+        for (property, value) in sampled {
+            decls.retain(|(name, _)| name != &property);
+            decls.push((property, value.to_css()));
+        }
+        let style = decls
+            .iter()
+            .map(|(name, value)| format!("{name}: {value}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        set_attr(el, "style", &style);
+        Ok(Value::Undefined)
+    }
+
+    /// `new KeyframeEffect(target, keyframes, options)`.
+    fn construct_keyframe_effect(&mut self, args: &[Value]) -> JsResult<Value> {
+        let target = match args.first() {
+            Some(Value::Element(path)) => Some(path.clone()),
+            Some(Value::Null) | Some(Value::Undefined) | None => None,
+            // Detached targets run their clock but paint
+            // nothing until appended (labeled limit).
+            Some(Value::Detached(_)) => None,
+            _ => {
+                return Err(type_error(
+                    "KeyframeEffect target must be an element or null".into(),
+                ))
+            }
+        };
+        let keyframes = self.parse_keyframes_arg(args.get(1).unwrap_or(&Value::Null))?;
+        let options = self.parse_anim_options(args.get(2), EffectTiming::default())?;
+        let effect = KeyframeEffectModel::new(
+            target,
+            keyframes,
+            options.timing,
+            options.composite,
+            options.iteration_composite,
+        )
+        .map_err(type_error)?;
+        let shared: SharedEffect = Rc::new(RefCell::new(effect));
+        Ok(self.effect_facade(&shared))
+    }
+
+    /// `new Animation(effect, timeline)`: idle until play().
+    fn construct_animation(&mut self, args: &[Value]) -> JsResult<Value> {
+        if self.web_animations.len() >= MAX_WEB_ANIMATIONS {
+            return Err(throw_error(
+                "RangeError",
+                format!("animation limit reached ({MAX_WEB_ANIMATIONS}, Crabby subset bound)"),
+            ));
+        }
+        let effect = match args.first() {
+            Some(Value::Null) | Some(Value::Undefined) | None => None,
+            Some(value) => Some(self.effect_from_facade(value).ok_or_else(|| {
+                type_error("Animation effect must be a KeyframeEffect or null".into())
+            })?),
+        };
+        if let Some(timeline) = args.get(1) {
+            if !matches!(timeline, Value::Null | Value::Undefined)
+                && !matches!(
+                    object_get_own(timeline, "__crabby_type"),
+                    Some(Value::Str(ref t)) if t == "DocumentTimeline"
+                )
+            {
+                return Err(type_error(
+                    "Animation timeline must be the document timeline".into(),
+                ));
+            }
+        }
+        let id = self.next_animation_id();
+        let anim = WebAnimation::idle(id, effect);
+        Ok(self.register_animation(Rc::new(RefCell::new(anim))))
+    }
+}
+
+/// Shell entry: drain this page's animation finish/cancel
+/// events at timeline time `now_ms` (the shell clock's frame
+/// time, so the pinned screenshot clock and the realm agree),
+/// returning the updated runtime.
+pub fn drain_page_animations(
+    doc: &mut Document,
+    runtime: PageRuntime,
+    now_ms: f64,
+) -> (DispatchOutcome, PageRuntime) {
+    let mut interp = Interp::with_runtime(doc, runtime);
+    interp.anim_now_override = Some(now_ms);
+    let mut outcome = DispatchOutcome::default();
+    for _ in 0..100 {
+        if !interp.drain_round(&mut outcome.errors) {
+            break;
+        }
+    }
+    if let Some(title_el) = interp.doc.root.find_first("title") {
+        let title = collapse_ws(&title_el.text_content());
+        if !title.is_empty() {
+            interp.doc.title = title;
+        }
+    }
+    outcome.navigation = interp.navigation.take();
+    outcome.alerts = std::mem::take(&mut interp.alerts);
+    let runtime = interp.into_runtime();
+    (outcome, runtime)
+}
 
 #[cfg(test)]
 mod tests {
@@ -19754,5 +21316,184 @@ mod tests {
         ] {
             assert!(text.contains(expected), "missing {expected}: {text}");
         }
+    }
+
+    #[test]
+    fn web_animations_api_surface() {
+        let (doc, report) = run(&page(
+            r##"
+            const out = [];
+            const h = document.getElementById("h");
+            const anim = h.animate(
+              [{ opacity: 0 }, { opacity: 1 }],
+              { duration: 1000, id: "fade", fill: "forwards" });
+            out.push(anim instanceof Animation);
+            out.push(anim.id);
+            out.push(anim.playState);
+            out.push(anim.pending);
+            out.push(anim.timeline === document.timeline);
+            out.push(document.timeline instanceof DocumentTimeline);
+            out.push(anim.effect instanceof KeyframeEffect);
+            out.push(anim.effect instanceof AnimationEffect);
+            out.push(anim.effect.target === h);
+            out.push(anim.effect.getTiming().duration);
+            out.push(anim.effect.getTiming().fill);
+            out.push(anim.effect.getKeyframes().length);
+            out.push(anim.effect.getKeyframes()[1].computedOffset);
+            out.push(document.getAnimations().length);
+            out.push(h.getAnimations().length);
+            out.push(h.getAnimations()[0] === anim);
+            out.push(document.querySelector("p").getAnimations().length);
+            // Property-indexed keyframes + number options.
+            const slide = h.animate({ opacity: [0, 0.5, 1] }, 500);
+            out.push(slide.effect.getKeyframes().length);
+            out.push(slide.effect.getTiming().duration);
+            slide.cancel();
+            out.push(slide.playState);
+            out.push(slide.currentTime);
+            out.push(document.getAnimations().length);
+            // Pause / seek / rate.
+            anim.pause();
+            out.push(anim.playState);
+            anim.currentTime = 250;
+            out.push(anim.currentTime);
+            anim.playbackRate = 2;
+            out.push(anim.playbackRate);
+            anim.updatePlaybackRate(1);
+            // finish() fires onfinish at the drain checkpoint
+            // and auto-removes the replaceable animation.
+            let finished = "";
+            anim.onfinish = (e) => { finished = e.type + ":" + e.currentTime; };
+            anim.finish();
+            out.push(anim.playState);
+            out.push(anim.replaceState);
+            setTimeout(() => {
+              document.getElementById("h").textContent =
+                out.join("|") + "|" + finished + "|" +
+                document.getAnimations().length;
+            }, 0);
+            "##,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        assert!(
+            text.contains(
+                "true|fade|running|false|true|true|true|true|true|1000|forwards|2|1|1|1|true|0|3|500|idle||1|paused|250|2|finished|removed|finish:1000|0"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn web_animations_promises_commit_and_constructors() {
+        let (doc, report) = run(&page(
+            r##"
+            const out = [];
+            const h = document.getElementById("h");
+            h.style.width = "10px";
+            // commitStyles writes the sampled value inline so
+            // it survives auto-removal.
+            const grow = h.animate([{ width: "110px" }],
+              { duration: 1000, fill: "forwards" });
+            grow.pause();
+            grow.currentTime = 500;
+            grow.commitStyles();
+            out.push(h.style.width);
+            grow.cancel();
+            // finished promise resolves with the animation;
+            // ready is already resolved.
+            const fade = h.animate([{ opacity: 0 }, { opacity: 1 }], 100);
+            fade.ready.then((a) => out.push("ready:" + (a === fade)));
+            fade.finished.then((a) => out.push("finished:" + (a === fade)));
+            fade.finish();
+            // Cancel rejects finished with AbortError.
+            const spin = h.animate([{ opacity: 1 }, { opacity: 0 }], 100);
+            spin.finished.catch((e) => out.push("cancelled:" + e.name));
+            let cancelEvent = "";
+            spin.addEventListener("cancel", (e) => { cancelEvent = e.type; });
+            spin.cancel();
+            // Constructors: idle Animation, standalone effect
+            // identity, illegal abstract constructors.
+            const effect = new KeyframeEffect(h, [{ opacity: 0 }], { duration: 300 });
+            const manual = new Animation(effect, document.timeline);
+            out.push(manual.playState);
+            out.push(manual.effect === effect);
+            out.push(document.getAnimations().length);
+            manual.play();
+            out.push(manual.playState);
+            out.push(document.getAnimations().length);
+            try { new AnimationEffect(); out.push("no-throw"); }
+            catch (e) { out.push("illegal:" + e.name); }
+            try { h.animate([{ opacity: 0 }], { duration: -5 }); out.push("no-throw"); }
+            catch (e) { out.push("duration:" + e.name); }
+            try {
+              h.animate([{ opacity: 0, offset: 2 }], 100);
+              out.push("no-throw");
+            } catch (e) { out.push("offset:" + e.name); }
+            try {
+              h.animate([{ opacity: 0 }], { duration: 100, pseudoElement: "::before" });
+              out.push("no-throw");
+            } catch (e) { out.push("pseudo:" + e.name); }
+            try {
+              h.animate([{ opacity: 0 }],
+                { duration: 100, iterations: Infinity }).finish();
+              out.push("no-throw");
+            } catch (e) { out.push("infinite:" + e.name); }
+            setTimeout(() => {
+              h.textContent = out.join("|") + "|" + cancelEvent;
+            }, 0);
+            "##,
+        ));
+        assert_eq!(report.failed, 0, "{:?}", report.errors);
+        let text = doc.plain_text();
+        for expected in [
+            "60px",
+            "ready:true",
+            "finished:true",
+            "cancelled:AbortError",
+            "idle|true|0|running|1",
+            "illegal:TypeError",
+            "duration:TypeError",
+            "offset:TypeError",
+            "pseudo:NotSupportedError",
+            "infinite:InvalidStateError",
+            "|cancel",
+        ] {
+            assert!(text.contains(expected), "missing {expected}: {text}");
+        }
+    }
+
+    #[test]
+    fn web_animation_clock_drain_via_runtime() {
+        // The shell path: scripts create an animation, the
+        // clock adopts it, ticks past the end, and the drain
+        // dispatches finish into the retained realm.
+        let html = "<body><div id=\"x\">hi</div><script>\
+            const el = document.getElementById('x');\
+            const anim = el.animate([{ opacity: 0 }, { opacity: 1 }],\
+              { duration: 1000, fill: 'forwards' });\
+            anim.onfinish = () => { el.textContent = 'finished'; };\
+            </script></body>";
+        let mut doc = parse_html(html, "https://example.com/");
+        let (_report, runtime) = run_document_scripts_with_runtime(&mut doc);
+        assert!(runtime.has_web_animations());
+        let mut clock = crate::anim_clock::AnimationRuntime::new();
+        assert_eq!(
+            clock.adopt_web_animations(&runtime.web_animation_handles()),
+            1
+        );
+        clock.tick(&doc, 500.0);
+        assert!(clock.has_active(500.0));
+        // The animation's start time is the realm's real
+        // elapsed time at creation, so tick/drain past the
+        // nominal end.
+        clock.tick(&doc, 2000.0);
+        let (outcome, _runtime) = drain_page_animations(&mut doc, runtime, 2000.0);
+        assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+        assert!(
+            doc.plain_text().contains("finished"),
+            "{}",
+            doc.plain_text()
+        );
     }
 }

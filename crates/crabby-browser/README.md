@@ -397,7 +397,20 @@ active, transitions trigger on computed-value changes
 `transitionend`/`transitioncancel` dispatch into the page
 realm with `animationName`/`propertyName`/`elapsedTime`
 (`--page cssanim` fixture; pin a frame for screenshot QA
-with `CRABBY_BROWSER_ANIM_MS`);
+with `CRABBY_BROWSER_ANIM_MS`); the Web Animations API
+(Leap-22, `src/web_anim.rs`) runs on the same clock:
+`element.animate()` (array and property-indexed keyframes,
+offset distribution, composite add/accumulate),
+`Animation`/`KeyframeEffect` constructors,
+`document.timeline`, `getAnimations()`, play/pause/cancel/
+finish/reverse/seek/playback-rate, `commitStyles()`/
+`persist()` with replaceable-animation auto-removal, and
+finish/cancel events plus `finished`/`ready` promises
+dispatch into the page realm, compositing between CSS
+animations and CSS transitions (`--page webanim` fixture;
+play/pause apply immediately so `pending` is false, CSS
+animations are not yet reflected in `getAnimations()`, no
+scroll/view timelines or pseudo-element targets);
 dynamic pseudo-classes like `:hover` never match a static
 render; `::before`/`::after` generate string/`attr()` content
 in block and inline flow, counters/`url()` content is not

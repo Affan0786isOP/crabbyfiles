@@ -23,8 +23,22 @@ what is real today; this file is the owed list.
   spec changes restart, `display: none` cancels, and
   animation/transition events dispatch into the page realm
   (`--page cssanim` fixture, `CRABBY_BROWSER_ANIM_MS` pins
-  a frame). Still owed: Web Animations API
-  (`element.animate`/`getAnimations`); `transform` is not
+  a frame). The Web Animations API landed in Leap-22
+  (`src/web_anim.rs` + JS facades): `element.animate`
+  (array/property-indexed keyframes, offset distribution,
+  composite add/accumulate, iteration-composite),
+  `Animation`/`KeyframeEffect` constructors,
+  `document.timeline`, `getAnimations`, play/pause/cancel/
+  finish/reverse/seek/rate, `commitStyles`/`persist` with
+  auto-removal, finish/cancel events and promises, sampled
+  by the same clock between CSS animations and transitions
+  (`--page webanim` fixture). Still owed there: CSS
+  animations/transitions reflected as
+  `CSSAnimation`/`CSSTransition` in `getAnimations`,
+  scroll/view timelines, pseudo-element targets, pending
+  play/pause tasks (`pending` is always false, `ready`
+  already resolved), detached-target painting, and the
+  Light/Dark/Glass trio for `--page webanim`. `transform` is not
   modeled on main yet so transform keyframes sample but do
   not move boxes; `::before`/`::after` animations are not
   clocked; percentage-vs-px interpolation is same-unit

@@ -19,7 +19,7 @@
 //!
 //!   crabby-browser [--theme light|dark|glass] [URL]
 //!   crabby-browser --render out.png [--page start|history|
-//!       bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|cssanim|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta|sw]
+//!       bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|cssanim|webanim|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta|sw]
 //!       [--width PX] [--height PX] (render size, default 1280x800)
 //!       (--page web/engine renders the bundled fixture offline)
 //!   crabby-browser --once   (text summary, then exit)
@@ -704,13 +704,20 @@ impl LoadedPage {
         truncated: bool,
         runtime: Option<PageRuntime>,
     ) -> LoadedPage {
+        // The shell clock shares the page realm's
+        // document-timeline epoch (Leap-22), so script
+        // animation start times and frame times agree.
+        let anim_epoch = runtime
+            .as_ref()
+            .map(|runtime| runtime.timeline_epoch())
+            .unwrap_or_else(std::time::Instant::now);
         LoadedPage {
             url,
             doc,
             truncated,
             runtime,
             anim: AnimationRuntime::new(),
-            anim_epoch: std::time::Instant::now(),
+            anim_epoch,
             anim_seeded: false,
         }
     }
@@ -760,6 +767,8 @@ const MEDIA_QUERIES_DEMO_URL: &str = "https://example.com/media-queries.html";
 const CSS_GENERATED_DEMO_HTML: &str = include_str!("../tests/fixtures/css-generated.html");
 const CSS_ANIM_DEMO_HTML: &str = include_str!("../tests/fixtures/css-anim.html");
 const CSS_ANIM_DEMO_URL: &str = "https://example.com/css-anim.html";
+const WEB_ANIM_DEMO_HTML: &str = include_str!("../tests/fixtures/web-anim.html");
+const WEB_ANIM_DEMO_URL: &str = "https://example.com/web-anim.html";
 const CSS_GENERATED_DEMO_URL: &str = "https://example.com/css-generated.html";
 const CSS_VARIABLES_DEMO_HTML: &str = include_str!("../tests/fixtures/css-variables.html");
 const CSS_VARIABLES_DEMO_URL: &str = "https://example.com/css-variables.html";
@@ -1517,6 +1526,12 @@ impl App {
         self.load_fixture_page(CSS_ANIM_DEMO_HTML, CSS_ANIM_DEMO_URL);
     }
 
+    /// Web Animations API fixture (--page webanim, Leap-22).
+    /// Pin a frame with CRABBY_BROWSER_ANIM_MS.
+    fn load_web_anim_demo_page(&mut self) {
+        self.load_fixture_page(WEB_ANIM_DEMO_HTML, WEB_ANIM_DEMO_URL);
+    }
+
     fn load_css_generated_demo_page(&mut self) {
         self.load_fixture_page(CSS_GENERATED_DEMO_HTML, CSS_GENERATED_DEMO_URL);
     }
@@ -1811,11 +1826,19 @@ impl App {
                 if pinned && page.anim_seeded && step_ms < now_ms {
                     continue;
                 }
+                // Adopt script animations created since the
+                // last frame (Leap-22) before ticking, so
+                // they sample into this frame's layout.
+                if let Some(runtime) = &page.runtime {
+                    let handles = runtime.web_animation_handles();
+                    page.anim.adopt_web_animations(&handles);
+                }
                 page.anim.tick(&page.doc, step_ms)
             };
             for event in events {
                 self.dispatch_anim_event(&event);
             }
+            self.drain_web_animation_events(step_ms);
         }
         if pinned {
             if let Some(page) = self.page.as_mut() {
@@ -1877,6 +1900,39 @@ impl App {
             None,
             &detail,
         );
+        page.runtime = Some(runtime);
+        let page_url = page.url.clone();
+        self.script_dialogs.extend(outcome.alerts.iter().cloned());
+        if let Some(target) = &outcome.navigation {
+            self.pending_script_navigation =
+                resolve_url(&page_url, target).or_else(|| Some(target.clone()));
+        }
+        if let Some(first) = outcome.errors.first() {
+            self.status = format!("Script error: {first}");
+        }
+    }
+
+    /// Leap-22: dispatch queued script-animation
+    /// finish/cancel events (and settle finished promises)
+    /// into the page realm at the frame's timeline time.
+    /// Handlers may mutate the DOM or start new animations;
+    /// both paint on the following layout.
+    fn drain_web_animation_events(&mut self, step_ms: f64) {
+        let Some(page) = self.page.as_mut() else {
+            return;
+        };
+        if !page
+            .runtime
+            .as_ref()
+            .map(|runtime| runtime.has_web_animations())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let Some(runtime) = page.runtime.take() else {
+            return;
+        };
+        let (outcome, runtime) = drain_page_animations(&mut page.doc, runtime, step_ms);
         page.runtime = Some(runtime);
         let page_url = page.url.clone();
         self.script_dialogs.extend(outcome.alerts.iter().cloned());
@@ -8826,7 +8882,7 @@ struct Args {
 const HELP: &str = "Crabby Browser - browser on the Crabby UI engine (minimal HTML/CSS engine slice + JS subset)\n\
 Usage: crabby-browser [--theme light|dark|glass] [--lang TAG] [URL]\n\
        crabby-browser --version | -V\n\
-       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|cssanim|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta|sw] [--width PX] [--height PX]\n\
+       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|reading|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|mediaqueries|cssvars|csscalc|csscolors|overflow|rootoverflow|radius|contain|fetch|promise|mapset|about|menu|find|clear|reader|autofill|print|historysearch|omnibox|tabgroups|permissions|picker-select|picker-color|picker-file|dialog|cssgen|cssanim|webanim|a11y-focus|i18n|reading-edit|group-edit|tabdrag|tabgroups-narrow|rtl|reading-meta|sw] [--width PX] [--height PX]\n\
        crabby-browser --once\n\
 Keys: Ctrl+T new tab, Ctrl+W close, Ctrl+L address, Ctrl+F find, Ctrl+D bookmark,\n\
       Ctrl+H history, Ctrl+J downloads, Ctrl+Tab cycle, Ctrl+Shift+T restore,\n\
@@ -8916,6 +8972,7 @@ fn apply_page(app: &mut App, page: &str) {
         "mediaqueries" => app.load_media_queries_demo_page(),
         "cssgen" => app.load_css_generated_demo_page(),
         "cssanim" => app.load_css_anim_demo_page(),
+        "webanim" => app.load_web_anim_demo_page(),
         "a11y-focus" => {
             app.navigate_input(InternalPage::Start.url());
             app.a11y_focus_pending = true;
