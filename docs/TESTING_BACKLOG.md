@@ -2340,6 +2340,89 @@ app, the testing still owed before the app can be called done.
       flow for the 16 new verbs (catalog/descriptor/dispatch
       unit-covered; no live agent session run)
 
+## Backup + Office + Store Leap-43 theme-variants/cf-manager/cross-refs/slide-animation/bundle-depth/region-pricing (2026-12-19, chief/bos-next28)
+
+- [x] Scoped offline tests (cargo --offline -j2,
+      RUSTFLAGS debuginfo=0): crabby-office 314 lib + 3
+      bins, crabby-backup 317 lib + 28 bins (unchanged
+      this leap, re-run in the same scoped batch),
+      crabby-store 259 lib + 42 bins, all passing. New
+      tests exactly once: 3 model tests per surface (18)
+      + Office panel test + Office ribbon hit
+      non-overlap test (1280px and 760px, act: hits
+      pairwise disjoint and in-window) + Store dialog
+      test (incl. detail sixth-row non-overlap) = 21.
+      Catalog pin measured 886 from the pin test failure
+      output (left 886, right 874), pin updated with
+      reason, pin test re-run passing. p1_registry: 13
+      passed, 1 failed
+      (every_facade_action_registered_exactly_once):
+      right-only unwired facade verbs from other lanes
+      (archive.edit, mail.carddav_sync_preview,
+      mail.mailbox_quota, mail.pgp_assess_message,
+      mail.pgp_import_key, mail.pgp_key_summaries,
+      media.export_playlist, media.import_playlist,
+      notes.set_recurring_reminder, pdf.split_plan); all
+      Leap-43 store verbs present on both sides. Not
+      chased (other lanes).
+- [x] Re-run disclosures: first scoped Office run 12
+      passed + 2 failed (cross-ref plan assertion
+      quoting; animation retime spec separators), first
+      Store model run 2 passed + 4 failed (bundle/region
+      step-spec separators in demo/tests); fixed, subsets
+      re-run green. Full Office+Store+Backup batch:
+      Backup 317+28 green, Office 313 lib + 1 failed
+      (freeze_and_filter ribbon hit: the CF manager
+      button in the Sheets Formulas/Data row pushed Data
+      > Freeze off 1280px) and Store bins not reached;
+      CF manager moved to a shorter Sheets Insert-tab
+      row, subset re-run green, then full Office 314+3
+      and Store 259 lib green with Store bins 41+1
+      failed (detail sixth-row hits absent because the
+      demo seed selects a non-catalog app; test now
+      selects a catalog app), Store bins re-run 42
+      green. Screenshot-driven fixes: CF preview moved
+      before the ordered rule list, cross-ref findings
+      reordered dangling-first, animation demo trimmed
+      so the preview timeline fits the modal; affected
+      subsets re-run green (11 tests) and the three
+      Office trios re-rendered and re-read.
+- [x] CLI smoke with isolated dirs: Office theme
+      variants list/add plan/apply+confirm+save-sidecar,
+      bad-colour refusal exit 2; CF manager move+confirm
+      +save, reversed-between refusal exit 2; cross-refs
+      add-bookmark+confirm+save, duplicate-target
+      refusal exit 2; slide animation add+confirm+save,
+      appear-with-duration refusal exit 2. Store bundle
+      depth record + update step, refund-from-
+      update-pending refusal exit 1; region pricing
+      record US+DE with labelled conversion estimates,
+      duplicate-region refusal exit 1. All six sidecars
+      verified 0600 on disk.
+- [x] Screenshots: 18 new Light/Dark/Glass renders
+      (office-theme-variants, office-cf-manager,
+      office-cross-refs, office-slide-animation,
+      store-bundle-depth, store-region-pricing),
+      visually read (Light+Glass per surface, Dark
+      spot-checked): Glass modals opaque, no overlap/
+      truncation of controls, audit findings and plans
+      visible in-modal. Gallery recount exact:
+      header == refs == disk == TOC == 2370
+      (Office 144, Store 117).
+- [ ] Owed proof (unchanged): Office OOXML/ODF
+      theme/CF/cross-ref/animation interop and real GUI
+      data sources instead of demo seeds; actual
+      rendering/formatting/insertion/playback;
+      production Store server/signing/checkout, real
+      refunds/gift delivery, live rates/catalog;
+      live-host bus grants; Windows/macOS/high-DPI/
+      screen-reader proof; es/fr/de native review. The
+      audited BOS candidate backlog is empty after this
+      leap; possible future surfaces (slides
+      transitions, writer sections/headers-footers,
+      sheets data-validation manager, store
+      subscriptions) need a fresh audit before building.
+
 ## Backup + Office + Store Leap-42 slide-master/print-titles/restore-tags/job-priority/dev-responses/search-facets (2026-12-19, chief/bos-next27)
 
 - [x] Scoped offline tests (cargo --offline -j2,

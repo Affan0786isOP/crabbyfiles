@@ -178,6 +178,26 @@ struct Args {
     titles: Option<String>,
     print_setup: Option<String>,
     add_print_setup: Option<String>,
+    /// `--theme-variants` (Leap-43) recorded model.
+    theme_variants: Option<String>,
+    theme_header: Option<String>,
+    variants: Option<String>,
+    add_variant: Option<String>,
+    /// `--cf-manager` (Leap-43) recorded model.
+    cf_manager: Option<String>,
+    cf_header: Option<String>,
+    cf_rules: Option<String>,
+    add_cf_rule: Option<String>,
+    /// `--cross-refs` (Leap-43) recorded model.
+    cross_refs: Option<String>,
+    xref_targets: Option<String>,
+    xref_refs: Option<String>,
+    add_xref: Option<String>,
+    /// `--slide-animation` (Leap-43) recorded model.
+    slide_animation: Option<String>,
+    anim_header: Option<String>,
+    animations: Option<String>,
+    add_animation: Option<String>,
     confirm: bool,
     revised: Option<String>,
     author: Option<String>,
@@ -275,6 +295,22 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
         titles: None,
         print_setup: None,
         add_print_setup: None,
+        theme_variants: None,
+        theme_header: None,
+        variants: None,
+        add_variant: None,
+        cf_manager: None,
+        cf_header: None,
+        cf_rules: None,
+        add_cf_rule: None,
+        cross_refs: None,
+        xref_targets: None,
+        xref_refs: None,
+        add_xref: None,
+        slide_animation: None,
+        anim_header: None,
+        animations: None,
+        add_animation: None,
         confirm: false,
         revised: None,
         author: None,
@@ -424,6 +460,26 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
             "--add-print-setup" => {
                 a.add_print_setup = Some(value("--add-print-setup", inline, &mut it)?)
             }
+            "--theme-variants" => {
+                a.theme_variants = Some(value("--theme-variants", inline, &mut it)?)
+            }
+            "--theme-header" => a.theme_header = Some(value("--theme-header", inline, &mut it)?),
+            "--variants" => a.variants = Some(value("--variants", inline, &mut it)?),
+            "--add-variant" => a.add_variant = Some(value("--add-variant", inline, &mut it)?),
+            "--cf-manager" => a.cf_manager = Some(value("--cf-manager", inline, &mut it)?),
+            "--cf-header" => a.cf_header = Some(value("--cf-header", inline, &mut it)?),
+            "--cf-rules" => a.cf_rules = Some(value("--cf-rules", inline, &mut it)?),
+            "--add-cf-rule" => a.add_cf_rule = Some(value("--add-cf-rule", inline, &mut it)?),
+            "--cross-refs" => a.cross_refs = Some(value("--cross-refs", inline, &mut it)?),
+            "--xref-targets" => a.xref_targets = Some(value("--xref-targets", inline, &mut it)?),
+            "--xref-refs" => a.xref_refs = Some(value("--xref-refs", inline, &mut it)?),
+            "--add-xref" => a.add_xref = Some(value("--add-xref", inline, &mut it)?),
+            "--slide-animation" => {
+                a.slide_animation = Some(value("--slide-animation", inline, &mut it)?)
+            }
+            "--anim-header" => a.anim_header = Some(value("--anim-header", inline, &mut it)?),
+            "--animations" => a.animations = Some(value("--animations", inline, &mut it)?),
+            "--add-animation" => a.add_animation = Some(value("--add-animation", inline, &mut it)?),
             "--confirm" => a.confirm = true,
             "--open-prompt" => {
                 a.open_prompt = Some(inline.unwrap_or_default());
@@ -471,10 +527,14 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
         && a.handouts.is_none()
         && a.slide_master.is_none()
         && a.print_titles.is_none()
+        && a.theme_variants.is_none()
+        && a.cf_manager.is_none()
+        && a.cross_refs.is_none()
+        && a.slide_animation.is_none()
         && a.save_sidecar.is_some()
     {
         return Err(
-            "--save-sidecar needs --tracked-changes, --whatif, --inspector, --external-links, --bibliography, --pdf-options, --figures-index, --autocorrect, --readability, --subtotals, --defined-names, --consolidation, --handouts, --slide-master or --print-titles"
+            "--save-sidecar needs --tracked-changes, --whatif, --inspector, --external-links, --bibliography, --pdf-options, --figures-index, --autocorrect, --readability, --subtotals, --defined-names, --consolidation, --handouts, --slide-master, --print-titles, --theme-variants, --cf-manager, --cross-refs or --slide-animation"
                 .into(),
         );
     }
@@ -588,6 +648,42 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
             "--print-titles needs --titles sheet|repeat-rows|repeat-cols|print-area".into(),
         );
     }
+    if a.theme_variants.is_none()
+        && (a.theme_header.is_some() || a.variants.is_some() || a.add_variant.is_some())
+    {
+        return Err(
+            "--theme-header/--variants/--add-variant need --theme-variants <document>".into(),
+        );
+    }
+    if a.theme_variants.is_some() && a.variants.is_none() {
+        return Err("--theme-variants needs --variants name|kind|background|ink|accent|heading|body|effects;...".into());
+    }
+    if a.cf_manager.is_none()
+        && (a.cf_header.is_some() || a.cf_rules.is_some() || a.add_cf_rule.is_some())
+    {
+        return Err("--cf-header/--cf-rules/--add-cf-rule need --cf-manager <workbook>".into());
+    }
+    if a.cf_manager.is_some() && a.cf_rules.is_none() {
+        return Err("--cf-manager needs --cf-rules name|range|kind|threshold|threshold2|priority|stop|style;...".into());
+    }
+    if a.cross_refs.is_none()
+        && (a.xref_targets.is_some() || a.xref_refs.is_some() || a.add_xref.is_some())
+    {
+        return Err("--xref-targets/--xref-refs/--add-xref need --cross-refs <document>".into());
+    }
+    if a.cross_refs.is_some() && a.xref_targets.is_none() {
+        return Err("--cross-refs needs --xref-targets id|kind|label|page;...".into());
+    }
+    if a.slide_animation.is_none()
+        && (a.anim_header.is_some() || a.animations.is_some() || a.add_animation.is_some())
+    {
+        return Err(
+            "--anim-header/--animations/--add-animation need --slide-animation <deck>".into(),
+        );
+    }
+    if a.slide_animation.is_some() && a.animations.is_none() {
+        return Err("--slide-animation needs --animations slide|object|effect|trigger|start|duration|order;...".into());
+    }
     if a.bibliography.is_none() && (a.sources.is_some() || a.style.is_some() || a.cite.is_some()) {
         return Err("--sources/--style/--cite need --bibliography <document>".into());
     }
@@ -636,9 +732,13 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
         && a.add_slide.is_none()
         && a.add_layout.is_none()
         && a.add_print_setup.is_none()
+        && a.add_variant.is_none()
+        && a.add_cf_rule.is_none()
+        && a.add_xref.is_none()
+        && a.add_animation.is_none()
     {
         return Err(
-            "--confirm needs --remove, --break, --update, --cite, --pdf-options, --insert, --add-entry, --record-snapshot, --add-outline, --add-name, --delete-name, --add-source-row, --add-slide, --add-layout or --add-print-setup"
+            "--confirm needs --remove, --break, --update, --cite, --pdf-options, --insert, --add-entry, --record-snapshot, --add-outline, --add-name, --delete-name, --add-source-row, --add-slide, --add-layout, --add-print-setup, --add-variant, --add-cf-rule, --add-xref or --add-animation"
                 .into(),
         );
     }
@@ -907,6 +1007,50 @@ Usage: crabby-office [--app writer|sheets|slides]
                   records with --confirm.
                   --save-sidecar <dir> records the
                   model (0600). Nothing is printed
+  --theme-variants <document>
+                  Theme variants (Leap-43): --variants
+                  name|kind|background|ink|accent|
+                  heading|body|effects;... (- = missing
+                  slot) with --theme-header base|active
+                  lists variants, missing-slot/contrast
+                  audit and the apply-theme plan;
+                  --add-variant <spec|apply:name> only
+                  records with --confirm. --save-sidecar
+                  <dir> records the model (0600).
+                  Nothing is rendered or exported
+  --cf-manager <workbook>
+                  Conditional-format manager (Leap-43):
+                  --cf-rules name|range|kind|threshold|
+                  threshold2|priority|stop|style;...
+                  with --cf-header sheet|values lists
+                  priority order, range audit and the
+                  preview over supplied values;
+                  --add-cf-rule <spec|move:name:prio|
+                  toggle-stop:name> only records with
+                  --confirm. --save-sidecar <dir>
+                  records the model (0600). No cell is
+                  read or formatted
+  --cross-refs <document>
+                  Cross-references/bookmarks (Leap-43):
+                  --xref-targets id|kind|label|page;...
+                  with --xref-refs source|target|page;...
+                  lists targets, dangling/duplicate
+                  audit and the insert-reference plan;
+                  --add-xref <target|...|ref|...> only
+                  records with --confirm. --save-sidecar
+                  <dir> records the model (0600). The
+                  source document is unchanged
+  --slide-animation <deck>
+                  Animation/triggers (Leap-43):
+                  --animations slide|object|effect|
+                  trigger|start-ms|duration-ms|order;...
+                  with --anim-header <slide-count> lists
+                  triggers, timing/order audit and the
+                  preview timeline plan; --add-animation
+                  <spec|retime:...> only records with
+                  --confirm. --save-sidecar <dir>
+                  records the model (0600). Nothing is
+                  played or exported
   --help          This text
   --version       Print version and exit
 
@@ -2048,6 +2192,182 @@ fn run_print_titles(args: &Args) -> i32 {
     }
 }
 
+/// Leap-43: headless `--theme-variants` over the shared
+/// recorded model. Exit 0, 2 refused. Recording only
+/// with --confirm.
+fn run_theme_variants(args: &Args) -> i32 {
+    let Some(owner) = &args.theme_variants else {
+        return 2;
+    };
+    let result = (|| -> Result<Vec<String>, String> {
+        let mut book = crabby_office::theme_variants::ThemeVariantsBook::parse_spec(
+            owner,
+            args.theme_header.as_deref().unwrap_or_default(),
+            args.variants.as_deref().unwrap_or_default(),
+        )?;
+        let mut lines = book.lines(200);
+        if let Some(spec) = &args.add_variant {
+            if args.confirm {
+                lines.extend(book.apply_record(spec)?);
+            } else {
+                lines.push(format!("Variant plan: {spec} for {owner:?}"));
+                lines.push("plan only: re-run with --confirm to record".into());
+            }
+        }
+        if let Some(dir) = &args.save_sidecar {
+            let path = crabby_office::theme_variants::save_theme_variants(
+                std::path::Path::new(dir),
+                &book,
+            )?;
+            lines.push(format!("recorded theme variants at {}", path.display()));
+        }
+        Ok(lines)
+    })();
+    match result {
+        Ok(lines) => {
+            for line in lines {
+                println!("{}", term_safe(&line));
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("crabby-office: theme-variants refused: {e}");
+            2
+        }
+    }
+}
+
+/// Leap-43: headless `--cf-manager` over the shared
+/// recorded model. Exit 0, 2 refused. Recording only
+/// with --confirm.
+fn run_cf_manager(args: &Args) -> i32 {
+    let Some(owner) = &args.cf_manager else {
+        return 2;
+    };
+    let result = (|| -> Result<Vec<String>, String> {
+        let mut book = crabby_office::cf_manager::CfManagerBook::parse_spec(
+            owner,
+            args.cf_header.as_deref().unwrap_or_default(),
+            args.cf_rules.as_deref().unwrap_or_default(),
+        )?;
+        let mut lines = book.lines(200);
+        if let Some(spec) = &args.add_cf_rule {
+            if args.confirm {
+                lines.extend(book.apply_record(spec)?);
+            } else {
+                lines.push(format!("Rule plan: {spec} for {owner:?}"));
+                lines.push("plan only: re-run with --confirm to record".into());
+            }
+        }
+        if let Some(dir) = &args.save_sidecar {
+            let path =
+                crabby_office::cf_manager::save_cf_manager(std::path::Path::new(dir), &book)?;
+            lines.push(format!("recorded cf manager at {}", path.display()));
+        }
+        Ok(lines)
+    })();
+    match result {
+        Ok(lines) => {
+            for line in lines {
+                println!("{}", term_safe(&line));
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("crabby-office: cf-manager refused: {e}");
+            2
+        }
+    }
+}
+
+/// Leap-43: headless `--cross-refs` over the shared
+/// recorded model. Exit 0, 2 refused. Recording only
+/// with --confirm.
+fn run_cross_refs(args: &Args) -> i32 {
+    let Some(owner) = &args.cross_refs else {
+        return 2;
+    };
+    let result = (|| -> Result<Vec<String>, String> {
+        let mut book = crabby_office::cross_refs::CrossRefsBook::parse_spec(
+            owner,
+            args.xref_targets.as_deref().unwrap_or_default(),
+            args.xref_refs.as_deref().unwrap_or_default(),
+        )?;
+        let mut lines = book.lines(200);
+        if let Some(spec) = &args.add_xref {
+            if args.confirm {
+                lines.extend(book.apply_record(spec)?);
+            } else {
+                lines.push(format!("Entry plan: {spec} for {owner:?}"));
+                lines.push("plan only: re-run with --confirm to record".into());
+            }
+        }
+        if let Some(dir) = &args.save_sidecar {
+            let path =
+                crabby_office::cross_refs::save_cross_refs(std::path::Path::new(dir), &book)?;
+            lines.push(format!("recorded cross-refs at {}", path.display()));
+        }
+        Ok(lines)
+    })();
+    match result {
+        Ok(lines) => {
+            for line in lines {
+                println!("{}", term_safe(&line));
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("crabby-office: cross-refs refused: {e}");
+            2
+        }
+    }
+}
+
+/// Leap-43: headless `--slide-animation` over the shared
+/// recorded model. Exit 0, 2 refused. Recording only
+/// with --confirm.
+fn run_slide_animation(args: &Args) -> i32 {
+    let Some(owner) = &args.slide_animation else {
+        return 2;
+    };
+    let result = (|| -> Result<Vec<String>, String> {
+        let mut book = crabby_office::slide_animation::SlideAnimationBook::parse_spec(
+            owner,
+            args.anim_header.as_deref().unwrap_or_default(),
+            args.animations.as_deref().unwrap_or_default(),
+        )?;
+        let mut lines = book.lines(200);
+        if let Some(spec) = &args.add_animation {
+            if args.confirm {
+                lines.extend(book.apply_record(spec)?);
+            } else {
+                lines.push(format!("Animation plan: {spec} for {owner:?}"));
+                lines.push("plan only: re-run with --confirm to record".into());
+            }
+        }
+        if let Some(dir) = &args.save_sidecar {
+            let path = crabby_office::slide_animation::save_slide_animation(
+                std::path::Path::new(dir),
+                &book,
+            )?;
+            lines.push(format!("recorded slide animation at {}", path.display()));
+        }
+        Ok(lines)
+    })();
+    match result {
+        Ok(lines) => {
+            for line in lines {
+                println!("{}", term_safe(&line));
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("crabby-office: slide-animation refused: {e}");
+            2
+        }
+    }
+}
+
 fn main() {
     platform::enable_dpi_awareness();
     let args = match parse_args() {
@@ -2118,6 +2438,18 @@ fn main() {
     }
     if args.print_titles.is_some() {
         std::process::exit(run_print_titles(&args));
+    }
+    if args.theme_variants.is_some() {
+        std::process::exit(run_theme_variants(&args));
+    }
+    if args.cf_manager.is_some() {
+        std::process::exit(run_cf_manager(&args));
+    }
+    if args.cross_refs.is_some() {
+        std::process::exit(run_cross_refs(&args));
+    }
+    if args.slide_animation.is_some() {
+        std::process::exit(run_slide_animation(&args));
     }
     if args.print_preview.is_some() || args.export_pdf.is_some() {
         std::process::exit(run_print_model(&args));
@@ -2567,6 +2899,30 @@ fn main() {
         // over the labelled demo setup.
         app.mode = AppMode::Sheets;
         app.begin_print_titles();
+    }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("theme-variants") {
+        // Screenshot QA (Leap-43): theme_variants panel over
+        // the labelled demo model.
+        app.mode = AppMode::Slides;
+        app.begin_theme_variants();
+    }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("cf-manager") {
+        // Screenshot QA (Leap-43): cf_manager panel over
+        // the labelled demo model.
+        app.mode = AppMode::Sheets;
+        app.begin_cf_manager();
+    }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("cross-refs") {
+        // Screenshot QA (Leap-43): cross_refs panel over
+        // the labelled demo model.
+        app.mode = AppMode::Writer;
+        app.begin_cross_refs();
+    }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("slide-animation") {
+        // Screenshot QA (Leap-43): slide_animation panel over
+        // the labelled demo model.
+        app.mode = AppMode::Slides;
+        app.begin_slide_animation();
     }
     if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("unsaved") {
         app.type_text(" (edited)");

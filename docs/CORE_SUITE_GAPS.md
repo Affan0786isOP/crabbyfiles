@@ -8,6 +8,50 @@ Calculator, Clock, Clipboard), depth-first per Roshan's
 is paused behind core suite completion. Evidence is VM/CI only;
 nothing here claims real-Windows/Mac proof.
 
+## Closed 2026-12-19 (Backup/Office/Store Leap-43, chief/bos-next28)
+
+- Office: theme variants (colour/font/effects variants,
+  missing-slot/contrast audit, apply-theme plan), sheets
+  conditional-format manager (priority order,
+  stop-if-true, range audit, preview over supplied
+  values), writer cross-references/bookmarks (targets,
+  dangling/duplicate audit, insert-reference plan) and
+  slides animation/triggers (per-object animations,
+  on-click/with/after triggers, timing/order audit,
+  preview timeline plan) — shared models + GUI panels +
+  CLI + bus verbs + i18n. Still open: OOXML/ODF
+  theme/CF/cross-ref/animation interop, real GUI data
+  sources instead of demo seeds, actual rendering/
+  formatting/insertion/playback, live-host bus grants,
+  Windows/macOS/high-DPI/screen-reader proof, es/fr/de
+  native review.
+- Store: bundle depth (bundle updates, pro-rata-capped
+  partial-refund plans, gifting plans over Leap-35
+  complete-my-bundle) and currency/region pricing
+  (per-region price records, conversion estimates
+  labelled with rate source/date, availability and
+  tax-inclusive flags, price audit) — detail dialogs +
+  CLI + bus verbs + i18n. Still open: production Store
+  server/signing/checkout, real refunds/gift delivery,
+  live rates/catalog, live-host bus grants,
+  hardware/screen-reader proof, native review.
+- Catalog pin 874 -> 886 measured (+12 Leap-43 verbs,
+  sensitive reads, confirmation-gated writes with
+  approver plans naming exact targets); gallery
+  2352 -> 2370 exact.
+- BOS candidate backlog: EMPTY. The six remaining
+  audited candidates from Leap-42 (Office
+  themes/variants, sheets conditional-format manager,
+  writer cross-references/bookmarks, slides animation/
+  trigger, store app bundles depth, store currency/
+  region pricing) are all built in this leap; no
+  audited candidate remains unbuilt. A fresh audit
+  noticed possible future surfaces that are NOT yet
+  audited candidates: slides transition model, writer
+  sections/headers-footers manager, sheets
+  data-validation manager depth, store subscription
+  depth. Building any of them needs a new audit first.
+
 ## Closed 2026-12-19 (Backup/Office/Store Leap-42, chief/bos-next27)
 
 - Office: slide master editor (recorded layouts/

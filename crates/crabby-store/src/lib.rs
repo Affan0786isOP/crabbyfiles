@@ -146,9 +146,11 @@ pub use compat::{
     compat_path, load_compat, save_compat, AppRequirements, CompatBook, DeviceProfile,
 };
 pub mod addons;
+pub mod bundle_depth;
 pub mod dev_responses;
 pub mod editorial;
 pub mod preorder;
+pub mod region_pricing;
 pub mod sandbox_grants;
 pub mod search_facets;
 pub mod update_notes_diff;
@@ -160,6 +162,9 @@ pub use addons::{
     addons_path, load_addons, save_addons, Addon, AddonKind, AddonState, AddonsBook, Ownership,
     OwnershipState,
 };
+pub use bundle_depth::{
+    bundle_depth_path, load_bundle_depth, save_bundle_depth, BundleDepthBook, BundleDepthEntry,
+};
 pub use dev_responses::{
     dev_responses_path, load_dev_responses, save_dev_responses, DevResponse, DevResponsesBook,
 };
@@ -170,6 +175,9 @@ pub use parental::{
 pub use preorder::{
     load_preorder, preorder_path, save_preorder, Offer, OfferState, PreorderBook, Reservation,
     ReservationState,
+};
+pub use region_pricing::{
+    load_region_pricing, region_pricing_path, save_region_pricing, RegionPrice, RegionPricingBook,
 };
 pub use sandbox_grants::{
     load_sandbox_grants, sandbox_grants_path, save_sandbox_grants, GrantScope, GrantState,

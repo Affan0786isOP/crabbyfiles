@@ -488,6 +488,10 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // Leap-42: responses name reviews/apps;
                 // facets name recorded catalog apps.
                 | "dev_responses_list" | "search_facets_list"
+                // Leap-43: bundle depth names bundles/
+                // ownership; region pricing names apps
+                // and regional prices.
+                | "bundle_depth_list" | "region_pricing_list"
         ) | ("media", "search" | "player_info" | "queue" | "bookmark")
     )
 }
@@ -14165,6 +14169,12 @@ impl SemanticApp for StoreApp {
                 destructive("dev_responses_record", &[("spec", "string", true)]),
                 verb("search_facets_list", false, &[("filter", "string", false)]),
                 destructive("search_facets_record", &[("spec", "string", true)]),
+                // Leap-43 bundle depth + region pricing
+                // (local records/models only).
+                verb("bundle_depth_list", false, &[]),
+                destructive("bundle_depth_record", &[("spec", "string", true)]),
+                verb("region_pricing_list", false, &[]),
+                destructive("region_pricing_record", &[("spec", "string", true)]),
                 // Leap-32 batch bus registration: the six
                 // facade batch verbs. Artifacts are
                 // app_id=/absolute/path file references,
@@ -14385,6 +14395,14 @@ impl SemanticApp for StoreApp {
             ),
             "search_facets_record" => format!(
                 "Record catalog facet entry {:?} in the local store home (duplicates refuse; recorded model only, no server is searched)",
+                arg_str(args, "spec").unwrap_or("?")
+            ),
+            "bundle_depth_record" => format!(
+                "Record bundle/step {:?} in the local store home (illegal transitions and over-cap refunds refuse; local model only, no checkout, refund or gift is executed)",
+                arg_str(args, "spec").unwrap_or("?")
+            ),
+            "region_pricing_record" => format!(
+                "Record region price/step {:?} in the local store home (duplicates refuse; recorded model only, conversions are estimates and nothing is charged)",
                 arg_str(args, "spec").unwrap_or("?")
             ),
             "install_batch" | "install_batch_on_disk" => {
@@ -16092,6 +16110,48 @@ impl SemanticApp for StoreApp {
                 ok_mutated(
                     Json::obj(vec![("lines", strs_json(&lines))]),
                     "local record only; no server searched",
+                )
+            }
+            "bundle_depth_list" => {
+                let lines = self.api.bundle_depth_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("local model only; no checkout, refund or gift executed"),
+                    ),
+                ]))
+            }
+            "bundle_depth_record" => {
+                let spec = arg_str(args, "spec")?.to_string();
+                let lines = self
+                    .api
+                    .bundle_depth_record(&spec, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("lines", strs_json(&lines))]),
+                    "local model only; no checkout, refund or gift executed",
+                )
+            }
+            "region_pricing_list" => {
+                let lines = self.api.region_pricing_list(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("lines", strs_json(&lines)),
+                    (
+                        "note",
+                        Json::s("local model only; conversions are estimates, nothing charged"),
+                    ),
+                ]))
+            }
+            "region_pricing_record" => {
+                let spec = arg_str(args, "spec")?.to_string();
+                let lines = self
+                    .api
+                    .region_pricing_record(&spec, confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![("lines", strs_json(&lines))]),
+                    "local model only; conversions are estimates, nothing charged",
                 )
             }
             "reclaim_library" => {

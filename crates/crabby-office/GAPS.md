@@ -864,6 +864,19 @@ What does **not** exist — no compatibility is claimed:
   slides arrive via CLI/agent). Slide master editing and
   print titles remain open.
 
+- Leap-43 theme variants, conditional-format manager,
+  cross-references/bookmarks and slide animation/
+  triggers are recorded models (0600 sidecars): variants
+  audit missing slots/contrast over the existing styles
+  but render/export nothing, the CF manager orders and
+  previews recorded rules over supplied values but reads
+  or formats no cells, cross-references plan exact
+  insert text but leave the source unchanged, and
+  animation plans a preview timeline but plays/exports
+  nothing. The GUI panels seed labelled demo data (real
+  entries arrive via CLI/agent). OOXML/ODF interop for
+  all four remains open.
+
 - Leap-42 slide master editor and print titles are
   recorded models (0600 sidecars): the master editor
   audits recorded layouts/placeholders/theme over the

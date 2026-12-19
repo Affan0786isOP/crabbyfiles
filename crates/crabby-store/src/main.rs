@@ -358,6 +358,20 @@ struct App {
     facets_blocked: Option<String>,
     facets_demo: bool,
     facets_plan_armed: bool,
+    /// Leap-43 bundle_depth dialog: recorded local
+    /// model only.
+    bundle_depth_dialog: bool,
+    bundle_depth_book: BundleDepthBook,
+    bundle_depth_blocked: Option<String>,
+    bundle_depth_demo: bool,
+    bundle_depth_plan_armed: bool,
+    /// Leap-43 region_pricing dialog: recorded local
+    /// model only.
+    region_pricing_dialog: bool,
+    region_pricing_book: RegionPricingBook,
+    region_pricing_blocked: Option<String>,
+    region_pricing_demo: bool,
+    region_pricing_plan_armed: bool,
     /// Rollback consent collected in the channel dialog, bound to
     /// one exact (app, from, to) candidate. Both flags start
     /// false, reset on close/cancel/channel switch, and are
@@ -665,6 +679,14 @@ impl App {
             Ok(b) => (b.unwrap_or_default(), None),
             Err(e) => (SearchFacetsBook::default(), Some(e)),
         };
+        let (bundle_depth_book, bundle_depth_blocked) = match load_bundle_depth(&home) {
+            Ok(b) => (b.unwrap_or_default(), None),
+            Err(e) => (BundleDepthBook::default(), Some(e)),
+        };
+        let (region_pricing_book, region_pricing_blocked) = match load_region_pricing(&home) {
+            Ok(b) => (b.unwrap_or_default(), None),
+            Err(e) => (RegionPricingBook::default(), Some(e)),
+        };
         let remote_config = remote_config_from_env().ok().flatten();
         let status = match (&state_note, &remote_config) {
             (Some(note), _) if state_blocked => note.clone(),
@@ -807,6 +829,16 @@ impl App {
             facets_blocked,
             facets_demo: false,
             facets_plan_armed: false,
+            bundle_depth_dialog: false,
+            bundle_depth_book,
+            bundle_depth_blocked,
+            bundle_depth_demo: false,
+            bundle_depth_plan_armed: false,
+            region_pricing_dialog: false,
+            region_pricing_book,
+            region_pricing_blocked,
+            region_pricing_demo: false,
+            region_pricing_plan_armed: false,
             artifact_path: String::new(),
             artifact_note: String::new(),
             artifact_pending: None,
@@ -1924,6 +1956,82 @@ impl App {
             );
             return;
         }
+        if self.bundle_depth_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "bundle-depth-dialog",
+                HitMeta::button(self.t("bundle_depth_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "bundle-depth-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("bundle_depth_title"),
+                    self.bundle_depth_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "bundle-depth-record",
+                HitMeta::button(self.t("bundle_depth_record")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "bundle-depth-plan",
+                HitMeta::button(self.t("bundle_depth_plan")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "bundle-depth-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
+        if self.region_pricing_dialog {
+            let d = lines_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "region-dialog",
+                HitMeta::button(self.t("region_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 56.0, d.width() - 48.0, 330.0),
+                "region-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("region_title"),
+                    self.region_pricing_lines().join("; ")
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            let rects = lines_button_rects(d);
+            self.hits.push_semantic(
+                rects[0],
+                "region-record",
+                HitMeta::button(self.t("region_record")),
+            );
+            self.hits.push_semantic(
+                rects[1],
+                "region-plan",
+                HitMeta::button(self.t("region_plan")),
+            );
+            self.hits.push_semantic(
+                rects[2],
+                "region-close",
+                HitMeta::button(self.t("host_close")).shortcut("Esc"),
+            );
+            return;
+        }
         if self.wishlist_dialog {
             let d = batch_dialog_rect(self, w, h);
             self.hits.push_semantic(
@@ -2423,6 +2531,20 @@ impl App {
                             HitMeta::button(self.t("facets_open")),
                         );
                     }
+                    if let Some(btn) = lay.detail_bundle_depth {
+                        self.hits.push_semantic(
+                            btn,
+                            "bundle-depth-open",
+                            HitMeta::button(self.t("bundle_depth_open")),
+                        );
+                    }
+                    if let Some(btn) = lay.detail_region_pricing {
+                        self.hits.push_semantic(
+                            btn,
+                            "region-open",
+                            HitMeta::button(self.t("region_open")),
+                        );
+                    }
                     if let Some(btn) = lay.detail_artifact {
                         self.hits.push_semantic(
                             btn,
@@ -2882,6 +3004,22 @@ impl App {
             }
             "facets-record" => self.facets_record_gui(),
             "facets-plan" => self.facets_plan_gui(),
+            "bundle-depth-open" => self.open_bundle_depth_dialog(),
+            "bundle-depth-close" => {
+                self.bundle_depth_dialog = false;
+                self.bundle_depth_plan_armed = false;
+                self.pending_focus = Some("bundle-depth-open".into());
+            }
+            "bundle-depth-record" => self.bundle_depth_record_gui(),
+            "bundle-depth-plan" => self.bundle_depth_plan_gui(),
+            "region-open" => self.open_region_pricing_dialog(),
+            "region-close" => {
+                self.region_pricing_dialog = false;
+                self.region_pricing_plan_armed = false;
+                self.pending_focus = Some("region-open".into());
+            }
+            "region-record" => self.region_pricing_record_gui(),
+            "region-plan" => self.region_pricing_plan_gui(),
             "queue-pause-resume" => self.queue_pause_resume_gui(),
             "batch-open" => self.open_batch_dialog(),
             "batch-close" => {
@@ -3015,6 +3153,10 @@ impl App {
                     self.activate("responses-close");
                 } else if self.facets_dialog {
                     self.activate("facets-close");
+                } else if self.bundle_depth_dialog {
+                    self.activate("bundle-depth-close");
+                } else if self.region_pricing_dialog {
+                    self.activate("region-close");
                 } else if self.wishlist_dialog {
                     self.activate("wishlist-close");
                 } else if self.batch_dialog {
@@ -5732,6 +5874,163 @@ impl App {
                 .into();
     }
 
+    fn open_bundle_depth_dialog(&mut self) {
+        self.bundle_depth_dialog = true;
+        self.bundle_depth_plan_armed = false;
+        self.status = self.t("bundle_depth_status").to_string();
+        self.pending_focus = Some("bundle-depth-record".into());
+    }
+
+    fn bundle_depth_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("bundle_depth_note").to_string()];
+        if let Some(blocked) = &self.bundle_depth_blocked {
+            lines.push(format!(
+                "Bundle-depth file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.bundle_depth_book.lines(8));
+        lines
+    }
+
+    /// Record the next step. Demo refuses; local model only; no checkout, refund or gift executed.
+    fn bundle_depth_record_gui(&mut self) {
+        if self.bundle_depth_demo {
+            self.status = "Demo bundle-depth preview (in-memory only): recording is disabled and nothing persists, charges, refunds or gifts".into();
+            return;
+        }
+        if let Some(blocked) = &self.bundle_depth_blocked {
+            self.status = format!("Bundle-depth file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let spec = if let Some(entry) = self
+            .bundle_depth_book
+            .entries
+            .iter()
+            .find(|e| e.state == "update-pending")
+        {
+            format!("apply-update:{}", entry.bundle_id)
+        } else if let Some(entry) = self
+            .bundle_depth_book
+            .entries
+            .iter()
+            .find(|e| e.state == "gift-pending")
+        {
+            format!("confirm-gift:{}", entry.bundle_id)
+        } else {
+            self.status = "No pending bundle update or gift recorded; nothing to apply.".into();
+            return;
+        };
+        let result = self
+            .bundle_depth_book
+            .apply_record(&spec)
+            .and_then(|lines| {
+                save_bundle_depth(&self.home, &self.bundle_depth_book).map(|_| lines)
+            });
+        match result {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Bundle depth refused: {e}"),
+        }
+    }
+
+    /// Two-step audit. Demo refuses.
+    fn bundle_depth_plan_gui(&mut self) {
+        if self.bundle_depth_demo {
+            self.status = "Demo bundle-depth preview (in-memory only): recording is disabled and nothing persists, charges, refunds or gifts".into();
+            return;
+        }
+        if !self.bundle_depth_plan_armed {
+            self.bundle_depth_plan_armed = true;
+            self.status = "Review the recorded bundles, then confirm to show the bundle audit. Local model only; nothing is charged, refunded or sent.".into();
+            return;
+        }
+        self.bundle_depth_plan_armed = false;
+        let findings = self.bundle_depth_book.findings();
+        self.status = findings
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.bundle_depth_book.summary());
+    }
+
+    fn seed_bundle_depth_demo(&mut self) {
+        self.persisted = false;
+        self.bundle_depth_demo = true;
+        self.bundle_depth_book = BundleDepthBook::demo();
+        self.selected = "com.example.starforge".into();
+        self.view = View::Detail;
+        self.open_bundle_depth_dialog();
+        self.status = "Demo bundle-depth preview (in-memory only): recording is disabled and nothing persists, charges, refunds or gifts".into();
+    }
+
+    fn open_region_pricing_dialog(&mut self) {
+        self.region_pricing_dialog = true;
+        self.region_pricing_plan_armed = false;
+        self.status = self.t("region_status").to_string();
+        self.pending_focus = Some("region-record".into());
+    }
+
+    fn region_pricing_lines(&self) -> Vec<String> {
+        let mut lines = vec![self.t("region_note").to_string()];
+        if let Some(blocked) = &self.region_pricing_blocked {
+            lines.push(format!(
+                "Region-pricing file refused ({blocked}); changes will not overwrite it."
+            ));
+        }
+        lines.extend(self.region_pricing_book.lines(8));
+        lines
+    }
+
+    /// Record the next step. Demo refuses; local model only; conversions are estimates, nothing charged.
+    fn region_pricing_record_gui(&mut self) {
+        if self.region_pricing_demo {
+            self.status = "Demo region-pricing preview (in-memory only): recording is disabled and nothing persists or charges".into();
+            return;
+        }
+        if let Some(blocked) = &self.region_pricing_blocked {
+            self.status = format!("Region-pricing file refused ({blocked}); not overwriting it.");
+            return;
+        }
+        let spec = format!("{}|IN|INR|149900|yes|yes|12", self.selected);
+        let result = self
+            .region_pricing_book
+            .apply_record(&spec)
+            .and_then(|lines| {
+                save_region_pricing(&self.home, &self.region_pricing_book).map(|_| lines)
+            });
+        match result {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Region pricing refused: {e}"),
+        }
+    }
+
+    /// Two-step audit. Demo refuses.
+    fn region_pricing_plan_gui(&mut self) {
+        if self.region_pricing_demo {
+            self.status = "Demo region-pricing preview (in-memory only): recording is disabled and nothing persists or charges".into();
+            return;
+        }
+        if !self.region_pricing_plan_armed {
+            self.region_pricing_plan_armed = true;
+            self.status = "Review the recorded region prices, then confirm to show the price audit. Local model only; conversions are estimates.".into();
+            return;
+        }
+        self.region_pricing_plan_armed = false;
+        let findings = self.region_pricing_book.findings();
+        self.status = findings
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.region_pricing_book.summary());
+    }
+
+    fn seed_region_pricing_demo(&mut self) {
+        self.persisted = false;
+        self.region_pricing_demo = true;
+        self.region_pricing_book = RegionPricingBook::demo();
+        self.selected = "com.example.starforge".into();
+        self.view = View::Detail;
+        self.open_region_pricing_dialog();
+        self.status = "Demo region-pricing preview (in-memory only): recording is disabled and nothing persists or charges".into();
+    }
+
     fn open_batch_dialog(&mut self) {
         self.batch_dialog = true;
         self.batch_pending = None;
@@ -7751,6 +8050,8 @@ struct Layout {
     detail_grants: Option<Rect>,
     detail_responses: Option<Rect>,
     detail_facets: Option<Rect>,
+    detail_bundle_depth: Option<Rect>,
+    detail_region_pricing: Option<Rect>,
     check_updates: Option<Rect>,
     updates_btn: Option<Rect>,
     channel_btn: Option<Rect>,
@@ -7817,6 +8118,8 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
     let mut detail_grants = None;
     let mut detail_responses = None;
     let mut detail_facets = None;
+    let mut detail_bundle_depth = None;
+    let mut detail_region_pricing = None;
     let mut check_updates = None;
     let mut updates_btn = None;
     let mut channel_btn = None;
@@ -7858,6 +8161,9 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         // by the same 46px in draw_detail.
         detail_responses = Some(Rect::new(cx + 128.0, top_h() + 388.0, 160.0, 38.0));
         detail_facets = Some(Rect::new(cx + 296.0, top_h() + 388.0, 160.0, 38.0));
+        // Leap-43 fills the two free sixth-row slots.
+        detail_bundle_depth = Some(Rect::new(cx + 464.0, top_h() + 388.0, 160.0, 38.0));
+        detail_region_pricing = Some(Rect::new(cx + 632.0, top_h() + 388.0, 160.0, 38.0));
     } else if app.view == View::Home {
         let cols = 3usize;
         let gap = 14.0;
@@ -7950,6 +8256,8 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         detail_grants,
         detail_responses,
         detail_facets,
+        detail_bundle_depth,
+        detail_region_pricing,
         check_updates,
         updates_btn,
         channel_btn,
@@ -8283,6 +8591,12 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     if app.facets_dialog {
         draw_facets_dialog(app, text, &mut p, w, h);
+    }
+    if app.bundle_depth_dialog {
+        draw_bundle_depth_dialog(app, text, &mut p, w, h);
+    }
+    if app.region_pricing_dialog {
+        draw_region_pricing_dialog(app, text, &mut p, w, h);
     }
     // One registry for pointer/keyboard/AT: sync, ring, publish.
     app.sync_a11y(w, h);
@@ -9005,6 +9319,42 @@ fn draw_facets_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         [
             (app.t("facets_record"), false),
             (app.t("facets_plan"), app.facets_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_bundle_depth_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "bundle_depth_title",
+        "bundle_depth_note",
+        &app.bundle_depth_lines(),
+        [
+            (app.t("bundle_depth_record"), false),
+            (app.t("bundle_depth_plan"), app.bundle_depth_plan_armed),
+            (app.t("host_close"), false),
+        ],
+    );
+}
+
+fn draw_region_pricing_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    draw_lines_dialog(
+        app,
+        text,
+        p,
+        w,
+        h,
+        "region_title",
+        "region_note",
+        &app.region_pricing_lines(),
+        [
+            (app.t("region_record"), false),
+            (app.t("region_plan"), app.region_pricing_plan_armed),
             (app.t("host_close"), false),
         ],
     );
@@ -10040,6 +10390,12 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
     if let Some(btn) = lay.detail_facets {
         draw_button(p, text, app, btn, app.t("facets_open"), false);
     }
+    if let Some(btn) = lay.detail_bundle_depth {
+        draw_button(p, text, app, btn, app.t("bundle_depth_open"), false);
+    }
+    if let Some(btn) = lay.detail_region_pricing {
+        draw_button(p, text, app, btn, app.t("region_open"), false);
+    }
     if let InstallState::Downloading { progress, .. } = &state {
         let elapsed = app.download_secs.get(&entry.id).copied().unwrap_or(0.0);
         draw_progress(
@@ -10264,7 +10620,7 @@ production store server or signing key exists yet)
 
 Usage:
   crabby-store [--theme light|dark|glass] [--locale en|es|fr|de]
-  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|host|artifact|updates-plan|library-detail|batch|wishlist|reviews|queue|storage|gift|sharing|bundles|price|media|compat|editorial|parental|preorder|addons|notes-diff|grants|responses|facets]
+  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|host|artifact|updates-plan|library-detail|batch|wishlist|reviews|queue|storage|gift|sharing|bundles|price|media|compat|editorial|parental|preorder|addons|notes-diff|grants|responses|facets|bundle-depth|region-pricing]
   crabby-store --once
   crabby-store --check-updates [--installed <app-id>=<version> ...]
   crabby-store --export-state --out <file> [--home <dir>]
@@ -10504,6 +10860,26 @@ Usage:
                category|rating-x10|price-cents|
                size-mb|age|platforms; no server
                is searched)
+  crabby-store --bundle-depth [--home <dir>]
+               [--bundle-depth-record <spec>]
+               (Leap-43 recorded bundle updates,
+               partial-refund plans and gifting
+               plans over complete-my-bundle; spec
+               id|title|currency|paid|owned|total|
+               state|pending|cents or update:/
+               apply-update:/refund:/gift:/
+               confirm-gift: steps; illegal
+               transitions refuse; local model
+               only, no checkout/refund/gift)
+  crabby-store --region-pricing [--home <dir>]
+               [--region-record <spec>]
+               (Leap-43 recorded currency/region
+               prices; spec app-id|region|currency|
+               price-cents|tax|available|rate-milli
+               or availability:app:region:yes/no;
+               conversions are estimates labelled
+               with the recorded rate source/date;
+               no server, nothing charged)
   crabby-store --history [--home <dir>] [--app-id <id>]
                (local activity journal: recorded installs,
                updates, rollbacks, uninstalls and policy
@@ -12644,6 +13020,48 @@ fn run_cli(args: &[String]) -> Option<i32> {
             }
             return Ok(());
         }
+        if has("--bundle-depth") || has("--bundle-depth-record") {
+            // Leap-43: recorded bundle_depth model; local model only; no checkout, refund or gift executed.
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut book = load_bundle_depth(&home)?.unwrap_or_default();
+            if let Some(spec) = arg_value(args, "--bundle-depth-record") {
+                for line in book.apply_record(spec)? {
+                    println!("{line}");
+                }
+                save_bundle_depth(&home, &book)?;
+                println!(
+                    "recorded bundle_depth at {}",
+                    bundle_depth_path(&home).display()
+                );
+            }
+            for line in book.lines(128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+        if has("--region-pricing") || has("--region-record") {
+            // Leap-43: recorded region_pricing model; local model only; conversions are estimates, nothing charged.
+            let home = arg_value(args, "--home")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(store_home);
+            let mut book = load_region_pricing(&home)?.unwrap_or_default();
+            if let Some(spec) = arg_value(args, "--region-record") {
+                for line in book.apply_record(spec)? {
+                    println!("{line}");
+                }
+                save_region_pricing(&home, &book)?;
+                println!(
+                    "recorded region_pricing at {}",
+                    region_pricing_path(&home).display()
+                );
+            }
+            for line in book.lines(128) {
+                println!("{line}");
+            }
+            return Ok(());
+        }
         if has("--history") {
             // Local activity journal from the persisted state
             // (real mutations only; preview never journals).
@@ -13259,6 +13677,10 @@ fn run_cli(args: &[String]) -> Option<i32> {
         "--response-record",
         "--search-facets",
         "--facets-record",
+        "--bundle-depth",
+        "--bundle-depth-record",
+        "--region-pricing",
+        "--region-record",
         "--export-state",
         "--import-state",
         "--plan-updates",
@@ -13355,6 +13777,8 @@ fn main() {
                     Some("grants") => View::Detail,
                     Some("responses") => View::Detail,
                     Some("facets") => View::Detail,
+                    Some("bundle-depth") => View::Detail,
+                    Some("region-pricing") => View::Detail,
                     other => {
                         eprintln!("crabby-store: unknown view {other:?}");
                         std::process::exit(2);
@@ -13593,6 +14017,16 @@ fn main() {
         // Labeled demo fixture with the search-facets
         // dialog up; recording refuses, nothing persists.
         app.seed_facets_demo();
+    }
+    if args.iter().any(|a| a == "bundle-depth") {
+        // Labeled demo fixture with the bundle_depth dialog
+        // up; recording refuses, nothing persists.
+        app.seed_bundle_depth_demo();
+    }
+    if args.iter().any(|a| a == "region-pricing") {
+        // Labeled demo fixture with the region_pricing dialog
+        // up; recording refuses, nothing persists.
+        app.seed_region_pricing_demo();
     }
     if args.iter().any(|a| a == "queue") {
         // Labeled demo fixture with the download-queue
@@ -15566,6 +16000,76 @@ mod gui_wiring_tests {
         app.compat_record_gui();
         assert!(app.status.contains("unknown"), "{}", app.status);
         assert!(!compat_path(&dir).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn leap43_bundle_depth_and_region_dialogs_demo_refuse_and_verdicts() {
+        let (mut app, dir) = a11y_app("leap43-bundle-region");
+        app.seed_bundle_depth_demo();
+        assert!(app.bundle_depth_dialog);
+        assert_eq!(app.bundle_depth_book.entries.len(), 3);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"bundle-depth-dialog"), "{ids:?}");
+        assert!(ids.contains(&"bundle-depth-plan"), "{ids:?}");
+        app.activate("bundle-depth-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!bundle_depth_path(&dir).exists());
+        app.activate("bundle-depth-close");
+        assert!(!app.bundle_depth_dialog);
+        app.bundle_depth_demo = false;
+        app.bundle_depth_book = BundleDepthBook::demo();
+        app.bundle_depth_plan_gui();
+        assert!(app.bundle_depth_plan_armed);
+        app.bundle_depth_plan_gui();
+        assert!(app.status.contains("update-pending:"), "{}", app.status);
+        assert!(!bundle_depth_path(&dir).exists());
+
+        app.seed_region_pricing_demo();
+        assert!(app.region_pricing_dialog);
+        assert_eq!(app.region_pricing_book.entries.len(), 4);
+        app.sync_a11y(1180.0, 760.0);
+        let ids: Vec<&str> = app.hits.entries().map(|(_, id, _)| id).collect();
+        assert!(ids.contains(&"region-dialog"), "{ids:?}");
+        assert!(ids.contains(&"region-plan"), "{ids:?}");
+        app.activate("region-record");
+        assert!(app.status.contains("in-memory only"), "{}", app.status);
+        assert!(!region_pricing_path(&dir).exists());
+        app.activate("region-close");
+        assert!(!app.region_pricing_dialog);
+        app.region_pricing_demo = false;
+        app.region_pricing_book = RegionPricingBook::demo();
+        app.region_pricing_plan_gui();
+        assert!(app.region_pricing_plan_armed);
+        app.region_pricing_plan_gui();
+        assert!(app.status.contains("unavailable-priced:"), "{}", app.status);
+        assert!(!region_pricing_path(&dir).exists());
+        // Detail sixth-row buttons do not overlap.
+        app.selected = "com.crabbyfiles.files".into();
+        app.view = View::Detail;
+        app.sync_a11y(1180.0, 760.0);
+        let rects: Vec<(&str, Rect)> = app
+            .hits
+            .entries()
+            .filter(|(_, id, _)| {
+                matches!(
+                    *id,
+                    "responses-open" | "facets-open" | "bundle-depth-open" | "region-open"
+                )
+            })
+            .map(|(rect, id, _)| (id, rect))
+            .collect();
+        assert_eq!(rects.len(), 4, "{rects:?}");
+        for (i, (id_a, a)) in rects.iter().enumerate() {
+            for (id_b, b) in &rects[i + 1..] {
+                let overlap = a.x() < b.right()
+                    && b.x() < a.right()
+                    && a.y() < b.bottom()
+                    && b.y() < a.bottom();
+                assert!(!overlap, "{id_a} overlaps {id_b}");
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

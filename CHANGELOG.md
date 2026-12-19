@@ -7,6 +7,77 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Backup + Office + Store Leap-43 (2026-12-19)
+- **Office theme variants**: recorded theme colour/font/
+  effects variants (light/dark/high-contrast/custom, any
+  slot may be recorded missing) with missing-slot,
+  missing-kind and WCAG contrast audit and an apply-theme
+  plan, behind the Slides Design "Themes" panel,
+  `--theme-variants` CLI (`--add-variant` plan unless
+  `--confirm`, `apply:<name>` refuses missing slots,
+  `--save-sidecar`) and
+  `office.slides_theme_variants{,_record}`. Editor model
+  only: nothing is rendered or exported beyond the
+  existing paths.
+- **Sheets conditional-format manager**: recorded rules
+  in priority order with stop-if-true, move/toggle-stop
+  steps, an invalid-ref/overlap/duplicate-priority range
+  audit and a preview over supplied values, behind the
+  Sheets Insert "CF mgr" panel, `--cf-manager` CLI and
+  `office.sheets_cf_manager{,_record}`. Manager layer
+  over the existing CF rendering: no cell is read or
+  formatted.
+- **Writer cross-references/bookmarks**: recorded
+  heading/figure/table/page/bookmark targets and the
+  references pointing at them, with dangling,
+  duplicate-label, unreferenced and forward-reference
+  audit and an insert-reference plan naming the exact
+  text, behind the Writer Insert "X-ref" panel,
+  `--cross-refs` CLI and `office.writer_cross_refs{,_record}`.
+  The source document is unchanged.
+- **Slides animation/triggers**: recorded per-object
+  animations (appear/fade/fly-in/zoom/spin/wipe;
+  on-click/with-previous/after-previous) with
+  orphan-trigger, duplicate-order, click-delay,
+  long-effect and beyond-deck audit and a preview
+  timeline plan, behind the Slides Design "Animate"
+  panel, `--slide-animation` CLI and
+  `office.slides_slide_animation{,_record}`. Nothing is
+  played or exported.
+- **Store bundle depth**: bundle updates
+  (update/apply-update), partial-refund plans (owned
+  item only, pro-rata capped) and bundle-gifting plans
+  (complete active bundles only, gift/confirm-gift) over
+  the Leap-35 bundles and complete-my-bundle quote,
+  behind the detail-view dialog (sixth row),
+  `--bundle-depth` CLI and
+  `store.bundle_depth_{list,record}`. Honest
+  no-checkout: nothing is charged, refunded or sent.
+- **Store currency/region pricing**: recorded per-region
+  prices with tax-inclusive and availability flags,
+  conversion estimates labelled with the recorded rate
+  source and date, and an unavailable-priced/tax-mixed/
+  variance/thin-coverage price audit, behind the
+  detail-view dialog, `--region-pricing` CLI and
+  `store.region_pricing_{list,record}`. No server is
+  contacted and nothing is charged.
+- All six: strict atomic 0600 sidecars
+  (`theme-variants.txt`, `cf-manager.txt`,
+  `cross-refs.txt`, `slide-animation.txt`,
+  `bundle-depth.txt`, `region-pricing.txt`;
+  symlink/corrupt/oversized refused),
+  bounds/duplicates/illegal transitions refuse, secret-
+  shaped material refused, demo fixtures refuse and
+  persist nothing, en/es/fr/de strings, Light/Dark/Glass
+  screenshots. Agent catalog pin 874 -> 886 measured
+  (+12 Leap-43 verbs, sensitive reads,
+  confirmation-gated writes with approver plans naming
+  exact targets). Gallery 2352 -> 2370 exact. This
+  builds the last six audited BOS candidates from
+  Leap-42; the named BOS candidate backlog is now empty
+  (newly noticed possible surfaces are listed in
+  `docs/CORE_SUITE_GAPS.md`, not yet audited candidates).
+
 ### Backup + Office + Store Leap-42 (2026-12-19)
 - **Office slide master editor**: recorded master layouts
   (title/title-content/section/two-content/blank/caption,

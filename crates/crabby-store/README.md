@@ -749,3 +749,17 @@ the detail-view dialogs, CLI `--dev-responses` /
 + `store.search_facets_record`. Local records/models
 only: nothing is published, no reviewer is contacted,
 and no server is searched.
+
+Bundle depth (bundle updates, pro-rata-capped
+partial-refund plans and gifting plans over the Leap-35
+complete-my-bundle quote) lives in `bundle-depth.txt`
+and currency/region pricing (per-region price records,
+conversion estimates labelled with rate source/date,
+availability and tax-inclusive flags, price audit) in
+`region-pricing.txt` (both strict atomic 0600) behind
+the detail-view dialogs, CLI `--bundle-depth` /
+`--region-pricing`, and bus `store.bundle_depth_list` +
+`store.bundle_depth_record` + `store.region_pricing_list`
++ `store.region_pricing_record`. Local models only: no
+checkout, refund or gift is executed, no live rate is
+fetched and nothing is charged.

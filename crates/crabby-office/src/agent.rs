@@ -492,6 +492,63 @@ pub enum OfficeAction {
         setup: String,
         change: String,
     },
+    /// Leap-43 theme variants (read): recorded colour/
+    /// font/effects variants, audit and apply plan.
+    ThemeVariantsList {
+        document: String,
+        header: String,
+        variants: String,
+    },
+    /// Leap-43 theme variants (write): record one variant
+    /// or apply:<name> in the model.
+    ThemeVariantsRecord {
+        document: String,
+        header: String,
+        variants: String,
+        variant: String,
+    },
+    /// Leap-43 CF manager (read): rule order/priority,
+    /// stop-if-true, range audit and value preview.
+    CfManagerList {
+        workbook: String,
+        header: String,
+        rules: String,
+    },
+    /// Leap-43 CF manager (write): record/reorder a rule.
+    CfManagerRecord {
+        workbook: String,
+        header: String,
+        rules: String,
+        rule: String,
+    },
+    /// Leap-43 cross-refs (read): targets, dangling /
+    /// duplicate audit and insert-reference plan.
+    CrossRefsList {
+        document: String,
+        targets: String,
+        refs: String,
+    },
+    /// Leap-43 cross-refs (write): record target/ref.
+    CrossRefsRecord {
+        document: String,
+        targets: String,
+        refs: String,
+        entry: String,
+    },
+    /// Leap-43 slide animation (read): triggers, timing
+    /// audit and preview timeline plan.
+    SlideAnimationList {
+        deck: String,
+        header: String,
+        animations: String,
+    },
+    /// Leap-43 slide animation (write): record/retime.
+    SlideAnimationRecord {
+        deck: String,
+        header: String,
+        animations: String,
+        animation: String,
+    },
 }
 
 impl OfficeAction {
@@ -527,6 +584,10 @@ impl OfficeAction {
                 | Self::HandoutsRecord { .. }
                 | Self::SlideMasterRecord { .. }
                 | Self::PrintTitlesRecord { .. }
+                | Self::ThemeVariantsRecord { .. }
+                | Self::CfManagerRecord { .. }
+                | Self::CrossRefsRecord { .. }
+                | Self::SlideAnimationRecord { .. }
         )
     }
 
@@ -597,6 +658,14 @@ impl OfficeAction {
             Self::SlideMasterRecord { .. } => "slides.slide_master_record",
             Self::PrintTitlesList { .. } => "sheets.print_titles",
             Self::PrintTitlesRecord { .. } => "sheets.print_titles_record",
+            Self::ThemeVariantsList { .. } => "slides.theme_variants",
+            Self::ThemeVariantsRecord { .. } => "slides.theme_variants_record",
+            Self::CfManagerList { .. } => "sheets.cf_manager",
+            Self::CfManagerRecord { .. } => "sheets.cf_manager_record",
+            Self::CrossRefsList { .. } => "writer.cross_refs",
+            Self::CrossRefsRecord { .. } => "writer.cross_refs_record",
+            Self::SlideAnimationList { .. } => "slides.slide_animation",
+            Self::SlideAnimationRecord { .. } => "slides.slide_animation_record",
         }
     }
 }
@@ -1528,6 +1597,116 @@ impl OfficeAgent {
                 let mut book =
                     crate::print_titles::PrintTitlesBook::parse_spec(workbook, titles, setup)?;
                 let lines = book.apply_record(change)?;
+                Ok(lines.join("\n"))
+            }
+            OfficeAction::ThemeVariantsList {
+                document,
+                header,
+                variants,
+            } => {
+                bounded(document)?;
+                bounded(header)?;
+                bounded(variants)?;
+                let book = crate::theme_variants::ThemeVariantsBook::parse_spec(
+                    document, header, variants,
+                )?;
+                Ok(book.lines(50).join("\n"))
+            }
+            OfficeAction::ThemeVariantsRecord {
+                document,
+                header,
+                variants,
+                variant,
+            } => {
+                bounded(document)?;
+                bounded(header)?;
+                bounded(variants)?;
+                bounded(variant)?;
+                let mut book = crate::theme_variants::ThemeVariantsBook::parse_spec(
+                    document, header, variants,
+                )?;
+                let lines = book.apply_record(variant)?;
+                Ok(lines.join("\n"))
+            }
+            OfficeAction::CfManagerList {
+                workbook,
+                header,
+                rules,
+            } => {
+                bounded(workbook)?;
+                bounded(header)?;
+                bounded(rules)?;
+                let book = crate::cf_manager::CfManagerBook::parse_spec(workbook, header, rules)?;
+                Ok(book.lines(50).join("\n"))
+            }
+            OfficeAction::CfManagerRecord {
+                workbook,
+                header,
+                rules,
+                rule,
+            } => {
+                bounded(workbook)?;
+                bounded(header)?;
+                bounded(rules)?;
+                bounded(rule)?;
+                let mut book =
+                    crate::cf_manager::CfManagerBook::parse_spec(workbook, header, rules)?;
+                let lines = book.apply_record(rule)?;
+                Ok(lines.join("\n"))
+            }
+            OfficeAction::CrossRefsList {
+                document,
+                targets,
+                refs,
+            } => {
+                bounded(document)?;
+                bounded(targets)?;
+                bounded(refs)?;
+                let book = crate::cross_refs::CrossRefsBook::parse_spec(document, targets, refs)?;
+                Ok(book.lines(50).join("\n"))
+            }
+            OfficeAction::CrossRefsRecord {
+                document,
+                targets,
+                refs,
+                entry,
+            } => {
+                bounded(document)?;
+                bounded(targets)?;
+                bounded(refs)?;
+                bounded(entry)?;
+                let mut book =
+                    crate::cross_refs::CrossRefsBook::parse_spec(document, targets, refs)?;
+                let lines = book.apply_record(entry)?;
+                Ok(lines.join("\n"))
+            }
+            OfficeAction::SlideAnimationList {
+                deck,
+                header,
+                animations,
+            } => {
+                bounded(deck)?;
+                bounded(header)?;
+                bounded(animations)?;
+                let book = crate::slide_animation::SlideAnimationBook::parse_spec(
+                    deck, header, animations,
+                )?;
+                Ok(book.lines(50).join("\n"))
+            }
+            OfficeAction::SlideAnimationRecord {
+                deck,
+                header,
+                animations,
+                animation,
+            } => {
+                bounded(deck)?;
+                bounded(header)?;
+                bounded(animations)?;
+                bounded(animation)?;
+                let mut book = crate::slide_animation::SlideAnimationBook::parse_spec(
+                    deck, header, animations,
+                )?;
+                let lines = book.apply_record(animation)?;
                 Ok(lines.join("\n"))
             }
             OfficeAction::MailMergePreview {

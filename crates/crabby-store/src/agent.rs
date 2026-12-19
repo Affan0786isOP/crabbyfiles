@@ -1455,6 +1455,96 @@ impl AgentApi {
         Ok(lines)
     }
 
+    /// bundle_depth (Leap-43). Read-only.
+    pub fn bundle_depth_list(&mut self, now: i64) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, _) = self.library_state("bundle_depth_list", now)?;
+        let book = crate::bundle_depth::load_bundle_depth(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        self.log(
+            now,
+            "bundle_depth_list",
+            book.summary(),
+            true,
+            "read-only; local model only; no checkout, refund or gift executed",
+        );
+        Ok(book.lines(50))
+    }
+
+    /// Record one bundle_depth entry/step (Leap-43;
+    /// control + confirmation). Local record only.
+    pub fn bundle_depth_record(
+        &mut self,
+        spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("bundle_depth_record", confirmed, now)?;
+        let (home, _) = self.library_state("bundle_depth_record", now)?;
+        let mut book = crate::bundle_depth::load_bundle_depth(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = book.apply_record(spec)?;
+        crate::bundle_depth::save_bundle_depth(&home, &book)
+            .map_err(|e| format!("could not save bundle_depth book: {e}"))?;
+        self.log(
+            now,
+            "bundle_depth_record",
+            book.summary(),
+            true,
+            "local model only; no checkout, refund or gift executed",
+        );
+        Ok(lines)
+    }
+
+    /// region_pricing (Leap-43). Read-only.
+    pub fn region_pricing_list(&mut self, now: i64) -> Result<Vec<String>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the catalog".into());
+        }
+        let (home, _) = self.library_state("region_pricing_list", now)?;
+        let book = crate::region_pricing::load_region_pricing(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        self.log(
+            now,
+            "region_pricing_list",
+            book.summary(),
+            true,
+            "read-only; local model only; conversions are estimates, nothing charged",
+        );
+        Ok(book.lines(50))
+    }
+
+    /// Record one region_pricing entry/step (Leap-43;
+    /// control + confirmation). Local record only.
+    pub fn region_pricing_record(
+        &mut self,
+        spec: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("region_pricing_record", confirmed, now)?;
+        let (home, _) = self.library_state("region_pricing_record", now)?;
+        let mut book = crate::region_pricing::load_region_pricing(&home)
+            .map_err(|e| format!("refused: {e}"))?
+            .unwrap_or_default();
+        let lines = book.apply_record(spec)?;
+        crate::region_pricing::save_region_pricing(&home, &book)
+            .map_err(|e| format!("could not save region_pricing book: {e}"))?;
+        self.log(
+            now,
+            "region_pricing_record",
+            book.summary(),
+            true,
+            "local model only; conversions are estimates, nothing charged",
+        );
+        Ok(lines)
+    }
+
     /// Gift / redeem code (Leap-34): format validation
     /// only. No account/balance backend exists; codes are
     /// never stored or logged (masked form only).
@@ -3294,6 +3384,42 @@ impl AgentApi {
             mk(
                 "search_facets_record",
                 "Record one catalog facet entry (app-id|category|rating-x10|price-cents|size-mb|age|platforms) locally; duplicates refuse, no server is searched (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "bundle_depth_list",
+                "Recorded bundle updates, partial-refund plans and gifting plans over complete-my-bundle; local model only, no checkout, refund or gift executed (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "bundle_depth_record",
+                "Record one bundle or lifecycle step (update/apply-update/refund/gift/confirm-gift) locally; illegal transitions and over-cap refunds refuse, nothing is charged, refunded or sent (needs store home)",
+                self.permissions.can_control && self.store_home.is_some(),
+                self.permissions.require_confirmation,
+                disk_reason.clone(),
+            ),
+            mk(
+                "region_pricing_list",
+                "Recorded per-region prices with tax-inclusive/availability flags and conversion estimates labelled with rate source and date; local model only, no server contacted, nothing charged (needs store home)",
+                self.permissions.can_read && self.store_home.is_some(),
+                false,
+                if self.store_home.is_none() {
+                    "refused: no store home configured by host".into()
+                } else {
+                    read_reason.clone()
+                },
+            ),
+            mk(
+                "region_pricing_record",
+                "Record one region price (app-id|region|currency|price-cents|tax|available|rate-milli) or availability step locally; duplicates refuse, conversions stay estimates (needs store home)",
                 self.permissions.can_control && self.store_home.is_some(),
                 self.permissions.require_confirmation,
                 disk_reason.clone(),

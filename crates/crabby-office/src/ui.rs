@@ -12,8 +12,10 @@ use ui::ThemeKind;
 
 use crate::autocorrect::{AutocorrectBook, AutocorrectEntry};
 use crate::bibliography::Bibliography;
+use crate::cf_manager::CfManagerBook;
 use crate::chart::{analyse_chart, series_from_sheet, ChartReport, ChartSpec};
 use crate::consolidation::ConsolidationBook;
+use crate::cross_refs::CrossRefsBook;
 use crate::defined_names::DefinedNamesBook;
 use crate::export::{export_docx, export_odp, export_ods, export_odt, export_pptx, export_xlsx};
 use crate::external_links::ExternalLinks;
@@ -32,9 +34,11 @@ use crate::sheet::{
     recalc_workbook, unix_to_excel_serial, AutoFilter, CellAddr, CellValue, NumFmt, Sheet,
     SheetClipboard,
 };
+use crate::slide_animation::SlideAnimationBook;
 use crate::slide_master::SlideMasterBook;
 use crate::slides::{Deck, Layout, Shape, ShapeKind, TextAlign, CANVAS_H, CANVAS_W};
 use crate::subtotals::SubtotalsBook;
+use crate::theme_variants::ThemeVariantsBook;
 use crate::tracked_changes::TrackedChanges;
 use crate::what_if::WhatIfModel;
 use crate::writer::{Align, Block, CharStyle, Document, ListKind, ParaStyle};
@@ -257,6 +261,22 @@ pub struct OfficeApp {
     /// print area, page setup + preview plan. Demo refuses.
     pub print_titles_panel: Option<PrintTitlesBook>,
     pub print_titles_pending_record: bool,
+    /// Leap-43 theme_variants panel: recorded model +
+    /// audit/plan. Demo refuses to record.
+    pub theme_variants_panel: Option<ThemeVariantsBook>,
+    pub theme_variants_pending_record: bool,
+    /// Leap-43 cf_manager panel: recorded model +
+    /// audit/plan. Demo refuses to record.
+    pub cf_manager_panel: Option<CfManagerBook>,
+    pub cf_manager_pending_record: bool,
+    /// Leap-43 cross_refs panel: recorded model +
+    /// audit/plan. Demo refuses to record.
+    pub cross_refs_panel: Option<CrossRefsBook>,
+    pub cross_refs_pending_record: bool,
+    /// Leap-43 slide_animation panel: recorded model +
+    /// audit/plan. Demo refuses to record.
+    pub slide_animation_panel: Option<SlideAnimationBook>,
+    pub slide_animation_pending_record: bool,
 }
 
 /// State behind the mail-merge modal.
@@ -377,6 +397,14 @@ impl OfficeApp {
             slide_master_pending_record: false,
             print_titles_panel: None,
             print_titles_pending_record: false,
+            theme_variants_panel: None,
+            theme_variants_pending_record: false,
+            cf_manager_panel: None,
+            cf_manager_pending_record: false,
+            cross_refs_panel: None,
+            cross_refs_pending_record: false,
+            slide_animation_panel: None,
+            slide_animation_pending_record: false,
         }
     }
 
@@ -803,6 +831,18 @@ impl OfficeApp {
         } else if self.print_titles_panel.take().is_some() {
             self.print_titles_pending_record = false;
             self.status = "Print titles closed. Sheet unchanged; nothing printed.".into();
+        } else if self.theme_variants_panel.take().is_some() {
+            self.theme_variants_pending_record = false;
+            self.status = "Theme variants closed. Document unchanged; nothing exported.".into();
+        } else if self.cf_manager_panel.take().is_some() {
+            self.cf_manager_pending_record = false;
+            self.status = "Conditional-format manager closed. Sheet unchanged.".into();
+        } else if self.cross_refs_panel.take().is_some() {
+            self.cross_refs_pending_record = false;
+            self.status = "Cross-references closed. Document unchanged.".into();
+        } else if self.slide_animation_panel.take().is_some() {
+            self.slide_animation_pending_record = false;
+            self.status = "Animation closed. Deck unchanged; nothing played or exported.".into();
         } else if self.whatif_panel.take().is_some() {
             self.whatif_pending_apply = false;
             self.status = "What-if closed. Sheet unchanged.".into();
@@ -2601,6 +2641,208 @@ impl OfficeApp {
         }
     }
 
+    /// Leap-43 theme_variants panel over the shared model.
+    pub fn begin_theme_variants(&mut self) {
+        if self.mode != AppMode::Slides {
+            self.status = self.locale.t("theme_variants.none").into();
+            return;
+        }
+        self.theme_variants_panel = Some(ThemeVariantsBook::demo());
+        self.theme_variants_pending_record = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("theme_variants.title"),
+            if self.demo {
+                "(demo variants)"
+            } else {
+                "(demo variants; CLI/agent for real data)"
+            }
+        );
+    }
+
+    pub fn theme_variants_lines(&self) -> Vec<String> {
+        match &self.theme_variants_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step record. Demo refuses and persists nothing.
+    pub fn apply_theme_variants_record(&mut self) {
+        if self.demo {
+            self.status = "Demo theme-variants preview (in-memory only): recording is disabled and nothing persists, renders or exports".into();
+            return;
+        }
+        let Some(book) = &mut self.theme_variants_panel else {
+            return;
+        };
+        if !self.theme_variants_pending_record {
+            self.theme_variants_pending_record = true;
+            self.status = format!(
+                "Review: record the Crabby Glass variant in {}. Then confirm.",
+                book.summary()
+            );
+            return;
+        }
+        self.theme_variants_pending_record = false;
+        match book
+            .apply_record("Crabby Glass|custom|#F8FAFC|#111827|#0F766E|Sans Bold|Sans|moderate")
+        {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Theme variants refused: {e}"),
+        }
+    }
+
+    /// Leap-43 cf_manager panel over the shared model.
+    pub fn begin_cf_manager(&mut self) {
+        if self.mode != AppMode::Sheets {
+            self.status = self.locale.t("cf_manager.none").into();
+            return;
+        }
+        self.cf_manager_panel = Some(CfManagerBook::demo());
+        self.cf_manager_pending_record = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("cf_manager.title"),
+            if self.demo {
+                "(demo rules)"
+            } else {
+                "(demo rules; CLI/agent for real data)"
+            }
+        );
+    }
+
+    pub fn cf_manager_lines(&self) -> Vec<String> {
+        match &self.cf_manager_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step record. Demo refuses and persists nothing.
+    pub fn apply_cf_manager_record(&mut self) {
+        if self.demo {
+            self.status = "Demo cf-manager preview (in-memory only): recording is disabled and nothing persists or formats".into();
+            return;
+        }
+        let Some(book) = &mut self.cf_manager_panel else {
+            return;
+        };
+        if !self.cf_manager_pending_record {
+            self.cf_manager_pending_record = true;
+            self.status = format!(
+                "Review: record the Top scores rule at priority 5 in {}. Then confirm.",
+                book.summary()
+            );
+            return;
+        }
+        self.cf_manager_pending_record = false;
+        match book.apply_record("Top scores|E1:E9|top|3|0|5|no|green-fill") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("CF manager refused: {e}"),
+        }
+    }
+
+    /// Leap-43 cross_refs panel over the shared model.
+    pub fn begin_cross_refs(&mut self) {
+        if self.mode != AppMode::Writer {
+            self.status = self.locale.t("cross_refs.none").into();
+            return;
+        }
+        self.cross_refs_panel = Some(CrossRefsBook::demo());
+        self.cross_refs_pending_record = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("cross_refs.title"),
+            if self.demo {
+                "(demo targets)"
+            } else {
+                "(demo targets; CLI/agent for real data)"
+            }
+        );
+    }
+
+    pub fn cross_refs_lines(&self) -> Vec<String> {
+        match &self.cross_refs_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step record. Demo refuses and persists nothing.
+    pub fn apply_cross_refs_record(&mut self) {
+        if self.demo {
+            self.status = "Demo cross-refs preview (in-memory only): recording is disabled and the document is unchanged".into();
+            return;
+        }
+        let Some(book) = &mut self.cross_refs_panel else {
+            return;
+        };
+        if !self.cross_refs_pending_record {
+            self.cross_refs_pending_record = true;
+            self.status = format!(
+                "Review: record the Summary bookmark target in {}. Then confirm.",
+                book.summary()
+            );
+            return;
+        }
+        self.cross_refs_pending_record = false;
+        match book.apply_record("target|bm-summary|bookmark|Summary|2") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Cross-references refused: {e}"),
+        }
+    }
+
+    /// Leap-43 slide_animation panel over the shared model.
+    pub fn begin_slide_animation(&mut self) {
+        if self.mode != AppMode::Slides {
+            self.status = self.locale.t("slide_animation.none").into();
+            return;
+        }
+        self.slide_animation_panel = Some(SlideAnimationBook::demo());
+        self.slide_animation_pending_record = false;
+        self.status = format!(
+            "{} {} (Esc closes).",
+            self.locale.t("slide_animation.title"),
+            if self.demo {
+                "(demo animations)"
+            } else {
+                "(demo animations; CLI/agent for real data)"
+            }
+        );
+    }
+
+    pub fn slide_animation_lines(&self) -> Vec<String> {
+        match &self.slide_animation_panel {
+            Some(book) => book.lines(6),
+            None => Vec::new(),
+        }
+    }
+
+    /// Two-step record. Demo refuses and persists nothing.
+    pub fn apply_slide_animation_record(&mut self) {
+        if self.demo {
+            self.status = "Demo slide-animation preview (in-memory only): recording is disabled and nothing persists, plays or exports".into();
+            return;
+        }
+        let Some(book) = &mut self.slide_animation_panel else {
+            return;
+        };
+        if !self.slide_animation_pending_record {
+            self.slide_animation_pending_record = true;
+            self.status = format!(
+                "Review: record the Closing fade on slide 3 in {}. Then confirm.",
+                book.summary()
+            );
+            return;
+        }
+        self.slide_animation_pending_record = false;
+        match book.apply_record("3|Closing|fade|on-click|0|500|1") {
+            Ok(lines) => self.status = lines.first().cloned().unwrap_or_default(),
+            Err(e) => self.status = format!("Slide animation refused: {e}"),
+        }
+    }
+
     /// Writer Insert > Contents: insert a generated table of
     /// contents after the current paragraph (one undo step).
     /// No headings is an honest no-op, never an empty shell.
@@ -3456,6 +3698,29 @@ impl OfficeApp {
         {
             return;
         }
+        if self.theme_variants_panel.is_some()
+            && !matches!(id, "act:theme-variants-close" | "act:theme-variants-record")
+        {
+            return;
+        }
+        if self.cf_manager_panel.is_some()
+            && !matches!(id, "act:cf-manager-close" | "act:cf-manager-record")
+        {
+            return;
+        }
+        if self.cross_refs_panel.is_some()
+            && !matches!(id, "act:cross-refs-close" | "act:cross-refs-record")
+        {
+            return;
+        }
+        if self.slide_animation_panel.is_some()
+            && !matches!(
+                id,
+                "act:slide-animation-close" | "act:slide-animation-record"
+            )
+        {
+            return;
+        }
         if self.rules_panel.is_some()
             && !id.starts_with("rule-row:")
             && !matches!(id, "act:rules-close" | "act:rules-delete")
@@ -4019,6 +4284,18 @@ impl OfficeApp {
             (AppMode::Sheets, "print-titles") => self.begin_print_titles(),
             (_, "print-titles-close") => self.escape(),
             (_, "print-titles-record") => self.apply_print_titles_record(),
+            (AppMode::Slides, "theme-variants") => self.begin_theme_variants(),
+            (_, "theme-variants-close") => self.escape(),
+            (_, "theme-variants-record") => self.apply_theme_variants_record(),
+            (AppMode::Sheets, "cf-manager") => self.begin_cf_manager(),
+            (_, "cf-manager-close") => self.escape(),
+            (_, "cf-manager-record") => self.apply_cf_manager_record(),
+            (AppMode::Writer, "cross-refs") => self.begin_cross_refs(),
+            (_, "cross-refs-close") => self.escape(),
+            (_, "cross-refs-record") => self.apply_cross_refs_record(),
+            (AppMode::Slides, "slide-animation") => self.begin_slide_animation(),
+            (_, "slide-animation-close") => self.escape(),
+            (_, "slide-animation-record") => self.apply_slide_animation_record(),
             (AppMode::Sheets, "what-if") => self.begin_what_if(),
             (_, "whatif-close") => self.escape(),
             (_, "whatif-cycle") => self.cycle_what_if(),
@@ -4252,6 +4529,10 @@ impl OfficeApp {
             || self.handouts_panel.is_some()
             || self.slide_master_panel.is_some()
             || self.print_titles_panel.is_some()
+            || self.theme_variants_panel.is_some()
+            || self.cf_manager_panel.is_some()
+            || self.cross_refs_panel.is_some()
+            || self.slide_animation_panel.is_some()
         {
             return;
         }
@@ -4358,6 +4639,10 @@ impl OfficeApp {
             || self.handouts_panel.is_some()
             || self.slide_master_panel.is_some()
             || self.print_titles_panel.is_some()
+            || self.theme_variants_panel.is_some()
+            || self.cf_manager_panel.is_some()
+            || self.cross_refs_panel.is_some()
+            || self.slide_animation_panel.is_some()
         {
             return;
         }
@@ -4803,6 +5088,7 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                 buttons: vec![
                     b("act:table", "Table", "table"),
                     b("act:heading", "Heading", "heading"),
+                    b("act:cross-refs", "X-ref", "contents"),
                 ],
             },
             RibbonGroup {
@@ -4872,6 +5158,34 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                     b("act:sum", "AutoSum", "sum"),
                     b("act:recalc", "Recalc", "recalc"),
                     b("act:print-titles", "Print titles", "contents"),
+                ],
+            },
+        ],
+        // Insert tab: shorter rows so the Leap-43 CF
+        // manager button fits at 1280px without pushing
+        // Data > Freeze off the Formulas/Data row.
+        (AppMode::Sheets, 2) => vec![
+            RibbonGroup {
+                label: "Formulas",
+                buttons: vec![
+                    b("act:sum", "AutoSum", "sum"),
+                    b("act:recalc", "Recalc", "recalc"),
+                    b("act:subtotals", "Subtotals", "sum"),
+                    b("act:defined-names", "Names", "contents"),
+                    b("act:consolidation", "Consolidate", "merge"),
+                    b("act:cf-manager", "CF mgr", "conditional"),
+                ],
+            },
+            RibbonGroup {
+                label: "Data",
+                buttons: vec![
+                    b("act:sort", "Sort", "sort"),
+                    b("act:filter", "Filter", "filter"),
+                    b("act:conditional", "Conditional", "conditional"),
+                    b("act:validate", "Validate", "validate"),
+                    b("act:pivot", "Pivot", "pivot"),
+                    b("act:chart", "Chart", "chart"),
+                    b("act:freeze", "Freeze", "freeze"),
                 ],
             },
         ],
@@ -4963,6 +5277,13 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
             },
         ],
         (AppMode::Slides, _) => vec![
+            RibbonGroup {
+                label: "Design",
+                buttons: vec![
+                    b("act:theme-variants", "Themes", "contents"),
+                    b("act:slide-animation", "Animate", "timing"),
+                ],
+            },
             RibbonGroup {
                 label: "Insert",
                 buttons: vec![
@@ -9928,6 +10249,138 @@ fn draw_print_titles_overlay(
     );
 }
 
+fn draw_theme_variants_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.theme_variants_panel.is_none() {
+        return;
+    }
+    let lines = app.theme_variants_lines();
+    let record = app.locale.t("theme_variants.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "theme_variants.title",
+        "theme_variants.note",
+        &lines,
+        "theme-variants-summary",
+        &[
+            ("act:theme-variants-record", &record),
+            ("act:theme-variants-close", "Close"),
+        ],
+    );
+}
+
+fn draw_cf_manager_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.cf_manager_panel.is_none() {
+        return;
+    }
+    let lines = app.cf_manager_lines();
+    let record = app.locale.t("cf_manager.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "cf_manager.title",
+        "cf_manager.note",
+        &lines,
+        "cf-manager-summary",
+        &[
+            ("act:cf-manager-record", &record),
+            ("act:cf-manager-close", "Close"),
+        ],
+    );
+}
+
+fn draw_cross_refs_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.cross_refs_panel.is_none() {
+        return;
+    }
+    let lines = app.cross_refs_lines();
+    let record = app.locale.t("cross_refs.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "cross_refs.title",
+        "cross_refs.note",
+        &lines,
+        "cross-refs-summary",
+        &[
+            ("act:cross-refs-record", &record),
+            ("act:cross-refs-close", "Close"),
+        ],
+    );
+}
+
+fn draw_slide_animation_overlay(
+    app: &mut OfficeApp,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    if app.slide_animation_panel.is_none() {
+        return;
+    }
+    let lines = app.slide_animation_lines();
+    let record = app.locale.t("slide_animation.record").to_string();
+    draw_lines_overlay(
+        app,
+        text,
+        p,
+        w,
+        h,
+        pal,
+        glass,
+        "slide_animation.title",
+        "slide_animation.note",
+        &lines,
+        "slide-animation-summary",
+        &[
+            ("act:slide-animation-record", &record),
+            ("act:slide-animation-close", "Close"),
+        ],
+    );
+}
+
 fn draw_print_overlay(
     app: &mut OfficeApp,
     text: &Text,
@@ -10141,6 +10594,10 @@ pub fn draw(app: &mut OfficeApp, text: &Text, fb: &mut Framebuffer, w: f32, h: f
     draw_handouts_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_slide_master_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_print_titles_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_theme_variants_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_cf_manager_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_cross_refs_overlay(app, text, &mut p, w, h, &pal, glass);
+    draw_slide_animation_overlay(app, text, &mut p, w, h, &pal, glass);
     draw_print_overlay(app, text, &mut p, w, h, &pal, glass);
     let status = app.status.clone();
     chrome::draw_statusbar(text, &mut p, w, h, &status, &right, app.kind, &pal);
@@ -10369,6 +10826,127 @@ mod tests {
         assert!(real.pdf_options_pending_record);
         real.apply_pdf_options_record();
         assert!(real.status.contains("Recorded options"), "{}", real.status);
+    }
+
+    #[test]
+    fn leap43_theme_cf_xref_animation_panels_demo_refuse_real_apply() {
+        // (mode, action, needle in demo lines)
+        for (mode, action, needle) in [
+            (
+                AppMode::Slides,
+                "act:theme-variants",
+                "missing-slot: variant",
+            ),
+            (AppMode::Sheets, "act:cf-manager", "invalid-ref: rule"),
+            (AppMode::Writer, "act:cross-refs", "dangling: reference"),
+            (AppMode::Slides, "act:slide-animation", "orphan-trigger:"),
+        ] {
+            let mut app = OfficeApp::new(ThemeKind::Light, mode, true);
+            app.activate(action);
+            let lines = match action {
+                "act:theme-variants" => app.theme_variants_lines(),
+                "act:cf-manager" => app.cf_manager_lines(),
+                "act:cross-refs" => app.cross_refs_lines(),
+                _ => app.slide_animation_lines(),
+            };
+            assert!(lines.join("\n").contains(needle), "{action}: {lines:?}");
+            app.activate(&format!("{action}-record"));
+            assert!(
+                app.status.contains("in-memory only"),
+                "{action}: {}",
+                app.status
+            );
+            app.activate(&format!("{action}-close"));
+        }
+        // Real apps: two-step records apply in the model.
+        let mut slides = OfficeApp::new(ThemeKind::Light, AppMode::Slides, false);
+        slides.begin_theme_variants();
+        slides.apply_theme_variants_record();
+        assert!(slides.theme_variants_pending_record);
+        slides.apply_theme_variants_record();
+        assert_eq!(
+            slides.theme_variants_panel.as_ref().unwrap().variants.len(),
+            4
+        );
+        slides.escape();
+        slides.begin_slide_animation();
+        slides.apply_slide_animation_record();
+        slides.apply_slide_animation_record();
+        assert_eq!(
+            slides
+                .slide_animation_panel
+                .as_ref()
+                .unwrap()
+                .animations
+                .len(),
+            5
+        );
+        let mut sheets = OfficeApp::new(ThemeKind::Light, AppMode::Sheets, false);
+        sheets.begin_cf_manager();
+        sheets.apply_cf_manager_record();
+        sheets.apply_cf_manager_record();
+        assert_eq!(sheets.cf_manager_panel.as_ref().unwrap().rules.len(), 5);
+        let mut writer = OfficeApp::new(ThemeKind::Light, AppMode::Writer, false);
+        writer.begin_cross_refs();
+        writer.apply_cross_refs_record();
+        writer.apply_cross_refs_record();
+        assert_eq!(writer.cross_refs_panel.as_ref().unwrap().targets.len(), 6);
+    }
+
+    #[test]
+    fn leap43_ribbon_hits_do_not_overlap_at_1280_and_760() {
+        // New Leap-43 buttons sit early in their ribbon rows;
+        // every act: hit rect must be pairwise disjoint and
+        // inside the window at both widths (overflow buttons
+        // clip out of the registry rather than overlapping).
+        for (mode, tab) in [
+            (AppMode::Writer, 2usize),
+            (AppMode::Sheets, 2),
+            (AppMode::Slides, 3),
+        ] {
+            for width in [1280.0f32, 760.0] {
+                let mut app = OfficeApp::new(ThemeKind::Light, mode, true);
+                app.ribbon_tab = tab;
+                let text = Text::load();
+                let mut fb = Framebuffer::new(width as u32, 820);
+                draw(&mut app, &text, &mut fb, width, 820.0, 1.0);
+                let rects: Vec<(&str, Rect)> = app
+                    .hits
+                    .entries()
+                    .filter(|(_, id, _)| id.starts_with("act:"))
+                    .map(|(rect, id, _)| (id, rect))
+                    .collect();
+                assert!(!rects.is_empty(), "{mode:?} tab {tab} width {width}");
+                for (i, (id_a, a)) in rects.iter().enumerate() {
+                    assert!(
+                        a.x() >= 0.0 && a.right() <= width && a.width() > 0.0,
+                        "{id_a} escapes {width}px window: {a:?}"
+                    );
+                    for (id_b, b) in &rects[i + 1..] {
+                        let overlap = a.x() < b.right()
+                            && b.x() < a.right()
+                            && a.y() < b.bottom()
+                            && b.y() < a.bottom();
+                        assert!(
+                            !overlap,
+                            "{id_a} overlaps {id_b} at {width}px in {mode:?} tab {tab}"
+                        );
+                    }
+                }
+                if width == 1280.0 {
+                    let ids: Vec<&str> = rects.iter().map(|(id, _)| *id).collect();
+                    let want = match mode {
+                        AppMode::Writer => "act:cross-refs",
+                        AppMode::Sheets => "act:cf-manager",
+                        AppMode::Slides => "act:theme-variants",
+                    };
+                    assert!(ids.contains(&want), "{want} missing at 1280px: {ids:?}");
+                    if mode == AppMode::Slides {
+                        assert!(ids.contains(&"act:slide-animation"), "{ids:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
