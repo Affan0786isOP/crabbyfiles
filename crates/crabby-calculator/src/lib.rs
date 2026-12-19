@@ -151,6 +151,17 @@
 //! (Kepler/Barker solvers, elements <-> state, Hohmann/
 //! bi-elliptic transfers, Lambert solver).
 //!
+//! Leap-21 adds `leap21`: Groebner bases over `GF(p)`
+//! (Buchberger, reduced bases, ideal membership, quotient
+//! dimension), binary extension fields with primitive BCH
+//! cyclic codes (Berlekamp-Massey errors-and-erasures decoding),
+//! bounded MILP branch-and-bound over the Leap-16 simplex plus
+//! exact binary-knapsack branch-and-bound, string algorithms
+//! (suffix array/LCP, Aho-Corasick, suffix automaton, Manacher,
+//! Booth), enumerated permutation groups (centre, derived
+//! subgroup, conjugacy classes, cosets), and from-scratch
+//! SHA-256/HMAC/HKDF/PBKDF2 with Shamir secret sharing and
+//! Merkle inclusion proofs.
 //! Honest limits: there is no currency conversion (no live
 //! rates without a network service), and the agent API is a
 //! library facade, not a network endpoint.
@@ -173,6 +184,7 @@ pub mod leap17;
 pub mod leap18;
 pub mod leap19;
 pub mod leap20;
+pub mod leap21;
 pub mod leap7;
 pub mod leap8;
 pub mod leap9;
@@ -517,4 +529,33 @@ pub use leap20::{
     MAX_AUTOMATON_TEXT, MAX_GAUSS_ORDER, MAX_GMRES_ITERATIONS, MAX_KEMENY_CANDIDATES,
     MAX_KRYLOV_DIM, MAX_KRYLOV_STEPS, MAX_MATCHING_SIZE, MAX_MEASUREMENT_SHOTS,
     MAX_ORTH_POLY_DEGREE, MAX_QUBITS, MAX_REGEX_PATTERN,
+};
+pub use leap21::{
+    alternating_group, bch_code, bch_code_with_modulus, bch_decode, bch_decode_message, bch_encode,
+    bch_extract_message, bch_is_codeword, bch_syndromes, binary_field_add, binary_field_conjugates,
+    binary_field_discrete_log, binary_field_div, binary_field_element_order,
+    binary_field_frobenius, binary_field_inv, binary_field_is_primitive,
+    binary_field_minimal_polynomial, binary_field_mul, binary_field_pow,
+    binary_field_primitive_element, binary_field_trace, binary_knapsack_bb,
+    count_distinct_substrings, count_palindromic_substrings, dihedral_group, gf2_poly_add,
+    gf2_poly_degree, gf2_poly_divmod, gf2_poly_gcd, gf2_poly_is_irreducible, gf2_poly_mul,
+    groebner_basis, hkdf_sha256, hmac_sha256, ideal_membership, is_groebner_basis, lcp_array,
+    longest_common_substring, longest_palindromic_substring, longest_repeated_substring,
+    manacher_radii, merkle_inclusion_proof, merkle_root, merkle_verify_inclusion, milp_is_feasible,
+    milp_objective_value, minimal_period, minimal_rotation, monomial_divides, monomial_gcd,
+    monomial_lcm, mpoly_add, mpoly_constant, mpoly_divmod, mpoly_eval, mpoly_is_zero,
+    mpoly_leading_term, mpoly_monic, mpoly_mul, mpoly_neg, mpoly_new, mpoly_normal_form,
+    mpoly_s_polynomial, mpoly_scale, mpoly_sub, mpoly_total_degree, mpoly_var, mpoly_zero,
+    pbkdf2_hmac_sha256, perm_commutator, perm_compose, perm_conjugate, perm_cycle_type,
+    perm_cycles, perm_fixed_points, perm_from_cycles, perm_identity, perm_inverse, perm_next,
+    perm_order, perm_power, perm_rank, perm_sign, perm_unrank, prefix_function, quotient_dimension,
+    reduced_groebner_basis, sha256, sha256_hex, shamir_reconstruct, shamir_split, solve_milp,
+    string_borders, suffix_array, symmetric_group, z_function, AhoCorasick, BchCode, BinaryField,
+    MPoly, MerkleProof, MilpProblem, MilpSolution, MilpStatus, MonomialOrder, PermGroup, Sha256,
+    ShamirShare, SuffixAutomaton, MAX_AC_PATTERNS, MAX_AC_PATTERN_TOTAL, MAX_BCH_DEGREE,
+    MAX_BINARY_FIELD_DEGREE, MAX_GROEBNER_BASIS, MAX_GROEBNER_DEGREE, MAX_GROEBNER_STEPS,
+    MAX_GROEBNER_TERMS, MAX_GROEBNER_VARS, MAX_HASH_INPUT, MAX_KNAPSACK_BB_ITEMS,
+    MAX_MERKLE_LEAVES, MAX_MILP_CONSTRAINTS, MAX_MILP_NODES, MAX_MILP_VARIABLES,
+    MAX_PBKDF2_ITERATIONS, MAX_PERM_DEGREE, MAX_PERM_GENERATORS, MAX_PERM_GROUP_ORDER,
+    MAX_SHAMIR_SECRET, MAX_STRING_LEN,
 };
