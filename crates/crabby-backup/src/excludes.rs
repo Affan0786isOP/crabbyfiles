@@ -1012,6 +1012,8 @@ mod tests {
         assert!(s.may_reinclude_under(0, &dir));
         let deep = vec!["a"; 200].join("/");
         assert!(!set(&["/**/zzz"]).is_excluded(&deep, true));
+    }
+
     #[test]
     fn explain_names_the_deciding_pattern() {
         let s = set(&["*.log", "!keep.log"]);

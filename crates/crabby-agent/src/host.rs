@@ -62,8 +62,8 @@
 //! remaining wiring (GUI approval prompt).
 
 use crate::bus::{
-    grant_pattern_matches, introspection_json, sanitize_grants, ActionDescriptor, AuditOutcome,
-    BusError, CallOptions, Registry,
+    grant_pattern_matches, introspection_json, opt_bool, opt_u64, sanitize_grants,
+    ActionDescriptor, AuditOutcome, BusError, CallOptions, Registry,
 };
 
 /// Re-exported: the canonical list lives in [`crate::bus`]
@@ -1052,10 +1052,10 @@ impl Host {
                         ),
                     }));
                 }
-                let include_actions = arguments
-                    .get("include_actions")
-                    .and_then(Json::as_bool)
-                    .unwrap_or(true);
+                // Wrong-typed optional args fail closed, never
+                // default (registry path parity).
+                let include_actions = opt_bool(&arguments, "include_actions", true)
+                    .map_err(HostError::Bus)?;
                 let result = self.session_introspection(session, include_actions, now_unix)?;
                 self.registry.record_host_event(
                     &actor,
@@ -1079,9 +1079,8 @@ impl Host {
             }
             let see_all =
                 grants.iter().any(|g| g == "*") && self.registry.grants().iter().any(|g| g == "*");
-            let limit = arguments
-                .get("limit")
-                .and_then(Json::as_u64)
+            let limit = opt_u64(&arguments, "limit")
+                .map_err(HostError::Bus)?
                 .unwrap_or(100)
                 .min(1000) as usize;
             let entries: Vec<Json> = self
