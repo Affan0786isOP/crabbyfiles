@@ -42,6 +42,15 @@ pub const MAX_DETECTIONS: usize = 256;
 pub const MAX_CIRCLE_RADIUS: u32 = 512;
 /// Most radius values in one circle search.
 pub const MAX_RADIUS_STEPS: usize = 128;
+/// Most edge x theta votes in one line search. Capping
+/// edges and theta separately still allowed
+/// 4M edges x 720 theta = ~3B votes.
+pub const MAX_HOUGH_VOTES: usize = 268_435_456;
+/// Most axis x pixel visits in one symmetry search. Each
+/// candidate axis costs O(w*h) and there are ~1.6*(w+h) of
+/// them, so a pixel cap alone allowed e.g. 8192x128 to
+/// visit ~1e10 pixels.
+pub const MAX_SYMMETRY_WORK: usize = 536_870_912;
 
 /// A Sobel edge pixel with gradient direction.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -208,6 +217,13 @@ pub fn hough_lines_from_edges(
         return None;
     }
     if edges.len() > MAX_HOUGH_PIXELS {
+        return None;
+    }
+    if edges
+        .len()
+        .checked_mul(theta_steps)
+        .map_or(true, |votes| votes > MAX_HOUGH_VOTES)
+    {
         return None;
     }
     let cos_sin: Vec<(f32, f32)> = (0..theta_steps)
@@ -552,6 +568,18 @@ pub fn symmetry_axis(canvas: &Canvas) -> Option<SymmetryReport> {
     if w < 8 || h < 8 || w * h > 1_048_576 {
         return None;
     }
+    // Candidate axes: half-pixel steps over the middle 80%
+    // of each dimension, ~1.6*(w+h) axes, each scoring
+    // O(w*h). Cap the product, not just the pixels — a
+    // long thin canvas (8192x128 = 1M px) otherwise scores
+    // ~13k axes over 1M pixels.
+    let axes = (w + h).checked_mul(2).unwrap_or(usize::MAX);
+    if axes
+        .checked_mul(w * h)
+        .map_or(true, |work| work > MAX_SYMMETRY_WORK)
+    {
+        return None;
+    }
     let score_vertical = |axis2: i32| -> f32 {
         // axis2 = 2*axis; mirror of x is axis2 - x.
         let (mut sum, mut count) = (0.0f64, 0usize);
@@ -891,5 +919,33 @@ mod tests {
         )
         .is_empty());
         assert!(vanishing_point_ransac(&[], 1.0, 10, 1).is_none());
+    }
+
+    #[test]
+    fn product_work_caps_refuse() {
+        // Regression (Glint Leap-13 review): caps must cover
+        // the product terms, not each factor alone.
+        // Symmetry: 8192x128 is exactly the 1M-pixel cap but
+        // ~13k candidate axes x 1M pixels of scoring.
+        let thin = Canvas::new(8192, 128, 0xff80_8080);
+        assert!(symmetry_axis(&thin).is_none());
+        let tall = Canvas::new(128, 8192, 0xff80_8080);
+        assert!(symmetry_axis(&tall).is_none());
+        // A modest canvas still scores.
+        assert!(symmetry_axis(&Canvas::new(64, 64, 0xff80_8080)).is_some());
+        // Hough votes: edges x theta beyond the cap is
+        // refused before voting (400k x 720 > MAX_HOUGH_VOTES),
+        // while the same edges at fewer theta steps run.
+        let edges: Vec<EdgePoint> = (0..400_000u32)
+            .map(|i| EdgePoint {
+                x: i % 512,
+                y: i / 512,
+                magnitude: 1.0,
+                angle: 0.0,
+            })
+            .collect();
+        assert!(edges.len() * 720 > MAX_HOUGH_VOTES);
+        assert!(hough_lines_from_edges(&edges, 512, 1024, 720, 10, 4).is_none());
+        assert!(hough_lines_from_edges(&edges[..10_000], 512, 1024, 720, 10, 4).is_some());
     }
 }
