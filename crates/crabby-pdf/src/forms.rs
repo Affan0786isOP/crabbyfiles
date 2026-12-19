@@ -342,7 +342,13 @@ impl Form {
     pub fn import_xfdf(&mut self, xfdf: &str) -> (usize, Vec<String>) {
         let mut applied = 0;
         let mut skipped = Vec::new();
-        for (name, values) in parse_xfdf_fields(xfdf) {
+        let (fields, truncated) = parse_xfdf_fields(xfdf);
+        if truncated {
+            skipped.push(format!(
+                "<xfdf past the {MAX_XFDF_FIELDS}-field cap not imported>"
+            ));
+        }
+        for (name, values) in fields {
             let result = if values.len() > 1 {
                 let refs: Vec<&str> = values.iter().map(|v| v.as_str()).collect();
                 self.set_choice(&name, &refs)
@@ -391,16 +397,41 @@ fn xml_unescape(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
-fn parse_xfdf_fields(xfdf: &str) -> Vec<(String, Vec<String>)> {
+/// `(fields, truncated)`: `truncated` is set when the field
+/// cap stopped the scan, so the caller reports the remainder
+/// instead of silently importing a prefix. Oversize names or
+/// values are kept oversize (one char past the cap) so
+/// `set_value`/`set_choice` refuse them: truncating to the
+/// cap first would apply a shortened value and report it as
+/// imported whole. Value count past the choice cap likewise
+/// keeps one extra marker value so the set is refused whole.
+fn parse_xfdf_fields(xfdf: &str) -> (Vec<(String, Vec<String>)>, bool) {
     let mut out = Vec::new();
     let mut rest = xfdf;
-    while out.len() < MAX_XFDF_FIELDS {
+    let mut truncated = false;
+    loop {
         let Some(at) = rest.find("<field") else {
             break;
         };
-        rest = &rest[at..];
-        let Some(name_at) = rest.find("name=\"") else {
+        // `<field` must be a whole tag name, not `<fieldset`
+        // or a mention inside a value.
+        let after_tag = &rest[at + "<field".len()..];
+        if !after_tag.starts_with(|c: char| c.is_whitespace() || c == '>' || c == '/') {
+            rest = after_tag;
+            continue;
+        }
+        if out.len() >= MAX_XFDF_FIELDS {
+            truncated = true;
             break;
+        }
+        rest = &rest[at..];
+        // The name attribute belongs to this tag: searching
+        // the whole remainder would adopt a later field's
+        // name (and its values) for a nameless field.
+        let tag_end = rest.find('>').unwrap_or(rest.len());
+        let Some(name_at) = rest[..tag_end].find("name=\"") else {
+            rest = &rest[tag_end..];
+            continue;
         };
         let after = &rest[name_at + 6..];
         let Some(name_end) = after.find('"') else {
@@ -413,7 +444,7 @@ fn parse_xfdf_fields(xfdf: &str) -> Vec<(String, Vec<String>)> {
         let body = &rest[..close];
         let mut values = Vec::new();
         let mut vrest = body;
-        while values.len() < MAX_CHOICE_VALUES {
+        loop {
             let Some(vat) = vrest.find("<value>") else {
                 break;
             };
@@ -421,16 +452,19 @@ fn parse_xfdf_fields(xfdf: &str) -> Vec<(String, Vec<String>)> {
             let Some(vend) = vrest.find("</value>") else {
                 break;
             };
+            if values.len() > MAX_CHOICE_VALUES {
+                break;
+            }
             values.push(truncate_chars(
                 &xml_unescape(&vrest[..vend]),
-                MAX_FIELD_VALUE_CHARS,
+                MAX_FIELD_VALUE_CHARS + 1,
             ));
             vrest = &vrest[vend + 8..];
         }
-        out.push((truncate_chars(&name, 1024), values));
+        out.push((truncate_chars(&name, 1025), values));
         rest = &rest[close + 8..];
     }
-    out
+    (out, truncated)
 }
 
 fn pdf_string(s: &str) -> String {
@@ -690,7 +724,15 @@ fn parse_value(raw: &str, kind: FieldKind) -> FieldValue {
                 FieldValue::Empty
             }
         }
-        FieldKind::Signature => FieldValue::Signed(raw.contains("<<") || raw.contains(" R")),
+        // Presence of a dict/ref alone is not a signature: an
+        // empty `<<>>` or a dangling reference must not read
+        // as "(signed)". The caller resolves references and
+        // passes the signature dictionary text; signed means
+        // it carries both /ByteRange and /Contents (validity
+        // itself is crate::sign's verdict, not this flag's).
+        FieldKind::Signature => {
+            FieldValue::Signed(raw.contains("/ByteRange") && raw.contains("/Contents"))
+        }
         _ => match parse_pdf_string(raw) {
             Some(s) => FieldValue::Text(s),
             None => FieldValue::Empty,
@@ -886,11 +928,19 @@ fn collect_field(
             if kind == FieldKind::Button && flags & 65_536 != 0 {
                 kind = FieldKind::PushButton;
             }
-            let value = cap_field_value(
-                dict_value(dict, "V")
-                    .map(|v| parse_value(v, kind))
-                    .unwrap_or(FieldValue::Empty),
-            );
+            let value = cap_field_value(match dict_value(dict, "V") {
+                Some(v) if kind == FieldKind::Signature => {
+                    // /V is normally a reference to the signature
+                    // dictionary; resolve it so parse_value sees
+                    // /ByteRange + /Contents, not just "N 0 R".
+                    match parse_refs(v).first().and_then(|r| objects.get(r)) {
+                        Some(sig_dict) => parse_value(sig_dict, kind),
+                        None => parse_value(v, kind),
+                    }
+                }
+                Some(v) => parse_value(v, kind),
+                None => FieldValue::Empty,
+            });
             let default_value =
                 dict_value(dict, "DV").map(|v| cap_field_value(parse_value(v, kind)));
             widgets.truncate(MAX_WIDGETS_PER_FIELD);
@@ -1220,16 +1270,8 @@ pub fn write_form_values(data: &[u8], form: &Form) -> Result<Vec<u8>> {
     if crate::bake::trailer_value(data, "Encrypt").is_some() {
         return err("encrypted PDF: refusing to write form values");
     }
-    let text = String::from_utf8_lossy(data);
-    let prev_xref: u64 = text
-        .rfind("startxref")
-        .and_then(|at| {
-            text[at + "startxref".len()..]
-                .split_whitespace()
-                .next()
-                .and_then(|n| n.parse().ok())
-        })
-        .ok_or_else(|| FormError("no startxref found".into()))?;
+    let prev_xref: u64 = crate::bake::prev_xref(data)
+        .ok_or_else(|| FormError("no usable startxref found".into()))?;
     let root = crate::bake::trailer_value(data, "Root")
         .and_then(|v| crate::bake::parse_ref(&v))
         .ok_or_else(|| FormError("no /Root in trailer".into()))?;
@@ -1712,5 +1754,63 @@ mod tests {
         let xfdf = form.export_xfdf();
         assert!(!xfdf.contains('\u{1}'), "{xfdf}");
         assert!(xfdf.contains('\u{fffd}'));
+    }
+
+    #[test]
+    fn xfdf_oversize_value_is_skipped_not_truncated() {
+        let mut form = Form {
+            fields: vec![FormField {
+                name: "note".into(),
+                kind: FieldKind::Text,
+                value: FieldValue::Empty,
+                default_value: None,
+                tooltip: None,
+                read_only: false,
+                required: false,
+                multiline: true,
+                password: false,
+                comb: false,
+                max_len: None,
+                options: Vec::new(),
+                editable_choice: false,
+                radio: false,
+                widgets: Vec::new(),
+            }],
+            has_xfa: false,
+            need_appearances: false,
+        };
+        let big = "x".repeat(MAX_FIELD_VALUE_CHARS + 10);
+        let xfdf = format!(
+            "<xfdf><fields><field name=\"note\"><value>{big}</value></field></fields></xfdf>"
+        );
+        let (applied, skipped) = form.import_xfdf(&xfdf);
+        assert_eq!(applied, 0, "oversize value must not apply truncated");
+        assert_eq!(skipped, vec!["note".to_string()]);
+        assert!(form.fields[0].value.is_empty());
+        // A nameless field must not adopt the next field's name.
+        let xfdf = "<xfdf><fields><field><value>evil</value></field>\
+            <field name=\"note\"><value>ok</value></field></fields></xfdf>";
+        let (applied, _) = form.import_xfdf(xfdf);
+        assert_eq!(applied, 1);
+        assert_eq!(form.fields[0].value, FieldValue::Text("ok".into()));
+    }
+
+    #[test]
+    fn empty_signature_dict_is_not_signed() {
+        assert_eq!(
+            parse_value("<<>>", FieldKind::Signature),
+            FieldValue::Signed(false)
+        );
+        assert_eq!(
+            parse_value("7 0 R", FieldKind::Signature),
+            FieldValue::Signed(false)
+        );
+        assert_eq!(
+            parse_value(
+                "<< /Type /Sig /ByteRange [0 1 2 3] /Contents <00> >>",
+                FieldKind::Signature
+            ),
+            FieldValue::Signed(true)
+        );
     }
 }
