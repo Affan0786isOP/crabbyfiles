@@ -1004,6 +1004,75 @@ impl AgentApi {
         Ok(crate::leap10::countdown_parts(target_unix, now_unix))
     }
 
+    /// Historical date resolution under a jurisdiction's
+    /// Julian/Gregorian cutover (Leap-11), read-gated:
+    /// (side, proleptic Gregorian date if it exists).
+    pub fn historical_date(
+        &self,
+        jurisdiction: &str,
+        date: CivilDate,
+    ) -> Result<Option<(crate::leap11::CutoverSide, Option<CivilDate>)>, String> {
+        self.read_gate()?;
+        let Some(cutover) = crate::leap11::cutover_for(jurisdiction) else {
+            return Ok(None);
+        };
+        let Some(side) = crate::leap11::cutover_side(cutover, date) else {
+            return Ok(None);
+        };
+        Ok(Some((
+            side,
+            crate::leap11::historical_to_gregorian(cutover, date),
+        )))
+    }
+
+    /// Computus elements (golden number, epact, dominical
+    /// letter, indiction) for a year (Leap-11), read-gated.
+    pub fn computus(&self, year: i64) -> Result<Option<crate::leap11::ComputusElements>, String> {
+        self.read_gate()?;
+        Ok(crate::leap11::computus_elements(year))
+    }
+
+    /// Focus-protocol day plan fitted into one availability
+    /// window (Leap-11), read-gated.
+    pub fn focus_protocol_plan(
+        &self,
+        protocol_name: &str,
+        window_start_min: u32,
+        window_end_min: u32,
+        target_focus_min: u32,
+    ) -> Result<Option<crate::leap11::FocusDayPlan>, String> {
+        self.read_gate()?;
+        let Some(protocol) = crate::leap11::focus_protocol(protocol_name) else {
+            return Ok(None);
+        };
+        Ok(crate::leap11::plan_focus_day(
+            &[(window_start_min, window_end_min)],
+            protocol,
+            target_focus_min,
+        ))
+    }
+
+    /// Accessibility time announcement at a verbosity level
+    /// ("brief", "standard", "detailed") (Leap-11),
+    /// read-gated.
+    pub fn announce_time(
+        &self,
+        hour: u32,
+        minute: u32,
+        verbosity: &str,
+    ) -> Result<Option<String>, String> {
+        self.read_gate()?;
+        let verbosity = match verbosity {
+            "brief" => crate::leap11::AnnounceVerbosity::Brief,
+            "standard" => crate::leap11::AnnounceVerbosity::Standard,
+            "detailed" => crate::leap11::AnnounceVerbosity::Detailed,
+            _ => return Ok(None),
+        };
+        Ok(crate::leap11::announce_time(
+            hour, minute, 0, verbosity, false,
+        ))
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read = |name, description| ActionInfo {
             name,
@@ -1242,6 +1311,22 @@ impl AgentApi {
                 "Deep stopwatch lap analytics (regression, segments, outliers)",
             ),
             read("countdown", "Countdown parts to a target instant"),
+            read(
+                "historical_date",
+                "Resolve a historical date under a Julian/Gregorian cutover",
+            ),
+            read(
+                "computus",
+                "Golden number, epact, dominical letter and indiction for a year",
+            ),
+            read(
+                "focus_protocol_plan",
+                "Named focus-protocol day plan fitted into an availability window",
+            ),
+            read(
+                "announce_time",
+                "Accessibility time announcement at a verbosity level",
+            ),
             control("add_alarm", "Create an alarm (label, HH:MM, repeat days)"),
             control(
                 "update_alarm",
@@ -2147,6 +2232,10 @@ mod tests {
                     "roster_fatigue",
                     "lap_analytics",
                     "countdown",
+                    "historical_date",
+                    "computus",
+                    "focus_protocol_plan",
+                    "announce_time",
                 ]
                 .contains(&a.name)
             {
@@ -2905,5 +2994,60 @@ mod leap3_tests {
         assert!(denied.roster_fatigue(&shifts).is_err());
         assert!(denied.lap_analytics().is_err());
         assert!(denied.countdown(DEMO_NOW, DEMO_NOW).is_err());
+    }
+    #[test]
+    fn leap11_read_verbs_are_read_gated() {
+        let api = AgentApi::new(vec![], vec![], -300, AgentPermissions::default());
+        let (side, gregorian) = api
+            .historical_date(
+                "Britain and its colonies",
+                CivilDate::new(1752, 9, 2).unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(side, crate::leap11::CutoverSide::Julian);
+        assert_eq!(gregorian, CivilDate::new(1752, 9, 13));
+        assert!(api
+            .historical_date("Atlantis", CivilDate::new(1752, 9, 2).unwrap())
+            .unwrap()
+            .is_none());
+        assert_eq!(api.computus(2024).unwrap().unwrap().golden_number, 11);
+        let plan = api
+            .focus_protocol_plan("classic-pomodoro", 540, 720, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.focus_min, 100);
+        assert_eq!(
+            api.announce_time(9, 41, "standard").unwrap().as_deref(),
+            Some("nine forty-one in the morning")
+        );
+        assert!(api.announce_time(9, 41, "shouty").unwrap().is_none());
+        let names: Vec<_> = api.actions().iter().map(|a| a.name).collect();
+        for expected in [
+            "historical_date",
+            "computus",
+            "focus_protocol_plan",
+            "announce_time",
+        ] {
+            assert!(names.contains(&expected), "{expected}");
+        }
+        let denied = AgentApi::new(
+            vec![],
+            vec![],
+            -300,
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.computus(2024).is_err());
+        assert!(denied.announce_time(9, 41, "brief").is_err());
+        assert!(denied
+            .focus_protocol_plan("classic-pomodoro", 540, 720, 100)
+            .is_err());
+        assert!(denied
+            .historical_date("Russia", CivilDate::new(1918, 1, 31).unwrap())
+            .is_err());
     }
 }
