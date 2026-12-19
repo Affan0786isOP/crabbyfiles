@@ -234,24 +234,62 @@ fn mutated(result: Json, note: &str) -> Result<CallOutcome, BusError> {
 }
 
 /// Result of a confirmed `settings.import`: changed/refused
-/// counts plus the applet-backend resync outcomes. A module
-/// whose resync refused (`ok == false`) is named in
-/// `stored_but_not_applied` — its imported values are in the
-/// settings document but the applet backend never took them,
-/// and the result must not read as a fully applied import.
-/// Notes come from `resync_imported_applets`, whose plan
-/// excludes sensitive keys and URL-credential values, so no
-/// secret value can ride along here.
+/// counts, the applet-backend resync outcomes, and the core
+/// system batch report. A module whose resync refused
+/// (`ok == false`) is named in `stored_but_not_applied`, and
+/// every system batch step that did not fully apply
+/// (stored-only, partial, verify/rollback failure, skipped)
+/// is named in `system_not_applied` with its outcome label
+/// in `system_batch_steps` — those imported values are in
+/// the settings document but the system never took them, and
+/// the result must not read as a fully applied import. A
+/// batch that refused before running reports
+/// `system_batch_refused` and names every planned step in
+/// `system_not_applied`. Notes come from
+/// `resync_imported_applets`, whose plan excludes sensitive
+/// keys and URL-credential values, and batch labels carry
+/// step ids/reasons only, so no secret value can ride along
+/// here.
 fn settings_import_result(
     changed: usize,
     refused: usize,
     resync: &[crabby_shell::settings_bundle::ImportResyncOutcome],
+    system_plan: &[crabby_shell::settings_bundle::ImportSystemStep],
+    system: &Result<crabby_shell::settings_apply_engine::BatchReport, String>,
 ) -> Json {
     let stored_but_not_applied: Vec<Json> = resync
         .iter()
         .filter(|o| !o.ok)
         .map(|o| Json::s(&o.module))
         .collect();
+    let (system_steps, system_summary, system_refused, system_not_applied) = match system {
+        Ok(report) => (
+            report
+                .steps
+                .iter()
+                .map(|s| {
+                    Json::obj(vec![
+                        ("id", Json::s(s.id)),
+                        ("outcome", Json::s(s.outcome.label())),
+                    ])
+                })
+                .collect::<Vec<Json>>(),
+            Json::s(report.summary()),
+            Json::Null,
+            report
+                .steps
+                .iter()
+                .filter(|s| !s.outcome.applied())
+                .map(|s| Json::s(s.id))
+                .collect::<Vec<Json>>(),
+        ),
+        Err(reason) => (
+            Vec::new(),
+            Json::Null,
+            Json::s(reason),
+            system_plan.iter().map(|s| Json::s(s.id)).collect(),
+        ),
+    };
     Json::obj(vec![
         ("changed", Json::Num(changed as f64)),
         ("refused", Json::Num(refused as f64)),
@@ -275,6 +313,10 @@ fn settings_import_result(
             Json::Num(stored_but_not_applied.len() as f64),
         ),
         ("stored_but_not_applied", Json::Arr(stored_but_not_applied)),
+        ("system_batch_steps", Json::Arr(system_steps)),
+        ("system_batch_summary", system_summary),
+        ("system_batch_refused", system_refused),
+        ("system_not_applied", Json::Arr(system_not_applied)),
     ])
 }
 
@@ -2743,7 +2785,11 @@ impl SettingsApp {
         // mimeapps, autostart) or persist on the agent's behalf;
         // sets land in the adapter's settings model only, and
         // extension rows refuse rather than writing the
-        // settings file behind the adapter's back.
+        // settings file behind the adapter's back. The one
+        // exception is a host-confirmed `settings.import`,
+        // which writes the merged document and then resyncs
+        // applet backends + runs the core system batch exactly
+        // like the CLI import, reporting non-applied steps.
         api.apply_system_writes = false;
         api.persist_ext_writes = false;
         SettingsApp {
@@ -2761,8 +2807,11 @@ impl SettingsApp {
     /// on-disk document (GUI/import changes survive), and
     /// stored extension rows may persist their override.
     /// System/backend writes (rfkill/mimeapps/autostart and
-    /// backend-write ext rows) stay off and refuse — the host
-    /// persists the model, the shell applies it. Writes still
+    /// backend-write ext rows) stay off and refuse for
+    /// set/reset — the host persists the model, the shell
+    /// applies it. A host-confirmed `settings.import` is the
+    /// exception: it resyncs applet backends and runs the
+    /// core system batch like the CLI import. Writes still
     /// refuse until the user enables Privacy > Agent access
     /// (and no Disabled agent.access policy).
     pub fn live_persisting() -> SettingsApp {
@@ -2874,8 +2923,8 @@ impl SemanticApp for SettingsApp {
             desc("settings", "search", "Ranked multi-token search over core + extension settings (keywords, accent-folded); returns deep-links", false, false, schema(&[("query", "string", true)])),
             desc("settings", "history", "Recent local settings changes (sensitive values redacted at write time)", false, false, schema(&[("limit", "integer", false)])),
             desc("settings", "export", "Export the settings document as text; sensitive values are redacted, never returned", false, false, schema(&[])),
-            desc("settings", "plan_import", "Preview a settings import (changed/unchanged/refused keys, applet backends that would resync) without writing", false, false, schema(&[("text", "string", true)])),
-            desc("settings", "import", "Apply a validated settings import as a merge and resync touched applet backends (refused resyncs reported as stored-but-not-applied); sensitive keys refused; refuses while Privacy > Agent access is off or agent.access policy is disabled; host confirmation required", true, true, schema(&[("text", "string", true)])),
+            desc("settings", "plan_import", "Preview a settings import (changed/unchanged/refused keys, applet backends that would resync, core system batch steps that would run) without writing", false, false, schema(&[("text", "string", true)])),
+            desc("settings", "import", "Apply a validated settings import as a merge, resync touched applet backends, and run the core system batch for core/host-surface keys (refused resyncs and non-applied system steps reported as stored-but-not-applied); sensitive keys refused; refuses while Privacy > Agent access is off or agent.access policy is disabled; host confirmation required", true, true, schema(&[("text", "string", true)])),
         ]
     }
 
@@ -2892,11 +2941,52 @@ impl SemanticApp for SettingsApp {
                 let preview =
                     crabby_shell::settings_bundle::import_preview(&current, arg_str(args, "text")?)
                         .map_err(err)?;
+                // Name the follow-through the confirmation
+                // authorizes: applet backends that would
+                // resync and core system batch steps that
+                // would run (ids only; nothing is written or
+                // executed while planning).
+                let (merged, _) =
+                    crabby_shell::settings_bundle::import_apply(&current, arg_str(args, "text")?)
+                        .map_err(err)?;
+                let resync_modules: Vec<String> =
+                    crabby_shell::settings_bundle::import_applet_resync_plan(
+                        &merged,
+                        &preview.changed,
+                    )
+                    .iter()
+                    .map(|p| p.module.clone())
+                    .collect();
+                let snap = crabby_shell::settings::snapshot();
+                let system_steps: Vec<String> =
+                    crabby_shell::settings_bundle::import_system_batch_plan(
+                        &snap,
+                        &current,
+                        &merged,
+                        &preview.changed,
+                    )
+                    .iter()
+                    .map(|s| match &s.unplannable {
+                        Some(reason) => format!("{} (stored only: {reason})", s.id),
+                        None => s.id.to_string(),
+                    })
+                    .collect();
                 Ok(format!(
-                    "import {} changed, {} unchanged, {} refused",
+                    "import {} changed, {} unchanged, {} refused; applet resync: {}; \
+                     system batch: {}",
                     preview.changed.len(),
                     preview.unchanged,
-                    preview.refused.len()
+                    preview.refused.len(),
+                    if resync_modules.is_empty() {
+                        "none".to_string()
+                    } else {
+                        resync_modules.join(", ")
+                    },
+                    if system_steps.is_empty() {
+                        "none".to_string()
+                    } else {
+                        system_steps.join(", ")
+                    }
                 ))
             }
             other => Ok(format!("settings.{other}")),
@@ -3085,6 +3175,31 @@ impl SemanticApp for SettingsApp {
                     .iter()
                     .map(|p| Json::s(&p.module))
                     .collect();
+                // Name the core system batch steps a confirmed
+                // import would run (core backend-plan rows and
+                // host surfaces; unplannable rows carry the
+                // stored-only reason). Planning executes
+                // nothing.
+                let snap = crabby_shell::settings::snapshot();
+                let system_plan: Vec<Json> =
+                    crabby_shell::settings_bundle::import_system_batch_plan(
+                        &snap,
+                        &current,
+                        &merged,
+                        &preview.changed,
+                    )
+                    .iter()
+                    .map(|s| {
+                        Json::obj(vec![
+                            ("id", Json::s(s.id)),
+                            ("gated", Json::Bool(s.gated)),
+                            (
+                                "unplannable",
+                                s.unplannable.as_deref().map(Json::s).unwrap_or(Json::Null),
+                            ),
+                        ])
+                    })
+                    .collect();
                 read(Json::obj(vec![
                     (
                         "changed",
@@ -3096,6 +3211,7 @@ impl SemanticApp for SettingsApp {
                         Json::Arr(preview.refused.iter().map(Json::s).collect()),
                     ),
                     ("applet_resync_modules", Json::Arr(resync_modules)),
+                    ("system_batch_plan", Json::Arr(system_plan)),
                 ]))
             }
             "import" => {
@@ -3108,15 +3224,22 @@ impl SemanticApp for SettingsApp {
                 // for Privacy > Agent access) plus the
                 // agent.access policy.
                 self.api
-                    .check_agent_write(
-                        current
-                            .get_bool("privacy.agent_access")
-                            .unwrap_or(false),
-                    )
+                    .check_agent_write(current.get_bool("privacy.agent_access").unwrap_or(false))
                     .map_err(err)?;
                 let (merged, preview) =
                     crabby_shell::settings_bundle::import_apply(&current, arg_str(args, "text")?)
                         .map_err(err)?;
+                // Name the core system batch steps up front so
+                // a batch that refuses before running can
+                // still report exactly which steps stayed
+                // stored-but-not-applied.
+                let snap = crabby_shell::settings::snapshot();
+                let system_plan = crabby_shell::settings_bundle::import_system_batch_plan(
+                    &snap,
+                    &current,
+                    &merged,
+                    &preview.changed,
+                );
                 crabby_shell::settings::write_config_document(&merged)
                     .map_err(|e| err(format!("save settings: {e}")))?;
                 // Resync applet backends the import touched, or
@@ -3131,6 +3254,30 @@ impl SemanticApp for SettingsApp {
                     &merged,
                     &preview.changed,
                 );
+                // Core system batch, mirroring the CLI import:
+                // core backend-plan rows and host surfaces
+                // (incl. non-applet host pages like gaming,
+                // which have no applet backend to resync) run
+                // best-effort behind the same confirmation +
+                // write gate. Non-applied steps are reported
+                // by id in the result, never as success; the
+                // apply journal records the run like the CLI.
+                let system = crabby_shell::settings_bundle::run_import_system_batch(
+                    &current,
+                    &merged,
+                    &preview.changed,
+                );
+                if let Ok(report) = &system {
+                    if !report.steps.is_empty() {
+                        let _ = crabby_shell::settings_apply_engine::ApplyJournal::record_and_save(
+                            &crabby_shell::settings_apply_engine::journal_path(
+                                &crabby_shell::data_dir(),
+                            ),
+                            report,
+                            _now,
+                        );
+                    }
+                }
                 // Reload the model from the merged document so
                 // a following persist() cannot clobber the
                 // just-imported core keys with stale in-memory
@@ -3144,7 +3291,13 @@ impl SemanticApp for SettingsApp {
                     &format!("{} keys (agent)", preview.changed.len()),
                 );
                 mutated(
-                    settings_import_result(preview.changed.len(), preview.refused.len(), &resync),
+                    settings_import_result(
+                        preview.changed.len(),
+                        preview.refused.len(),
+                        &resync,
+                        &system_plan,
+                        &system,
+                    ),
                     "no undo for import; re-import the previous export",
                 )
             }
@@ -8738,7 +8891,56 @@ mod tests {
                     .into(),
             },
         ];
-        let text = settings_import_result(3, 1, &resync).to_string_compact();
+        // Core system batch: an applied step, a stored-only
+        // host surface, and a partial — only the applied one
+        // may read as applied.
+        use crabby_shell::settings_apply_engine::{BatchReport, StepOutcome, StepReport};
+        use crabby_shell::settings_bundle::ImportSystemStep;
+        let plan = vec![
+            ImportSystemStep {
+                id: "power.sleep",
+                gated: false,
+                unplannable: None,
+            },
+            ImportSystemStep {
+                id: "host.gaming",
+                gated: true,
+                unplannable: None,
+            },
+            ImportSystemStep {
+                id: "host.sound",
+                gated: true,
+                unplannable: None,
+            },
+        ];
+        let report = BatchReport {
+            dry_run: false,
+            steps: vec![
+                StepReport {
+                    id: "power.sleep",
+                    label: "Sleep".into(),
+                    outcome: StepOutcome::Applied {
+                        via: "gsettings",
+                        verified: true,
+                    },
+                },
+                StepReport {
+                    id: "host.gaming",
+                    label: "gaming host surface".into(),
+                    outcome: StepOutcome::StoredOnly {
+                        reason: "corrupt override".into(),
+                    },
+                },
+                StepReport {
+                    id: "host.sound",
+                    label: "sound host surface".into(),
+                    outcome: StepOutcome::Partial {
+                        detail: "mono applied, EQ refused".into(),
+                    },
+                },
+            ],
+        };
+        let text = settings_import_result(3, 1, &resync, &plan, &Ok(report)).to_string_compact();
         assert!(text.contains("\"changed\":3"), "{text}");
         assert!(text.contains("\"refused\":1"), "{text}");
         assert!(text.contains("\"applet_resync_failed\":1"), "{text}");
@@ -8749,13 +8951,44 @@ mod tests {
         assert!(text.contains("\"module\":\"fonts\""), "{text}");
         assert!(text.contains("\"ok\":false"), "{text}");
         assert!(text.contains("not applied to the applet backend"), "{text}");
-        // No resync needed: empty lists, zero failures — never
-        // a fabricated module.
-        let text = settings_import_result(1, 0, &[]).to_string_compact();
+        assert!(
+            text.contains("\"system_not_applied\":[\"host.gaming\",\"host.sound\"]"),
+            "{text}"
+        );
+        assert!(text.contains("stored only (corrupt override)"), "{text}");
+        assert!(text.contains("partially applied"), "{text}");
+        assert!(text.contains("\"system_batch_refused\":null"), "{text}");
+        // Batch refused before running: every planned step is
+        // named not-applied, no step outcomes fabricated.
+        let text = settings_import_result(
+            3,
+            0,
+            &[],
+            &plan,
+            &Err("batch has 200 steps (max 128)".to_string()),
+        )
+        .to_string_compact();
+        assert!(text.contains("\"system_batch_steps\":[]"), "{text}");
+        assert!(
+            text.contains(
+                "\"system_not_applied\":[\"power.sleep\",\"host.gaming\",\"host.sound\"]"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("system batch refused") || text.contains("max 128"),
+            "{text}"
+        );
+        // No resync/batch needed: empty lists, zero failures —
+        // never a fabricated module or step.
+        let empty = BatchReport::default();
+        let text = settings_import_result(1, 0, &[], &[], &Ok(empty)).to_string_compact();
         assert!(text.contains("\"applet_resync\":[]"), "{text}");
         assert!(text.contains("\"applet_resync_failed\":0"), "{text}");
         assert!(text.contains("\"stored_but_not_applied\":[]"), "{text}");
-        // Descriptor copy matches the resync behavior.
+        assert!(text.contains("\"system_batch_steps\":[]"), "{text}");
+        assert!(text.contains("\"system_not_applied\":[]"), "{text}");
+        // Descriptor copy matches the resync + batch behavior.
         let app = settings_app(true);
         let import = app
             .descriptors()
@@ -8767,7 +9000,22 @@ mod tests {
             "{}",
             import.description
         );
+        assert!(
+            import.description.contains("core system batch"),
+            "{}",
+            import.description
+        );
         assert!(import.description.contains("sensitive keys refused"));
+        let plan_import = app
+            .descriptors()
+            .into_iter()
+            .find(|d| d.name == "plan_import")
+            .unwrap();
+        assert!(
+            plan_import.description.contains("core system batch"),
+            "{}",
+            plan_import.description
+        );
     }
 
     #[test]

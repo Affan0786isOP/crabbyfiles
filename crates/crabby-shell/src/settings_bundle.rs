@@ -16,13 +16,16 @@
 //!   Settings category / sibling program / honest refusal, and
 //!   persists favourites+recent via the applet `UserState` format.
 //!
-//! Pure Rust, no new dependencies, no telemetry. The one
-//! effectful corner is import-apply applet resync
-//! (`resync_imported_applets`): it drives the existing applet
+//! Pure Rust, no new dependencies, no telemetry. The
+//! effectful corner is import-apply follow-through:
+//! `resync_imported_applets` drives the existing applet
 //! backend sync (and its allowlisted host executors, through a
 //! caller-supplied runner) so imported `ext.*` values reach
 //! backend/consumer state exactly like a confirmed row write
-//! or a reset/clear resync does.
+//! or a reset/clear resync does, and `run_import_system_batch`
+//! runs the batch engine over the core/host surfaces an
+//! import touched, so core values reach the system instead
+//! of only the document.
 
 use std::path::PathBuf;
 
@@ -952,6 +955,142 @@ pub fn resync_imported_applets(merged: &Config, changed: &[String]) -> Vec<Impor
         timeout: std::time::Duration::from_secs(20),
     };
     resync_imported_applets_with(&roots, merged, changed, &runner, OsKind::current())
+}
+
+// -------------------------------------------------- import core system batch
+//
+// The applet resync above only reaches `ext.*` modules with a
+// backend state file. Everything else an import can change
+// that has a system/host follow-through is the batch engine's
+// surface (`settings_apply_engine::run_config_change_batch`):
+// core keys with a backend plan (`row_id_for_config_key`:
+// power timeouts, night light, language/keyboard, system
+// sounds, metered, battery saver, bluetooth discoverable,
+// printer options, lid action, lock timing, location,
+// accessibility toggles), the core host-surface keys
+// (privacy microphone/camera/activity, storage sense/
+// cleanup, high contrast/text scale, time/date format,
+// first day), and `ext.<module>.*` overrides on host pages
+// (round-1 surfaces plus the nine non-applet pages — gaming,
+// sound, display, ...), which have no applet backend for the
+// resync to reach. The CLI import has always run this batch
+// after writing; the agent import did not, so those imported
+// values landed in the document and were reported as a plain
+// successful import while the system kept the old values.
+// These helpers are the one call both shapes of caller make:
+// plan (dry-run naming, executes nothing) and run (confirmed,
+// best-effort, merged document injected — never reloaded from
+// disk, where a corrupt/racing file would silently default).
+
+/// One step the core system batch would run for an import,
+/// named for dry-run previews and confirmation prompts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportSystemStep {
+    /// Batch step id: a core row id (`power.sleep`) or a host
+    /// surface id (`host.gaming`).
+    pub id: &'static str,
+    /// Whether running it needs confirmation (host surfaces
+    /// always do; core rows per their plan). A confirmed
+    /// import already carries that confirmation.
+    pub gated: bool,
+    /// Set when no safe plan could be formed for the imported
+    /// value: the step will report stored-only with this
+    /// reason instead of running, and previews must say so.
+    pub unplannable: Option<String>,
+}
+
+/// Name the core system batch steps for an import without
+/// executing anything: core backend-plan rows, unplannable
+/// core rows (named, with the reason), and one host-surface
+/// step per touched surface. Stored-only keys (theme, volume,
+/// radios with their own effect path, applet-backend ext
+/// keys the resync owns) plan nothing.
+pub fn import_system_batch_plan(
+    snap: &settings::Snapshot,
+    current: &Config,
+    merged: &Config,
+    changed: &[String],
+) -> Vec<ImportSystemStep> {
+    use crate::settings_apply_engine as engine;
+    let old = settings::Settings::from_config(current);
+    let new = settings::Settings::from_config(merged);
+    let (steps, unplannable) = engine::steps_for_config_change(snap, &old, &new, changed);
+    let mut plan: Vec<ImportSystemStep> = steps
+        .iter()
+        .map(|s| ImportSystemStep {
+            id: s.id(),
+            gated: s.plan.confirmation_required,
+            unplannable: None,
+        })
+        .collect();
+    plan.extend(
+        unplannable
+            .into_iter()
+            .map(|(id, reason)| ImportSystemStep {
+                id,
+                gated: false,
+                unplannable: Some(reason),
+            }),
+    );
+    let mut host_modules: Vec<&'static str> = Vec::new();
+    for key in changed {
+        if let Some(module) = engine::host_module_for_config_key(key) {
+            if !host_modules.contains(&module) {
+                host_modules.push(module);
+            }
+        }
+    }
+    plan.extend(host_modules.into_iter().map(|module| ImportSystemStep {
+        id: engine::host_step_id(module),
+        gated: true,
+        unplannable: None,
+    }));
+    plan
+}
+
+/// Run the core system batch for a confirmed import, against
+/// an injected runner/snapshot (tests). Best-effort like the
+/// CLI: the document is already written, so a failed step is
+/// reported stored-only/partial in the report — never rolled
+/// back into desync, never upgraded to applied. Corrupt host
+/// overrides refuse their surface fail-closed inside the
+/// executors and surface here as stored-only steps.
+pub fn run_import_system_batch_with(
+    runner: &dyn CommandRunner,
+    snap: &settings::Snapshot,
+    current: &Config,
+    merged: &Config,
+    changed: &[String],
+) -> Result<crate::settings_apply_engine::BatchReport, crate::settings_apply_engine::BatchError> {
+    use crate::settings_apply_engine::{BatchOptions, FailurePolicy};
+    crate::settings_apply_engine::run_config_change_batch_with_cfg(
+        runner,
+        snap,
+        &settings::Settings::from_config(current),
+        &settings::Settings::from_config(merged),
+        changed,
+        BatchOptions {
+            confirmed: true,
+            dry_run: false,
+            policy: FailurePolicy::BestEffort,
+        },
+        merged,
+    )
+}
+
+/// [`run_import_system_batch_with`] against the live snapshot
+/// and system runner — the call a confirmed import-apply
+/// makes after writing the merged document and resyncing
+/// applet backends, mirroring the CLI import order.
+pub fn run_import_system_batch(
+    current: &Config,
+    merged: &Config,
+    changed: &[String],
+) -> Result<crate::settings_apply_engine::BatchReport, String> {
+    let snap = settings::snapshot();
+    let runner = crate::settings_backends::SystemRunner::default();
+    run_import_system_batch_with(&runner, &snap, current, merged, changed)
+        .map_err(|e| e.to_string())
 }
 
 /// Every extension override key (`ext.*`) currently stored.
@@ -1928,5 +2067,119 @@ mod tests {
         let state = std::fs::read_to_string(roots.state_dir.join("advanced.txt")).unwrap();
         assert!(state.contains("env.show_system=true"), "{state}");
         let _ = std::fs::remove_dir_all(roots.state_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn import_system_batch_plan_names_core_and_host_steps_only() {
+        // The gap this closes: core keys and host-page ext
+        // overrides have no applet backend, so the resync
+        // plans nothing for them — the system batch is their
+        // only follow-through and previews must name it.
+        // Stored-only keys and applet-backend keys plan no
+        // batch step.
+        let current = Config::new();
+        let (merged, preview) = import_apply(
+            &current,
+            "power.sleep_min = 30\n\
+             display.night_light = true\n\
+             storage.sense = true\n\
+             ext.gaming.gaming.game_mode.enabled = \"on\"\n\
+             ext.fonts.fonts.show_hidden = \"on\"\n\
+             personalization.theme = \"light\"\n\
+             sound.volume_pct = 40\n",
+        )
+        .unwrap();
+        let snap = settings::Snapshot::default();
+        let plan = import_system_batch_plan(&snap, &current, &merged, &preview.changed);
+        let ids: Vec<&str> = plan.iter().map(|s| s.id).collect();
+        assert!(ids.contains(&"power.sleep"), "{plan:?}");
+        assert!(ids.contains(&"display.night_light"), "{plan:?}");
+        // Core host-surface key and non-applet host page.
+        assert!(ids.contains(&"host.storage"), "{plan:?}");
+        assert!(ids.contains(&"host.gaming"), "{plan:?}");
+        assert_eq!(ids.len(), 4, "{plan:?}");
+        assert!(
+            plan.iter()
+                .filter(|s| s.id.starts_with("host."))
+                .all(|s| s.gated),
+            "host surfaces are confirmation-gated: {plan:?}"
+        );
+        assert!(plan.iter().all(|s| s.unplannable.is_none()), "{plan:?}");
+        // Theme/volume-only import: no batch, nothing claimed.
+        let (merged, preview) =
+            import_apply(&current, "personalization.theme = \"light\"\n").unwrap();
+        assert!(import_system_batch_plan(&snap, &current, &merged, &preview.changed).is_empty());
+    }
+
+    #[test]
+    fn import_system_batch_refuses_corrupt_host_override_fail_closed() {
+        // A corrupt gaming override (the resync never sees
+        // gaming — no applet backend) must refuse its host
+        // surface with zero commands run and report
+        // stored-only, never a fake applied.
+        use crate::settings_apply_engine::StepOutcome;
+        let current = Config::new();
+        let (merged, preview) = import_apply(
+            &current,
+            "ext.gaming.gaming.game_mode.enabled = \"banana\"\n",
+        )
+        .unwrap();
+        let snap = settings::Snapshot::default();
+        let runner = crate::settings_backends::MockRunner::new();
+        let report =
+            run_import_system_batch_with(&runner, &snap, &current, &merged, &preview.changed)
+                .unwrap();
+        assert_eq!(report.steps.len(), 1, "{report:?}");
+        assert_eq!(report.steps[0].id, "host.gaming");
+        assert!(
+            matches!(report.steps[0].outcome, StepOutcome::StoredOnly { .. }),
+            "{report:?}"
+        );
+        assert!(
+            runner.calls().is_empty(),
+            "corrupt override ran commands: {:?}",
+            runner.calls()
+        );
+    }
+
+    #[test]
+    fn import_system_batch_unplannable_core_row_is_stored_only() {
+        // A core value no safe plan can be formed for (here an
+        // option-shaped printer name a hand-edited document
+        // could carry past import validation) is named in the plan
+        // with the reason, stored-only in the report, and
+        // nothing runs for it.
+        use crate::settings_apply_engine::StepOutcome;
+        let current = Config::new();
+        let mut merged = Config::new();
+        merged.set("printers.default", ConfigValue::String("-evil".into()));
+        merged.set("printers.duplex", ConfigValue::Bool(true));
+        let changed = vec![
+            "printers.default".to_string(),
+            "printers.duplex".to_string(),
+        ];
+        let snap = settings::Snapshot::default();
+        let plan = import_system_batch_plan(&snap, &current, &merged, &changed);
+        assert_eq!(plan.len(), 1, "{plan:?}");
+        assert_eq!(plan[0].id, "printers.duplex");
+        assert!(plan[0].unplannable.is_some(), "{plan:?}");
+        let runner = crate::settings_backends::MockRunner::new();
+        let report =
+            run_import_system_batch_with(&runner, &snap, &current, &merged, &changed)
+                .unwrap();
+        assert_eq!(report.steps.len(), 1, "{report:?}");
+        assert!(
+            matches!(report.steps[0].outcome, StepOutcome::StoredOnly { .. }),
+            "{report:?}"
+        );
+        assert!(runner.calls().is_empty(), "{:?}", runner.calls());
+        // No system keys: empty report, no commands, no claim.
+        let (merged, preview) =
+            import_apply(&current, "personalization.theme = \"light\"\n").unwrap();
+        let report =
+            run_import_system_batch_with(&runner, &snap, &current, &merged, &preview.changed)
+                .unwrap();
+        assert!(report.steps.is_empty(), "{report:?}");
+        assert!(runner.calls().is_empty(), "{:?}", runner.calls());
     }
 }

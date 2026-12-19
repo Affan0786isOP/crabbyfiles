@@ -1586,7 +1586,7 @@ pub fn host_module_for_config_key(key: &str) -> Option<&'static str> {
     })
 }
 
-fn host_step_id(module: &str) -> &'static str {
+pub(crate) fn host_step_id(module: &str) -> &'static str {
     match module {
         "input" => "host.input",
         "accessibility" => "host.accessibility",
