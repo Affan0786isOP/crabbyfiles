@@ -4325,7 +4325,14 @@ impl OfficeApp {
     }
 
     fn run(&mut self, action: crabby_office::OfficeAction) -> Result<CallOutcome, BusError> {
-        let write = action.is_write();
+        // Pivot materialise with confirm=false is a plan: it
+        // writes nothing, so it reports as a read, not a
+        // mutation.
+        let write = action.is_write()
+            && !matches!(
+                action,
+                crabby_office::OfficeAction::SheetPivotMaterialise { confirm: false, .. }
+            );
         let mut models = crabby_office::OfficeModels {
             doc: &mut self.doc,
             sheets: &mut self.sheets,
@@ -4451,6 +4458,31 @@ impl SemanticApp for OfficeApp {
             ),
             desc_sensitive(
                 "office",
+                "sheets_pivot",
+                "Build a pivot over a sheet range (spec like rows:Region values:sum:Sales): summary + CSV, read-only, materialises nothing (sensitive: document content, explicit grant)",
+                schema(&[
+                    ("sheet", "integer", true),
+                    ("range", "string", true),
+                    ("spec", "string", true),
+                ]),
+            ),
+            desc(
+                "office",
+                "sheets_pivot_materialise",
+                "Materialise pivot values into an existing target sheet: confirm=false returns the target rectangle + overwrite verdict and writes nothing, confirm=true writes refusing whole on stored content (values materialised, not a live pivotTable; in-process state, not undoable)",
+                true,
+                true,
+                schema(&[
+                    ("sheet", "integer", true),
+                    ("range", "string", true),
+                    ("spec", "string", true),
+                    ("target_sheet", "integer", true),
+                    ("target_addr", "string", true),
+                    ("confirm", "boolean", false),
+                ]),
+            ),
+            desc_sensitive(
+                "office",
                 "lint_plan",
                 "Document lint plan across Writer/Sheets/Slides (heading structure, placeholders, tables, sheet names/formula errors, slide density) with score and first findings; read-only, fixes nothing (sensitive: document content, explicit grant)",
                 schema(&[]),
@@ -4518,6 +4550,19 @@ impl SemanticApp for OfficeApp {
             "writer_merge_plan" => A::WriterMergePlan {
                 base_text: arg_str(args, "base_text")?.to_string(),
                 theirs_text: arg_str(args, "theirs_text")?.to_string(),
+            },
+            "sheets_pivot" => A::SheetPivot {
+                sheet: idx("sheet")?,
+                range: arg_str(args, "range")?.to_string(),
+                spec: arg_str(args, "spec")?.to_string(),
+            },
+            "sheets_pivot_materialise" => A::SheetPivotMaterialise {
+                sheet: idx("sheet")?,
+                range: arg_str(args, "range")?.to_string(),
+                spec: arg_str(args, "spec")?.to_string(),
+                target_sheet: idx("target_sheet")?,
+                target_addr: arg_str(args, "target_addr")?.to_string(),
+                confirm: opt_bool(args, "confirm", false),
             },
             "lint_plan" => A::LintPlan,
             "slides_set_notes" => A::SlideSetNotes {
@@ -5358,11 +5403,41 @@ mod catalog_pin_tests {
             "calendar.presence_ooo_conflicts",
             "calendar.presence_next_up",
             "mail.assess_message_safety",
+            // Leap-26 Backup+Office+Store bus wiring
+            // (691 + 22 = 713): backup daemon/orchestration/
+            // shared-store/repair facade verbs, store remote/
+            // batch/on-disk/recovery facade verbs, office
+            // pivot read + materialise. All dispatch for real;
+            // executors stay confirmation-gated and refuse
+            // honestly without host opt-ins (store home,
+            // pinned key, verified manifest).
+            "backup.daemon_status",
+            "backup.orchestration_plan",
+            "backup.run_orchestrated_tick",
+            "backup.plan_repair",
+            "backup.plan_shared_store",
+            "backup.plan_shared_gc",
+            "backup.execute_repair",
+            "backup.execute_shared_store",
+            "backup.execute_shared_gc",
+            "backup.service_plan",
+            "backup.local_next_runs",
+            "backup.verify_signatures",
+            "store.remote_status",
+            "store.uninstall_plan",
+            "store.install_batch",
+            "store.uninstall_batch",
+            "store.install_batch_on_disk",
+            "store.recover_install_batch_on_disk",
+            "store.uninstall_batch_on_disk",
+            "store.recover_uninstalls_on_disk",
+            "office.sheets_pivot",
+            "office.sheets_pivot_materialise",
         ] {
             assert!(ids.contains(&verb), "missing {verb}");
         }
         assert_eq!(descriptors.len(), CATALOG_PIN);
     }
 
-    const CATALOG_PIN: usize = 691; // 645 + 18 Leap-14/Paint facade verbs + 4 Paint pro-tools reads + 7 Text Editor body reads (p1 x9 + shell/search x5 auto-counted since the 645 pin, dispatch now wired; files/office/paint x4 new; notifications.list_redacted wired as sensitive metadata-only read + 16 verbs landed on main since bundle base (9 counted + 7 facade verbs wired here: browser service workers x2, calendar presence x4, mail assess_message_safety) = 691 union)
+    const CATALOG_PIN: usize = 721; // 691 + 22 Leap-26 Backup+Office+Store bus verbs (backup x12, store x8, office pivot x2) + 8 auto-counted facade descriptors landed on the bundle base since the 691 pin (owning lanes owe dispatch; measured 721 at Leap-26 landing, p1_registry set-equality separately names 7 unwired mail/calendar facade verbs); prior:  645 + 18 Leap-14/Paint facade verbs + 4 Paint pro-tools reads + 7 Text Editor body reads (p1 x9 + shell/search x5 auto-counted since the 645 pin, dispatch now wired; files/office/paint x4 new; notifications.list_redacted wired as sensitive metadata-only read + 16 verbs landed on main since bundle base (9 counted + 7 facade verbs wired here: browser service workers x2, calendar presence x4, mail assess_message_safety) = 691 union)
 }

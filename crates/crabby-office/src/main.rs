@@ -504,6 +504,55 @@ fn main() {
         app.status =
             "COUNTIFS/SUMIFS/AVERAGEIFS/MAXIFS/MINIFS: every criteria pair must match.".into();
     }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("spillpivot") {
+        // Screenshot QA (Leap-26): dynamic-array spill with
+        // ghosts, implicit intersection, LINEST stats and a
+        // materialised pivot on one sheet, so Light/Dark/
+        // Glass renders show the spill outlines and pivot
+        // table together.
+        app.mode = AppMode::Sheets;
+        let at = crabby_office::sheet::CellAddr::new;
+        app.sheet.cells.clear();
+        for (c, r, v) in [
+            (0, 0, "Region"),
+            (1, 0, "Sales"),
+            (0, 1, "East"),
+            (1, 1, "100"),
+            (0, 2, "West"),
+            (1, 2, "50"),
+            (0, 3, "East"),
+            (1, 3, "25"),
+            (0, 4, "West"),
+            (1, 4, "75"),
+            (3, 0, "Sorted sales (spill)"),
+            (3, 1, "=SORT(B2:B5)"),
+            (5, 0, "East only (FILTER)"),
+            (5, 1, "=FILTER(B2:B5,A2:A5=\"East\")"),
+            (2, 0, "@B2:B5 (row 3)"),
+            (2, 2, "=@B2:B5"),
+            (3, 7, "Spill total =SUM(D2#)"),
+            (4, 7, "=SUM(D2#)"),
+            (3, 8, "LINEST slope/intercept"),
+            (4, 8, "=LINEST(B2:B5)"),
+            (0, 6, "Pivot (materialised)"),
+        ] {
+            app.sheet.set(at(c, r), v);
+        }
+        let headers = crabby_office::pivot::sheet_headers(&app.sheet, 0, 0, 1);
+        if let Ok(spec) =
+            crabby_office::pivot::parse_pivot_spec(&headers, "rows:Region values:sum:Sales")
+        {
+            if let Ok(table) = crabby_office::pivot::pivot_from_sheet(&app.sheet, 0, 0, 1, 4, &spec)
+            {
+                let _ =
+                    crabby_office::pivot::write_pivot_to_sheet(&table, &mut app.sheet, at(0, 7));
+            }
+        }
+        app.sheet.selected = at(3, 1);
+        app.status =
+            "Dynamic arrays spill as ghost cells; @ intersects; pivot values are materialised."
+                .into();
+    }
     if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("replace") {
         app.mode = AppMode::Writer;
         app.begin_replace();

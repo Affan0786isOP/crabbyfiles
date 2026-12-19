@@ -27,9 +27,11 @@
 //! channel roving groups (selection follows focus; Enter opens
 //! the focused app), Alt+F/B/C/U are mnemonics, Ctrl+F focuses
 //! search, Enter/Space activates, and the audited tree is
-//! published to the AT-SPI bridge on Unix. The channel dialog
-//! is modal in the registry. Not yet verified with a real
-//! screen reader.
+//! published to the AT-SPI bridge on Unix. The channel and
+//! batch install/uninstall dialogs are modal in the registry.
+//! Batch execution is synchronous (plan, confirm, then honest
+//! per-item outcomes; no invented progress). Not yet verified
+//! with a real screen reader.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -229,6 +231,21 @@ struct App {
     /// below, plus pin/hold/rollout deferral it overrides.
     /// Policy buttons refuse; nothing persists.
     security_demo: bool,
+    /// Batch install/uninstall dialog (Leap-26): plan first,
+    /// confirmation bound to the exact field contents, then
+    /// the synchronous journaled executors. Pending journals
+    /// are surfaced here and recovery is explicit.
+    batch_dialog: bool,
+    batch_mode: BatchMode,
+    batch_apps: String,
+    batch_manifest: String,
+    batch_pubkey: String,
+    batch_artifacts: String,
+    batch_note: String,
+    batch_pending: Option<BatchPending>,
+    /// Explicit `--view batch` demo fixture: labeled preview,
+    /// execution/recovery refuse and nothing persists.
+    batch_demo: bool,
     /// Persisted real state (installed/history/channel/anti-
     /// rollback clock). Preview seed state is never written here.
     state: StoreState,
@@ -248,6 +265,23 @@ struct App {
 
 /// Why a verified download is running, so completion records the
 /// right history (install vs rollback) and honest status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BatchMode {
+    Install,
+    Uninstall,
+}
+
+/// Confirmation for one exact batch input set. Any field edit,
+/// mode switch or dialog close discards it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BatchPending {
+    mode: BatchMode,
+    apps: String,
+    manifest: String,
+    pubkey: String,
+    artifacts: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum DownloadKind {
     Install,
@@ -480,6 +514,15 @@ impl App {
             policy_demo: false,
             rollout_demo: false,
             security_demo: false,
+            batch_dialog: false,
+            batch_mode: BatchMode::Install,
+            batch_apps: String::new(),
+            batch_manifest: String::new(),
+            batch_pubkey: String::new(),
+            batch_artifacts: String::new(),
+            batch_note: String::new(),
+            batch_pending: None,
+            batch_demo: false,
             state,
             persisted,
             state_blocked,
@@ -712,7 +755,7 @@ impl App {
     }
 
     fn scroll_by(&mut self, rows: i32) {
-        if self.channel_dialog || self.view == View::Detail {
+        if self.channel_dialog || self.batch_dialog || self.view == View::Detail {
             return;
         }
         self.scroll_rows = if rows >= 0 {
@@ -791,6 +834,85 @@ impl App {
     /// register, over a disabled Dialog node for the surface.
     fn register_hits(&mut self, w: f32, h: f32) {
         self.hits.clear();
+        if self.batch_dialog {
+            let d = batch_dialog_rect(w, h);
+            self.hits.push_semantic(
+                d,
+                "batch-dialog",
+                HitMeta::button(self.t("batch_title"))
+                    .role(ui::Role::Dialog)
+                    .disabled(true),
+            );
+            for (mode, id, key, r) in batch_mode_buttons(self, w, h) {
+                self.hits.push_semantic(
+                    r,
+                    id,
+                    HitMeta::button(self.t(key))
+                        .role(ui::Role::RadioButton)
+                        .group(self.t("batch_title"))
+                        .selected(self.batch_mode == mode)
+                        .checked(self.batch_mode == mode),
+                );
+            }
+            self.hits.push_semantic(
+                Rect::new(d.x() + 24.0, d.y() + 106.0, d.width() - 48.0, 58.0),
+                "batch-summary",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("batch_title"),
+                    self.batch_summary()
+                ))
+                .role(ui::Role::Label)
+                .disabled(true),
+            );
+            for (id, key, value, r) in batch_fields(self, w, h) {
+                let label = if value.is_empty() {
+                    self.t(key).to_string()
+                } else {
+                    format!("{}: {}", self.t(key), value)
+                };
+                self.hits
+                    .push_semantic(r, id, HitMeta::button(label).role(ui::Role::TextField));
+            }
+            self.hits.push_semantic(
+                Rect::new(
+                    d.x() + 24.0,
+                    d.y() + 414.0,
+                    d.width() - 48.0,
+                    (d.bottom() - 72.0 - (d.y() + 414.0)).max(24.0),
+                ),
+                "batch-note",
+                HitMeta::button(format!("Batch result: {}", self.batch_note))
+                    .role(ui::Role::Label)
+                    .disabled(true),
+            );
+            let (plan_btn, execute_btn, recover_btn, close_btn) = batch_buttons(w, h);
+            self.hits.push_semantic(
+                plan_btn,
+                "batch-plan",
+                HitMeta::button(self.t("batch_plan")),
+            );
+            self.hits.push_semantic(
+                execute_btn,
+                "batch-execute",
+                HitMeta::button(self.batch_execute_label()),
+            );
+            self.hits.push_semantic(
+                recover_btn,
+                "batch-recover",
+                HitMeta::button(format!(
+                    "{}: {}",
+                    self.t("batch_recover"),
+                    self.pending_journal_label()
+                )),
+            );
+            self.hits.push_semantic(
+                close_btn,
+                "batch-close",
+                HitMeta::button(self.t("close")).shortcut("Esc"),
+            );
+            return;
+        }
         if self.channel_dialog {
             let d = channel_dialog_rect(self, w, h);
             self.hits.push_semantic(
@@ -1093,6 +1215,13 @@ impl App {
                     self.hits
                         .push_semantic(btn, "reclaim-library", HitMeta::button(label));
                 }
+                if let Some(btn) = lay.batch_btn {
+                    self.hits.push_semantic(
+                        btn,
+                        "batch-open",
+                        HitMeta::button(self.t("batch_title")).access_key('t'),
+                    );
+                }
                 if self.view == View::Library {
                     if let Some(audit) = &self.library_audit {
                         self.hits.push_semantic(
@@ -1260,6 +1389,20 @@ impl App {
             "policy-skip" => self.skip_selected_offer(),
             "policy-hold" => self.toggle_hold(),
             "policy-clear" => self.clear_policy(),
+            "batch-open" => {
+                self.open_batch_dialog();
+                self.pending_focus = Some("batch-apps".into());
+            }
+            "batch-close" => {
+                self.close_batch_dialog();
+                self.pending_focus = Some("batch-open".into());
+            }
+            "batch-mode:install" => self.set_batch_mode(BatchMode::Install),
+            "batch-mode:uninstall" => self.set_batch_mode(BatchMode::Uninstall),
+            "batch-plan" => self.plan_batch_gui(),
+            "batch-execute" => self.execute_batch_gui(),
+            "batch-recover" => self.recover_batch_gui(),
+            "batch-apps" | "batch-manifest" | "batch-pubkey" | "batch-artifacts" => {}
             "verify-library" => self.verify_library(),
             "reclaim-library" => self.reclaim_library_gui(),
             "rollback-confirm" => self.toggle_rollback_consent(false),
@@ -1312,7 +1455,11 @@ impl App {
     /// becomes the selection (Enter opens its detail).
     fn after_focus_move(&mut self, outcome: A11yKeyOutcome) {
         if let A11yKeyOutcome::Focused(id) = outcome {
-            if id.starts_with("nav:") || id.starts_with("channel:") || id.starts_with("category:") {
+            if id.starts_with("nav:")
+                || id.starts_with("channel:")
+                || id.starts_with("category:")
+                || id.starts_with("batch-mode:")
+            {
                 self.activate(&id);
             } else if let Some(app_id) = id.strip_prefix("app:") {
                 self.selected = app_id.to_string();
@@ -1326,9 +1473,24 @@ impl App {
     /// edits the search, and typing arrives via `Event::Text`.
     fn handle_key(&mut self, key: Key, modifiers: Modifiers) -> bool {
         let search_focused = self.a11y.focused_id() == Some("search");
+        let batch_field: Option<String> = if self.batch_dialog {
+            self.a11y
+                .focused_id()
+                .filter(|id| {
+                    matches!(
+                        *id,
+                        "batch-apps" | "batch-manifest" | "batch-pubkey" | "batch-artifacts"
+                    )
+                })
+                .map(str::to_string)
+        } else {
+            None
+        };
         match key {
             Key::Escape => {
-                if self.channel_dialog {
+                if self.batch_dialog {
+                    self.activate("batch-close");
+                } else if self.channel_dialog {
                     self.activate("channel-close");
                 } else if self.view == View::Detail {
                     self.activate("detail-back");
@@ -1338,9 +1500,15 @@ impl App {
                 true
             }
             Key::Backspace => {
-                let mut query = self.query.clone();
-                query.pop();
-                self.set_query(query);
+                if let Some(id) = batch_field.as_deref() {
+                    let mut value = self.batch_field_value(id).to_string();
+                    value.pop();
+                    self.set_batch_field(id, value);
+                } else if !self.batch_dialog {
+                    let mut query = self.query.clone();
+                    query.pop();
+                    self.set_query(query);
+                }
                 true
             }
             Key::Tab => {
@@ -1366,7 +1534,8 @@ impl App {
             Key::Char(c)
                 if (modifiers.ctrl || modifiers.meta)
                     && c.eq_ignore_ascii_case(&'f')
-                    && !self.channel_dialog =>
+                    && !self.channel_dialog
+                    && !self.batch_dialog =>
             {
                 if self.a11y.focus("search") {
                     self.view = View::Home;
@@ -1378,8 +1547,14 @@ impl App {
             // Caret keys stay with the search field (no caret
             // model: typing appends, Backspace pops); Up/Down
             // still leave it for the lists.
-            Key::Left | Key::Right | Key::Home | Key::End if search_focused => false,
-            Key::PageUp | Key::PageDown if !self.channel_dialog && self.view != View::Detail => {
+            Key::Left | Key::Right | Key::Home | Key::End
+                if search_focused || batch_field.is_some() =>
+            {
+                false
+            }
+            Key::PageUp | Key::PageDown
+                if !self.channel_dialog && !self.batch_dialog && self.view != View::Detail =>
+            {
                 self.scroll_by(if key == Key::PageDown { 3 } else { -3 });
                 true
             }
@@ -1405,6 +1580,13 @@ impl App {
                 self.after_focus_move(outcome);
                 true
             }
+            Key::Enter if batch_field.is_some() => {
+                // Enter in a batch field is the safe dry run,
+                // never the confirming press.
+                self.plan_batch_gui();
+                true
+            }
+            Key::Space if batch_field.is_some() => false,
             Key::Enter if search_focused => {
                 // Enter in search moves to the first match.
                 if let Some(entry) = self.visible().first() {
@@ -1455,7 +1637,15 @@ impl App {
                     }
                 }
                 ui::A11yCommand::SetText { action_id, text } => {
-                    if action_id == "search" && !self.channel_dialog {
+                    if self.batch_dialog
+                        && matches!(
+                            action_id.as_str(),
+                            "batch-apps" | "batch-manifest" | "batch-pubkey" | "batch-artifacts"
+                        )
+                    {
+                        self.set_batch_field(&action_id, text);
+                        self.a11y.focus(&action_id);
+                    } else if action_id == "search" && !self.channel_dialog && !self.batch_dialog {
                         self.set_query(text);
                         self.view = View::Home;
                         self.a11y.focus("search");
@@ -1952,6 +2142,597 @@ impl App {
         self.rollback_consent = None;
         self.channel_dialog = true;
         self.status = "Update channel: switch assessment and rollback policy. Esc closes.".into();
+    }
+
+    // ------------------------------------------------ batch dialog
+    fn batch_demo_active(&self) -> bool {
+        self.batch_demo
+            || self.rollback_demo
+            || self.plan_demo
+            || self.audit_demo
+            || self.policy_demo
+            || self.rollout_demo
+            || self.security_demo
+    }
+
+    fn pending_journals(&self) -> Vec<&'static str> {
+        [
+            ("install", txn_path(&self.home).is_file()),
+            (
+                "install batch",
+                install_batch_txn_path(&self.home).is_file(),
+            ),
+            ("uninstall", uninstall_txn_path(&self.home).is_file()),
+        ]
+        .into_iter()
+        .filter(|(_, present)| *present)
+        .map(|(name, _)| name)
+        .collect()
+    }
+
+    fn pending_journal_label(&self) -> String {
+        let pending = self.pending_journals();
+        if pending.is_empty() {
+            "no pending journals".into()
+        } else {
+            format!("pending journal(s): {}", pending.join(", "))
+        }
+    }
+
+    fn batch_summary(&self) -> String {
+        let state = if self.batch_demo_active() {
+            "preview fixture: execution and recovery refuse, nothing persists".to_string()
+        } else if self.state_blocked {
+            "persisted state file is malformed and will not be overwritten".to_string()
+        } else if self.persisted {
+            format!(
+                "{} persisted installed app(s) in {}",
+                self.state.installed.len(),
+                self.home.display()
+            )
+        } else {
+            format!(
+                "no persisted state yet in {}; preview seed apps are not counted as installed",
+                self.home.display()
+            )
+        };
+        let mode_note = match self.batch_mode {
+            BatchMode::Install => {
+                "signed manifest, public key and one artifact per app to install are required"
+            }
+            BatchMode::Uninstall => {
+                "exact requested apps only; installed dependents block, orphans are kept and named; signed manifest is optional for relations"
+            }
+        };
+        format!(
+            "{state}; {}; {mode_note}; execution is synchronous: plan, confirm, then per-item outcomes (no live progress is invented)",
+            self.pending_journal_label()
+        )
+    }
+
+    fn batch_execute_label(&self) -> &'static str {
+        let armed = self.batch_pending.as_ref() == Some(&self.batch_pending_snapshot());
+        match (self.batch_mode, armed) {
+            (BatchMode::Install, false) => self.t("batch_execute_install"),
+            (BatchMode::Install, true) => self.t("batch_confirm_install"),
+            (BatchMode::Uninstall, false) => self.t("batch_execute_uninstall"),
+            (BatchMode::Uninstall, true) => self.t("batch_confirm_uninstall"),
+        }
+    }
+
+    fn batch_pending_snapshot(&self) -> BatchPending {
+        BatchPending {
+            mode: self.batch_mode,
+            apps: self.batch_apps.clone(),
+            manifest: self.batch_manifest.clone(),
+            pubkey: self.batch_pubkey.clone(),
+            artifacts: self.batch_artifacts.clone(),
+        }
+    }
+
+    fn open_batch_dialog(&mut self) {
+        self.channel_dialog = false;
+        self.rollback_consent = None;
+        self.batch_dialog = true;
+        self.batch_pending = None;
+        if self.batch_note.is_empty() {
+            self.batch_note =
+                "Plan is a dry run. Execute asks for a second confirming press bound to these exact inputs."
+                    .into();
+        }
+        self.status = format!(
+            "{}: {}. Esc closes.",
+            self.t("batch_title"),
+            self.batch_summary()
+        );
+    }
+
+    fn close_batch_dialog(&mut self) {
+        if self.batch_pending.take().is_some() {
+            self.status = "Batch cancelled; nothing was installed or removed.".into();
+        }
+        self.batch_dialog = false;
+    }
+
+    fn set_batch_mode(&mut self, mode: BatchMode) {
+        if self.batch_mode != mode {
+            self.batch_mode = mode;
+            self.batch_pending = None;
+            self.batch_note =
+                "Mode changed; any earlier plan/confirmation was discarded. Plan again.".into();
+            self.status = self.batch_note.clone();
+        }
+    }
+
+    fn batch_field_value(&self, id: &str) -> &str {
+        match id {
+            "batch-apps" => &self.batch_apps,
+            "batch-manifest" => &self.batch_manifest,
+            "batch-pubkey" => &self.batch_pubkey,
+            _ => &self.batch_artifacts,
+        }
+    }
+
+    fn set_batch_field(&mut self, id: &str, value: String) {
+        let value: String = value
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(1024)
+            .collect();
+        match id {
+            "batch-apps" => self.batch_apps = value,
+            "batch-manifest" => self.batch_manifest = value,
+            "batch-pubkey" => self.batch_pubkey = value,
+            "batch-artifacts" => self.batch_artifacts = value,
+            _ => return,
+        }
+        // Confirmation is bound to exact inputs.
+        self.batch_pending = None;
+    }
+
+    fn batch_set_note(&mut self, note: String) {
+        self.status = note.clone();
+        self.batch_note = note;
+    }
+
+    fn parse_batch_apps(&self) -> Result<Vec<String>, String> {
+        let mut apps = Vec::new();
+        for raw in self.batch_apps.split([',', ';']) {
+            let app = raw.trim();
+            if app.is_empty() {
+                continue;
+            }
+            if !valid_app_id(app) {
+                return Err(format!("bad app ID {app:?}"));
+            }
+            if apps.iter().any(|a: &String| a == app) {
+                return Err(format!("duplicate app ID {app}"));
+            }
+            apps.push(app.to_string());
+        }
+        if apps.is_empty() {
+            return Err("enter at least one app ID".into());
+        }
+        Ok(apps)
+    }
+
+    fn parse_batch_artifacts(&self) -> Result<Vec<(String, PathBuf)>, String> {
+        let mut artifacts = Vec::new();
+        for raw in self.batch_artifacts.split(';') {
+            let item = raw.trim();
+            if item.is_empty() {
+                continue;
+            }
+            let (app, path) = item
+                .split_once('=')
+                .ok_or_else(|| format!("bad artifact {item:?} (want app=path)"))?;
+            let app = app.trim();
+            let path = path.trim();
+            if !valid_app_id(app) || path.is_empty() {
+                return Err(format!("bad artifact {item:?} (want app=path)"));
+            }
+            if artifacts.iter().any(|(a, _): &(String, PathBuf)| a == app) {
+                return Err(format!("duplicate artifact for {app}"));
+            }
+            artifacts.push((app.to_string(), PathBuf::from(path)));
+        }
+        Ok(artifacts)
+    }
+
+    /// Load the signed manifest when the mode/fields require or
+    /// offer one. Install requires it; uninstall accepts an
+    /// optional manifest+key pair so signed relations apply.
+    fn batch_manifest(&self) -> Result<Option<Manifest>, String> {
+        let manifest_path = self.batch_manifest.trim();
+        let pubkey_hex = self.batch_pubkey.trim();
+        match self.batch_mode {
+            BatchMode::Install if manifest_path.is_empty() || pubkey_hex.is_empty() => {
+                return Err("batch install needs a signed manifest file and its public key".into());
+            }
+            BatchMode::Uninstall if manifest_path.is_empty() && pubkey_hex.is_empty() => {
+                return Ok(None);
+            }
+            BatchMode::Uninstall if manifest_path.is_empty() || pubkey_hex.is_empty() => {
+                return Err(
+                    "for signed uninstall relations give both manifest file and public key, or neither"
+                        .into(),
+                );
+            }
+            _ => {}
+        }
+        let key = parse_pubkey_hex(pubkey_hex).map_err(|e| e.to_string())?;
+        if let Some(pinned) = STORE_PUBLIC_KEY {
+            if pinned != key {
+                return Err(
+                    "given public key disagrees with the pinned store key; refusing".into(),
+                );
+            }
+        }
+        let manifest = load_signed_manifest_file(std::path::Path::new(manifest_path), &key)
+            .map_err(|e| e.to_string())?;
+        let freshness = cli_manifest_freshness(&manifest)?;
+        if !self.channel.accepts(&Channel::parse(&manifest.channel)) {
+            return Err(format!(
+                "manifest is for the {} channel; current {} channel does not accept it",
+                manifest.channel,
+                self.channel.name()
+            ));
+        }
+        let _ = freshness;
+        Ok(Some(manifest))
+    }
+
+    /// Installed set from disk only. Preview seed state is never
+    /// presented as installed. `None` means no state file yet.
+    fn batch_installed_from_disk(&self) -> Result<Option<Vec<(String, Version)>>, String> {
+        if self.state_blocked {
+            return Err("persisted state file is malformed and will not be overwritten".into());
+        }
+        match load_state(&self.home)? {
+            Some(state) => Ok(Some(state.installed.into_iter().collect())),
+            None => Ok(None),
+        }
+    }
+
+    /// Dry-run plan. Returns (note, can_proceed). Writes nothing.
+    fn batch_plan(&self) -> (String, bool) {
+        if self.batch_demo_active() {
+            return (
+                "Batch preview only: plan shown in the fixture note; execution and recovery refuse and nothing persists."
+                    .into(),
+                false,
+            );
+        }
+        let pending = self.pending_journals();
+        if !pending.is_empty() {
+            return (
+                format!(
+                    "Batch refused: pending journal(s) ({}); recover journals first, nothing was changed",
+                    pending.join(", ")
+                ),
+                false,
+            );
+        }
+        let requested = match self.parse_batch_apps() {
+            Ok(v) => v,
+            Err(e) => return (format!("Batch plan refused: {e}"), false),
+        };
+        let installed_disk = match self.batch_installed_from_disk() {
+            Ok(v) => v,
+            Err(e) => return (format!("Batch plan refused: {e}"), false),
+        };
+        match self.batch_mode {
+            BatchMode::Install => {
+                let manifest = match self.batch_manifest() {
+                    Ok(Some(m)) => m,
+                    Ok(None) => {
+                        return (
+                            "Batch plan refused: signed manifest is required".into(),
+                            false,
+                        )
+                    }
+                    Err(e) => return (format!("Batch plan refused: {e}"), false),
+                };
+                let artifacts = match self.parse_batch_artifacts() {
+                    Ok(v) => v,
+                    Err(e) => return (format!("Batch plan refused: {e}"), false),
+                };
+                let installed = installed_disk.unwrap_or_default();
+                let full = resolve_install_full(
+                    &requested,
+                    &relations_from_manifest(&manifest),
+                    &ranged_relations_from_manifest(&manifest),
+                    &manifest.entries,
+                    &installed,
+                    &OptionalPolicy::new(),
+                );
+                let mut lines = format_resolution_plan(&full.plan, None);
+                lines.extend(format_skipped(&full.skipped));
+                let needed: Vec<&str> = full
+                    .plan
+                    .ordered
+                    .iter()
+                    .filter(|a| a.action != ResolveAction::AlreadySatisfied)
+                    .map(|a| a.app_id.as_str())
+                    .collect();
+                let mut artifact_ok = true;
+                for app in &needed {
+                    if !artifacts.iter().any(|(a, _)| a == app) {
+                        lines.push(format!(
+                            "blocked: missing artifact for {app} (want {app}=path)"
+                        ));
+                        artifact_ok = false;
+                    }
+                }
+                for (app, _) in &artifacts {
+                    if !needed.contains(&app.as_str()) {
+                        lines.push(format!(
+                            "blocked: artifact for {app} is not needed by this plan"
+                        ));
+                        artifact_ok = false;
+                    }
+                }
+                let can = full.can_proceed() && artifact_ok;
+                if !can {
+                    lines.push("batch plan blocked: nothing was installed or removed".into());
+                }
+                (lines.join("; "), can)
+            }
+            BatchMode::Uninstall => {
+                let Some(installed) = installed_disk else {
+                    return (
+                        "Batch plan refused: no persisted store state; nothing is installed (preview seed is not counted)"
+                            .into(),
+                        false,
+                    );
+                };
+                let manifest = match self.batch_manifest() {
+                    Ok(m) => m,
+                    Err(e) => return (format!("Batch plan refused: {e}"), false),
+                };
+                let (relations, ranged, relation_note) = match &manifest {
+                    Some(m) => (
+                        relations_from_manifest(m),
+                        ranged_relations_from_manifest(m),
+                        "signed relations applied",
+                    ),
+                    None => (
+                        Vec::new(),
+                        Vec::new(),
+                        "no signed manifest given: signed relations unknown, exact requested apps only",
+                    ),
+                };
+                let plan = plan_uninstall(
+                    &requested,
+                    &installed,
+                    &relations,
+                    &ranged,
+                    &UninstallPolicy::default(),
+                );
+                let can = plan.can_proceed();
+                let mut note = format!(
+                    "{}; {relation_note}",
+                    plan.report_text().replace('\n', "; ")
+                );
+                if !can {
+                    note.push_str("; batch plan blocked: nothing was removed");
+                }
+                (note, can)
+            }
+        }
+    }
+
+    fn plan_batch_gui(&mut self) {
+        self.batch_pending = None;
+        let (note, _) = self.batch_plan();
+        self.batch_set_note(note);
+    }
+
+    fn resync_after_batch(&mut self) -> Option<String> {
+        self.library_audit = None;
+        self.reclaim_armed = false;
+        match load_state(&self.home) {
+            Ok(Some(state)) => {
+                self.channel = state.channel.clone();
+                self.state = state;
+                self.persisted = true;
+                self.state_blocked = false;
+                let mut store = Store::new();
+                for (id, version) in &self.state.installed {
+                    store.set_installed(id, version.clone());
+                }
+                self.store = store;
+                None
+            }
+            Ok(None) => {
+                // A real batch/recovery ran but no state file
+                // remains: show the real empty state, never the
+                // preview seed.
+                self.state = StoreState::default();
+                self.persisted = true;
+                self.state_blocked = false;
+                self.store = Store::new();
+                None
+            }
+            Err(e) => {
+                self.state_blocked = true;
+                Some(format!(
+                    "GUI state reload failed ({e}); disk result above stands, restart after resolving the state file"
+                ))
+            }
+        }
+    }
+
+    fn execute_batch_gui(&mut self) {
+        if self.batch_demo_active() {
+            self.batch_pending = None;
+            self.batch_set_note(
+                "Batch preview only: nothing was installed, removed, or persisted.".into(),
+            );
+            return;
+        }
+        let snapshot = self.batch_pending_snapshot();
+        if self.batch_pending.as_ref() != Some(&snapshot) {
+            // First press: re-plan from current inputs and arm
+            // confirmation only for a proceedable plan.
+            let (note, can) = self.batch_plan();
+            if can {
+                self.batch_pending = Some(snapshot);
+                self.batch_set_note(format!(
+                    "{note}; press Confirm to execute exactly this batch (editing any field cancels confirmation)"
+                ));
+            } else {
+                self.batch_pending = None;
+                self.batch_set_note(note);
+            }
+            return;
+        }
+        // Confirming press: re-validate, never trust stale text.
+        let (note, can) = self.batch_plan();
+        if !can {
+            self.batch_pending = None;
+            self.batch_set_note(note);
+            return;
+        }
+        self.batch_pending = None;
+        let requested = match self.parse_batch_apps() {
+            Ok(v) => v,
+            Err(e) => {
+                self.batch_set_note(format!("Batch refused: {e}"));
+                return;
+            }
+        };
+        let result: Result<String, String> = match self.batch_mode {
+            BatchMode::Install => (|| {
+                let manifest = self
+                    .batch_manifest()?
+                    .ok_or_else(|| "signed manifest is required".to_string())?;
+                let artifacts = self.parse_batch_artifacts()?;
+                let report = execute_install_batch(
+                    &self.home,
+                    &requested,
+                    &manifest,
+                    &relations_from_manifest(&manifest),
+                    &ranged_relations_from_manifest(&manifest),
+                    &OptionalPolicy::new(),
+                    &artifacts,
+                    now_unix(),
+                )?;
+                Ok(report.report_text().replace('\n', "; "))
+            })(),
+            BatchMode::Uninstall => (|| {
+                let manifest = self.batch_manifest()?;
+                let (relations, ranged) = match &manifest {
+                    Some(m) => (
+                        relations_from_manifest(m),
+                        ranged_relations_from_manifest(m),
+                    ),
+                    None => (Vec::new(), Vec::new()),
+                };
+                let report = execute_uninstall_batch(
+                    &self.home,
+                    &requested,
+                    &relations,
+                    &ranged,
+                    &UninstallPolicy::default(),
+                    now_unix(),
+                )?;
+                Ok(report.report_text().replace('\n', "; "))
+            })(),
+        };
+        match result {
+            Ok(report) => {
+                let reload = self.resync_after_batch();
+                let mut note = format!("Batch complete: {report}");
+                if let Some(extra) = reload {
+                    note.push_str("; ");
+                    note.push_str(&extra);
+                }
+                self.batch_set_note(note);
+            }
+            Err(e) => {
+                // Executor refusals keep journals where the
+                // engine says so; surface that honestly and
+                // resync whatever disk state now holds.
+                let reload = self.resync_after_batch();
+                let mut note = format!(
+                    "Batch failed/refused: {e}; {}",
+                    self.pending_journal_label()
+                );
+                if let Some(extra) = reload {
+                    note.push_str("; ");
+                    note.push_str(&extra);
+                }
+                self.batch_set_note(note);
+            }
+        }
+    }
+
+    fn recover_batch_gui(&mut self) {
+        self.batch_pending = None;
+        if self.batch_demo_active() {
+            self.batch_set_note(
+                "Batch preview only: journal recovery refused and nothing persists.".into(),
+            );
+            return;
+        }
+        let pending = self.pending_journals();
+        let note = match pending.as_slice() {
+            [] => "Journal recovery: no pending journals; nothing was changed.".to_string(),
+            ["install"] => match recover_installs(&self.home, now_unix()) {
+                Ok((report, _)) => format!("Journal recovery: {}", report.summary()),
+                Err(e) => format!("Journal recovery failed: {e}; journal kept"),
+            },
+            ["install batch"] => match recover_install_batch(&self.home, now_unix()) {
+                Ok(report) => format!(
+                    "Journal recovery: {}",
+                    report.report_text().replace('\n', "; ")
+                ),
+                Err(e) => format!("Journal recovery failed: {e}; journal kept"),
+            },
+            ["uninstall"] => match recover_uninstalls(&self.home, now_unix()) {
+                Ok(report) => format!(
+                    "Journal recovery: {}",
+                    report.report_text().replace('\n', "; ")
+                ),
+                Err(e) => format!("Journal recovery failed: {e}; journal kept"),
+            },
+            many => format!(
+                "Journal recovery refused: multiple pending journals ({}); none recovered, all kept for a human decision",
+                many.join(", ")
+            ),
+        };
+        let reload = if pending.len() == 1 {
+            self.resync_after_batch()
+        } else {
+            None
+        };
+        let mut note = note;
+        if let Some(extra) = reload {
+            note.push_str("; ");
+            note.push_str(&extra);
+        }
+        self.batch_set_note(note);
+    }
+
+    /// Explicit demo fixture (`--view batch`, screenshot QA):
+    /// labeled in-memory plan; execution/recovery refuse.
+    fn seed_batch_demo(&mut self) {
+        self.persisted = false;
+        self.state_blocked = false;
+        self.batch_demo = true;
+        self.view = View::Updates;
+        self.batch_dialog = true;
+        self.batch_mode = BatchMode::Install;
+        self.batch_apps = "com.crabbyfiles.files, com.crabbyfiles.notes".into();
+        self.batch_manifest = "signed-manifest.txt (preview fixture)".into();
+        self.batch_pubkey = "test public key (preview fixture)".into();
+        self.batch_artifacts =
+            "com.crabbyfiles.files=files.bin; com.crabbyfiles.notes=notes.bin".into();
+        self.batch_note = "Preview plan: resolve com.crabbyfiles.files Install v0.1.4; resolve com.crabbyfiles.notes Install v0.2.0; plan only: nothing was downloaded, installed or removed; execution refuses in preview".into();
+        self.status =
+            "Demo batch preview (in-memory only): execution and recovery refuse, nothing persists"
+                .into();
     }
 
     /// Execute the offered rollback after both acknowledgements.
@@ -3175,6 +3956,7 @@ struct Layout {
     channel_btn: Option<Rect>,
     verify_btn: Option<Rect>,
     reclaim_btn: Option<Rect>,
+    batch_btn: Option<Rect>,
 }
 
 /// Height of the Library audit panel when an audit has run
@@ -3218,6 +4000,7 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
     let mut channel_btn = None;
     let mut verify_btn = None;
     let mut reclaim_btn = None;
+    let mut batch_btn = None;
     let mut scroll_up = None;
     let mut scroll_down = None;
     let mut scroll_range = (0usize, 0usize, 0usize);
@@ -3264,6 +4047,7 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
             verify_btn = Some(Rect::new(cx + cw - 364.0, top_h() + 12.0, 176.0, 34.0));
             reclaim_btn = Some(Rect::new(cx + cw - 176.0, top_h() + 12.0, 176.0, 34.0));
         }
+        batch_btn = Some(Rect::new(cx + cw - 552.0, top_h() + 12.0, 176.0, 34.0));
         let top = top_h() + 14.0 + 44.0 + audit_panel_h(app);
         let visible = app.visible();
         let total = visible.len();
@@ -3299,6 +4083,7 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         channel_btn,
         verify_btn,
         reclaim_btn,
+        batch_btn,
     }
 }
 
@@ -3556,6 +4341,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     if app.channel_dialog {
         draw_channel_dialog(app, text, &mut p, w, h);
     }
+    if app.batch_dialog {
+        draw_batch_dialog(app, text, &mut p, w, h);
+    }
     // One registry for pointer/keyboard/AT: sync, ring, publish.
     app.sync_a11y(w, h);
     let suite_pal = app.a11y.palette(app.theme.kind);
@@ -3812,6 +4600,176 @@ fn draw_channel_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) 
     );
 }
 
+fn batch_dialog_rect(w: f32, h: f32) -> Rect {
+    let dw = (w - 120.0).min(820.0).max(320.0);
+    let dh = (h - 60.0).min(640.0).max(420.0);
+    Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
+}
+
+fn batch_mode_buttons(
+    _app: &App,
+    w: f32,
+    h: f32,
+) -> Vec<(BatchMode, &'static str, &'static str, Rect)> {
+    let d = batch_dialog_rect(w, h);
+    vec![
+        (
+            BatchMode::Install,
+            "batch-mode:install",
+            "batch_install",
+            Rect::new(d.x() + 24.0, d.y() + 58.0, 150.0, 36.0),
+        ),
+        (
+            BatchMode::Uninstall,
+            "batch-mode:uninstall",
+            "batch_uninstall",
+            Rect::new(d.x() + 186.0, d.y() + 58.0, 150.0, 36.0),
+        ),
+    ]
+}
+
+fn batch_fields(app: &App, w: f32, h: f32) -> Vec<(&'static str, &'static str, String, Rect)> {
+    let d = batch_dialog_rect(w, h);
+    let mut fields = vec![
+        (
+            "batch-apps",
+            "batch_apps",
+            app.batch_apps.clone(),
+            Rect::new(d.x() + 24.0, d.y() + 188.0, d.width() - 48.0, 34.0),
+        ),
+        (
+            "batch-manifest",
+            "batch_manifest",
+            app.batch_manifest.clone(),
+            Rect::new(d.x() + 24.0, d.y() + 246.0, d.width() - 48.0, 34.0),
+        ),
+        (
+            "batch-pubkey",
+            "batch_pubkey",
+            app.batch_pubkey.clone(),
+            Rect::new(d.x() + 24.0, d.y() + 304.0, d.width() - 48.0, 34.0),
+        ),
+    ];
+    if app.batch_mode == BatchMode::Install {
+        fields.push((
+            "batch-artifacts",
+            "batch_artifacts",
+            app.batch_artifacts.clone(),
+            Rect::new(d.x() + 24.0, d.y() + 362.0, d.width() - 48.0, 34.0),
+        ));
+    }
+    fields
+}
+
+fn batch_buttons(w: f32, h: f32) -> (Rect, Rect, Rect, Rect) {
+    let d = batch_dialog_rect(w, h);
+    let y = d.bottom() - 56.0;
+    (
+        Rect::new(d.x() + 24.0, y, 130.0, 36.0),
+        Rect::new(d.x() + 166.0, y, 200.0, 36.0),
+        Rect::new(d.x() + 378.0, y, 190.0, 36.0),
+        Rect::new(d.right() - 134.0, y, 110.0, 36.0),
+    )
+}
+
+fn draw_batch_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let theme = &app.theme;
+    let pal = app.a11y.palette(theme.kind);
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let d = batch_dialog_rect(w, h);
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    // Modal surfaces are opaque in every theme, including Glass.
+    p.rounded_rect(d, 16.0, pal.paper);
+    p.border(d, 16.0, 1.0, pal.border);
+    text.draw(
+        p,
+        app.t("batch_title"),
+        d.x() + 24.0,
+        d.y() + 42.0,
+        19.0,
+        theme.text,
+    );
+    text.draw_right(
+        p,
+        app.t("esc_close"),
+        d.right() - 24.0,
+        d.y() + 42.0,
+        12.0,
+        theme.text_muted,
+    );
+    for (mode, _, key, r) in batch_mode_buttons(app, w, h) {
+        draw_button(p, text, app, r, app.t(key), app.batch_mode == mode);
+    }
+    for (i, line) in text
+        .wrap(&app.batch_summary(), 12.5, d.width() - 48.0, 3)
+        .iter()
+        .enumerate()
+    {
+        text.draw(
+            p,
+            line,
+            d.x() + 24.0,
+            d.y() + 122.0 + i as f32 * 17.0,
+            12.5,
+            theme.text_muted,
+        );
+    }
+    for (_, key, value, r) in batch_fields(app, w, h) {
+        text.draw(p, app.t(key), r.x(), r.y() - 8.0, 12.0, theme.text_muted);
+        p.rounded_rect(r, 6.0, theme.content);
+        p.border(r, 6.0, 1.0, theme.border);
+        let shown = if value.is_empty() {
+            String::new()
+        } else {
+            text.wrap(&value, 12.5, r.width() - 24.0, 1).join("")
+        };
+        text.draw(p, &shown, r.x() + 12.0, r.y() + 22.0, 12.5, theme.text);
+    }
+    if app.batch_mode == BatchMode::Uninstall {
+        text.draw(
+            p,
+            "Artifacts are not used for uninstall; signed manifest fields above are optional.",
+            d.x() + 24.0,
+            d.y() + 384.0,
+            12.5,
+            theme.text_muted,
+        );
+    }
+    for (i, line) in text
+        .wrap(&app.batch_note, 12.5, d.width() - 48.0, 7)
+        .iter()
+        .enumerate()
+    {
+        text.draw(
+            p,
+            line,
+            d.x() + 24.0,
+            d.y() + 432.0 + i as f32 * 17.0,
+            12.5,
+            theme.text,
+        );
+    }
+    let (plan_btn, execute_btn, recover_btn, close_btn) = batch_buttons(w, h);
+    draw_button(p, text, app, plan_btn, app.t("batch_plan"), false);
+    let armed = app.batch_pending.as_ref() == Some(&app.batch_pending_snapshot());
+    draw_button(p, text, app, execute_btn, app.batch_execute_label(), armed);
+    draw_button(
+        p,
+        text,
+        app,
+        recover_btn,
+        app.t("batch_recover"),
+        !app.pending_journals().is_empty(),
+    );
+    draw_button(p, text, app, close_btn, app.t("close"), false);
+}
+
 fn draw_home(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw: f32) {
     let theme = &app.theme;
     // hero band
@@ -3956,6 +4914,9 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
         _ => (app.t("nav_library"), app.t("nothing_installed")),
     };
     text.draw(p, title, cx, top_h() + 40.0, 22.0, theme.text);
+    if let Some(btn) = lay.batch_btn {
+        draw_button(p, text, app, btn, app.t("batch"), false);
+    }
     if let Some(btn) = lay.check_updates {
         draw_button(
             p,
@@ -4471,7 +5432,9 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         None => {
             // Click outside the modal dialog dismisses it
             // (legacy); consent is discarded, nothing runs.
-            if app.channel_dialog {
+            if app.batch_dialog {
+                app.activate("batch-close");
+            } else if app.channel_dialog {
                 app.activate("channel-close");
             }
         }
@@ -4486,7 +5449,7 @@ production store server or signing key exists yet)
 
 Usage:
   crabby-store [--theme light|dark|glass] [--locale en|es|fr|de]
-  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security]
+  crabby-store --render out.png [--theme light|dark|glass] [--view home|updates|library|detail|channel|rollback|plan|audit|policy|rollout|security|batch]
   crabby-store --once
   crabby-store --check-updates [--installed <app-id>=<version> ...]
   crabby-store --history [--home <dir>] [--app-id <id>]
@@ -6356,6 +7319,7 @@ fn main() {
                     Some("policy") => View::Updates,
                     Some("rollout") => View::Updates,
                     Some("security") => View::Updates,
+                    Some("batch") => View::Updates,
                     other => {
                         eprintln!("crabby-store: unknown view {other:?}");
                         std::process::exit(2);
@@ -6485,6 +7449,9 @@ fn main() {
         // nothing persists (see `seed_security_demo`).
         app.seed_security_demo();
     }
+    if args.iter().any(|a| a == "batch") {
+        app.seed_batch_demo();
+    }
     if args.iter().any(|a| a == "rollback") {
         // Labeled demo fixture only; execution refuses and
         // nothing persists (see `seed_rollback_demo`).
@@ -6572,10 +7539,18 @@ fn main() {
                 app.scroll_by(rows);
             }
             Some(Event::Text(s)) => {
-                // Legacy: typing filters from Home. Typing with
-                // the search field focused brings Home forward;
-                // the modal dialog swallows text.
-                if !app.channel_dialog
+                if app.batch_dialog {
+                    if let Some(id) = app.a11y.focused_id().map(str::to_string).filter(|id| {
+                        matches!(
+                            id.as_str(),
+                            "batch-apps" | "batch-manifest" | "batch-pubkey" | "batch-artifacts"
+                        )
+                    }) {
+                        let value = format!("{}{s}", app.batch_field_value(&id));
+                        app.set_batch_field(&id, value);
+                    }
+                    // Modal batch dialog swallows other text.
+                } else if !app.channel_dialog
                     && (app.view == View::Home || app.a11y.focused_id() == Some("search"))
                 {
                     app.view = View::Home;
@@ -8026,6 +9001,170 @@ mod gui_wiring_tests {
         let note = app.abort_or_recover("com.crabbyfiles.files", Some(&v("0.1.5")));
         assert!(note.is_empty(), "{note}");
         assert!(pending_txn(&dir).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn leap26_batch_dialog_install_uninstall_recovery_and_demo_refusal() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-store-batch-dialog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let v = |s: &str| Version::parse(s).unwrap();
+        let bytes: &[u8] = b"files-batch-bytes";
+        let artifact = dir.join("files.bin");
+        std::fs::write(&artifact, bytes).unwrap();
+        let manifest = Manifest {
+            channel: "stable".into(),
+            generated_at: "2026-12-16T00:00:00Z".into(),
+            expires_at: None,
+            rollout_percent: None,
+            entries: vec![ManifestEntry {
+                app_id: "com.crabbyfiles.files".into(),
+                version: v("0.1.4"),
+                size_bytes: bytes.len() as u64,
+                sha256_hex: hex_encode(&foundation::crypto::sha256(bytes)),
+                url: "https://example.invalid/files.bin".into(),
+                release_notes: String::new(),
+                deltas: Vec::new(),
+                security_floor: None,
+                revoked: Vec::new(),
+                depends_on: Vec::new(),
+                conflicts_with: Vec::new(),
+                range_relations: Vec::new(),
+            }],
+        };
+        let signed = SignedManifest::sign(manifest, &TEST_SEED).unwrap();
+        let manifest_path = dir.join("manifest.txt");
+        std::fs::write(&manifest_path, signed.to_text()).unwrap();
+        let pubkey = hex_encode(&foundation::verify::ed25519_public_key(&TEST_SEED));
+
+        for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
+            let mut app = App::with_home(suite::theme_for(kind), dir.clone());
+            app.view = View::Updates;
+            drawn(&mut app);
+            assert!(app.hits.entries().any(|(_, id, _)| id == "batch-open"));
+            app.activate("batch-open");
+            drawn(&mut app);
+            assert!(app.hits.entries().any(|(_, id, _)| id == "batch-apps"));
+            assert!(!app.hits.entries().any(|(_, id, _)| id == "check-updates"));
+            app.activate("batch-close");
+            app.view = View::Library;
+            drawn(&mut app);
+            assert!(app.hits.entries().any(|(_, id, _)| id == "batch-open"));
+        }
+
+        let mut app = App::with_home(suite::theme_for(ThemeKind::Light), dir.clone());
+        app.view = View::Updates;
+        app.activate("batch-open");
+        app.set_batch_field("batch-apps", "com.crabbyfiles.files".into());
+        app.set_batch_field(
+            "batch-manifest",
+            manifest_path.to_string_lossy().into_owned(),
+        );
+        app.set_batch_field("batch-pubkey", pubkey.clone());
+        app.set_batch_field(
+            "batch-artifacts",
+            format!("com.crabbyfiles.files={}", artifact.display()),
+        );
+        app.activate("batch-plan");
+        assert!(app.status.contains("plan only"), "{}", app.status);
+        assert!(!state_path(&dir).exists(), "plan writes nothing");
+        app.activate("batch-execute");
+        assert!(app.batch_pending.is_some(), "{}", app.status);
+        assert!(!state_path(&dir).exists(), "first press only arms");
+        // Editing cancels confirmation.
+        app.set_batch_field("batch-apps", "com.crabbyfiles.files".into());
+        assert!(app.batch_pending.is_none());
+        app.activate("batch-execute");
+        app.activate("batch-execute");
+        assert!(
+            app.status.contains("installed com.crabbyfiles.files"),
+            "{}",
+            app.status
+        );
+        assert_eq!(
+            app.store
+                .state("com.crabbyfiles.files")
+                .installed_version()
+                .map(|x| x.raw.as_str()),
+            Some("0.1.4")
+        );
+        assert!(dir
+            .join("install/com.crabbyfiles.files/0.1.4/artifact.bin")
+            .is_file());
+
+        // Uninstall mode hides artifacts, plan writes nothing,
+        // confirm removes artifact + record and resyncs GUI.
+        app.activate("batch-mode:uninstall");
+        drawn(&mut app);
+        assert!(!app.hits.entries().any(|(_, id, _)| id == "batch-artifacts"));
+        app.activate("batch-plan");
+        assert!(app.status.contains("uninstall plan"), "{}", app.status);
+        assert!(load_state(&dir)
+            .unwrap()
+            .unwrap()
+            .installed
+            .contains_key("com.crabbyfiles.files"));
+        app.activate("batch-execute");
+        assert!(app.batch_pending.is_some(), "{}", app.status);
+        app.activate("batch-execute");
+        assert!(
+            app.status.contains("removed com.crabbyfiles.files"),
+            "{}",
+            app.status
+        );
+        assert_eq!(
+            app.store.state("com.crabbyfiles.files"),
+            InstallState::NotInstalled
+        );
+        assert!(load_state(&dir).unwrap().unwrap().installed.is_empty());
+
+        // One pending journal is surfaced and explicitly
+        // recovered; plan refuses while it is pending.
+        let mut state = StoreState::default();
+        state.record_install("com.crabbyfiles.files", v("0.1.4"), 100);
+        save_state(&dir, &state).unwrap();
+        let artifact_dir = dir.join("install/com.crabbyfiles.files/0.1.4");
+        std::fs::create_dir_all(&artifact_dir).unwrap();
+        std::fs::write(artifact_dir.join("artifact.bin"), bytes).unwrap();
+        let txn = UninstallTxn {
+            started_unix: 200,
+            removals: vec![("com.crabbyfiles.files".into(), v("0.1.4"))],
+        };
+        std::fs::write(uninstall_txn_path(&dir), txn.encode()).unwrap();
+        app.activate("batch-plan");
+        assert!(app.status.contains("pending journal"), "{}", app.status);
+        assert!(app.batch_pending.is_none());
+        app.activate("batch-recover");
+        assert!(app.status.contains("Journal recovery"), "{}", app.status);
+        assert!(!uninstall_txn_path(&dir).exists());
+        assert!(load_state(&dir).unwrap().unwrap().installed.is_empty());
+
+        // Multiple journals: recover none, keep both.
+        std::fs::write(uninstall_txn_path(&dir), txn.encode()).unwrap();
+        std::fs::write(install_batch_txn_path(&dir), "pending\n").unwrap();
+        app.activate("batch-recover");
+        assert!(
+            app.status.contains("multiple pending journals"),
+            "{}",
+            app.status
+        );
+        assert!(uninstall_txn_path(&dir).exists());
+        assert!(install_batch_txn_path(&dir).exists());
+        let _ = std::fs::remove_file(uninstall_txn_path(&dir));
+        let _ = std::fs::remove_file(install_batch_txn_path(&dir));
+
+        // Demo fixture refuses execution/recovery, persists none.
+        let demo_dir = dir.join("demo-home");
+        let mut demo = App::with_home(suite::theme_for(ThemeKind::Glass), demo_dir.clone());
+        demo.seed_batch_demo();
+        drawn(&mut demo);
+        assert!(demo.hits.entries().any(|(_, id, _)| id == "batch-execute"));
+        demo.activate("batch-execute");
+        assert!(demo.status.contains("preview only"), "{}", demo.status);
+        demo.activate("batch-recover");
+        assert!(demo.status.contains("preview only"), "{}", demo.status);
+        assert!(!state_path(&demo_dir).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

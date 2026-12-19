@@ -2161,3 +2161,26 @@ app, the testing still owed before the app can be called done.
       appearing in the other), per-volume .Trash-<uid> on a
       real removable mount, Windows/macOS bin listing proof
       on real hardware (parsers are fixture-proven only)
+
+## Backup + Office + Store Leap-26 (2026-12-18, chief lane 4/5)
+- [ ] Office: Excel + LibreOffice recalculation/acceptance of
+      literal `@` and `A1#` export, `_xlfn.RANDARRAY`,
+      `COM.MICROSOFT.RANDARRAY`, LINEST stats block, and
+      `_xlfn.SINGLE`/`_xlfn.ANCHORARRAY` import fixtures from
+      real Excel/LibreOffice producers (headless model tests
+      only so far); real Windows/Mac/high-DPI Sheets input +
+      spill/pivot rendering proof
+- [ ] Backup: Manage dialog with a real screen reader;
+      key ceremony on real Windows/Mac (non-Unix seed
+      generation refuses honestly today) and high-DPI;
+      shared-store migration/GC + orchestration confirm-run
+      against real multi-job destinations
+- [ ] Store: batch dialog with a real screen reader and on
+      real Windows/Mac/high-DPI; batch install/uninstall
+      against a real signed production manifest/server when
+      one exists (none yet); synchronous execution means no
+      live progress/cancel proof is claimed
+- [ ] Agent bus: Leap-26 backup/store/office verbs through
+      a real host session (grants + confirmation tokens +
+      approver plans) against real jobs/store home; unit
+      dispatch + catalog pin only so far

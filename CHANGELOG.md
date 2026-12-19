@@ -7,6 +7,38 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Backup + Office + Store Leap-26 (2026-12-18)
+- **Office Sheets**: implicit intersection (`@` + legacy
+  scalar context), broadcast `#N/A` padding, omitted `,,`
+  arguments, cross-sheet `A1#`, bare range/name anchors,
+  lazy array branches, RAND/RANDBETWEEN/RANDARRAY
+  (volatile coherent SplitMix stream; not a crypto RNG),
+  LINEST with Excel stats block (collinear x refuses
+  `#NUM!`), `_xlfn.SINGLE`/`ANCHORARRAY` import mapping,
+  and agent `sheets.pivot_materialise` (plan/confirm,
+  overwrite refused whole; still no live pivotTable part).
+  Spill/pivot Light/Dark/Glass screenshots added.
+- **Backup**: Manage dialog (Keys/Shared store/
+  Orchestration, EN/ES/DE/FR chrome) — key generate/rotate
+  ceremony (two-step, owner-only seed, re-sign, jobs file
+  last, old seed untouched), verify signatures,
+  shared-store migration/GC and orchestration plan/
+  confirm-run, all fingerprint/confirmation bound.
+  Manage Light/Dark/Glass screenshots added.
+- **Store**: GUI batch install/uninstall dialog (plan
+  dry-run, confirmation bound to exact inputs, synchronous
+  journaled executors, honest per-item outcomes, no
+  invented progress, signed-manifest gates, disk-only
+  installed state, pending journals surfaced with explicit
+  single-journal recovery). Batch Light/Dark/Glass
+  screenshots added. Agent-bus registration landed for
+  all three apps (catalog pin 691 -> 721 measured,
+  incl. 8 auto-counted base drift): backup daemon/
+  orchestration/repair/shared-store/service/verify,
+  store remote/batch/on-disk/recovery, office pivot
+  read/materialise; executors confirmation-gated with
+  approver plans, host opt-ins refuse honestly.
+
 ### Session input-device activity (2026-12-18)
 - **Opt-in, metadata-only input activity for
   `crabby-shell session-services`**: new

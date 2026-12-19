@@ -633,6 +633,20 @@ const CATALOG: &[(&str, &str, &str, &str, &str)] = &[
     ("journal_hold_set", "Updates held", "Actualizaciones en espera", "Mises à jour suspendues", "Updates angehalten"),
     ("journal_hold_cleared", "Hold cleared", "Espera eliminada", "Suspension levée", "Anhalten aufgehoben"),
     ("journal_policy_cleared", "Update policy cleared", "Política de actualización eliminada", "Politique de mise à jour effacée", "Update-Richtlinie gelöscht"),
+    ("batch", "Batch...", "Lote...", "Lot...", "Stapel..."),
+    ("batch_title", "Batch install / uninstall", "Instalación / desinstalación por lote", "Installation / désinstallation par lot", "Stapelinstallation / -deinstallation"),
+    ("batch_install", "Install", "Instalar", "Installer", "Installieren"),
+    ("batch_uninstall", "Uninstall", "Desinstalar", "Désinstaller", "Deinstallieren"),
+    ("batch_apps", "App IDs (comma-separated)", "IDs de aplicaciones (separados por comas)", "IDs d'applications (séparés par des virgules)", "App-IDs (durch Kommas getrennt)"),
+    ("batch_manifest", "Signed manifest file", "Archivo de manifiesto firmado", "Fichier de manifeste signé", "Signierte Manifestdatei"),
+    ("batch_pubkey", "Public key (64 hex)", "Clave pública (64 hex)", "Clé publique (64 hex)", "Öffentlicher Schlüssel (64 Hex)"),
+    ("batch_artifacts", "Artifacts (app=path; app=path)", "Artefactos (app=ruta; app=ruta)", "Artefacts (app=chemin ; app=chemin)", "Artefakte (App=Pfad; App=Pfad)"),
+    ("batch_plan", "Plan", "Planificar", "Planifier", "Planen"),
+    ("batch_execute_install", "Install batch...", "Instalar lote...", "Installer le lot...", "Stapel installieren..."),
+    ("batch_confirm_install", "Confirm install", "Confirmar instalación", "Confirmer l'installation", "Installation bestätigen"),
+    ("batch_execute_uninstall", "Uninstall batch...", "Desinstalar lote...", "Désinstaller le lot...", "Stapel deinstallieren..."),
+    ("batch_confirm_uninstall", "Confirm uninstall", "Confirmar desinstalación", "Confirmer la désinstallation", "Deinstallation bestätigen"),
+    ("batch_recover", "Recover journals", "Recuperar diarios", "Récupérer les journaux", "Journale wiederherstellen"),
 ];
 
 /// Translate a catalog key. Unknown keys return the key itself

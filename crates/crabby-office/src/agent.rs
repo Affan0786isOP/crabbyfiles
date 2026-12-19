@@ -14,7 +14,7 @@
 use crate::compare::{compare_documents, plan_merge, MergePolicy};
 use crate::history::{decode_entries, plan_history, recovery_candidate, HistoryPolicy};
 use crate::lint::{lint_all, LintPolicy};
-use crate::pivot::{parse_pivot_spec, pivot_from_sheet, sheet_headers};
+use crate::pivot::{parse_pivot_spec, pivot_from_sheet, sheet_headers, write_pivot_to_sheet};
 use crate::sheet::{recalc_workbook, CellAddr, Sheet};
 use crate::slides::{Deck, Layout};
 use crate::writer::{Document, Paragraph};
@@ -108,6 +108,24 @@ pub enum OfficeAction {
         range: String,
         spec: String,
     },
+    /// Leap-26 pivot materialise (write): build the pivot
+    /// and write it into an existing target sheet at
+    /// `target_addr`. Two-step like the other destructive
+    /// surfaces: `confirm: false` returns the plan (target
+    /// rectangle, dimensions, overwrite verdict) and writes
+    /// nothing; `confirm: true` writes, refusing whole when
+    /// the target rectangle holds stored content. Needs
+    /// [`Capability::ReadWrite`] either way, so a read-only
+    /// session cannot even plan a write. Values are
+    /// materialised, not a live pivotTable part.
+    SheetPivotMaterialise {
+        sheet: usize,
+        range: String,
+        spec: String,
+        target_sheet: usize,
+        target_addr: String,
+        confirm: bool,
+    },
     LintPlan,
 }
 
@@ -118,6 +136,7 @@ impl OfficeAction {
             Self::WriterAppendParagraph { .. }
                 | Self::WriterReplaceAll { .. }
                 | Self::SheetSetCell { .. }
+                | Self::SheetPivotMaterialise { .. }
                 | Self::SlideAdd { .. }
                 | Self::SlideSetNotes { .. }
         )
@@ -140,6 +159,7 @@ impl OfficeAction {
             Self::WriterComparePlan { .. } => "writer.compare_plan",
             Self::WriterMergePlan { .. } => "writer.merge_plan",
             Self::SheetPivot { .. } => "sheets.pivot",
+            Self::SheetPivotMaterialise { .. } => "sheets.pivot_materialise",
             Self::LintPlan => "lint.plan",
         }
     }
@@ -444,6 +464,80 @@ impl OfficeAgent {
                 }
                 Ok(format!("pivot read-only: {}\n{csv}", table.summary()))
             }
+            OfficeAction::SheetPivotMaterialise {
+                sheet,
+                range,
+                spec,
+                target_sheet,
+                target_addr,
+                confirm,
+            } => {
+                bounded(spec)?;
+                bounded(range)?;
+                bounded(target_addr)?;
+                let table = {
+                    let sh = models
+                        .sheets
+                        .get(*sheet)
+                        .ok_or_else(|| format!("no sheet {sheet}"))?;
+                    let (lo_text, hi_text) = range
+                        .split_once(':')
+                        .ok_or_else(|| format!("pivot range {range:?} needs A1:D6 form"))?;
+                    let lo = CellAddr::parse(lo_text.trim())
+                        .ok_or_else(|| format!("bad pivot range start {lo_text:?}"))?;
+                    let hi = CellAddr::parse(hi_text.trim())
+                        .ok_or_else(|| format!("bad pivot range end {hi_text:?}"))?;
+                    if hi.row <= lo.row || hi.col < lo.col {
+                        return Err("pivot range needs a header row plus data rows".into());
+                    }
+                    let headers = sheet_headers(sh, lo.row, lo.col, hi.col);
+                    let parsed = parse_pivot_spec(&headers, spec)?;
+                    pivot_from_sheet(sh, lo.row, lo.col, hi.col, hi.row, &parsed)
+                        .map_err(|e| e.to_string())?
+                };
+                let origin = CellAddr::parse(target_addr.trim())
+                    .ok_or_else(|| format!("bad pivot target {target_addr:?}"))?;
+                let (rows, cols) = table.dimensions();
+                let target_name = models
+                    .sheets
+                    .get(*target_sheet)
+                    .ok_or_else(|| format!("no sheet {target_sheet}"))?
+                    .name
+                    .clone();
+                if !confirm {
+                    // Plan step: name the exact rectangle and
+                    // whether it is free, write nothing.
+                    let blocked = {
+                        let target = &models.sheets[*target_sheet];
+                        (0..rows as u32).any(|r| {
+                            (0..cols as u32).any(|c| {
+                                target
+                                    .cells
+                                    .get(&CellAddr::new(origin.col + c, origin.row + r))
+                                    .is_some_and(|cell| !cell.input.trim().is_empty())
+                            })
+                        })
+                    };
+                    return Ok(format!(
+                        "pivot materialise plan only: {} into {target_name}!{} ({rows}x{cols}); target {}; confirm to write (values materialised, not a live pivotTable)",
+                        table.summary(),
+                        origin.name(),
+                        if blocked {
+                            "is NOT empty and would refuse"
+                        } else {
+                            "is empty"
+                        }
+                    ));
+                }
+                let target = &mut models.sheets[*target_sheet];
+                let (written_rows, written_cols) = write_pivot_to_sheet(&table, target, origin)?;
+                recalc_workbook(models.sheets);
+                Ok(format!(
+                    "pivot materialised into {target_name}!{} ({written_rows}x{written_cols}): {}; values are materialised, rebuild after source edits",
+                    origin.name(),
+                    table.summary()
+                ))
+            }
             OfficeAction::LintPlan => {
                 let report = lint_all(
                     models.doc,
@@ -661,6 +755,49 @@ mod tests {
                     range: "A1:B4".into(),
                     spec: "rows:Nope values:sum:Sales".into(),
                 },
+            )
+            .is_err());
+        // Materialise: read-only refuses even the plan step.
+        let materialise = |confirm: bool| OfficeAction::SheetPivotMaterialise {
+            sheet: 0,
+            range: "A1:B4".into(),
+            spec: "rows:Region values:sum:Sales".into(),
+            target_sheet: 0,
+            target_addr: "F1".into(),
+            confirm,
+        };
+        assert!(agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                materialise(false),
+            )
+            .is_err());
+        agent.set_capability(Capability::ReadWrite);
+        let plan = agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                materialise(false),
+            )
+            .unwrap();
+        assert!(
+            plan.contains("plan only") && plan.contains("is empty"),
+            "{plan}"
+        );
+        assert_eq!(sheets[0].input(CellAddr::parse("F1").unwrap()), "");
+        let done = agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                materialise(true),
+            )
+            .unwrap();
+        assert!(done.contains("materialised"), "{done}");
+        assert_eq!(sheets[0].display(CellAddr::parse("F2").unwrap()), "East");
+        // A second confirmed write over the same rectangle
+        // refuses whole (overwrite protection).
+        assert!(agent
+            .execute(
+                &mut models(&mut doc, &mut sheets, &mut deck),
+                materialise(true),
             )
             .is_err());
         let ghost = agent

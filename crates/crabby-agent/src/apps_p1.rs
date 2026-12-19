@@ -68,6 +68,9 @@ pub struct P1Options {
     /// Host-pinned Ed25519 store signing key; `None` = no installs.
     pub store_pinned_key: Option<[u8; 32]>,
     pub store_channel: String,
+    /// Host store home for the journaled on-disk batch verbs;
+    /// `None` = those verbs refuse honestly (no home invented).
+    pub store_home: Option<PathBuf>,
 }
 
 impl P1Options {
@@ -409,7 +412,14 @@ fn is_sensitive(app: &str, name: &str) -> bool {
                 // Leap-14 drill plan names the selected
                 // snapshot id, like the coverage plan.
                 | "restore_drill_plan"
-        ) | ("media", "search" | "player_info" | "queue" | "bookmark")
+                // Leap-26 bus wiring: job ids/schedules, wave
+                // plans, repair path lists and shared-store
+                // paths/job ids are sensitive like list_jobs.
+                | "daemon_status" | "orchestration_plan" | "plan_repair"
+                | "plan_shared_store" | "plan_shared_gc" | "service_plan"
+                | "local_next_runs" | "verify_signatures"
+        ) | ("store", "remote_status")
+            | ("media", "search" | "player_info" | "queue" | "bookmark")
     )
 }
 
@@ -10199,6 +10209,58 @@ impl SemanticApp for BackupApp {
                 destructive("execute_restore", &[]),
                 destructive("execute_restore_overwrite", &[]),
                 destructive("apply_retention", &[("job_id", "string", true)]),
+                // Leap-26 bus wiring: daemon/orchestration/
+                // shared-store/repair facade verbs. Plans are
+                // read-only; the tick is the one executor and
+                // stays confirmation-gated in the facade.
+                verb("daemon_status", false, &[]),
+                verb(
+                    "orchestration_plan",
+                    false,
+                    &[
+                        ("max_parallel", "integer", false),
+                        ("cpu_budget", "integer", false),
+                        ("io_budget", "integer", false),
+                        ("byte_budget", "integer", false),
+                        ("window_secs", "integer", false),
+                        ("aging_secs_per_point", "integer", false),
+                        ("failure_policy", "string", false),
+                    ],
+                ),
+                destructive(
+                    "run_orchestrated_tick",
+                    &[
+                        ("max_parallel", "integer", false),
+                        ("cpu_budget", "integer", false),
+                        ("io_budget", "integer", false),
+                        ("byte_budget", "integer", false),
+                        ("window_secs", "integer", false),
+                        ("aging_secs_per_point", "integer", false),
+                        ("failure_policy", "string", false),
+                    ],
+                ),
+                // Plan verbs store the pending plan the
+                // matching execute_* verb runs once, so they
+                // are stateful (excluded from readonly), like
+                // plan_restore/plan_bundle_import.
+                stateful(
+                    "plan_repair",
+                    &[("job_id", "string", true), ("snapshot_id", "string", true)],
+                ),
+                destructive("execute_repair", &[]),
+                stateful(
+                    "plan_shared_store",
+                    &[("job_ids", "array", true), ("shared_store", "string", true)],
+                ),
+                destructive(
+                    "execute_shared_store",
+                    &[("retire", "boolean", false)],
+                ),
+                stateful(
+                    "plan_shared_gc",
+                    &[("job_ids", "array", true), ("shared_store", "string", true)],
+                ),
+                destructive("execute_shared_gc", &[]),
                 // Job management verbs: catalogued by the
                 // facade, gated there by can_manage_jobs
                 // (false on this bus until a host opts in).
@@ -10236,6 +10298,35 @@ impl SemanticApp for BackupApp {
                 ),
                 extra(
                     "backup",
+                    "service_plan",
+                    "OS service install plan (systemd|launchd|windows): generated files + steps, plan only, nothing written or installed (facade method omitted from its catalog)",
+                    false,
+                    false,
+                    &[
+                        ("kind", "string", true),
+                        ("exe", "string", true),
+                        ("jobs_file", "string", true),
+                        ("interval_secs", "integer", false),
+                    ],
+                ),
+                extra(
+                    "backup",
+                    "local_next_runs",
+                    "Next run per job in a stated zone (utc|+05:30|us:-05:00|eu:+01:00) (facade method omitted from its catalog)",
+                    false,
+                    false,
+                    &[("zone", "string", true)],
+                ),
+                extra(
+                    "backup",
+                    "verify_signatures",
+                    "Manifest signature verdicts for one job against caller trusted keys (hex); no trusted key = valid signatures report untrusted, never trusted (facade method omitted from its catalog)",
+                    false,
+                    false,
+                    &[("job_id", "string", true), ("trusted_keys", "array", false)],
+                ),
+                extra(
+                    "backup",
                     "history",
                     "Backup history of one job (facade method omitted from its catalog)",
                     false,
@@ -10245,7 +10336,7 @@ impl SemanticApp for BackupApp {
             ],
         )
     }
-    fn plan(&mut self, action: &str, _args: &Json) -> Result<String, BusError> {
+    fn plan(&mut self, action: &str, args: &Json) -> Result<String, BusError> {
         // `execute_restore*` takes no arguments: the plan text
         // is the only thing binding approval to the pending
         // restore, so it names the exact snapshot, target,
@@ -10278,6 +10369,57 @@ impl SemanticApp for BackupApp {
                     p.plan.summary()
                 ),
                 None => "Bundle import: no pending plan (execute will refuse)".to_string(),
+            },
+            // Approver-binding for the tick: name the exact
+            // wave plan (fingerprint, jobs, blockers) the
+            // confirmation covers; the host re-plans at
+            // execute time, so changed jobs/policy mismatch.
+            "run_orchestrated_tick" => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                match orchestration_policy_arg(args, now)
+                    .and_then(|policy| self.api.orchestration_plan(&policy, now).map_err(classify))
+                {
+                    Ok(plan) => format!(
+                        "Run orchestrated backup tick: {} job(s) in {} wave(s), {} deferred, {} blocker(s), fingerprint {}",
+                        plan.planned_count(),
+                        plan.waves.len(),
+                        plan.deferred.len(),
+                        plan.blockers.len(),
+                        plan.fingerprint()
+                    ),
+                    Err(e) => format!("Run orchestrated backup tick (will refuse: {e:?})"),
+                }
+            }
+            // Execute verbs take no plan arguments: name the
+            // exact pending plan approval covers.
+            "execute_repair" => match self.api.pending_repair_summary() {
+                Some(p) => format!(
+                    "Repair snapshot {} of job {}: {}",
+                    p.snapshot_id, p.job_id, p.summary
+                ),
+                None => "Repair: no pending plan (execute will refuse)".to_string(),
+            },
+            "execute_shared_store" => match self.api.pending_shared_store_summary() {
+                Some((jobs, store, fingerprint)) => format!(
+                    "Migrate jobs [{}] to shared store {} (plan fingerprint {}, retire={})",
+                    jobs.join(", "),
+                    store.display(),
+                    fingerprint,
+                    opt_bool(args, "retire", false)
+                ),
+                None => "Shared-store migration: no pending plan (execute will refuse)".into(),
+            },
+            "execute_shared_gc" => match self.api.pending_shared_gc_summary() {
+                Some((jobs, store, fingerprint)) => format!(
+                    "Shared-store GC for jobs [{}] in {} (plan fingerprint {})",
+                    jobs.join(", "),
+                    store.display(),
+                    fingerprint
+                ),
+                None => "Shared-store GC: no pending plan (execute will refuse)".into(),
             },
             other => format!("backup.{other}"),
         })
@@ -11721,6 +11863,360 @@ impl SemanticApp for BackupApp {
                     "pruned snapshots are deleted and cannot be restored",
                 )
             }
+            "daemon_status" => {
+                let items: Vec<Json> = self
+                    .api
+                    .daemon_status(now)
+                    .map_err(classify)?
+                    .iter()
+                    .map(|j| {
+                        Json::obj(vec![
+                            ("job_id", Json::s(&j.job_id)),
+                            ("enabled", Json::Bool(j.enabled)),
+                            ("schedule_label", Json::s(&j.schedule_label)),
+                            ("due_state", Json::s(&j.due_state)),
+                            ("due_label", Json::s(&j.due_label)),
+                            ("missed_occurrences", Json::Num(j.missed_occurrences as f64)),
+                            ("next_run_unix", opt_num(j.next_run_unix)),
+                            ("last_success_unix", opt_num(j.last_success_unix)),
+                            (
+                                "consecutive_failures",
+                                Json::Num(j.consecutive_failures as f64),
+                            ),
+                            ("last_failure_unix", opt_num(j.last_failure_unix)),
+                            ("next_retry_unix", opt_num(j.next_retry_unix)),
+                            ("backed_off", Json::Bool(j.backed_off)),
+                            (
+                                "state_error",
+                                j.state_error.as_deref().map(Json::s).unwrap_or(Json::Null),
+                            ),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![("jobs", Json::Arr(items))]))
+            }
+            "orchestration_plan" => {
+                let policy = orchestration_policy_arg(args, now)?;
+                let plan = self
+                    .api
+                    .orchestration_plan(&policy, now)
+                    .map_err(classify)?;
+                ok_read(orchestration_plan_json(&plan))
+            }
+            "run_orchestrated_tick" => {
+                let policy = orchestration_policy_arg(args, now)?;
+                let report = self
+                    .api
+                    .run_orchestrated_tick(&policy, confirmed, now)
+                    .map_err(classify)?;
+                let reports: Vec<Json> = report
+                    .reports
+                    .iter()
+                    .map(|r| {
+                        Json::obj(vec![
+                            ("job_id", Json::s(&r.job_id)),
+                            ("label", Json::s(r.label())),
+                        ])
+                    })
+                    .collect();
+                ok_mutated(
+                    Json::obj(vec![
+                        ("plan", orchestration_plan_json(&report.plan)),
+                        ("reports", Json::Arr(reports)),
+                        ("ran", Json::Num(report.ran() as f64)),
+                        ("failed", Json::Num(report.failed() as f64)),
+                    ]),
+                    "snapshots written by ran jobs stay; no bus undo",
+                )
+            }
+            "plan_repair" => {
+                let plan = self
+                    .api
+                    .plan_repair(arg_str(args, "job_id")?, arg_str(args, "snapshot_id")?, now)
+                    .map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("job_id", Json::s(&plan.job_id)),
+                    ("snapshot_id", Json::s(&plan.snapshot_id)),
+                    ("summary", Json::s(&plan.summary)),
+                    ("fully_repairable", Json::Bool(plan.fully_repairable)),
+                    ("repairable", strs_json(&plan.repairable)),
+                    ("repairable_total", Json::Num(plan.repairable_total as f64)),
+                    ("unrecoverable", strs_json(&plan.unrecoverable)),
+                    (
+                        "unrecoverable_total",
+                        Json::Num(plan.unrecoverable_total as f64),
+                    ),
+                    ("extra_total", Json::Num(plan.extra_total as f64)),
+                    (
+                        "empty_dirs_to_recreate_total",
+                        Json::Num(plan.empty_dirs_to_recreate_total as f64),
+                    ),
+                    (
+                        "symlinks_to_recreate_total",
+                        Json::Num(plan.symlinks_to_recreate_total as f64),
+                    ),
+                    ("note", Json::s("plan only; nothing repaired or deleted")),
+                ]))
+            }
+            "plan_shared_store" => {
+                let job_ids = str_arr(args, "job_ids")?;
+                let store = PathBuf::from(arg_str(args, "shared_store")?);
+                let plan = self
+                    .api
+                    .plan_shared_store(&job_ids, &store, now)
+                    .map_err(classify)?;
+                let jobs: Vec<Json> = plan
+                    .jobs
+                    .iter()
+                    .map(|j| {
+                        Json::obj(vec![
+                            ("job_id", Json::s(&j.job_id)),
+                            ("snapshots", Json::Num(j.snapshots as f64)),
+                            ("unique_chunks", Json::Num(j.unique_chunks as f64)),
+                            ("stored_bytes", Json::Num(j.stored_bytes as f64)),
+                            ("shared_chunks", Json::Num(j.shared_chunks as f64)),
+                            ("shared_bytes", Json::Num(j.shared_bytes as f64)),
+                            ("exclusive_bytes", Json::Num(j.exclusive_bytes as f64)),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(plan.summary())),
+                    ("verdict", Json::s(format!("{:?}", plan.verdict))),
+                    ("jobs", Json::Arr(jobs)),
+                    ("stored_bytes", Json::Num(plan.stored_bytes as f64)),
+                    (
+                        "shared_store_bytes",
+                        Json::Num(plan.shared_store_bytes as f64),
+                    ),
+                    (
+                        "shared_store_chunks",
+                        Json::Num(plan.shared_store_chunks as f64),
+                    ),
+                    ("saving_bytes", Json::Num(plan.saving_bytes as f64)),
+                    (
+                        "saving_basis_points",
+                        Json::Num(plan.saving_basis_points as f64),
+                    ),
+                    ("cross_job_chunks", Json::Num(plan.cross_job_chunks as f64)),
+                    ("cross_job_bytes", Json::Num(plan.cross_job_bytes as f64)),
+                    ("legacy_files", Json::Num(plan.legacy_files as f64)),
+                    ("legacy_bytes", Json::Num(plan.legacy_bytes as f64)),
+                    ("steps", Json::Num(plan.steps.len() as f64)),
+                    ("blockers", strs_json(&plan.blockers)),
+                    ("fingerprint", Json::s(&plan.fingerprint)),
+                    ("note", Json::s("plan only; nothing migrated or deleted")),
+                ]))
+            }
+            "plan_shared_gc" => {
+                let job_ids = str_arr(args, "job_ids")?;
+                let store = PathBuf::from(arg_str(args, "shared_store")?);
+                let plan = self
+                    .api
+                    .plan_shared_gc(&job_ids, &store, now)
+                    .map_err(classify)?;
+                let unreferenced: Vec<Json> = plan
+                    .unreferenced
+                    .iter()
+                    .take(200)
+                    .map(|c| {
+                        Json::obj(vec![
+                            ("sha256", Json::s(&c.sha256_hex)),
+                            ("len", Json::Num(c.len as f64)),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(plan.summary())),
+                    ("job_ids", strs_json(&plan.job_ids)),
+                    (
+                        "snapshots_scanned",
+                        Json::Num(plan.snapshots_scanned as f64),
+                    ),
+                    (
+                        "referenced_chunks",
+                        Json::Num(plan.referenced_chunks as f64),
+                    ),
+                    ("referenced_bytes", Json::Num(plan.referenced_bytes as f64)),
+                    ("missing_referenced", strs_json(&plan.missing_referenced)),
+                    ("corrupt_referenced", strs_json(&plan.corrupt_referenced)),
+                    ("unreferenced", Json::Arr(unreferenced)),
+                    (
+                        "unreferenced_total",
+                        Json::Num(plan.unreferenced.len() as f64),
+                    ),
+                    (
+                        "reclaimable_bytes",
+                        Json::Num(plan.reclaimable_bytes as f64),
+                    ),
+                    ("invalid_entries", strs_json(&plan.invalid_entries)),
+                    ("fingerprint", Json::s(&plan.fingerprint)),
+                    ("note", Json::s("plan only; nothing deleted")),
+                ]))
+            }
+            "execute_repair" => {
+                let report = self.api.execute_repair(confirmed, now).map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("summary", Json::s(report.summary())),
+                        ("snapshot_id", Json::s(&report.snapshot_id)),
+                        ("fully_repaired", Json::Bool(report.is_fully_repaired())),
+                        ("files_repaired", Json::Num(report.files_repaired as f64)),
+                        ("chunks_restored", Json::Num(report.chunks_restored as f64)),
+                        (
+                            "empty_dirs_recreated",
+                            Json::Num(report.empty_dirs_recreated as f64),
+                        ),
+                        (
+                            "symlinks_recreated",
+                            Json::Num(report.symlinks_recreated as f64),
+                        ),
+                        ("skipped_stale", Json::Num(report.skipped_stale as f64)),
+                        (
+                            "still_unrecoverable",
+                            strs_json(&report.still_unrecoverable),
+                        ),
+                        ("post_ok", Json::Num(report.post_ok as f64)),
+                        ("post_checked", Json::Num(report.post_checked as f64)),
+                        ("post_missing", strs_json(&report.post_missing)),
+                        ("post_corrupt", strs_json(&report.post_corrupt)),
+                    ]),
+                    "repaired bytes match manifest hashes; no bus undo",
+                )
+            }
+            "execute_shared_store" => {
+                let report = self
+                    .api
+                    .execute_shared_store(confirmed, opt_bool(args, "retire", false), now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("summary", Json::s(report.summary())),
+                        ("fingerprint", Json::s(&report.fingerprint)),
+                        (
+                            "shared_store",
+                            Json::s(report.shared_store.to_string_lossy()),
+                        ),
+                        ("union_chunks", Json::Num(report.union_chunks as f64)),
+                        ("union_bytes", Json::Num(report.union_bytes as f64)),
+                        ("copied_chunks", Json::Num(report.copied_chunks as f64)),
+                        ("copied_bytes", Json::Num(report.copied_bytes as f64)),
+                        (
+                            "already_present_chunks",
+                            Json::Num(report.already_present_chunks as f64),
+                        ),
+                        ("saving_bytes", Json::Num(report.saving_bytes as f64)),
+                        ("jobs", Json::Num(report.jobs.len() as f64)),
+                    ]),
+                    "migration repoints jobs; no bus undo",
+                )
+            }
+            "execute_shared_gc" => {
+                let report = self
+                    .api
+                    .execute_shared_gc(confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    Json::obj(vec![
+                        ("summary", Json::s(report.summary())),
+                        ("fingerprint", Json::s(&report.fingerprint)),
+                        ("deleted_chunks", Json::Num(report.deleted_chunks as f64)),
+                        ("reclaimed_bytes", Json::Num(report.reclaimed_bytes as f64)),
+                        ("kept_chunks", Json::Num(report.kept_chunks as f64)),
+                        (
+                            "missing_referenced",
+                            Json::Num(report.missing_referenced as f64),
+                        ),
+                        (
+                            "corrupt_referenced",
+                            Json::Num(report.corrupt_referenced as f64),
+                        ),
+                    ]),
+                    "deleted unreferenced chunks cannot be restored",
+                )
+            }
+            "service_plan" => {
+                let plan = self
+                    .api
+                    .service_plan(
+                        arg_str(args, "kind")?,
+                        &PathBuf::from(arg_str(args, "exe")?),
+                        &PathBuf::from(arg_str(args, "jobs_file")?),
+                        opt_u64(args, "interval_secs").unwrap_or(3600),
+                        now,
+                    )
+                    .map_err(classify)?;
+                let files: Vec<Json> = plan
+                    .files
+                    .iter()
+                    .map(|f| {
+                        Json::obj(vec![
+                            ("path", Json::s(f.path.to_string_lossy())),
+                            ("contents", Json::s(&f.contents)),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![
+                    ("kind", Json::s(plan.kind.label())),
+                    ("files", Json::Arr(files)),
+                    ("install_steps", strs_json(&plan.install_steps)),
+                    ("uninstall_steps", strs_json(&plan.uninstall_steps)),
+                    ("notes", strs_json(&plan.notes)),
+                    (
+                        "note",
+                        Json::s("plan only; nothing written, installed or run"),
+                    ),
+                ]))
+            }
+            "local_next_runs" => {
+                let rows = self
+                    .api
+                    .local_next_runs(arg_str(args, "zone")?, now)
+                    .map_err(classify)?;
+                let items: Vec<Json> = rows
+                    .iter()
+                    .map(|(job_id, label, next)| {
+                        Json::obj(vec![
+                            ("job_id", Json::s(job_id)),
+                            ("label", Json::s(label)),
+                            ("next_run_unix", opt_num(*next)),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![("jobs", Json::Arr(items))]))
+            }
+            "verify_signatures" => {
+                let trusted = if args.get("trusted_keys").is_some() {
+                    str_arr(args, "trusted_keys")?
+                } else {
+                    Vec::new()
+                };
+                let report = self
+                    .api
+                    .verify_signatures(arg_str(args, "job_id")?, &trusted, now)
+                    .map_err(classify)?;
+                let rows: Vec<Json> = report
+                    .rows
+                    .iter()
+                    .take(200)
+                    .map(|(id, verdict)| {
+                        Json::obj(vec![
+                            ("snapshot_id", Json::s(id)),
+                            ("verdict", Json::s(format!("{verdict:?}"))),
+                        ])
+                    })
+                    .collect();
+                ok_read(Json::obj(vec![
+                    ("summary", Json::s(report.summary())),
+                    ("rows", Json::Arr(rows)),
+                    ("rows_total", Json::Num(report.rows.len() as f64)),
+                    ("trusted", Json::Num(report.trusted as f64)),
+                    ("untrusted", Json::Num(report.untrusted as f64)),
+                    ("unsigned", Json::Num(report.unsigned as f64)),
+                    ("invalid", Json::Num(report.invalid as f64)),
+                    ("chain_breaks", strs_json(&report.chain_breaks)),
+                ]))
+            }
             other => Err(BusError::UnknownAction {
                 id: format!("backup.{other}"),
             }),
@@ -11770,7 +12266,281 @@ impl SemanticApp for BackupApp {
     }
 }
 
+fn opt_num(value: Option<u64>) -> Json {
+    value.map(|n| Json::Num(n as f64)).unwrap_or(Json::Null)
+}
+
+/// Caller policy for orchestration plan/tick; omitted fields
+/// keep the facade defaults, numeric fields are clamped to
+/// sane bounds instead of wrapping, and an unknown failure
+/// policy refuses instead of defaulting.
+fn orchestration_policy_arg(
+    args: &Json,
+    now: i64,
+) -> Result<crabby_backup::OrchestrationPolicy, BusError> {
+    let mut policy = crabby_backup::OrchestrationPolicy {
+        now_unix: now.max(0) as u64,
+        ..crabby_backup::OrchestrationPolicy::default()
+    };
+    if let Some(n) = opt_u64(args, "max_parallel") {
+        policy.max_parallel = usize::try_from(n.clamp(1, 64)).unwrap_or(64);
+    }
+    if let Some(n) = opt_u64(args, "cpu_budget") {
+        policy.cpu_budget = u32::try_from(n.clamp(1, 1024)).unwrap_or(1024);
+    }
+    if let Some(n) = opt_u64(args, "io_budget") {
+        policy.io_budget = u32::try_from(n.clamp(1, 1024)).unwrap_or(1024);
+    }
+    policy.byte_budget = opt_u64(args, "byte_budget");
+    policy.window_secs = opt_u64(args, "window_secs");
+    if let Some(n) = opt_u64(args, "aging_secs_per_point") {
+        policy.aging_secs_per_point = n;
+    }
+    match opt_str(args, "failure_policy") {
+        None | Some("skip_dependents") => {
+            policy.failure_policy = crabby_backup::FailurePolicy::SkipDependents
+        }
+        Some("run_dependents") => {
+            policy.failure_policy = crabby_backup::FailurePolicy::RunDependents
+        }
+        Some(other) => {
+            return Err(BusError::InvalidInput {
+                reason: format!(
+                    "failure_policy must be skip_dependents|run_dependents, got {other:?}"
+                ),
+            })
+        }
+    }
+    Ok(policy)
+}
+
+fn orchestration_plan_json(plan: &crabby_backup::OrchestrationPlan) -> Json {
+    let waves: Vec<Json> = plan
+        .waves
+        .iter()
+        .map(|w| {
+            let jobs: Vec<Json> = w
+                .jobs
+                .iter()
+                .map(|j| {
+                    Json::obj(vec![
+                        ("job_id", Json::s(&j.job_id)),
+                        ("effective_priority", Json::Num(j.effective_priority as f64)),
+                        ("aging_bonus", Json::Num(j.aging_bonus as f64)),
+                        ("est_bytes", Json::Num(j.est_bytes as f64)),
+                        ("est_secs", Json::Num(j.est_secs as f64)),
+                        ("cpu_units", Json::Num(j.cpu_units as f64)),
+                        ("io_units", Json::Num(j.io_units as f64)),
+                        ("reason", Json::s(&j.reason)),
+                    ])
+                })
+                .collect();
+            Json::obj(vec![
+                ("index", Json::Num(w.index as f64)),
+                ("jobs", Json::Arr(jobs)),
+                ("cpu_units", Json::Num(w.cpu_units as f64)),
+                ("io_units", Json::Num(w.io_units as f64)),
+                ("est_bytes", Json::Num(w.est_bytes as f64)),
+                ("est_secs", Json::Num(w.est_secs as f64)),
+            ])
+        })
+        .collect();
+    let deferred: Vec<Json> = plan
+        .deferred
+        .iter()
+        .map(|d| {
+            Json::obj(vec![
+                ("job_id", Json::s(&d.job_id)),
+                ("reason", Json::s(&d.reason)),
+            ])
+        })
+        .collect();
+    Json::obj(vec![
+        ("waves", Json::Arr(waves)),
+        ("deferred", Json::Arr(deferred)),
+        ("blockers", strs_json(&plan.blockers)),
+        ("planned_count", Json::Num(plan.planned_count() as f64)),
+        ("can_run", Json::Bool(plan.can_run())),
+        ("total_est_bytes", Json::Num(plan.total_est_bytes as f64)),
+        ("makespan_secs", Json::Num(plan.makespan_secs as f64)),
+        ("critical_path", strs_json(&plan.critical_path)),
+        (
+            "critical_path_secs",
+            Json::Num(plan.critical_path_secs as f64),
+        ),
+        ("fingerprint", Json::s(plan.fingerprint())),
+    ])
+}
+
 // ------------------------------------------------------------------ store
+
+/// Ranged relations (`[{app_id, dependency, kind, range}]`);
+/// malformed rows refuse instead of defaulting, mirroring
+/// `relations_arg`. Range text itself is validated by the
+/// planner, which names a bad range as a blocker/skip.
+fn ranged_arg(args: &Json) -> Result<Vec<crabby_store::RangedRelation>, BusError> {
+    let bad = |reason: String| BusError::InvalidInput { reason };
+    match args.get("ranged") {
+        None => Ok(Vec::new()),
+        Some(Json::Arr(rows)) => rows
+            .iter()
+            .map(|row| {
+                let field = |key: &str| -> Result<String, BusError> {
+                    row.get(key)
+                        .and_then(Json::as_str)
+                        .map(str::to_string)
+                        .ok_or_else(|| bad(format!("each ranged relation needs a string {key}")))
+                };
+                let kind_text = field("kind")?;
+                let kind = crabby_store::RelationKind::from_token(&kind_text).ok_or_else(|| {
+                    bad(format!(
+                        "ranged kind must be required|recommended|optional, got {kind_text:?}"
+                    ))
+                })?;
+                Ok(crabby_store::RangedRelation {
+                    app_id: field("app_id")?,
+                    dependency: field("dependency")?,
+                    kind,
+                    range: field("range")?,
+                })
+            })
+            .collect(),
+        Some(_) => Err(bad("ranged must be an array of relation objects".into())),
+    }
+}
+
+fn optional_policy_arg(args: &Json) -> Result<crabby_store::OptionalPolicy, BusError> {
+    let mut policy = crabby_store::OptionalPolicy::new();
+    if args.get("opt_in").is_some() {
+        policy.opt_in = str_arr(args, "opt_in")?.into_iter().collect();
+    }
+    policy.max_download_bytes = opt_u64(args, "max_download_bytes");
+    policy.include_recommended = opt_bool(args, "include_recommended", true);
+    Ok(policy)
+}
+
+fn uninstall_policy_arg(args: &Json) -> crabby_store::UninstallPolicy {
+    crabby_store::UninstallPolicy {
+        cascade_dependents: opt_bool(args, "cascade_dependents", false),
+        remove_orphans: opt_bool(args, "remove_orphans", false),
+    }
+}
+
+/// In-memory batch artifacts: `{app_id: artifact_hex}`.
+fn artifact_bytes_arg(args: &Json) -> Result<Vec<(String, Vec<u8>)>, BusError> {
+    match args.get("artifacts") {
+        Some(Json::Obj(pairs)) => pairs
+            .iter()
+            .map(|(app_id, hex)| {
+                let hex = hex.as_str().ok_or_else(|| BusError::InvalidInput {
+                    reason: "artifacts values must be hex strings".into(),
+                })?;
+                Ok((app_id.clone(), hex_decode(hex)?))
+            })
+            .collect(),
+        _ => Err(BusError::InvalidInput {
+            reason: "missing object argument \"artifacts\"".into(),
+        }),
+    }
+}
+
+/// On-disk batch artifacts: `{app_id: path}` (host-supplied
+/// files; the facade verifies bytes against the manifest).
+fn artifact_paths_arg(args: &Json) -> Result<Vec<(String, PathBuf)>, BusError> {
+    match args.get("artifacts") {
+        Some(Json::Obj(pairs)) => pairs
+            .iter()
+            .map(|(app_id, path)| {
+                let path = path.as_str().ok_or_else(|| BusError::InvalidInput {
+                    reason: "artifacts values must be path strings".into(),
+                })?;
+                Ok((app_id.clone(), PathBuf::from(path)))
+            })
+            .collect(),
+        _ => Err(BusError::InvalidInput {
+            reason: "missing object argument \"artifacts\"".into(),
+        }),
+    }
+}
+
+fn uninstall_plan_json(plan: &crabby_store::UninstallPlan) -> Json {
+    let ordered: Vec<Json> = plan
+        .ordered
+        .iter()
+        .map(|a| {
+            Json::obj(vec![
+                ("app_id", Json::s(&a.app_id)),
+                ("version", Json::s(a.version.to_string())),
+                ("reason", Json::s(format!("{:?}", a.reason))),
+            ])
+        })
+        .collect();
+    Json::obj(vec![
+        ("can_proceed", Json::Bool(plan.can_proceed())),
+        ("summary", Json::s(plan.summary())),
+        ("ordered", Json::Arr(ordered)),
+        ("blockers", strs_json(&plan.blockers)),
+        ("warnings", strs_json(&plan.warnings)),
+        ("kept_orphans", strs_json(&plan.kept_orphans)),
+    ])
+}
+
+fn install_batch_report_json(report: &crabby_store::InstallBatchReport) -> Json {
+    let installed: Vec<Json> = report
+        .installed
+        .iter()
+        .map(|a| {
+            Json::obj(vec![
+                ("app_id", Json::s(&a.app_id)),
+                ("version", Json::s(a.version.to_string())),
+                ("action", Json::s(a.action.label())),
+            ])
+        })
+        .collect();
+    let skipped: Vec<Json> = report
+        .skipped
+        .iter()
+        .map(|a| {
+            Json::obj(vec![
+                ("app_id", Json::s(&a.app_id)),
+                ("kind", Json::s(a.kind.label())),
+                ("reason", Json::s(&a.reason)),
+            ])
+        })
+        .collect();
+    Json::obj(vec![
+        ("summary", Json::s(report.summary())),
+        ("installed", Json::Arr(installed)),
+        ("already_satisfied", strs_json(&report.already_satisfied)),
+        ("skipped", Json::Arr(skipped)),
+        ("rolled_back", strs_json(&report.rolled_back)),
+        ("recovered", Json::Bool(report.recovered)),
+    ])
+}
+
+fn uninstall_exec_report_json(report: &crabby_store::UninstallExecReport) -> Json {
+    let removed: Vec<Json> = report
+        .removed
+        .iter()
+        .map(|a| {
+            Json::obj(vec![
+                ("app_id", Json::s(&a.app_id)),
+                ("version", Json::s(a.version.to_string())),
+                ("artifact_removed", Json::Bool(a.artifact_removed)),
+                ("record_removed", Json::Bool(a.record_removed)),
+            ])
+        })
+        .collect();
+    Json::obj(vec![
+        ("summary", Json::s(report.summary())),
+        ("removed", Json::Arr(removed)),
+        ("warnings", strs_json(&report.warnings)),
+        ("kept_orphans", strs_json(&report.kept_orphans)),
+        ("kept_superseded", Json::Num(report.kept_superseded as f64)),
+        ("kept_staged", Json::Num(report.kept_staged as f64)),
+        ("recovered", Json::Bool(report.recovered)),
+    ])
+}
 
 fn relations_arg(args: &Json) -> Result<Vec<crabby_store::AppRelations>, BusError> {
     let mut relations: Vec<crabby_store::AppRelations> = Vec::new();
@@ -11945,6 +12715,14 @@ impl StoreApp {
             })
             .collect()
     }
+    /// Host store home for the journaled on-disk batch verbs;
+    /// `None` keeps them honestly refusing in the facade.
+    pub fn with_store_home(mut self, home: Option<PathBuf>) -> StoreApp {
+        if let Some(home) = home {
+            self.api = self.api.with_store_home(home);
+        }
+        self
+    }
 }
 
 impl SemanticApp for StoreApp {
@@ -12105,6 +12883,70 @@ impl SemanticApp for StoreApp {
                     &[("app_id", "string", true), ("artifact_hex", "string", true)],
                 ),
                 destructive("uninstall", &[("app_id", "string", true)]),
+                // Leap-26 bus wiring: remote status, batch
+                // install/uninstall (in-memory + journaled
+                // on-disk) and journal recovery. Executors are
+                // destructive/confirmation-gated; on-disk ones
+                // refuse without a host store home, installs
+                // refuse without pinned key + verified manifest.
+                verb("remote_status", false, &[]),
+                verb(
+                    "uninstall_plan",
+                    false,
+                    &[
+                        ("requested", "array", true),
+                        ("relations", "array", false),
+                        ("ranged", "array", false),
+                        ("cascade_dependents", "boolean", false),
+                        ("remove_orphans", "boolean", false),
+                    ],
+                ),
+                destructive(
+                    "install_batch",
+                    &[
+                        ("requested", "array", true),
+                        ("relations", "array", false),
+                        ("ranged", "array", false),
+                        ("opt_in", "array", false),
+                        ("max_download_bytes", "integer", false),
+                        ("include_recommended", "boolean", false),
+                        ("artifacts", "object", true),
+                    ],
+                ),
+                destructive(
+                    "uninstall_batch",
+                    &[
+                        ("requested", "array", true),
+                        ("relations", "array", false),
+                        ("ranged", "array", false),
+                        ("cascade_dependents", "boolean", false),
+                        ("remove_orphans", "boolean", false),
+                    ],
+                ),
+                destructive(
+                    "install_batch_on_disk",
+                    &[
+                        ("requested", "array", true),
+                        ("relations", "array", false),
+                        ("ranged", "array", false),
+                        ("opt_in", "array", false),
+                        ("max_download_bytes", "integer", false),
+                        ("include_recommended", "boolean", false),
+                        ("artifacts", "object", true),
+                    ],
+                ),
+                destructive("recover_install_batch_on_disk", &[]),
+                destructive(
+                    "uninstall_batch_on_disk",
+                    &[
+                        ("requested", "array", true),
+                        ("relations", "array", false),
+                        ("ranged", "array", false),
+                        ("cascade_dependents", "boolean", false),
+                        ("remove_orphans", "boolean", false),
+                    ],
+                ),
+                destructive("recover_uninstalls_on_disk", &[]),
             ],
             vec![],
         )
@@ -12153,6 +12995,38 @@ impl SemanticApp for StoreApp {
                         "Install {app_id} (no verified manifest entry; execute will refuse)"
                     ),
                 }
+            }
+            // Batch executors name the exact requested set
+            // (and artifact sources for on-disk install) the
+            // confirmation covers; recovery names its journal
+            // scope. The facade re-validates everything at
+            // execute time.
+            "install_batch" | "uninstall_batch" | "uninstall_batch_on_disk" => {
+                let requested = str_arr(args, "requested").unwrap_or_default();
+                format!("store.{action} [{}]", requested.join(", "))
+            }
+            "install_batch_on_disk" => {
+                let requested = str_arr(args, "requested").unwrap_or_default();
+                let artifacts = artifact_paths_arg(args)
+                    .map(|rows| {
+                        rows.iter()
+                            .map(|(id, path)| format!("{id}={}", path.display()))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_else(|_| "invalid artifacts".to_string());
+                format!(
+                    "store.install_batch_on_disk [{}] from artifacts [{artifacts}]",
+                    requested.join(", ")
+                )
+            }
+            "recover_install_batch_on_disk" => {
+                "Recover interrupted on-disk install batch from its journal (store home)"
+                    .to_string()
+            }
+            "recover_uninstalls_on_disk" => {
+                "Finish interrupted on-disk uninstall batch from its journal (store home)"
+                    .to_string()
             }
             other => format!("store.{other}"),
         })
@@ -13180,6 +14054,154 @@ impl SemanticApp for StoreApp {
                     "reinstall from a verified manifest to undo",
                 )
             }
+            "remote_status" => {
+                let status = self.api.remote_status(now).map_err(classify)?;
+                ok_read(Json::obj(vec![
+                    ("configured", Json::Bool(status.configured)),
+                    (
+                        "source_label",
+                        status
+                            .source_label
+                            .as_deref()
+                            .map(Json::s)
+                            .unwrap_or(Json::Null),
+                    ),
+                    (
+                        "manifest_url",
+                        status
+                            .manifest_url
+                            .as_deref()
+                            .map(Json::s)
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("mirror_urls", strs_json(&status.mirror_urls)),
+                    (
+                        "pinned_key_configured",
+                        Json::Bool(status.pinned_key_configured),
+                    ),
+                    ("blockers", strs_json(&status.blockers)),
+                    ("note", Json::s("configuration only; no network fetch")),
+                ]))
+            }
+            "uninstall_plan" => {
+                let requested = str_arr(args, "requested")?;
+                let relations = relations_arg(args)?;
+                let ranged = ranged_arg(args)?;
+                let policy = uninstall_policy_arg(args);
+                let plan = self
+                    .api
+                    .uninstall_plan(&requested, &relations, &ranged, &policy, now)
+                    .map_err(classify)?;
+                ok_read(uninstall_plan_json(&plan))
+            }
+            "install_batch" => {
+                let requested = str_arr(args, "requested")?;
+                let relations = relations_arg(args)?;
+                let ranged = ranged_arg(args)?;
+                let policy = optional_policy_arg(args)?;
+                let artifacts = artifact_bytes_arg(args)?;
+                let report = self
+                    .api
+                    .install_batch(
+                        &requested, &relations, &ranged, &policy, &artifacts, confirmed, now,
+                    )
+                    .map_err(classify)?;
+                let installed: Vec<Json> = report
+                    .installed
+                    .iter()
+                    .map(|(id, version)| {
+                        Json::obj(vec![("app_id", Json::s(id)), ("version", Json::s(version))])
+                    })
+                    .collect();
+                ok_mutated(
+                    Json::obj(vec![
+                        ("summary", Json::s(report.summary())),
+                        ("installed", Json::Arr(installed)),
+                        ("already_satisfied", strs_json(&report.already_satisfied)),
+                        ("total_bytes", Json::Num(report.total_bytes as f64)),
+                        ("skipped", Json::Num(report.plan.skipped.len() as f64)),
+                    ]),
+                    "uninstall the batch to undo; no bus undo token",
+                )
+            }
+            "uninstall_batch" => {
+                let requested = str_arr(args, "requested")?;
+                let relations = relations_arg(args)?;
+                let ranged = ranged_arg(args)?;
+                let policy = uninstall_policy_arg(args);
+                let report = self
+                    .api
+                    .uninstall_batch(&requested, &relations, &ranged, &policy, confirmed, now)
+                    .map_err(classify)?;
+                let removed: Vec<Json> = report
+                    .removed
+                    .iter()
+                    .map(|(id, version)| {
+                        Json::obj(vec![("app_id", Json::s(id)), ("version", Json::s(version))])
+                    })
+                    .collect();
+                ok_mutated(
+                    Json::obj(vec![
+                        ("summary", Json::s(report.summary())),
+                        ("removed", Json::Arr(removed)),
+                        ("plan", uninstall_plan_json(&report.plan)),
+                    ]),
+                    "reinstall from a verified manifest to undo",
+                )
+            }
+            "install_batch_on_disk" => {
+                let requested = str_arr(args, "requested")?;
+                let relations = relations_arg(args)?;
+                let ranged = ranged_arg(args)?;
+                let policy = optional_policy_arg(args)?;
+                let artifacts = artifact_paths_arg(args)?;
+                let report = self
+                    .api
+                    .install_batch_on_disk(
+                        &requested, &relations, &ranged, &policy, &artifacts, confirmed, now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    install_batch_report_json(&report),
+                    "uninstall the batch to undo; no bus undo token",
+                )
+            }
+            "recover_install_batch_on_disk" => {
+                let report = self
+                    .api
+                    .recover_install_batch_on_disk(confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    install_batch_report_json(&report),
+                    "journal recovery is not undoable through the bus",
+                )
+            }
+            "uninstall_batch_on_disk" => {
+                let requested = str_arr(args, "requested")?;
+                let relations = relations_arg(args)?;
+                let ranged = ranged_arg(args)?;
+                let policy = uninstall_policy_arg(args);
+                let report = self
+                    .api
+                    .uninstall_batch_on_disk(
+                        &requested, &relations, &ranged, &policy, confirmed, now,
+                    )
+                    .map_err(classify)?;
+                ok_mutated(
+                    uninstall_exec_report_json(&report),
+                    "reinstall from a verified manifest to undo",
+                )
+            }
+            "recover_uninstalls_on_disk" => {
+                let report = self
+                    .api
+                    .recover_uninstalls_on_disk(confirmed, now)
+                    .map_err(classify)?;
+                ok_mutated(
+                    uninstall_exec_report_json(&report),
+                    "journal recovery is not undoable through the bus",
+                )
+            }
             other => Err(BusError::UnknownAction {
                 id: format!("store.{other}"),
             }),
@@ -13255,10 +14277,10 @@ pub fn register_p1(registry: &mut crate::bus::Registry, opts: &P1Options) {
         opts.allow_overwrite,
         opts.allow_backup_prune,
     )));
-    registry.register(Box::new(StoreApp::new(
-        opts.store_pinned_key,
-        &opts.store_channel,
-    )));
+    registry.register(Box::new(
+        StoreApp::new(opts.store_pinned_key, &opts.store_channel)
+            .with_store_home(opts.store_home.clone()),
+    ));
 }
 
 #[cfg(test)]
@@ -13517,5 +14539,143 @@ mod pdf_leap3_bus_tests {
         assert_eq!(done.result.get("removed").and_then(Json::as_u64), Some(1));
         assert!(out.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod bos_leap26_bus_tests {
+    use super::*;
+
+    #[test]
+    fn backup_leap26_verbs_described_and_dispatched() {
+        let mut app = BackupApp::new(Vec::new(), false, false);
+        let descriptors = app.descriptors();
+        let ids: Vec<&str> = descriptors.iter().map(|d| d.id.as_str()).collect();
+        for verb in [
+            "daemon_status",
+            "orchestration_plan",
+            "run_orchestrated_tick",
+            "plan_repair",
+            "execute_repair",
+            "plan_shared_store",
+            "execute_shared_store",
+            "plan_shared_gc",
+            "execute_shared_gc",
+            "service_plan",
+            "local_next_runs",
+            "verify_signatures",
+        ] {
+            assert!(ids.contains(&format!("backup.{verb}").as_str()), "{verb}");
+        }
+        // Executors confirmation-gated; plans stateful/sensitive.
+        let find = |name: &str| {
+            descriptors
+                .iter()
+                .find(|d| d.name == name)
+                .unwrap_or_else(|| panic!("{name}"))
+        };
+        assert!(find("run_orchestrated_tick").requires_confirmation);
+        assert!(find("execute_shared_gc").requires_confirmation);
+        assert!(find("plan_repair").mutates && find("plan_repair").sensitive);
+        assert!(!find("daemon_status").mutates && find("daemon_status").sensitive);
+        let now = 1_800_000_000;
+        let empty = Json::obj(vec![]);
+        let out = app.call("daemon_status", &empty, false, now).unwrap();
+        assert_eq!(
+            out.result
+                .get("jobs")
+                .and_then(Json::as_arr)
+                .map(|a| a.len()),
+            Some(0)
+        );
+        let out = app.call("orchestration_plan", &empty, false, now).unwrap();
+        assert_eq!(
+            out.result.get("planned_count").and_then(Json::as_u64),
+            Some(0)
+        );
+        // Bad failure policy refuses, never defaults.
+        let bad = Json::obj(vec![("failure_policy", Json::s("whatever"))]);
+        assert!(app.call("orchestration_plan", &bad, false, now).is_err());
+        // No pending plans: executors refuse honestly.
+        assert!(app.call("execute_repair", &empty, true, now).is_err());
+        assert!(app.call("execute_shared_gc", &empty, true, now).is_err());
+        let plan = app.plan("execute_repair", &empty).unwrap();
+        assert!(plan.contains("no pending plan"), "{plan}");
+        // Service plan is plan-only text.
+        let args = Json::obj(vec![
+            ("kind", Json::s("systemd")),
+            ("exe", Json::s("/usr/bin/crabby-backup")),
+            ("jobs_file", Json::s("/tmp/jobs.txt")),
+        ]);
+        let out = app.call("service_plan", &args, false, now).unwrap();
+        assert!(out
+            .result
+            .to_string_compact()
+            .contains("nothing written, installed or run"));
+    }
+
+    #[test]
+    fn store_leap26_verbs_described_and_refuse_without_host_opt_ins() {
+        let mut app = StoreApp::new(None, "stable");
+        let descriptors = app.descriptors();
+        let ids: Vec<&str> = descriptors.iter().map(|d| d.id.as_str()).collect();
+        for verb in [
+            "remote_status",
+            "uninstall_plan",
+            "install_batch",
+            "uninstall_batch",
+            "install_batch_on_disk",
+            "recover_install_batch_on_disk",
+            "uninstall_batch_on_disk",
+            "recover_uninstalls_on_disk",
+        ] {
+            assert!(ids.contains(&format!("store.{verb}").as_str()), "{verb}");
+        }
+        let find = |name: &str| descriptors.iter().find(|d| d.name == name).unwrap();
+        assert!(find("install_batch_on_disk").requires_confirmation);
+        assert!(find("remote_status").sensitive && !find("remote_status").mutates);
+        let now = 1_800_000_000;
+        let empty = Json::obj(vec![]);
+        let out = app.call("remote_status", &empty, false, now).unwrap();
+        assert_eq!(
+            out.result.get("configured").and_then(Json::as_bool),
+            Some(false)
+        );
+        // No store home: on-disk executors/recovery refuse.
+        assert!(app
+            .call("recover_install_batch_on_disk", &empty, true, now)
+            .is_err());
+        assert!(app
+            .call("recover_uninstalls_on_disk", &empty, true, now)
+            .is_err());
+        let batch = Json::obj(vec![
+            (
+                "requested",
+                Json::Arr(vec![Json::s("com.crabbyfiles.files")]),
+            ),
+            ("artifacts", Json::obj(vec![])),
+        ]);
+        assert!(app
+            .call("install_batch_on_disk", &batch, true, now)
+            .is_err());
+        // No pinned key/manifest: in-memory batch refuses too.
+        assert!(app.call("install_batch", &batch, true, now).is_err());
+        // Malformed ranged relation refuses instead of defaulting.
+        let bad = Json::obj(vec![
+            ("requested", Json::Arr(vec![Json::s("a")])),
+            (
+                "ranged",
+                Json::Arr(vec![Json::obj(vec![
+                    ("app_id", Json::s("a")),
+                    ("dependency", Json::s("b")),
+                    ("kind", Json::s("sometimes")),
+                    ("range", Json::s(">=1.0.0")),
+                ])]),
+            ),
+        ]);
+        assert!(app.call("uninstall_plan", &bad, false, now).is_err());
+        // Approver plan names the requested set.
+        let plan = app.plan("uninstall_batch_on_disk", &batch).unwrap();
+        assert!(plan.contains("com.crabbyfiles.files"), "{plan}");
     }
 }

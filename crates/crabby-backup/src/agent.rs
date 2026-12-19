@@ -2268,6 +2268,31 @@ impl AgentApi {
     /// arguments, so without this the approval would be for an
     /// empty argument object — and (b) refuse an Overwrite
     /// plan presented through the non-overwrite verb.
+    /// Pending shared-store migration identity for an
+    /// approver prompt: (job ids, shared store, plan
+    /// fingerprint). `None` = execute will refuse.
+    pub fn pending_shared_store_summary(&self) -> Option<(Vec<String>, PathBuf, String)> {
+        self.pending_shared_store.as_ref().map(|p| {
+            (
+                p.job_ids.clone(),
+                p.shared_store.clone(),
+                p.fingerprint.clone(),
+            )
+        })
+    }
+
+    /// Pending shared-store GC identity, same shape as
+    /// [`Self::pending_shared_store_summary`].
+    pub fn pending_shared_gc_summary(&self) -> Option<(Vec<String>, PathBuf, String)> {
+        self.pending_shared_gc.as_ref().map(|p| {
+            (
+                p.job_ids.clone(),
+                p.shared_store.clone(),
+                p.fingerprint.clone(),
+            )
+        })
+    }
+
     pub fn pending_restore_summary(&self) -> Option<RestorePlanSummary> {
         self.pending_restore
             .as_ref()

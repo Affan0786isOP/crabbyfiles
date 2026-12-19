@@ -218,6 +218,11 @@ fn every_facade_action_registered_exactly_once() {
         "pdf.add_highlight",
         "backup.list_snapshots",
         "backup.history",
+        // Leap-26: backup facade methods omitted from its
+        // catalog, wired as extras like list_snapshots.
+        "backup.service_plan",
+        "backup.local_next_runs",
+        "backup.verify_signatures",
         // Browser Leap-4 reading list: adapter-held model, no
         // facade catalog verbs yet.
         "browser.list_reading_list",
@@ -288,7 +293,14 @@ fn every_facade_action_registered_exactly_once() {
     // wired at catalog union landing (browser service
     // workers x2, calendar presence x4, mail
     // assess_message_safety): measured 285.
-    assert_eq!(actual.len(), 285);
+    // +17 Leap-26 Backup/Store facade catalog verbs that
+    // had no adapter rows (backup daemon/orchestration/
+    // repair/shared-store x9, store remote/batch/on-disk/
+    // recovery x8) +3 backup extras above: 285 + 20 = 305.
+    // Set equality held only after this wiring; before it
+    // the backup/store catalog verbs were advertised by the
+    // facades but unreachable on the bus.
+    assert_eq!(actual.len(), 305);
 }
 
 #[test]
