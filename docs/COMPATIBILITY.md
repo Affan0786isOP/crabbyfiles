@@ -29,6 +29,7 @@ vm-run [name] [--execute] [--guest windows|linux]
 [--share-virtiofs tag=/abs/path[:ro]]... |
 vm-run --registry <registry.txt> <name> [--execute] |
 gaming import <settings.txt> [--program <exe>] |
+gaming status <settings.txt> [--game <exe>] |
  guest-agent check <capture.bin> | guest-agent serve <socket> |
   guest-agent channel-plan | qmp plan <command> [tag] [vmstate] |
   qmp check <transcript.txt> |
@@ -1553,7 +1554,22 @@ refuse to launch, and `assoc decide` stays decision-only.
   guard keys on a non-default imported global), a corrupt existing store
   refuses the write rather than silently dropping lines, and the
   write is atomic owner-only with symlinked targets refused. The
-  shell UI does not call this yet.
+  same settings file can be checked read-only (`gaming status
+  <settings.txt> [--game <exe>]`, `gaming_status.rs`): it reuses
+  the import path's bounded no-follow read and parser, reports
+  the profiles, default, and game assignments with their
+  problems and warnings (env keys named, env values never
+  printed), and ends in `ready: yes|no`, which governs the exit
+  code (0 ready, 1 not ready, missing, or unparseable; strict
+  argument errors exit 2 before the file is read). `--game`
+  resolves one executable through its assignment — explicit, or
+  inheriting the default profile; an executable with no
+  assignment, or an assignment whose profile does not resolve,
+  exits 1 with the remedy (check the executable name, or add an
+  assignment in Settings). Nothing is written or launched;
+  evidence is fixture settings text, and a live Settings file
+  from the shell is still owed. The shell UI does not call this
+  yet.
 
 ## Managed VM disk bridge (`vm disk`)
 
