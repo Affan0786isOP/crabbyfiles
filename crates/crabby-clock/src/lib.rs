@@ -96,6 +96,18 @@
 //! time-series analytics (Holt forecast, change points,
 //! autocorrelation, Markov transitions, streak survival).
 //!
+//! Leap-13 adds `leap13`: clock-synchronisation algorithms
+//! (NTP offset/delay, clock filter, Marzullo intersection,
+//! Allan deviation, Kalman steering), discrete-event alarm
+//! simulation (speaker contention, doze deferral, snooze
+//! Monte-Carlo, periodic-task feasibility), equatorial
+//! astronomy (alt-az, rise/set/transit, precession,
+//! galactic/ecliptic conversion, bright-star visibility),
+//! further calendars (French Republican, Discordian, Saka,
+//! revised Bengali, era years, Mars sol date), and a
+//! holiday rule engine (observed shifts, US-federal and
+//! England sample sets, bridge days, long weekends).
+//!
 //! Honest limits: DST is a current-rules engine, not a full
 //! timezone database (see `dst`), alarms ring only while the
 //! app runs, a focus phase that ends while the app is closed
@@ -108,6 +120,7 @@ pub mod dst;
 pub mod leap10;
 pub mod leap11;
 pub mod leap12;
+pub mod leap13;
 pub mod leap6;
 pub mod leap7;
 pub mod leap8;
@@ -314,4 +327,30 @@ pub use leap12::{
     MAX_COLOUR_INTERVALS, MAX_FORECAST_STEPS, MAX_ITINERARY_LEGS, MAX_KNAPSACK_CAPACITY_MIN,
     MAX_OPT_ITEMS, MAX_PLAN_CITIES, MAX_RRULE2_CHARS, MAX_RRULE2_OCCURRENCES, MAX_SERIES_POINTS,
     MAX_SET_COMPONENTS, SAROS_DAYS, SYNODIC_MONTH_DAYS2,
+};
+
+pub use leap13::{
+    add_working_days13, airmass, allan_deviation, angular_separation_deg, bengali_from_gregorian,
+    berkeley_average, bridge_days, bright_star, classify_allan_slope, cristian_estimate,
+    date_from_lilian, date_from_rata_die, discordian_from_gregorian, earth_days_to_sols,
+    ecliptic_to_equatorial, equatorial_to_ecliptic, equatorial_to_galactic,
+    equatorial_to_horizontal, era_years13, extinction_mag, french_republican_from_gregorian,
+    french_republican_leap, galactic_to_equatorial, gregorian_from_bengali,
+    gregorian_from_discordian, gregorian_from_french_republican, gregorian_from_saka, holiday_set,
+    holidays_in_year, horizontal_to_equatorial, is_working_day13, kalman_clock_run, lilian_date,
+    local_sidereal_deg, long_weekends, mars_time, marzullo_intersection, mean_obliquity_deg,
+    merge_holiday_calendars, next_holiday, nth_working_day_of_month, ntp_estimate,
+    periodic_feasibility, position_angle_deg, precess_from_j2000, rata_die, refraction_arcmin,
+    resolve_holiday, rise_set, saka_from_gregorian, simulate_alarms, snooze_monte_carlo,
+    sols_to_earth_days, steering_plan, transit_times, visible_stars, working_days_between13,
+    AllanPoint, BengaliDate, BerkeleyResult, BridgeDay, BrightStar, ClockFilter, ClockNoise,
+    CristianEstimate, DiscordianDate, DozeWindow, EasterKind, Equatorial, EraYears13,
+    FilterSelection, FrenchRepublicanDate, Galactic, Holiday, HolidayDef, HolidayRule, Horizontal,
+    KalmanClock, LongWeekend, MarsTime, MarzulloResult, NtpEstimate, NtpSample, ObservedShift,
+    PeerInterval, PeriodicFeasibility, PeriodicTask, RiseSet, SakaDate, SimAlarm, SimEvent,
+    SimEventKind, SimPolicy, SimReport, SnoozeMonteCarlo, StarVisibility, SteeringPlan,
+    TransitTimes, BENGALI_MONTHS, BRIGHT_STARS, DISCORDIAN_SEASONS, ENGLAND_HOLIDAYS,
+    FRENCH_REPUBLICAN_MONTHS, MAX_ALLAN_SAMPLES, MAX_DOZE_WINDOWS, MAX_HOLIDAY_RULES,
+    MAX_HOLIDAY_YEARS, MAX_KALMAN_UPDATES, MAX_MONTE_CARLO_DAYS, MAX_PERIODIC_TASKS,
+    MAX_SIM_ALARMS, MAX_SIM_EVENTS, MAX_SYNC_PEERS, SAKA_MONTHS, SOL_SECS, US_FEDERAL_HOLIDAYS,
 };

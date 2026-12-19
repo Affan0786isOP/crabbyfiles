@@ -1170,6 +1170,44 @@ impl AgentApi {
         Ok(crate::leap12::holt_forecast(series, horizon))
     }
 
+    /// Bright stars above the horizon at a location
+    /// (Leap-13), read-gated.
+    pub fn visible_stars(
+        &self,
+        lat_deg: f64,
+        lon_deg: f64,
+        now_unix: i64,
+    ) -> Result<Option<Vec<crate::leap13::StarVisibility>>, String> {
+        self.read_gate()?;
+        Ok(crate::leap13::visible_stars(
+            lat_deg, lon_deg, now_unix, 0.0, 0.2,
+        ))
+    }
+
+    /// Holidays of a bundled set ("us-federal", "england")
+    /// in a year (Leap-13), read-gated.
+    pub fn holiday_calendar(
+        &self,
+        set_name: &str,
+        year: i64,
+    ) -> Result<Option<Vec<crate::leap13::Holiday>>, String> {
+        self.read_gate()?;
+        let Some(defs) = crate::leap13::holiday_set(set_name) else {
+            return Ok(None);
+        };
+        Ok(crate::leap13::holidays_in_year(defs, year))
+    }
+
+    /// Marzullo intersection of peer offset intervals,
+    /// with falseticker detection (Leap-13), read-gated.
+    pub fn sync_estimate(
+        &self,
+        peers: &[crate::leap13::PeerInterval],
+    ) -> Result<Option<crate::leap13::MarzulloResult>, String> {
+        self.read_gate()?;
+        Ok(crate::leap13::marzullo_intersection(peers))
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read = |name, description| ActionInfo {
             name,
@@ -1449,6 +1487,18 @@ impl AgentApi {
             read(
                 "series_forecast",
                 "Holt linear-trend forecast over a daily series",
+            ),
+            read(
+                "visible_stars",
+                "Bright catalogue stars above the horizon at a location",
+            ),
+            read(
+                "holiday_calendar",
+                "Holidays of a bundled rule set (us-federal, england) in a year",
+            ),
+            read(
+                "sync_estimate",
+                "Marzullo clock-sync intersection with falseticker detection",
             ),
             control("add_alarm", "Create an alarm (label, HH:MM, repeat days)"),
             control(
@@ -2366,6 +2416,9 @@ mod tests {
                     "eclipse_outlook",
                     "meeting_drift",
                     "series_forecast",
+                    "visible_stars",
+                    "holiday_calendar",
+                    "sync_estimate",
                 ]
                 .contains(&a.name)
             {
@@ -3253,5 +3306,53 @@ mod leap3_tests {
             )
             .is_err());
         assert!(denied.series_forecast(&[1.0; 8], 2).is_err());
+    }
+
+    #[test]
+    fn leap13_read_verbs_are_read_gated() {
+        let api = AgentApi::new(vec![], vec![], 0, AgentPermissions::default());
+        let stars = api
+            .visible_stars(51.5, 0.0, 1_767_225_600)
+            .unwrap()
+            .unwrap();
+        assert!(stars.iter().any(|s| s.star.name == "Sirius"));
+        let holidays = api.holiday_calendar("us-federal", 2026).unwrap().unwrap();
+        assert_eq!(holidays.len(), 11);
+        assert!(api.holiday_calendar("atlantis", 2026).unwrap().is_none());
+        let sync = api
+            .sync_estimate(&[
+                crate::leap13::PeerInterval {
+                    offset_secs: 10.0,
+                    dispersion_secs: 1.0,
+                },
+                crate::leap13::PeerInterval {
+                    offset_secs: 11.0,
+                    dispersion_secs: 1.0,
+                },
+                crate::leap13::PeerInterval {
+                    offset_secs: 20.0,
+                    dispersion_secs: 1.0,
+                },
+            ])
+            .unwrap()
+            .unwrap();
+        assert_eq!(sync.falsetickers, vec![2]);
+        let names: Vec<_> = api.actions().iter().map(|a| a.name).collect();
+        for expected in ["visible_stars", "holiday_calendar", "sync_estimate"] {
+            assert!(names.contains(&expected), "{expected}");
+        }
+        let denied = AgentApi::new(
+            vec![],
+            vec![],
+            0,
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.visible_stars(51.5, 0.0, DEMO_NOW).is_err());
+        assert!(denied.holiday_calendar("england", 2026).is_err());
+        assert!(denied.sync_estimate(&[]).is_err());
     }
 }
