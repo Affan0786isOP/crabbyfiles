@@ -25,6 +25,7 @@ use crate::hough::{self, LineReport, SymmetryReport};
 use crate::imaging::{self, FillMetric, ImageStats, WandReport};
 use crate::leap14::{self, DctReport, WaveletKind, WaveletReport};
 use crate::leap15::{self, GaborReport, GuidedReport, SampleReport, StegoAudit};
+use crate::leap16::{self, CannyReport, DistanceReport, GlcmReport};
 use crate::png::encode_png_rgba;
 use crate::pro_tools::{
     self, DitherMethod, DitherPreview, MeasureUnit, Measurement, PathStats, SeamScore,
@@ -878,6 +879,49 @@ impl AgentApi {
             .ok_or_else(|| String::from("canvas dimensions do not match its pixel buffer"))
     }
 
+    /// Canny edge summary (read-only; Leap-16): thinned,
+    /// hysteresis-linked edge count/fraction and longest chain.
+    pub fn canny_report(&self, sigma: f32) -> Result<CannyReport, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        if self.canvas.width > 1024 || self.canvas.height > 1024 {
+            return Err("canvas too large for canny report".into());
+        }
+        leap16::canny_report(&self.canvas, sigma, 0.05, 0.15)
+            .ok_or_else(|| String::from("canvas dimensions do not match its pixel buffer"))
+    }
+
+    /// Distance-transform summary (read-only; Leap-16):
+    /// foreground fraction at mid-luma, deepest interior point
+    /// and medial-axis size from the exact EDT.
+    pub fn distance_report(&self) -> Result<DistanceReport, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        if self.canvas.width > 1024 || self.canvas.height > 1024 {
+            return Err("canvas too large for distance report".into());
+        }
+        leap16::distance_report(&self.canvas, 0.5)
+            .ok_or_else(|| String::from("canvas dimensions do not match its pixel buffer"))
+    }
+
+    /// GLCM texture summary (read-only; Leap-16): Haralick
+    /// features averaged over four directions at distance 1.
+    pub fn glcm_report(&self) -> Result<GlcmReport, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read the canvas".into());
+        }
+        self.require_consistent()?;
+        if self.canvas.width > 1024 || self.canvas.height > 1024 {
+            return Err("canvas too large for glcm report".into());
+        }
+        leap16::glcm_report(&self.canvas, 16, 1)
+            .ok_or_else(|| String::from("canvas dimensions do not match its pixel buffer"))
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read_reason = if self.permissions.can_read {
             "allowed".to_string()
@@ -1159,6 +1203,27 @@ impl AgentApi {
             ActionInfo {
                 name: "stego_audit",
                 description: "LSB steganography chi-square audit (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "canny_report",
+                description: "Canny edge count/fraction/longest chain (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "distance_report",
+                description: "Exact distance-transform foreground/depth summary (read-only)",
+                allowed: self.permissions.can_read,
+                requires_confirmation: false,
+                reason: read_reason.clone(),
+            },
+            ActionInfo {
+                name: "glcm_report",
+                description: "GLCM Haralick texture features (read-only)",
                 allowed: self.permissions.can_read,
                 requires_confirmation: false,
                 reason: read_reason.clone(),
@@ -2873,5 +2938,45 @@ mod tests {
         assert!(denied.texture_report().is_err());
         assert!(denied.stipple_report(8).is_err());
         assert!(denied.stego_audit().is_err());
+    }
+
+    #[test]
+    fn leap16_read_verbs_gated_and_listed() {
+        // Bright disc on black: Canny finds the rim, the EDT
+        // finds a deep interior, GLCM sees contrast.
+        let mut canvas = Canvas::new(64, 64, 0xff00_0000);
+        for y in 0..64usize {
+            for x in 0..64usize {
+                if (x as f32 - 32.0).hypot(y as f32 - 32.0) <= 18.0 {
+                    canvas.pixels[y * 64 + x] = 0xffff_ffff;
+                }
+            }
+        }
+        let api = AgentApi::new(canvas, AgentPermissions::default());
+        let canny = api.canny_report(1.0).unwrap();
+        assert!(canny.edge_count > 40, "{canny:?}");
+        assert!(canny.longest_chain > 40);
+        let distance = api.distance_report().unwrap();
+        assert!(distance.max_inside_distance > 12.0, "{distance:?}");
+        assert!(distance.deepest.is_some());
+        let glcm = api.glcm_report().unwrap();
+        assert!(glcm.mean.contrast > 0.0, "{glcm:?}");
+        for name in ["canny_report", "distance_report", "glcm_report"] {
+            assert!(
+                api.actions().iter().any(|a| a.name == name && a.allowed),
+                "{name}"
+            );
+        }
+        let denied = AgentApi::new(
+            Canvas::new(16, 16, 0),
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.canny_report(1.0).is_err());
+        assert!(denied.distance_report().is_err());
+        assert!(denied.glcm_report().is_err());
     }
 }

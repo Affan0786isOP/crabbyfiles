@@ -199,6 +199,16 @@
 //! LSB steganography embed/extract/audit, all in `leap15`.
 //! All library/agent-API only; GUI wiring is owed
 //! integration.
+//!
+//! Leap-16 depth: Canny edge detection and structure tensors,
+//! exact Euclidean distance transforms (signed fields,
+//! chamfer, jump-flood nearest-seed labels, medial axis),
+//! mean-shift segmentation, GLCM/Haralick and LBP texture
+//! descriptors, active contours (Kass snake, Chan-Vese level
+//! set), and curve fitting/simplification (Ramer-Douglas-
+//! Peucker, Visvalingam-Whyatt, TLS line, Kasa/Taubin circle,
+//! Schneider cubic Bezier), all in `leap16`. All
+//! library/agent-API only; GUI wiring is owed integration.
 
 pub mod access;
 pub mod agent;
@@ -220,6 +230,7 @@ pub mod hough;
 pub mod imaging;
 pub mod leap14;
 pub mod leap15;
+pub mod leap16;
 pub mod lut3d;
 pub mod morphology;
 pub mod optical_flow;
@@ -534,4 +545,22 @@ pub use leap15::{
     SampleReport, SensorDefect, SensorReport, StegoAudit, MAX_GABOR_KERNEL, MAX_GABOR_ORIENTATIONS,
     MAX_GABOR_SCALES, MAX_GUIDED_RADIUS, MAX_LEAP15_PIXELS, MAX_LLOYD_ITERATIONS, MAX_PHASE_PIXELS,
     MAX_RETINEX_SCALES, MAX_SAMPLE_POINTS, MAX_SENSOR_DEFECTS, MAX_STEGO_BYTES, STEGO_OVERHEAD,
+};
+
+pub use leap16::{
+    canny_detect, canny_report, chamfer_distance, chan_vese_segment, distance_outline,
+    distance_report, exact_distance_transform, fit_bezier_cubic, fit_circle_kasa,
+    fit_circle_taubin, fit_line_tls, glcm, glcm_feature_distance, glcm_report, gradient_field,
+    hysteresis, jitter_points, label_areas, lbp_canvas, lbp_code, lbp_descriptor, lbp_distance,
+    lbp_transitions, lbp_uniform_bin, mean_shift_report, mean_shift_segment, medial_axis,
+    nearest_seed_labels, non_max_suppress, polyline_curvature, polyline_length, rdp_simplify,
+    rdp_simplify_closed, signed_distance, signed_polygon_area, snake_circle, snake_fit,
+    structure_tensor, tensor_report, threshold_mask, visvalingam_simplify, BezierFit, CannyReport,
+    CannyResult, ChanVeseResult, ChanVeseSpec, CircleFit, DistanceField, DistanceReport,
+    DistanceSide, Glcm, GlcmFeatures, GlcmReport, GradientField, LbpDescriptor, LineFit,
+    MeanShiftKernel, MeanShiftRegion, MeanShiftReport, MeanShiftResult, MeanShiftSpec, SnakeResult,
+    SnakeSpec, StructureTensor, TensorReport, MAX_CANNY_SIGMA, MAX_CONTOUR_ITERATIONS,
+    MAX_CURVE_COORD, MAX_GLCM_DISTANCE, MAX_GLCM_LEVELS, MAX_LEAP16_PIXELS,
+    MAX_MEAN_SHIFT_ITERATIONS, MAX_MEAN_SHIFT_SPATIAL, MAX_POLYLINE_POINTS, MAX_SEEDS,
+    MAX_SNAKE_POINTS,
 };
