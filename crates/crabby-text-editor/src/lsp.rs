@@ -179,7 +179,10 @@ impl Json {
                 if n.is_finite()
                     && n.fract() == 0.0
                     && *n >= i64::MIN as f64
-                    && *n < 9_223_372_036_854_776_000.0 =>
+                    // Exclusive upper bound is exactly 2^63:
+                    // admitting it would saturate to i64::MAX, a
+                    // value the server never sent.
+                    && *n < -(i64::MIN as f64) =>
             {
                 Some(*n as i64)
             }
@@ -5163,6 +5166,14 @@ mod proof_tests {
         assert_eq!(Json::Num(1.5).as_i64(), None);
         assert_eq!(Json::Num(9.3e18).as_i64(), None);
         assert_eq!(Json::Num(-3.0).as_i64(), Some(-3));
+        // Exactly 2^63 is out of range (it would saturate to
+        // i64::MAX); the largest f64 below it still converts.
+        assert_eq!(Json::Num(-(i64::MIN as f64)).as_i64(), None);
+        assert_eq!(
+            Json::Num(-(i64::MIN as f64) - 1024.0).as_i64(),
+            Some(i64::MAX - 1023)
+        );
+        assert_eq!(Json::Num(i64::MIN as f64).as_i64(), Some(i64::MIN));
     }
 
     #[test]

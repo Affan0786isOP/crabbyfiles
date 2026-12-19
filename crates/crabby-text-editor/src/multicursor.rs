@@ -481,8 +481,11 @@ impl MultiCursor {
     /// land after the inserted text. Empty text is a no-op that
     /// keeps the selections.
     pub fn insert(&mut self, doc: &mut Document, text: &str) {
+        // Normalize at entry like every sibling operation, so a
+        // hostile/stale selection set is clamped before any
+        // slicing rather than relying on edit_all's internals.
+        self.normalize(doc);
         if text.is_empty() {
-            self.normalize(doc);
             self.sync(doc);
             return;
         }
@@ -1491,6 +1494,11 @@ mod proof_tests {
         // (stale session, hand-built state) must degrade, not
         // panic, on every operation.
         for (anchor, head) in [(999, 1), (1, 999), (usize::MAX, 0), (3, 3), (5, 2)] {
+            let mut d = doc("éé x\nsecond line\n");
+            let mut mc = MultiCursor::single(anchor, head);
+            mc.insert(&mut d, "x");
+            assert_invariants(&mc, &d);
+
             let mut d = doc("éé x\nsecond line\n");
             let mut mc = MultiCursor::single(anchor, head);
             mc.insert_newline(&mut d);
