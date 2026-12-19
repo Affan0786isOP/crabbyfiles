@@ -579,12 +579,15 @@ fn png_row_segments(
             0
         };
         if pass_width > 0 && pass_height > 0 {
-            segments.push((row_len(pass_width), u64::from(pass_height), u64::from(pass_width)));
+            segments.push((
+                row_len(pass_width),
+                u64::from(pass_height),
+                u64::from(pass_width),
+            ));
         }
     }
     segments
 }
-
 
 /// PNG keyword (tEXt/zTXt/iTXt/iCCP/sPLT name): 1..=79
 /// printable Latin-1 bytes, no leading/trailing space, no
@@ -594,9 +597,7 @@ fn png_keyword_ok(keyword: &[u8]) -> bool {
         && keyword.len() <= 79
         && keyword.first() != Some(&b' ')
         && keyword.last() != Some(&b' ')
-        && keyword
-            .iter()
-            .all(|&b| (32..=126).contains(&b) || b >= 161)
+        && keyword.iter().all(|&b| (32..=126).contains(&b) || b >= 161)
         && !keyword.windows(2).any(|w| w == b"  ")
 }
 
@@ -869,7 +870,10 @@ fn check_png_payload(data: &[u8]) -> Result<(), String> {
         ));
     }
     let segments = png_row_segments(width, height, channels, bit_depth, interlace);
-    let decoded: u64 = segments.iter().map(|(row_len, rows, _)| row_len * rows).sum();
+    let decoded: u64 = segments
+        .iter()
+        .map(|(row_len, rows, _)| row_len * rows)
+        .sum();
     if decoded > MAX_PNG_DECODED_BYTES {
         return Err(format!(
             "clipboard PNG {width}x{height} decodes past the \
@@ -3225,14 +3229,24 @@ mod tests {
         assert!(!png_ok(&plte_too_big), "palette over bit depth");
     }
 
-
     #[test]
     fn png_palette_index_after_unfilter_refused() {
         // Indexed 4x1 depth 8, 2-entry palette: index 2 names
         // no palette entry, however it is filtered.
         let plte = (b"PLTE", vec![0, 0, 0, 255, 255, 255]);
         let mk = |raw: &[u8]| {
-            png_from_chunks(4, 1, 8, 3, 0, &[plte.clone(), (b"IDAT", stored_zlib(raw)), (b"IEND", Vec::new())])
+            png_from_chunks(
+                4,
+                1,
+                8,
+                3,
+                0,
+                &[
+                    plte.clone(),
+                    (b"IDAT", stored_zlib(raw)),
+                    (b"IEND", Vec::new()),
+                ],
+            )
         };
         assert!(png_ok(&mk(&[0, 0, 1, 1, 0])), "filter 0 in range");
         assert!(!png_ok(&mk(&[0, 0, 1, 2, 0])), "filter 0 index 2");
@@ -3251,7 +3265,18 @@ mod tests {
         assert!(!png_ok(&mk(&[4, 0, 1, 1, 0])), "Paeth index 2");
         // Up: second row adds the first row byte-wise.
         let mk2 = |raw: &[u8]| {
-            png_from_chunks(2, 2, 8, 3, 0, &[plte.clone(), (b"IDAT", stored_zlib(raw)), (b"IEND", Vec::new())])
+            png_from_chunks(
+                2,
+                2,
+                8,
+                3,
+                0,
+                &[
+                    plte.clone(),
+                    (b"IDAT", stored_zlib(raw)),
+                    (b"IEND", Vec::new()),
+                ],
+            )
         };
         assert!(png_ok(&mk2(&[0, 1, 1, 2, 0, 0])), "Up in range");
         assert!(!png_ok(&mk2(&[0, 1, 1, 2, 1, 0])), "Up index 2");
@@ -3259,14 +3284,36 @@ mod tests {
         // packed 0b00_01_10_00 refuse; 0,1,1,0 accept. Padding
         // bits past the last pixel (width 3) are ignored.
         let mkd2 = |w: u32, raw: &[u8]| {
-            png_from_chunks(w, 1, 2, 3, 0, &[plte.clone(), (b"IDAT", stored_zlib(raw)), (b"IEND", Vec::new())])
+            png_from_chunks(
+                w,
+                1,
+                2,
+                3,
+                0,
+                &[
+                    plte.clone(),
+                    (b"IDAT", stored_zlib(raw)),
+                    (b"IEND", Vec::new()),
+                ],
+            )
         };
         assert!(png_ok(&mkd2(4, &[0, 0b0001_0100])));
         assert!(!png_ok(&mkd2(4, &[0, 0b0001_1000])));
         assert!(png_ok(&mkd2(3, &[0, 0b0001_0011])), "padding ignored");
         // Depth 1 / 4 packing likewise.
         let mkd = |d: u8, raw: &[u8]| {
-            png_from_chunks(2, 1, d, 3, 0, &[plte.clone(), (b"IDAT", stored_zlib(raw)), (b"IEND", Vec::new())])
+            png_from_chunks(
+                2,
+                1,
+                d,
+                3,
+                0,
+                &[
+                    plte.clone(),
+                    (b"IDAT", stored_zlib(raw)),
+                    (b"IEND", Vec::new()),
+                ],
+            )
         };
         assert!(png_ok(&mkd(1, &[0, 0b0100_0000])));
         assert!(png_ok(&mkd(4, &[0, 0x01])));
@@ -3275,12 +3322,30 @@ mod tests {
         // a 1 in the final pass row refuses, all-zero accepts.
         let one = (b"PLTE", vec![9, 9, 9]);
         let raw = vec![0u8; 79];
-        let ok = png_from_chunks(8, 8, 8, 3, 1, &[one.clone(), (b"IDAT", stored_zlib(&raw)), (b"IEND", Vec::new())]);
+        let ok = png_from_chunks(
+            8,
+            8,
+            8,
+            3,
+            1,
+            &[
+                one.clone(),
+                (b"IDAT", stored_zlib(&raw)),
+                (b"IEND", Vec::new()),
+            ],
+        );
         assert!(png_ok(&ok), "Adam7 in range");
         let mut raw = raw;
         let last = raw.len() - 1;
         raw[last] = 1;
-        let bad = png_from_chunks(8, 8, 8, 3, 1, &[one, (b"IDAT", stored_zlib(&raw)), (b"IEND", Vec::new())]);
+        let bad = png_from_chunks(
+            8,
+            8,
+            8,
+            3,
+            1,
+            &[one, (b"IDAT", stored_zlib(&raw)), (b"IEND", Vec::new())],
+        );
         assert!(!png_ok(&bad), "Adam7 index past palette");
     }
 
@@ -3293,60 +3358,172 @@ mod tests {
         let mk = |chunks: &[(&[u8; 4], Vec<u8>)]| png_from_chunks(1, 1, 8, 6, 0, chunks);
         assert!(png_ok(&mk(&[idat(), iend()])));
         // Unknown critical chunk: a decoder must not ignore it.
-        assert!(!png_ok(&mk(&[(b"ABCD", vec![1]), idat(), iend()])), "unknown critical");
+        assert!(
+            !png_ok(&mk(&[(b"ABCD", vec![1]), idat(), iend()])),
+            "unknown critical"
+        );
         // Unknown ancillary is ignored; reserved-bit violation
         // (third letter lowercase) is not a legal chunk type.
-        assert!(png_ok(&mk(&[(b"abCD", vec![1]), idat(), iend()])), "unknown ancillary");
-        assert!(!png_ok(&mk(&[(b"abcD", vec![1]), idat(), iend()])), "reserved bit");
+        assert!(
+            png_ok(&mk(&[(b"abCD", vec![1]), idat(), iend()])),
+            "unknown ancillary"
+        );
+        assert!(
+            !png_ok(&mk(&[(b"abcD", vec![1]), idat(), iend()])),
+            "reserved bit"
+        );
         // Singleton ancillary chunks may not repeat, must carry
         // their spec length/values, and colour chunks precede
         // PLTE/IDAT.
         let gama = (b"gAMA", 45455u32.to_be_bytes().to_vec());
         assert!(png_ok(&mk(&[gama.clone(), idat(), iend()])));
-        assert!(!png_ok(&mk(&[gama.clone(), gama.clone(), idat(), iend()])), "dup gAMA");
-        assert!(!png_ok(&mk(&[(b"gAMA", vec![0, 1]), idat(), iend()])), "gAMA length");
-        assert!(!png_ok(&mk(&[(b"sRGB", vec![4]), idat(), iend()])), "sRGB value");
-        assert!(png_ok(&mk(&[(b"sRGB", vec![0]), gama.clone(), idat(), iend()])));
-        assert!(!png_ok(&mk(&[(b"cHRM", vec![0; 31]), idat(), iend()])), "cHRM length");
-        assert!(!png_ok(&mk(&[(b"sBIT", vec![8, 8, 8]), idat(), iend()])), "sBIT RGBA needs 4");
-        assert!(!png_ok(&mk(&[(b"sBIT", vec![9, 8, 8, 8]), idat(), iend()])), "sBIT over depth");
+        assert!(
+            !png_ok(&mk(&[gama.clone(), gama.clone(), idat(), iend()])),
+            "dup gAMA"
+        );
+        assert!(
+            !png_ok(&mk(&[(b"gAMA", vec![0, 1]), idat(), iend()])),
+            "gAMA length"
+        );
+        assert!(
+            !png_ok(&mk(&[(b"sRGB", vec![4]), idat(), iend()])),
+            "sRGB value"
+        );
+        assert!(png_ok(&mk(&[
+            (b"sRGB", vec![0]),
+            gama.clone(),
+            idat(),
+            iend()
+        ])));
+        assert!(
+            !png_ok(&mk(&[(b"cHRM", vec![0; 31]), idat(), iend()])),
+            "cHRM length"
+        );
+        assert!(
+            !png_ok(&mk(&[(b"sBIT", vec![8, 8, 8]), idat(), iend()])),
+            "sBIT RGBA needs 4"
+        );
+        assert!(
+            !png_ok(&mk(&[(b"sBIT", vec![9, 8, 8, 8]), idat(), iend()])),
+            "sBIT over depth"
+        );
         assert!(png_ok(&mk(&[(b"sBIT", vec![8, 8, 8, 8]), idat(), iend()])));
         // tRNS is forbidden with an alpha channel; pHYs must
         // precede IDAT and carry a legal unit; tIME fields are
         // calendar-checked.
-        assert!(!png_ok(&mk(&[(b"tRNS", vec![0; 6]), idat(), iend()])), "tRNS on RGBA");
+        assert!(
+            !png_ok(&mk(&[(b"tRNS", vec![0; 6]), idat(), iend()])),
+            "tRNS on RGBA"
+        );
         let phys = vec![0, 0, 0x0e, 0xc2, 0, 0, 0x0e, 0xc2, 1];
         assert!(png_ok(&mk(&[(b"pHYs", phys.clone()), idat(), iend()])));
-        assert!(!png_ok(&mk(&[idat(), (b"pHYs", phys.clone()), iend()])), "pHYs after IDAT");
+        assert!(
+            !png_ok(&mk(&[idat(), (b"pHYs", phys.clone()), iend()])),
+            "pHYs after IDAT"
+        );
         let mut bad_unit = phys.clone();
         bad_unit[8] = 2;
-        assert!(!png_ok(&mk(&[(b"pHYs", bad_unit), idat(), iend()])), "pHYs unit");
+        assert!(
+            !png_ok(&mk(&[(b"pHYs", bad_unit), idat(), iend()])),
+            "pHYs unit"
+        );
         let time = |m: u8| vec![0x07, 0xe8, m, 19, 12, 0, 0];
         assert!(png_ok(&mk(&[(b"tIME", time(12)), idat(), iend()])));
-        assert!(!png_ok(&mk(&[(b"tIME", time(13)), idat(), iend()])), "tIME month");
+        assert!(
+            !png_ok(&mk(&[(b"tIME", time(13)), idat(), iend()])),
+            "tIME month"
+        );
         // Text/profile chunk structure.
-        assert!(png_ok(&mk(&[(b"tEXt", b"Comment\0hello".to_vec()), idat(), iend()])));
-        assert!(!png_ok(&mk(&[(b"tEXt", b"no separator".to_vec()), idat(), iend()])), "tEXt null");
-        assert!(!png_ok(&mk(&[(b"tEXt", b" lead\0x".to_vec()), idat(), iend()])), "tEXt keyword");
-        assert!(!png_ok(&mk(&[(b"zTXt", b"Comment\0\x01abc".to_vec()), idat(), iend()])), "zTXt method");
-        assert!(!png_ok(&mk(&[(b"iCCP", b"profile\0\x01abc".to_vec()), idat(), iend()])), "iCCP method");
-        assert!(png_ok(&mk(&[(b"iCCP", b"profile\0\0abc".to_vec()), idat(), iend()])));
+        assert!(png_ok(&mk(&[
+            (b"tEXt", b"Comment\0hello".to_vec()),
+            idat(),
+            iend()
+        ])));
+        assert!(
+            !png_ok(&mk(&[(b"tEXt", b"no separator".to_vec()), idat(), iend()])),
+            "tEXt null"
+        );
+        assert!(
+            !png_ok(&mk(&[(b"tEXt", b" lead\0x".to_vec()), idat(), iend()])),
+            "tEXt keyword"
+        );
+        assert!(
+            !png_ok(&mk(&[
+                (b"zTXt", b"Comment\0\x01abc".to_vec()),
+                idat(),
+                iend()
+            ])),
+            "zTXt method"
+        );
+        assert!(
+            !png_ok(&mk(&[
+                (b"iCCP", b"profile\0\x01abc".to_vec()),
+                idat(),
+                iend()
+            ])),
+            "iCCP method"
+        );
+        assert!(png_ok(&mk(&[
+            (b"iCCP", b"profile\0\0abc".to_vec()),
+            idat(),
+            iend()
+        ])));
         // Indexed-image ancillary rules: bKGD/hIST/tRNS are
         // bounded by the palette and follow PLTE.
         let plte = (b"PLTE", vec![0, 0, 0, 255, 255, 255]);
         let iidat = || (b"IDAT", stored_zlib(&[0, 0]));
         let imk = |chunks: &[(&[u8; 4], Vec<u8>)]| png_from_chunks(1, 1, 8, 3, 0, chunks);
-        assert!(png_ok(&imk(&[plte.clone(), (b"bKGD", vec![1]), iidat(), iend()])));
-        assert!(!png_ok(&imk(&[plte.clone(), (b"bKGD", vec![2]), iidat(), iend()])), "bKGD index");
-        assert!(!png_ok(&imk(&[(b"bKGD", vec![0]), plte.clone(), iidat(), iend()])), "bKGD before PLTE");
-        assert!(png_ok(&imk(&[plte.clone(), (b"hIST", vec![0, 1, 0, 2]), iidat(), iend()])));
-        assert!(!png_ok(&imk(&[plte.clone(), (b"hIST", vec![0, 1]), iidat(), iend()])), "hIST length");
-        assert!(png_ok(&imk(&[plte.clone(), (b"tRNS", vec![0, 128]), iidat(), iend()])));
-        assert!(!png_ok(&imk(&[plte.clone(), (b"tRNS", vec![0, 1, 2]), iidat(), iend()])), "tRNS over palette");
+        assert!(png_ok(&imk(&[
+            plte.clone(),
+            (b"bKGD", vec![1]),
+            iidat(),
+            iend()
+        ])));
+        assert!(
+            !png_ok(&imk(&[plte.clone(), (b"bKGD", vec![2]), iidat(), iend()])),
+            "bKGD index"
+        );
+        assert!(
+            !png_ok(&imk(&[(b"bKGD", vec![0]), plte.clone(), iidat(), iend()])),
+            "bKGD before PLTE"
+        );
+        assert!(png_ok(&imk(&[
+            plte.clone(),
+            (b"hIST", vec![0, 1, 0, 2]),
+            iidat(),
+            iend()
+        ])));
+        assert!(
+            !png_ok(&imk(&[
+                plte.clone(),
+                (b"hIST", vec![0, 1]),
+                iidat(),
+                iend()
+            ])),
+            "hIST length"
+        );
+        assert!(png_ok(&imk(&[
+            plte.clone(),
+            (b"tRNS", vec![0, 128]),
+            iidat(),
+            iend()
+        ])));
+        assert!(
+            !png_ok(&imk(&[
+                plte.clone(),
+                (b"tRNS", vec![0, 1, 2]),
+                iidat(),
+                iend()
+            ])),
+            "tRNS over palette"
+        );
         // Colour chunk after PLTE (suggested palette on RGB).
         let rmk = |chunks: &[(&[u8; 4], Vec<u8>)]| png_from_chunks(1, 1, 8, 2, 0, chunks);
         let ridat = || (b"IDAT", stored_zlib(&[0, 0, 0, 0]));
-        assert!(!png_ok(&rmk(&[plte.clone(), gama.clone(), ridat(), iend()])), "gAMA after PLTE");
+        assert!(
+            !png_ok(&rmk(&[plte.clone(), gama.clone(), ridat(), iend()])),
+            "gAMA after PLTE"
+        );
         assert!(png_ok(&rmk(&[gama, plte, ridat(), iend()])));
     }
 

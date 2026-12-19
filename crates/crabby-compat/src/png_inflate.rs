@@ -63,7 +63,10 @@ pub(crate) fn validate_png_idat(
     segments: &[(u64, u64, u64)],
     palette: Option<PaletteCheck>,
 ) -> Result<(), String> {
-    let expected: u64 = segments.iter().map(|(row_len, rows, _)| row_len * rows).sum();
+    let expected: u64 = segments
+        .iter()
+        .map(|(row_len, rows, _)| row_len * rows)
+        .sum();
     if idat.len() < 2 {
         return Err("clipboard PNG IDAT is truncated before the zlib header".into());
     }
@@ -164,7 +167,11 @@ struct Sink<'a> {
 impl<'a> Sink<'a> {
     fn new(segments: &'a [(u64, u64, u64)], expected: u64, palette: Option<PaletteCheck>) -> Self {
         let row_bytes = if palette.is_some() {
-            segments.iter().map(|(len, _, _)| len.saturating_sub(1)).max().unwrap_or(0) as usize
+            segments
+                .iter()
+                .map(|(len, _, _)| len.saturating_sub(1))
+                .max()
+                .unwrap_or(0) as usize
         } else {
             0
         };

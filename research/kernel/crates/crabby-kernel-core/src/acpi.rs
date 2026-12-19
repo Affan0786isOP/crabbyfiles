@@ -229,7 +229,6 @@ pub fn parse_mcfg(bytes: &[u8], out: &mut [McfgEntry]) -> Result<(usize, usize),
     Ok((stored, valid - stored))
 }
 
-
 // ---- FADT (FACP) and HPET tables ----
 
 /// ACPI Generic Address Structure (12 bytes): where a register
@@ -477,7 +476,10 @@ mod fadt_hpet_tests {
         b[140..148].copy_from_slice(&0u64.to_le_bytes());
         fix_checksum(&mut b);
         assert_eq!(parse_fadt(&b[..276]), Err(AcpiError::BadLength));
-        assert_eq!(parse_fadt(&make_fadt(100)[..100]), Err(AcpiError::BadLength));
+        assert_eq!(
+            parse_fadt(&make_fadt(100)[..100]),
+            Err(AcpiError::BadLength)
+        );
         let mut b = make_fadt(276);
         b[120..128].copy_from_slice(&0u64.to_le_bytes());
         fix_checksum(&mut b);
