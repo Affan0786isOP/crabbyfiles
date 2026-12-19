@@ -206,6 +206,31 @@
 //! stopwatch/ISO-week/sunrise areas were already covered by
 //! earlier leaps and are not repeated.
 //!
+//!
+//! Leap-23 adds `leap23`: fluid/hydraulic timing (Reynolds
+//! number and regime, pipe transit/residence, Torricelli
+//! draining, Darcy-Weisbach/Hagen-Poiseuille loss with
+//! Haaland/Swamee-Jain/Colebrook friction, Manning/Chezy
+//! channels, weirs, water-hammer/Joukowsky surge), diffusion
+//! and separation timing (Fick/Einstein diffusion,
+//! Stokes-Einstein, membrane lag/osmosis, Stokes settling,
+//! centrifuge RCF/Svedberg pelleting, chromatography plates/
+//! resolution/van Deemter), chemical and enzyme kinetics
+//! (integrated reaction orders, consecutive/reversible/
+//! parallel reactions, Eyring rates, Michaelis-Menten both
+//! ways, inhibition, Hill, van't Hoff), population and
+//! epidemic dynamics (logistic/Gompertz, Lotka-Volterra,
+//! SIR/SEIR integration with final size and herd threshold,
+//! branching extinction, drift/selection/coalescent),
+//! astrophysical timescales (GW chirp inspiral, ISCO,
+//! Hawking evaporation, Eddington/Salpeter, free-fall/Jeans/
+//! Kelvin-Helmholtz, Bondi, Roche/Hill, synchrotron cooling,
+//! plasma/Alfven scales), and geophysical wave timing
+//! (seismic S-P distance and moduli, Gutenberg-Richter/Omori,
+//! tsunami and ocean-wave dispersion, seiche, Coriolis/
+//! inertial/Foucault, Rossby/Ekman, consolidation and
+//! groundwater travel, Brunt-Vaisala).
+//!
 //! Honest limits: DST is a current-rules engine, not a full
 //! timezone database (see `dst`), alarms ring only while the
 //! app runs, a focus phase that ends while the app is closed
@@ -229,6 +254,7 @@ pub mod leap20;
 pub mod leap21;
 pub mod leap22;
 pub mod leap22b;
+pub mod leap23;
 pub mod leap6;
 pub mod leap7;
 pub mod leap8;
@@ -773,4 +799,87 @@ pub use leap22b::{
     zeta_from_overshoot22, ziegler_nichols_reaction22, ziegler_nichols_ultimate22,
     zoh_equivalent_delay_secs22, HaasZone22, PidGains22, SecondOrderMetrics22, ZnController22,
     MAX_ITEMS22B, MAX_MODE22, SPEED_OF_LIGHT22, SPL_REFERENCE_PA22,
+};
+pub use leap23::{
+    absorbance_from_transmittance23, acid_deprotonated_fraction23, activation_delta_g23,
+    alfven_speed23, angular_velocity_from_rpm23, autocatalytic_conc23, beer_lambert_absorbance23,
+    beta_parameter23, bondi_accretion_rate23, bondi_radius23, branching_expected_total23,
+    branching_extinction_probability23, branching_generation_size23, breaker_height_limit23,
+    breakup_period23, brune_corner_freq23, brunt_vaisala_freq23, brunt_vaisala_period23,
+    bulk_modulus_from_wave_speeds23, cagr23, capillary_rise23, catalytic_efficiency23,
+    cavitation_number23, centrifuge_rcf23, centrifuge_rpm23, cheng_prusoff_ki23, chezy_velocity23,
+    chirp_mass23, coalescent_pair_tmrca23, coalescent_total_branch_length23, column_void_volume23,
+    competitive_apparent_km23, consecutive_b_peak_conc23, consecutive_b_peak_time23,
+    consecutive_chain23, consolidation_time23, consolidation_time_factor23, cooling_time23,
+    coriolis_parameter23, critical_depth_rect23, critical_vaccination_coverage23, darcy_flux23,
+    darcy_head_loss23, darcy_pressure_drop23, debye_length23, deep_water_period23,
+    deep_water_phase_speed23, degree_of_consolidation23, delta_g_from_equilibrium23,
+    dependency_ratio23, dialysis_half_time23, diffusion_rms_displacement23, diffusion_time23,
+    distance_from_sp_interval23, doubling_time23, drift_variance23, dry_adiabatic_lapse_rate23,
+    dynamic_pressure23, dynamical_time23, eddington_accretion_rate23, eddington_luminosity23,
+    effective_r23, ekman_depth23, ekman_transport23, electrophoresis_time23,
+    electrophoretic_mobility23, entrance_length_laminar23, epidemic_doubling_time23,
+    equilibrium_constant23, euler_lotka_rate23, exponential_growth23, eyring_delta_g23,
+    eyring_rate23, fick_flux23, fill_time23, first_order_conc23, first_order_half_life23,
+    first_order_k_from_two_points23, first_order_time_to_fraction23, flow_from_velocity23,
+    flow_regime23, foucault_period23, foucault_rate_deg_per_hour23, free_fall_time23,
+    friction_factor_colebrook23, friction_factor_haaland23, friction_factor_laminar23,
+    friction_factor_swamee_jain23, froude_number23, gaussian_peak_height23, geostrophic_wind23,
+    gompertz_inflection_time23, gompertz_makeham_hazard23, gompertz_population23,
+    gompertz_survival23, graham_effusion_ratio23, groundwater_travel_time23,
+    growth_rate_from_counts23, gutenberg_richter_rate23, gutenberg_richter_return_period23,
+    gw_chirp_rate23, gw_freq_before_merger23, gw_inspiral_time_from_separation23,
+    gw_separation_from_freq23, gw_strain_amplitude23, gw_time_to_merger_from_freq23,
+    gyro_frequency23, gyroradius23, hagen_poiseuille_flow23, hagen_poiseuille_pressure_drop23,
+    halving_time23, hardy_weinberg23, hawking_evaporation_time23, hawking_luminosity23,
+    hawking_mass_after23, hawking_temperature23, henderson_hasselbalch_ph23,
+    herd_immunity_threshold23, heterozygosity_after_drift23,
+    heterozygosity_half_life_generations23, hetp23, hill_coefficient23, hill_radius23,
+    hill_response23, hydraulic_diameter_rect23, hydraulic_radius_rect_channel23,
+    hydrodynamic_radius23, inertial_period23, inverse_compton_cooling_time23, isco_orbital_freq23,
+    isco_radius23, jeans_length23, jeans_mass23, joukowsky_head_rise23, joukowsky_pressure_rise23,
+    kcat23, kelvin_helmholtz_time23, knudsen_diffusivity23, life_expectancy_from_survival23,
+    lineweaver_burk23, logistic_inflection_time23, logistic_max_growth_rate23,
+    logistic_population23, logistic_time_to_fraction23, lotka_volterra_equilibrium23,
+    lotka_volterra_period23, manning_flow23, manning_velocity23, mean_free_path23,
+    mean_molecular_speed23, mean_velocity_from_flow23, membrane_flux23, membrane_lag_time23,
+    membrane_permeability23, michaelis_menten_rate23, michaelis_menten_substrate_after23,
+    michaelis_menten_time23, minor_loss23, moment_magnitude23, most_probable_speed23,
+    mutation_selection_balance_dominant23, mutation_selection_balance_recessive23,
+    noncompetitive_apparent_vmax23, nth_order_conc23, nth_order_half_life23, nuclear_timescale23,
+    ocean_group_speed23, ocean_phase_speed23, ocean_wavelength23, ocean_wavenumber23,
+    omori_cumulative23, omori_rate23, orifice_flow23, osmotic_pressure23,
+    parallel_branching_fraction23, peak_base_width23, peclet_number23, pelleting_time23,
+    photon_sphere_radius23, pipe_area23, pipe_period23, pipe_transit_time23, pipe_wall_shear23,
+    pitot_velocity23, plasma_frequency23, plate_number_base_width23, plate_number_half_height23,
+    plates_required23, poisson_event_probability23, poisson_from_vp_vs_ratio23,
+    potential_temperature23, pump_head_from_power23, pump_power23, r0_from_rate_and_generation23,
+    r_from_doubling_time23, rate_from_doubling_time23, rayleigh_wave_speed23, recombination_time23,
+    rect_weir_flow23, residence_time23, resolution23, resolution_from_plates23, retention_factor23,
+    retention_time23, reversible_b_conc23, reversible_equilibrium_fraction_b23,
+    reversible_relaxation_rate23, reynolds_kinematic23, reynolds_number23, richardson_number23,
+    rms_molecular_speed23, roche_limit_fluid23, roche_limit_rigid23, rossby_deformation_radius23,
+    rossby_wave_phase_speed23, rotational_correlation_time23, rotational_diffusivity23,
+    rouse_number23, rupture_duration23, salpeter_time23, scale_height23, schwarzschild_radius23,
+    second_order_conc23, second_order_half_life23, second_order_k_from_two_points23,
+    second_order_time_to_fraction23, sedimentation_coefficient_svedberg23, seepage_velocity23,
+    seiche_period23, seismic_energy23, seismic_moment23, seismic_travel_time23,
+    selection_allele_frequency23, selection_sweep_time23, selectivity23, settling_time23,
+    shear_modulus_from_vs23, shields_parameter23, shoaling_amplitude_ratio23, simulate_seir23,
+    simulate_sir23, sir_early_growth_rate23, sir_final_size23, sir_peak_prevalence23, sir_r0_23,
+    sp_interval23, specific_energy23, stokes_einstein_diffusivity23, stokes_settling_velocity23,
+    stress_drop23, symmetric_mass_ratio23, synchrotron_cooling_time23, tailing_factor23,
+    tank_drain_time23, tank_head_after23, terminal_velocity_sphere23, tidal_disruption_radius23,
+    time_to_rms_displacement23, torricelli_velocity23, transmissivity23,
+    transmittance_from_absorbance23, tsunami_speed23, tsunami_travel_time23, turnover_frequency23,
+    uncompetitive_apparent23, v_notch_weir_flow23, valve_closure_is_rapid23, van_deemter_h23,
+    van_deemter_min_h23, van_deemter_optimum_velocity23, vant_hoff_k23, velocity_head23,
+    venturi_flow23, vortex_shedding_freq23, vp_vs_ratio_from_poisson23, washout_time23,
+    water_hammer_wave_speed23, wave_energy_density23, wave_power_per_crest23, wave_steepness23,
+    youngs_modulus23, zero_order_conc23, zero_order_half_life23, ConsecutiveChain23,
+    EpidemicSummary23, FlowRegime23, BOLTZMANN23, EARTH_RADIUS23, EARTH_ROTATION_RAD_S23,
+    ELECTRON_MASS23, ELEMENTARY_CHARGE23, GAS_CONSTANT23, GRAVITATIONAL_CONSTANT23, HBAR23,
+    JULIAN_YEAR_SECS23, MAX_ITEMS23, MAX_SIM_STEPS23, PROTON_MASS23, SOLAR_MASS23,
+    SPEED_OF_LIGHT23, STANDARD_GRAVITY23, THOMSON_CROSS_SECTION23, VACUUM_PERMEABILITY23,
+    VACUUM_PERMITTIVITY23,
 };
