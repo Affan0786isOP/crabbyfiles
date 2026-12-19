@@ -28,9 +28,9 @@ use crate::leap6::{
     FiscalYearLabel, MovableFeast, TwilightBands,
 };
 use crate::model::{
-    alarm_collisions, alarms_ics, search_cities, upcoming_alarms, Alarm, AlarmCollision,
-    CountdownTimer, FocusGoalProgress, FocusPlanEntry, FocusSession, LapInsights, Stopwatch,
-    TimerState, WORLD_CITIES,
+    alarm_collisions, alarms_ics, alarms_ics_tz, search_cities, upcoming_alarms, Alarm,
+    AlarmCollision, CountdownTimer, FocusGoalProgress, FocusPlanEntry, FocusSession, LapInsights,
+    Stopwatch, TimerState, WORLD_CITIES,
 };
 use crate::planner::CivilDate;
 use crate::planner::{
@@ -478,6 +478,18 @@ impl AgentApi {
     pub fn alarms_ics(&self, now_unix: i64) -> Result<String, String> {
         self.read_gate()?;
         Ok(alarms_ics(&self.alarms, now_unix, self.offset_min))
+    }
+
+    /// Enabled alarms as an iCalendar calendar anchored to a
+    /// named city's wall time with a VTIMEZONE, so weekly
+    /// rules keep their local time across DST. Unknown city
+    /// is `None`, read-gated.
+    pub fn alarms_ics_tz(&self, city_name: &str, now_unix: i64) -> Result<Option<String>, String> {
+        self.read_gate()?;
+        Ok(WORLD_CITIES
+            .iter()
+            .find(|c| c.name == city_name)
+            .map(|city| alarms_ics_tz(&self.alarms, now_unix, city)))
     }
 
     /// Next business-hours overlap window for the named
@@ -1311,6 +1323,110 @@ impl AgentApi {
         Ok(crate::leap16::next_meteor_peak16(now_unix).map(|(shower, when)| (shower.name, when)))
     }
 
+    /// Decode a longwave radio time frame (`dcf77`, `wwvb`
+    /// or `jjy`) from its minute bits (Leap-17), read-gated.
+    /// Unknown signal or an invalid frame is `None`.
+    pub fn radio_frame(
+        &self,
+        signal: &str,
+        bits: &[u8],
+    ) -> Result<Option<crate::leap17::RadioTime17>, String> {
+        self.read_gate()?;
+        Ok(match signal {
+            "dcf77" => crate::leap17::dcf77_decode17(bits),
+            "wwvb" => crate::leap17::wwvb_decode17(bits),
+            "jjy" => crate::leap17::jjy_decode17(bits),
+            _ => None,
+        })
+    }
+
+    /// Pendulum period (seconds, amplitude-corrected) and
+    /// beats per hour for a length in metres at standard
+    /// gravity (Leap-18), read-gated.
+    pub fn pendulum(
+        &self,
+        length_m: f64,
+        amplitude_deg: f64,
+    ) -> Result<Option<(f64, f64)>, String> {
+        self.read_gate()?;
+        let period = crate::leap18::pendulum_period_amplitude18(length_m, 9.806_65, amplitude_deg);
+        Ok(period.and_then(|p| crate::leap18::pendulum_bph18(p).map(|bph| (p, bph))))
+    }
+
+    /// Whether an OSM `opening_hours` expression is open at
+    /// a date and minute of day (Leap-19), read-gated. A
+    /// malformed expression is an error naming the problem.
+    pub fn opening_hours(
+        &self,
+        text: &str,
+        date: CivilDate,
+        minute: u16,
+    ) -> Result<Option<bool>, String> {
+        self.read_gate()?;
+        let hours = crate::leap19::parse_opening_hours19(text)?;
+        Ok(hours.is_open19(date, minute))
+    }
+
+    /// Lorentz factor and proper time for a coordinate
+    /// duration at speed `beta` (fraction of c) (Leap-20),
+    /// read-gated.
+    pub fn relativistic(
+        &self,
+        beta: f64,
+        coordinate_secs: f64,
+    ) -> Result<Option<(f64, f64)>, String> {
+        self.read_gate()?;
+        Ok(crate::leap20::lorentz_gamma20(beta).and_then(|gamma| {
+            crate::leap20::proper_time20(beta, coordinate_secs).map(|proper| (gamma, proper))
+        }))
+    }
+
+    /// Pulsar spin-down state (age, field, luminosity) from
+    /// period and period derivative (Leap-21), read-gated.
+    pub fn pulsar(
+        &self,
+        period_secs: f64,
+        pdot: f64,
+    ) -> Result<Option<crate::leap21::PulsarState21>, String> {
+        self.read_gate()?;
+        Ok(crate::leap21::pulsar_state21(period_secs, pdot))
+    }
+
+    /// Hours until a drug level falls to `fraction_remaining`
+    /// given its half-life (Leap-22), read-gated. A planning
+    /// estimate, not dosing advice.
+    pub fn drug_washout(
+        &self,
+        half_life_h: f64,
+        fraction_remaining: f64,
+    ) -> Result<Option<f64>, String> {
+        self.read_gate()?;
+        Ok(
+            crate::leap22::elimination_rate_from_half_life22(half_life_h)
+                .and_then(|ke| crate::leap22::washout_time22(ke, fraction_remaining)),
+        )
+    }
+
+    /// Pipe transit time (seconds) and mean velocity (m/s)
+    /// for a length, diameter and volumetric flow
+    /// (Leap-23), read-gated.
+    pub fn pipe_transit(
+        &self,
+        length_m: f64,
+        diameter_m: f64,
+        flow_m3_s: f64,
+    ) -> Result<Option<(f64, f64)>, String> {
+        self.read_gate()?;
+        Ok(
+            crate::leap23::pipe_transit_time23(length_m, flow_m3_s, diameter_m).and_then(
+                |transit| {
+                    crate::leap23::mean_velocity_from_flow23(flow_m3_s, diameter_m)
+                        .map(|velocity| (transit, velocity))
+                },
+            ),
+        )
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read = |name, description| ActionInfo {
             name,
@@ -1636,6 +1752,38 @@ impl AgentApi {
             read(
                 "next_meteor_peak",
                 "Next major meteor-shower peak and its instant",
+            ),
+            read(
+                "alarms_ics_tz",
+                "Enabled alarms as iCalendar anchored to a city's wall time (VTIMEZONE, DST-safe)",
+            ),
+            read(
+                "radio_frame",
+                "Decode a DCF77/WWVB/JJY longwave radio time frame from minute bits",
+            ),
+            read(
+                "pendulum",
+                "Pendulum period and beats per hour for a length and amplitude",
+            ),
+            read(
+                "opening_hours",
+                "Whether an OSM opening_hours expression is open at a date and minute",
+            ),
+            read(
+                "relativistic",
+                "Lorentz factor and proper time at a fraction of light speed",
+            ),
+            read(
+                "pulsar",
+                "Pulsar spin-down age, field and luminosity from period and pdot",
+            ),
+            read(
+                "drug_washout",
+                "Hours for a drug level to fall to a fraction, from half-life (estimate)",
+            ),
+            read(
+                "pipe_transit",
+                "Pipe transit time and mean velocity from length, diameter and flow",
             ),
             control("add_alarm", "Create an alarm (label, HH:MM, repeat days)"),
             control(
@@ -2566,6 +2714,14 @@ mod tests {
                     "quartz_next",
                     "panchanga",
                     "next_meteor_peak",
+                    "alarms_ics_tz",
+                    "radio_frame",
+                    "pendulum",
+                    "opening_hours",
+                    "relativistic",
+                    "pulsar",
+                    "drug_washout",
+                    "pipe_transit",
                 ]
                 .contains(&a.name)
             {
@@ -3618,5 +3774,95 @@ mod leap3_tests {
         assert!(denied.quartz_next("0 0 12 * * ?", DEMO_NOW).is_err());
         assert!(denied.panchanga(DEMO_NOW).is_err());
         assert!(denied.next_meteor_peak(DEMO_NOW).is_err());
+    }
+
+    #[test]
+    fn leap17_to_23_read_verbs_are_read_gated() {
+        let api = AgentApi::new(vec![], vec![], 0, AgentPermissions::default());
+        // Radio frame: encode then decode through the facade.
+        let frame = crate::leap17::radio_time17(
+            CivilDate::new(2026, 12, 19).unwrap(),
+            10,
+            30,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        let bits = crate::leap17::dcf77_encode17(&frame).unwrap();
+        let decoded = api.radio_frame("dcf77", &bits).unwrap().unwrap();
+        assert_eq!((decoded.hour, decoded.minute), (10, 30));
+        assert_eq!(api.radio_frame("nope", &bits).unwrap(), None);
+        assert_eq!(api.radio_frame("dcf77", &[0, 1, 2]).unwrap(), None);
+        // Pendulum: ~1 m at small amplitude beats ~3600 bph.
+        let (period, bph) = api.pendulum(0.994, 2.0).unwrap().unwrap();
+        assert!((period - 2.0).abs() < 0.01, "{period}");
+        assert!((bph - 3600.0).abs() < 20.0, "{bph}");
+        assert_eq!(api.pendulum(-1.0, 2.0).unwrap(), None);
+        // Opening hours: Saturday 2026-12-19 10:00 open,
+        // 20:00 closed; malformed is an error.
+        let sat = CivilDate::new(2026, 12, 19).unwrap();
+        assert_eq!(
+            api.opening_hours("Mo-Sa 09:00-17:00", sat, 600).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            api.opening_hours("Mo-Sa 09:00-17:00", sat, 1200).unwrap(),
+            Some(false)
+        );
+        assert!(api.opening_hours("whenever", sat, 600).is_err());
+        // Relativity: beta 0.6 => gamma 1.25, proper = 0.8x.
+        let (gamma, proper) = api.relativistic(0.6, 100.0).unwrap().unwrap();
+        assert!((gamma - 1.25).abs() < 1e-9);
+        assert!((proper - 80.0).abs() < 1e-9);
+        assert_eq!(api.relativistic(1.0, 100.0).unwrap(), None);
+        // Pulsar: Crab-like period/pdot gives a young age.
+        let crab = api.pulsar(0.033, 4.2e-13).unwrap().unwrap();
+        assert!(crab.characteristic_age_years > 0.0);
+        assert!(crab.characteristic_age_years < 10_000.0);
+        assert_eq!(api.pulsar(0.0, 1e-15).unwrap(), None);
+        // Washout: 5 half-lives to 1/32 remaining.
+        let hours = api.drug_washout(6.0, 1.0 / 32.0).unwrap().unwrap();
+        assert!((hours - 30.0).abs() < 1e-6, "{hours}");
+        assert_eq!(api.drug_washout(6.0, 1.5).unwrap(), None);
+        // Pipe: 100 m, 0.1 m bore, 0.01 m3/s.
+        let (transit, velocity) = api.pipe_transit(100.0, 0.1, 0.01).unwrap().unwrap();
+        assert!((velocity - 1.2732).abs() < 1e-3, "{velocity}");
+        assert!((transit - 100.0 / velocity).abs() < 1e-6);
+        assert_eq!(api.pipe_transit(100.0, 0.0, 0.01).unwrap(), None);
+        // ICS-TZ through the facade; unknown city is None.
+        assert!(api.alarms_ics_tz("Kyiv", DEMO_NOW).unwrap().is_some());
+        assert_eq!(api.alarms_ics_tz("Atlantis", DEMO_NOW).unwrap(), None);
+        let names: Vec<_> = api.actions().iter().map(|a| a.name).collect();
+        for expected in [
+            "alarms_ics_tz",
+            "radio_frame",
+            "pendulum",
+            "opening_hours",
+            "relativistic",
+            "pulsar",
+            "drug_washout",
+            "pipe_transit",
+        ] {
+            assert!(names.contains(&expected), "{expected}");
+        }
+        let denied = AgentApi::new(
+            vec![],
+            vec![],
+            0,
+            AgentPermissions {
+                can_read: false,
+                can_control: false,
+                require_confirmation: true,
+            },
+        );
+        assert!(denied.radio_frame("dcf77", &bits).is_err());
+        assert!(denied.pendulum(1.0, 2.0).is_err());
+        assert!(denied.opening_hours("24/7", sat, 0).is_err());
+        assert!(denied.relativistic(0.5, 1.0).is_err());
+        assert!(denied.pulsar(1.0, 1e-15).is_err());
+        assert!(denied.drug_washout(6.0, 0.5).is_err());
+        assert!(denied.pipe_transit(1.0, 0.1, 0.01).is_err());
+        assert!(denied.alarms_ics_tz("Kyiv", DEMO_NOW).is_err());
     }
 }
