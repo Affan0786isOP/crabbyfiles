@@ -2895,15 +2895,21 @@ pub enum RollingStat {
     Range,
 }
 
-/// O(n) for every statistic — sliding sums for
-/// Mean/Sum/StdDev, monotonic deques for Min/Max — never
-/// O(n · window): with both `values.len()` and `window`
-/// capped at [`MAX_TS_POINTS`], the naive form is ~10^9
-/// inner operations at window ≈ n/2. Sums are accumulated
+/// O(n) for every statistic — sliding sums for Mean/Sum,
+/// block prefix/suffix Welford/Chan aggregates for StdDev,
+/// monotonic deques for Min/Max — never O(n · window):
+/// with both `values.len()` and `window` capped at
+/// [`MAX_TS_POINTS`], the naive form is ~10^9 inner
+/// operations at window ≈ n/2. Sums are accumulated
 /// scaled by a power of two (exact) chosen from the
 /// largest magnitude, so Mean/StdDev stay finite for huge
 /// finite inputs; a Sum/Range that genuinely overflows
-/// refuses the call instead of returning `inf`.
+/// refuses the call instead of returning `inf`. StdDev
+/// never forms `E[x²] − mean²` (catastrophic cancellation
+/// for large-offset, small-variance data such as
+/// `1e9 + (i % 2)`): its aggregates are centred
+/// (mean, M2) pairs built only from each window's own
+/// elements.
 pub fn rolling_stat(values: &[f64], window: usize, stat: RollingStat) -> Option<Vec<f64>> {
     if window == 0 || window > values.len() || values.len() > MAX_TS_POINTS {
         return None;
@@ -2956,25 +2962,98 @@ pub fn rolling_stat(values: &[f64], window: usize, stat: RollingStat) -> Option<
                 f64::from_bits(exponent << 52)
             };
             let scaled: Vec<f64> = values.iter().map(|v| v / scale).collect();
-            let mut sum: f64 = scaled[..window].iter().sum();
-            let mut sum_sq: f64 = scaled[..window].iter().map(|v| v * v).sum();
-            for i in 0..=(n - window) {
-                if i > 0 {
-                    sum += scaled[i + window - 1] - scaled[i - 1];
-                    sum_sq += scaled[i + window - 1] * scaled[i + window - 1]
-                        - scaled[i - 1] * scaled[i - 1];
+            if stat == RollingStat::StdDev {
+                // Centred aggregates over blocks of
+                // `window` elements: `prefix[i]` covers its
+                // block start..=i, `suffix[i]` covers
+                // i..=its block end. Each aggregate is
+                // (mean − shift, M2) for a shift that is a
+                // member of its block (the block's first
+                // element for a prefix, its last for a
+                // suffix), built by Welford updates on
+                // `scaled[j] − shift`. Centring before any
+                // squaring — and keeping the running mean
+                // itself offset-free, since a mean stored
+                // at the data's magnitude rounds at
+                // ulp(offset) and leaks that error into M2
+                // at first order — means a large common
+                // offset cancels in subtractions, never in
+                // a sum of squares. A window either is one
+                // whole block or spans exactly two, so it
+                // is one prefix aggregate or a Chan combine
+                // of a suffix and a prefix — O(1) per
+                // window, O(n) total, and no element
+                // outside the window ever contaminates its
+                // aggregate (unlike a sliding sum of
+                // squares, whose history can swamp a tight
+                // cluster after an outlier or a regime
+                // shift leaves the window).
+                let mut prefix = vec![(0.0f64, 0.0f64); n];
+                for i in 0..n {
+                    prefix[i] = if i % window == 0 {
+                        (0.0, 0.0)
+                    } else {
+                        let (mean, m2) = prefix[i - 1];
+                        let count = (i % window + 1) as f64;
+                        let d = scaled[i] - scaled[i - i % window];
+                        let delta = d - mean;
+                        let mean = mean + delta / count;
+                        (mean, m2 + delta * (d - mean))
+                    };
                 }
-                let v = match stat {
-                    RollingStat::Mean => (sum / w) * scale,
-                    RollingStat::Sum => sum * scale,
-                    _ => {
-                        let mean = sum / w;
-                        // Clamp tiny negative round-off.
-                        let var = (sum_sq / w - mean * mean).max(0.0);
-                        var.sqrt() * scale
+                let mut suffix = vec![(0.0f64, 0.0f64); n];
+                for i in (0..n).rev() {
+                    suffix[i] = if i + 1 == n || (i + 1) % window == 0 {
+                        (0.0, 0.0)
+                    } else {
+                        let (mean, m2) = suffix[i + 1];
+                        let block_start = i - i % window;
+                        let block_end = usize::min(block_start + window, n) - 1;
+                        let count = (block_end - i + 1) as f64;
+                        let d = scaled[i] - scaled[block_end];
+                        let delta = d - mean;
+                        let mean = mean + delta / count;
+                        (mean, m2 + delta * (d - mean))
+                    };
+                }
+                for i in 0..=(n - window) {
+                    let end = i + window - 1;
+                    let m2 = if i % window == 0 {
+                        // The window is exactly one block.
+                        prefix[end].1
+                    } else {
+                        // Suffix of i's (full) block plus
+                        // prefix of the next, Chan-combined.
+                        // The mean difference is formed from
+                        // the two shifts and the two
+                        // offset-free means, so it stays
+                        // accurate when both segments share a
+                        // large common offset.
+                        let (mean_a, m2_a) = suffix[i];
+                        let (mean_b, m2_b) = prefix[end];
+                        let shift_a = scaled[i - i % window + window - 1];
+                        let shift_b = scaled[end - end % window];
+                        let count_a = (window - i % window) as f64;
+                        let count_b = w - count_a;
+                        let delta = (shift_b - shift_a) + (mean_b - mean_a);
+                        m2_a + m2_b + delta * delta * count_a * count_b / w
+                    };
+                    // Clamp tiny negative round-off.
+                    let var = (m2 / w).max(0.0);
+                    out.push(finite_some(var.sqrt() * scale)?);
+                }
+            } else {
+                let mut sum: f64 = scaled[..window].iter().sum();
+                for i in 0..=(n - window) {
+                    if i > 0 {
+                        sum += scaled[i + window - 1] - scaled[i - 1];
                     }
-                };
-                out.push(finite_some(v)?);
+                    let v = match stat {
+                        RollingStat::Mean => (sum / w) * scale,
+                        _ => sum * scale,
+                    };
+                    out.push(finite_some(v)?);
+                }
             }
         }
     }
@@ -4125,6 +4204,83 @@ mod tests {
             vec![1e308]
         );
         assert!(rolling_stat(&[-1e308, 1e308], 2, RollingStat::Range).is_none());
+    }
+
+    #[test]
+    fn glint_rolling_stat_stddev_large_offset_small_variance() {
+        // The sliding sum-of-squares form returned
+        // [0.0, 0.0, 0.0] here: the variance is far below
+        // f64 epsilon relative to E[x²] at a 1e9 offset.
+        assert_eq!(
+            rolling_stat(&[1e9, 1e9 + 1.0, 1e9, 1e9 + 1.0], 2, RollingStat::StdDev).unwrap(),
+            vec![0.5, 0.5, 0.5]
+        );
+        // Long alternating large-offset series at
+        // window ≈ n/2 (even window, so every window
+        // holds equal counts and the StdDev is 0.5).
+        let values: Vec<f64> = (0..MAX_TS_POINTS).map(|i| 1e9 + (i % 2) as f64).collect();
+        let window = MAX_TS_POINTS / 2;
+        let sds = rolling_stat(&values, window, RollingStat::StdDev).unwrap();
+        assert_eq!(sds.len(), MAX_TS_POINTS - window + 1);
+        assert!(
+            sds.iter().all(|v| (v - 0.5).abs() < 1e-9),
+            "large-offset alternating StdDev drifted: {:?}",
+            &sds[..4]
+        );
+        // A regime shift must not contaminate windows
+        // wholly inside the new regime, and a constant
+        // large-offset window has StdDev exactly 0.
+        let shifted: Vec<f64> = (0..400)
+            .map(|i| {
+                if i < 200 {
+                    1e9 + (i % 2) as f64
+                } else {
+                    2e9 + (i % 2) as f64
+                }
+            })
+            .collect();
+        let sds = rolling_stat(&shifted, 100, RollingStat::StdDev).unwrap();
+        assert!((sds[0] - 0.5).abs() < 1e-9);
+        assert!((sds[sds.len() - 1] - 0.5).abs() < 1e-9);
+        assert_eq!(
+            rolling_stat(&[1e12; 10], 3, RollingStat::StdDev).unwrap(),
+            vec![0.0; 8]
+        );
+        assert_eq!(
+            rolling_stat(&[1e9, -1e9], 1, RollingStat::StdDev).unwrap(),
+            vec![0.0, 0.0]
+        );
+        // Accuracy against the two-pass definition on
+        // deterministic pseudo-random data, with and
+        // without a large offset, across window sizes
+        // (including block-boundary crossings).
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let noise: Vec<f64> = (0..500)
+            .map(|i| {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((state >> 33) % 20_001) as f64 / 100.0 - 100.0 + (i % 13) as f64 * 0.37
+            })
+            .collect();
+        for offset in [0.0, 1e6, -1e9] {
+            let series: Vec<f64> = noise.iter().map(|v| offset + v).collect();
+            for window in [1usize, 2, 3, 7, 16, 50, 123, 500] {
+                let got = rolling_stat(&series, window, RollingStat::StdDev).unwrap();
+                assert_eq!(got.len(), series.len() - window + 1);
+                for (i, &g) in got.iter().enumerate() {
+                    let win = &series[i..i + window];
+                    let mean = win.iter().sum::<f64>() / window as f64;
+                    let want = (win.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>()
+                        / window as f64)
+                        .sqrt();
+                    assert!(
+                        (g - want).abs() <= 1e-9 * want.max(1.0),
+                        "offset {offset} window {window} i {i}: got {g}, two-pass {want}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
