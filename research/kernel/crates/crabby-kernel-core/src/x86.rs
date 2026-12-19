@@ -72,7 +72,12 @@ pub fn gdt_fixed_entries() -> [u64; 5] {
 pub fn gdt_tss_descriptor(base: u64, limit: u32) -> [u64; 2] {
     // The TSS is 104 bytes and its iomap_base (104) must lie
     // outside the segment limit, or ring-3 port access is
-    // decided by bytes past the TSS. Never claim more.
+    // decided by bytes past the TSS. Never claim more. A null/
+    // non-canonical base or a limit below the TSS size encodes
+    // a missing descriptor, not a present-but-broken TSS.
+    if base == 0 || !matches!(base >> 47, 0 | 0x1_FFFF) || limit < 103 {
+        return [0, 0];
+    }
     let low = gdt_segment(base as u32, limit.min(103), 0x89, 0x0);
     let high = base >> 32;
     [low, high]
@@ -196,7 +201,13 @@ impl IdtGate {
         // A present gate to handler 0 or through the null
         // selector triple-faults on its vector; encode missing
         // instead of reporting a ready handler.
-        if handler == 0 || selector == SEL_NULL {
+        // Handler must be canonical and the selector a code
+        // segment in our GDT (kernel or user code): a data/TSS/
+        // out-of-GDT selector faults on delivery, not at setup.
+        if handler == 0
+            || !matches!(handler >> 47, 0 | 0x1_FFFF)
+            || (selector != SEL_KERNEL_CODE && selector != SEL_USER_CODE)
+        {
             return IdtGate::missing();
         }
         IdtGate {
@@ -258,6 +269,23 @@ impl DescriptorTablePointer {
             limit: byte_len.saturating_sub(1).min(u16::MAX as usize) as u16,
             base,
         }
+    }
+
+    /// Validated form: canonical non-zero base, non-empty table
+    /// whose length is a whole number of `entry_size` entries
+    /// and fits the 16-bit limit. `None` instead of a pointer
+    /// the CPU would fault or truncate on load.
+    pub fn checked(base: u64, byte_len: usize, entry_size: usize) -> Option<Self> {
+        if base == 0
+            || !matches!(base >> 47, 0 | 0x1_FFFF)
+            || byte_len == 0
+            || entry_size == 0
+            || byte_len % entry_size != 0
+            || byte_len - 1 > u16::MAX as usize
+        {
+            return None;
+        }
+        Some(Self::new(base, byte_len))
     }
 }
 

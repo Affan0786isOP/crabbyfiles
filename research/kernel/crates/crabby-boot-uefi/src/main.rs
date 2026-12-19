@@ -307,12 +307,12 @@ mod uefi {
     }
 
     // Large early-boot buffers live in BSS, not on the firmware stack.
-    // 64 KiB map buffer / 40-byte descriptors = at most 1638.
-    static mut REGIONS: [MemoryRegion; 1664] = [MemoryRegion {
+    // 256 KiB map buffer / 40-byte descriptors = at most 6553.
+    static mut REGIONS: [MemoryRegion; 6656] = [MemoryRegion {
         start: 0,
         len: 0,
         kind: MemoryKind::Reserved,
-    }; 1664];
+    }; 6656];
     static mut BOOT_LOG: RingLog<4096> = RingLog::new();
 
     fn con_out_print(st: *mut SystemTable, msg: &[u16]) {
@@ -321,7 +321,7 @@ mod uefi {
         }
         unsafe {
             let con_out = (*st).con_out;
-            if !con_out.is_null() {
+            if !con_out.is_null() && (*con_out).output_string as usize != 0 {
                 let _ = ((*con_out).output_string)(con_out, msg.as_ptr());
             }
         }
@@ -363,11 +363,6 @@ mod uefi {
             serial,
             "Crabby kernel research prototype (UEFI boot, own GDT/IDT/paging/stack, APIC+PS2 IRQ)"
         );
-        con_out_print(
-            system_table,
-            &utf16!("Crabby kernel research prototype\r\n"),
-        );
-
         let boot_services = unsafe { (*system_table).boot_services };
         if boot_services.is_null() {
             let _ = writeln!(serial, "FATAL: no boot services table");
@@ -391,11 +386,17 @@ mod uefi {
             let _ = writeln!(serial, "FATAL: bad system/boot services table");
             return 0x8000_0000_0000_0001;
         }
+        con_out_print(
+            system_table,
+            &utf16!("Crabby kernel research prototype\r\n"),
+        );
 
         // Disable the 5-minute firmware watchdog; we intend to halt
         // on screen, not get reset mid-inspection.
-        unsafe {
-            let _ = ((*boot_services).set_watchdog_timer)(0, 0, 0, core::ptr::null_mut());
+        let watchdog =
+            unsafe { ((*boot_services).set_watchdog_timer)(0, 0, 0, core::ptr::null_mut()) };
+        if watchdog != EFI_SUCCESS {
+            let _ = writeln!(serial, "warn: watchdog disable failed: {:#x}", watchdog);
         }
 
         let mut boot_info = BootInfo::new();
@@ -412,7 +413,7 @@ mod uefi {
                 if !mode.is_null()
                     && !(*mode).info.is_null()
                     && (*mode).size_of_info >= core::mem::size_of::<GopModeInfo>()
-                    && (*mode).mode <= (*mode).max_mode
+                    && (*mode).mode < (*mode).max_mode
                 {
                     let info = &*(*mode).info;
                     if PixelFormat::from_gop(info.pixel_format).is_some() {
@@ -468,14 +469,46 @@ mod uefi {
             let _ = writeln!(serial, "acpi rsdp at {:#x}", boot_info.rsdp_addr);
         }
 
+        // Sanitize optional pointers/geometry BEFORE
+        // ExitBootServices: bad GOP geometry degrades to
+        // serial-only, misaligned RSDP/runtime pointers are
+        // dropped, instead of halting after exit.
+        if boot_info.framebuffer_present != 0 {
+            let fb = boot_info.framebuffer;
+            let need = (fb.stride_pixels as u64)
+                .checked_mul(fb.height as u64)
+                .and_then(|n| n.checked_mul(4));
+            let ok = fb.base != 0
+                && fb.base % 4 == 0
+                && fb.width > 0
+                && fb.height > 0
+                && fb.width <= 16384
+                && fb.height <= 16384
+                && fb.stride_pixels >= fb.width
+                && fb.stride_pixels <= 32768
+                && fb.size_bytes <= 1024 * 1024 * 1024
+                && matches!(need, Some(n) if n <= fb.size_bytes)
+                && fb.base.checked_add(fb.size_bytes).is_some();
+            if !ok {
+                let _ = writeln!(serial, "gop geometry invalid; serial only");
+                boot_info.framebuffer_present = 0;
+            }
+        }
+        if boot_info.rsdp_addr % 16 != 0 {
+            boot_info.rsdp_addr = 0;
+        }
+        if boot_info.runtime_services_addr % 8 != 0 {
+            boot_info.runtime_services_addr = 0;
+        }
+
         // --- Memory map + ExitBootServices retry loop ---
         // Allocate the map buffer once, generously; allocating inside
         // the loop would invalidate the map key we are about to use.
-        const MAP_BUFFER_SIZE: usize = 64 * 1024;
+        let mut map_capacity: usize = 64 * 1024;
         let mut map_buffer: *mut c_void = core::ptr::null_mut();
         let status = unsafe {
             // EfiLoaderData = 2: survives ExitBootServices, owned by us.
-            ((*boot_services).allocate_pool)(2, MAP_BUFFER_SIZE, &mut map_buffer)
+            ((*boot_services).allocate_pool)(2, map_capacity, &mut map_buffer)
         };
         if status != EFI_SUCCESS || map_buffer.is_null() {
             let _ = writeln!(serial, "FATAL: memory map buffer allocation failed");
@@ -488,7 +521,7 @@ mod uefi {
         let mut desc_version: u32 = 0;
         let mut exited = false;
         for _attempt in 0..8 {
-            map_size = MAP_BUFFER_SIZE;
+            map_size = map_capacity;
             let status = unsafe {
                 ((*boot_services).get_memory_map)(
                     &mut map_size,
@@ -498,11 +531,22 @@ mod uefi {
                     &mut desc_version,
                 )
             };
+            if status == 0x8000_0000_0000_0005 && map_capacity < 256 * 1024 {
+                // BUFFER_TOO_SMALL: grow (map_size = needed) and retry.
+                map_capacity = (map_size + 8192).min(256 * 1024);
+                let alloc =
+                    unsafe { ((*boot_services).allocate_pool)(2, map_capacity, &mut map_buffer) };
+                if alloc != EFI_SUCCESS || map_buffer.is_null() {
+                    let _ = writeln!(serial, "FATAL: map buffer grow failed");
+                    return 0x8000_0000_0000_0002;
+                }
+                continue;
+            }
             if status != EFI_SUCCESS {
                 let _ = writeln!(serial, "FATAL: GetMemoryMap failed: {:#x}", status);
                 return 0x8000_0000_0000_0003;
             }
-            if map_size > MAP_BUFFER_SIZE || desc_size < 40 || desc_size > 1024 {
+            if map_size > map_capacity || desc_size < 40 || desc_size > 1024 || desc_version != 1 {
                 let _ = writeln!(
                     serial,
                     "FATAL: GetMemoryMap shape map_size={} desc_size={}",
@@ -560,6 +604,8 @@ mod uefi {
         cr3: u64,
         madt_found: bool,
         madt: crabby_kernel_core::apic::MadtInfo,
+        fb_base: u64,
+        fb_end: u64,
     }
 
     static mut STAGE2: Option<Stage2State> = None;
@@ -608,9 +654,20 @@ mod uefi {
         // regions we still read), not the reserved/MMIO holes the
         // firmware map reports up to 1 TiB on q35. The framebuffer
         // and sub-4-GiB MMIO window are accounted for separately.
+        // Only ranges touched after the CR3 switch size the
+        // identity map: runtime/ACPI-reclaimable regions are
+        // read before it (firmware paging) or never.
         let ram_end = regions[..live]
             .iter()
-            .filter(|r| !matches!(r.kind, MemoryKind::Reserved | MemoryKind::Mmio))
+            .filter(|r| {
+                !matches!(
+                    r.kind,
+                    MemoryKind::Reserved
+                        | MemoryKind::Mmio
+                        | MemoryKind::ReservedRuntime
+                        | MemoryKind::AcpiReclaimable
+                )
+            })
             .map(|r| r.end())
             .max()
             .unwrap_or(0);
@@ -675,8 +732,14 @@ mod uefi {
         // Stage 1, firmware identity map: BAR/ECAM MMIO mappings
         // are firmware's (uncacheable device windows). See pci_hw.
         let pci = pci_hw::enumerate_and_probe(boot_info.rsdp_addr, &mut serial);
-        if pci.devices > 0 {
+        if pci.devices > 0 && pci.truncated == 0 && pci.quiesce_failures == 0 {
             let _ = writeln!(serial, "CRABBY-KERNEL-PCI-OK");
+        } else if pci.devices > 0 {
+            let _ = writeln!(
+                serial,
+                "pci inventory incomplete/quiesce failures: truncated={} quiesce_failures={}",
+                pci.truncated, pci.quiesce_failures
+            );
         }
         if pci.virtio_probed > 0 {
             let _ = writeln!(serial, "CRABBY-KERNEL-VIRTIO-PROBE-OK");
@@ -696,11 +759,12 @@ mod uefi {
             // validate() bounds the geometry inside size_bytes, but
             // base + size can still wrap; identity sizing must not
             // silently under-map the framebuffer.
-            match boot_info
-                .framebuffer
-                .base
-                .checked_add(boot_info.framebuffer.size_bytes)
-            {
+            // Size from pixels actually drawn, not the claimed
+            // framebuffer size.
+            let fb_need = (boot_info.framebuffer.stride_pixels as u64)
+                .saturating_mul(boot_info.framebuffer.height as u64)
+                .saturating_mul(4);
+            match boot_info.framebuffer.base.checked_add(fb_need) {
                 Some(end) => end,
                 None => {
                     let _ = writeln!(serial, "FATAL: framebuffer range overflow");
@@ -804,17 +868,17 @@ mod uefi {
             let _ = writeln!(serial, "FATAL: stack mapping failed: {:?}", e);
             halt_forever();
         }
-        // Uncacheable MMIO pages for LAPIC/IOAPIC (split from the
-        // identity huge pages). Failure here is non-fatal: the
-        // identity mapping still reaches the devices, just cached.
-        let ioapic_addr = madt
-            .ioapics
-            .iter()
-            .flatten()
-            .next()
-            .map(|i| i.address)
+        // Uncacheable MMIO pages for LAPIC/IOAPIC: hardware
+        // bases (MSR LAPIC, keyboard-owning IOAPIC) plus MADT
+        // claims if they differ. Failure is fatal: cached MMIO
+        // EOI is not a working timer.
+        let ioapic_addr = apic_hw::keyboard_ioapic_addr(&madt)
             .unwrap_or(crabby_kernel_core::apic::DEFAULT_IOAPIC_BASE);
-        for mmio in [madt.lapic_address, ioapic_addr] {
+        let lapic_msr = apic_hw::lapic_msr_base();
+        for mmio in [madt.lapic_address, lapic_msr, ioapic_addr] {
+            if mmio == 0 {
+                continue;
+            }
             let page = mmio & !(pg::PAGE_SIZE - 1);
             if pg::map_page_4k(
                 &mut store,
@@ -824,8 +888,11 @@ mod uefi {
                 pg::flags::MMIO_UC,
             )
             .is_err()
+                || pg::translate(&store, identity.root_phys, page)
+                    .is_none_or(|t| t.flags & pg::flags::CACHE_DISABLE == 0)
             {
-                let _ = writeln!(serial, "warn: MMIO UC mapping failed for {:#x}", page);
+                let _ = writeln!(serial, "FATAL: MMIO UC mapping failed for {:#x}", page);
+                halt_forever();
             }
         }
 
@@ -852,8 +919,11 @@ mod uefi {
         // Load our page tables. Identity mapping makes this safe
         // mid-function: code, firmware stack, serial, GOP all keep
         // their addresses.
+        let nx_on = unsafe { cpu::enable_nxe() };
+        if !nx_on {
+            let _ = writeln!(serial, "warn: CPU has no NX; stack NX bits unenforced");
+        }
         unsafe {
-            cpu::enable_nxe();
             cpu::write_cr3(identity.root_phys);
             cpu::enable_cr0_write_protect();
         }
@@ -920,6 +990,12 @@ mod uefi {
                 cr3,
                 madt_found,
                 madt,
+                fb_base: if boot_info.framebuffer_present != 0 {
+                    boot_info.framebuffer.base
+                } else {
+                    0
+                },
+                fb_end,
             });
             cpu::switch_stack_and_call(pg::kernel_stack_top_va(), kernel_stage2);
         }
@@ -1042,7 +1118,7 @@ mod uefi {
             timer.hz, timer.divide, timer.initial_count, timer.calibrated,
             timer.calibration_ticks_10ms
         );
-        if ioapic.is_some() && ps2.controller_present {
+        if ioapic.is_some() && ps2.controller_present && ps2.self_test_ok && ps2.keyboard_ack {
             apic_hw::unmask_keyboard_irq();
         }
 
@@ -1091,15 +1167,39 @@ mod uefi {
             kernel_stack_phys: state.kernel_stack_phys,
             df_stack_phys: state.df_stack_phys,
             nmi_stack_phys: state.nmi_stack_phys,
-            lapic_addr: state.madt.lapic_address,
-            ioapic_addr: state
-                .madt
-                .ioapics
-                .iter()
-                .flatten()
-                .next()
-                .map(|i| i.address)
+            lapic_addr: {
+                let msr = apic_hw::lapic_msr_base();
+                if msr != 0 {
+                    msr
+                } else {
+                    state.madt.lapic_address
+                }
+            },
+            ioapic_addr: apic_hw::keyboard_ioapic_addr(&state.madt)
                 .unwrap_or(crabby_kernel_core::apic::DEFAULT_IOAPIC_BASE),
+            reserved: [
+                (
+                    state.user_pool_base,
+                    state.user_pool_base + state.user_pool_pages * 4096,
+                ),
+                (state.heap_base, state.heap_base + state.heap_len as u64),
+                (
+                    state.kernel_stack_phys,
+                    state.kernel_stack_phys + pg::KERNEL_STACK_PAGES * 4096,
+                ),
+                (
+                    state.df_stack_phys,
+                    state.df_stack_phys + pg::IST_STACK_PAGES * 4096,
+                ),
+                (
+                    state.nmi_stack_phys,
+                    state.nmi_stack_phys + pg::IST_STACK_PAGES * 4096,
+                ),
+                (state.fb_base, state.fb_end),
+                (0, 0x10_0000),             // low 1 MiB: IVT/BIOS/legacy MMIO
+                (0xFEC0_0000, 0x1000_0000), // IOAPIC/LAPIC MMIO window
+            ],
+            reserved_count: 8,
         };
         if !user_hw::run_self_test(&user_cfg, &mut serial) {
             let _ = writeln!(serial, "CRABBY-KERNEL-FAIL userspace self-test");
@@ -1122,7 +1222,11 @@ mod uefi {
             if cpu::rdtsc().wrapping_sub(wait_start_tsc) > 30_000_000_000 {
                 break;
             }
-            // Drain scancodes (mask IRQs around the ring pop).
+            // Drain scancodes (mask IRQs around the ring pop);
+            // poll fallback for bytes stranded without an edge.
+            cpu::cli();
+            ps2_hw::poll();
+            cpu::sti();
             loop {
                 cpu::cli();
                 let byte = ps2_hw::pop_scancode();
@@ -1152,14 +1256,16 @@ mod uefi {
                         }
                     }
                     if ev.pressed {
-                        key_pressed = true;
                         if let Some(c) = ev.ascii {
+                            key_pressed = true;
                             last_ascii = c;
                         }
                     }
                 }
             }
-            cpu::hlt();
+            // Pause, not hlt: the TSC deadline above must be
+            // rechecked even if the timer stops.
+            cpu::pause();
         }
         let elapsed_tsc = cpu::rdtsc().wrapping_sub(wait_start_tsc);
         let ticks = cpu::ticks();
@@ -1219,6 +1325,10 @@ mod uefi {
             state.madt_found
         );
 
+        let dropped = log.dropped();
+        if dropped > 0 {
+            let _ = writeln!(serial, "boot log truncated: {} bytes dropped", dropped);
+        }
         let mut replay = [0u8; 4096];
         let n = log.read_into(&mut replay);
         if let Ok(text) = core::str::from_utf8(&replay[..n]) {
@@ -1239,10 +1349,12 @@ mod uefi {
                     PixelFormat::from_gop(fb.pixel_format).unwrap(),
                 ) {
                     console.write_str(text);
-                    if key_pressed {
+                    // Verdict markers are drawn only after the
+                    // serial verdict below decides them.
+                    if key_pressed && ticks >= 50 {
                         console.write_str("\nCRABBY-KERNEL-CPU-IRQ-OK\n");
+                        console.write_str("CRABBY-KERNEL-HELLO-OK\n");
                     }
-                    console.write_str("CRABBY-KERNEL-HELLO-OK\n");
                 }
             }
         }
