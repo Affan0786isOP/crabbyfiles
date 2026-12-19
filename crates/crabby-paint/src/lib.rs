@@ -226,6 +226,12 @@
 //! All library/agent-API only; GUI wiring is owed
 //! integration.
 //!
+//! Leap-20 depth: census/SGM stereo disparity, Gray-Scott
+//! and cellular automata, marching-tetrahedra isosurfaces,
+//! Radon/FBP tomography, k-d tree/DBSCAN/agglomerative
+//! clustering, and Jacobi/PCA/SVD/NMF factorisation, all in
+//! `leap20`. Library/agent-API only; GUI wiring is owed.
+//!
 //! Leap-17 depth: scale-space keypoints with SIFT-like
 //! descriptors, mutual matching and affine RANSAC
 //! verification, HOG descriptors, integral images with
@@ -259,6 +265,7 @@ pub mod leap16;
 pub mod leap17;
 pub mod leap18;
 pub mod leap19;
+pub mod leap20;
 pub mod lut3d;
 pub mod morphology;
 pub mod optical_flow;
@@ -642,4 +649,20 @@ pub use leap19::{
     WlsSpec, MAX_BARCODE_DIGITS, MAX_BARCODE_MODULES, MAX_BARCODE_RENDER_DIM, MAX_BLUE_NOISE_SIZE,
     MAX_DBS_PASSES, MAX_DT_ITERATIONS, MAX_LEAP19_PIXELS, MAX_LEAP19_WORK, MAX_WLS_ITERATIONS,
     MS_SSIM_WEIGHTS,
+};
+
+pub use leap20::{
+    agglomerative, anaglyph, brians_brain, canvas_color_pca, census_transform, cyclic_ca,
+    davies_bouldin, dbscan, dbscan_canvas_colors, depth_from_disparity, disparity_canvas,
+    fill_occlusions, filtered_back_projection, gray_scott, inverse_radon_canvas, jacobi_eigen,
+    life_soup, low_rank_approx, marching_tetrahedra, nmf, nmf_canvas, patch_pca, pca_fit,
+    pca_reconstruction_mse, radon_report, radon_transform, reaction_report, render_cells,
+    render_iso_mesh, render_labels, render_reaction, run_life_like, sgm_disparity,
+    silhouette_score, smooth_min, stereo_consistency_check, stereo_report, CaResult, DbscanResult,
+    Dendrogram, DisparityMap, EigenDecomp, GrayScottSpec, IsoMesh, KdTree, LifeRule, Linkage,
+    Merge, NmfResult, PatchPcaReport, PcaModel, RadonReport, RampFilter, ReactionField,
+    ReactionReport, ScalarField, SdfShape, Sinogram, StereoReport, StereoSpec, MAX_CA_STEPS,
+    MAX_CENSUS_RADIUS, MAX_CLUSTER_POINTS, MAX_DISPARITY, MAX_EIGEN_DIM, MAX_FACTOR_RANK,
+    MAX_HIERARCHICAL_POINTS, MAX_LEAP20_PIXELS, MAX_LEAP20_WORK, MAX_MATRIX_ENTRIES,
+    MAX_NMF_ITERATIONS, MAX_RADON_ANGLES, MAX_SDF_PRIMITIVES, MAX_VOLUME_VOXELS,
 };
