@@ -65,6 +65,13 @@ fn status_tracks_listening_to_ended_and_reader_parses_it() {
         if let Ok(text) = std::fs::read_to_string(&status) {
             if text.contains("state=listening") {
                 assert!(text.contains("sessions-started=0"), "{text}");
+                // v2 stamp: real writer pid and bound-socket
+                // identity, published after bind.
+                assert!(text.starts_with("crabby-guest-serve-status 2\n"), "{text}");
+                assert!(!text.contains("writer-pid=0\n"), "{text}");
+                assert!(!text.contains("updated-epoch-secs=0\n"), "{text}");
+                assert!(!text.contains("socket-dev=0\n"), "{text}");
+                assert!(!text.contains("socket-ino=0\n"), "{text}");
                 break;
             }
         }
@@ -104,6 +111,9 @@ fn status_tracks_listening_to_ended_and_reader_parses_it() {
     assert!(shown.contains("state: ended"), "{shown}");
     assert!(shown.contains("1 started, 1 clean, 0 failed"), "{shown}");
     assert!(shown.contains("not proof"), "{shown}");
+    // Terminal snapshot whose writer has exited: freshness
+    // says writer-gone, but terminal state keeps rc0.
+    assert!(shown.contains("freshness: writer-gone"), "{shown}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -157,6 +167,10 @@ fn status_refusals_are_honest() {
     let text = std::fs::read_to_string(&status).unwrap();
     assert!(text.contains("state=failed"), "{text}");
     assert!(text.contains("stopped=bind-error"), "{text}");
+    // Bind-error publish is stamped but socket-unbound.
+    assert!(!text.contains("writer-pid=0\n"), "{text}");
+    assert!(text.contains("socket-dev=0\n"), "{text}");
+    assert!(text.contains("socket-ino=0\n"), "{text}");
 
     // Corrupt snapshot: reader refuses whole, never zeros.
     std::fs::write(&status, "state=ended\n").unwrap();
@@ -171,5 +185,92 @@ fn status_refusals_are_honest() {
     ] {
         assert_eq!(code(&run(&args)), 2, "{args:?}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn status_freshness_exit_codes() {
+    use crabby_compat::guest_serve_status::{GuestServeStatus, ServeState, ServeStopped};
+
+    let dir = fixture_dir("freshness");
+    let status = dir.join("status.txt");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let write = |snapshot: GuestServeStatus| {
+        std::fs::write(&status, snapshot.render()).unwrap();
+    };
+    let live_with_pid = |writer_pid: u64| GuestServeStatus {
+        writer_pid,
+        updated_epoch_secs: now,
+        ..GuestServeStatus::default()
+    };
+
+    // v2 live snapshot, dead writer: claims listening but
+    // the stamp proves it stale -> rc1.
+    write(live_with_pid(4_000_000_000));
+    let out = run(&["guest-agent", "status", status.to_str().unwrap()]);
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    let shown = stdout(&out);
+    assert!(shown.contains("state: listening"), "{shown}");
+    assert!(shown.contains("freshness: writer-gone"), "{shown}");
+    assert!(shown.contains("writer pid 4000000000"), "{shown}");
+    assert!(shown.contains("stale"), "{shown}");
+
+    // v2 live snapshot, live writer (pid 1), socket
+    // identity unbound (0/0): rc0, freshness live.
+    write(live_with_pid(1));
+    let out = run(&["guest-agent", "status", status.to_str().unwrap()]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let shown = stdout(&out);
+    assert!(shown.contains("freshness: live"), "{shown}");
+    assert!(shown.contains("writer pid 1"), "{shown}");
+
+    // Legacy v1 live snapshot: no stamp, freshness
+    // unknown, old rc0 behaviour kept.
+    std::fs::write(
+        &status,
+        "crabby-guest-serve-status 1\n\
+         state=listening\n\
+         stopped=none\n\
+         sessions-started=0\n\
+         sessions-clean=0\n\
+         sessions-failed=0\n\
+         messages=0\n\
+         peak-windows=0\n\
+         files-received=0\n\
+         files-sent=0\n\
+         files-aborted=0\n\
+         files-retained-for-resume=0\n\
+         window-control-sent=0\n\
+         window-control-unsent=0\n",
+    )
+    .unwrap();
+    let out = run(&["guest-agent", "status", status.to_str().unwrap()]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    let shown = stdout(&out);
+    assert!(shown.contains("freshness: legacy snapshot"), "{shown}");
+    assert!(shown.contains("freshness unknown"), "{shown}");
+
+    // Terminal snapshot with a dead writer is not stale
+    // news: writer-gone printed, rc0 kept.
+    write(GuestServeStatus {
+        state: ServeState::Ended,
+        stopped: ServeStopped::MaxSessions,
+        sessions_started: 1,
+        sessions_clean: 1,
+        writer_pid: 4_000_000_000,
+        updated_epoch_secs: now,
+        ..GuestServeStatus::default()
+    });
+    let out = run(&["guest-agent", "status", status.to_str().unwrap()]);
+    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("freshness: writer-gone"),
+        "{}",
+        stdout(&out)
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
